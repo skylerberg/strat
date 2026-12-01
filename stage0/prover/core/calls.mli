@@ -1,19 +1,19 @@
 type applied = {
-  frame : State.frame;
+  state : State.symbolic_state;
   result : Logic.term;
-  end_lend : (State.frame -> Logic.term -> State.frame) option;
+  end_lend : (State.symbolic_state -> Logic.term -> State.symbolic_state) option;
 }
 
 val apply_call :
-  State.frame ->
+  State.symbolic_state ->
   Invocation.site ->
   Callee.t ->
   through:(Types.ty * Logic.term) option ->
   State.passed list ->
-  (State.frame * Logic.term) option
+  (State.symbolic_state * Logic.term) option
 
 val apply_lend :
-  State.frame ->
+  State.symbolic_state ->
   Invocation.site ->
   Callee.t ->
   through:(Types.ty * Logic.term) option ->

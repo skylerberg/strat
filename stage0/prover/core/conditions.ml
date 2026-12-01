@@ -20,13 +20,13 @@ let decide_available lookups ~current ~condition (uses : Types.capability_set) =
          | _ -> true)
        (Types.list_capabilities uses))
 
-type state = { mutable undecided : Types.condition list }
+type private_state = { mutable undecided : Types.condition list }
 
-let state = Private_state.make_key (fun () -> { undecided = [] })
-let list_undecided query = (Query.read_state query state).undecided
+let private_state = Private_state.make_key (fun () -> { undecided = [] })
+let list_undecided query = (Query.read_private_state query private_state).undecided
 
 let merge_undecided ~from ~into =
-  let target = Query.read_state into state in
+  let target = Query.read_private_state into private_state in
   List.iter
     (fun condition ->
       if not (List.mem condition target.undecided) then
@@ -52,9 +52,9 @@ let decide (environment : State.environment) (query : Query.t) ~substitution
             implies environment.lookups ~current:environment.current environment.condition undecided
           then In_run undecided
           else begin
-            let state = Query.read_state query state in
-            if environment.condition = [] && not (List.mem undecided state.undecided) then
-              state.undecided <- undecided :: state.undecided;
+            let private_state = Query.read_private_state query private_state in
+            if environment.condition = [] && not (List.mem undecided private_state.undecided) then
+              private_state.undecided <- undecided :: private_state.undecided;
             Elsewhere
           end)
 

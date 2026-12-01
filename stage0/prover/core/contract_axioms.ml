@@ -9,14 +9,14 @@ type open_axiom = {
   mutable is_read_at_calls : bool;
 }
 
-type state = {
+type private_state = {
   mutable axiomatizing : Logic.symbol list;
   mutable open_axioms : open_axiom list;
   axiom_clauses : unit Axiom_clause_table.t;
   needs_can_call : unit Tables.Symbol_table.t;
 }
 
-let axiom_state =
+let private_state =
   Private_state.make_key (fun () ->
       {
         axiomatizing = [];
@@ -25,34 +25,34 @@ let axiom_state =
         needs_can_call = Tables.Symbol_table.create 16;
       })
 
-let read_state query = Query.read_state query axiom_state
+let read_private_state query = Query.read_private_state query private_state
 
-let find_innermost_axiom (frame : State.frame) term =
-  match (read_state frame.query).open_axioms with
+let find_innermost_axiom (state : State.symbolic_state) term =
+  match (read_private_state state.query).open_axioms with
   | axiom :: _
-    when let named = List.filter (fun name -> Logic.mentions [ name ] term) frame.bound in
+    when let named = List.filter (fun name -> Logic.mentions [ name ] term) state.bound in
          named <> [] && List.for_all (fun name -> List.mem name axiom.parameters) named ->
       Some axiom
   | _ -> None
 
-let is_typing_fact (frame : State.frame) term =
-  Option.is_some (find_innermost_axiom frame (Logic.( ==> ) frame.condition term))
+let is_typing_fact (state : State.symbolic_state) term =
+  Option.is_some (find_innermost_axiom state (Logic.( ==> ) state.condition term))
 
-let assume_typed (frame : State.frame) term =
-  let guarded = Logic.( ==> ) frame.condition term in
-  match find_innermost_axiom frame guarded with
+let assume_typed (state : State.symbolic_state) term =
+  let guarded = Logic.( ==> ) state.condition term in
+  match find_innermost_axiom state guarded with
   | Some axiom -> axiom.typing_facts <- guarded :: axiom.typing_facts
-  | None -> Facts.assume frame term
+  | None -> Facts.assume state term
 
-let assume_can_call_fact (frame : State.frame) term =
-  let guarded = Logic.( ==> ) frame.condition term in
-  match find_innermost_axiom frame guarded with
+let assume_can_call_fact (state : State.symbolic_state) term =
+  let guarded = Logic.( ==> ) state.condition term in
+  match find_innermost_axiom state guarded with
   | Some axiom -> axiom.can_call_facts <- guarded :: axiom.can_call_facts
-  | None -> Facts.assume frame term
+  | None -> Facts.assume state term
 
-let assume_ground_facts (frame : State.frame) value list_facts =
-  if not (Logic.mentions frame.bound value) then List.iter (Facts.assume frame) (list_facts ())
-  else Option.iter (fun axiom -> axiom.is_read_at_calls <- true) (find_innermost_axiom frame value)
+let assume_ground_facts (state : State.symbolic_state) value list_facts =
+  if not (Logic.mentions state.bound value) then List.iter (Facts.assume state) (list_facts ())
+  else Option.iter (fun axiom -> axiom.is_read_at_calls <- true) (find_innermost_axiom state value)
 
 type application = {
   symbol : Logic.symbol;
@@ -73,10 +73,10 @@ let declare_function query ~path ~type_arguments ~sorts ~result_type =
   symbol
 
 let run_limiting (query : Query.t) symbols run =
-  let state = read_state query in
-  let axiomatizing = state.axiomatizing in
-  state.axiomatizing <- symbols;
-  Fun.protect ~finally:(fun () -> state.axiomatizing <- axiomatizing) run
+  let private_state = read_private_state query in
+  let axiomatizing = private_state.axiomatizing in
+  private_state.axiomatizing <- symbols;
+  Fun.protect ~finally:(fun () -> private_state.axiomatizing <- axiomatizing) run
 
 let apply_can_call query (application : application) arguments =
   let symbol =
@@ -91,19 +91,19 @@ let apply_can_call query (application : application) arguments =
 let make_numbered_parameters label sorts =
   List.mapi (fun index sort -> (Logic.Symbol.Variable { label; numbers = [ index ] }, sort)) sorts
 
-let apply (frame : State.frame) ~path ~type_arguments ~sorts ~result_type ~arguments
+let apply (state : State.symbolic_state) ~path ~type_arguments ~sorts ~result_type ~arguments
     ~is_on_bound_values =
   let function_symbol = Logic.Symbol.Function { callee = path; type_arguments } in
-  let is_limited = List.mem function_symbol (read_state frame.query).axiomatizing in
+  let is_limited = List.mem function_symbol (read_private_state state.query).axiomatizing in
   let symbol =
     if is_limited then begin
       let limited = Logic.Symbol.Limited { callee = path; type_arguments } in
-      Query.declare frame.query (Logic.Function (limited, sorts, Encoding.sort_of result_type));
-      Query.run_once frame.query (Limited_link function_symbol) (fun () ->
+      Query.declare state.query (Logic.Function (limited, sorts, Encoding.sort_of result_type));
+      Query.run_once state.query (Limited_link function_symbol) (fun () ->
           let parameters = make_numbered_parameters "linked" sorts in
           let inputs = List.map (fun (name, _) -> Logic.Symbol name) parameters in
           let applied = Logic.Apply (function_symbol, inputs) in
-          Query.add_theorem frame.query ~because:(Defines (Logic.Symbol limited))
+          Query.add_theorem state.query ~because:(Defines (Logic.Symbol limited))
             (Logic.forall ~trigger:[ applied ]
                (parameters, Logic.equal applied (Logic.Apply (limited, inputs)))));
       limited
@@ -111,34 +111,34 @@ let apply (frame : State.frame) ~path ~type_arguments ~sorts ~result_type ~argum
     else function_symbol
   in
   let term = Logic.Apply (symbol, arguments) in
-  Facts.assume frame (Encoding.make_in_range result_type term);
+  Facts.assume state (Encoding.make_in_range result_type term);
   if Encoding.find_bounds result_type <> None && is_on_bound_values then
-    Query.run_once frame.query (In_range symbol) (fun () ->
+    Query.run_once state.query (In_range symbol) (fun () ->
         let parameters = make_numbered_parameters "ranged" sorts in
-        Query.add_theorem frame.query ~because:(Proven_by path)
+        Query.add_theorem state.query ~because:(Proven_by path)
           (Logic.forall
              ( parameters,
                Encoding.make_in_range result_type
                  (Logic.Apply (symbol, List.map (fun (name, _) -> Logic.Symbol name) parameters)) )));
   { symbol; sorts; term; is_limited }
 
-let assume_can_call (frame : State.frame) (application : application) ~arguments =
-  if Tables.Symbol_table.mem (read_state frame.query).needs_can_call application.symbol then
-    let can_call = apply_can_call frame.query application arguments in
-    match frame.binders with
-    | [] -> assume_can_call_fact frame can_call
+let assume_can_call (state : State.symbolic_state) (application : application) ~arguments =
+  if Tables.Symbol_table.mem (read_private_state state.query).needs_can_call application.symbol then
+    let can_call = apply_can_call state.query application arguments in
+    match state.binders with
+    | [] -> assume_can_call_fact state can_call
     | _ ->
-        let binder_names = List.map (fun (name, _, _) -> name) frame.binders in
+        let binder_names = List.map (fun (name, _, _) -> name) state.binders in
         let inner_conditions =
-          List.filter (Logic.mentions binder_names) (Logic.list_conjuncts frame.condition)
+          List.filter (Logic.mentions binder_names) (Logic.list_conjuncts state.condition)
         in
-        let outside = State.outside_binders frame in
+        let outside = State.outside_binders state in
         let required_binders =
           List.filter
             (fun (name, _, _) ->
               Logic.mentions [ name ] can_call
               || List.exists (Logic.mentions [ name ]) inner_conditions)
-            (List.rev frame.binders)
+            (List.rev state.binders)
         in
         (match required_binders with
         | [] -> assume_can_call_fact outside can_call
@@ -160,7 +160,7 @@ let assume_can_call (frame : State.frame) (application : application) ~arguments
               && List.for_all (fun (name, _) -> Logic.mentions [ name ] term) variables
             in
             let trigger =
-              if Query.is_defined frame.query application.symbol then renamed_can_call else applied
+              if Query.is_defined state.query application.symbol then renamed_can_call else applied
             in
             if covers trigger then
               assume_can_call_fact outside
@@ -169,7 +169,7 @@ let assume_can_call (frame : State.frame) (application : application) ~arguments
                      Logic.( ==> )
                        (Logic.conjunction (List.map rename inner_conditions))
                        renamed_can_call )));
-        Facts.assume frame can_call
+        Facts.assume state can_call
 
 let make_fresh_parameters (query : Query.t) label sorts =
   let axiom = Query.take_fresh_number query in
@@ -183,7 +183,7 @@ let find_readable_clause (query : Query.t) mark clause inside =
   | _ -> None
   | exception Facts.Unsupported _ -> None
 
-let axiomatize (outer : State.frame) symbol parameters make =
+let axiomatize (outer : State.symbolic_state) symbol parameters make =
   let query = outer.query in
   let mark = Query.mark query in
   let axiom =
@@ -194,14 +194,14 @@ let axiomatize (outer : State.frame) symbol parameters make =
       is_read_at_calls = false;
     }
   in
-  let state = read_state query in
-  let axiomatizing = state.axiomatizing and open_axioms = state.open_axioms in
-  state.axiomatizing <- symbol :: axiomatizing;
-  state.open_axioms <- axiom :: open_axioms;
+  let private_state = read_private_state query in
+  let axiomatizing = private_state.axiomatizing and open_axioms = private_state.open_axioms in
+  private_state.axiomatizing <- symbol :: axiomatizing;
+  private_state.open_axioms <- axiom :: open_axioms;
   Fun.protect
     ~finally:(fun () ->
-      state.axiomatizing <- axiomatizing;
-      state.open_axioms <- open_axioms)
+      private_state.axiomatizing <- axiomatizing;
+      private_state.open_axioms <- open_axioms)
     (fun () ->
       let stated, newest_facts =
         Facts.run_in_axiom_scope outer (List.map fst parameters) (fun outside -> make axiom outside)
@@ -223,24 +223,24 @@ let axiomatize (outer : State.frame) symbol parameters make =
         list_stated_once axiom.typing_facts,
         list_stated_once axiom.can_call_facts ))
 
-let find_smaller_than_entry (frame : State.frame) (callee_clauses : State.clauses) ~group_member
-    ~callee_entry ~inputs ~substitution =
+let find_smaller_than_entry (state : State.symbolic_state) (callee_clauses : State.clauses)
+    ~group_member ~callee_entry ~inputs ~substitution =
   let through_recursion =
     match group_member with
     | None -> Some (Logic.Boolean true)
     | Some member ->
-        Termination.find_induction_premise frame callee_clauses ~callee:member ~callee_entry
+        Termination.find_induction_premise state callee_clauses ~callee:member ~callee_entry
           ~argument_at:(List.nth inputs)
   in
   match
     ( through_recursion,
-      Termination.find_law_induction_premise frame callee_clauses ~substitution ~inputs )
+      Termination.find_law_induction_premise state callee_clauses ~substitution ~inputs )
   with
   | Some through_recursion, Some through_laws -> Some (Logic.( &&& ) through_recursion through_laws)
   | None, _ | _, None -> None
 
-let state_with_trigger (outer : State.frame) (application : application) (contract : State.contract)
-    ~substitution_of ~result_type ~group_member ~is_triggered =
+let state_with_trigger (outer : State.symbolic_state) (application : application)
+    (contract : State.contract) ~substitution_of ~result_type ~group_member ~is_triggered =
   let symbol = application.symbol and sorts = application.sorts in
   let callee_clauses = contract.callee_clauses
   and precondition = Contracts.select_precondition_clauses contract in
@@ -253,7 +253,7 @@ let state_with_trigger (outer : State.frame) (application : application) (contra
       let stated, facts, typing_facts, can_call_facts =
         axiomatize top_level symbol parameters (fun axiom outside ->
             let bind (clauses : State.clauses) =
-              Contracts.make_entry_frame outside clauses ~arguments
+              Contracts.make_entry_state outside clauses ~arguments
                 ~substitution:(substitution_of clauses)
             in
             let valid_arguments =
@@ -325,7 +325,7 @@ let state_with_trigger (outer : State.frame) (application : application) (contra
                 Query.add_theorem outer.query ~because:(Proven_by proven_by)
                   (Logic.forall ~trigger:[ can_call ] (parameters, fact))
               in
-              Tables.Symbol_table.replace (read_state outer.query).needs_can_call symbol ();
+              Tables.Symbol_table.replace (read_private_state outer.query).needs_can_call symbol ();
               state_about_can_call (Logic.( ==> ) typed_arguments can_call);
               ( Logic.( &&& ) can_call smaller,
                 fun consequences ->
@@ -357,7 +357,7 @@ let state_with_trigger (outer : State.frame) (application : application) (contra
                 List.iter
                   (fun ((clause : Mir.formula), _, is_read_at_calls) ->
                     if not is_read_at_calls then
-                      Axiom_clause_table.replace (read_state outer.query).axiom_clauses
+                      Axiom_clause_table.replace (read_private_state outer.query).axiom_clauses
                         (symbol, clauses.callee.key, clauses.callee.definition, clause.origin)
                         ())
                   ensures)
@@ -395,7 +395,7 @@ let state_with_trigger (outer : State.frame) (application : application) (contra
                                    (Logic.conjunction (List.map (fun (_, term, _) -> term) ensures)))
                                readable_clauses)) ))))
 
-let state outer (application : application) (contract : State.contract) ~substitution_of
+let state_contract outer (application : application) (contract : State.contract) ~substitution_of
     ~result_type ~group_member ~is_on_bound_values =
   let add =
     state_with_trigger outer application contract ~substitution_of ~result_type ~group_member
@@ -407,7 +407,7 @@ let state outer (application : application) (contract : State.contract) ~substit
 
 let states (query : Query.t) (application : application) (clauses : State.clauses)
     (clause : Mir.formula) =
-  Axiom_clause_table.mem (read_state query).axiom_clauses
+  Axiom_clause_table.mem (read_private_state query).axiom_clauses
     (application.symbol, clauses.callee.key, clauses.callee.definition, clause.origin)
 
 let has_application_of symbol =

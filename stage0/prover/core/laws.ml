@@ -10,7 +10,7 @@ let list_laws (environment : State.environment) trait =
 let list_law_parameter_types ~substitution (law : Mir.law) =
   List.map (fun (_, type_) -> Types.substitute_erased substitution type_) law.parameters
 
-let bind_law_parameters frame source ~substitution (law : Mir.law) terms =
+let bind_law_parameters state source ~substitution (law : Mir.law) terms =
   let types = list_law_parameter_types ~substitution law in
   let locals, types =
     List.fold_left2
@@ -20,13 +20,13 @@ let bind_law_parameters frame source ~substitution (law : Mir.law) terms =
       (List.combine law.parameters types)
       terms
   in
-  State.make_clause_frame frame source ~locals ~types ~substitution
+  State.make_clause_state state source ~locals ~types ~substitution
 
-let bound_law_parameters (frame : State.frame) symbols types ~below =
+let bound_law_parameters (state : State.symbolic_state) symbols types ~below =
   match below with
   | None -> Some (Logic.Boolean true)
   | Some bound ->
-      let environment = frame.environment in
+      let environment = state.environment in
       let compared =
         List.map2
           (fun symbol ty ->
@@ -37,7 +37,7 @@ let bound_law_parameters (frame : State.frame) symbols types ~below =
             | Whole | Within ->
                 Some
                   (Logic.less
-                     (Models.rank environment frame.query (Types.erase_views ty)
+                     (Models.rank environment state.query (Types.erase_views ty)
                         (Logic.Symbol symbol))
                      bound)
             | Out_of_reach _ -> None
@@ -47,28 +47,28 @@ let bound_law_parameters (frame : State.frame) symbols types ~below =
       if List.mem None compared then None
       else Some (Logic.conjunction (List.filter_map Fun.id compared))
 
-let assuming_law_state = Private_state.make_key (fun () -> ref false)
-let is_assuming_law query = !(Query.read_state query assuming_law_state)
+let assuming_law = Private_state.make_key (fun () -> ref false)
+let is_assuming_law query = !(Query.read_private_state query assuming_law)
 
 let run_assuming_law query run =
-  let flag = Query.read_state query assuming_law_state in
+  let flag = Query.read_private_state query assuming_law in
   let previous = !flag in
   flag := true;
   Fun.protect ~finally:(fun () -> flag := previous) run
 
-let make_law_fact ?below (frame : State.frame) source ~substitution (law : Mir.law) =
+let make_law_fact ?below (state : State.symbolic_state) source ~substitution (law : Mir.law) =
   let types = list_law_parameter_types ~substitution law in
   if List.exists (fun ty -> Types.is_error ty) types then None
   else begin
-    let number = Query.take_fresh_number frame.query in
+    let number = Query.take_fresh_number state.query in
     let symbols =
       List.mapi
         (fun index _ -> Logic.Symbol.Variable { label = "law"; numbers = [ number; index ] })
         types
     in
-    run_assuming_law frame.query (fun () ->
+    run_assuming_law state.query (fun () ->
         fst
-          (Facts.run_in_axiom_scope frame symbols (fun outside ->
+          (Facts.run_in_axiom_scope state symbols (fun outside ->
                let inside =
                  bind_law_parameters outside source ~substitution law
                    (List.map (fun symbol -> Logic.Symbol symbol) symbols)
@@ -119,18 +119,18 @@ let list_group_functions (environment : State.environment) fact =
          | _ -> false)
        (list_applied_functions fact))
 
-let make_law_facts ?below (frame : State.frame) source ~substitution law =
+let make_law_facts ?below (state : State.symbolic_state) source ~substitution law =
   match
-    Contract_axioms.run_limiting frame.query [] (fun () ->
-        make_law_fact ?below frame source ~substitution law)
+    Contract_axioms.run_limiting state.query [] (fun () ->
+        make_law_fact ?below state source ~substitution law)
   with
   | Some fact_ when Option.is_some below -> (
-      match list_group_functions frame.environment fact_ with
+      match list_group_functions state.environment fact_ with
       | [] -> [ fact_ ]
       | functions ->
           Option.to_list
-            (Contract_axioms.run_limiting frame.query functions (fun () ->
-                 make_law_fact ?below frame source ~substitution law)))
+            (Contract_axioms.run_limiting state.query functions (fun () ->
+                 make_law_fact ?below state source ~substitution law)))
   | Some fact_ -> [ fact_ ]
   | None -> []
 
@@ -162,9 +162,9 @@ let is_relevant_law trait ~method_name (law : Mir.law) =
 
 type law_assumption = Unbounded | Smaller_values of Logic.term | Unavailable
 
-let classify_law_assumption (frame : State.frame) (required : Types.trait_reference) (ty : Types.ty)
-    =
-  let environment = frame.environment in
+let classify_law_assumption (state : State.symbolic_state) (required : Types.trait_reference)
+    (ty : Types.ty) =
+  let environment = state.environment in
   let impls, assumptions =
     Call_edges.list_impls_of_bounds environment.lookups.interface [ (ty, required) ]
   in
@@ -174,7 +174,7 @@ let classify_law_assumption (frame : State.frame) (required : Types.trait_refere
       || List.exists (Cycles.is_in_proof_cycle environment) impls)
   then Unbounded
   else
-    match Termination.read_induction_bound frame with
+    match Termination.read_induction_bound state with
     | Some bound
       when not
              (Termination.makes_inductive_values environment ~generics:[]
@@ -182,21 +182,22 @@ let classify_law_assumption (frame : State.frame) (required : Types.trait_refere
         Smaller_values bound
     | Some _ | None -> Unavailable
 
-let can_assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Types.ty) =
-  list_laws frame.environment trait.trait <> []
-  && classify_law_assumption frame trait ty <> Unavailable
+let can_assume_laws (state : State.symbolic_state) (trait : Types.trait_reference) (ty : Types.ty) =
+  list_laws state.environment trait.trait <> []
+  && classify_law_assumption state trait ty <> Unavailable
 
-let assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Types.ty) ~method_name =
-  let environment = frame.environment in
+let assume_laws (state : State.symbolic_state) (trait : Types.trait_reference) (ty : Types.ty)
+    ~method_name =
+  let environment = state.environment in
   List.iter
     (fun (required : Types.trait_reference) ->
       let impl = Option.map fst (Encoding.find_impl environment required ty) in
-      let assumption = classify_law_assumption frame required ty in
+      let assumption = classify_law_assumption state required ty in
       let is_direct = Path.equal required.trait trait.trait in
       let assume_law (source, (law : Mir.law)) =
         if (not is_direct) || is_relevant_law required.trait ~method_name law then
           let assume key ?below () =
-            Facts.run_once_at_top_level frame key @@ fun top_level ->
+            Facts.run_once_at_top_level state key @@ fun top_level ->
             let substitution = Contracts.make_trait_substitution environment.lookups required ty in
             match make_law_facts ?below top_level source ~substitution law with
             | [] -> ()

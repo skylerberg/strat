@@ -47,7 +47,7 @@ let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
 
 let start_proof ?blocked_holders ?proven_laws (lookups : Lookups.t) (source : State.source) ~current
     =
-  State.make_empty_frame
+  State.make_empty_state
     (make_environment lookups ?blocked_holders ?proven_laws ~home:source.key ~current
        ~terminates:false ~measures:[] ~inherits_precondition:false)
     (Query.create ()) source
@@ -67,24 +67,24 @@ let rec run_blocking ?blocked_holders translate =
   with Counters.Blocks_credited_potential blocked_holders ->
     run_blocking ~blocked_holders translate
 
-let bind_parameters (empty : State.frame) (parameters : Mir.parameter list) =
+let bind_parameters (empty : State.symbolic_state) (parameters : Mir.parameter list) =
   let bound =
     List.fold_left
-      (fun frame (parameter : Mir.parameter) ->
-        let ty = Encoding.substitute_type frame parameter.type_ in
+      (fun state (parameter : Mir.parameter) ->
+        let ty = Encoding.substitute_type state parameter.type_ in
         let prefix =
           match parameter.local with
           | Self -> "self"
           | _ -> "parameter." ^ Facts.read_parameter_name parameter
         in
-        let term = Encoding.arrive frame prefix ty in
-        Validity.assume_valid frame ty term;
-        State.bind frame (Core_local parameter.local) ty term)
+        let term = Encoding.arrive state prefix ty in
+        Validity.assume_valid state ty term;
+        State.bind state (Core_local parameter.local) ty term)
       empty parameters
   in
   State.snapshot_entry bound
 
-let read_parameter (parameter : Mir.parameter) (at : State.frame) =
+let read_parameter (parameter : Mir.parameter) (at : State.symbolic_state) =
   match Locals.find_opt (Core_local parameter.local) at.locals with
   | Some term -> term
   | None ->
@@ -92,14 +92,14 @@ let read_parameter (parameter : Mir.parameter) (at : State.frame) =
         (Facts.read_parameter_name parameter)
         (Names.show_key at.source.key)
 
-let list_parameter_values (parameters : Mir.parameter list) (at : State.frame) =
+let list_parameter_values (parameters : Mir.parameter list) (at : State.symbolic_state) =
   List.map (fun parameter -> read_parameter parameter at) parameters
 
-let bind_parameter_values (entry : State.frame) (clauses : State.clauses) ~substitution ~list_values
-    ?result (at : State.frame) =
+let bind_parameter_values (entry : State.symbolic_state) (clauses : State.clauses) ~substitution
+    ~list_values ?result (at : State.symbolic_state) =
   let number terms = List.mapi (fun position term -> (position, term)) terms in
   let inside =
-    Contracts.make_exit_frame at clauses
+    Contracts.make_exit_state at clauses
       ~entries:(number (list_values entry))
       ~exits:(number (list_values at))
       ~result:(Option.value result ~default:at.result)
@@ -107,17 +107,18 @@ let bind_parameter_values (entry : State.frame) (clauses : State.clauses) ~subst
   in
   Option.fold ~none:inside ~some:(State.with_final_result inside) at.final_result
 
-let assume_precondition (start : State.frame) (source : State.source) ~(own : State.clauses)
-    ~(inherited : (State.clauses * State.frame) option) ~trait_requires =
+let assume_precondition (start : State.symbolic_state) (source : State.source)
+    ~(own : State.clauses) ~(inherited : (State.clauses * State.symbolic_state) option)
+    ~trait_requires =
   let declared_requires = Facts.list_clauses own.requires in
   let assume_own () =
     List.fold_left
-      (fun frame (requirement : Mir.formula) ->
-        let frame, term =
-          Validity.read_specification ~holds_when:requirement.holds_when frame requirement
+      (fun state (requirement : Mir.formula) ->
+        let state, term =
+          Validity.read_specification ~holds_when:requirement.holds_when state requirement
         in
-        Facts.assume frame term;
-        frame)
+        Facts.assume state term;
+        state)
       start declared_requires
   in
   match (inherited, declared_requires) with
@@ -127,15 +128,15 @@ let assume_precondition (start : State.frame) (source : State.source) ~(own : St
   | Some (trait_clauses, inside), restated :: _ when start.environment.inherits_precondition ->
       ignore
         (List.fold_left
-           (fun frame (requirement : Mir.formula) ->
-             let frame, term =
-               Validity.read_specification ~holds_when:requirement.holds_when frame requirement
+           (fun state (requirement : Mir.formula) ->
+             let state, term =
+               Validity.read_specification ~holds_when:requirement.holds_when state requirement
              in
-             Obligations.oblige ~holds_when:requirement.holds_when frame
-               (Facts.locate frame requirement.origin)
+             Obligations.oblige ~holds_when:requirement.holds_when state
+               (Facts.locate state requirement.origin)
                (Impl_precondition { clause = Facts.quote source requirement.origin })
                term;
-             frame)
+             state)
            (State.restrict start trait_requires)
            declared_requires);
       let assumed = assume_own () in
@@ -161,8 +162,9 @@ let list_conditions ?(substitution = Types.no_substitution) capability
       else [])
     conditional_uses
 
-let check_capability_conditions_against_the_trait (start : State.frame) (source : State.source)
-    ~(own : State.clauses) ~(inherited : (State.clauses * State.frame) option) ~trait_requires =
+let check_capability_conditions_against_the_trait (start : State.symbolic_state)
+    (source : State.source) ~(own : State.clauses)
+    ~(inherited : (State.clauses * State.symbolic_state) option) ~trait_requires =
   match inherited with
   | Some (clauses, inside) ->
       List.iter
@@ -179,24 +181,24 @@ let check_capability_conditions_against_the_trait (start : State.frame) (source 
               in
               ignore
                 (List.fold_left
-                   (fun frame (requirement : Mir.requirement) ->
-                     let frame, term = Validity.read_specification frame requirement.clause in
-                     Obligations.oblige frame
-                       (Facts.locate frame requirement.clause.origin)
+                   (fun state (requirement : Mir.requirement) ->
+                     let state, term = Validity.read_specification state requirement.clause in
+                     Obligations.oblige state
+                       (Facts.locate state requirement.clause.origin)
                        (Impl_capability_condition
                           {
                             capability = conditional.capability;
                             clause = Facts.quote source requirement.clause.origin;
                           })
                        term;
-                     frame)
+                     state)
                    (State.restrict (State.restrict start trait_requires) trait_condition)
                    conditional.unless))
         own.conditional_uses
   | None -> ()
 
-let bind_inherited_callbacks (start : State.frame) ~parameters ~(own : State.clauses)
-    ~(inherited : (State.clauses * State.frame) option) =
+let bind_inherited_callbacks (start : State.symbolic_state) ~parameters ~(own : State.clauses)
+    ~(inherited : (State.clauses * State.symbolic_state) option) =
   match inherited with
   | Some (clauses, inside) when start.environment.inherits_precondition ->
       Callbacks.bind_own start
@@ -211,8 +213,8 @@ let bind_inherited_callbacks (start : State.frame) ~parameters ~(own : State.cla
            clauses.callbacks)
   | Some _ | None -> start
 
-let check_callback_contracts_against_the_trait (start : State.frame) ~parameters
-    ~(own : State.clauses) ~(inherited : (State.clauses * State.frame) option) =
+let check_callback_contracts_against_the_trait (start : State.symbolic_state) ~parameters
+    ~(own : State.clauses) ~(inherited : (State.clauses * State.symbolic_state) option) =
   match inherited with
   | Some (clauses, inside) when start.environment.inherits_precondition ->
       List.iter
@@ -238,11 +240,11 @@ let check_callback_contracts_against_the_trait (start : State.frame) ~parameters
 type case = {
   clauses : State.clauses;
   costs : Cost_promises.promise list;
-  bind_values : ?result:Logic.term option -> State.frame -> State.frame;
+  bind_values : ?result:Logic.term option -> State.symbolic_state -> State.symbolic_state;
 }
 
 type entered_function = {
-  start : State.frame;
+  start : State.symbolic_state;
   cases : case list;
   code : Mir.t;
   parameters : Mir.parameter list;
@@ -362,7 +364,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
   let output = match signature with Some { output = Returns ty; _ } -> Some ty | _ -> None in
   let start =
     bind_parameters
-      (State.make_empty_frame ~substitution ~is_ghost:is_specification_only ~available environment
+      (State.make_empty_state ~substitution ~is_ghost:is_specification_only ~available environment
          query source)
       parameters
   in
@@ -440,7 +442,7 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
         bind_parameter_values entry clauses ~substitution ~list_values:(fun at ->
             pair_up clauses (list_parameter_values parameters at))
     | None -> (
-        fun ?result (at : State.frame) ->
+        fun ?result (at : State.symbolic_state) ->
           match result with Some result -> State.with_result at result | None -> at)
   in
   let inherited =
@@ -486,10 +488,10 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
     match ruled_out with
     | Some capability ->
         List.fold_left
-          (fun frame (requirement : Mir.requirement) ->
-            let frame, term = Validity.read_specification frame requirement.clause in
-            Facts.assume frame term;
-            frame)
+          (fun state (requirement : Mir.requirement) ->
+            let state, term = Validity.read_specification state requirement.clause in
+            Facts.assume state term;
+            state)
           start
           (list_conditions ~substitution capability own.conditional_uses)
     | None -> start
@@ -501,10 +503,10 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
     environment.measures;
   { start; cases; code = mir; parameters; output }
 
-let check_ensures entered (frame : State.frame) location ~is_checked ~moment =
+let check_ensures entered (state : State.symbolic_state) location ~is_checked ~moment =
   List.iter
     (fun case ->
-      let inside = case.bind_values frame in
+      let inside = case.bind_values state in
       List.iter
         (fun (ensured : Mir.formula) ->
           if is_checked ensured then
@@ -513,7 +515,7 @@ let check_ensures entered (frame : State.frame) location ~is_checked ~moment =
             in
             Obligations.oblige ~holds_when:ensured.holds_when
               ~cited:(case.clauses.callee.key, ensured.origin)
-              frame location
+              state location
               (Postcondition
                  {
                    clause = Facts.quote case.clauses.callee ensured.origin;
@@ -527,49 +529,49 @@ let check_ensures entered (frame : State.frame) location ~is_checked ~moment =
         case.clauses.ensures)
     entered.cases
 
-let check_lent_part entered ({ lent_frame; lent_origin } : State.lent_part) =
-  check_ensures entered lent_frame
-    (Facts.locate lent_frame lent_origin)
+let check_lent_part entered ({ lent_state; lent_origin } : State.lent_part) =
+  check_ensures entered lent_state
+    (Facts.locate lent_state lent_origin)
     ~is_checked:Lending.holds_where_lent ~moment:Where_lent
 
 let bind_returned entered (exit_ : State.function_exit) : State.function_exit =
   if Option.is_some entered.start.lent_part_type then exit_
-  else { exit_ with frame = State.with_result exit_.frame exit_.returned }
+  else { exit_ with state = State.with_result exit_.state exit_.returned }
 
-let check_returned_values entered ({ frame; returned; return_origin } : State.function_exit) =
-  let exit_location = Facts.locate frame return_origin in
+let check_returned_values entered ({ state; returned; return_origin } : State.function_exit) =
+  let exit_location = Facts.locate state return_origin in
   (match (returned, entered.output) with
   | Some term, Some output ->
-      Validity.check_valid frame exit_location output term ~deep:true ~moment:Returned_value
+      Validity.check_valid state exit_location output term ~deep:true ~moment:Returned_value
   | _ -> ());
   List.iter
     (fun (parameter : Mir.parameter) ->
       if parameter.mode = Language.Mode.Mut then
-        match Encoding.find_root frame (Core_local parameter.local) with
+        match Encoding.find_root state (Core_local parameter.local) with
         | Some (ty, term) ->
             let moment : Catalog.Prover.invariant_moment =
               match parameter.local with
               | Self -> Self_at_return
               | _ -> Mut_parameter_at_return (Facts.read_parameter_name parameter)
             in
-            Validity.check_valid frame exit_location ty term ~deep:true ~moment
+            Validity.check_valid state exit_location ty term ~deep:true ~moment
         | None -> ())
     entered.parameters
 
-let check_return entered ({ frame; returned; return_origin } : State.function_exit) =
+let check_return entered ({ state; returned; return_origin } : State.function_exit) =
   let lends = Option.is_some entered.start.lent_part_type in
-  let exit_location = Facts.locate frame return_origin in
-  check_ensures entered frame exit_location
+  let exit_location = Facts.locate state return_origin in
+  check_ensures entered state exit_location
     ~is_checked:(fun clause -> not (lends && Lending.holds_where_lent clause))
     ~moment:(if lends then At_lend_end else At_return);
   List.iter
     (fun case ->
-      let inside = case.bind_values ~result:returned frame in
+      let inside = case.bind_values ~result:returned state in
       List.iter
         (fun (promise : Cost_promises.promise) ->
           Cost_promises.check_promise
             ~cited:(promise.written_in.key, promise.clause.origin)
-            frame promise ~at:(State.at_entry inside) ~location:exit_location)
+            state promise ~at:(State.at_entry inside) ~location:exit_location)
         case.costs)
     entered.cases
 
@@ -637,7 +639,7 @@ let translate_function ?(substitution = Types.no_substitution) (lookups : Lookup
   in
   merge_outcomes outcomes
 
-let prove_law (start : State.frame) ~substitution ~trait ~for_type ~proofs ~at
+let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~proofs ~at
     ((law_source : State.source), (law : Mir.law)) =
   let lookups = start.environment.lookups in
   let types = Laws.list_law_parameter_types ~substitution law in
@@ -670,7 +672,7 @@ let prove_law (start : State.frame) ~substitution ~trait ~for_type ~proofs ~at
       law.requires;
     let start =
       List.fold_left
-        (fun (start : State.frame) ((proof_source : State.source), renaming) ->
+        (fun (start : State.symbolic_state) ((proof_source : State.source), renaming) ->
           let proof =
             match Mir.find_code (lookups.mir.read_body_part proof_source.key) with
             | Some proof -> proof
@@ -697,7 +699,7 @@ let prove_law (start : State.frame) ~substitution ~trait ~for_type ~proofs ~at
           State.restrict start
             (Logic.not_
                (Values.run_ghost_code
-                  (State.make_clause_frame start proof_source ~locals ~types ~substitution:renaming)
+                  (State.make_clause_state start proof_source ~locals ~types ~substitution:renaming)
                   proof)))
         start
         (List.filter_map (fun (name, proof) -> if name = law.name then Some proof else None) proofs)
@@ -736,18 +738,18 @@ let is_generic_owner (lookups : Lookups.t) (owner : Path.t) =
       | Some signature -> signature.generics <> [] || signature.capability_parameters <> []
       | None -> true)
 
-let prove_defaults (frame : State.frame) owner =
-  let lookups = frame.environment.lookups in
+let prove_defaults (state : State.symbolic_state) owner =
+  let lookups = state.environment.lookups in
   let is_generic = is_generic_owner lookups owner in
   List.filter_map
     (fun (default : Mir.code Mir.default) ->
       let path = Path.Default { owner; variant = default.variant; name = default.name } in
       ignore
-        (Lambdas.run_code frame default.value.tree
+        (Lambdas.run_code state default.value.tree
            ~type_:
-             (Encoding.substitute_type frame
+             (Encoding.substitute_type state
                 (Interface.Definition.read_constant_type lookups.interface path)));
-      if (not is_generic) && Cycles.is_evaluated_constant frame.environment path default.value.tree
+      if (not is_generic) && Cycles.is_evaluated_constant state.environment path default.value.tree
       then Some path
       else None)
     (match Mir.read_defaults lookups.mir owner with
@@ -803,10 +805,10 @@ let translate_constant (lookups : Lookups.t) (source : State.source) ~path =
   let start = start_proof lookups source ~current:path in
   match Mir.read_initializer lookups.mir path with
   | Some { form = code; _ } ->
-      let frame = start in
-      Cycles.reject_constant_cycle frame ~is_constant:true code;
+      let state = start in
+      Cycles.reject_constant_cycle state ~is_constant:true code;
       ignore
-        (Lambdas.run_code frame code
+        (Lambdas.run_code state code
            ~type_:(Interface.Definition.read_constant_type start.environment.lookups.interface path));
       {
         (make_outcome start.query) with

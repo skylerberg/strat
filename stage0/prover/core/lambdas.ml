@@ -5,23 +5,23 @@ type execution = {
   end_ : Query.mark;
   premises : Logic.term list;
   shown : Logic.term list;
-  ended : (State.frame * Logic.term option) list;
+  ended : (State.symbolic_state * Logic.term option) list;
 }
 
-type generalization = Application | Relation of (State.frame -> (int * Logic.term) list)
+type generalization = Application | Relation of (State.symbolic_state -> (int * Logic.term) list)
 
 let symbol_of = function Logic.Symbol name | Logic.Apply (name, _) -> Some name | _ -> None
 
-let make_lifting (frame : State.frame) (execution : execution) parameters =
-  let declared_here = Query.list_declarations_since frame.query execution.start in
-  let created_in_body = Query.is_made_between frame.query execution.start execution.end_ in
+let make_lifting (state : State.symbolic_state) (execution : execution) parameters =
+  let declared_here = Query.list_declarations_since state.query execution.start in
+  let created_in_body = Query.is_made_between state.query execution.start execution.end_ in
   let is_fresh_in_body name =
     match created_in_body name with
     | Some is_fresh -> is_fresh
     | None -> (
         match name with
         | Logic.Symbol.Lambda { definition; _ } ->
-            Query.mentions_fresh_since frame.query execution.start definition
+            Query.mentions_fresh_since state.query execution.start definition
         | _ -> false)
   in
   let variables = List.map (fun (name, _) -> Logic.Symbol name) parameters in
@@ -39,14 +39,14 @@ let make_lifting (frame : State.frame) (execution : execution) parameters =
       | Logic.Constant (name, sort)
         when (not (Tables.Symbol_table.mem replaced name)) && is_fresh_in_body name ->
           let lifted = Logic.Symbol.Lifted name in
-          Query.declare frame.query (Logic.Function (lifted, List.map snd parameters, sort));
+          Query.declare state.query (Logic.Function (lifted, List.map snd parameters, sort));
           Tables.Symbol_table.replace replaced name (Logic.Apply (lifted, variables))
       | Logic.Function (name, inputs, sort)
-        when frame.binders <> []
+        when state.binders <> []
              && (not (Tables.Symbol_table.mem replaced name))
              && is_fresh_in_body name ->
           let lifted = Logic.Symbol.Lifted name in
-          Query.declare frame.query
+          Query.declare state.query
             (Logic.Function (lifted, inputs @ List.map snd parameters, sort));
           Tables.Symbol_table.replace lifted_functions name lifted
       | _ -> ())
@@ -63,25 +63,25 @@ let make_lifting (frame : State.frame) (execution : execution) parameters =
             | None -> term))
     | term -> term)
 
-let add_quantified_theorem (frame : State.frame) ~capture_free ~because stated =
-  if frame.bound = [] || capture_free then Query.add_theorem frame.query ~because stated
+let add_quantified_theorem (state : State.symbolic_state) ~capture_free ~because stated =
+  if state.bound = [] || capture_free then Query.add_theorem state.query ~because stated
   else
-    match Facts.close_over_binders frame stated with
-    | Some closed -> Query.add_theorem frame.query ~because closed
+    match Facts.close_over_binders state stated with
+    | Some closed -> Query.add_theorem state.query ~because closed
     | None -> ()
 
-let generalize_lambda (frame : State.frame) ~capture_free (function_type : Types.function_type) term
-    (execution : execution) generalization =
+let generalize_lambda (state : State.symbolic_state) ~capture_free
+    (function_type : Types.function_type) term (execution : execution) generalization =
   let ({ inputs; changed; returned; entries; exits; result } : Callbacks.relation_variables) =
     Callbacks.make_relation_variables function_type ~label:"lambda"
-      ~numbers:[ Query.take_fresh_number frame.query ]
+      ~numbers:[ Query.take_fresh_number state.query ]
   in
   let parameters =
     match generalization with
     | Application -> inputs
     | Relation _ -> inputs @ List.map snd changed @ returned
   in
-  let lift = make_lifting frame execution parameters in
+  let lift = make_lifting state execution parameters in
   let premise = lift (Logic.conjunction execution.premises) in
   let trigger, wrap, exited =
     match generalization with
@@ -89,7 +89,7 @@ let generalize_lambda (frame : State.frame) ~capture_free (function_type : Types
         let applied = Callbacks.apply_function function_type term entries in
         let exited =
           List.filter_map
-            (fun ((exit_ : State.frame), value) ->
+            (fun ((exit_ : State.symbolic_state), value) ->
               Option.map
                 (fun value ->
                   Logic.( ==> ) (lift exit_.condition) (Logic.equal applied (lift value)))
@@ -101,7 +101,7 @@ let generalize_lambda (frame : State.frame) ~capture_free (function_type : Types
         let holds = Callbacks.make_callback_ensures function_type term ~entries ~exits ~result in
         let exited =
           List.map
-            (fun ((exit_ : State.frame), value) ->
+            (fun ((exit_ : State.symbolic_state), value) ->
               let finals = read_exits exit_ in
               let changed_values =
                 List.filter_map
@@ -121,7 +121,9 @@ let generalize_lambda (frame : State.frame) ~capture_free (function_type : Types
             execution.ended
           @ [
               Logic.disjunction
-                (List.map (fun ((exit_ : State.frame), _) -> lift exit_.condition) execution.ended);
+                (List.map
+                   (fun ((exit_ : State.symbolic_state), _) -> lift exit_.condition)
+                   execution.ended);
             ]
         in
         ( Some [ holds ],
@@ -130,11 +132,11 @@ let generalize_lambda (frame : State.frame) ~capture_free (function_type : Types
   in
   List.iter
     (fun statement ->
-      add_quantified_theorem frame ~capture_free ~because:Generalizes_an_execution
+      add_quantified_theorem state ~capture_free ~because:Generalizes_an_execution
         (Logic.forall ?trigger (parameters, wrap statement)))
     (List.map lift execution.shown @ exited)
 
-let bind_parameters (frame : State.frame) (code : Mir.body) terms =
+let bind_parameters (state : State.symbolic_state) (code : Mir.body) terms =
   List.fold_left2
     (fun inside parameter term ->
       let info = code.locals.(parameter) in
@@ -142,30 +144,30 @@ let bind_parameters (frame : State.frame) (code : Mir.body) terms =
         (Locals.make_key code.locals parameter)
         (Encoding.substitute_type inside info.type_)
         term)
-    frame code.parameters terms
+    state code.parameters terms
 
-let run_lambda_body ?(enter = Fun.id) ?is_ghost (frame : State.frame) ~(lambdas : Mir.body array)
-    (body : Mir.body) ~type_ =
+let run_lambda_body ?(enter = Fun.id) ?is_ghost (state : State.symbolic_state)
+    ~(lambdas : Mir.body array) (body : Mir.body) ~type_ =
   let inside =
     enter
-      (State.enter_body ~remove_temporaries:true ?is_ghost ~available:Types.no_capabilities frame)
+      (State.enter_body ~remove_temporaries:true ?is_ghost ~available:Types.no_capabilities state)
   in
   let exits =
-    Facts.run_in_source frame (fun () -> frame.environment.run_body inside ~lambdas body)
+    Facts.run_in_source state (fun () -> state.environment.run_body inside ~lambdas body)
   in
   match
     Kernel.join ~value_type:type_
       (List.rev_map
-         (fun (exit_ : State.function_exit) -> (exit_.frame, exit_.returned))
+         (fun (exit_ : State.function_exit) -> (exit_.state, exit_.returned))
          exits.returns)
   with
-  | Some (returned, Some term) -> Some (State.copy_costs ~from:returned frame, term)
+  | Some (returned, Some term) -> Some (State.copy_costs ~from:returned state, term)
   | Some (_, None) | None -> None
 
-let run_code (frame : State.frame) (code : Mir.t) ~type_ =
-  match run_lambda_body frame ~lambdas:code.lambdas code.body ~type_ with
+let run_code (state : State.symbolic_state) (code : Mir.t) ~type_ =
+  match run_lambda_body state ~lambdas:code.lambdas code.body ~type_ with
   | Some returned -> returned
-  | None -> (frame, Encoding.arrive frame "unfinished" type_)
+  | None -> (state, Encoding.arrive state "unfinished" type_)
 
 let list_captured_locals (written : State.lambda_code) =
   List.filter_map
@@ -199,21 +201,21 @@ let canonicalize_definition parameter_renaming term =
   in
   walk parameter_renaming term
 
-let compute_range_clause (frame : State.frame) (function_type : Types.function_type) ~stated
-    ~bound_names ~entries value_type =
-  let value_type = Encoding.substitute_type frame value_type in
+let compute_range_clause (state : State.symbolic_state) (function_type : Types.function_type)
+    ~stated ~bound_names ~entries value_type =
+  let value_type = Encoding.substitute_type state value_type in
   if Types.list_value_ranges value_type = [] then Ok None
   else
-    let inner = State.without_obligations (State.with_bound frame bound_names) in
+    let inner = State.without_obligations (State.with_bound state bound_names) in
     let inner_stated =
       Option.map
-        (fun (source, (inside : State.frame), callback) ->
+        (fun (source, (inside : State.symbolic_state), callback) ->
           (source, State.with_bound inside bound_names, callback))
         stated
     in
-    let mark = Query.mark frame.query in
+    let mark = Query.mark state.query in
     let (are_valid, required), _ =
-      Query.run_in_scope frame.query bound_names (fun () ->
+      Query.run_in_scope state.query bound_names (fun () ->
           ( Logic.conjunction
               (List.map2
                  (fun (_, input) entry ->
@@ -224,21 +226,21 @@ let compute_range_clause (frame : State.frame) (function_type : Types.function_t
             Logic.conjunction (List.map snd (Callbacks.read_requires inner_stated entries)) ))
     in
     let domain = Logic.( &&& ) are_valid required in
-    if Query.mentions_fresh_since frame.query mark domain then Error ()
+    if Query.mentions_fresh_since state.query mark domain then Error ()
     else Ok (Some (value_type, domain))
 
-let find_lambda_definition (frame : State.frame) (function_type : Types.function_type)
+let find_lambda_definition (state : State.symbolic_state) (function_type : Types.function_type)
     (written : State.lambda_code) ~stated =
   if not written.code.is_functional then None
   else
     let bound =
       Callbacks.make_input_variables function_type ~label:"parameter"
-        ~numbers:[ List.length frame.bound ]
+        ~numbers:[ List.length state.bound ]
     in
     let bound_names = List.map fst bound in
     let entries = List.map (fun (name, _) -> Logic.Symbol name) bound in
-    let explored, supposed = Facts.suppose frame "explored" in
-    let mark = Query.mark frame.query in
+    let explored, supposed = Facts.suppose state "explored" in
+    let mark = Query.mark state.query in
     let evaluated =
       try
         run_lambda_body
@@ -246,22 +248,22 @@ let find_lambda_definition (frame : State.frame) (function_type : Types.function
           (State.without_obligations
              (State.with_bound (State.with_result (State.stop_counting supposed) None) bound_names))
           ~lambdas:written.lambdas written.code
-          ~type_:(Encoding.substitute_type frame function_type.output)
+          ~type_:(Encoding.substitute_type state function_type.output)
       with Facts.Unsupported _ -> None
     in
-    let quantified = List.map (fun (name, _, _) -> name) frame.binders in
+    let quantified = List.map (fun (name, _, _) -> name) state.binders in
     let enclosing_parameters =
-      List.filter (fun name -> not (List.mem name quantified)) frame.bound
+      List.filter (fun name -> not (List.mem name quantified)) state.bound
     in
     match evaluated with
     | Some (_, defined)
-      when (not (Query.mentions_fresh_since frame.query mark defined))
+      when (not (Query.mentions_fresh_since state.query mark defined))
            && not (Logic.mentions enclosing_parameters defined) -> (
         let defined = Logic.replace ~from:explored ~into:(Logic.Boolean true) defined in
         let range_clause =
           match written.code.value_type with
           | Some value_type ->
-              compute_range_clause frame function_type ~stated ~bound_names ~entries value_type
+              compute_range_clause state function_type ~stated ~bound_names ~entries value_type
           | None -> Ok None
         in
         match range_clause with
@@ -284,11 +286,11 @@ let find_lambda_definition (frame : State.frame) (function_type : Types.function
             let mentions_binder (name, _, _) = Logic.mentions [ name ] defined_by_position in
             let term =
               Facts.declare_value_symbol
-                (State.filter_binders frame mentions_binder)
+                (State.filter_binders state mentions_binder)
                 symbol
                 (Encoding.sort_of (Types.Function function_type))
             in
-            Facts.add_theorem frame ~because:(Defines term)
+            Facts.add_theorem state ~because:(Defines term)
               (Logic.forall
                  ( named_by_position,
                    Logic.equal
@@ -298,17 +300,17 @@ let find_lambda_definition (frame : State.frame) (function_type : Types.function
             Option.iter
               (fun (value_type, domain) ->
                 let application = Callbacks.apply_function function_type term entries in
-                Facts.assume frame
+                Facts.assume state
                   (Logic.forall
                      (bound, Logic.( ==> ) domain (Encoding.make_in_range value_type application))))
               range_clause;
             Some term)
     | Some _ | None -> None
 
-let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocation.site)
+let read_lambda ?(capture_free = false) (state : State.symbolic_state) ~(site : Invocation.site)
     (written : State.lambda_code) ~stated =
-  let location = Facts.locate frame site.origin in
-  let ty = Encoding.substitute_type frame site.type_ in
+  let location = Facts.locate state site.origin in
+  let ty = Encoding.substitute_type state site.type_ in
   let function_type =
     match ty with
     | Types.Function function_type -> function_type
@@ -318,32 +320,32 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
     Facts.raise_bug "a lambda whose parameters do not match %s" (Types.show ty);
   let may_abort =
     Call_edges.body_may_abort
-      { interface = frame.environment.lookups.interface; mir = frame.environment.lookups.mir }
-      frame.substitution ~lambdas:written.lambdas written.code
-      ~may_abort:frame.environment.lookups.may_abort
+      { interface = state.environment.lookups.interface; mir = state.environment.lookups.mir }
+      state.substitution ~lambdas:written.lambdas written.code
+      ~may_abort:state.environment.lookups.may_abort
   in
-  if frame.makes_obligations && Types.states_no_allocation function_type.costs && may_abort then
-    Obligations.oblige frame location (May_not_return_under_no_allocation This_lambda)
+  if state.makes_obligations && Types.states_no_allocation function_type.costs && may_abort then
+    Obligations.oblige state location (May_not_return_under_no_allocation This_lambda)
       (Logic.Boolean false);
   let states_application = Callbacks.is_in_the_logic function_type && not may_abort in
   let link_logic_value term =
     Option.iter
-      (add_quantified_theorem frame ~capture_free ~because:Lemma)
+      (add_quantified_theorem state ~capture_free ~because:Lemma)
       (Callbacks.find_logic_link function_type term)
   in
   let fast_definition =
-    if (not frame.makes_obligations) && frame.spent = [] && states_application then
-      find_lambda_definition frame function_type written ~stated
+    if (not state.makes_obligations) && state.spent = [] && states_application then
+      find_lambda_definition state function_type written ~stated
     else None
   in
   match fast_definition with
   | Some term ->
       link_logic_value term;
-      (frame, term)
+      (state, term)
   | None ->
-      let called, supposed = Facts.suppose frame "called" in
+      let called, supposed = Facts.suppose state "called" in
       let inside = State.with_result supposed None in
-      let start = Query.mark frame.query in
+      let start = Query.mark state.query in
       let arguments = Callbacks.declare_arguments inside function_type.inputs in
       List.iter
         (fun (_, required) -> Facts.assume inside required)
@@ -355,23 +357,23 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
              (fun index (parameter, ((mode : Language.Mode.t), input)) ->
                match (mode, written.code.locals.(parameter).kind) with
                | Mut, Source { local; _ } ->
-                   Some (index, local, Encoding.substitute_type frame input)
+                   Some (index, local, Encoding.substitute_type state input)
                | _ -> None)
              (List.combine written.code.parameters function_type.inputs))
       in
-      let read_exits (exit_ : State.frame) =
+      let read_exits (exit_ : State.symbolic_state) =
         List.filter_map
           (fun (index, local, _) ->
             Option.map (fun term -> (index, term)) (Locals.find_opt (Core_local local) exit_.locals))
           mut_parameters
       in
-      let body = Query.mark frame.query in
-      let premises = Query.list_facts_since frame.query start in
+      let body = Query.mark state.query in
+      let premises = Query.list_facts_since state.query start in
       let available =
-        Conditions.decide_available frame.environment.lookups ~current:frame.environment.current
-          ~condition:frame.environment.condition function_type.uses
+        Conditions.decide_available state.environment.lookups ~current:state.environment.current
+          ~condition:state.environment.condition function_type.uses
       in
-      let body_frame =
+      let body_state =
         bind_parameters
           (State.enter_body ~remove_temporaries:true ~available
              ~terminates:(not (Types.may_use (Built_in Run_forever) available))
@@ -379,15 +381,15 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
           written.code arguments
       in
       let returns =
-        (frame.environment.run_body body_frame ~lambdas:written.lambdas written.code).returns
+        (state.environment.run_body body_state ~lambdas:written.lambdas written.code).returns
       in
-      let exits = List.map (fun (exit_ : State.function_exit) -> exit_.frame) returns in
+      let exits = List.map (fun (exit_ : State.function_exit) -> exit_.state) returns in
       let ended =
-        List.map (fun (exit_ : State.function_exit) -> (exit_.frame, exit_.returned)) returns
+        List.map (fun (exit_ : State.function_exit) -> (exit_.state, exit_.returned)) returns
       in
-      let output_type = Encoding.substitute_type frame function_type.output in
+      let output_type = Encoding.substitute_type state function_type.output in
       List.iter
-        (fun ((exit_ : State.frame), returned) ->
+        (fun ((exit_ : State.symbolic_state), returned) ->
           Option.iter
             (fun term ->
               Validity.check_valid exit_ location output_type term ~deep:true ~moment:Lambda_result)
@@ -422,54 +424,54 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
             result)
         ended;
       let inferred_bounds =
-        Counters.check_lambda_exits frame.query counters exits location ~type_:ty ~mark:body
+        Counters.check_lambda_exits state.query counters exits location ~type_:ty ~mark:body
       in
-      let end_ = Query.mark frame.query in
-      let shown = Query.list_facts_since frame.query body in
+      let end_ = Query.mark state.query in
+      let shown = Query.list_facts_since state.query body in
       let execution = { called; arguments; start; end_; premises; shown; ended } in
       let captures = list_captured_locals written in
       let term =
         let defined =
-          if states_application && (frame.makes_obligations || frame.spent <> []) then
-            find_lambda_definition frame function_type written ~stated
+          if states_application && (state.makes_obligations || state.spent <> []) then
+            find_lambda_definition state function_type written ~stated
           else None
         in
         match defined with
         | Some term
           when not
-                 (frame.makes_obligations
-                 && Counters.has_another_cost frame.query term ~captures ~bounds:inferred_bounds) ->
+                 (state.makes_obligations
+                 && Counters.has_another_cost state.query term ~captures ~bounds:inferred_bounds) ->
             term
         | Some _ | None ->
-            let term = Encoding.arrive frame "lambda" ty in
+            let term = Encoding.arrive state "lambda" ty in
             let mode = if states_application then Application else Relation read_exits in
-            generalize_lambda frame ~capture_free function_type term execution mode;
+            generalize_lambda state ~capture_free function_type term execution mode;
             term
       in
       if states_application then link_logic_value term;
-      Counters.note_lambda frame counters term ~captures ~bounds:inferred_bounds;
-      (frame, term)
+      Counters.note_lambda state counters term ~captures ~bounds:inferred_bounds;
+      (state, term)
 
-let translate_lambda (frame : State.frame) ~(site : Invocation.site) (written : State.lambda_code)
-    ~stated =
+let translate_lambda (state : State.symbolic_state) ~(site : Invocation.site)
+    (written : State.lambda_code) ~stated =
   if
-    frame.bound <> []
+    state.bound <> []
     && List.for_all
          (fun capture ->
-           match Locals.find_opt (Core_local capture) frame.locals with
-           | Some term -> not (Logic.mentions frame.bound term)
+           match Locals.find_opt (Core_local capture) state.locals with
+           | Some term -> not (Logic.mentions state.bound term)
            | None -> false)
          (list_captured_locals written)
   then
     let _, term =
       read_lambda ~capture_free:true
-        (State.outside_binders ~clear_binders:true frame)
+        (State.outside_binders ~clear_binders:true state)
         ~site written ~stated
     in
-    (frame, term)
-  else read_lambda frame ~site written ~stated
+    (state, term)
+  else read_lambda state ~site written ~stated
 
-let make_passed_values (frame : State.frame) ~at (callee : Callee.t)
+let make_passed_values (state : State.symbolic_state) ~at (callee : Callee.t)
     (arguments : State.call_argument list) =
   let values =
     List.filter_map
@@ -482,13 +484,13 @@ let make_passed_values (frame : State.frame) ~at (callee : Callee.t)
     (List.fold_left_map
        (fun known -> function
          | State.Value_argument passed ->
-             Callbacks.check_passed frame ~at ~havoc_modified:Intrinsics.havoc_modified_parts callee
+             Callbacks.check_passed state ~at ~havoc_modified:Intrinsics.havoc_modified_parts callee
                passed ~arguments:known;
              (known, passed)
          | Lambda_argument { position; mode; site; lambda = written } ->
              let _, term =
-               translate_lambda frame ~site written
-                 ~stated:(Callee.find_callback frame callee position ~known)
+               translate_lambda state ~site written
+                 ~stated:(Callee.find_callback state callee position ~known)
              in
              ( (position, term) :: known,
                {
@@ -496,8 +498,8 @@ let make_passed_values (frame : State.frame) ~at (callee : Callee.t)
                  mode;
                  origin = Some site.origin;
                  passed_place = None;
-                 type_ = Encoding.substitute_type frame site.type_;
-                 declared_type = Encoding.substitute_declared_type frame site.type_;
+                 type_ = Encoding.substitute_type state site.type_;
+                 declared_type = Encoding.substitute_declared_type state site.type_;
                  term;
                } ))
        values arguments)

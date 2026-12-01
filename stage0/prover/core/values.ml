@@ -1,35 +1,38 @@
-type state = { mutable logs : (Logic.term * bool) list; mutable unfinished : Logic.term list }
+type private_state = {
+  mutable logs : (Logic.term * bool) list;
+  mutable unfinished : Logic.term list;
+}
 
-let state = Private_state.make_key (fun () -> { logs = []; unfinished = [] })
+let private_state = Private_state.make_key (fun () -> { logs = []; unfinished = [] })
 
-let note_unfinished (frame : State.frame) =
-  let state = Query.read_state frame.query state in
-  state.unfinished <- frame.condition :: state.unfinished
+let note_unfinished (state : State.symbolic_state) =
+  let private_state = Query.read_private_state state.query private_state in
+  private_state.unfinished <- state.condition :: private_state.unfinished
 
-let run_ghost_code (frame : State.frame) (code : Mir.t) =
-  let state = Query.read_state frame.query state in
-  let unfinished = state.unfinished in
-  state.unfinished <- [];
+let run_ghost_code (state : State.symbolic_state) (code : Mir.t) =
+  let private_state = Query.read_private_state state.query private_state in
+  let unfinished = private_state.unfinished in
+  private_state.unfinished <- [];
   Fun.protect
-    ~finally:(fun () -> state.unfinished <- unfinished)
+    ~finally:(fun () -> private_state.unfinished <- unfinished)
     (fun () ->
       ignore
-        (Lambdas.run_lambda_body ~is_ghost:true frame ~lambdas:code.lambdas code.body
+        (Lambdas.run_lambda_body ~is_ghost:true state ~lambdas:code.lambdas code.body
            ~type_:Types.unit);
-      Logic.disjunction state.unfinished)
+      Logic.disjunction private_state.unfinished)
 
-let assume_extensional (frame : State.frame) (ty : Types.ty) left right =
+let assume_extensional (state : State.symbolic_state) (ty : Types.ty) left right =
   match ty with
   | Types.Named { path; arguments = [ Types.Type element ] }
     when Path.equal path Encoding.sequence_path -> (
-      let index = Query.make_fresh_name frame.query "index" in
+      let index = Query.make_fresh_name state.query "index" in
       match
-        ( Models.index_sequence frame.environment frame.query element left (Logic.Symbol index),
-          Models.index_sequence frame.environment frame.query element right (Logic.Symbol index) )
+        ( Models.index_sequence state.environment state.query element left (Logic.Symbol index),
+          Models.index_sequence state.environment state.query element right (Logic.Symbol index) )
       with
       | Some at_a, Some at_b ->
           let length = Models.make_sequence_length element in
-          Facts.add_theorem frame ~because:Lemma
+          Facts.add_theorem state ~because:Lemma
             Logic.(
               equal (length left) (length right)
               &&& forall
@@ -44,9 +47,9 @@ let assume_extensional (frame : State.frame) (ty : Types.ty) left right =
       let finite_map = Well_known.is Finite_map path in
       match arguments with
       | Types.Type key :: rest ->
-          let each = Query.make_fresh_name frame.query "key" in
+          let each = Query.make_fresh_name state.query "key" in
           let apply_function method_ output inputs =
-            Models.make_finite_function frame.query method_ ~arguments output inputs
+            Models.make_finite_function state.query method_ ~arguments output inputs
           in
           let key_sort = Encoding.sort_of key in
           let has =
@@ -68,51 +71,51 @@ let assume_extensional (frame : State.frame) (ty : Types.ty) left right =
               | _ -> Logic.equal (has left) (has right)
             else Logic.equal (has left) (has right)
           in
-          Facts.add_theorem frame ~because:Lemma
+          Facts.add_theorem state ~because:Lemma
             Logic.(
               forall ([ (each, key_sort) ], Encoding.make_in_range key (Symbol each) ==> same)
               ==> equal left right)
       | _ -> ())
   | _ -> ()
 
-let make_sequence (frame : State.frame) (ty : Types.ty) ~element values =
-  let literal = Encoding.arrive frame "literal" ty in
+let make_sequence (state : State.symbolic_state) (ty : Types.ty) ~element values =
+  let literal = Encoding.arrive state "literal" ty in
   let sequence =
     match ty with
     | Types.Named { path; _ } when Path.equal path Encoding.sequence_path -> Some literal
     | Types.Named { path; _ } when Well_known.find_builtin_type path = Some Array ->
-        Models.find_model frame.environment frame.query ty literal ~element
+        Models.find_model state.environment state.query ty literal ~element
     | _ -> None
   in
   Option.map
     (fun sequence ->
-      Validity.assume_valid frame ty literal;
-      Facts.assume frame
+      Validity.assume_valid state ty literal;
+      Facts.assume state
         (Logic.equal
            (Models.make_sequence_length element sequence)
            (Logic.int (List.length values)));
       List.iteri
         (fun index item ->
           match
-            Models.index_sequence frame.environment frame.query element sequence (Logic.int index)
+            Models.index_sequence state.environment state.query element sequence (Logic.int index)
           with
-          | Some at -> Facts.assume frame (Logic.equal at item)
+          | Some at -> Facts.assume state (Logic.equal at item)
           | None -> ())
         values;
       literal)
     sequence
 
-let assume_only_members (frame : State.frame) label sort contains members =
-  let each = Query.make_fresh_name frame.query label in
-  Facts.assume frame
+let assume_only_members (state : State.symbolic_state) label sort contains members =
+  let each = Query.make_fresh_name state.query label in
+  Facts.assume state
     (Logic.forall
        ( [ (each, sort) ],
          Logic.( ==> ) (contains (Logic.Symbol each))
            (Logic.disjunction (List.map (Logic.equal (Logic.Symbol each)) members)) ))
 
-let make_set (frame : State.frame) (ty : Types.ty) ~element values =
+let make_set (state : State.symbolic_state) (ty : Types.ty) ~element values =
   let arguments = [ Types.Type element ] in
-  let literal = Encoding.arrive frame "literal" ty in
+  let literal = Encoding.arrive state "literal" ty in
   let model =
     match ty with
     | Types.Named { path; _ } when Well_known.is Finite_set path -> Some literal
@@ -120,41 +123,41 @@ let make_set (frame : State.frame) (ty : Types.ty) ~element values =
   in
   Option.map
     (fun model ->
-      Validity.assume_valid frame ty literal;
+      Validity.assume_valid state ty literal;
       let element_sort = Encoding.sort_of element in
       let contains value =
-        Models.make_finite_function frame.query Finite_set_contains ~arguments Logic.Bool
+        Models.make_finite_function state.query Finite_set_contains ~arguments Logic.Bool
           [ (value, element_sort) ]
           model
       in
-      List.iter (fun value -> Facts.assume frame (contains value)) values;
-      assume_only_members frame "value" element_sort contains values;
+      List.iter (fun value -> Facts.assume state (contains value)) values;
+      assume_only_members state "value" element_sort contains values;
       let size =
-        Models.make_finite_function frame.query Finite_set_size ~arguments Logic.Int [] model
+        Models.make_finite_function state.query Finite_set_size ~arguments Logic.Int [] model
       in
-      Facts.assume frame (Logic.less_equal size (Logic.int (List.length values)));
+      Facts.assume state (Logic.less_equal size (Logic.int (List.length values)));
       literal)
     model
 
-let apply_list_literal (frame : State.frame) (site : Invocation.site) values =
-  let ty = Encoding.substitute_type frame site.type_ in
-  let location = Facts.locate frame site.origin in
+let apply_list_literal (state : State.symbolic_state) (site : Invocation.site) values =
+  let ty = Encoding.substitute_type state site.type_ in
+  let location = Facts.locate state site.origin in
   let element =
     match ty with
     | Types.Named { arguments = Types.Type element :: _; _ } -> element
     | _ -> Facts.raise_unsupported location (Literal_of ty)
   in
   let literal =
-    match make_sequence frame ty ~element values with
+    match make_sequence state ty ~element values with
     | Some literal -> literal
     | None -> (
-        match make_set frame ty ~element values with
+        match make_set state ty ~element values with
         | Some literal -> literal
         | None -> Facts.raise_unsupported location (Literal_of ty))
   in
-  (frame, literal)
+  (state, literal)
 
-let apply_map_literal (frame : State.frame) ~(ty : Types.ty) ~location terms =
+let apply_map_literal (state : State.symbolic_state) ~(ty : Types.ty) ~location terms =
   let key_type, value_type =
     match ty with
     | Types.Named { arguments = [ Types.Type key; Types.Type value_type ]; _ } -> (key, value_type)
@@ -165,47 +168,48 @@ let apply_map_literal (frame : State.frame) ~(ty : Types.ty) ~location terms =
       List.iteri
         (fun other (other_key, other_term, _) ->
           if other > index then
-            Obligations.oblige frame
-              (match other_key with Some origin -> Facts.locate frame origin | None -> location)
-              (Duplicate_key { key = Option.map (Facts.quote frame.source) other_key })
-              (Logic.not_ (Operations.make_equality frame key_type key_term other_term)))
+            Obligations.oblige state
+              (match other_key with Some origin -> Facts.locate state origin | None -> location)
+              (Duplicate_key { key = Option.map (Facts.quote state.source) other_key })
+              (Logic.not_ (Operations.make_equality state key_type key_term other_term)))
         terms)
     terms;
   let arguments = [ Types.Type key_type; Types.Type value_type ] in
-  let literal = Encoding.arrive frame "literal" ty in
+  let literal = Encoding.arrive state "literal" ty in
   let model =
     match ty with
     | Types.Named { path; _ } when Well_known.is Finite_map path -> literal
     | _ -> Facts.raise_unsupported location (Literal_of ty)
   in
-  Validity.assume_valid frame ty literal;
+  Validity.assume_valid state ty literal;
   let key_sort = Encoding.sort_of key_type in
   let has key =
-    Models.make_finite_function frame.query Finite_map_contains_key ~arguments Logic.Bool
+    Models.make_finite_function state.query Finite_map_contains_key ~arguments Logic.Bool
       [ (key, key_sort) ]
       model
   in
   let get key =
-    Models.make_finite_function frame.query Finite_map_get ~arguments (Encoding.sort_of value_type)
+    Models.make_finite_function state.query Finite_map_get ~arguments (Encoding.sort_of value_type)
       [ (key, key_sort) ]
       model
   in
   List.iter
-    (fun (_, key, entry) -> Facts.assume frame Logic.(has key &&& equal (get key) entry))
+    (fun (_, key, entry) -> Facts.assume state Logic.(has key &&& equal (get key) entry))
     terms;
-  assume_only_members frame "key" key_sort has (List.map (fun (_, key, _) -> key) terms);
-  Facts.assume frame
+  assume_only_members state "key" key_sort has (List.map (fun (_, key, _) -> key) terms);
+  Facts.assume state
     (Logic.equal
-       (Models.make_finite_function frame.query Finite_map_size ~arguments Logic.Int [] model)
+       (Models.make_finite_function state.query Finite_map_size ~arguments Logic.Int [] model)
        (Logic.int (List.length terms)));
-  (frame, literal)
+  (state, literal)
 
 let literal_bytes_limit = 256
 
-let rec make_literal_value (frame : State.frame) (ty : Types.ty) (value : Language.Literal.t) =
+let rec make_literal_value (state : State.symbolic_state) (ty : Types.ty)
+    (value : Language.Literal.t) =
   let symbol = Logic.Symbol.Literal { type_ = ty; value } in
   let literal = Logic.Symbol symbol in
-  Facts.run_once_at_top_level frame (Value_of symbol) (fun top_level ->
+  Facts.run_once_at_top_level state (Value_of symbol) (fun top_level ->
       Validity.assume_valid top_level ty literal;
       let element, count, elements =
         match (value, ty) with
@@ -290,43 +294,43 @@ let state_field_range_of_every_result (environment : State.environment) query ty
       true
   | None -> false
 
-let project_field (frame : State.frame) ty variant field field_type term =
-  let part = Encoding.select_field frame.environment ty variant field term in
+let project_field (state : State.symbolic_state) ty variant field field_type term =
+  let part = Encoding.select_field state.environment ty variant field term in
   let range = Encoding.make_in_range field_type part in
   let is_stated_of_every_result () =
-    state_field_range_of_every_result frame.environment frame.query ty variant field field_type term
+    state_field_range_of_every_result state.environment state.query ty variant field field_type term
   in
-  if Logic.mentions (List.map (fun (name, _, _) -> name) frame.binders) term then
+  if Logic.mentions (List.map (fun (name, _, _) -> name) state.binders) term then
     ignore (is_stated_of_every_result ());
-  if not (Contract_axioms.is_typing_fact frame range && is_stated_of_every_result ()) then
-    Contract_axioms.assume_typed frame range;
-  if frame.environment.ranking then begin
-    Facts.assume frame
+  if not (Contract_axioms.is_typing_fact state range && is_stated_of_every_result ()) then
+    Contract_axioms.assume_typed state range;
+  if state.environment.ranking then begin
+    Facts.assume state
       (Logic.less
-         (Models.rank frame.environment frame.query field_type part)
-         (Models.rank frame.environment frame.query ty term))
+         (Models.rank state.environment state.query field_type part)
+         (Models.rank state.environment state.query ty term))
   end;
   part
 
 let find_constant_owner (path : Path.t) =
   match path with Default { owner; _ } -> owner | _ -> path
 
-let evaluate_constant (frame : State.frame) path substitution =
+let evaluate_constant (state : State.symbolic_state) path substitution =
   match
-    ( Contracts.find_source frame.environment.lookups (find_constant_owner path),
-      Mir.read_initializer frame.environment.lookups.mir path )
+    ( Contracts.find_source state.environment.lookups (find_constant_owner path),
+      Mir.read_initializer state.environment.lookups.mir path )
   with
   | Some (constant_source, _, _), Some { form = code; _ } ->
-      let substitution = Types.substitute_substitution frame.substitution substitution in
+      let substitution = Types.substitute_substitution state.substitution substitution in
       let symbol : Logic.symbol =
         if
           Types.is_empty_substitution substitution
-          && Cycles.is_evaluated_constant frame.environment path code
+          && Cycles.is_evaluated_constant state.environment path code
         then Evaluated (Constant_value path)
         else Constant { path; type_arguments = List.map snd (Types.list_arguments substitution) }
       in
-      Facts.run_once_at_top_level frame (Value_of symbol) (fun top_level ->
-          let empty = State.make_clause_frame top_level constant_source ~substitution in
+      Facts.run_once_at_top_level state (Value_of symbol) (fun top_level ->
+          let empty = State.make_clause_state top_level constant_source ~substitution in
           let ty =
             Encoding.substitute_type empty
               (Interface.Definition.read_constant_type top_level.environment.lookups.interface path)
@@ -337,18 +341,18 @@ let evaluate_constant (frame : State.frame) path substitution =
       Logic.Symbol symbol
   | _ -> Facts.raise_bug "the constant %s has no initializer" (Path.show path)
 
-let check_built (frame : State.frame) (site : Invocation.site) ty term =
-  Validity.check_valid frame (Facts.locate frame site.origin) ty term ~deep:false ~moment:Built_here
+let check_built (state : State.symbolic_state) (site : Invocation.site) ty term =
+  Validity.check_valid state (Facts.locate state site.origin) ty term ~deep:false ~moment:Built_here
 
-let apply_construct (frame : State.frame) (site : Invocation.site) variant
+let apply_construct (state : State.symbolic_state) (site : Invocation.site) variant
     (field_terms : (string * Logic.term) list) =
-  let ty = Encoding.substitute_type frame site.type_ in
-  if Types.equal ty Types.unit then (frame, Logic.Apply (Logic.Symbol.Unit, []))
+  let ty = Encoding.substitute_type state site.type_ in
+  if Types.equal ty Types.unit then (state, Logic.Apply (Logic.Symbol.Unit, []))
   else
-    let frame =
-      Counters.spend frame (Amounts.compute_construction_amount frame.environment ty variant)
+    let state =
+      Counters.spend state (Amounts.compute_construction_amount state.environment ty variant)
     in
-    match Encoding.find_constructors frame.environment ty with
+    match Encoding.find_constructors state.environment ty with
     | Some shape ->
         let shaped = match List.assoc_opt variant shape with Some fields -> fields | None -> [] in
         let read_field_value (name, _) =
@@ -359,10 +363,10 @@ let apply_construct (frame : State.frame) (site : Invocation.site) variant
         let built =
           Logic.Apply (Encoding.make_constructor_symbol ty variant, List.map read_field_value shaped)
         in
-        check_built frame site ty built;
-        let frame = Potentials.spend_declared_potential frame ty built in
-        (frame, built)
-    | None -> (frame, Encoding.arrive frame "built" ty)
+        check_built state site ty built;
+        let state = Potentials.spend_declared_potential state ty built in
+        (state, built)
+    | None -> (state, Encoding.arrive state "built" ty)
 
 let make_text_match (environment : State.environment) (query : Query.t) location ty term text =
   let byte = Types.make_builtin UInt8 in
@@ -397,46 +401,47 @@ let make_log_order left right =
     ==> less_equal (log left) (log right)
     &&& (less_equal right left ==> less_equal (log right) (log left)))
 
-let make_log (frame : State.frame) log_argument =
-  let state = Query.read_state frame.query state in
+let make_log (state : State.symbolic_state) log_argument =
+  let private_state = Query.read_private_state state.query private_state in
   let rec add log_argument ~halving =
-    match List.assoc_opt log_argument state.logs with
+    match List.assoc_opt log_argument private_state.logs with
     | Some true -> ()
     | Some false when not halving -> ()
     | seen ->
         if seen = None then
           List.iter
             (fun (other, _) ->
-              Facts.add_theorem frame ~because:Lemma (make_log_order log_argument other))
-            state.logs;
-        state.logs <- (log_argument, halving) :: List.remove_assoc log_argument state.logs;
+              Facts.add_theorem state ~because:Lemma (make_log_order log_argument other))
+            private_state.logs;
+        private_state.logs <-
+          (log_argument, halving) :: List.remove_assoc log_argument private_state.logs;
         let facts, half = make_log_facts log_argument ~halving in
-        List.iter (Facts.add_theorem frame ~because:Lemma) facts;
+        List.iter (Facts.add_theorem state ~because:Lemma) facts;
         Option.iter (fun half -> add half ~halving:false) half
   in
-  if not (Logic.mentions frame.bound log_argument) then add log_argument ~halving:true;
+  if not (Logic.mentions state.bound log_argument) then add log_argument ~halving:true;
   (match log_argument with
   | Logic.Integer limit ->
-      Facts.define frame
+      Facts.define state
         (Logic.Apply (Logic.Symbol.Integer_log, [ log_argument ]))
         (Logic.int (if Z.sign limit <= 0 then 0 else Z.numbits limit))
   | _ -> ());
   Logic.Apply (Logic.Symbol.Integer_log, [ log_argument ])
 
-let apply_specification_function (frame : State.frame) ~location
+let apply_specification_function (state : State.symbolic_state) ~location
     (measure : Mir.specification_function) values ~unconverted ~types =
   match (measure, values, unconverted, types) with
   | Log, [ log_argument ], [ unconverted ], _ ->
-      let log = make_log frame log_argument in
+      let log = make_log state log_argument in
       (match Encoding.find_bounds unconverted with
-      | Some (_, high) when not (Logic.mentions frame.bound log_argument) ->
-          Facts.add_theorem frame ~because:Lemma
+      | Some (_, high) when not (Logic.mentions state.bound log_argument) ->
+          Facts.add_theorem state ~because:Lemma
             Logic.(less_equal log_argument (Integer high) ==> less_equal log (int (Z.numbits high)))
       | _ -> ());
-      (frame, log)
-  | Power, [ base; exponent ], _, _ -> (frame, Operations.make_power frame base exponent)
+      (state, log)
+  | Power, [ base; exponent ], _, _ -> (state, Operations.make_power state base exponent)
   | Callback_cost metric, [ function_term ], _, [ function_type ] ->
-      (frame, Amounts.make_callback_cost frame metric function_type function_term)
+      (state, Amounts.make_callback_cost state metric function_type function_term)
   | Callback_ensures, _, _, Types.Function function_type :: _ ->
-      (frame, Callbacks.apply_callback_ensures function_type values)
+      (state, Callbacks.apply_callback_ensures function_type values)
   | _ -> Facts.raise_unsupported location Specification_function

@@ -5,17 +5,18 @@ type promise = {
   inherited : bool;
 }
 
-type state = {
+type private_state = {
   mutable call_targets : (Logic.term * Mir.source_local) list;
   mutable bounded_counters : Costs.counter list;
 }
 
-let state = Private_state.make_key (fun () -> { call_targets = []; bounded_counters = [] })
+let private_state = Private_state.make_key (fun () -> { call_targets = []; bounded_counters = [] })
 
 let find_call_target query target =
-  List.assoc_opt target (Query.read_state query state).call_targets
+  List.assoc_opt target (Query.read_private_state query private_state).call_targets
 
-let is_bounded query counter = List.mem counter (Query.read_state query state).bounded_counters
+let is_bounded query counter =
+  List.mem counter (Query.read_private_state query private_state).bounded_counters
 
 let list_promises (environment : State.environment) (query : Query.t) (source : State.source) locals
     (costs : Mir.cost list) ~inherited ~counts_provider_potential =
@@ -36,22 +37,22 @@ let list_promises (environment : State.environment) (query : Query.t) (source : 
                    && match resource with Metric _ -> true | Calls _ -> false);
             }
           in
-          let state = Query.read_state query state in
+          let private_state = Query.read_private_state query private_state in
           (match (cost.resource, resource) with
           | Calls (Function_parameter local), Calls (Through term) ->
-              state.call_targets <- (term, local) :: state.call_targets
+              private_state.call_targets <- (term, local) :: private_state.call_targets
           | _ -> ());
-          if counter.counting = Units && not (List.mem counter state.bounded_counters) then
-            state.bounded_counters <- counter :: state.bounded_counters;
+          if counter.counting = Units && not (List.mem counter private_state.bounded_counters) then
+            private_state.bounded_counters <- counter :: private_state.bounded_counters;
           Some { counter; clause = cost; written_in = source; inherited })
     costs
 
-let enter_definition (frame : State.frame) promises ~body =
-  Counters.enter_body frame
+let enter_definition (state : State.symbolic_state) promises ~body =
+  Counters.enter_body state
     (List.map (fun promise -> (promise.counter, promise.clause.holds_when)) promises)
     ~body
 
-let check_promise_amounts (start : State.frame) promises ~output =
+let check_promise_amounts (start : State.symbolic_state) promises ~output =
   List.iter
     (fun promise ->
       if not promise.inherited then
@@ -69,8 +70,9 @@ let check_promise_amounts (start : State.frame) promises ~output =
             Validity.check_defined at_return ~holds_when:promise.clause.holds_when amount)
     promises
 
-let check_promise ?cited (frame : State.frame) promise ~(at : State.frame) ~location =
-  let spent = Counters.lookup_spent frame promise.counter in
+let check_promise ?cited (state : State.symbolic_state) promise ~(at : State.symbolic_state)
+    ~location =
+  let spent = Counters.lookup_spent state promise.counter in
   let amount =
     match promise.clause.bound with
     | Order_of amount | At_most amount | Exactly amount ->
@@ -85,14 +87,14 @@ let check_promise ?cited (frame : State.frame) promise ~(at : State.frame) ~loca
   let unstated =
     List.filter
       (fun unbounded ->
-        not (List.mem unbounded (Counters.list_unbounded_method_costs frame.query amount)))
-      (Counters.list_unbounded_method_costs frame.query spent)
+        not (List.mem unbounded (Counters.list_unbounded_method_costs state.query amount)))
+      (Counters.list_unbounded_method_costs state.query spent)
   in
   let goal = if unstated = [] then goal else Logic.Boolean false in
   let counting : Catalog.Prover.counting =
     match promise.counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact
   and clause = Facts.quote promise.written_in promise.clause.origin in
-  Obligations.oblige ?cited frame location ~holds_when:promise.clause.holds_when
+  Obligations.oblige ?cited state location ~holds_when:promise.clause.holds_when
     (Cost_promise
        {
          unstated;

@@ -2,9 +2,9 @@ let ( let* ) = Option.bind
 
 type exit =
   | Returns of State.function_exit
-  | Breaks of State.frame
-  | Continues of State.frame
-  | Leaves_iteration of { loop : Mir.node; frame : State.frame }
+  | Breaks of State.symbolic_state
+  | Continues of State.symbolic_state
+  | Leaves_iteration of { loop : Mir.node; state : State.symbolic_state }
   | Leaves_branch of { task : Mir.task; exit : Forks.exit }
   | Lends of State.lent_part
 
@@ -31,13 +31,13 @@ let collect_exits run read =
   (reached, !exits)
 
 let map_exit update = function
-  | Returns exit_ -> Returns { exit_ with frame = update exit_.frame }
-  | Breaks frame -> Breaks (update frame)
-  | Continues frame -> Continues (update frame)
-  | Leaves_iteration { loop; frame } -> Leaves_iteration { loop; frame = update frame }
+  | Returns exit_ -> Returns { exit_ with state = update exit_.state }
+  | Breaks state -> Breaks (update state)
+  | Continues state -> Continues (update state)
+  | Leaves_iteration { loop; state } -> Leaves_iteration { loop; state = update state }
   | Leaves_branch { task; exit } ->
       Leaves_branch { task; exit = { exit with exited = update exit.exited } }
-  | Lends lent -> Lends { lent with lent_frame = update lent.lent_frame }
+  | Lends lent -> Lends { lent with lent_state = update lent.lent_state }
 
 let read_iteration run ~loop ~havoc_other_iterations read =
   let ended, exits = collect_exits run read in
@@ -45,12 +45,12 @@ let read_iteration run ~loop ~havoc_other_iterations read =
     List.fold_left
       (fun (ends, breaks) exit ->
         match exit with
-        | Continues frame -> (frame :: ends, breaks)
-        | Breaks frame -> (ends, havoc_other_iterations frame :: breaks)
-        | Leaves_iteration { loop = left; frame } when left = loop ->
-            (ends, havoc_other_iterations frame :: breaks)
+        | Continues state -> (state :: ends, breaks)
+        | Breaks state -> (ends, havoc_other_iterations state :: breaks)
+        | Leaves_iteration { loop = left; state } when left = loop ->
+            (ends, havoc_other_iterations state :: breaks)
         | Lends lent ->
-            leave run (Lends { lent with lent_frame = havoc_other_iterations lent.lent_frame });
+            leave run (Lends { lent with lent_state = havoc_other_iterations lent.lent_state });
             (ends, breaks)
         | Returns _ | Leaves_iteration _ | Leaves_branch _ ->
             leave run exit;
@@ -59,44 +59,44 @@ let read_iteration run ~loop ~havoc_other_iterations read =
   in
   (List.rev ends @ Option.to_list ended, List.rev breaks)
 
-let resolve_callee (frame : State.frame) (callee : Mir.callee) ~lends =
-  Callee.resolve frame callee.target ~lends ~uses:callee.uses
+let resolve_callee (state : State.symbolic_state) (callee : Mir.callee) ~lends =
+  Callee.resolve state callee.target ~lends ~uses:callee.uses
 
-let rec compute_place_type (frame : State.frame) run (place : Mir.place) =
+let rec compute_place_type (state : State.symbolic_state) run (place : Mir.place) =
   match place.Mir.projections with
   | [] -> (
       match place.Mir.root with
-      | Local local -> Encoding.substitute_type frame run.infos.(local).type_
+      | Local local -> Encoding.substitute_type state run.infos.(local).type_
       | Constant { path; substitution } ->
-          Encoding.substitute_type frame
+          Encoding.substitute_type state
             (Types.substitute substitution
-               (Interface.Definition.read_constant_type frame.environment.lookups.interface path))
-      | Literal { type_; _ } -> Encoding.substitute_type frame type_)
+               (Interface.Definition.read_constant_type state.environment.lookups.interface path))
+      | Literal { type_; _ } -> Encoding.substitute_type state type_)
   | _ -> (
       let base =
         { place with Mir.projections = List.rev (List.tl (List.rev place.Mir.projections)) }
       in
-      let base_type = compute_place_type frame run base in
+      let base_type = compute_place_type state run base in
       let find_field_type variant field =
-        match Encoding.find_field_type frame.environment base_type variant field with
-        | Some field_type -> Encoding.substitute_type frame field_type
+        match Encoding.find_field_type state.environment base_type variant field with
+        | Some field_type -> Encoding.substitute_type state field_type
         | None -> Facts.raise_unsupported Whole_definition (Field field)
       in
       match List.nth place.Mir.projections (List.length place.Mir.projections - 1) with
       | Field field -> find_field_type None field
       | Variant_field { variant; field } -> find_field_type (Some variant) field
-      | Element _ -> Intrinsics.find_sequence_element frame base_type
+      | Element _ -> Intrinsics.find_sequence_element state base_type
       | Range _ ->
           if Types.is_well_known String base_type then base_type
           else
             Types.make_named (Well_known.make_path List)
-              [ Intrinsics.find_sequence_element frame base_type ])
+              [ Intrinsics.find_sequence_element state base_type ])
 
-let rec resolve_aliases (frame : State.frame) run (place : Mir.place) :
+let rec resolve_aliases (state : State.symbolic_state) run (place : Mir.place) :
     (Logic.term * Mir.place) list =
   match place.Mir.root with
   | Local local -> (
-      match Locals.find_opt (Locals.make_key run.infos local) frame.aliases with
+      match Locals.find_opt (Locals.make_key run.infos local) state.aliases with
       | Some bound ->
           List.concat_map
             (fun (bound_on, bound_place) ->
@@ -107,13 +107,13 @@ let rec resolve_aliases (frame : State.frame) run (place : Mir.place) :
                       resolved with
                       Mir.projections = resolved.Mir.projections @ place.Mir.projections;
                     } ))
-                (resolve_aliases frame run bound_place))
+                (resolve_aliases state run bound_place))
             bound
       | None -> [ (Logic.Boolean true, place) ])
   | Constant _ | Literal _ -> [ (Logic.Boolean true, place) ]
 
-let expand_place frame run (place : Mir.place) =
-  match resolve_aliases frame run place with
+let expand_place state run (place : Mir.place) =
+  match resolve_aliases state run place with
   | [ (_, place) ] -> place
   | _ -> Facts.raise_unsupported Whole_definition Alternatives_binding_mut
 
@@ -125,34 +125,34 @@ let describe_local : Mir.local_kind -> string = function
   | Temporary -> "a temporary"
   | Lent _ -> "a lent part"
 
-let read_root (frame : State.frame) run (root : Mir.root) =
+let read_root (state : State.symbolic_state) run (root : Mir.root) =
   match root with
-  | Constant { path; substitution } -> Values.evaluate_constant frame path substitution
+  | Constant { path; substitution } -> Values.evaluate_constant state path substitution
   | Literal { value; type_ } ->
-      Values.make_literal_value frame (Encoding.substitute_type frame type_) value
+      Values.make_literal_value state (Encoding.substitute_type state type_) value
   | Local local -> (
       let key = Locals.make_key run.infos local in
-      match Locals.find_opt key frame.locals with
+      match Locals.find_opt key state.locals with
       | Some term ->
-          Callbacks.check_read frame term;
+          Callbacks.check_read state term;
           term
       | None ->
           Facts.raise_bug "`%s` reads %s before the prover binds it"
-            (Names.show_key frame.source.key)
+            (Names.show_key state.source.key)
             (describe_local run.infos.(local).kind))
 
-let rec read_resolved (frame : State.frame) run (place : Mir.place) =
+let rec read_resolved (state : State.symbolic_state) run (place : Mir.place) =
   let _, term =
     List.fold_left
       (fun (prefix, term) (projection : Mir.projection) ->
         let base = { place with Mir.projections = prefix } in
-        let base_type = compute_place_type frame run base in
+        let base_type = compute_place_type state run base in
         let projected = { place with Mir.projections = prefix @ [ projection ] } in
         let project_field variant field =
-          if Encoding.find_constructors frame.environment base_type = None then
+          if Encoding.find_constructors state.environment base_type = None then
             Facts.raise_unsupported Whole_definition (Hidden_field_of base_type);
-          Values.project_field frame base_type variant field
-            (compute_place_type frame run projected)
+          Values.project_field state base_type variant field
+            (compute_place_type state run projected)
             term
         in
         ( prefix @ [ projection ],
@@ -160,82 +160,82 @@ let rec read_resolved (frame : State.frame) run (place : Mir.place) =
           | Field field -> project_field None field
           | Variant_field { variant; field } -> project_field (Some variant) field
           | Element { node; index; origin; _ } ->
-              Intrinsics.read_sequence_element frame base_type term (read_index frame run index)
+              Intrinsics.read_sequence_element state base_type term (read_index state run index)
                 ~node ~origin
           | Range { node; start; stop; origin; _ } ->
               let _, viewed, _, _ =
-                Intrinsics.apply_range frame ~node
-                  { origin; type_ = compute_place_type frame run projected }
-                  ~base_type ~collection:term ~low:(read_index frame run start)
-                  ~high:(Option.map (read_index frame run) stop)
+                Intrinsics.apply_range state ~node
+                  { origin; type_ = compute_place_type state run projected }
+                  ~base_type ~collection:term ~low:(read_index state run start)
+                  ~high:(Option.map (read_index state run) stop)
               in
               viewed ))
-      ([], read_root frame run place.Mir.root)
+      ([], read_root state run place.Mir.root)
       place.Mir.projections
   in
   term
 
-and read_index (frame : State.frame) run (index : Mir.operand) =
+and read_index (state : State.symbolic_state) run (index : Mir.operand) =
   match index with
   | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> (
-      match (read_resolved frame run place, frame.bound) with
+      match (read_resolved state run place, state.bound) with
       | ((Logic.Symbol _ | Logic.Integer _) as term), _ | term, _ :: _ -> term
       | computed, [] ->
-          let named = Facts.declare_fresh frame "index" Logic.Int in
-          Facts.assume frame (Logic.equal named computed);
+          let named = Facts.declare_fresh state "index" Logic.Int in
+          Facts.assume state (Logic.equal named computed);
           named)
   | Immediate { value = Integer number; _ } -> Logic.Integer number
   | Immediate { value = Unit | Float _ | Boolean _; _ } ->
       Facts.raise_bug "an index that is not an integer"
 
-let read_place (frame : State.frame) run (place : Mir.place) =
-  match resolve_aliases frame run place with
-  | [ (_, place) ] -> read_resolved frame run place
+let read_place (state : State.symbolic_state) run (place : Mir.place) =
+  match resolve_aliases state run place with
+  | [ (_, place) ] -> read_resolved state run place
   | alternatives -> (
       match List.rev alternatives with
       | (first_condition, first) :: later ->
           List.fold_left
             (fun otherwise (condition, place) ->
               Logic.ite condition
-                (read_resolved (State.restrict frame condition) run place)
+                (read_resolved (State.restrict state condition) run place)
                 otherwise)
-            (read_resolved (State.restrict frame first_condition) run first)
+            (read_resolved (State.restrict state first_condition) run first)
             later
       | [] -> Facts.raise_bug "a place that is no place")
 
-let write_resolved (frame : State.frame) run (place : Mir.place) ~check_element new_value =
+let write_resolved (state : State.symbolic_state) run (place : Mir.place) ~check_element new_value =
   let rec rebuild prefix whole = function
     | [] -> new_value
     | (projection : Mir.projection) :: rest -> (
-        let base_type = compute_place_type frame run { place with Mir.projections = prefix } in
+        let base_type = compute_place_type state run { place with Mir.projections = prefix } in
         let projected = { place with Mir.projections = prefix @ [ projection ] } in
-        let part_type = compute_place_type frame run projected in
+        let part_type = compute_place_type state run projected in
         let rebuilt part = rebuild (prefix @ [ projection ]) part rest in
         let replace_part variant field =
-          let part = Values.project_field frame base_type variant field part_type whole in
-          Encoding.replace_field frame.environment base_type variant field whole (rebuilt part)
+          let part = Values.project_field state base_type variant field part_type whole in
+          Encoding.replace_field state.environment base_type variant field whole (rebuilt part)
         in
         match projection with
         | Field field -> replace_part None field
         | Variant_field { variant; field } -> replace_part (Some variant) field
         | Element { node; index; origin; _ } ->
-            let index = read_index frame run index in
+            let index = read_index state run index in
             let replaced =
-              Intrinsics.read_sequence_element frame base_type whole index ~node ~origin
+              Intrinsics.read_sequence_element state base_type whole index ~node ~origin
             in
             let element = rebuilt replaced in
-            if rest <> [] then check_element frame ~origin part_type element;
-            let after = Intrinsics.write_sequence_element frame base_type whole index element in
-            Potentials.assume_element_potential_change frame base_type ~before:whole ~after
+            if rest <> [] then check_element state ~origin part_type element;
+            let after = Intrinsics.write_sequence_element state base_type whole index element in
+            Potentials.assume_element_potential_change state base_type ~before:whole ~after
               ~replaced ~written:element;
             after
         | Range { node; start; stop; origin; _ } ->
             let _, viewed, start, stop =
-              Intrinsics.apply_range frame ~node { origin; type_ = part_type } ~base_type
-                ~collection:whole ~low:(read_index frame run start)
-                ~high:(Option.map (read_index frame run) stop)
+              Intrinsics.apply_range state ~node { origin; type_ = part_type } ~base_type
+                ~collection:whole ~low:(read_index state run start)
+                ~high:(Option.map (read_index state run) stop)
             in
-            Intrinsics.write_sequence_range frame base_type whole ~start ~stop ~range_type:part_type
+            Intrinsics.write_sequence_range state base_type whole ~start ~stop ~range_type:part_type
               (rebuilt viewed))
   in
   match place.Mir.root with
@@ -244,57 +244,57 @@ let write_resolved (frame : State.frame) run (place : Mir.place) ~check_element 
       if place.Mir.projections <> [] then Hashtbl.replace run.changed_in_place local ();
       let whole =
         if place.Mir.projections = [] then new_value
-        else rebuild [] (read_root frame run place.Mir.root) place.Mir.projections
+        else rebuild [] (read_root state run place.Mir.root) place.Mir.projections
       in
-      State.bind frame (Locals.make_key run.infos local)
-        (Encoding.substitute_type frame run.infos.(local).type_)
+      State.bind state (Locals.make_key run.infos local)
+        (Encoding.substitute_type state run.infos.(local).type_)
         whole
 
-let write_alternatives (frame : State.frame) run alternatives ~check_element new_value =
-  let write_resolved frame place = write_resolved frame run place ~check_element new_value in
+let write_alternatives (state : State.symbolic_state) run alternatives ~check_element new_value =
+  let write_resolved state place = write_resolved state run place ~check_element new_value in
   match alternatives with
-  | [ (_, place) ] -> write_resolved frame place
+  | [ (_, place) ] -> write_resolved state place
   | alternatives ->
       List.fold_left
-        (fun frame (condition, (place : Mir.place)) ->
-          let written = write_resolved (State.restrict frame condition) place in
+        (fun state (condition, (place : Mir.place)) ->
+          let written = write_resolved (State.restrict state condition) place in
           match place.Mir.root with
-          | Constant _ | Literal _ -> frame
+          | Constant _ | Literal _ -> state
           | Local local -> (
               let key = Locals.make_key run.infos local in
-              match (Locals.find_opt key written.locals, Locals.find_opt key frame.locals) with
+              match (Locals.find_opt key written.locals, Locals.find_opt key state.locals) with
               | Some after, Some before ->
-                  State.bind frame key
-                    (Encoding.substitute_type frame run.infos.(local).type_)
+                  State.bind state key
+                    (Encoding.substitute_type state run.infos.(local).type_)
                     (Logic.ite condition after before)
-              | _ -> frame))
-        frame alternatives
+              | _ -> state))
+        state alternatives
 
-let write_through (frame : State.frame) run (place : Mir.place) ~check_element new_value =
-  let alternatives = resolve_aliases frame run place in
-  Potentials.spend_enclosing_change ~before:frame
-    ~after:(write_alternatives frame run alternatives ~check_element new_value)
+let write_through (state : State.symbolic_state) run (place : Mir.place) ~check_element new_value =
+  let alternatives = resolve_aliases state run place in
+  Potentials.spend_enclosing_change ~before:state
+    ~after:(write_alternatives state run alternatives ~check_element new_value)
     alternatives
     ~place_type:(fun at place -> compute_place_type at run place)
     ~read:(fun at place -> read_resolved at run place)
 
-let check_changed_element (frame : State.frame) ~origin element_type element =
-  Validity.check_valid frame (Facts.locate frame origin) element_type element ~deep:true
+let check_changed_element (state : State.symbolic_state) ~origin element_type element =
+  Validity.check_valid state (Facts.locate state origin) element_type element ~deep:true
     ~moment:Element_changed
 
-let write_place (frame : State.frame) run place new_value =
-  write_through frame run place ~check_element:check_changed_element new_value
+let write_place (state : State.symbolic_state) run place new_value =
+  write_through state run place ~check_element:check_changed_element new_value
 
-let write_place_until_its_write_ends (frame : State.frame) run place new_value =
+let write_place_until_its_write_ends (state : State.symbolic_state) run place new_value =
   let changed_elements = ref [] in
   let written =
-    write_through frame run place new_value
-      ~check_element:(fun element_frame ~origin element_type element ->
+    write_through state run place new_value
+      ~check_element:(fun element_state ~origin element_type element ->
         changed_elements :=
-          (element_frame.condition, origin, element_type, element) :: !changed_elements)
+          (element_state.condition, origin, element_type, element) :: !changed_elements)
   in
   ( written,
-    fun (after : State.frame) ->
+    fun (after : State.symbolic_state) ->
       List.iter
         (fun (element_condition, origin, element_type, element) ->
           check_changed_element
@@ -302,33 +302,33 @@ let write_place_until_its_write_ends (frame : State.frame) run place new_value =
             ~origin element_type element)
         (List.rev !changed_elements) )
 
-let describe_root (frame : State.frame) (info : Mir.local_info) : Catalog.Prover.value =
+let describe_root (state : State.symbolic_state) (info : Mir.local_info) : Catalog.Prover.value =
   match info.kind with
   | Source { local = Self; _ } -> Self_value
   | Source { local = Declared { name; _ } | Trait_parameter { name; _ }; _ } -> Named name
-  | Source { local = Synthetic _; _ } -> Quoted (Facts.quote frame.source info.origin)
+  | Source { local = Synthetic _; _ } -> Quoted (Facts.quote state.source info.origin)
   | Temporary | Lent _ -> Temporary
 
-let compute_changes ?(also = []) (environment : State.environment) run (frame : State.frame)
-    (blocks : Mir.block list) =
+let compute_changes ?(also = []) (environment : State.environment) run
+    (state : State.symbolic_state) (blocks : Mir.block list) =
   let list_parts (place : Mir.place) =
     List.filter_map
       (fun (_, (place : Mir.place)) ->
         match place.Mir.root with
         | Local local ->
             let root = Locals.make_key run.infos local in
-            if Locals.mem root frame.locals then
+            if Locals.mem root state.locals then
               Some
                 {
                   State.root;
-                  root_description = describe_root frame run.infos.(local);
+                  root_description = describe_root state run.infos.(local);
                   declared_root_type =
-                    Encoding.substitute_declared_type frame run.infos.(local).type_;
+                    Encoding.substitute_declared_type state run.infos.(local).type_;
                   fields = Mir.list_leading_fields place.Mir.projections;
                 }
             else None
         | Constant _ | Literal _ -> None)
-      (resolve_aliases frame run place)
+      (resolve_aliases state run place)
   in
   let parts =
     List.sort_uniq compare
@@ -338,7 +338,7 @@ let compute_changes ?(also = []) (environment : State.environment) run (frame : 
             ~list_modified:
               (Call_edges.list_callee_modified_parts
                  ~read_signature:(Contracts.read_signature environment)
-                 environment.lookups.interface frame.substitution)
+                 environment.lookups.interface state.substitution)
             blocks)
       @ List.concat_map list_parts also)
   in
@@ -352,11 +352,11 @@ let compute_changes ?(also = []) (environment : State.environment) run (frame : 
            parts))
     parts
 
-let read_operand (frame : State.frame) run (operand : Mir.operand) =
+let read_operand (state : State.symbolic_state) run (operand : Mir.operand) =
   match operand with
-  | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> read_place frame run place
+  | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> read_place state run place
   | Immediate { value; type_ } -> (
-      let ty = Encoding.substitute_type frame type_ in
+      let ty = Encoding.substitute_type state type_ in
       match value with
       | Unit -> Logic.Apply (Logic.Symbol.Unit, [])
       | Integer number -> Logic.Integer number
@@ -366,8 +366,8 @@ let read_operand (frame : State.frame) run (operand : Mir.operand) =
           | None -> Facts.raise_unsupported Whole_definition Float_literal_without_type)
       | Boolean truth -> Logic.Boolean truth)
 
-let compute_operand_type (frame : State.frame) operand =
-  Encoding.substitute_type frame (Mir.extract_operand_type operand)
+let compute_operand_type (state : State.symbolic_state) operand =
+  Encoding.substitute_type state (Mir.extract_operand_type operand)
 
 let find_operand_origin : Mir.operand -> Source.origin option = function
   | Use { origin; _ } | Borrow { origin; _ } | Take { origin; _ } -> Some origin
@@ -375,8 +375,8 @@ let find_operand_origin : Mir.operand -> Source.origin option = function
 
 let make_passed_place run place =
   {
-    State.read = (fun frame -> read_place (State.without_obligations frame) run place);
-    write = (fun frame -> write_place_until_its_write_ends frame run place);
+    State.read = (fun state -> read_place (State.without_obligations state) run place);
+    write = (fun state -> write_place_until_its_write_ends state run place);
   }
 
 let find_argument_place run (mode : Language.Mode.t) (value : Mir.operand) =
@@ -384,9 +384,9 @@ let find_argument_place run (mode : Language.Mode.t) (value : Mir.operand) =
   | Mut, Borrow { place; _ } -> Some (make_passed_place run place)
   | Mut, (Use _ | Take _ | Immediate _) | (Read | Own), _ -> None
 
-let evaluate_call_values (frame : State.frame) run ~at (callee : Callee.t)
+let evaluate_call_values (state : State.symbolic_state) run ~at (callee : Callee.t)
     (arguments : Mir.argument list) =
-  Lambdas.make_passed_values frame ~at callee
+  Lambdas.make_passed_values state ~at callee
     (List.mapi
        (fun position ({ mode; value; function_ } : Mir.argument) ->
          match function_ with
@@ -405,14 +405,14 @@ let evaluate_call_values (frame : State.frame) run ~at (callee : Callee.t)
                  mode;
                  origin = find_operand_origin value;
                  passed_place = find_argument_place run mode value;
-                 type_ = compute_operand_type frame value;
+                 type_ = compute_operand_type state value;
                  declared_type =
-                   Encoding.substitute_declared_type frame (Mir.extract_operand_type value);
-                 term = State.reading_callback frame (fun reading -> read_operand reading run value);
+                   Encoding.substitute_declared_type state (Mir.extract_operand_type value);
+                 term = State.reading_callback state (fun reading -> read_operand reading run value);
                })
        arguments)
 
-let read_call (frame : State.frame) run (call : Mir.call) ~result_type =
+let read_call (state : State.symbolic_state) run (call : Mir.call) ~result_type =
   match (call.callee.target, call.arguments) with
   | ( Trait_method { trait; name; _ },
       [
@@ -424,72 +424,72 @@ let read_call (frame : State.frame) run (call : Mir.call) ~result_type =
         };
       ] )
     when Well_known.is_method Equal_equal (Method { owner = trait.trait; name }) ->
-      let ty = compute_operand_type frame tested in
+      let ty = compute_operand_type state tested in
       Some
-        ( frame,
-          Values.make_text_match frame.environment frame.query (Facts.locate frame call.origin) ty
-            (read_operand frame run tested) text )
+        ( state,
+          Values.make_text_match state.environment state.query (Facts.locate state call.origin) ty
+            (read_operand state run tested) text )
   | _ ->
       let through =
         match call.callee.target with
         | Indirect callee ->
             Some
-              ( compute_operand_type frame callee,
-                State.reading_callback frame (fun reading -> read_operand reading run callee) )
+              ( compute_operand_type state callee,
+                State.reading_callback state (fun reading -> read_operand reading run callee) )
         | _ -> None
       in
-      let callee = resolve_callee frame call.callee ~lends:None in
-      let values = evaluate_call_values frame run ~at:call.origin callee call.arguments in
-      Calls.apply_call frame { origin = call.origin; type_ = result_type } callee ~through values
+      let callee = resolve_callee state call.callee ~lends:None in
+      let values = evaluate_call_values state run ~at:call.origin callee call.arguments in
+      Calls.apply_call state { origin = call.origin; type_ = result_type } callee ~through values
 
-let read_lend (frame : State.frame) run part (call : Mir.call) =
+let read_lend (state : State.symbolic_state) run part (call : Mir.call) =
   let mode = match run.infos.(part).kind with Lent mode -> mode | _ -> Language.Mode.Read in
-  let callee = resolve_callee frame call.callee ~lends:(Some mode) in
+  let callee = resolve_callee state call.callee ~lends:(Some mode) in
   let site : Invocation.site = { origin = call.origin; type_ = run.infos.(part).type_ } in
-  let values = evaluate_call_values frame run ~at:call.origin callee call.arguments in
+  let values = evaluate_call_values state run ~at:call.origin callee call.arguments in
   Option.map
-    (fun ({ frame = after; result; end_lend } : Calls.applied) ->
+    (fun ({ state = after; result; end_lend } : Calls.applied) ->
       let lent = write_place after run { root = Local part; projections = [] } result in
       match (end_lend, mode) with
       | Some end_lend, _ -> State.bind_lend lent (Locals.make_key run.infos part) end_lend
       | None, Language.Mode.Mut -> Facts.raise_bug "a `mut` lend that no call ends"
       | None, (Read | Own) -> lent)
-    (Calls.apply_lend frame site callee ~through:None values)
+    (Calls.apply_lend state site callee ~through:None values)
 
-let compute_target_type (frame : State.frame) run (target : Mir.place) =
+let compute_target_type (state : State.symbolic_state) run (target : Mir.place) =
   match target with
   | { root = Local local; projections = [] } -> run.infos.(local).type_
-  | _ -> compute_place_type frame run target
+  | _ -> compute_place_type state run target
 
 let lends_places (part : Mir.yielded) =
   match part with Built _ | Part (Borrow _) -> true | Part (Use _ | Take _ | Immediate _) -> false
 
-let rec read_yielded_value (frame : State.frame) run ~origin (part : Mir.yielded) =
+let rec read_yielded_value (state : State.symbolic_state) run ~origin (part : Mir.yielded) =
   match part with
-  | Part operand -> (frame, read_operand frame run operand)
+  | Part operand -> (state, read_operand state run operand)
   | Built { variant; fields; type_ } ->
-      let frame, values =
+      let state, values =
         List.fold_left
-          (fun (frame, values) (name, field) ->
-            let frame, term = read_yielded_value frame run ~origin field in
-            (frame, values @ [ (name, term) ]))
-          (frame, []) fields
+          (fun (state, values) (name, field) ->
+            let state, term = read_yielded_value state run ~origin field in
+            (state, values @ [ (name, term) ]))
+          (state, []) fields
       in
-      Values.apply_construct frame { origin; type_ } variant values
+      Values.apply_construct state { origin; type_ } variant values
 
-let rec write_back_part (environment : State.environment) run ty (part : Mir.yielded) frame after =
+let rec write_back_part (environment : State.environment) run ty (part : Mir.yielded) state after =
   match part with
-  | Part (Borrow { place; _ }) -> write_place frame run place after
+  | Part (Borrow { place; _ }) -> write_place state run place after
   | Built { variant; fields; _ } -> (
       match Encoding.find_constructors environment ty with
       | Some shape ->
           let shaped = Option.value (List.assoc_opt variant shape) ~default:[] in
           List.fold_left
-            (fun frame (name, field) ->
+            (fun state (name, field) ->
               match List.assoc_opt name shaped with
               | Some field_type when lends_places field ->
-                  let field_type = Encoding.substitute_type frame field_type in
-                  let selected = Values.project_field frame ty variant name field_type after in
+                  let field_type = Encoding.substitute_type state field_type in
+                  let selected = Values.project_field state ty variant name field_type after in
                   let value =
                     match variant with
                     | None -> selected
@@ -497,67 +497,68 @@ let rec write_back_part (environment : State.environment) run ty (part : Mir.yie
                         Logic.ite
                           (Logic.Is (Encoding.make_constructor_symbol ty variant, after))
                           selected
-                          (Encoding.arrive frame "lent" field_type)
+                          (Encoding.arrive state "lent" field_type)
                   in
-                  write_back_part environment run field_type field frame value
-              | _ -> frame)
-            frame fields
+                  write_back_part environment run field_type field state value
+              | _ -> state)
+            state fields
       | None -> Facts.raise_unsupported Whole_definition (Fields_of ty))
-  | Part (Use _ | Take _ | Immediate _) -> frame
+  | Part (Use _ | Take _ | Immediate _) -> state
 
-let bind_parts (frame : State.frame) run =
+let bind_parts (state : State.symbolic_state) run =
   Locals.fold
-    (fun key parts (frame : State.frame) ->
-      match (key, Locals.find_opt key frame.types, List.rev parts) with
-      | Locals.Mir_local _, _, _ -> frame
+    (fun key parts (state : State.symbolic_state) ->
+      match (key, Locals.find_opt key state.types, List.rev parts) with
+      | Locals.Mir_local _, _, _ -> state
       | _, Some ty, (first_condition, first) :: later -> (
           let read condition =
-            read_place (State.without_obligations (State.restrict frame condition)) run
+            read_place (State.without_obligations (State.restrict state condition)) run
           in
           try
-            State.bind frame key ty
+            State.bind state key ty
               (List.fold_left
                  (fun otherwise (condition, part) ->
                    Logic.ite condition (read condition part) otherwise)
                  (read first_condition first) later)
-          with Facts.Unsupported _ -> frame)
-      | _ -> frame)
-    frame.aliases frame
+          with Facts.Unsupported _ -> state)
+      | _ -> state)
+    state.aliases state
 
-let refresh_place (frame : State.frame) ty (place : State.passed_place) =
-  let fresh_value = Encoding.arrive frame "changed" ty in
-  let frame, end_write = place.write frame fresh_value in
-  end_write frame;
-  Validity.assume_valid frame ty fresh_value;
-  frame
+let refresh_place (state : State.symbolic_state) ty (place : State.passed_place) =
+  let fresh_value = Encoding.arrive state "changed" ty in
+  let state, end_write = place.write state fresh_value in
+  end_write state;
+  Validity.assume_valid state ty fresh_value;
+  state
 
-let record_todo (frame : State.frame) origin =
-  Query.add_hole frame.query (frame.source.key, Obligation.Node origin);
-  if frame.is_ghost then Values.note_unfinished frame
+let record_todo (state : State.symbolic_state) origin =
+  Query.add_hole state.query (state.source.key, Obligation.Node origin);
+  if state.is_ghost then Values.note_unfinished state
 
-let oblige_unreachable frame location =
-  Obligations.oblige frame location Unreachable_reached (Logic.Boolean false)
+let oblige_unreachable state location =
+  Obligations.oblige state location Unreachable_reached (Logic.Boolean false)
 
-let rec read_rvalue (frame : State.frame) run (value : Mir.rvalue) ~(site : Invocation.site) =
-  let location = Facts.locate frame site.origin in
-  let ty = Encoding.substitute_type frame site.type_ in
-  let translate_operand = read_operand frame run in
+let rec read_rvalue (state : State.symbolic_state) run (value : Mir.rvalue)
+    ~(site : Invocation.site) =
+  let location = Facts.locate state site.origin in
+  let ty = Encoding.substitute_type state site.type_ in
+  let translate_operand = read_operand state run in
   match value with
-  | Operand value -> (frame, translate_operand value)
+  | Operand value -> (state, translate_operand value)
   | Compare { comparison = compared; left; right } ->
-      ( frame,
-        Operations.compare_terms (compute_operand_type frame left) compared (translate_operand left)
+      ( state,
+        Operations.compare_terms (compute_operand_type state left) compared (translate_operand left)
           (translate_operand right) )
-  | Not inner -> (frame, Logic.not_ (translate_operand inner))
+  | Not inner -> (state, Logic.not_ (translate_operand inner))
   | Is_variant { place; variant } ->
-      let ty = compute_place_type frame run place in
-      if Encoding.find_constructors frame.environment ty = None then
+      let ty = compute_place_type state run place in
+      if Encoding.find_constructors state.environment ty = None then
         Facts.raise_unsupported location (Hidden_variant_of ty);
-      ( frame,
-        Logic.Is (Encoding.make_constructor_symbol ty (Some variant), read_place frame run place) )
+      ( state,
+        Logic.Is (Encoding.make_constructor_symbol ty (Some variant), read_place state run place) )
   | Copy copied_operand ->
       let declared =
-        Encoding.substitute_declared_type frame (Mir.extract_operand_type copied_operand)
+        Encoding.substitute_declared_type state (Mir.extract_operand_type copied_operand)
       in
       let term = translate_operand copied_operand in
       let literal =
@@ -565,75 +566,75 @@ let rec read_rvalue (frame : State.frame) run (value : Mir.rvalue) ~(site : Invo
         | Borrow { place = { root = Literal { value; _ }; projections = [] }; _ } -> Some value
         | _ -> None
       in
-      (Amounts.spend_copy ?literal frame ~declared term, term)
+      (Amounts.spend_copy ?literal state ~declared term, term)
   | Convert { conversion = Widen; value; converts_function_expression } ->
       Operations.check_widened location ~is_written:converts_function_expression
-        (compute_operand_type frame value)
+        (compute_operand_type state value)
         ty;
-      (frame, translate_operand value)
-  | Value_parameter parameter -> (frame, Models.make_value_term frame (Value_parameter parameter))
-  | Convert { conversion = To_integer | To_view; value; _ } -> (frame, translate_operand value)
+      (state, translate_operand value)
+  | Value_parameter parameter -> (state, Models.make_value_term state (Value_parameter parameter))
+  | Convert { conversion = To_integer | To_view; value; _ } -> (state, translate_operand value)
   | Convert { conversion = From_integer; value; _ } ->
-      (frame, Operations.convert_from_integer frame site (translate_operand value))
+      (state, Operations.convert_from_integer state site (translate_operand value))
   | Function_value { path; instantiation; is_argument } ->
-      (frame, Callbacks.read_named_function frame site path instantiation ~is_argument)
+      (state, Callbacks.read_named_function state site path instantiation ~is_argument)
   | Operation { operation; operands; type_arguments } ->
       let types =
         List.filter_map
-          (function Types.Type ty -> Some (Encoding.substitute_type frame ty) | _ -> None)
+          (function Types.Type ty -> Some (Encoding.substitute_type state ty) | _ -> None)
           type_arguments
       in
       let types = match types with [] -> [ ty ] | types -> types in
       let terms = List.map translate_operand operands in
-      ( frame,
-        Operations.translate_primitive_operation frame ~site operation types terms
+      ( state,
+        Operations.translate_primitive_operation state ~site operation types terms
           ~arguments:(List.map find_operand_origin operands) ~fallback:(fun () ->
-            Encoding.arrive frame "result" ty) )
+            Encoding.arrive state "result" ty) )
   | Construct { variant; fields; type_ } ->
-      Values.apply_construct frame { site with type_ } variant
+      Values.apply_construct state { site with type_ } variant
         (List.map (fun (name, field) -> (name, translate_operand field)) fields)
-  | Array elements -> Values.apply_list_literal frame site (List.map translate_operand elements)
+  | Array elements -> Values.apply_list_literal state site (List.map translate_operand elements)
   | Lambda { body; _ } ->
-      Lambdas.translate_lambda frame ~site
+      Lambdas.translate_lambda state ~site
         { code = run.lambdas.(body); lambdas = run.lambdas }
         ~stated:None
   | Specification Result -> (
-      match frame.result with
-      | Some result -> (frame, result)
+      match state.result with
+      | Some result -> (state, result)
       | None ->
           Facts.raise_bug "`%s` reads `result` outside an `ensures`"
-            (Names.show_key frame.source.key))
+            (Names.show_key state.source.key))
   | Specification (Entry local) -> (
-      match Locals.find_opt (Locals.make_key run.infos local) frame.old_locals with
-      | Some term -> (frame, term)
+      match Locals.find_opt (Locals.make_key run.infos local) state.old_locals with
+      | Some term -> (state, term)
       | None ->
           Facts.raise_bug "`%s` reads the entry value of %s, which the prover did not bind"
-            (Names.show_key frame.source.key)
+            (Names.show_key state.source.key)
             (describe_local run.infos.(local).kind))
   | Specification Visited -> (
-      match frame.visited with
-      | Some visited -> (frame, visited)
+      match state.visited with
+      | Some visited -> (state, visited)
       | None ->
           Facts.raise_bug "`%s` reads `visited` outside a loop's clause"
-            (Names.show_key frame.source.key))
-  | Specification Final_result -> (frame, Lending.read_final_result frame)
+            (Names.show_key state.source.key))
+  | Specification Final_result -> (state, Lending.read_final_result state)
   | Specification (Identical (first, second)) ->
       let first_value = translate_operand first and second_value = translate_operand second in
-      Values.assume_extensional frame (compute_operand_type frame first) first_value second_value;
-      (frame, Logic.equal first_value second_value)
+      Values.assume_extensional state (compute_operand_type state first) first_value second_value;
+      (state, Logic.equal first_value second_value)
   | Specification (Applied { function_; arguments; unconverted }) ->
       let values =
-        State.reading_callback frame (fun reading -> List.map (read_operand reading run) arguments)
+        State.reading_callback state (fun reading -> List.map (read_operand reading run) arguments)
       in
-      Values.apply_specification_function frame ~location function_ values
-        ~unconverted:(List.map (Encoding.substitute_type frame) unconverted)
-        ~types:(List.map (compute_operand_type frame) arguments)
+      Values.apply_specification_function state ~location function_ values
+        ~unconverted:(List.map (Encoding.substitute_type state) unconverted)
+        ~types:(List.map (compute_operand_type state) arguments)
   | Specification (Method_cost { metric; method_ }) ->
-      ( frame,
-        Amounts.compute_method_cost frame metric
-          (Callee.resolve frame method_ ~lends:None ~uses:Types.no_capabilities) )
+      ( state,
+        Amounts.compute_method_cost state metric
+          (Callee.resolve state method_ ~lends:None ~uses:Types.no_capabilities) )
   | Specification (Map entries) ->
-      Values.apply_map_literal frame ~ty ~location
+      Values.apply_map_literal state ~ty ~location
         (List.map
            (fun (key, entry) ->
              (find_operand_origin key, translate_operand key, translate_operand entry))
@@ -641,60 +642,60 @@ let rec read_rvalue (frame : State.frame) run (value : Mir.rvalue) ~(site : Invo
   | Specification (Quantified { quantifier; range; parameter; matches; body }) ->
       let range =
         match range with
-        | Over_type ty -> Models.Range_of_type (Encoding.substitute_type frame ty)
+        | Over_type ty -> Models.Range_of_type (Encoding.substitute_type state ty)
         | Over_range { start; stop; inclusive } ->
             Range_of_integers
               {
                 low = translate_operand start;
                 high = translate_operand stop;
                 inclusive;
-                type_ = compute_operand_type frame start;
+                type_ = compute_operand_type state start;
               }
       in
-      translate_quantifier_value frame run quantifier range ~parameter ~matches ~body
+      translate_quantifier_value state run quantifier range ~parameter ~matches ~body
 
-and translate_quantifier_value (frame : State.frame) run quantifier range ~parameter
+and translate_quantifier_value (state : State.symbolic_state) run quantifier range ~parameter
     ~(matches : Mir.block) ~(body : Mir.block) =
-  Models.quantify_over frame quantifier range
+  Models.quantify_over state quantifier range
     ~bind:(fun inner value ty -> State.bind inner (Locals.make_key run.infos parameter) ty value)
-    ~read:(fun body_frame _ ->
-      let after_matches, matched = read_value body_frame run matches in
+    ~read:(fun body_state _ ->
+      let after_matches, matched = read_value body_state run matches in
       let after, holds = read_value (State.restrict after_matches matched) run body in
-      ( State.copy_costs ~from:after body_frame,
+      ( State.copy_costs ~from:after body_state,
         match quantifier with
         | Forall -> Logic.( ==> ) matched holds
         | Exists -> Logic.( &&& ) matched holds ))
 
-and read_statements (frame : State.frame) run (statements : Mir.statement list) =
+and read_statements (state : State.symbolic_state) run (statements : Mir.statement list) =
   List.fold_left
-    (fun frame statement ->
-      Option.bind frame (fun frame ->
-          Option.map (fun frame -> bind_parts frame run) (read_statement frame run statement)))
-    (Some frame) statements
+    (fun state statement ->
+      Option.bind state (fun state ->
+          Option.map (fun state -> bind_parts state run) (read_statement state run statement)))
+    (Some state) statements
 
-and read_block (frame : State.frame) run (block : Mir.block) =
+and read_block (state : State.symbolic_state) run (block : Mir.block) =
   Option.map
     (fun after ->
       match block.value with
       | Some value -> (after, read_operand after run value)
       | None -> Facts.raise_bug "a block with no value, whose end control reaches")
-    (read_statements frame run block.statements)
+    (read_statements state run block.statements)
 
-and read_value (frame : State.frame) run (block : Mir.block) =
-  match read_block frame run block with
+and read_value (state : State.symbolic_state) run (block : Mir.block) =
+  match read_block state run block with
   | Some read -> read
   | None -> Facts.raise_unsupported Whole_definition Nonreturning_specification_call
 
-and read_choice (frame : State.frame) run (choice : Mir.choice) =
+and read_choice (state : State.symbolic_state) run (choice : Mir.choice) =
   match choice with
   | Conditional { condition; then_; else_ } ->
-      let* frame, test = read_block frame run condition in
-      Kernel.branch frame test
+      let* state, test = read_block state run condition in
+      Kernel.branch state test
         ~then_:(fun entered -> read_block entered run then_)
         ~else_:(fun entered -> read_block entered run else_)
         ~choose:Logic.ite
   | Cases cases ->
-      let rec find_first_taken (current : State.frame) = function
+      let rec find_first_taken (current : State.symbolic_state) = function
         | [] -> Facts.raise_bug "a `match` with no case"
         | (case : Mir.case) :: later ->
             let bound, matches = read_value current run case.tests in
@@ -722,9 +723,9 @@ and read_choice (frame : State.frame) run (choice : Mir.choice) =
                 ~else_:(fun not_taken -> find_first_taken not_taken later)
                 ~choose:Logic.ite
       in
-      find_first_taken frame cases
+      find_first_taken state cases
   | Connective { connective; left; right } ->
-      let* frame, left = read_block frame run left in
+      let* state, left = read_block state run left in
       let reads_right = match connective with And | Implies -> left | Or -> Logic.not_ left in
       let combine right =
         match connective with
@@ -732,7 +733,7 @@ and read_choice (frame : State.frame) run (choice : Mir.choice) =
         | Or -> Logic.( ||| ) left right
         | Implies -> Logic.( ==> ) left right
       in
-      Kernel.branch frame reads_right
+      Kernel.branch state reads_right
         ~then_:(fun entered -> read_block entered run right)
         ~else_:(fun skipped -> Some (skipped, Logic.Boolean (connective <> And)))
         ~choose:(fun _ right _ -> combine right)
@@ -742,23 +743,23 @@ and read_providing run ~refresh read =
   List.iter (fun exit -> leave run (map_exit refresh exit)) exits;
   reached
 
-and read_statement (frame : State.frame) run (statement : Mir.statement) =
-  let location = Facts.locate frame statement.origin in
-  Termination.reject_recursion_through_higher_order_argument frame location statement;
+and read_statement (state : State.symbolic_state) run (statement : Mir.statement) =
+  let location = Facts.locate state statement.origin in
+  Termination.reject_recursion_through_higher_order_argument state location statement;
   match statement.kind with
-  | Basic basic -> read_basic frame run statement basic
+  | Basic basic -> read_basic state run statement basic
   | Assert_by_bit_vector { names; code; _ } ->
-      read_bit_vector_assertion frame run statement names code
+      read_bit_vector_assertion state run statement names code
   | Provide { target; provided; body; _ } ->
-      read_provide frame run statement.origin target provided body
-  | Choose { target; choice } -> write_assignment run target (read_choice frame run choice)
-  | Yield { mode; part } -> read_yield frame run statement mode part
-  | Jump jump -> read_jump frame run statement jump
+      read_provide state run statement.origin target provided body
+  | Choose { target; choice } -> write_assignment run target (read_choice state run choice)
+  | Yield { mode; part } -> read_yield state run statement mode part
+  | Jump jump -> read_jump state run statement jump
   | Fork { fork; concurrent; branches } ->
-      read_fork frame run statement.origin fork ~concurrent branches
-  | Resume { winner; exits } -> read_resume frame run statement winner exits
+      read_fork state run statement.origin fork ~concurrent branches
+  | Resume { winner; exits } -> read_resume state run statement winner exits
   | While { loop; condition; body; failed; compared } ->
-      read_while frame run statement loop condition body failed compared
+      read_while state run statement loop condition body failed compared
   | For
       {
         loop = { quantified = Some { quantifier; decides }; _ };
@@ -768,12 +769,13 @@ and read_statement (frame : State.frame) run (statement : Mir.statement) =
         bindings;
         body;
       } ->
-      read_quantifier_loop frame run statement quantifier decides iteration part elements bindings
+      read_quantifier_loop state run statement quantifier decides iteration part elements bindings
         body
   | For { loop; iteration; part; elements; bindings = loop_bindings; body } ->
-      read_for frame run loop iteration part elements loop_bindings body
+      read_for state run loop iteration part elements loop_bindings body
 
-and read_bit_vector_assertion (frame : State.frame) run (statement : Mir.statement) names code =
+and read_bit_vector_assertion (state : State.symbolic_state) run (statement : Mir.statement) names
+    code =
   let named =
     List.map
       (fun local ->
@@ -782,21 +784,21 @@ and read_bit_vector_assertion (frame : State.frame) run (statement : Mir.stateme
         | { kind = Temporary | Lent _; _ } -> Facts.raise_bug "an assertion that names a temporary")
       names
   in
-  let frame, term = read_value frame run code in
-  Assertions.check_assertion frame ~origin:statement.origin
+  let state, term = read_value state run code in
+  Assertions.check_assertion state ~origin:statement.origin
     ~bit_vector:(Some (named, fun isolated -> snd (read_value isolated run code)))
     term;
-  Some frame
+  Some state
 
-and read_provide (frame : State.frame) run origin target provided (body : Mir.block) =
-  let location = Facts.locate frame origin in
+and read_provide (state : State.symbolic_state) run origin target provided (body : Mir.block) =
+  let location = Facts.locate state origin in
   List.iter
     (fun (implementation : Mir.provided) ->
       let origin = Option.value (find_operand_origin implementation.value) ~default:origin in
-      let argument_location = Facts.locate frame origin in
-      Validity.check_valid frame argument_location
-        (Encoding.substitute_type frame implementation.type_)
-        (read_operand frame run implementation.value)
+      let argument_location = Facts.locate state origin in
+      Validity.check_valid state argument_location
+        (Encoding.substitute_type state implementation.type_)
+        (read_operand state run implementation.value)
         ~deep:true
         ~moment:(When_passed { at = location; callee = None }))
     provided;
@@ -805,20 +807,20 @@ and read_provide (frame : State.frame) run origin target provided (body : Mir.bl
       (List.fold_left
          (fun total (implementation : Mir.provided) ->
            Logic.add total
-             (Potentials.compute_potential frame
-                (Encoding.substitute_type frame implementation.type_)
-                (read_operand (State.without_obligations frame) run implementation.value)))
+             (Potentials.compute_potential state
+                (Encoding.substitute_type state implementation.type_)
+                (read_operand (State.without_obligations state) run implementation.value)))
          Costs.zero provided)
   in
-  State.run_providing frame provided (fun ~pop inside_provide ->
-      let refresh (inside : State.frame) =
+  State.run_providing state provided (fun ~pop inside_provide ->
+      let refresh (inside : State.symbolic_state) =
         pop
           (Potentials.spend_provided
              (List.fold_left
-                (fun frame place ->
-                  let root = { (expand_place frame run place) with Mir.projections = [] } in
-                  refresh_place frame
-                    (compute_place_type frame run root)
+                (fun state place ->
+                  let root = { (expand_place state run place) with Mir.projections = [] } in
+                  refresh_place state
+                    (compute_place_type state run root)
                     (make_passed_place run root))
                 inside
                 (Mir.list_mut_provided_places provided))
@@ -827,49 +829,49 @@ and read_provide (frame : State.frame) run origin target provided (body : Mir.bl
       let read = read_providing run ~refresh (fun () -> read_block inside_provide run body) in
       write_assignment run target (Option.map (fun (after, term) -> (refresh after, term)) read))
 
-and read_yield (frame : State.frame) run (statement : Mir.statement) mode part =
+and read_yield (state : State.symbolic_state) run (statement : Mir.statement) mode part =
   let origin = statement.origin in
-  let frame, handed = read_yielded_value frame run ~origin part in
+  let state, handed = read_yielded_value state run ~origin part in
   let part_type =
     match part with
-    | Part operand -> compute_operand_type frame operand
-    | Built { type_; _ } -> Encoding.substitute_type frame type_
+    | Part operand -> compute_operand_type state operand
+    | Built { type_; _ } -> Encoding.substitute_type state type_
   in
   let lent, after =
-    Lending.lend_part frame origin mode ~handed ~lends_places:(lends_places part)
-      ~write_back:(fun frame final ->
-        write_back_part frame.environment run part_type part frame final)
+    Lending.lend_part state origin mode ~handed ~lends_places:(lends_places part)
+      ~write_back:(fun state final ->
+        write_back_part state.environment run part_type part state final)
   in
   leave run (Lends lent);
   Some after
 
-and read_jump (frame : State.frame) run (statement : Mir.statement) (jump : Mir.jump) =
-  let location = Facts.locate frame statement.origin in
+and read_jump (state : State.symbolic_state) run (statement : Mir.statement) (jump : Mir.jump) =
+  let location = Facts.locate state statement.origin in
   (match jump with
   | Return returned ->
       leave run
         (Returns
            {
-             frame;
-             returned = Option.map (read_operand frame run) returned;
+             state;
+             returned = Option.map (read_operand state run) returned;
              return_origin = statement.origin;
            })
-  | Break -> leave run (Breaks frame)
-  | Continue -> leave run (Continues frame)
+  | Break -> leave run (Breaks state)
+  | Continue -> leave run (Continues state)
   | Cancel { task; winner; number; returned } -> (
-      let frame =
-        State.bind frame
+      let state =
+        State.bind state
           (Locals.make_key run.infos winner)
           (Types.make_builtin UInt32)
           (Logic.Integer (Z.of_int number))
       in
-      let frame =
+      let state =
         match returned with
         | Some (value, local) ->
-            State.bind frame (Locals.make_key run.infos local)
-              (compute_operand_type frame value)
-              (read_operand frame run value)
-        | None -> frame
+            State.bind state (Locals.make_key run.infos local)
+              (compute_operand_type state value)
+              (read_operand state run value)
+        | None -> state
       in
       match task with
       | Branch _ ->
@@ -878,16 +880,17 @@ and read_jump (frame : State.frame) run (statement : Mir.statement) (jump : Mir.
             :: Option.to_list
                  (Option.map (fun (_, local) -> Locals.make_key run.infos local) returned)
           in
-          leave run (Leaves_branch { task; exit = { exited = frame; exit_locals } })
-      | Iteration { loop } -> leave run (Leaves_iteration { loop; frame }))
+          leave run (Leaves_branch { task; exit = { exited = state; exit_locals } })
+      | Iteration { loop } -> leave run (Leaves_iteration { loop; state }))
   | Unreachable -> ()
-  | Written_unreachable -> oblige_unreachable frame location
-  | Todo -> record_todo frame statement.origin);
+  | Written_unreachable -> oblige_unreachable state location
+  | Todo -> record_todo state statement.origin);
   None
 
-and read_fork (frame : State.frame) run origin fork ~concurrent (branches : Mir.block list) =
+and read_fork (state : State.symbolic_state) run origin fork ~concurrent (branches : Mir.block list)
+    =
   let list_branch_changes (branch : Mir.block) at =
-    compute_changes frame.environment run at [ branch ]
+    compute_changes state.environment run at [ branch ]
   in
   let read_branch index (branch : Mir.block) ~passes_other_exits_on start =
     let other_changes =
@@ -910,7 +913,7 @@ and read_fork (frame : State.frame) run origin fork ~concurrent (branches : Mir.
                   (Lends
                      {
                        lent with
-                       lent_frame = Kernel.forget_changes lent.lent_frame (Lazy.force other_changes);
+                       lent_state = Kernel.forget_changes lent.lent_state (Lazy.force other_changes);
                      });
               None
           | Returns _ | Breaks _ | Continues _ | Leaves_iteration _ | Leaves_branch _ ->
@@ -918,7 +921,7 @@ and read_fork (frame : State.frame) run origin fork ~concurrent (branches : Mir.
               None)
         exits )
   in
-  Forks.read frame origin ~concurrent
+  Forks.read state origin ~concurrent
     (List.mapi
        (fun index (branch : Mir.block) : Forks.branch ->
          {
@@ -929,9 +932,9 @@ and read_fork (frame : State.frame) run origin fork ~concurrent (branches : Mir.
          })
        branches)
 
-and read_resume (frame : State.frame) run (statement : Mir.statement) winner exits =
+and read_resume (state : State.symbolic_state) run (statement : Mir.statement) winner exits =
   let won =
-    read_operand frame run
+    read_operand state run
       (Use
          {
            place = { root = Local winner; projections = [] };
@@ -941,31 +944,31 @@ and read_resume (frame : State.frame) run (statement : Mir.statement) winner exi
   in
   let others, resumed =
     List.fold_left
-      (fun (frame, resumed) (number, (exit : Mir.early_exit)) ->
+      (fun (state, resumed) (number, (exit : Mir.early_exit)) ->
         let has_won = Logic.equal won (Logic.Integer (Z.of_int number)) in
-        ( State.restrict frame (Logic.not_ has_won),
+        ( State.restrict state (Logic.not_ has_won),
           resumed
           @ Option.to_list
-              (read_statements (State.restrict frame has_won) run exit.resumed.statements) ))
-      (frame, [])
+              (read_statements (State.restrict state has_won) run exit.resumed.statements) ))
+      (state, [])
       (List.mapi (fun index exit -> (index + 1, exit)) exits)
   in
-  Kernel.join_frames (others :: resumed)
+  Kernel.join_states (others :: resumed)
 
-and read_while (frame : State.frame) run (statement : Mir.statement) (loop : Mir.loop) condition
-    (body : Mir.block) failed compared =
-  Loops.run_while_loop frame
+and read_while (state : State.symbolic_state) run (statement : Mir.statement) (loop : Mir.loop)
+    condition (body : Mir.block) failed compared =
+  Loops.run_while_loop state
     {
       while_at = loop.origin;
-      while_clauses = Loops.keep_holding_clauses frame.environment frame.query loop.clauses;
-      changed = compute_changes frame.environment run frame (Mir.list_nested_blocks statement);
-      bind_parts = (fun frame -> bind_parts frame run);
+      while_clauses = Loops.keep_holding_clauses state.environment state.query loop.clauses;
+      changed = compute_changes state.environment run state (Mir.list_nested_blocks statement);
+      bind_parts = (fun state -> bind_parts state run);
       test = (fun head -> read_block head run condition);
       run_body =
         (fun entered ->
           read_iteration run ~loop:loop.node ~havoc_other_iterations:Fun.id (fun () ->
               read_statements entered run body.statements));
-      on_failure = (fun frame -> read_statements frame run failed);
+      on_failure = (fun state -> read_statements state run failed);
       measure_operands =
         Option.map
           (fun ({ statements; comparison; left; right } : Mir.compared) ->
@@ -973,28 +976,28 @@ and read_while (frame : State.frame) run (statement : Mir.statement) (loop : Mir
               fun at ->
                 let after =
                   List.fold_left
-                    (fun frame statement ->
-                      Option.value (read_statement frame run statement) ~default:frame)
+                    (fun state statement ->
+                      Option.value (read_statement state run statement) ~default:state)
                     at statements
                 in
                 (read_operand after run left, read_operand after run right) ))
           compared;
     }
 
-and read_quantifier_loop (frame : State.frame) run (statement : Mir.statement) quantifier decides
-    iteration part elements (bindings : Mir.block) (body : Mir.block) =
-  let frame =
-    match elements with Some elements -> fst (read_value frame run elements.count) | None -> frame
+and read_quantifier_loop (state : State.symbolic_state) run (statement : Mir.statement) quantifier
+    decides iteration part elements (bindings : Mir.block) (body : Mir.block) =
+  let state =
+    match elements with Some elements -> fst (read_value state run elements.count) | None -> state
   in
   let range : Models.quantified_range =
     match iteration with
     | Range { start; stop; inclusive } ->
         Range_of_integers
           {
-            low = read_operand frame run start;
-            high = read_operand frame run stop;
+            low = read_operand state run start;
+            high = read_operand state run stop;
             inclusive;
-            type_ = compute_operand_type frame start;
+            type_ = compute_operand_type state start;
           }
     | Pull _ -> Facts.raise_bug "a quantifier loop that pulls from a cursor"
   in
@@ -1007,20 +1010,20 @@ and read_quantifier_loop (frame : State.frame) run (statement : Mir.statement) q
       }
   in
   let after, term =
-    translate_quantifier_value frame run quantifier range ~parameter:part
+    translate_quantifier_value state run quantifier range ~parameter:part
       ~matches:
         { statements = []; value = Some (Immediate { value = Boolean true; type_ = Types.bool }) }
       ~body:{ statements = bindings.statements @ body.statements; value = Some decision }
   in
   Some (write_place after run { root = Local decides; projections = [] } term)
 
-and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
+and read_for (state : State.symbolic_state) run (loop : Mir.loop) iteration part elements
     (loop_bindings : Mir.block) (body : Mir.block) =
   if loop.schedule = Concurrent then
-    Obligations.check_ruled_out_uses frame loop.origin
+    Obligations.check_ruled_out_uses state loop.origin
       (Types.make_capability_set [ Capability (Well_known.make_path Tasks) ]);
-  let frame =
-    match elements with Some elements -> fst (read_value frame run elements.count) | None -> frame
+  let state =
+    match elements with Some elements -> fst (read_value state run elements.count) | None -> state
   in
   let find_lent_mode (elements : Mir.elements) =
     match elements.element with
@@ -1046,7 +1049,7 @@ and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
       match loop.schedule with
       | Concurrent ->
           let changed =
-            lazy (compute_changes frame.environment run inside [ loop_bindings; body ])
+            lazy (compute_changes state.environment run inside [ loop_bindings; body ])
           in
           fun exited ->
             let forgotten = Kernel.forget_changes exited (Lazy.force changed) in
@@ -1061,17 +1064,17 @@ and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
         read_statements inside run (loop_bindings.statements @ body.statements))
   in
   let bindings = loop_bindings.statements and after_bindings = body.statements in
-  let bind_element frame element =
-    let frame =
-      State.bind frame (Locals.make_key run.infos part)
-        (Encoding.substitute_type frame run.infos.(part).type_)
+  let bind_element state element =
+    let state =
+      State.bind state (Locals.make_key run.infos part)
+        (Encoding.substitute_type state run.infos.(part).type_)
         element
     in
     List.fold_left
-      (fun frame statement -> Option.value (read_statement frame run statement) ~default:frame)
-      frame bindings
+      (fun state statement -> Option.value (read_statement state run statement) ~default:state)
+      state bindings
   in
-  let translate_operand = read_operand frame run in
+  let translate_operand = read_operand state run in
   let iterated = match iteration with Pull { cursor; _ } -> [ cursor ] | Range _ -> [] in
   let iterable =
     match iteration with
@@ -1081,15 +1084,15 @@ and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
         Over_cursor
           {
             cursor = make_passed_place run cursor;
-            cursor_type = compute_place_type frame run cursor;
-            next = resolve_callee frame next ~lends:None;
+            cursor_type = compute_place_type state run cursor;
+            next = resolve_callee state next ~lends:None;
             next_origin;
           }
   in
   let for_loop =
     {
       Loops.for_at = loop.origin;
-      for_clauses = Loops.keep_holding_clauses frame.environment frame.query loop.clauses;
+      for_clauses = Loops.keep_holding_clauses state.environment state.query loop.clauses;
       iterable;
       element_type = run.infos.(part).type_;
       lent_element =
@@ -1097,14 +1100,14 @@ and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
           (fun (elements : Mir.elements) ->
             match elements.element with
             | Lent_by_call part -> run.infos.(part).type_
-            | Sequence_element { place; _ } -> compute_place_type frame run place)
+            | Sequence_element { place; _ } -> compute_place_type state run place)
           elements;
       invariant_count = count_kept_by_iterations;
       collection =
         Option.map
-          (fun (elements : Mir.elements) frame ->
-            ( compute_place_type frame run elements.collection,
-              read_place (State.without_obligations frame) run elements.collection ))
+          (fun (elements : Mir.elements) state ->
+            ( compute_place_type state run elements.collection,
+              read_place (State.without_obligations state) run elements.collection ))
           elements;
       element_call =
         Option.bind elements (fun (elements : Mir.elements) ->
@@ -1117,15 +1120,15 @@ and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
             | (Read | Own), Lent_by_call lent ->
                 Some
                   (fun at ->
-                    let rec lend frame = function
+                    let rec lend state = function
                       | [] -> Facts.raise_bug "a loop over elements that no statement lends"
                       | (statement : Mir.statement) :: rest -> (
-                          let frame =
-                            Option.value (read_statement frame run statement) ~default:frame
+                          let state =
+                            Option.value (read_statement state run statement) ~default:state
                           in
                           match statement.kind with
-                          | Basic (Lend { part; _ }) when part = lent -> frame
-                          | _ -> lend frame rest)
+                          | Basic (Lend { part; _ }) when part = lent -> state
+                          | _ -> lend state rest)
                     in
                     read_place
                       (lend (State.stop_counting at) after_bindings)
@@ -1133,18 +1136,18 @@ and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
                       { root = Local lent; projections = [] }));
       bind_element;
       compute_changed_in =
-        (fun frame ->
-          compute_changes ~also:iterated frame.environment run frame [ loop_bindings; body ]);
+        (fun state ->
+          compute_changes ~also:iterated state.environment run state [ loop_bindings; body ]);
       compute_changed_by_body =
-        (fun frame -> compute_changes frame.environment run frame [ loop_bindings; body ]);
+        (fun state -> compute_changes state.environment run state [ loop_bindings; body ]);
       run_body;
-      bind_parts = (fun frame -> bind_parts frame run);
+      bind_parts = (fun state -> bind_parts state run);
     }
   in
-  let ended = Loops.run_for_loop frame for_loop in
+  let ended = Loops.run_for_loop state for_loop in
   if loop.schedule = Concurrent then Option.map Amounts.spend_wait_for_tasks ended else ended
 
-and read_basic (frame : State.frame) run (statement : Mir.statement) (basic : Mir.basic) =
+and read_basic (state : State.symbolic_state) run (statement : Mir.statement) (basic : Mir.basic) =
   match basic with
   | Assign
       {
@@ -1154,25 +1157,25 @@ and read_basic (frame : State.frame) run (statement : Mir.statement) (basic : Mi
       } ->
       let key = Locals.make_key run.infos local in
       Some
-        (State.bind_alias frame key (Encoding.substitute_type frame run.infos.(local).type_) place)
+        (State.bind_alias state key (Encoding.substitute_type state run.infos.(local).type_) place)
   | Assign { target; value = Lambda { is_argument = true; _ }; _ } ->
       Some
-        (write_place frame run target
-           (Encoding.arrive frame "lambda" (compute_place_type frame run target)))
+        (write_place state run target
+           (Encoding.arrive state "lambda" (compute_place_type state run target)))
   | Assign { target; value } -> (
-      let read (reading : State.frame) =
+      let read (reading : State.symbolic_state) =
         read_rvalue reading run value
-          ~site:{ origin = statement.origin; type_ = compute_target_type frame run target }
+          ~site:{ origin = statement.origin; type_ = compute_target_type state run target }
       in
       match (target, value) with
       | { root = Local held; projections = [] }, (Operand _ | Convert { conversion = Widen; _ })
         when match run.infos.(held).kind with Temporary | Lent _ -> true | Source _ -> false ->
-          write_assignment run target (Some (State.run_reading_callback frame read))
-      | _ -> write_assignment run target (Some (read frame)))
-  | Call { destination; call } -> read_call_statement frame run ~destination call
-  | Live _ | Loan_start _ | Loan_end _ | Echo _ -> Some frame
+          write_assignment run target (Some (State.run_reading_callback state read))
+      | _ -> write_assignment run target (Some (read state)))
+  | Call { destination; call } -> read_call_statement state run ~destination call
+  | Live _ | Loan_start _ | Loan_end _ | Echo _ -> Some state
   | Dead locals ->
-      if frame.makes_obligations then
+      if state.makes_obligations then
         List.iter
           (fun local ->
             let info = run.infos.(local) in
@@ -1187,37 +1190,37 @@ and read_basic (frame : State.frame) run (statement : Mir.statement) (basic : Mi
                        | None -> Compiler_local))
               | Source { is_var = false; _ } | Lent _ -> None
             in
-            match (moment, Locals.find_opt (Locals.make_key run.infos local) frame.locals) with
+            match (moment, Locals.find_opt (Locals.make_key run.infos local) state.locals) with
             | Some moment, Some term when Hashtbl.mem run.changed_in_place local ->
-                Validity.check_valid frame (Facts.locate frame info.origin)
-                  (Encoding.substitute_type frame info.type_)
+                Validity.check_valid state (Facts.locate state info.origin)
+                  (Encoding.substitute_type state info.type_)
                   term ~deep:true ~moment
             | _ -> ())
           locals;
-      let frame =
+      let state =
         List.fold_left
-          (fun (frame : State.frame) local ->
-            match Locals.find_opt (Locals.make_key run.infos local) frame.lends with
+          (fun (state : State.symbolic_state) local ->
+            match Locals.find_opt (Locals.make_key run.infos local) state.lends with
             | Some lent ->
                 let final =
-                  read_place (State.without_obligations frame) run
+                  read_place (State.without_obligations state) run
                     { root = Local local; projections = [] }
                 in
                 List.fold_left
-                  (fun frame (lent_on, write_back) ->
-                    Kernel.when_ frame lent_on (fun lent -> write_back lent final))
-                  frame lent
-            | None -> frame)
-          frame (List.rev locals)
+                  (fun state (lent_on, write_back) ->
+                    Kernel.when_ state lent_on (fun lent -> write_back lent final))
+                  state lent
+            | None -> state)
+          state (List.rev locals)
       in
-      Some (State.drop_locals frame (List.map (Locals.make_key run.infos) locals))
-  | Lend { part; call } -> read_lend frame run part call
+      Some (State.drop_locals state (List.map (Locals.make_key run.infos) locals))
+  | Lend { part; call } -> read_lend state run part call
   | Assert condition ->
-      Assertions.check_assertion frame ~origin:statement.origin ~bit_vector:None
-        (read_operand frame run condition);
-      Some frame
+      Assertions.check_assertion state ~origin:statement.origin ~bit_vector:None
+        (read_operand state run condition);
+      Some state
   | Ghost_assert { condition; by_bit_vector } ->
-      let frame, term = Validity.read_specification frame condition in
+      let state, term = Validity.read_specification state condition in
       let list_named () =
         List.map
           (fun parameter ->
@@ -1227,36 +1230,36 @@ and read_basic (frame : State.frame) run (statement : Mir.statement) (basic : Mi
                 Facts.raise_bug "an assertion's formula that takes no local")
           condition.parameters
       in
-      Assertions.check_assertion frame ~origin:condition.origin
+      Assertions.check_assertion state ~origin:condition.origin
         ~bit_vector:
           (if by_bit_vector then
              Some
                ( list_named (),
                  fun isolated ->
-                   snd (frame.environment.read_formula isolated condition ~arguments:[]) )
+                   snd (state.environment.read_formula isolated condition ~arguments:[]) )
            else None)
         term;
-      Some frame
-  | Proof code -> Some (State.restrict frame (Logic.not_ (Values.run_ghost_code frame code)))
+      Some state
+  | Proof code -> Some (State.restrict state (Logic.not_ (Values.run_ghost_code state code)))
   | Evaluated_assert code ->
       let symbol =
         Logic.Symbol.Evaluated
           (Assertion
              {
-               definition = frame.source.key.path;
+               definition = state.source.key.path;
                condition = Source.locate_origin statement.origin;
              })
       in
-      Query.declare frame.query (Logic.Constant (symbol, Logic.Bool));
+      Query.declare state.query (Logic.Constant (symbol, Logic.Bool));
       let _, holds =
-        State.run_as_specification ~is_ghost:true frame (fun specification ->
+        State.run_as_specification ~is_ghost:true state (fun specification ->
             Lambdas.run_code specification code ~type_:Types.bool)
       in
-      Facts.assume frame (Logic.equal (Logic.Symbol symbol) holds);
-      let location = Facts.locate frame statement.origin in
-      Obligations.oblige ~is_proven_by_evaluation:true frame location
+      Facts.assume state (Logic.equal (Logic.Symbol symbol) holds);
+      let location = Facts.locate state statement.origin in
+      Obligations.oblige ~is_proven_by_evaluation:true state location
         (match statement.origin with
-        | Written _ -> Assertion_may_fail { clause = Facts.quote frame.source statement.origin }
+        | Written _ -> Assertion_may_fail { clause = Facts.quote state.source statement.origin }
         | Desugared _ ->
             Desugared_assertion_may_fail
               {
@@ -1268,23 +1271,23 @@ and read_basic (frame : State.frame) run (statement : Mir.statement) (basic : Mi
                         (fun (asserted : Mir.statement) ->
                           match asserted.kind with
                           | Basic (Call { call; _ }) ->
-                              (Call_edges.resolve_callee frame.environment.lookups.interface
-                                 frame.substitution call.callee.target)
+                              (Call_edges.resolve_callee state.environment.lookups.interface
+                                 state.substitution call.callee.target)
                                 .target
                           | _ -> None)
                         (List.rev code.body.code.statements);
                   };
               })
         holds;
-      Some frame
+      Some state
 
-and read_call_statement (frame : State.frame) run ~destination (call : Mir.call) =
+and read_call_statement (state : State.symbolic_state) run ~destination (call : Mir.call) =
   let result_type =
     match destination with
-    | Some destination -> compute_target_type frame run destination
+    | Some destination -> compute_target_type state run destination
     | None -> Types.unit
   in
-  match read_call frame run call ~result_type with
+  match read_call state run call ~result_type with
   | Some (after, term) -> (
       match destination with
       | Some destination -> Some (write_place after run destination term)
@@ -1292,15 +1295,15 @@ and read_call_statement (frame : State.frame) run ~destination (call : Mir.call)
   | None -> None
 
 and write_assignment run (target : Mir.place) read =
-  let* frame, term = read in
-  Some (write_place frame run target term)
+  let* state, term = read in
+  Some (write_place state run target term)
 
 let make_run ~locals ~lambdas =
   { infos = locals; changed_in_place = Hashtbl.create 4; lambdas; newest_exits = [] }
 
-let read_formula (frame : State.frame) (formula : Mir.formula) ~arguments =
+let read_formula (state : State.symbolic_state) (formula : Mir.formula) ~arguments =
   let run = make_run ~locals:formula.locals ~lambdas:formula.lambdas in
-  let inside = State.enter_body ~remove_temporaries:true ~is_ghost:true frame in
+  let inside = State.enter_body ~remove_temporaries:true ~is_ghost:true state in
   let inside =
     if arguments = [] then inside
     else
@@ -1312,13 +1315,13 @@ let read_formula (frame : State.frame) (formula : Mir.formula) ~arguments =
             argument)
         inside formula.parameters arguments
   in
-  Facts.run_in_source frame (fun () ->
+  Facts.run_in_source state (fun () ->
       match read_block inside run formula.value with
-      | Some (after, term) -> (State.copy_costs ~from:after frame, term)
-      | None when Types.equal formula.type_ Types.bool -> (frame, Logic.Boolean true)
-      | None -> (frame, Encoding.arrive frame "unfinished" formula.type_))
+      | Some (after, term) -> (State.copy_costs ~from:after state, term)
+      | None when Types.equal formula.type_ Types.bool -> (state, Logic.Boolean true)
+      | None -> (state, Encoding.arrive state "unfinished" formula.type_))
 
-let read_body (start : State.frame) ~(lambdas : Mir.body array) (body : Mir.body) =
+let read_body (start : State.symbolic_state) ~(lambdas : Mir.body array) (body : Mir.body) =
   let run = make_run ~locals:body.locals ~lambdas in
   let start = State.enter_body start in
   let rec list_returned_locals (block : Mir.block) =
@@ -1333,9 +1336,9 @@ let read_body (start : State.frame) ~(lambdas : Mir.body array) (body : Mir.body
   in
   let start =
     List.fold_left
-      (fun frame local ->
-        let ty = Encoding.substitute_type frame body.locals.(local).type_ in
-        State.bind frame (Locals.make_key run.infos local) ty (Encoding.arrive frame "returned" ty))
+      (fun state local ->
+        let ty = Encoding.substitute_type state body.locals.(local).type_ in
+        State.bind state (Locals.make_key run.infos local) ty (Encoding.arrive state "returned" ty))
       start (list_returned_locals body.code)
   in
   match collect_exits run (fun () -> read_statements start run body.code.statements) with

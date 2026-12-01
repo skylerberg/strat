@@ -14,36 +14,36 @@ let name_term query ty term =
     named
 
 type applied = {
-  frame : State.frame;
+  state : State.symbolic_state;
   result : Logic.term;
-  end_lend : (State.frame -> Logic.term -> State.frame) option;
+  end_lend : (State.symbolic_state -> Logic.term -> State.symbolic_state) option;
 }
 
 type havoc = {
-  after : State.frame;
+  after : State.symbolic_state;
   written : (int * Logic.term) list;
-  end_writes : State.frame -> unit;
+  end_writes : State.symbolic_state -> unit;
 }
 
 let find_written havoc (passed : State.passed) =
   Option.value (List.assoc_opt passed.position havoc.written) ~default:passed.term
 
-let havoc_mut (frame : State.frame) (values : State.passed list) ~list_modified =
+let havoc_mut (state : State.symbolic_state) (values : State.passed list) ~list_modified =
   List.fold_left
     (fun havoc (passed : State.passed) ->
-      let frame = havoc.after in
+      let state = havoc.after in
       match (passed.mode, passed.passed_place) with
       | Language.Mode.Mut, Some place ->
           let changed =
             Option.bind (list_modified passed.position)
-              (Intrinsics.havoc_modified_parts frame passed.type_ passed.term)
+              (Intrinsics.havoc_modified_parts state passed.type_ passed.term)
           in
           let term =
             match changed with
             | Some term -> term
-            | None -> Encoding.arrive frame "changed" passed.type_
+            | None -> Encoding.arrive state "changed" passed.type_
           in
-          let after, end_write = place.write frame term in
+          let after, end_write = place.write state term in
           {
             after;
             written = (passed.position, term) :: havoc.written;
@@ -53,28 +53,30 @@ let havoc_mut (frame : State.frame) (values : State.passed list) ~list_modified 
                 end_write ended);
           }
       | _ -> havoc)
-    { after = frame; written = []; end_writes = ignore }
+    { after = state; written = []; end_writes = ignore }
     values
 
-let find_lacked_capability (frame : State.frame) (callee : Callee.t) substitution
+let find_lacked_capability (state : State.symbolic_state) (callee : Callee.t) substitution
     (conditional : Mir.conditional_use) =
   List.find_opt
     (fun capability ->
-      not (Obligations.is_available frame capability || Types.has_capability capability callee.uses))
+      not (Obligations.is_available state capability || Types.has_capability capability callee.uses))
     (List.map Types.find_base
        (Types.list_capabilities
           (Types.substitute_capabilities substitution
              (Types.make_capability_set [ conditional.capability ]))))
 
-let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : State.contract)
-    ~location ~origin ~path ~substitution_of ~recursive_callee ~read_entry_frame =
+let oblige_preconditions (state : State.symbolic_state) (callee : Callee.t)
+    (contract : State.contract) ~location ~origin ~path ~substitution_of ~recursive_callee
+    ~read_entry_state =
   Option.iter
     (fun recursive ->
-      Termination.check_recursive_call frame location ~origin ~path contract.callee_clauses
-        ~is_self_call:(Path.equal recursive frame.environment.node)
-        ~callee_entry:(read_entry_frame frame contract.callee_clauses))
+      Termination.check_recursive_call state location ~origin ~path contract.callee_clauses
+        ~is_self_call:(Path.equal recursive state.environment.node)
+        ~callee_entry:(read_entry_state state contract.callee_clauses))
     recursive_callee;
-  let oblige_each (clauses : State.clauses) (entry : State.frame) requirements ~make_obligation =
+  let oblige_each (clauses : State.clauses) (entry : State.symbolic_state) requirements
+      ~make_obligation =
     List.map
       (fun (requirement : Mir.requirement) ->
         let clause = requirement.clause in
@@ -89,27 +91,27 @@ let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : S
   let call : Catalog.Prover.call = { at = location; callee = Some path } in
   let precondition_clauses = Contracts.select_precondition_clauses contract in
   let required =
-    if List.exists (Path.equal path) frame.callees_whose_requires_are_read then Logic.Boolean true
+    if List.exists (Path.equal path) state.callees_whose_requires_are_read then Logic.Boolean true
     else
       Logic.conjunction
         (oblige_each precondition_clauses
-           (State.guard_requires (read_entry_frame frame precondition_clauses) path)
+           (State.guard_requires (read_entry_state state precondition_clauses) path)
            precondition_clauses.requires
            ~make_obligation:(fun (clause : Mir.formula) ~cited ~quoted term ->
-             Obligations.oblige ~cited ~holds_when:clause.holds_when frame location
+             Obligations.oblige ~cited ~holds_when:clause.holds_when state location
                (Precondition_may_fail { clause = quoted; call })
                term))
   in
   List.iter
     (fun conditional ->
       match
-        find_lacked_capability frame callee (substitution_of contract.callee_clauses) conditional
+        find_lacked_capability state callee (substitution_of contract.callee_clauses) conditional
       with
       | Some capability ->
           ignore
-            (oblige_each contract.callee_clauses (read_entry_frame frame contract.callee_clauses)
+            (oblige_each contract.callee_clauses (read_entry_state state contract.callee_clauses)
                conditional.unless ~make_obligation:(fun _ ~cited ~quoted term ->
-                 Obligations.oblige ~cited frame location
+                 Obligations.oblige ~cited state location
                    (Precondition_may_use { capability; clause = quoted; call })
                    term))
       | None -> ())
@@ -117,7 +119,7 @@ let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : S
   required
 
 type call = {
-  at_call : State.frame;
+  at_call : State.symbolic_state;
   site : Invocation.site;
   callee : Callee.t;
   definition : Callee.definition;
@@ -139,12 +141,12 @@ type logic_application = {
 let list_arguments (values : State.passed list) =
   List.map (fun (passed : State.passed) -> (passed.position, passed.term)) values
 
-let read_entry_frame (definition : Callee.definition) (values : State.passed list)
-    (base : State.frame) (clauses : State.clauses) =
-  Contracts.make_entry_frame base clauses ~arguments:(list_arguments values)
+let read_entry_state (definition : Callee.definition) (values : State.passed list)
+    (base : State.symbolic_state) (clauses : State.clauses) =
+  Contracts.make_entry_state base clauses ~arguments:(list_arguments values)
     ~substitution:(definition.substitution_of clauses)
 
-let apply_logic_function (after : State.frame) (call : call) =
+let apply_logic_function (after : State.symbolic_state) (call : call) =
   let ({ path; type_arguments; substitution_of; _ } : Callee.definition) = call.definition in
   let parameters = call.contract.callee_clauses.parameters in
   let passed =
@@ -183,8 +185,8 @@ let apply_logic_function (after : State.frame) (call : call) =
       }
   end
 
-let assume_changed_validity (after : State.frame) (values : State.passed list) ~changed ~left_valid
-    =
+let assume_changed_validity (after : State.symbolic_state) (values : State.passed list) ~changed
+    ~left_valid =
   List.iter
     (fun (passed : State.passed) ->
       if passed.mode = Language.Mode.Mut then
@@ -196,9 +198,9 @@ let assume_changed_validity (after : State.frame) (values : State.passed list) ~
         | None -> ())
     values
 
-let is_abstracted_trait_call (frame : State.frame) (definition : Callee.definition) =
-  match (frame.environment.proven_laws, definition.trait_method) with
-  | Some (proven_trait, proven_type), Some trait_method when frame.bound <> [] ->
+let is_abstracted_trait_call (state : State.symbolic_state) (definition : Callee.definition) =
+  match (state.environment.proven_laws, definition.trait_method) with
+  | Some (proven_trait, proven_type), Some trait_method when state.bound <> [] ->
       let is_same_type = Types.equal trait_method.self_type proven_type in
       let is_ordering =
         match trait_method.self_type with
@@ -206,22 +208,22 @@ let is_abstracted_trait_call (frame : State.frame) (definition : Callee.definiti
         | _ -> false
       in
       let is_supertrait_equal =
-        Laws.is_assuming_law frame.query
+        Laws.is_assuming_law state.query
         && Well_known.is Equal trait_method.trait.trait
         && (not is_ordering)
         && (not (Well_known.is Equal proven_trait.trait))
         && List.exists
              (fun (required : Types.trait_reference) -> Well_known.is Equal required.trait)
-             (Interface.Properties.list_bound_closure frame.environment.lookups.interface
+             (Interface.Properties.list_bound_closure state.environment.lookups.interface
                 ~self:proven_type proven_trait)
       in
       ((Path.equal trait_method.trait.trait proven_trait.trait && not is_same_type)
       || is_supertrait_equal)
-      && Laws.can_assume_laws frame trait_method.trait trait_method.self_type
+      && Laws.can_assume_laws state trait_method.trait trait_method.self_type
   | _ -> false
 
-let enter_instantiation (frame : State.frame) (definition : Callee.definition) =
-  if is_abstracted_trait_call frame definition then None
+let enter_instantiation (state : State.symbolic_state) (definition : Callee.definition) =
+  if is_abstracted_trait_call state definition then None
   else
     let size = ref 0 in
     List.iter
@@ -239,12 +241,14 @@ let enter_instantiation (frame : State.frame) (definition : Callee.definition) =
     if
       List.for_all
         (fun (outer, outer_size) -> (not (Path.equal definition.path outer)) || size < outer_size)
-        frame.instantiating
+        state.instantiating
     then
-      Some (fun (entered : State.frame) -> State.guard_instantiation entered definition.path size)
+      Some
+        (fun (entered : State.symbolic_state) ->
+          State.guard_instantiation entered definition.path size)
     else None
 
-let state_axiom (after : State.frame) (call : call) applied =
+let state_axiom (after : State.symbolic_state) (call : call) applied =
   let environment = call.at_call.environment in
   if
     (not call.may_abort)
@@ -254,12 +258,13 @@ let state_axiom (after : State.frame) (call : call) applied =
   then
     Option.iter
       (fun { application; is_on_bound_values; _ } ->
-        Contract_axioms.state after application call.contract
+        Contract_axioms.state_contract after application call.contract
           ~substitution_of:call.definition.substitution_of ~result_type:call.result_type
           ~group_member:call.callee.group_member ~is_on_bound_values)
       applied
 
-let assume_ensures (call : call) ~(after : State.frame) ~changed ~applied ~result ~final is_kept =
+let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~applied ~result ~final
+    is_kept =
   let arguments = list_arguments call.values in
   let proves_the_axiom_domain =
     List.for_all
@@ -286,17 +291,17 @@ let assume_ensures (call : call) ~(after : State.frame) ~changed ~applied ~resul
   in
   List.fold_left
     (fun defining_term (clauses : State.clauses) ->
-      let ensures_frame =
-        Contracts.make_exit_frame after clauses ~entries:arguments ~exits ~result:(Some result)
+      let ensures_state =
+        Contracts.make_exit_state after clauses ~entries:arguments ~exits ~result:(Some result)
           ~substitution:(call.definition.substitution_of clauses)
       in
-      let ensures_frame =
-        Option.fold ~none:ensures_frame ~some:(State.with_final_result ensures_frame) final
+      let ensures_state =
+        Option.fold ~none:ensures_state ~some:(State.with_final_result ensures_state) final
       in
       List.fold_left
         (fun defining_term (clause : Mir.formula) ->
           if is_kept clause && not (is_in_axiom clauses clause) then
-            match Validity.read_specification ensures_frame clause with
+            match Validity.read_specification ensures_state clause with
             | _, term -> (
                 Facts.assume after (Logic.( ==> ) call.required term);
                 match (applied, defining_term) with
@@ -308,13 +313,14 @@ let assume_ensures (call : call) ~(after : State.frame) ~changed ~applied ~resul
     None
     (Contracts.list_clause_sets call.contract)
 
-let spend (call : call) ~(before : State.frame) ~(after : State.frame) ~changed ~result ~final =
+let spend (call : call) ~(before : State.symbolic_state) ~(after : State.symbolic_state) ~changed
+    ~result ~final =
   Amounts.spend_contract_call ~before ~after call.site call.callee call.definition call.contract
     call.values ~changed ~result ~result_type:call.declared_result_type ~final
-    ~is_recursive:call.is_recursive ~bind_frame:(fun clauses ->
-      State.with_result (read_entry_frame call.definition call.values after clauses) (Some result))
+    ~is_recursive:call.is_recursive ~bind_state:(fun clauses ->
+      State.with_result (read_entry_state call.definition call.values after clauses) (Some result))
 
-let end_lend (call : call) ~applied ~result ~where_lent (ended : State.frame) final =
+let end_lend (call : call) ~applied ~result ~where_lent (ended : State.symbolic_state) final =
   let havoc =
     havoc_mut ended
       (List.filter (fun (passed : State.passed) -> passed.position = 0) call.values)
@@ -338,7 +344,7 @@ let end_lend (call : call) ~applied ~result ~where_lent (ended : State.frame) fi
   havoc.end_writes after;
   after
 
-let call_contract (frame : State.frame) (site : Invocation.site) (callee : Callee.t)
+let call_contract (state : State.symbolic_state) (site : Invocation.site) (callee : Callee.t)
     (definition : Callee.definition) (contract : State.contract) (values : State.passed list)
     ~recursive_callee =
   let is_logic_call =
@@ -348,21 +354,21 @@ let call_contract (frame : State.frame) (site : Invocation.site) (callee : Calle
     if is_logic_call then
       List.map
         (fun (passed : State.passed) ->
-          if passed.mode = Language.Mode.Mut || Logic.mentions frame.bound passed.term then passed
-          else { passed with term = name_term frame.query passed.type_ passed.term })
+          if passed.mode = Language.Mode.Mut || Logic.mentions state.bound passed.term then passed
+          else { passed with term = name_term state.query passed.type_ passed.term })
         values
     else values
   in
   let required =
-    oblige_preconditions frame callee contract ~location:(Facts.locate frame site.origin)
+    oblige_preconditions state callee contract ~location:(Facts.locate state site.origin)
       ~origin:site.origin ~path:definition.path ~substitution_of:definition.substitution_of
       ~recursive_callee
-      ~read_entry_frame:(read_entry_frame definition values)
+      ~read_entry_state:(read_entry_state definition values)
   in
-  let declared_result_type = Encoding.substitute_declared_type frame site.type_ in
+  let declared_result_type = Encoding.substitute_declared_type state site.type_ in
   let call =
     {
-      at_call = frame;
+      at_call = state;
       site;
       callee;
       definition;
@@ -371,14 +377,14 @@ let call_contract (frame : State.frame) (site : Invocation.site) (callee : Calle
       required;
       declared_result_type;
       result_type = Types.erase_views declared_result_type;
-      may_abort = Callee.may_abort frame.environment definition;
+      may_abort = Callee.may_abort state.environment definition;
       is_recursive = Option.is_some recursive_callee;
     }
   in
-  let is_unspecified_application = call.may_abort && frame.is_ghost in
+  let is_unspecified_application = call.may_abort && state.is_ghost in
   let havoc =
-    havoc_mut frame values
-      ~list_modified:(Contracts.list_modified_parts frame.environment definition.path)
+    havoc_mut state values
+      ~list_modified:(Contracts.list_modified_parts state.environment definition.path)
   in
   let after = havoc.after and changed = List.rev havoc.written in
   let applied = if is_logic_call then apply_logic_function after call else None in
@@ -389,12 +395,12 @@ let call_contract (frame : State.frame) (site : Invocation.site) (callee : Calle
   in
   if is_unspecified_application then
     match result with
-    | Logic.Apply (symbol, _) -> Query.note_withheld frame.query symbol definition.path
+    | Logic.Apply (symbol, _) -> Query.note_withheld state.query symbol definition.path
     | _ -> ()
   else Validity.assume_valid (State.restrict_unless_proven after required) call.result_type result;
   assume_changed_validity after values ~changed ~left_valid:None;
   let defining_term =
-    Option.bind (enter_instantiation frame definition) (fun enter ->
+    Option.bind (enter_instantiation state definition) (fun enter ->
         state_axiom (enter after) call applied;
         if is_unspecified_application then None
         else
@@ -418,7 +424,7 @@ let call_contract (frame : State.frame) (site : Invocation.site) (callee : Calle
   | `Lends, Some Language.Mode.Mut ->
       havoc.end_writes after;
       {
-        frame = after;
+        state = after;
         result = returned;
         end_lend =
           Some
@@ -426,33 +432,33 @@ let call_contract (frame : State.frame) (site : Invocation.site) (callee : Calle
                ~where_lent:(List.filter (fun (position, _) -> position <> 0) changed));
       }
   | (`Lends | `Returns), _ ->
-      let after = spend call ~before:frame ~after ~changed ~result ~final:None in
+      let after = spend call ~before:state ~after ~changed ~result ~final:None in
       havoc.end_writes after;
-      { frame = after; result = returned; end_lend = None }
+      { state = after; result = returned; end_lend = None }
 
 type modelled =
   | By_contract of applied
-  | Without_contract of (State.frame * Logic.term) option
+  | Without_contract of (State.symbolic_state * Logic.term) option
   | Lent_without_contract of applied
 
-let havoc_whole_arguments frame values = havoc_mut frame values ~list_modified:(fun _ -> None)
+let havoc_whole_arguments state values = havoc_mut state values ~list_modified:(fun _ -> None)
 
-let call_definition_without_a_contract (frame : State.frame) location (callee : Callee.t)
+let call_definition_without_a_contract (state : State.symbolic_state) location (callee : Callee.t)
     (definition : Callee.definition) (values : State.passed list) ~result_type =
-  let list_modified = Contracts.list_modified_parts frame.environment definition.path in
-  let havoc_and_spend frame =
-    let havoc = havoc_mut frame values ~list_modified in
-    let frame = Amounts.spend_call_without_a_contract havoc.after callee values in
-    havoc.end_writes frame;
-    frame
+  let list_modified = Contracts.list_modified_parts state.environment definition.path in
+  let havoc_and_spend state =
+    let havoc = havoc_mut state values ~list_modified in
+    let state = Amounts.spend_call_without_a_contract havoc.after callee values in
+    havoc.end_writes state;
+    state
   in
   match callee.lends with
   | Some Language.Mode.Mut ->
-      let frame = (havoc_mut frame values ~list_modified).after in
+      let state = (havoc_mut state values ~list_modified).after in
       Lent_without_contract
         {
-          frame;
-          result = Encoding.arrive frame "result" result_type;
+          state;
+          result = Encoding.arrive state "result" result_type;
           end_lend =
             Some
               (fun ended final ->
@@ -461,10 +467,10 @@ let call_definition_without_a_contract (frame : State.frame) location (callee : 
                 havoc_and_spend ended);
         }
   | Some (Read | Own) | None ->
-      let frame = havoc_and_spend frame in
-      Without_contract (Some (frame, Encoding.arrive frame "result" result_type))
+      let state = havoc_and_spend state in
+      Without_contract (Some (state, Encoding.arrive state "result" result_type))
 
-let find_compiler_given_result (frame : State.frame)
+let find_compiler_given_result (state : State.symbolic_state)
     ({ trait; self_type; evidence; name } : Callee.trait_method) (values : State.passed list) =
   let operands = List.map (fun (passed : State.passed) -> passed.term) values in
   let method_ = Well_known.find_method (Path.Method { owner = trait.trait; name }) in
@@ -481,142 +487,142 @@ let find_compiler_given_result (frame : State.frame)
               (method_, Types.find_integer_range self_type, Types.find_integer_bits self_type)
             with
            | Some Fixed_width_integer_minimum_value, Some (low, _), _ ->
-               Some (frame, Logic.Integer low)
+               Some (state, Logic.Integer low)
            | Some Fixed_width_integer_maximum_value, Some (_, high), _ ->
-               Some (frame, Logic.Integer high)
-           | Some Fixed_width_integer_bit_width, _, Some (bits, _) -> Some (frame, Logic.int bits)
+               Some (state, Logic.Integer high)
+           | Some Fixed_width_integer_bit_width, _, Some (bits, _) -> Some (state, Logic.int bits)
            | _ -> None))
   | Some Equal_equal, _, [ left; right ]
-    when Encoding.is_equality_identity frame.environment self_type ->
-      Some (Without_contract (Some (frame, Logic.equal left right)))
+    when Encoding.is_equality_identity state.environment self_type ->
+      Some (Without_contract (Some (state, Logic.equal left right)))
   | _ -> None
 
-let call_function_value (frame : State.frame) (site : Invocation.site) ~through
+let call_function_value (state : State.symbolic_state) (site : Invocation.site) ~through
     (values : State.passed list) ~result_type ~declared_result_type =
   let function_type, called =
     match through with
     | Some (Types.Function function_type, called) -> (function_type, called)
     | Some _ | None -> Facts.raise_bug "a call through a value that is not a function"
   in
-  let location = Facts.locate frame site.origin in
+  let location = Facts.locate state site.origin in
   let entries = List.map (fun (passed : State.passed) -> passed.term) values in
-  let is_defined = Callbacks.oblige_requires frame site called entries in
-  let before = frame in
+  let is_defined = Callbacks.oblige_requires state site called entries in
+  let before = state in
   let havoc =
-    havoc_mut frame values ~list_modified:(Types.list_function_modified_parts function_type)
+    havoc_mut state values ~list_modified:(Types.list_function_modified_parts function_type)
   in
-  let frame = havoc.after in
+  let state = havoc.after in
   let result =
     if Callbacks.is_in_the_logic function_type then begin
       let term = Callbacks.apply_function function_type called entries in
       Facts.assume
-        (State.restrict_unless_proven frame is_defined)
+        (State.restrict_unless_proven state is_defined)
         (Encoding.make_in_range result_type term);
       term
     end
-    else Encoding.arrive frame "result" result_type
+    else Encoding.arrive state "result" result_type
   in
   let is_unspecified_application =
-    frame.is_ghost && not (Types.states_no_allocation function_type.costs)
+    state.is_ghost && not (Types.states_no_allocation function_type.costs)
   in
   if not is_unspecified_application then
-    Validity.assume_valid (State.restrict_unless_proven frame is_defined) result_type result;
-  let frame =
-    Amounts.spend_indirect_call ~before ~after:frame ~location function_type called values
+    Validity.assume_valid (State.restrict_unless_proven state is_defined) result_type result;
+  let state =
+    Amounts.spend_indirect_call ~before ~after:state ~location function_type called values
       ~changed:(List.rev havoc.written) ~result_type:declared_result_type ~result
   in
   if not is_unspecified_application then
     Callbacks.assume_returned
-      (State.restrict_unless_proven frame is_defined)
+      (State.restrict_unless_proven state is_defined)
       function_type called ~entries
       ~exits:(List.map (find_written havoc) values)
       ~result;
   List.iter
     (fun (passed : State.passed) ->
       Option.iter
-        (Validity.assume_valid frame passed.type_)
+        (Validity.assume_valid state passed.type_)
         (List.assoc_opt passed.position havoc.written))
     values;
-  havoc.end_writes frame;
-  (frame, result)
+  havoc.end_writes state;
+  (state, result)
 
-let call_intrinsic (frame : State.frame) ~(site : Invocation.site) operation type_arguments
+let call_intrinsic (state : State.symbolic_state) ~(site : Invocation.site) operation type_arguments
     (values : State.passed list) ~result_type ~declared_result_type =
   let havoc =
     match (operation : Intrinsic.operation) with
-    | Lend _ -> { after = frame; written = []; end_writes = ignore }
-    | Scalar _ | Buffer _ | Runtime _ -> havoc_whole_arguments frame values
+    | Lend _ -> { after = state; written = []; end_writes = ignore }
+    | Scalar _ | Buffer _ | Runtime _ -> havoc_whole_arguments state values
   in
-  let frame = havoc.after in
+  let state = havoc.after in
   let changed = List.map (find_written havoc) values in
   let types =
     List.filter_map
-      (function Types.Type ty -> Some (Encoding.substitute_type frame ty) | _ -> None)
+      (function Types.Type ty -> Some (Encoding.substitute_type state ty) | _ -> None)
       type_arguments
   in
   let result =
-    Intrinsics.translate_intrinsic frame ~site operation types values ~changed result_type
+    Intrinsics.translate_intrinsic state ~site operation types values ~changed result_type
   in
-  let frame =
-    Amounts.spend_intrinsic frame operation values ~changed:(List.rev havoc.written)
+  let state =
+    Amounts.spend_intrinsic state operation values ~changed:(List.rev havoc.written)
       ~result_type:declared_result_type ~result
   in
-  havoc.end_writes frame;
-  (frame, result)
+  havoc.end_writes state;
+  (state, result)
 
-let apply_lend (frame : State.frame) (site : Invocation.site) (callee : Callee.t) ~through
+let apply_lend (state : State.symbolic_state) (site : Invocation.site) (callee : Callee.t) ~through
     (values : State.passed list) =
-  let location = Facts.locate frame site.origin in
-  Obligations.check_ruled_out_uses frame site.origin callee.uses;
-  let declared_result_type = Encoding.substitute_declared_type frame site.type_ in
+  let location = Facts.locate state site.origin in
+  Obligations.check_ruled_out_uses state site.origin callee.uses;
+  let declared_result_type = Encoding.substitute_declared_type state site.type_ in
   let result_type = Types.erase_views declared_result_type in
   (match callee.target with
   | Intrinsic _ -> ()
   | Definition _ | Function_value ->
       List.iter
         (fun (passed : State.passed) ->
-          Validity.check_valid frame location passed.type_ passed.term ~deep:true
+          Validity.check_valid state location passed.type_ passed.term ~deep:true
             ~moment:(When_passed { at = location; callee = None }))
         values);
-  let recursive_callee = Termination.find_recursive_callee frame location callee.group_member in
+  let recursive_callee = Termination.find_recursive_callee state location callee.group_member in
   let call_definition (definition : Callee.definition) =
     match definition.contract with
     | Some contract ->
-        By_contract (call_contract ~recursive_callee frame site callee definition contract values)
+        By_contract (call_contract ~recursive_callee state site callee definition contract values)
     | None ->
-        call_definition_without_a_contract frame location callee definition values ~result_type
+        call_definition_without_a_contract state location callee definition values ~result_type
   in
   let modelled =
     match callee.target with
     | Definition ({ trait_method = Some trait_method; _ } as definition) ->
         let result =
-          match find_compiler_given_result frame trait_method values with
+          match find_compiler_given_result state trait_method values with
           | Some given -> given
           | None -> call_definition definition
         in
-        Laws.assume_laws frame trait_method.trait trait_method.self_type
+        Laws.assume_laws state trait_method.trait trait_method.self_type
           ~method_name:trait_method.name;
         result
     | Definition definition -> call_definition definition
     | Function_value ->
         Without_contract
-          (Some (call_function_value frame site ~through values ~result_type ~declared_result_type))
+          (Some (call_function_value state site ~through values ~result_type ~declared_result_type))
     | Intrinsic { operation; type_arguments } ->
         Without_contract
           (Some
-             (call_intrinsic frame ~site operation type_arguments values ~result_type
+             (call_intrinsic state ~site operation type_arguments values ~result_type
                 ~declared_result_type))
   in
   match modelled with
   | By_contract applied -> Some applied
   | Without_contract returned ->
-      Termination.reject_uncompared_recursion frame location recursive_callee;
-      Option.map (fun (frame, result) -> { frame; result; end_lend = None }) returned
+      Termination.reject_uncompared_recursion state location recursive_callee;
+      Option.map (fun (state, result) -> { state; result; end_lend = None }) returned
   | Lent_without_contract applied ->
-      Termination.reject_uncompared_recursion frame location recursive_callee;
+      Termination.reject_uncompared_recursion state location recursive_callee;
       Some applied
 
-let apply_call (frame : State.frame) site callee ~through values =
+let apply_call (state : State.symbolic_state) site callee ~through values =
   Option.map
-    (fun { frame; result; _ } -> (frame, result))
-    (apply_lend frame site callee ~through values)
+    (fun { state; result; _ } -> (state, result))
+    (apply_lend state site callee ~through values)

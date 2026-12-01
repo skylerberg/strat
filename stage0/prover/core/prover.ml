@@ -129,7 +129,7 @@ let prove (lookups : Lookups.t) (key : Names.key) =
   with Facts.Unsupported { location; construct; foreign_definition } ->
     Unsupported { location; construct; foreign = foreign_definition }
 
-type state = {
+type proof_state = {
   site : Catalog.Prover.t;
   is_proven : bool;
   trusts_compiled_code : bool;
@@ -303,7 +303,7 @@ let explain_failure (posed : posed_obligation) answer ~is_refuted : Catalog.Prov
 let fail_site failure =
   { site = failure; is_proven = false; trusts_compiled_code = false; failure = Some failure }
 
-let list_states posed ~answers ~refutations =
+let list_proof_states posed ~answers ~refutations =
   match posed with
   | Unreadable failure -> [ fail_site failure ]
   | Posed { obligations; failed_evaluations } ->

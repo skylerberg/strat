@@ -43,8 +43,9 @@ type environment = {
   inductive_heads : Path.t list;
   policy : obligation_policy;
   memos : Private_state.t;
-  read_formula : frame -> Mir.formula -> arguments:Logic.term list -> frame * Logic.term;
-  run_body : frame -> lambdas:Mir.body array -> Mir.body -> body_exits;
+  read_formula :
+    symbolic_state -> Mir.formula -> arguments:Logic.term list -> symbolic_state * Logic.term;
+  run_body : symbolic_state -> lambdas:Mir.body array -> Mir.body -> body_exits;
 }
 
 and known_function =
@@ -56,9 +57,9 @@ and known_function =
       group_member : Path.t option;
       may_abort : bool;
     }
-  | Own of { name : string; callback : Mir.callback; inherited : frame option }
+  | Own of { name : string; callback : Mir.callback; inherited : symbolic_state option }
 
-and frame = private {
+and symbolic_state = private {
   environment : environment;
   query : Query.t;
   source : source;
@@ -77,7 +78,7 @@ and frame = private {
   spent : (Costs.counter * Logic.term) list;
   conditional_counters : Costs.counter list;
   aliases : (Logic.term * Mir.place) list Locals.t;
-  lends : (Logic.term * (frame -> Logic.term -> frame)) list Locals.t;
+  lends : (Logic.term * (symbolic_state -> Logic.term -> symbolic_state)) list Locals.t;
   callbacks : (Logic.term * (Types.function_type * known_function)) list;
   available : Types.capability_set;
   provided : Mir.provided list list;
@@ -98,8 +99,14 @@ and definition_entry = {
 }
 
 and ranked_value = { position : int; type_ : Types.ty; value : Logic.term }
-and function_exit = { frame : frame; returned : Logic.term option; return_origin : Source.origin }
-and lent_part = { lent_frame : frame; lent_origin : Source.origin }
+
+and function_exit = {
+  state : symbolic_state;
+  returned : Logic.term option;
+  return_origin : Source.origin;
+}
+
+and lent_part = { lent_state : symbolic_state; lent_origin : Source.origin }
 and body_exits = { returns : function_exit list; lends : lent_part list }
 
 type changed_part = {
@@ -110,8 +117,8 @@ type changed_part = {
 }
 
 type passed_place = {
-  read : frame -> Logic.term;
-  write : frame -> Logic.term -> frame * (frame -> unit);
+  read : symbolic_state -> Logic.term;
+  write : symbolic_state -> Logic.term -> symbolic_state * (symbolic_state -> unit);
 }
 
 type passed = {
@@ -135,86 +142,115 @@ type call_argument =
       lambda : lambda_code;
     }
 
-val make_empty_frame :
+val make_empty_state :
   ?substitution:Types.substitution ->
   ?is_ghost:bool ->
   ?available:Types.capability_set ->
   environment ->
   Query.t ->
   source ->
-  frame
+  symbolic_state
 
-val enter_top_level : ?bound:Logic.symbol list -> frame -> frame
+val enter_top_level : ?bound:Logic.symbol list -> symbolic_state -> symbolic_state
 
-val make_clause_frame :
+val make_clause_state :
   ?locals:Logic.term Locals.t ->
   ?types:Types.ty Locals.t ->
   ?old_locals:Logic.term Locals.t ->
   ?result:Logic.term option ->
   ?substitution:Types.substitution ->
   ?callbacks:(Logic.term * (Types.function_type * known_function)) list ->
-  frame ->
+  symbolic_state ->
   source ->
-  frame
+  symbolic_state
 
-val in_caller_context : from:frame -> frame -> frame
+val in_caller_context : from:symbolic_state -> symbolic_state -> symbolic_state
 
 val enter_body :
   ?remove_temporaries:bool ->
   ?is_ghost:bool ->
   ?available:Types.capability_set ->
   ?terminates:bool ->
-  frame ->
-  frame
+  symbolic_state ->
+  symbolic_state
 
-val restrict : frame -> Logic.term -> frame
-val is_unreachable : frame -> bool
-val restrict_unless_proven : frame -> Logic.term -> frame
-val collapse_unchanged_condition : outer:frame -> entered:frame -> frame -> frame
-val without_obligations : frame -> frame
-val run_without_obligations : frame -> (frame -> frame option) -> frame option
-val with_bound : frame -> Logic.symbol list -> frame
-val under_binder : frame -> Logic.symbol -> Logic.sort -> Logic.term -> frame
-val filter_binders : frame -> (Logic.symbol * Logic.sort * Logic.term -> bool) -> frame
-val outside_binders : ?clear_binders:bool -> frame -> frame
-val bind : frame -> Locals.key -> Types.ty -> Logic.term -> frame
-val update_local : frame -> Locals.key -> Logic.term -> frame
-val snapshot_entry : frame -> frame
-val at_entry : frame -> frame
-val with_result : frame -> Logic.term option -> frame
-val with_final_result : frame -> Logic.term -> frame
-val with_visited : frame -> Logic.term option -> frame
-val bind_alias : frame -> Locals.key -> Types.ty -> Mir.place -> frame
-val bind_lend : frame -> Locals.key -> (frame -> Logic.term -> frame) -> frame
-val drop_locals : frame -> Locals.key list -> frame
-val bind_callback : frame -> Logic.term -> Types.function_type -> known_function -> frame
+val restrict : symbolic_state -> Logic.term -> symbolic_state
+val is_unreachable : symbolic_state -> bool
+val restrict_unless_proven : symbolic_state -> Logic.term -> symbolic_state
+
+val collapse_unchanged_condition :
+  outer:symbolic_state -> entered:symbolic_state -> symbolic_state -> symbolic_state
+
+val without_obligations : symbolic_state -> symbolic_state
+
+val run_without_obligations :
+  symbolic_state -> (symbolic_state -> symbolic_state option) -> symbolic_state option
+
+val with_bound : symbolic_state -> Logic.symbol list -> symbolic_state
+val under_binder : symbolic_state -> Logic.symbol -> Logic.sort -> Logic.term -> symbolic_state
+
+val filter_binders :
+  symbolic_state -> (Logic.symbol * Logic.sort * Logic.term -> bool) -> symbolic_state
+
+val outside_binders : ?clear_binders:bool -> symbolic_state -> symbolic_state
+val bind : symbolic_state -> Locals.key -> Types.ty -> Logic.term -> symbolic_state
+val update_local : symbolic_state -> Locals.key -> Logic.term -> symbolic_state
+val snapshot_entry : symbolic_state -> symbolic_state
+val at_entry : symbolic_state -> symbolic_state
+val with_result : symbolic_state -> Logic.term option -> symbolic_state
+val with_final_result : symbolic_state -> Logic.term -> symbolic_state
+val with_visited : symbolic_state -> Logic.term option -> symbolic_state
+val bind_alias : symbolic_state -> Locals.key -> Types.ty -> Mir.place -> symbolic_state
+
+val bind_lend :
+  symbolic_state -> Locals.key -> (symbolic_state -> Logic.term -> symbolic_state) -> symbolic_state
+
+val drop_locals : symbolic_state -> Locals.key list -> symbolic_state
+
+val bind_callback :
+  symbolic_state -> Logic.term -> Types.function_type -> known_function -> symbolic_state
 
 val set_costs :
-  ?conditional_counters:Costs.counter list -> frame -> (Costs.counter * Logic.term) list -> frame
+  ?conditional_counters:Costs.counter list ->
+  symbolic_state ->
+  (Costs.counter * Logic.term) list ->
+  symbolic_state
 
-val stop_counting : frame -> frame
-val copy_costs : from:frame -> frame -> frame
-val run_providing : frame -> Mir.provided list -> (pop:(frame -> frame) -> frame -> 'a) -> 'a
+val stop_counting : symbolic_state -> symbolic_state
+val copy_costs : from:symbolic_state -> symbolic_state -> symbolic_state
+
+val run_providing :
+  symbolic_state ->
+  Mir.provided list ->
+  (pop:(symbolic_state -> symbolic_state) -> symbolic_state -> 'a) ->
+  'a
 
 val run_as_specification :
-  ?is_ghost:bool -> ?holds_when:Types.condition -> frame -> (frame -> frame * 'a) -> frame * 'a
+  ?is_ghost:bool ->
+  ?holds_when:Types.condition ->
+  symbolic_state ->
+  (symbolic_state -> symbolic_state * 'a) ->
+  symbolic_state * 'a
 
-val reading_callback : frame -> (frame -> 'a) -> 'a
-val run_reading_callback : frame -> (frame -> frame * 'a) -> frame * 'a
-val guard_validating : frame -> Types.ty -> frame
-val guard_instantiation : frame -> Path.t -> int -> frame
-val guard_requires : frame -> Path.t -> frame
-val with_definition_entry : frame -> definition_entry -> frame
-val with_lent_part_type : frame -> Types.ty -> frame
+val reading_callback : symbolic_state -> (symbolic_state -> 'a) -> 'a
 
-val join_frame :
-  frame ->
+val run_reading_callback :
+  symbolic_state -> (symbolic_state -> symbolic_state * 'a) -> symbolic_state * 'a
+
+val guard_validating : symbolic_state -> Types.ty -> symbolic_state
+val guard_instantiation : symbolic_state -> Path.t -> int -> symbolic_state
+val guard_requires : symbolic_state -> Path.t -> symbolic_state
+val with_definition_entry : symbolic_state -> definition_entry -> symbolic_state
+val with_lent_part_type : symbolic_state -> Types.ty -> symbolic_state
+
+val join_state :
+  symbolic_state ->
   condition:Logic.term ->
   locals:Logic.term Locals.t ->
   types:Types.ty Locals.t ->
   aliases:(Logic.term * Mir.place) list Locals.t ->
-  lends:(Logic.term * (frame -> Logic.term -> frame)) list Locals.t ->
+  lends:(Logic.term * (symbolic_state -> Logic.term -> symbolic_state)) list Locals.t ->
   spent:(Costs.counter * Logic.term) list ->
   result:Logic.term option ->
   final_result:Logic.term option ->
-  frame
+  symbolic_state

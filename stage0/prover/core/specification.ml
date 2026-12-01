@@ -7,24 +7,24 @@ type t = {
   has_ensures : bool;
 }
 
-let assume_requires (frame : State.frame) specification entries =
-  State.restrict frame (Logic.conjunction (List.map snd (specification.list_requires entries)))
+let assume_requires (state : State.symbolic_state) specification entries =
+  State.restrict state (Logic.conjunction (List.map snd (specification.list_requires entries)))
 
-let oblige_each (frame : State.frame) location clauses ~describe =
-  List.iter (fun (clause, term) -> Obligations.oblige frame location (describe clause) term) clauses
+let oblige_each (state : State.symbolic_state) location clauses ~describe =
+  List.iter (fun (clause, term) -> Obligations.oblige state location (describe clause) term) clauses
 
-let oblige_requires frame location specification entries ~describe =
+let oblige_requires state location specification entries ~describe =
   let required = specification.list_requires entries in
-  oblige_each frame location required ~describe;
+  oblige_each state location required ~describe;
   Logic.conjunction (List.map snd required)
 
-let assume_ensures (frame : State.frame) specification ~entries ~exits ~result =
+let assume_ensures (state : State.symbolic_state) specification ~entries ~exits ~result =
   List.iter
-    (fun (_, term) -> Facts.assume frame term)
+    (fun (_, term) -> Facts.assume state term)
     (specification.list_ensures ~entries ~exits ~result)
 
-let refine (frame : State.frame) location ~by refined entries ~havoc ~describe_ensures =
-  let at_call = assume_requires frame refined entries in
+let refine (state : State.symbolic_state) location ~by refined entries ~havoc ~describe_ensures =
+  let at_call = assume_requires state refined entries in
   let executed =
     Option.map
       (fun (specify, describe) ->

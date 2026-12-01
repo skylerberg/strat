@@ -1,20 +1,24 @@
 val run_lambda_body :
-  ?enter:(State.frame -> State.frame) ->
+  ?enter:(State.symbolic_state -> State.symbolic_state) ->
   ?is_ghost:bool ->
-  State.frame ->
+  State.symbolic_state ->
   lambdas:Mir.body array ->
   Mir.body ->
   type_:Types.ty ->
-  (State.frame * Logic.term) option
+  (State.symbolic_state * Logic.term) option
 
-val run_code : State.frame -> Mir.t -> type_:Types.ty -> State.frame * Logic.term
+val run_code : State.symbolic_state -> Mir.t -> type_:Types.ty -> State.symbolic_state * Logic.term
 
 val translate_lambda :
-  State.frame ->
+  State.symbolic_state ->
   site:Invocation.site ->
   State.lambda_code ->
   stated:Callbacks.parameter_contract ->
-  State.frame * Logic.term
+  State.symbolic_state * Logic.term
 
 val make_passed_values :
-  State.frame -> at:Source.origin -> Callee.t -> State.call_argument list -> State.passed list
+  State.symbolic_state ->
+  at:Source.origin ->
+  Callee.t ->
+  State.call_argument list ->
+  State.passed list

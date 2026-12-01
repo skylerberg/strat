@@ -9,10 +9,10 @@ val list_unbounded_method_costs : Query.t -> Logic.term -> (Path.t * Types.ty) l
 val find_lambda_captures : Query.t -> Logic.term -> Mir.source_local list option
 val assumes_recursive_costs : Query.t -> Logic.term -> bool
 val read_lambda_cost : Query.t -> Logic.term -> Language.Metric.t -> Logic.term option
-val lookup_spent : State.frame -> Costs.counter -> Logic.term
-val read_condition : State.frame -> Costs.counter -> Types.condition
-val spend : State.frame -> (Costs.counter -> Logic.term) -> State.frame
-val declare_unknown_amount : State.frame -> Costs.counter -> Logic.term
+val lookup_spent : State.symbolic_state -> Costs.counter -> Logic.term
+val read_condition : State.symbolic_state -> Costs.counter -> Types.condition
+val spend : State.symbolic_state -> (Costs.counter -> Logic.term) -> State.symbolic_state
+val declare_unknown_amount : State.symbolic_state -> Costs.counter -> Logic.term
 val make_potential_credit : Query.t -> Logic.term -> Logic.term
 
 val count_declared_potential :
@@ -21,33 +21,37 @@ val count_declared_potential :
 val count_whole_potential : State.environment -> Query.t -> Logic.term -> Logic.term
 
 val spend_operation :
-  State.frame ->
+  State.symbolic_state ->
   potential_change:(unit -> Logic.term) option ->
   held:(unit -> Types.ty list) ->
   ?note:(Costs.counter -> Logic.term -> unit) ->
   (Costs.counter -> Costs.charge) ->
-  State.frame
+  State.symbolic_state
 
 val spend_quantifier :
-  State.frame ->
+  State.symbolic_state ->
   count:Logic.term ->
   mark:Query.mark ->
   bound:Logic.symbol ->
-  before:State.frame ->
-  after:State.frame ->
-  State.frame
+  before:State.symbolic_state ->
+  after:State.symbolic_state ->
+  State.symbolic_state
 
 val enter_body :
-  State.frame -> (Costs.counter * Types.condition) list -> body:Mir.body option -> State.frame
+  State.symbolic_state ->
+  (Costs.counter * Types.condition) list ->
+  body:Mir.body option ->
+  State.symbolic_state
 
 type lambda_counters
 
-val enter_lambda : State.frame -> Types.function_type -> Mir.body -> lambda_counters * State.frame
+val enter_lambda :
+  State.symbolic_state -> Types.function_type -> Mir.body -> lambda_counters * State.symbolic_state
 
 val check_lambda_exits :
   Query.t ->
   lambda_counters ->
-  State.frame list ->
+  State.symbolic_state list ->
   Obligation.location ->
   type_:Types.ty ->
   mark:Query.mark ->
@@ -61,7 +65,7 @@ val has_another_cost :
   bool
 
 val note_lambda :
-  State.frame ->
+  State.symbolic_state ->
   lambda_counters ->
   Logic.term ->
   captures:Mir.source_local list ->

@@ -96,15 +96,16 @@ let add_bitwise_definitions (query : Logic.query) =
   in
   { query with facts = query.facts @ List.filter_map find_defined (List.rev !bitwise_terms) }
 
-let assert_bit_vector (frame : State.frame) ~named ~origin ~(read : State.frame -> Logic.term) =
-  let cited = if not (Facts.is_home frame) then Some (frame.source.key, origin) else None in
-  Obligations.oblige_isolated ?cited ~transform:add_bitwise_definitions frame
-    (Facts.locate frame origin)
-    (Bit_vector_assertion_may_fail { clause = Facts.quote frame.source origin })
+let assert_bit_vector (state : State.symbolic_state) ~named ~origin
+    ~(read : State.symbolic_state -> Logic.term) =
+  let cited = if not (Facts.is_home state) then Some (state.source.key, origin) else None in
+  Obligations.oblige_isolated ?cited ~transform:add_bitwise_definitions state
+    (Facts.locate state origin)
+    (Bit_vector_assertion_may_fail { clause = Facts.quote state.source origin })
     ~read:(fun isolated ->
       let isolated =
         List.fold_left
-          (fun (inside : State.frame) (local, ty) ->
+          (fun (inside : State.symbolic_state) (local, ty) ->
             let ty = Encoding.substitute_type inside ty in
             let symbol = Facts.declare_fresh inside "asserted" (Encoding.sort_of ty) in
             Facts.assume inside (Encoding.make_in_range ty symbol);
@@ -113,13 +114,13 @@ let assert_bit_vector (frame : State.frame) ~named ~origin ~(read : State.frame 
       in
       (isolated, read isolated))
 
-let check_assertion (frame : State.frame) ~origin ~bit_vector term =
+let check_assertion (state : State.symbolic_state) ~origin ~bit_vector term =
   (match bit_vector with
-  | Some (named, read) when not (is_test frame.environment) ->
-      assert_bit_vector frame ~named ~origin ~read
+  | Some (named, read) when not (is_test state.environment) ->
+      assert_bit_vector state ~named ~origin ~read
   | _ -> ());
-  if is_test frame.environment || bit_vector <> None then Facts.assume frame term
+  if is_test state.environment || bit_vector <> None then Facts.assume state term
   else
-    Obligations.oblige frame (Facts.locate frame origin)
-      (Assertion_may_fail { clause = Facts.quote frame.source origin })
+    Obligations.oblige state (Facts.locate state origin)
+      (Assertion_may_fail { clause = Facts.quote state.source origin })
       term

@@ -358,13 +358,13 @@ let list_clause_callbacks (clauses : State.clauses) ~arguments ~substitution =
       | _ -> None)
     clauses.callbacks
 
-let make_entry_frame frame (clauses : State.clauses) ~arguments ~substitution =
+let make_entry_state state (clauses : State.clauses) ~arguments ~substitution =
   let locals, types = bind_clause_arguments clauses ~arguments in
-  State.make_clause_frame frame clauses.callee ~locals ~types ~substitution
+  State.make_clause_state state clauses.callee ~locals ~types ~substitution
     ~callbacks:(list_clause_callbacks clauses ~arguments ~substitution)
 
-let make_exit_frame frame (clauses : State.clauses) ~entries ~exits ~result ~substitution =
+let make_exit_state state (clauses : State.clauses) ~entries ~exits ~result ~substitution =
   let old_locals, _ = bind_clause_arguments clauses ~arguments:entries in
   let locals, types = bind_clause_arguments clauses ~arguments:exits in
-  State.make_clause_frame frame clauses.callee ~locals ~types ~old_locals ~result ~substitution
+  State.make_clause_state state clauses.callee ~locals ~types ~old_locals ~result ~substitution
     ~callbacks:(list_clause_callbacks clauses ~arguments:exits ~substitution)
