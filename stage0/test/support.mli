@@ -67,6 +67,7 @@ val expect_one_diagnostic :
   unit
 
 val prove : Database.t -> Path.file -> Database.proofs
+val run_evaluations : Database.t -> Path.package list -> Database.proofs -> unit
 val decide : Database.t -> Database.proof_scope -> unit
 val list_proof_diagnostics : Database.t -> Path.file -> Diagnostic.t list
 val list_proof_states : Database.t -> Path.file -> Database.proof_state list
