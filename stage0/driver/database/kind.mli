@@ -94,6 +94,7 @@ type target = Fact of fact | Lookup of lookup | Entity of entity | Selection of 
 val rank_target : target -> int
 val find_target : int -> target option
 val show_stage : stage -> string
+val show_activity : stage -> string
 val show_fact : fact -> string
 val show_lookup : lookup -> string
 val is_signature : fact -> bool
