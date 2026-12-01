@@ -6,6 +6,7 @@ type 'value ran = 'value Lowering.ran =
   | Ran of 'value
   | Unfinished of Catalog.Codegen.stop
   | Stopped of Catalog.Codegen.stop
+  | Computed_at_start
 
 module Test_report : sig
   type outcome = Test_report.outcome =

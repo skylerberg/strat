@@ -22,4 +22,5 @@ type evaluated = Folded of Lowered.data | Run of Ground.ty
 
 val lower_evaluated : context -> Lowered.Item.t -> evaluated
 val lower_evaluator : context -> Lowered.Item.t -> Emit_c.fragment
+val lower_initializer : context -> Lowered.Item.t -> Emit_c.fragment
 val lower_table : context -> Lowered.Item.table -> Lowered.table

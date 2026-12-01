@@ -601,7 +601,7 @@ let needs_run (database : t) item =
     | Some (Value (Ok (Compiled _ | Evaluate _) | Error _) | Failed | Blocked) | None -> true)
   &&
   match find_settled_item_outcome database Facts.evaluation item with
-  | Some (Value (Ran _)) -> false
+  | Some (Value (Ran _ | Computed_at_start)) -> false
   | Some (Value (Unfinished _ | Stopped _) | Failed | Blocked) | None -> true
 
 let list_evaluations (database : t) scope =
@@ -1059,7 +1059,7 @@ let list_changes (database : t) (other : t) =
 
 let keep_for_dependents store =
   Store.keep_for_dependents store ~markers:(Kind.encode_markers [ Calls ])
-    ~roots:Recipes.evaluation_graph
+    ~roots:Recipes.exported_evaluation_graph
 
 let export_package (database : t) ~into =
   let temporary = Printf.sprintf "%s.%d.export" into (Unix.getpid ()) in

@@ -40,6 +40,24 @@ let make_statement form ~origin kind : Core.statement = { id = allocate_node_id 
 let make_local_use form ~origin type_ local =
   make_synthetic_expression form ~origin type_ (Use (Local { local; type_; origin }))
 
+let order_by_first_read (body : Core.block) (captures : Core.capture list) =
+  let read = ref [] in
+  Core_walk.walk_block
+    {
+      Core_walk.ignore_all with
+      place =
+        (fun (place : Core.place) ->
+          match place with
+          | Local { local; _ } when not (List.mem local !read) -> read := local :: !read
+          | _ -> ());
+    }
+    body;
+  let reads = List.rev !read in
+  let position (capture : Core.capture) =
+    Option.value (List.find_index (( = ) capture.local) reads) ~default:(List.length reads)
+  in
+  List.stable_sort (fun first second -> Int.compare (position first) (position second)) captures
+
 let make_binding_match ~origin scrutinee pattern body : Core.kind =
   Match
     {
@@ -89,6 +107,9 @@ let find_evidence form type_ trait =
 let make_callee form (target : Core.operand Core.target) =
   Callee_uses.make_callee form.signatures form.lookups.interface ~list_bounds:(list_bounds form)
     target
+
+let find_part_call_type form (mode : Language.Mode.t) part_type =
+  match mode with Read | Own -> normalize form (Types.make_view part_type) | Mut -> part_type
 
 let make_call form ~callee ~arguments ~lends =
   Callee_uses.make_call form.signatures form.lookups.interface ~list_bounds:(list_bounds form)
@@ -528,8 +549,7 @@ let is_executable form (condition : Core.expression) =
     condition;
   !executable
 
-let rec lend_statements form (mode : Language.Mode.t) (value : Core.expression) :
-    Core.statement list =
+let rec lend_statements form (value : Core.expression) : Core.statement list =
   let make_statements kind = [ make_statement form ~origin:(rewrite_origin value.origin) kind ] in
   let make_branching kind =
     let type_ = if value.type_ = Types.Never then Types.Never else Types.unit in
@@ -538,30 +558,23 @@ let rec lend_statements form (mode : Language.Mode.t) (value : Core.expression) 
   match value.kind with
   | If { condition; then_; else_ = Some else_ } ->
       make_branching
-        (If
-           {
-             condition;
-             then_ = lend_block form mode then_;
-             else_ = Some (lend_block form mode else_);
-           })
+        (If { condition; then_ = lend_block form then_; else_ = Some (lend_block form else_) })
   | Match { scrutinees; arms } ->
       make_branching
         (Match
            {
              scrutinees;
              arms =
-               List.map
-                 (fun (arm : Core.arm) -> { arm with body = lend_block form mode arm.body })
-                 arms;
+               List.map (fun (arm : Core.arm) -> { arm with body = lend_block form arm.body }) arms;
            })
-  | Block body -> make_branching (Block (lend_block form mode body))
+  | Block body -> make_branching (Block (lend_block form body))
   | _ when value.type_ = Types.Never -> make_statements (Evaluate value)
-  | _ -> make_statements (Yield { mode; part = Operands.build mode value })
+  | _ -> make_statements (Yield (Operands.build Mut value))
 
-and lend_block form mode (body : Core.block) : Core.block =
+and lend_block form (body : Core.block) : Core.block =
   match body.value with
   | None -> body
-  | Some value -> { statements = body.statements @ lend_statements form mode value; value = None }
+  | Some value -> { statements = body.statements @ lend_statements form value; value = None }
 
 let rec is_fixed_place : Core.place -> bool = function
   | Local _ | Constant _ -> true
@@ -611,7 +624,10 @@ let apply_conversion form (id : Syntax.id) (inner : Core.expression) (conversion
   | Function_widening -> if Types.equal inner.type_ expected then inner else convert Widen
   | To_integer -> convert To_integer
   | From_integer -> convert From_integer
-  | To_view -> convert To_view
+  | To_view -> (
+      match inner.kind with
+      | Use (Lent ({ kind = Call { lends = Some (Read | Own); _ }; _ } as call)) -> call
+      | _ -> convert To_view)
   | Array_as_list -> (
       let base : Core.place = match inner.kind with Use place -> place | _ -> Temporary inner in
       match Types.find_list_of_array inner.type_ with
@@ -807,13 +823,13 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
   | Echo inner -> Echo (build_expression form env inner)
   | Return inner -> (
       match (inner, env.output) with
-      | Some inner, Some (Lends (mode, _)) ->
+      | Some inner, Some (Lends _) ->
           let origin = make_rewrite_origin value.id in
           let returned = make_synthetic_expression form ~origin Types.Never (Return None) in
           Block
             {
               statements =
-                lend_statements form mode (build_expression form env inner)
+                lend_statements form (build_expression form env inner)
                 @ [ make_statement form ~origin (Evaluate returned) ];
               value = None;
             }
@@ -854,33 +870,26 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
         | Types.Function function_type -> function_type.output
         | type_ -> raise_bug "a lambda of type `%s`" (Types.show type_)
       in
-      Lambda
-        {
-          parameters;
-          captures =
-            List.filter_map
-              (fun (id, (local : Core.local)) : Core.capture option ->
-                match local with
-                | Self ->
-                    Some
-                      {
-                        local = Self;
-                        type_ = read_self_type env;
-                        is_modified = List.mem id modified;
-                      }
-                | _ when was_hole form (fun tables -> tables.local_types) id -> None
-                | _ ->
-                    let type_ = read_local_type form id in
-                    Some
-                      {
-                        local;
-                        type_;
-                        is_modified = List.mem id modified && not (Types.may_modify_captures type_);
-                      })
-              captures;
-          body = build_block form { env with output = Some (Returns result) } body;
-          result;
-        }
+      let body = build_block form { env with output = Some (Returns result) } body in
+      let captures =
+        List.filter_map
+          (fun (id, (local : Core.local)) : Core.capture option ->
+            match local with
+            | Self ->
+                Some
+                  { local = Self; type_ = read_self_type env; is_modified = List.mem id modified }
+            | _ when was_hole form (fun tables -> tables.local_types) id -> None
+            | _ ->
+                let type_ = read_local_type form id in
+                Some
+                  {
+                    local;
+                    type_;
+                    is_modified = List.mem id modified && not (Types.may_modify_captures type_);
+                  })
+          captures
+      in
+      Lambda { parameters; captures = order_by_first_read body captures; body; result }
   | If { condition = test; then_; else_ } ->
       let condition = build_expression form env test in
       let then_ = build_block form env then_ in
@@ -1125,18 +1134,28 @@ and build_call_kind ?function_value form env (value : Syntax.expression) (record
           recorded.arguments
       in
       let origin = make_rewrite_origin value.id in
+      let make = make_synthetic_expression form ~origin in
+      let build_default (field : Types.field) : Core.operand =
+        let default =
+          Operands.make_field_default form.lookups.interface ~origin ~type_ ~type_arguments ~variant
+            field
+        in
+        let view = normalize form (Types.make_view field.field_type) in
+        if Types.is_view recorded.callee_result && Types.is_view view then
+          Value
+            (make view
+               (Convert
+                  {
+                    conversion = To_view;
+                    value = make (Core_walk.compute_place_type default) (Use default);
+                  }))
+        else Operands.build_default ~make Own default
+      in
       let defaulted =
         List.filter_map
           (fun (field : Types.field) ->
             if List.mem_assoc field.field_name written then None
-            else
-              Some
-                ( field.field_name,
-                  Operands.build_default
-                    ~make:(make_synthetic_expression form ~origin)
-                    Own
-                    (Operands.make_field_default form.lookups.interface ~origin ~type_
-                       ~type_arguments ~variant field) ))
+            else Some (field.field_name, build_default field))
           declared
       in
       Construct { variant; fields = written @ defaulted }
@@ -1146,12 +1165,13 @@ and build_call_kind ?function_value form env (value : Syntax.expression) (record
         Core.Call (build_call form env ~construct:value.id ~lends ?function_value recorded)
       in
       match lends with
-      | Some _ ->
+      | Some mode ->
           Use
             (Lent
                (make_synthetic_expression form
                   ~origin:(compute_expression_origin value call)
-                  recorded.callee_result call))
+                  (find_part_call_type form mode recorded.callee_result)
+                  call))
       | None -> call)
 
 and build_operator form env (value : Syntax.expression) operation
@@ -1381,7 +1401,13 @@ and build_collection_literal form (value : Syntax.expression) (elements : Core.e
     Core.kind =
   match read_type form value with
   | Types.Named { path; arguments = [ Types.Type element ] } when Well_known.is List path ->
-      build_list_literal form ~origin:(make_rewrite_origin value.id) element elements
+      let is_viewed =
+        List.exists
+          (fun (conversion, _) -> conversion = Tables.To_view)
+          form.tables.conversions.(value.id)
+      in
+      if elements = [] && is_viewed then Literal (Elements [])
+      else build_list_literal form ~origin:(make_rewrite_origin value.id) element elements
   | Types.Named { path; _ } when Well_known.find_builtin_type path = Some Array ->
       Collection_literal { elements; construction = Array }
   | Types.Named { path; _ } when Well_known.is Sequence path || Well_known.is Finite_set path ->
@@ -1535,9 +1561,10 @@ and build_elements form ~origin (collection : Core.place) ~(count : Tables.call)
                       (Types.show sequence));
               origin;
             }
-      | Lent_by_call element ->
+      | From_call element ->
           Lent
-            (make_synthetic_expression form ~origin element.callee_result
+            (make_synthetic_expression form ~origin
+               (find_part_call_type form lends element.callee_result)
                (Call
                   (make_call form
                      ~callee:(convert_callee form element.callee)
@@ -1659,11 +1686,12 @@ and build_for_loop form env (written : Syntax.statement) (iterable : Syntax.expr
                   { statements = [ statement ]; value = None })))
   | _ -> raise_bug "the checker recorded no iteration for a `for` loop"
 
-and build_cost form env ~origin ({ amortized; resource = written; bound } : Syntax.cost) : Core.cost
-    =
+and build_cost form env ~origin ({ amortized; expected; resource = written; bound } : Syntax.cost) :
+    Core.cost =
   {
     origin;
     amortized;
+    expected;
     resource = convert_resource form written;
     bound =
       (match bound with
@@ -2003,7 +2031,7 @@ let build_function_contract form (written : Syntax.signature) (signature : Types
 
 let build_function_body form (written : Syntax.block) (signature : Types.signature) =
   let body = build_block form (make_function_env signature) written in
-  match signature.output with Lends (mode, _) -> lend_block form mode body | Returns _ -> body
+  match signature.output with Lends _ -> lend_block form body | Returns _ -> body
 
 let build_type form ~self (type_body : Syntax.type_body) (clauses : Syntax.type_clause list) :
     Core.definition =

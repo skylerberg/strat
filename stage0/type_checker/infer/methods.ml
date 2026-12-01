@@ -39,7 +39,7 @@ and check_named_method_call state env ?expected (value : Syntax.expression)
         | _ -> false
       in
       match (arguments, env.output) with
-      | [ argument ], Some (Lends (_, part)) when names_result argument.value ->
+      | [ argument ], Some (Lends part) when names_result argument.value ->
           ignore (Hooks.check_expression state env argument.value);
           let part = State.normalize state part in
           state.tables.resolutions.(value.id) <- Some Specification_value;
@@ -54,7 +54,7 @@ and check_named_method_call state env ?expected (value : Syntax.expression)
           State.elaborate state value.id (Specification_call Identical);
           let first_type = Hooks.check_expression state env first.value in
           let second_type = Hooks.check_expression state env ~expected:first_type second.value in
-          if not (State.unify state first_type second_type) then
+          if not (State.unify ~ignores_views:true state first_type second_type) then
             Failures.report_mismatch state (Written second.value.id) ~expected:first_type
               ~actual:second_type;
           Types.bool
@@ -662,7 +662,10 @@ and check_trait_method_with_receiver state env (value : Syntax.expression)
       with
       | Error error -> error
       | Ok (checked, left_out) ->
-          let result = Types.extract_result_type instance.signature.output in
+          let result =
+            if Well_known.is Copyable trait.trait then State.find_owned_of_view state receiver_type
+            else Types.extract_result_type instance.signature.output
+          in
           let receiver_argument =
             {
               Tables.expression = receiver;

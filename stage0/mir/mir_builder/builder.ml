@@ -525,37 +525,10 @@ and construct_fields builder fields =
               (In_order.evaluate_operand builder
                  (fun () ->
                    match field with
-                   | Place _ ->
-                       raise_bug
-                         "a constructor field that is a place, in a construct that no lending \
-                          method lends"
+                   | Place _ -> raise_bug "a constructor field that is a place"
                    | Value value -> lower_expression builder value)
                  (compute_core_operand_type field) (compute_operand_origin field)))
           fields))
-
-and lower_yielded builder (mode : Language.Mode.t) (part : Core.operand) : Mir.yielded option =
-  let rec lends : Core.operand -> bool = function
-    | Place _ -> true
-    | Value { kind = Construct { fields; _ }; _ } ->
-        List.exists (fun (_, field) -> lends field) fields
-    | Value _ -> false
-  in
-  match part with
-  | Value { kind = Construct _; _ } when lends part ->
-      let rec plan_part (field : Core.operand) : Mir.yielded In_order.t =
-        match field with
-        | Value ({ kind = Construct { variant; fields }; _ } as node) when lends field ->
-            In_order.map
-              (fun fields -> Mir.Built { variant; fields; type_ = node.type_ })
-              (In_order.all
-                 (List.map
-                    (fun (name, field) ->
-                      In_order.map (fun built -> (name, built)) (plan_part field))
-                    fields))
-        | _ -> In_order.map (fun value -> Mir.Part value) (plan_operand builder mode field)
-      in
-      In_order.run builder (plan_part part)
-  | _ -> Option.map (fun value -> Mir.Part value) (lower_operand builder mode part)
 
 and lower_operand builder (mode : Language.Mode.t) (passed : Core.operand) =
   match passed with
@@ -639,15 +612,25 @@ and lower_lent builder (lending : Core.expression) ~duration : Mir.place option 
   match lending.kind with
   | Call ({ lends = Some mode; _ } as called) ->
       let* call = lower_call builder called ~node:lending.id ~origin:lending.origin in
-      let part = Emitter.allocate_local builder (Lent mode) lending.type_ lending.origin in
-      Emitter.add_lent_part builder part;
-      Emitter.emit builder (Basic (Lend { part; call })) lending.origin;
-      (match call.arguments with
-      | { mode; value = (Borrow _ | Use _) as receiver; _ } :: _ ->
-          ignore
-            (Emitter.start_loan builder receiver
-               (if mode = Mut then Mut else Read)
-               duration lending.origin)
+      let part =
+        match mode with
+        | Mut ->
+            let part = Emitter.allocate_local builder (Lent Mut) lending.type_ lending.origin in
+            Emitter.add_lent_part builder part;
+            Emitter.emit builder (Basic (Lend { part; call })) lending.origin;
+            part
+        | Read | Own ->
+            let part = Emitter.allocate_temporary builder lending.type_ lending.origin in
+            Emitter.emit builder
+              (Basic (Call { destination = Some (Emitter.make_local_place part); call }))
+              lending.origin;
+            part
+      in
+      (match (mode, duration, call.arguments) with
+      | Mut, _, { value = (Borrow _ | Use _) as receiver; _ } :: _ ->
+          ignore (Emitter.start_loan builder receiver Mut duration lending.origin)
+      | (Read | Own), Loop_body, { value = (Borrow _ | Use _) as receiver; _ } :: _ ->
+          ignore (Emitter.start_loan builder receiver Read duration lending.origin)
       | _ -> ());
       Some (Emitter.make_local_place part)
   | Call _ -> raise_bug "a lent place whose call does not lend"
@@ -1514,9 +1497,9 @@ and lower_statement builder (node : Core.statement) =
                     by_bit_vector = Option.is_some by;
                   }))
             origin
-      | Yield { mode; part = written } -> (
-          match lower_yielded builder mode written with
-          | Some part -> Emitter.emit builder (Yield { mode; part }) origin
+      | Yield written -> (
+          match lower_operand builder Mut written with
+          | Some part -> Emitter.emit builder (Yield part) origin
           | None -> ()))
 
 and bind_or_match ?matched ?owned builder (pattern : Core.pattern) place ~origin =
@@ -1615,7 +1598,7 @@ and lower_loop_element builder (element : Core.place) ~lends ~count :
       match part.root with
       | Local local -> (
           match find_lent_place builder local with
-          | Some collection -> Some (part, { Mir.element = Lent_by_call local; collection; count })
+          | Some collection -> Some (part, { Mir.element = From_call local; collection; count })
           | None -> raise_bug "a loop over elements whose collection no call borrows")
       | Constant _ | Literal _ -> raise_bug "a loop over elements that a constant lends")
   | Element { id; base; index = position; origin; _ } ->
@@ -1638,12 +1621,17 @@ and find_lent_place builder part =
     (fun (statement : Mir.statement) ->
       match statement.kind with
       | Basic
-          (Lend
-             {
-               part = lent;
-               call = { arguments = { value = Borrow { place; _ } | Use { place; _ }; _ } :: _; _ };
-             })
-        when lent = part ->
+          ( Lend
+              {
+                part = called;
+                call = { arguments = { value = Borrow { place; _ } | Use { place; _ }; _ } :: _; _ };
+              }
+          | Call
+              {
+                destination = Some { root = Local called; projections = [] };
+                call = { arguments = { value = Borrow { place; _ } | Use { place; _ }; _ } :: _; _ };
+              } )
+        when called = part ->
           Some (Emitter.borrow_place builder place)
       | _ -> None)
     (Emitter.emitted builder)
@@ -1846,8 +1834,8 @@ and lower_loop_clauses builder (clauses : Core.loop_clause Core.conditional list
       match clause with
       | Core.Invariant invariant -> Mir.Invariant (lower_formula invariant)
       | Decreases measures -> Decreases (List.map lower_formula measures)
-      | Cost { origin; amortized; resource; bound = written } ->
-          Cost { origin; amortized; resource; bound = lower_bound written; holds_when })
+      | Cost { origin; amortized; expected; resource; bound = written } ->
+          Cost { origin; amortized; expected; resource; bound = lower_bound written; holds_when })
     clauses
 
 and build_expression_body (written : Core.expression) ~return =

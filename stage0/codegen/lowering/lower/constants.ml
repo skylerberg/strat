@@ -130,7 +130,8 @@ let enter_evaluated (context : Definitions.context) ~item ~(source : Names.key) 
       written = Some (Definitions.read_written context source);
     }
 
-let make_evaluated_state (context : Definitions.context) (evaluated : Lowered.Item.t) =
+let make_evaluated_state ?(item = fun evaluated : Lowered.Item.t -> Evaluator evaluated)
+    (context : Definitions.context) (evaluated : Lowered.Item.t) =
   let source, mir, ty, substitution =
     match evaluated with
     | Constant { path; arguments } -> (
@@ -152,7 +153,7 @@ let make_evaluated_state (context : Definitions.context) (evaluated : Lowered.It
               condition)
     | item -> Definitions.raise_bug "%s is not evaluated" (Lowered.Item.to_string item)
   in
-  (enter_evaluated context ~item:(Evaluator evaluated) ~source ~substitution, mir, ty)
+  (enter_evaluated context ~item:(item evaluated) ~source ~substitution, mir, ty)
 
 let rec fold_evaluated context ~visiting (evaluated : Lowered.Item.t) =
   let state, mir, ty = make_evaluated_state context evaluated in
@@ -180,9 +181,7 @@ and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
           if List.exists (Lowered.Item.equal item) visiting then None
           else snd (fold_evaluated state.context ~visiting item)
       | Literal { value; type_ } ->
-          Some
-            (Targets.make_static_literal state.context.monomorphic (Lowering.ground state type_)
-               value)
+          Some (Targets.make_static_literal state.context.env (Lowering.ground state type_) value)
     in
     project_static_value whole place.projections
   in
@@ -353,6 +352,15 @@ let write_output (state : Lowering.state) output =
     ~arguments:[ (Read, int32, descriptor); (Read, bytes_ty, output) ]
     ~destination:(Lowering.allocate_temporary state result)
     ~site:None ()
+
+let build_initializer (context : Definitions.context) evaluated : Emit_c.fragment =
+  let (state : Lowering.state), mir, ty =
+    make_evaluated_state ~item:(fun evaluated -> Initializer evaluated) context evaluated
+  in
+  Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder);
+  Lowering.run_in_scope state (fun () ->
+      Mir_form.lower_mir_into state mir { root = Static { item = evaluated; ty }; projections = [] });
+  Lowering.finish_item state ~rest:[] ()
 
 let build_evaluator (context : Definitions.context) evaluated : Emit_c.fragment =
   let (state : Lowering.state), mir, ty = make_evaluated_state context evaluated in

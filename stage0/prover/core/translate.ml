@@ -401,7 +401,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
   let output = Option.map (Encoding.substitute_type start) output in
   let start =
     match signature with
-    | Some { output = Lends (_, part); _ } ->
+    | Some { output = Lends part; _ } ->
         State.with_lent_part_type start (Encoding.substitute_type start part)
     | Some { output = Returns _; _ } | None -> start
   in
@@ -579,7 +579,12 @@ let check_return entered ({ symbolic_state; returned; return_origin } : State.fu
           Cost_promises.check_promise
             ~cited:(promise.written_in.key, promise.clause.origin)
             symbolic_state promise ~at:(State.at_entry inside) ~location:exit_location)
-        case.costs)
+        case.costs;
+      if not case.clauses.inherited then
+        List.iter
+          (Cost_promises.check_expected_promise symbolic_state ~at:(State.at_entry inside)
+             ~location:exit_location ~written_in:case.clauses.callee ~costs:case.clauses.costs)
+          case.clauses.expected_costs)
     entered.cases
 
 let translate_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source : State.source)
