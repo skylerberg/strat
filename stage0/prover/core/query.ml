@@ -39,7 +39,7 @@ let create () =
     private_state = Private_state.create ();
   }
 
-let read_state query key = Private_state.read query.private_state key
+let read_private_state query key = Private_state.read query.private_state key
 let make_variable ?(numbers = []) label = Logic.Symbol.Variable { label; numbers }
 
 let declare query (declaration : Logic.declaration) =

@@ -18,13 +18,15 @@ val list_promises :
   counts_provider_potential:bool ->
   promise list
 
-val enter_definition : State.frame -> promise list -> body:Mir.body option -> State.frame
-val check_promise_amounts : State.frame -> promise list -> output:Types.ty option -> unit
+val enter_definition :
+  State.symbolic_state -> promise list -> body:Mir.body option -> State.symbolic_state
+
+val check_promise_amounts : State.symbolic_state -> promise list -> output:Types.ty option -> unit
 
 val check_promise :
   ?cited:Names.key * Source.origin ->
-  State.frame ->
+  State.symbolic_state ->
   promise ->
-  at:State.frame ->
+  at:State.symbolic_state ->
   location:Obligation.location ->
   unit

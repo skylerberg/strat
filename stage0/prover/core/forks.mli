@@ -1,9 +1,14 @@
-type exit = { exited : State.frame; exit_locals : Locals.local list }
+type exit = { exited : State.symbolic_state; exit_locals : Locals.local list }
 
 type branch = {
-  read : State.frame -> State.frame option * exit list;
-  read_end : State.frame -> State.frame option;
-  list_changed_parts : State.frame -> State.changed_part list;
+  read : State.symbolic_state -> State.symbolic_state option * exit list;
+  read_end : State.symbolic_state -> State.symbolic_state option;
+  list_changed_parts : State.symbolic_state -> State.changed_part list;
 }
 
-val read : State.frame -> Source.origin -> concurrent:bool -> branch list -> State.frame option
+val read :
+  State.symbolic_state ->
+  Source.origin ->
+  concurrent:bool ->
+  branch list ->
+  State.symbolic_state option

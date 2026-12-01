@@ -149,15 +149,30 @@ develop as well as make it easier to bootstrap the compiler in parts.
   the path of one branch, where it is located and can be refuted, and a
   value moved on one branch needs no drop flag.
 
+### Progress
+
+- **A command shows its progress on one status line.** The database
+  reports the stage that it drains, with the units done and the stage's
+  total, and the backend reports the C files that it has compiled. `Output`
+  draws the line on standard error when that is a terminal and the command
+  writes no JSON.
+- **Printing erases the status line first.** `Output.print` and
+  `Output.eprint` erase a drawn line, and `execute` erases it when the
+  command ends, so no command clears it.
+- **The database reports a stage at its start, at each percent of its
+  units, and at its end.** A background process sends each report to its
+  client, so a report for each unit would send a message for each unit of
+  the program.
+
 ### The prover
 
 - **The cost modules hold the rules of cost checking.** A cost is ghost
   state of the one symbolic execution, so the modules that execute the MIR
   call the cost modules at each statement, and a new cost rule edits a cost
-  module. Each cost module keeps its own state, and another cost module
-  reads it through that module's functions:
+  module. Each cost module keeps its own private state, and another cost
+  module reads it through that module's functions:
 
-  | Module | State |
+  | Module | Private state |
   |---|---|
   | `Counters` | The bounds and captures of each lambda read, how many recursive costs were assumed, and the types whose saved potential is credited or blocked |
   | `Cost_promises` | The call targets and the counters that the definition's own clauses bound |
@@ -203,38 +218,38 @@ develop as well as make it easier to bootstrap the compiler in parts.
   | 1 | Its bound less its potential change | A bound that ignores potential that the callee spent |
   | 0 | Its bound | A bound whose steps are paid for by potential that the callee saved |
 - **A supposed execution is read under a condition that nothing asserts.**
-  A fact of a frame is assumed wherever the frame's condition holds, so a
-  fact about code that may not run must not enter a frame that does. The
-  prover reads three executions that it only supposes: a lambda's body,
-  where the lambda is made, both when it is checked and when it is explored
-  for a definition; a call of a function passed for a parameter,
-  where its contract is compared with the parameter's; and the return of a
-  definition, where a cost clause that names `result` is checked to be
-  defined. `Facts.suppose` makes the frame for each: it restricts the frame
-  by a new Boolean, so every fact and obligation of the supposed execution
-  has that Boolean as a premise, and the query stays satisfiable where the
-  execution is impossible. Three false proofs came from a supposed execution
-  in a frame that runs: the `ensures` of a function that never returns,
-  which no result meets, denied the `requires` it was assumed under; the
-  invariant of a supposed result of type `Room[capacity]` gave the body a
-  fact about `capacity`; and a call in a lambda's body, explored where the
-  lambda was made, gave the code around the lambda the callee's `ensures`
-  about a captured value.
+  A fact of a symbolic state is assumed wherever the state's condition
+  holds, so a fact about code that may not run must not enter the state of
+  code that does. The prover reads three executions that it only supposes: a
+  lambda's body, where the lambda is made, both when it is checked and when
+  it is explored for a definition; a call of a function passed for a
+  parameter, where its contract is compared with the parameter's; and the
+  return of a definition, where a cost clause that names `result` is checked
+  to be defined. `Facts.suppose` makes the symbolic state for each: it
+  restricts the state by a new Boolean, so every fact and obligation of the
+  supposed execution has that Boolean as a premise, and the query stays
+  satisfiable where the execution is impossible. Three false proofs came
+  from a supposed execution in the symbolic state of code that runs: the
+  `ensures` of a function that never returns, which no result meets, denied
+  the `requires` it was assumed under; the invariant of a supposed result of
+  type `Room[capacity]` gave the body a fact about `capacity`; and a call in
+  a lambda's body, explored where the lambda was made, gave the code around
+  the lambda the callee's `ensures` about a captured value.
 - **The facts of a partial term are assumed under its precondition.** Four
   terms denote a value only where a condition holds: an application of a
   function value, under the `requires` of its contract; an element at an
   index, under the bounds; a call's result, under the callee's `requires`;
   and the result of an intrinsic, under the intrinsic's precondition, which
-  `Intrinsics.require_precondition` obliges and never assumes. A frame that
-  makes obligations proves the condition before it
-  reads the term, and an obligation that is made is assumed, so the term's
-  facts are stated in that frame as they are. A frame that makes none reads
-  a clause of another definition and proves nothing, so it takes the
-  condition as a premise: `State.restrict_unless_proven` gives the frame.
-  That premise is all that keeps the claim "this term is a value of its
-  type" from holding of arguments that the clause's own definition never
-  showed well defined. A callee whose `ensures` names `read(0)` under a
-  premise that its `requires` rules out is such a clause.
+  `Intrinsics.require_precondition` obliges and never assumes. A symbolic
+  state that makes obligations proves the condition before it reads the
+  term, and an obligation that is made is assumed, so the term's facts are
+  stated in that state as they are. A state that makes none reads a clause
+  of another definition and proves nothing, so it takes the condition as a
+  premise: `State.restrict_unless_proven` gives that state. That premise is
+  all that keeps the claim "this term is a value of its type" from holding
+  of arguments that the clause's own definition never showed well defined. A
+  callee whose `ensures` names `read(0)` under a premise that its `requires`
+  rules out is such a clause.
 - **A contract is a specification statement, and every reader stands in
   one of three relations to it.** In the refinement calculus a contract
   with precondition `pre` and postcondition `post`, over the values `w`
@@ -248,8 +263,8 @@ develop as well as make it easier to bootstrap the compiler in parts.
   | Contract 1 refines contract 2: the statement of 1 implements 2 | `assume pre2; assert pre1; havoc w; assume post1; assert post2` |
 
   Each relation has one reader for each kind of contract. Every reader
-  evaluates a clause at given values the same way, in a frame from
-  `Contracts.make_entry_frame` or `make_exit_frame`.
+  evaluates a clause at given values the same way, in a symbolic state from
+  `Contracts.make_entry_state` or `make_exit_state`.
 
   | Contract of | Implemented by | Executed by | Refined by |
   |---|---|---|---|
@@ -299,7 +314,7 @@ develop as well as make it easier to bootstrap the compiler in parts.
   | Reader | Proves | Assumes |
   |---|---|---|
   | The definition's check, `Translate` | Each `ensures` at every return, in `check_return`, and the clauses on a lent part in `check_lent_part` | The precondition, in `assume_precondition` |
-  | A call, `Calls` | The precondition, and the Panic condition where the caller may not panic, in `oblige_preconditions` | Each `ensures`, in the frame of the call, in `call_contract` |
+  | A call, `Calls` | The precondition, and the Panic condition where the caller may not panic, in `oblige_preconditions` | Each `ensures`, in the symbolic state of the call, in `call_contract` |
   | The axiom of a logic function, `Contract_axioms` | Nothing | Each `ensures`, for every argument in the function's domain |
 
   `Translate.enter_function` gives the proof of a function its cases. A
@@ -408,14 +423,14 @@ develop as well as make it easier to bootstrap the compiler in parts.
   `may_abort` of the call graph, which the code database computes for a
   definition from its own code and its callees' facts, and once for the
   members of a recursion group. A proof block, a loop's clauses, a theorem
-  and a specification-only function never run: each is read in a ghost
-  frame, where a call is a specification's, so none of them holds an abort
-  site or a callee, and a specification-only definition never aborts. A
-  method called through a trait bound and a function value have
-  no code to read, so each may abort unless the trait or the function's
-  type states `cost allocations == 0`, which every `impl` and every
-  function passed then proves. A scalar result keeps its range, since a
-  value in range exists for every argument.
+  and a specification-only function never run: each is read in a symbolic
+  state whose `is_ghost` is set, where a call is a specification's, so none
+  of them holds an abort site or a callee, and a specification-only
+  definition never aborts. A method called through a trait bound and a
+  function value have no code to read, so each may abort unless the trait or
+  the function's type states `cost allocations == 0`, which every `impl` and
+  every function passed then proves. A scalar result keeps its range, since
+  a value in range exists for every argument.
 
   A definition's own code also calls code that it cannot read: a method
   through a bound of its generics, and a function value. Its proof assumed
@@ -423,12 +438,12 @@ develop as well as make it easier to bootstrap the compiler in parts.
   axiom only where those calls return. Such a call is an abort site unless
   the trait's method, or the function's type, states
   `cost allocations == 0`. A function value has no weaker condition: its
-  call leaves the relation of the value in the frame, which the definition's
-  own `ensures` can state of its result with `visit.ensures(...)`, and that
-  relation holds only of a call that returned.
-  A trait's method on a type whose `impl` is known is a callee like any
-  other: the method that the `impl` writes, derives or inherits has its own
-  fact. So the fact of a definition depends on no code that a caller
+  call leaves the relation of the value in the symbolic state, which the
+  definition's own `ensures` can state of its result with
+  `visit.ensures(...)`, and that relation holds only of a call that
+  returned. A trait's method on a type whose `impl` is known is a callee
+  like any other: the method that the `impl` writes, derives or inherits has
+  its own fact. So the fact of a definition depends on no code that a caller
   passes, and a call is judged by the callee's fact alone.
 
   A storage of capacity zero allocates nothing, so the call that builds one,
@@ -509,12 +524,12 @@ develop as well as make it easier to bootstrap the compiler in parts.
   so that every remaining call decreases it weakly and some call strictly;
   the calls it decreases strictly are removed; a level orders the calls left
   once they form no cycle. A group for which this finds no ranking gets no
-  hypothesis beyond its calls. It also holds the measure of a loop. Its
-  state is the group's verdict, a lazy field of the environment, and the
-  calls that the proof has read, private state of the query;
-  `Termination.enter_definition` gives the start frame the entry of the
-  definition, `definition_entry`: its measures and the ranks of its
-  parameters, which every later frame carries.
+  hypothesis beyond its calls. It also holds the measure of a loop. It keeps
+  the group's verdict in a lazy field of the environment, and the calls that
+  the proof has read in private state of the query;
+  `Termination.enter_definition` gives the first symbolic state the entry of
+  the definition, `definition_entry`: its measures and the ranks of its
+  parameters, which every later state carries.
 - **`Cycles` reads the recursion group and the proof group, and rejects a
   proof that assumes a fact whose own proof assumes it back.** Every fact
   that a proof takes from another definition is an edge of the proof graph,
@@ -565,14 +580,14 @@ develop as well as make it easier to bootstrap the compiler in parts.
   function-typed parameter. It keys each contract by the value's term, so
   the contract follows the value into a local and out of it, and nothing
   reads the form of the expression that an argument was written as. The
-  contract of a parameter belongs to the frame that binds the parameter,
-  `frame.callbacks`: the first frame of the definition being proven, and
-  the frame that `Contracts.make_entry_frame` builds to read a clause of
-  another definition, where the key is the argument. So a clause that
-  applies its function parameter finds that parameter's `requires` wherever
-  the clause is read: at a call, in a callee's axiom, in a relation. Every
-  other function value promises nothing. Each use of a function value reads
-  that contract in one function:
+  contract of a parameter belongs to the symbolic state that binds the
+  parameter, `symbolic_state.callbacks`: the first state of the definition
+  being proven, and the state that `Contracts.make_entry_state` builds to
+  read a clause of another definition, where the key is the argument. So a
+  clause that applies its function parameter finds that parameter's
+  `requires` wherever the clause is read: at a call, in a callee's axiom, in
+  a relation. Every other function value promises nothing. Each use of a
+  function value reads that contract in one function:
 
   | Use | Function | Rule |
   |---|---|---|
@@ -609,34 +624,35 @@ develop as well as make it easier to bootstrap the compiler in parts.
   `Forks.read` reads each branch from the entry of the block under a
   supposition of its own, and the branch's obligations and early exits come
   from that read. It then reads the branches in sequence, without
-  obligations, for the frame at the end of the block, where every branch
-  has run. `Reader` gives it the reading of each branch. At an early exit of one branch, every other branch has not
-  started or has ended in one of its outcomes, so the exit frame takes the
-  values of the places that the branch mutates, and the cost that it spent,
-  from a disjunction over those outcomes.
-- **One function builds the frame that reads a callee's clause.**
-  `Contracts.make_entry_frame` binds a clause's parameters to the arguments,
-  and `Contracts.make_exit_frame` to the values at return, with the entry
-  values as `old`. A call, a callback, a contract axiom and the clauses a
-  method takes from its trait all read through them.
-- **A function takes the least state that it reads, and its type says
+  obligations, for the symbolic state at the end of the block, where every
+  branch has run. `Reader` gives it the reading of each branch. At an early
+  exit of one branch, every other branch has not started or has ended in one
+  of its outcomes, so the symbolic state at the exit takes the values of the
+  places that the branch mutates, and the cost that it spent, from a
+  disjunction over those outcomes.
+- **One function builds the symbolic state in which a callee's clause is
+  read.** `Contracts.make_entry_state` binds a clause's parameters to the
+  arguments, and `Contracts.make_exit_state` to the values at return, with
+  the entry values as `old`. A call, a callback, a contract axiom and the
+  clauses a method takes from its trait all read through them.
+- **A function takes the least context that it reads, and its type says
   which.**
 
   | Parameter | Holds | Taken by a function that |
   |---|---|---|
   | None | | Builds a term or reads a type, such as `Encoding.sort_of` |
   | `State.environment` | The definition being proven and the database it is proven against: the lookups, the node, the condition and its bounds, the measures, the obligation policy, and the reader of a formula and of a body. It does not change during a proof | Reads the program away from a point of it, such as `Callee.may_abort` or `Cycles.is_in_proof_cycle` |
-  | `State.frame` | The logical context at a point of the program: the environment, the bindings, the path condition, the symbols of the definition's parameters at entry, and the query that its facts and obligations are added to | Reads the program at a point, adds a fact there or makes an obligation there, such as `Encoding.substitute_type`, `Facts.assume` or `Obligations.oblige` |
-  | `Query.t` | The query under construction, the holes of the proof, and the private state of each module | Declares a symbol or states a fact where no frame is at hand, such as `Contract_axioms.declare_function` |
+  | `State.symbolic_state` | The state of the symbolic execution at a point of the program: the environment, the bindings, the path condition, the symbols of the definition's parameters at entry, and the query that its facts and obligations are added to | Reads the program at a point, adds a fact there or makes an obligation there, such as `Encoding.substitute_type`, `Facts.assume` or `Obligations.oblige` |
+  | `Query.t` | The query under construction, the holes of the proof, and the private state of each module | Declares a symbol or states a fact where no symbolic state is at hand, such as `Contract_axioms.declare_function` |
 
   A function that reads the environment and writes the query, and reads no
-  path, takes the two: `Conditions.decide`, `Models.rank`. `State.frame`
-  is a `private` record, so no module outside `State` constructs or updates
-  one directly. `State.make_empty_frame` gives a frame its environment and
-  its query, and every other frame is derived through `State`'s
-  transitions (`State.make_clause_frame`, `State.enter_top_level`,
-  `State.enter_body`, `State.under_binder`, `State.restrict`,
-  `State.run_as_specification`, `State.join_frame`).
+  path, takes the two: `Conditions.decide`, `Models.rank`.
+  `State.symbolic_state` is a `private` record, so no module outside `State`
+  constructs or updates one directly. `State.make_empty_state` gives a
+  symbolic state its environment and its query, and every other state is
+  derived through `State`'s transitions (`State.make_clause_state`,
+  `State.enter_top_level`, `State.enter_body`, `State.under_binder`,
+  `State.restrict`, `State.run_as_specification`, `State.join_state`).
 
 - **A formula enters a query in one of three ways.** A fact that is true
   on one path and stated for every path makes the query prove false
@@ -645,7 +661,7 @@ develop as well as make it easier to bootstrap the compiler in parts.
 
   | Function | States | Under |
   |---|---|---|
-  | `Facts.assume` | What reading a path showed: a branch taken, a call that returned, an obligation just made | The path condition of its frame |
+  | `Facts.assume` | What reading a path showed: a branch taken, a call that returned, an obligation just made | The path condition of its symbolic state |
   | `Facts.define` | That a term equals a value | Nothing. A term has one definition: a second with another value is a compiler bug |
   | `Facts.add_theorem` | A formula that holds on every path, with the reason in `~because` | Nothing |
 
@@ -664,20 +680,21 @@ develop as well as make it easier to bootstrap the compiler in parts.
   the two could contradict each other, and every obligation that reaches
   the term would then prove.
 - **Each rule of the prover has one owner module, and each record of its
-  state one owner.** `Reader`, `Calls`, `Loops` and `Lambdas` execute the
-  MIR and call an owner at each statement, so a new rule edits its owner.
-  `State` has no mutable field. An owner's state is a type that the owner's
-  module defines and does not export. The module makes a key for the type
-  with `Private_state.make_key` and reads the state with
-  `Query.read_state`, which makes it on the first read. No other module can
-  name the type, so none reads or writes the state. A memo table of a
-  function of the environment is kept the same way in the environment's
-  `memos`: the visible types of `Encoding`, the callees of `Contracts`, the
-  type declarations of `Validity`.
+  private state one owner.** `Reader`, `Calls`, `Loops` and `Lambdas`
+  execute the MIR and call an owner at each statement, so a new rule edits
+  its owner. `State` has no mutable field. An owner's private state is a
+  type that the owner's module defines and does not export. The module makes
+  a key for the type with `Private_state.make_key` and reads the private
+  state with `Query.read_private_state`, which makes it on the first read.
+  No other module can name the type, so none reads or writes the private
+  state. A memo table of a function of the environment is kept the same way
+  in the environment's `memos`: the visible types of `Encoding`, the callees
+  of `Contracts`, the type declarations of `Validity`.
 
-  What a run of a body gives is a result and not state. `Reader.read_body`
-  returns the returns and the lent parts of the body, and a changed part
-  carries the description of its root that a diagnostic shows.
+  A run of a body returns its result and sets no mutable state.
+  `Reader.read_body` returns the returns and the lent parts of the body, and
+  a changed part carries the description of its root that a diagnostic
+  shows.
 
   Inside a body, a path that leaves the code being read is an `exit`: a
   return, a `break`, a `continue`, an early exit of an iteration or of a
@@ -693,8 +710,8 @@ develop as well as make it easier to bootstrap the compiler in parts.
   | Module | Holds |
   |---|---|
   | `Query` | The query under construction |
-  | `Facts` | The facts of a frame, the source of a clause, and the constructs that the prover cannot read |
-  | `Encoding` | A type in the logic: its sort, its range, its constructors and fields, and the types of a frame's locals |
+  | `Facts` | The facts of a symbolic state, the source of a clause, and the constructs that the prover cannot read |
+  | `Encoding` | A type in the logic: its sort, its range, its constructors and fields, and the types of a symbolic state's locals |
   | `Obligations` | The obligations of a run, and which of them it makes |
   | `Kernel` | Conditional branching, path joins, havoc of modified parts, and preserved type invariants |
   | `Forks` | Execution of `concurrent` and `parallel` blocks, and sibling outcomes on early exit |
@@ -707,12 +724,13 @@ develop as well as make it easier to bootstrap the compiler in parts.
   | `Lending` | The contract of a lending method: where each clause holds, and the part as the caller left it |
   | `Laws` | The laws of a trait |
 
-- **What holds for the length of a nested read is a field of the frame that
-  the read receives.** A reader that needs such a fact takes it from its
-  frame, and the frame that the caller keeps never had it, so nothing is
-  set and restored and a reader cannot see the setting of another read.
+- **What holds for the length of a nested read is a field of the symbolic
+  state that the read receives.** A reader that needs such a fact takes it
+  from its state, and the state that the caller keeps never had it, so
+  nothing is set and restored and a reader cannot see the setting of another
+  read.
 
-  | Field of `State.frame` | Holds while |
+  | Field of `State.symbolic_state` | Holds while |
   |---|---|
   | `is_ghost` | A specification, a proof block or an evaluated assertion is read |
   | `available` | The capabilities the code being read may use |
@@ -724,14 +742,15 @@ develop as well as make it easier to bootstrap the compiler in parts.
   | `is_reading_callback` | An operand is read as a function to call or to pass, where a function parameter does not escape |
   | `validating` | The invariant of a type is read, so that a value of the same type inside it is not unfolded again |
   | `callbacks` | The parameters of a definition or of a clause are bound |
-  | `spent`, `conditional_counters` | A body is read: the counters being counted are the keys of `spent`, so a frame says what it counts. `Counters.count` starts them for a definition and for a lambda, and `State.stop_counting` gives a specification a frame that counts nothing |
+  | `spent`, `conditional_counters` | A body is read: the counters being counted are the keys of `spent`, so a symbolic state says what it counts. `Counters.count` starts them for a definition and for a lambda, and `State.stop_counting` gives a specification a state that counts nothing |
 
-  A nested read that returns a frame to its caller brackets its state in
-  `State`: `State.run_as_specification` restores the counters, capabilities,
-  ghost flag, and reading state of the enclosing frame, so a frame that
-  counts nothing cannot go on to execute code. `State.run_providing`,
-  `State.run_reading_callback`, and `State.run_without_obligations` restore
-  their respective fields the same way.
+  A nested read that returns a symbolic state to its caller restores the
+  fields it set through `State`: `State.run_as_specification` restores the
+  counters, capabilities, ghost flag, and `is_reading_callback` of the
+  enclosing state, so a state that counts nothing cannot go on to execute
+  code. `State.run_providing`, `State.run_reading_callback`, and
+  `State.run_without_obligations` restore their respective fields the same
+  way.
 
 - **`Query` holds the query under construction.** Its declarations, facts,
   fresh names, scopes and posed obligations are fields of an abstract type,
@@ -829,15 +848,17 @@ develop as well as make it easier to bootstrap the compiler in parts.
 - **`Lending` decides where each clause of a lending method holds.**
   `Lending.holds_where_lent` separates the clauses on the lent part from
   the clauses that hold when the lend ends, and the method's proof and
-  every caller read a clause in the state that it names. The type of the
-  lent part is a field of the frame, `lent_part_type`. `Lending.lend_part`
-  returns each part that a method's proof lends, `Reader.read_body` returns
-  them with the body's returns, and `Translate` checks the method's own
-  clauses and its trait's at each lent part and at each exit. `Calls.call_contract` gives a `mut` lend two moments: it assumes
-  the clauses on the lent part where the method lends, and returns the end
-  of the lend, which takes the part as the caller left it, checks its
-  invariant, and assumes the other clauses. `visited` and `final(result)`
-  are separate MIR nodes, and each reads its own field of the frame.
+  every caller read a clause at the moment that it names. The type of the
+  lent part is a field of the symbolic state, `lent_part_type`.
+  `Lending.lend_part` returns each part that a method's proof lends,
+  `Reader.read_body` returns them with the body's returns, and `Translate`
+  checks the method's own clauses and its trait's at each lent part and at
+  each exit. `Calls.call_contract` gives a `mut` lend two moments: it
+  assumes the clauses on the lent part where the method lends, and returns
+  the end of the lend, which takes the part as the caller left it, checks
+  its invariant, and assumes the other clauses. `visited` and
+  `final(result)` are separate MIR nodes, and each reads its own field of
+  the symbolic state.
 - **An obligation carries its refutation.** `Obligation.refutation` is the
   negated goal under the obligation's path condition, and no refutation
   for a goal of `false`, which only an unreachable path proves. `Prover`
@@ -1038,6 +1059,16 @@ stage0's database.
   `Definition.broken_parts` lists the parts that hold a syntax error, and
   `Definition.resolved_names` maps a name in derived code to the item it
   names, so the name resolves to that item whatever the file imports.
+
+### Progress
+
+- **A pass reports its progress to a callback that the driver passes.**
+  The callback uses the driver's capabilities through `uses generic
+  Granted`, so a package needs no grant of `Console` to report.
+- **The driver's status line redraws at each hundredth of a pass's
+  units.** A lambda cannot mutate a variable that it captures, so the
+  callback keeps no record of what it drew. It draws when the count of
+  units done is a multiple of a hundredth of the total.
 
 ### Declarations
 
