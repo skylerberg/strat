@@ -16,7 +16,8 @@ let compute_place_type : Core.place -> Types.ty = function
   | Element { type_; _ }
   | Range { type_; _ } ->
       type_
-  | Lent value | Temporary value -> value.type_
+  | Lent value -> Types.strip_view value.type_
+  | Temporary value -> value.type_
 
 let compute_place_origin : Core.place -> Core.origin = function
   | Local { origin; _ }
@@ -172,7 +173,7 @@ let walk_statement_children visit (node : Core.statement) =
   | Parallel branches | Concurrent branches -> List.iter visit.statement branches
   | Proof body -> walk_block_children visit body
   | Assert { condition = { value; _ }; _ } -> visit.expression value
-  | Yield { part; _ } -> walk_operand_children visit part
+  | Yield part -> walk_operand_children visit part
 
 let walk_pattern_children visit (node : Core.pattern) =
   match node.kind with

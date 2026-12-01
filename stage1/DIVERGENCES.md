@@ -22,6 +22,12 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "two sources of the same text are equal" | stage1's `source.Source` has no `Equal`, and no stage compares sources. | Neutral |
 | "at most 200 diagnostics are shown, then a count" | stage1's driver shows every diagnostic and never produces `too_many_diagnostics`. | Regression |
 
+## Parser
+
+| stage0 test | Divergence | Verdict |
+|---|---|---|
+| "lends own" | stage0 accepts only `lends mut T` and reports `parser.lends_without_mut` at any other mode. stage1 still accepts read-only `lends T`, reports `parser.lends_own` at `lends own T`, and has no `lends_without_mut` code. A method that lends a read-only part lets the caller hold a view that stage0's ownership rules do not check, so stage1 accepts a program that stage0 rejects. | Regression |
+
 ## Patterns
 
 | stage0 test | Divergence | Verdict |

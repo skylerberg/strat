@@ -343,7 +343,7 @@ and find_elements_loop state ~cause ~at type_ (lends : Language.Mode.t) =
               (match lending_method with
               | None -> Sequence_element
               | Some (trait, method_) ->
-                  Lent_by_call
+                  From_call
                     (Tables.make_method_call ~lends trait method_ ~self_type:type_ ~result:element
                        []));
             lends;

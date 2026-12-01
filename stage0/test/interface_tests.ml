@@ -85,9 +85,12 @@ let () =
              fn words(text: String) -> List[view String] { todo }\n\n\
              fn first(text: String) -> view String { todo }\n" );
         ]);
-  Harness.test "`view` of a type that is no `String` and no `List` is an error" (fun () ->
-      expect_one_diagnostic "type Holder(count: view Int64)\n" "types.not_viewable"
-        ~says:"`view` applies to a `String` and to a `List`");
+  Harness.test "`view` of a `Plain` type that holds no array is the type itself" (fun () ->
+      expect_no_diagnostics
+        [
+          ( "app.main",
+            "type Holder(count: view Int64)\nfn f(holder: Holder) -> Int64 { holder.count }\n" );
+        ]);
   Harness.test "an impl's method restates its trait's `Self` parameter as a `List`" (fun () ->
       expect_no_diagnostics [ ("app.main", Fixtures.Interface.merged_impl_for_a_list) ]);
   Harness.test "a main outside the root module may have any signature" (fun () ->
