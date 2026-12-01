@@ -1056,6 +1056,37 @@ let rec holds_array ?(containing = []) lookups (type_ : Types.ty) =
 
 let holds_array lookups type_ = holds_array lookups type_
 
+let rec holds_function_accepting ?(containing = []) lookups (stored : Types.function_type)
+    (type_ : Types.ty) =
+  let holds_in = holds_function_accepting ~containing:(type_ :: containing) lookups stored in
+  match type_ with
+  | Function held -> List.map fst held.inputs = List.map fst stored.inputs
+  | Named _ when List.exists (Types.equal type_) containing -> false
+  | Named _ when List.length containing > Properties.recursion_limit -> true
+  | Named { path; arguments } -> (
+      let holds_in_fields fields =
+        List.exists (fun (field : Types.field) -> holds_in field.field_type) fields
+      in
+      match Definition.find_type_interface lookups path with
+      | Some ({ shape = Record _; _ } as interface) ->
+          Option.fold ~none:false ~some:holds_in_fields
+            (Types.instantiate_fields interface arguments)
+      | Some ({ shape = Sum _; _ } as interface) ->
+          List.exists
+            (fun (variant : Types.variant) ->
+              Option.fold ~none:false ~some:holds_in_fields variant.fields)
+            (Option.value ~default:[] (Types.instantiate_variants interface arguments))
+      | Some { shape = Builtin_type _; _ } ->
+          List.exists
+            (function Types.Type argument -> holds_in argument | Types.Value _ -> false)
+            arguments
+      | Some { shape = Todo_type; _ } -> true
+      | None -> false)
+  | Parameter _ | Projection _ -> true
+  | Never | Integer | Variable _ | Hole | Error _ -> false
+
+let holds_function_accepting lookups stored type_ = holds_function_accepting lookups stored type_
+
 let binding_may_alias lookups ~list_bounds (mode : Language.Mode.t) type_ =
   match mode with
   | Mut -> true
