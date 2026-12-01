@@ -309,8 +309,6 @@ let append_element (symbolic_state : State.symbolic_state) element shorter appen
          Logic.equal (sum longer) (Logic.add (sum shorter) (apply appended))));
   longer
 
-let make_byte_order left right = Logic.Apply (Logic.Symbol.Compare_bytes_order, [ left; right ])
-
 let find_scalar_bytes element : int option =
   match Types.find_builtin element with
   | Some (Int8 | UInt8 | Bool) -> Some 1
@@ -370,7 +368,6 @@ let translate_buffer_operation (symbolic_state : State.symbolic_state) ~(site : 
       let buffer = read_operand 0 in
       ignore (storage buffer);
       capacity buffer
-  | Compare_bytes -> make_byte_order (storage (read_operand 0)) (storage (read_operand 1))
   | Storage_as ->
       let built =
         Logic.Apply (Encoding.make_constructor_symbol result_type None, [ read_operand 0 ])
@@ -393,7 +390,7 @@ let translate_buffer_operation (symbolic_state : State.symbolic_state) ~(site : 
       | None -> known)
   | Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen
   | Storage_shorten | Storage_push | Storage_pop | Storage_insert | Storage_remove | Storage_swap
-  | Storage_range | Storage_from_array | Array_from_storage | Find_byte ->
+  | Storage_range | Storage_from_array | Array_from_storage | Compare_bytes | Find_byte ->
       Facts.raise_bug "`%s`, whose semantics is its contract, read as a term"
         (Intrinsic.show_operation (Buffer operation))
 
