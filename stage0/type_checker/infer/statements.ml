@@ -91,7 +91,10 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
     when assigns_through_index state env written target value ->
       ()
   | Assignment { target = written_target; operator; value } -> (
-      let target_type = Hooks.check_expression state env written_target in
+      let target_type =
+        Modes.read_mutated_type state written_target
+          (Hooks.check_expression state env written_target)
+      in
       Modes.mutate state env ~by:Assignment written_target;
       match operator with
       | Assign ->
@@ -287,7 +290,10 @@ and check_loop_iterable state env (written : Syntax.statement) ~mode (iterable :
       | _ -> State.raise_bug "a range is not of the range type")
   | _ -> (
       let at : Core.origin = Written iterable.id in
-      let type_ = Conversions.read_checked_head state env iterable in
+      let checked = Conversions.read_checked_head state env iterable in
+      let type_ =
+        if mode = Language.Mode.Mut then Modes.read_mutated_type state iterable checked else checked
+      in
       match type_ with
       | Types.Error _ | Types.Hole -> (type_, mode)
       | _ -> (
@@ -303,9 +309,9 @@ and check_loop_iterable state env (written : Syntax.statement) ~mode (iterable :
             | Own -> find_consuming_loop state ~cause ~at type_
           in
           match by_mode with
-          | Some (loop, element, lends) ->
+          | Some (loop, element, mode) ->
               record_loop state written loop;
-              (element, lends)
+              (element, mode)
           | None when require_if_implemented state ~cause type_ cursor ->
               record_loop state written
                 (Pulled { cursor = type_; cursor_call = None; remaining = None });
@@ -321,18 +327,24 @@ and check_loop_iterable state env (written : Syntax.statement) ~mode (iterable :
                      }),
                 mode )))
 
-and find_elements_loop state ~cause ~at type_ (lends : Language.Mode.t) =
+and find_elements_loop state ~cause ~at type_ (mode : Language.Mode.t) =
   let iterable = make_trait Iterable in
-  let lending_method =
-    match (Types.find_sequence_element type_, lends) with
+  let element_method =
+    match (Types.find_sequence_element type_, mode) with
     | Some _, (Read | Own) -> None
     | Some _, Mut when not (Types.is_view type_) -> None
     | _, Mut -> Some (make_trait Iterable_mut, Well_known.Iterable_mut_element_mut)
     | None, (Read | Own) -> Some (iterable, Iterable_element)
   in
-  let required = match lending_method with Some (trait, _) -> trait | None -> iterable in
+  let required = match element_method with Some (trait, _) -> trait | None -> iterable in
   if require_if_implemented state ~cause type_ required then
     let element = Solver.resolve_associated_type state type_ iterable Iterable_element_type ~at in
+    let is_lending = mode = Mut in
+    let bound_element =
+      match element_method with
+      | Some _ when not is_lending -> State.normalize state (Types.make_view element)
+      | Some _ | None -> element
+    in
     Some
       ( Tables.Elements
           {
@@ -340,16 +352,16 @@ and find_elements_loop state ~cause ~at type_ (lends : Language.Mode.t) =
               Tables.make_method_call iterable Iterable_count ~self_type:type_
                 ~result:(Types.make_builtin UInt64) [];
             element =
-              (match lending_method with
+              (match element_method with
               | None -> Sequence_element
               | Some (trait, method_) ->
                   From_call
-                    (Tables.make_method_call ~lends trait method_ ~self_type:type_ ~result:element
-                       []));
-            lends;
+                    (Tables.make_method_call ~is_lending trait method_ ~self_type:type_
+                       ~result:bound_element []));
+            mode;
           },
-        element,
-        lends )
+        bound_element,
+        mode )
   else None
 
 and find_consuming_loop state ~cause ~at type_ =

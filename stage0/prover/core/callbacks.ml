@@ -209,7 +209,7 @@ let find_named (symbolic_state : State.symbolic_state) path instantiation :
   let callee =
     Callee.resolve symbolic_state
       (Function { path; instantiation })
-      ~lends:None ~uses:Types.no_capabilities
+      ~is_lending:false ~uses:Types.no_capabilities
   in
   match callee.target with
   | Definition ({ contract = Some contract; substitution_of; type_arguments; _ } as definition) ->

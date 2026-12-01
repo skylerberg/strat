@@ -26,7 +26,7 @@ type call = {
   arguments : argument list;
   omitted_defaults : string list;
   callee_result : Types.ty;
-  lends : Language.Mode.t option;
+  is_lending : bool;
 }
 
 type resolution =
@@ -46,7 +46,7 @@ type element_access = Sequence_element | From_call of call
 
 type loop =
   | Integer_range of { element : Types.ty; inclusive : bool }
-  | Elements of { count : call; element : element_access; lends : Language.Mode.t }
+  | Elements of { count : call; element : element_access; mode : Language.Mode.t }
   | Pulled of {
       cursor : Types.ty;
       cursor_call : call option;
@@ -128,7 +128,7 @@ type t = {
 val create : int -> t
 
 val make_method_call :
-  ?lends:Language.Mode.t ->
+  ?is_lending:bool ->
   Types.trait_reference ->
   Well_known.method_ ->
   self_type:Types.ty ->

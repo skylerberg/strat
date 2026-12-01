@@ -48,8 +48,8 @@ let make_callee signatures interface ~list_bounds (target : Core.operand Core.ta
     =
   { target; uses = compute signatures interface ~list_bounds target }
 
-let compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments ~lends =
-  if Option.is_some lends then []
+let compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments ~is_lending =
+  if is_lending then []
   else
     match find_result_type signatures interface callee with
     | Some result_type
@@ -71,12 +71,12 @@ let compute_lending_arguments signatures interface ~list_bounds ~callee ~argumen
              arguments)
     | _ -> []
 
-let make_call signatures interface ~list_bounds ~callee ~arguments ~lends : Core.call =
+let make_call signatures interface ~list_bounds ~callee ~arguments ~is_lending : Core.call =
   {
     callee = make_callee signatures interface ~list_bounds callee;
     arguments;
     evaluation_order = List.init (List.length arguments) Fun.id;
-    lends;
+    is_lending;
     lending_arguments =
-      compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments ~lends;
+      compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments ~is_lending;
   }

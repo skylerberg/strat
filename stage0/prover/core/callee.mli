@@ -24,16 +24,12 @@ type target =
 type t = {
   target : target;
   group_member : Path.t option;
-  lends : Language.Mode.t option;
+  is_lending : bool;
   uses : Types.capability_set;
 }
 
 val resolve :
-  State.symbolic_state ->
-  'operand Mir.target ->
-  lends:Language.Mode.t option ->
-  uses:Types.capability_set ->
-  t
+  State.symbolic_state -> 'operand Mir.target -> is_lending:bool -> uses:Types.capability_set -> t
 
 val may_abort : State.environment -> definition -> bool
 val find_parameter_type : State.environment -> t -> int -> Types.ty option

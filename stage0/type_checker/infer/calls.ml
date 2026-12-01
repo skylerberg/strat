@@ -40,7 +40,7 @@ let rec check_modifying_function_use (state : State.state) (written : Syntax.exp
       | Some (Captured _) ->
           State.report state
             (Unlisted_modifying_capture { at = Written written.id; name = name.text })
-      | Some (Read_only _ | Lent_read_only | Not_a_place) | None -> ())
+      | Some (Read_only _ | Not_a_place) | None -> ())
   | Lambda _ -> ()
   | _ ->
       State.report state
@@ -88,7 +88,7 @@ let rec check_function_value_call state env (value : Syntax.expression) (callee 
                  arguments = checked;
                  omitted_defaults = [];
                  callee_result = result;
-                 lends = None;
+                 is_lending = false;
                });
           result)
   | Types.Error _ | Types.Hole -> check_arguments_alone state env arguments callee_type
@@ -209,7 +209,8 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
         else type_
     | Mut | Own -> type_
   in
-  let actual = Hooks.check_expression state env ~expected inner in
+  let checked = Hooks.check_expression state env ~expected inner in
+  let actual = if mode = Mut then Modes.read_mutated_type state inner checked else checked in
   if inner != value then begin
     State.record state value actual;
     Modes.check_keyword_operand state env ~keyword:value ~mutates:false inner
@@ -448,7 +449,7 @@ and construct state env ?expected ?type_arguments (value : Syntax.expression) ty
                  arguments = checked;
                  omitted_defaults = left_out;
                  callee_result = built;
-                 lends = None;
+                 is_lending = false;
                });
           built)
 
