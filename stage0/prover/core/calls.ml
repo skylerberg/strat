@@ -566,7 +566,7 @@ let call_intrinsic (symbolic_state : State.symbolic_state) ~(site : Invocation.s
     type_arguments (values : State.passed list) ~result_type ~declared_result_type =
   let havoc =
     match (operation : Intrinsic.operation) with
-    | Lend _ -> { after = symbolic_state; written = []; end_writes = ignore }
+    | Buffer Storage_at -> { after = symbolic_state; written = []; end_writes = ignore }
     | Scalar _ | Buffer _ | Runtime _ -> havoc_whole_arguments symbolic_state values
   in
   let symbolic_state = havoc.after in

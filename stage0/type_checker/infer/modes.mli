@@ -8,7 +8,7 @@ val mutate : State.state -> State.env -> by:mutation -> Syntax.expression -> uni
 val check_keyword_operand :
   State.state -> State.env -> keyword:Syntax.expression -> mutates:bool -> Syntax.expression -> unit
 
-val find_lent_field_mode : State.state -> Syntax.expression -> Types.ty -> Language.Mode.t option
+val is_temporary : State.state -> Syntax.expression -> bool
 
 val check_mode :
   State.state ->

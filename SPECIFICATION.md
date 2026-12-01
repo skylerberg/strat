@@ -627,7 +627,7 @@ fn Option[Value].take(mut self) -> Option[Value] {
   the place it was bound from can be assigned while the name is live. A
   compound assignment's `Plain` operand is a copy too, so an index key of
   the target can assign the operand's place. The variable of a `for` loop is
-  not copied: the loop lends its collection for the body.
+  not copied: the loop borrows its collection for the body.
 - **`Copyable` types have `copy()`,** whose result is identical to the
   original. A copy of a `List`, a `String`, or an `Array` costs one unit of
   time and at most one allocation, plus the cost of copying each element:
@@ -670,21 +670,33 @@ fn first_word(text: String) -> view String
 var longest: view String = words[0]
 ```
 
-- **`view T` is a view of `T`,** where `T` is `List` or `String`. It
-  provides the read-only methods of `T`, is read-only, and is `Plain`:
-  copying it views the same elements, and dropping it frees nothing.
+- **`view T` is a view of `T`** for every type `T`. It provides the
+  read-only methods of `T`, is read-only, and is `Plain`: copying it views
+  the same value, and dropping it frees nothing.
+- **View types normalize.** `view view T` is `view T`. `view P` is `P` when
+  `P` is `Plain` and holds no `Array`, because a view of such a value is a
+  copy of it. `view W[A, B]` is `W[view A, view B]` when `W` is a wrapper
+  ([`ViewByValue`](#viewbyvalue)), so `view Option[String]` is
+  `Option[view String]`.
+- **A view has a fixed size.** A view of a header
+  ([`ViewByValue`](#viewbyvalue)) is a copy of the header's bytes, which
+  shares everything they point to. A view of any other type is the value
+  itself when the type is at most 16 bytes and holds no `Array`, and
+  otherwise a pointer to the value. Making, passing, or returning a view
+  never copies a value of unbounded size.
 - **A place of type `T` converts to `view T`** wherever a view is expected:
   arguments, record fields, collection literal elements, annotated bindings,
   assignments, and return values. An `Array` converts to a `List` of its
   elements wherever a read-only `List`, `mut List`, or `view List` is
   expected.
-- **A `List` or `String` place given to an undecided type parameter infers a
+- **A place of a header type given to an undecided type parameter infers a
   view.** In `let found = Some(names[0])`, the `String` place without `own`
   resolves the type parameter to `view String`, giving `Option[view String]`.
   - Applies to `own` parameters of generic functions, constructed fields,
     list literal elements, and map literal keys and values.
-  - Applies to places of `List` or `String`, including constants and parts
-    lent read-only by lending methods.
+  - Applies to places of a header type, such as `List`, `String`, or `Map`,
+    including constants. A place of any other type is given as itself, so
+    its type parameter is decided as the place's type.
   - `Some(own name)` moves `name` and `Some(names[0].copy())` copies it,
     both yielding `Option[String]`.
   - Applies only when `view T` satisfies every bound on the type parameter;
@@ -696,17 +708,22 @@ var longest: view String = words[0]
     subsequent places do not infer a view.
   - Unannotated list and map literals infer their element, key, and value
     types independent of element order: when any element is a `view T` or a
-    borrowed `List` or `String` place, all elements match `T` or `view T`,
+    borrowed place of a header type `T`, all elements match `T` or `view T`,
     and `view T` satisfies every bound on the type variable, the literal
     infers `view T` and converts every element to `view T`.
 - **A view never converts implicitly to an owned value.** Use `copy()` to
-  allocate an owned `List` or `String`.
-- **Read-only parameters ignore `view` when matching types.** A `List[String]`
-  parameter accepts `List[view String]`, and `Map[String, Int64]` accepts a
-  `view String` lookup key. When a read-only argument is a construction or an
-  `if`, `match`, or block yielding constructions, the expected type propagates
-  `view` into viewable type arguments whose bounds accept `view` (and wraps
-  a viewable `if`, `match`, or block in `view`).
+  make an owned value. `copy()` of a wrapper of views gives the wrapper of
+  owned values: `Option[view String]` copies to `Option[String]`.
+- **Read-only parameters ignore `view` when matching types.** A read-only
+  parameter of type `T` accepts a `view T` for every `T`. Inside a type
+  argument, it ignores `view H` only when `H` is a header, whose view is laid
+  out like `H`: a `List[String]` parameter accepts `List[view String]`, and
+  `Map[String, Int64]` accepts a `view String` lookup key, but a
+  `List[Declaration]` parameter does not accept a `List[view Declaration]`,
+  which is a list of pointers. When a read-only argument is a construction or
+  an `if`, `match`, or block yielding constructions, the expected type
+  propagates `view` into header type arguments whose bounds accept `view`
+  (and wraps an `if`, `match`, or block of a header type in `view`).
 - **A parameter declared `view T` may be stored in the result or a `mut`
   parameter.** A plain `T` parameter is borrowed only for the duration of
   the call; storing a view of it is an error.
@@ -717,8 +734,8 @@ var longest: view String = words[0]
   `let rest = items[1..]` views the range, whereas `var rest = items[1..]`
   is an error and must be written `var rest = items[1..].copy()` or
   `var rest: view List[Int64] = items[1..]`. A `let` initialized by an `if`,
-  `match`, or block is a view when every branch yields a `List` or `String`
-  place.
+  `match`, or block is a view when every branch yields a place of a header
+  type.
 - **Being a view is a property of a type.** `view T`, any capturing lambda,
   and any composite type containing a view (such as a record with a
   `view String` field or `List[view String]`) are views.
@@ -730,8 +747,10 @@ var longest: view String = words[0]
 - **A returned view may view only parameters or places they view.** Callers
   treat a returned view as borrowing every read-only and view argument
   except `Plain` arguments that contain no `Array` (an `Array` is stored in
-  place, so viewing its elements borrows the argument). A value cannot hold
-  a view of a part of itself.
+  place, so viewing its elements borrows the argument), and every argument
+  passed `mut`. While the returned view is live, an argument passed `mut`
+  may be read but not mutated or moved, which prevents a dangling view. A
+  value cannot hold a view of a part of itself.
 - **A view implements a trait via a derived `impl` from its viewed type.**
   `view T` implements `Trait` whenever a derived `impl` that forwards each
   method written in `T`'s `impl` (as `T.method(self, ...)`) and inherits all
@@ -759,7 +778,7 @@ var longest: view String = words[0]
 - **A temporary is dropped at the end of its statement,** except when a
   `let` extends its lifetime to the end of the enclosing block. A temporary
   in the tail expression of an `if`, `match`, or block branch that is
-  converted to a view or lends to a returned view stays alive until the end
+  converted to a view or viewed by a returned view stays alive until the end
   of the enclosing statement (or the enclosing block when bound by a `let`);
   locals declared inside a branch still end with that branch. A `let`
   extends the lifetime of any temporary converted directly to a view, any
@@ -771,6 +790,48 @@ var longest: view String = words[0]
   `let middle = make_list()[1..4]` and `let first = first_word(make_text())`
   keep their temporary alive for the `let`'s block, whereas a `var` does not
   extend temporaries. Using a view after its owner is dropped is an error.
+
+#### `ViewByValue`
+
+`ViewByValue` is a prelude trait that the compiler implements and no `impl`
+can. A type implements it only by declaring `derives ViewByValue`, and the
+compiler checks the declaration. A type that declares it is one of two kinds:
+
+- **A wrapper** has a field whose type is one of its type parameters. Every
+  field's type is a type parameter, or a `Plain` type that holds no `Array`
+  and mentions no type parameter. An opaque type cannot be a wrapper, because
+  other packages could not see the fields that decide its normal form.
+  `view W[A, B]` is `W[view A, view B]`. `Option`, `Result`, `core.Pair`,
+  `core.Indexed`, and `map.Entry` are wrappers.
+- **A header** has no field whose type is one of its type parameters. Every
+  field's type is laid out like its view: `intrinsic.Storage[_]`, a `Plain`
+  type that holds no `Array`, a header type (the type itself included), or a
+  wrapper whose type arguments are header types or `Plain` types without an
+  `Array`. A view of a header is a copy of its bytes. `List`, `String`,
+  `Map`, `Set`, `collections.Deque`, and `collections.SortedMap` are headers.
+
+A type that declares nothing is neither: its view is the value itself or a
+pointer to it. Deriving `ViewByValue` from the fields alone would make a view
+of every record of `String` fields a copy of all of them.
+
+Where the fields of a header `H` are visible, a constructor of `H` whose
+expected type is `view H` takes a view of each field's type and builds a
+`view H` that owns nothing. This hands out a view of a part that no place
+holds, as a range of a list does:
+
+```truss
+public opaque type Rope(pieces: List[String], count: UInt64)
+  derives ViewByValue
+
+public fn Rope.pieces_between(self, first: UInt64, stop: UInt64) -> view Rope
+  requires first <= stop && stop <= self.pieces.length()
+{
+  Rope(pieces: self.pieces[first..stop], count: stop - first)
+}
+```
+
+A field given an owned value that is not `Plain` makes the result a view of
+a temporary, which is an error.
 
 ## Constants
 
@@ -834,7 +895,7 @@ parameter     = [ mode ] "self"
               | LOWER_NAME ":" [ mode ] type [ "=" expression ] ;
 mode          = "mut" | "own" ;
 
-result        = "->" type | "lends" [ mode ] type ;
+result        = "->" type | "lends" "mut" type ;
 body          = block ;
 ```
 
@@ -1657,7 +1718,7 @@ function type, plus the terms `time(visit)`, `allocations(visit)`,
   fn List[Element].max_by(
     self,
     compare: (fn(Element, Element) -> Ordering uses generic Granted),
-  ) lends Option[Element]
+  ) -> Option[view Element]
     uses generic Granted
     ensures (result is Some(_)) == (self.length() > 0)
     ensures self.model().is_totally_ordered_by(compare) ==> match result {
@@ -1701,8 +1762,9 @@ fn List[Element].zip[Other](self, other: List[Other]) -> Zipped[Element, Other]
 
 ### Lending methods
 
-A *lending* method declares `lends` instead of `->` to lend its caller
-access to a part of `self` for the rest of the caller's statement.
+A *lending* method declares `lends mut` instead of `->` to lend its caller
+`mut` access to a place of its first parameter for the rest of the caller's
+statement.
 
 ```truss
 fn Grid.cell(mut self, position: Position) lends mut Cell {
@@ -1712,69 +1774,38 @@ fn Grid.cell(mut self, position: Position) lends mut Cell {
 mut grid.cell(position).visit()
 ```
 
-- `lends Cell` lends read-only access; `lends mut Cell` lends `mut` access,
-  written `mut part`.
+- **A lending method takes its first parameter `mut` and lends a place of
+  it,** written `mut part`, or a place that a lending call on it lends. It
+  never lends a part of an owned local or of another parameter, which would
+  dangle once the method returns.
+- **A lent part is a place, never a value.** A lending method cannot lend a
+  constructed record or variant, a literal, or the value a call returns:
+  the caller's changes to such a value would be written nowhere. Lend each
+  place from a method of its own, or return the value with `->`.
+- **`lends` without `mut` is an error.** A method gives read access to a
+  part by returning a view, as in `-> view Cell` or `-> Option[view Cell]`
+  ([Views](#views)).
 - **No code in the method runs after it lends.** Owned locals of the method
   are dropped when it lends, before the caller uses the lent part.
 - **The lend lasts for the rest of the caller's statement,** even if the
   statement exits early.
 - **In an `if` or `while` condition, the lend ends after the condition** if
   every variable bound by the condition is a copy (a non-view `Plain`
-  binding without `mut`), allowing the guarded block to mutate the receiver
-  (as in `if counts.get(word) is Some(count) { counts[word] = count + 1 }`).
+  binding without `mut`), allowing the guarded block to use the receiver.
   Otherwise the lend lasts through the then-block or loop body. A lend
   never extends into an `else` block.
 - **In `match`, each arm decides independently** using the scrutinees,
   patterns, and guard as the condition and the arm body as the guarded
   block. A scrutinee's lend stays active while testing arms; a failing guard
   ends its lends before testing the next arm.
-
-  ```truss
-  fn tally(counts: mut Map[String, UInt64], word: String) {
-    match counts.get(word) {
-      Some(count) => counts[word.copy()] = count.saturating_add(1)
-      None => counts[word.copy()] = 1
-    }
-  }
-  ```
-
-- **While lent, the entire receiver is borrowed:** the statement cannot
-  access a `mut`-lent receiver elsewhere and cannot mutate a read-only-lent
-  receiver. If the receiver is a view, its owner is also borrowed (so
-  `names[..].first()` borrows `names`). Disjoint elements or ranges of the
-  same `List` or `Array` may be lent simultaneously when the prover verifies
-  non-overlap.
-- A `lends mut` method takes `mut self`; its lent part is then mutated
-  without repeating `mut`.
+- **While lent, the entire receiver is borrowed:** the statement cannot use
+  the receiver elsewhere, which prevents a data race on the lent part.
+  Disjoint elements or ranges of the same `List` or `Array` may be lent
+  simultaneously when the prover verifies non-overlap.
+- The lent part is mutated without repeating `mut`.
 - **A lent part cannot be kept:** it cannot be moved, returned, stored, or
   bound with `let` except by copying it.
 - **A lending method cannot be named as a function value.**
-- A lending method may lend a freshly constructed value, which is dropped
-  when the lend ends.
-- **A method may lend only a part of its first parameter or a whole value it
-  constructed,** never a part of an owned local or another parameter. A
-  `Plain` part is lent as a copy from anywhere; a view part may view any
-  parameter, like a returned view.
-
-The lent value may be a constructor applied to places:
-
-```truss
-fn List[Element].get(self, index: UInt64) lends Option[Element] {
-  if index < self.length() {
-    Some(self[index])
-  } else {
-    None
-  }
-}
-```
-
-- Place arguments to the constructor are lent without copying (constructors
-  may nest); non-place arguments are owned by the lent value and dropped
-  when the lend ends.
-- In a `mut` lend, each `mut`-lent place is marked `mut`, mutations write
-  through to that place when the lend ends, and multiple `mut`-lent places
-  must be disjoint.
-- **A `mut`-lent place cannot appear inside a variant** at any depth.
 
 #### Contracts of lending methods
 
@@ -2173,10 +2204,10 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
 
   | Loop | Required trait | Each iteration |
   |---|---|---|
-  | `for item in items` | `core.Iterable` | Lent `items.element(position)` |
+  | `for item in items` | `core.Iterable` | The view `items.element(position)` returns |
   | `for item in mut items` | `core.IterableMut` | Lent `mut items.element_mut(position)` |
   | `for item in own items` | `core.IntoCursor` | Owns the next value from `items.cursor()` |
-  | `for item in make_items()` | `core.IntoCursor`, else `core.Iterable` | Owns the next value from the temporary's `cursor()`, else lent |
+  | `for item in make_items()` | `core.IntoCursor`, else `core.Iterable` | Owns the next value from the temporary's `cursor()`, else a view of each element |
   | `for item in cursor` | `core.Cursor` | Owns the next value from `cursor.next()` |
 
   If an iterable does not implement the loop's trait, it falls back to
@@ -2186,14 +2217,15 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
   body may keep it. Moving the temporary invalidates no name, so the loop
   takes no keyword, and `own` before a temporary is an error. A temporary
   whose type does not implement `core.IntoCursor`, such as `map.keys()` or
-  a view, lends its elements. A borrowed iterable is lent: a place, a
-  string literal, a part lent by a lending method, or an element of a
-  sequence.
-- **Positional `for` loops** evaluate `items.count()` once and lend
-  `items.element(position)` (or `mut items.element_mut(position)`) for each
-  `position` in `0..count` (`List` and `Array` lend element places
-  `items[position]` directly without calling `element` or `element_mut`, and
-  also implement `core.Iterable` and `core.IterableMut` for generic code).
+  a view, gives views of its elements. A borrowed iterable gives views of
+  its elements: a place, a string literal, a view a call returned, or an
+  element of a sequence.
+- **Positional `for` loops** evaluate `items.count()` once and bind the view
+  that `items.element(position)` returns (or lend
+  `mut items.element_mut(position)`) for each `position` in `0..count`
+  (`List` and `Array` bind element places `items[position]` directly without
+  calling `element` or `element_mut`, and also implement `core.Iterable` and
+  `core.IterableMut` for generic code).
   `for item in mut items[1..]` lends mutable range elements; views cannot be
   iterated `mut` ([Views](#views)).
 - A `mut` loop mutates elements in place without changing `count` (as
@@ -2368,7 +2400,7 @@ let pending: Stack[Int64] = [1, 2, 3]
 - Indices and slice bounds evaluate before accessing the target (so
   `items[grow(mut items)]` checks against the post-`grow` length) and are
   checked even if the result is discarded (`let _ = items[2]`).
-- Other types support `[]` via the traits `core.Index` (read-only lend),
+- Other types support `[]` via the traits `core.Index` (a returned view),
   `core.IndexMut` (`mut` lend for in-place mutation such as
   `entries[key] += 1`), and `core.IndexAssign` (`collection[key] = value`
   calling `assign`, subject to `accepts_key`). `List` and `Array`
@@ -2754,7 +2786,7 @@ fn profile(id: UserId) -> Result[Profile, DatabaseError]
 Iterations of `parallel for` and `concurrent for` execute concurrently, and
 a `concurrent for` iteration may continue running after the loop advances.
 
-- Read-only element iteration lends elements for the entire loop on any
+- Read-only element iteration views elements for the entire loop on any
   collection.
 - **Only `List` and `Array` support `mut` element iteration in `parallel for`
   and `concurrent for`.**
@@ -2800,7 +2832,7 @@ let pattern = Regex"[a-z]+@${domain}"
   whose `from_template` receives `text.Template[Interpolation]` (holding
   compiler-constructed `text.Literal` chunks and converted interpolations).
 - Interpolated expressions not already of type `Interpolation` convert via
-  `Interpolation`'s `From` `impl`. A `List` or `String` place without `own`
+  `Interpolation`'s `From` `impl`. A place of a header type without `own`
   converts from its view when `Interpolation` implements `From` for that
   view (as `Regex"^${name}"` converts from `view String`), reading rather
   than moving the place.
@@ -2934,7 +2966,7 @@ trait Index {
   type Key
   type Output
   fn contains_key(self, key: Self.Key) -> Bool
-  fn at(self, key: Self.Key) lends Self.Output
+  fn at(self, key: Self.Key) -> view Self.Output
     requires self.contains_key(key)
 }
 ```

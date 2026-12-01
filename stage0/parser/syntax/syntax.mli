@@ -236,7 +236,7 @@ and parameter_kind =
     }
   | Parameter_error
 
-type result = Returns of type_expression | Lends of mode option * type_expression
+type result = Returns of type_expression | Lends of type_expression
 
 type signature = {
   name : definition_name;

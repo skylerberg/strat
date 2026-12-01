@@ -72,13 +72,6 @@ let describe_statement (statement : Lowered.statement) =
     | Drop place | Free_block { place; _ } ->
         collect_place ~is_addressed:false place ~reads ~addresses;
         (None, [])
-    | Defer_free_block { lend; place; _ } ->
-        let lend_reads = ref [] and lend_addresses = ref [] in
-        collect_operand lend ~reads:lend_reads ~addresses:lend_addresses;
-        collect_place ~is_addressed:true place ~reads ~addresses;
-        reads := !lend_reads @ !reads;
-        addresses := !lend_addresses @ !addresses;
-        (None, !lend_reads @ !lend_addresses)
     | Echo { text; length; _ } ->
         collect_operands [ text; length ] ~reads ~addresses;
         (None, [])

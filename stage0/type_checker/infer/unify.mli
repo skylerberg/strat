@@ -40,6 +40,22 @@ type unknown = Unknown_type of int | Unknown_value of int
 val poison : t -> unknown -> Catalog.reported -> unit
 val list_unknowns : t -> Types.ty -> unknown list
 val list_argument_unknowns : t -> Types.argument -> unknown list
-val unify : ?modulo_views:bool -> t -> Types.ty -> Types.ty -> bool
-val unify_arguments : ?modulo_views:bool -> t -> Types.argument list -> Types.argument list -> bool
+
+val unify :
+  ?modulo_views:bool ->
+  ?is_header:(Types.ty -> bool) ->
+  ?is_nested:bool ->
+  t ->
+  Types.ty ->
+  Types.ty ->
+  bool
+
+val unify_arguments :
+  ?modulo_views:bool ->
+  ?is_header:(Types.ty -> bool) ->
+  t ->
+  Types.argument list ->
+  Types.argument list ->
+  bool
+
 val unify_value : t -> Types.value -> Types.value -> bool

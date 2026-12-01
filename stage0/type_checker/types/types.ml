@@ -34,7 +34,7 @@ and function_type = {
   may_modify_captures : bool;
 }
 
-and result = Returns of ty | Lends of Language.Mode.t * ty
+and result = Returns of ty | Lends of ty
 
 and capability =
   | Built_in of Language.Builtin_capability.t
@@ -267,9 +267,6 @@ let is_view type_ = Option.is_some (find_viewed type_)
 let make_view viewed =
   if is_view viewed then viewed else make_builtin View ~arguments:[ Type viewed ]
 
-let is_viewable type_ =
-  is_well_known List type_ || is_well_known String type_ || is_builtin Storage type_
-
 let signed_integer_types : Language.Builtin_type.t list = [ Int8; Int16; Int32; Int64 ]
 let unsigned_integer_types : Language.Builtin_type.t list = [ UInt8; UInt16; UInt32; UInt64 ]
 let integer_types = signed_integer_types @ unsigned_integer_types
@@ -479,8 +476,8 @@ let substitute_evidence outer = function
       Derived_for_view { viewed; substitution = substitute_substitution outer substitution }
   | Bound -> Bound
 
-let extract_result_type = function Returns type_ | Lends (_, type_) -> type_
-let find_lent_mode = function Lends (mode, _) -> Some mode | Returns _ -> None
+let extract_result_type = function Returns type_ | Lends type_ -> type_
+let find_lent_mode = function Lends _ -> Some Language.Mode.Mut | Returns _ -> None
 
 let map_argument map argument =
   match argument with
@@ -749,7 +746,7 @@ and show_trait trait =
 and show_output = function
   | Returns type_ when type_ = unit -> ""
   | Returns type_ -> " -> " ^ show type_
-  | Lends (written, type_) -> " lends " ^ Language.Mode.show_prefix written ^ show type_
+  | Lends type_ -> " lends mut " ^ show type_
 
 and show_function (function_type : function_type) =
   let has_modifies = function_type.modifies <> [] in
@@ -966,7 +963,7 @@ let map_signature transform (signature : signature) =
     output =
       (match signature.output with
       | Returns type_ -> Returns (transform type_)
-      | Lends (mode, type_) -> Lends (mode, transform type_));
+      | Lends type_ -> Lends (transform type_));
   }
 
 let substitute_signature substitution (signature : signature) =
