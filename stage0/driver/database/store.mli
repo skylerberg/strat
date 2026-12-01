@@ -141,6 +141,8 @@ type followed_edges = Every_edge | Settled_edges of { packages : string list opt
 
 val is_item_live : t -> item_graph -> item:int -> over:followed_edges -> bool
 val list_roots_among : t -> item_graph -> items:int list -> packages:string list option -> int list
+val list_roots : t -> item_graph -> packages:string list -> int list
+val list_loaded_roots : t -> item_graph -> (int * string) list
 val merge : string list -> into:string -> unit
 
 type placed = { file : string; base : int; stop : int; spans : string }
@@ -194,7 +196,7 @@ val list_unread :
   string list
 
 val count_differing_rows : t -> other:schema -> (string * int) list
-val keep_for_dependents : t -> markers:int -> unit
+val keep_for_dependents : t -> markers:int -> roots:item_graph -> unit
 val mark_stale : t -> stage:int -> ids:int list -> unit
 val unmark_stale : t -> stage:int -> id:int -> bool
 val unmark_stale_many : t -> stage:int -> ids:int list -> unit

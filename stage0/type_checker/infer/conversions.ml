@@ -55,6 +55,7 @@ let convert_scalar_or_function (state : State.state) (env : State.env)
         Types.costs_imply ~provided:actual_function.costs ~required:wanted_function.costs
         && Types.modifies_imply ~provided:actual_function.modifies
              ~required:wanted_function.modifies
+        && ((not actual_function.may_modify_captures) || wanted_function.may_modify_captures)
       in
       if
         Unify.unify state.unifier wanted
@@ -64,6 +65,7 @@ let convert_scalar_or_function (state : State.state) (env : State.env)
                uses = wanted_function.uses;
                costs = wanted_function.costs;
                modifies = wanted_function.modifies;
+               may_modify_captures = wanted_function.may_modify_captures;
              })
         && (unlisted = Types.no_capabilities || unknown)
         && proven

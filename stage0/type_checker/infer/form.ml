@@ -838,9 +838,11 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
           build_converted_map_literal form value ~key ~value_type call (build_entries ())
       | None -> Map_literal { entries = build_entries () }
       | Some _ -> raise_unexpected ())
-  | Lambda { parameters; body } ->
-      let captures =
-        match elaboration with Some (Lambda { captures }) -> captures | _ -> raise_unexpected ()
+  | Lambda { parameters; body; _ } ->
+      let captures, modified =
+        match elaboration with
+        | Some (Lambda { captures; modified }) -> (captures, modified)
+        | _ -> raise_unexpected ()
       in
       let parameters =
         List.map
@@ -859,9 +861,22 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
             List.filter_map
               (fun (id, (local : Core.local)) : Core.capture option ->
                 match local with
-                | Self -> Some { local = Self; type_ = read_self_type env }
+                | Self ->
+                    Some
+                      {
+                        local = Self;
+                        type_ = read_self_type env;
+                        is_modified = List.mem id modified;
+                      }
                 | _ when was_hole form (fun tables -> tables.local_types) id -> None
-                | _ -> Some { local; type_ = read_local_type form id })
+                | _ ->
+                    let type_ = read_local_type form id in
+                    Some
+                      {
+                        local;
+                        type_;
+                        is_modified = List.mem id modified && not (Types.may_modify_captures type_);
+                      })
               captures;
           body = build_block form { env with output = Some (Returns result) } body;
           result;

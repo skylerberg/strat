@@ -511,6 +511,43 @@ let () =
                  (list_statements mir.body))
           then Harness.fail "the lambda value does not capture g's offset"
       | lambdas -> Harness.fail "%d lambdas" (Array.length lambdas));
+  Harness.test "a variable that a lambda modifies is a hidden mut argument of the call" (fun () ->
+      let mir = lower_graph Fixtures.Mir.lambda_modifying_a_captured_total in
+      let total = locate_named mir.body "total" in
+      let calls =
+        List.filter_map
+          (fun (statement : Mir.Graph.statement) ->
+            match statement.kind with
+            | Basic (Call { call; _ })
+              when List.exists
+                     (fun (argument : Mir.argument) -> Option.is_some argument.function_)
+                     call.arguments ->
+                Some call
+            | _ -> None)
+          (list_statements mir.body)
+      in
+      (match calls with
+      | [ call ] -> (
+          if List.length (Mir.list_parameter_arguments call) <> 2 then
+            Harness.fail "the call of `each` does not bind its two parameters";
+          match List.rev call.arguments with
+          | {
+              mode = Mut;
+              is_lent_capture = true;
+              value = Borrow { place = { root = Local local; projections = [] }; mode = Mut; _ };
+              _;
+            }
+            :: _
+            when local = total ->
+              ()
+          | _ -> Harness.fail "the call of `each` does not lend `total` mut after its arguments")
+      | calls -> Harness.fail "%d calls pass a lambda" (List.length calls));
+      match mir.lambdas with
+      | [| lambda |] -> (
+          match lambda.locals.(locate_named lambda "total").kind with
+          | Source { mode = Mut; _ } -> ()
+          | _ -> Harness.fail "the lambda's capture of `total` is not mut")
+      | lambdas -> Harness.fail "%d lambdas" (Array.length lambdas));
   Harness.test
     "a parameter ends at its body's return, with no `Dead`, in a function and in a lambda, and the \
      bindings of a destructured parameter end with the lambda's scope" (fun () ->

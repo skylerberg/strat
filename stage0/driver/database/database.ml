@@ -87,7 +87,7 @@ let last_checking_stage : Kind.stage = Check_unexported
 let loaded_meta = "loaded"
 let compiler_meta = "compiler"
 
-let attach_loaded (database : t) loaded =
+let attach_loaded (database : t) ~rooted_before loaded =
   Store.replace_routes database.store
     (List.concat_map
        (fun path ->
@@ -96,11 +96,12 @@ let attach_loaded (database : t) loaded =
            (fun name -> Option.map (fun package -> (package, schema)) (Path.parse_package name))
            (Store.list_packages database.store schema))
        loaded);
-  Store.write_meta database.store loaded_meta (Marshal.to_string loaded [])
+  Store.write_meta database.store loaded_meta (Marshal.to_string loaded []);
+  Recipes.follow_loaded_roots database ~rooted_before
 
 let create_in_memory ?on_bug ~loaded ~records_reads (packages : Project.package list) : t =
   let database = Tracker.create (Store.create_memory ()) ~records_reads in
-  attach_loaded database loaded;
+  attach_loaded database ~rooted_before:[] loaded;
   Store.replace_project database.store
     (List.map (fun (package : Project.package) -> package.name) packages);
   List.iter (add_package database) packages;
@@ -184,6 +185,7 @@ let record_layout (database : t) ~loaded (packages : Project.package list) =
   let project = List.map (fun (package : Project.package) -> package.name) packages in
   let project_before = Store.list_project database.store in
   let routes_before = list_routes database in
+  let rooted_before = Recipes.list_loaded_roots database in
   let list_visible routes = List.sort_uniq compare (List.concat_map snd routes) in
   List.iter
     (fun package -> if not (List.mem package project) then retire database package)
@@ -194,7 +196,7 @@ let record_layout (database : t) ~loaded (packages : Project.package list) =
   List.iter
     (fun path -> if not (List.mem path loaded) then Store.detach database.store path)
     (Store.list_attached database.store);
-  attach_loaded database loaded;
+  attach_loaded database ~rooted_before loaded;
   Store.replace_project database.store project;
   if project <> project_before then
     Store.mark_items_stale database.store ~stage:(Kind.rank_stage (Render Development));
@@ -246,7 +248,7 @@ let open_saved path ~compiler =
         | Some saved_compiler, Some paths
           when saved_compiler = compiler && List.for_all Sys.file_exists paths ->
             let database = Tracker.create store ~records_reads:true in
-            attach_loaded database paths;
+            attach_loaded database ~rooted_before:[] paths;
             Store.replace_project store
               (List.filter_map Path.parse_package (Store.list_packages store Main));
             Some database
@@ -273,7 +275,7 @@ let open_file ?on_bug path ~compiler ~loaded packages =
         remove_database_file path;
         let database = Tracker.create (Store.open_file path) ~records_reads:true in
         Store.write_meta database.store compiler_meta compiler;
-        attach_loaded database loaded;
+        attach_loaded database ~rooted_before:[] loaded;
         Store.replace_project database.store
           (List.map (fun (package : Project.package) -> package.name) packages);
         List.iter (add_package database) packages;
@@ -542,9 +544,9 @@ type proofs = { database : t; scope : proof_scope }
 let find_proof (database : t) (key : Names.key) =
   Tracker.find database Tracker.untracked Facts.proof.whole key.module_.package ~id:(Ids.of_key key)
 
-let list_proof_packages proofs =
+let list_scope_packages scope =
   List.sort_uniq Path.compare_package
-    (match proofs.scope with
+    (match scope with
     | In_packages packages -> packages
     | In_files files -> List.map (fun (file : Path.file) -> file.module_.package) files)
 
@@ -553,11 +555,12 @@ let scope_proofs proofs : Store.scope =
   | In_packages packages -> Packages (List.map Path.show_package packages)
   | In_files files -> Files (List.map Ids.of_file files)
 
-let prove ?on_bug (database : t) scope =
+let prove ?on_bug (database : t) scope solver =
   let proofs = { database; scope } in
-  let packages = list_proof_packages proofs in
+  let packages = list_scope_packages scope in
   drain_packages database ?on_bug ~through:last_checking_stage packages;
-  drain_stages database ?on_bug [ Prove ] ~scope:(scope_proofs proofs);
+  run_past_bugs database ?on_bug (fun ~on_bug ->
+      Recipes.drain_prove database ~on_bug ~scope:(scope_proofs proofs) solver);
   (match
      Store.find_unproven_definition database.store ~scope:(scope_proofs proofs)
        ~origin:Declarations.written_origin
@@ -585,38 +588,31 @@ let find_item_outcome (database : t) fact item =
   Tracker.find database Tracker.untracked fact.Tracker.whole (Lookups.locate_items database)
     ~id:(Ids.of_item item)
 
-let list_evaluations proofs =
-  let database = proofs.database in
-  run_past_bugs database (fun ~on_bug ->
-      Recipes.drain_evaluated_items database ~on_bug
-        (Some
-           (List.map Path.show_package
-              (Lookups.sort_in_dependency_order database (list_proof_packages proofs)))));
-  match
-    List.sort_uniq compare
-      (List.concat_map
-         (fun id ->
-           match
-             Option.bind (Store.find_definition database.store Main ~id)
-               (fun (row : Store.definition) ->
-                 find_proof database (Declarations.decode_key row.key))
-           with
-           | Some (Value proof) -> Prover.list_evaluations proof
-           | Some (Failed | Blocked) | None -> [])
-         (Recipes.list_stale_units database Decide ~scope:(scope_proofs proofs)))
-  with
-  | [] -> []
-  | evaluations ->
-      List.filter
-        (fun root ->
-          match find_item_outcome proofs.database Facts.test_key root with
-          | Some (Blocked | Value (Error (Todo_types _))) -> false
-          | Some (Value (Ok _ | Error (Unsupported _)) | Failed) | None -> true)
-        (List.map Recipes.make_evaluation_root evaluations)
+let find_settled_item_outcome (database : t) fact item =
+  Tracker.find_settled database Tracker.untracked fact.Tracker.whole (Lookups.locate_items database)
+    ~id:(Ids.of_item item)
 
-let decide ?on_bug proofs solver =
-  run_past_bugs proofs.database ?on_bug (fun ~on_bug ->
-      Recipes.drain_decide proofs.database ~on_bug ~scope:(scope_proofs proofs) solver)
+let needs_run (database : t) item =
+  (match find_item_outcome database Facts.test_key item with
+    | Some (Blocked | Value (Error (Todo_types _))) -> false
+    | Some (Value (Ok _ | Error (Unsupported _)) | Failed) | None -> true)
+  && (match find_item_outcome database Facts.lowered item with
+    | Some (Value (Ok (Folded _))) -> false
+    | Some (Value (Ok (Compiled _ | Evaluate _) | Error _) | Failed | Blocked) | None -> true)
+  &&
+  match find_settled_item_outcome database Facts.evaluation item with
+  | Some (Value (Ran _)) -> false
+  | Some (Value (Unfinished _ | Stopped _) | Failed | Blocked) | None -> true
+
+let list_evaluations (database : t) scope =
+  let packages = list_scope_packages scope in
+  drain_packages database ~through:last_checking_stage packages;
+  let build_packages =
+    List.map Path.show_package (Lookups.sort_in_dependency_order database packages)
+  in
+  run_past_bugs database (fun ~on_bug ->
+      Recipes.drain_evaluated_items database ~on_bug (Some build_packages));
+  List.filter (needs_run database) (Recipes.list_evaluation_roots database ~packages:build_packages)
 
 type proof_site = { code : string; span : Source.span; shows : string }
 type proof_state = { site : proof_site; is_proven : bool; trusts_compiled_code : bool }
@@ -1061,6 +1057,10 @@ let list_changes (database : t) (other : t) =
                    (Recipes.list_definition_facts ())))
        replaced)
 
+let keep_for_dependents store =
+  Store.keep_for_dependents store ~markers:(Kind.encode_markers [ Calls ])
+    ~roots:Recipes.evaluation_graph
+
 let export_package (database : t) ~into =
   let temporary = Printf.sprintf "%s.%d.export" into (Unix.getpid ()) in
   Fun.protect
@@ -1071,7 +1071,7 @@ let export_package (database : t) ~into =
       Fun.protect
         ~finally:(fun () -> Store.close copy)
         (fun () ->
-          Store.keep_for_dependents copy ~markers:(Kind.encode_markers [ Calls ]);
+          keep_for_dependents copy;
           Store.commit copy;
           Store.save copy ~into))
 
@@ -1081,7 +1081,7 @@ let build_package ~loaded ?(check = ignore) (package : Project.package) ~into =
     ~finally:(fun () -> Store.close database.store)
     (fun () ->
       check database;
-      Store.keep_for_dependents database.store ~markers:(Kind.encode_markers [ Calls ]);
+      keep_for_dependents database.store;
       Store.save database.store ~into)
 
 let list_differences (database : t) (other : t) =
@@ -1196,15 +1196,15 @@ module For_testing = struct
 
   let make_proof_lookups = make_proof_lookups
 
-  let list_queries proofs =
-    let database = proofs.database in
+  let list_queries (database : t) scope =
+    drain_packages database ~through:last_checking_stage (list_scope_packages scope);
     let lookups = make_proof_lookups database in
     List.sort
       (fun (left, _) (right, _) -> compare (left.span, left.code) (right.span, right.code))
       (List.concat_map
          (fun (key : Names.key) ->
-           match find_proof database key with
-           | Some (Value proof) ->
+           match Prover.prove lookups key with
+           | proof ->
                List.map
                  (fun (site, input) ->
                    let shown =
@@ -1218,23 +1218,32 @@ module For_testing = struct
                        shows = shown.message;
                      },
                      input ))
-                 (Prover.For_testing.list_queries
-                    (Prover.pose
-                       ~runs:(Recipes.list_runs database Tracker.untracked lookups proof)
-                       proof))
-           | Some (Failed | Blocked) | None -> [])
-         (list_proof_keys proofs))
+                 (Prover.For_testing.list_queries proof)
+           | exception Tracker.Reads_failed_fact -> [])
+         (list_proof_keys { database; scope }))
 
-  let find_proof proofs key = find_proof proofs.database key
+  let find_proof proofs key : Prover.proof outcome option =
+    match find_proof proofs.database key with
+    | Some (Value ()) -> Some (Value (Prover.prove (make_proof_lookups proofs.database) key))
+    | Some Failed -> Some Failed
+    | Some Blocked -> Some Blocked
+    | None -> None
+
+  let list_evaluation_roots (database : t) scope =
+    let packages = list_scope_packages scope in
+    drain_packages database ~through:last_checking_stage packages;
+    Recipes.list_evaluation_roots database ~packages:(List.map Path.show_package packages)
 
   let block_proof (database : t) (key : Names.key) =
     ignore (Tracker.write database Facts.proof ~id:(Ids.of_key key) (Some Blocked))
 
   let lower_roots ?on_bug (database : t) = drain_live_items database ?on_bug None
 
-  let propagate ?on_bug (database : t) =
-    drain database ?on_bug ~through:Prove ~scope:Everything ();
-    lower_roots database ?on_bug
+  let propagate ?on_bug (database : t) solver =
+    drain database ?on_bug ~through:last_checking_stage ~scope:Everything ();
+    lower_roots database ?on_bug;
+    run_past_bugs database ?on_bug (fun ~on_bug ->
+        Recipes.drain_prove database ~on_bug ~scope:Everything solver)
 
   type computed = { stage : Kind.stage; id : int }
   type observed = { recomputed : computed list; collected : int list }

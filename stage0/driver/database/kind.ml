@@ -27,7 +27,6 @@ type stage =
   | Evaluate
   | Run_test
   | Render of Profile.t
-  | Decide
 
 let stages =
   [
@@ -60,7 +59,6 @@ let stages =
     Run_test;
     Render Development;
     Render Release;
-    Decide;
   ]
 
 let may_report = function
@@ -69,8 +67,7 @@ let may_report = function
   | Check_test | Check_unexported ->
       true
   | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
-  | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _
-  | Decide ->
+  | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _ ->
       false
 
 let make_ranker values =
@@ -248,11 +245,15 @@ let show_stage = function
   | Check_signature -> "signature check"
   | Check_contract -> "contract"
   | Check_body -> "checked body"
-  | List_calls -> "call edges"
-  | Group_recursion -> "recursion group"
+  | List_calls -> "call, proof and size-change graphs"
+  | Group_recursion -> "recursion group and termination"
   | Find_aborts -> "abort sites"
   | Check_ownership -> "ownership check"
-  | Check_impl | Check_type | Check_instantiation | Check_test | Check_unexported -> "package check"
+  | Check_impl -> "impl check"
+  | Check_type -> "type recursion check"
+  | Check_instantiation -> "instantiation cycle check"
+  | Check_test -> "test name check"
+  | Check_unexported -> "unused definition check"
   | Prove -> "proof"
   | Lower -> "lowered code"
   | Key_tests -> "test key"
@@ -260,7 +261,6 @@ let show_stage = function
   | Run_test -> "test run"
   | Render Development -> "development unit"
   | Render Release -> "release unit"
-  | Decide -> "verdicts"
 
 let show_activity = function
   | Parse -> "parsing"
@@ -274,21 +274,23 @@ let show_activity = function
   | Elaborate -> "elaborating interfaces"
   | Compute_type_facts -> "computing type facts"
   | Check_signature -> "checking signatures"
-  | Check_contract -> "checking contracts"
-  | Check_body -> "checking bodies"
-  | List_calls -> "building MIR"
-  | Group_recursion -> "grouping recursion"
-  | Find_aborts -> "finding abort sites"
+  | Check_contract -> "checking contracts and building their MIR"
+  | Check_body -> "checking bodies and building their MIR"
+  | List_calls -> "building call, proof and size-change graphs"
+  | Group_recursion -> "grouping recursion and deciding termination"
+  | Find_aborts -> "finding functions that may abort"
   | Check_ownership -> "checking ownership"
-  | Check_impl | Check_type | Check_instantiation | Check_test | Check_unexported ->
-      "checking packages"
-  | Prove -> "proving"
+  | Check_impl -> "checking impls"
+  | Check_type -> "checking types for recursion"
+  | Check_instantiation -> "checking instantiation cycles"
+  | Check_test -> "checking test names"
+  | Check_unexported -> "finding unused definitions"
+  | Prove -> "generating and solving proof obligations"
   | Lower -> "lowering"
-  | Key_tests -> "keying tests"
-  | Evaluate -> "evaluating"
+  | Key_tests -> "hashing lowered code"
+  | Evaluate -> "running evaluations"
   | Run_test -> "running tests"
   | Render _ -> "rendering C"
-  | Decide -> "deciding proofs"
 
 let show_fact = function
   | Resolved Interface -> "resolved names of the interface"

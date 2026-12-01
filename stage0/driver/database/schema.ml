@@ -112,7 +112,7 @@ let tables =
     keyed_by_id "aborts_outside_group" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value INTEGER") [];
     keyed_by_id "may_abort" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value INTEGER") [];
     fact_of_definition "ownership" (state ^ ", must_be_disjoint BLOB");
-    fact_of_definition ~has_index_without_value:true "proof" (state ^ ", value BLOB");
+    fact_of_definition ~has_index_without_value:true "proof" state;
     keyed_by_columns "hole"
       "definition INTEGER NOT NULL, position INTEGER NOT NULL, home INTEGER NOT NULL, location \
        BLOB NOT NULL, PRIMARY KEY (definition, position)"
