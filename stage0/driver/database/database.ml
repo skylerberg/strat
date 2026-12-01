@@ -6,9 +6,15 @@ exception Cancelled = Tracker.Cancelled
 
 let with_cancellation = Tracker.with_cancellation
 
-type progress = Tracker.progress = { stage : Kind.stage; completed : int; total : int }
+type progress = Tracker.progress = {
+  stage : Kind.stage;
+  completed : int;
+  total : int;
+  building : Path.package option;
+}
 
 let with_progress = Tracker.with_progress
+let with_building = Tracker.with_building
 let make_name_lookups database = Lookups.make_names database Tracker.untracked
 let make_source_lookups database = Lookups.make_source database Tracker.untracked
 

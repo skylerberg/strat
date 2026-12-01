@@ -1195,47 +1195,135 @@ let () =
       expect_strings
         ~expected:[ "\r\027[Kchecking bodies 1/2\r\027[Kerror\n"; "error\n" ]
         (List.map (fun is_terminal -> show_status_then_print ~is_terminal) [ true; false ]));
-  let run_timed_stages ~is_terminal ~json =
-    let err = Buffer.create 64 in
+  let run_timed ?(is_terminal = true) ?(json = false) work =
+    let err = Buffer.create 256 in
     Cli.Output.with_
       (Cli.Output.create ~print_out:ignore ~print_err:(Buffer.add_string err) ~is_terminal
          ~is_colored:false ~columns:None)
       (fun () ->
         Cli.Output.set_json json;
         Cli.Output.set_timed true;
-        Cli.Output.show_progress "parsing" ~completed:0 ~total:2;
-        Cli.Output.show_progress "parsing" ~completed:2 ~total:2;
-        Cli.Output.show_activity "linking 3 objects";
-        Cli.Output.eprint "error\n");
+        work ());
     Buffer.contents err
   in
-  let mask_durations text =
-    String.concat "\n"
-      (List.map
-         (fun line ->
-           match String.rindex_opt line ' ' with
-           | Some index
-             when index + 1 < String.length line
-                  && match line.[index + 1] with '0' .. '9' -> true | _ -> false ->
-               String.sub line 0 (index + 1) ^ "<duration>"
-           | Some _ | None -> line)
-         (String.split_on_char '\n' text))
+  let run_two_stages () =
+    Cli.Output.show_progress "parsing" ~completed:0 ~total:2;
+    Cli.Output.show_progress "parsing" ~completed:2 ~total:2;
+    Cli.Output.show_activity ~items:3 "linking objects";
+    Cli.Output.eprint "error\n"
   in
-  test "a timed command leaves each stage's last status and duration when the next one begins"
+  let list_shown_lines text =
+    List.filter_map
+      (fun segment ->
+        match List.rev (String.split_on_char '\r' segment) with
+        | last :: _ ->
+            let erase = "\027[K" in
+            let shown =
+              if String.starts_with ~prefix:erase last then
+                String.sub last (String.length erase) (String.length last - String.length erase)
+              else last
+            in
+            if shown = "" then None else Some shown
+        | [] -> None)
+      (String.split_on_char '\n' text)
+  in
+  let list_characters line =
+    let characters = ref [] in
+    String.iteri
+      (fun index character ->
+        if Char.code character land 0xC0 <> 0x80 then characters := index :: !characters)
+      line;
+    let starts = List.rev !characters in
+    List.mapi
+      (fun position start ->
+        let stop =
+          match List.nth_opt starts (position + 1) with
+          | Some next -> next
+          | None -> String.length line
+        in
+        String.sub line start (stop - start))
+      starts
+  in
+  let list_cells line =
+    let cells = ref [] and current = Buffer.create 16 in
+    List.iter
+      (fun character ->
+        if character = "│" then begin
+          cells := String.trim (Buffer.contents current) :: !cells;
+          Buffer.clear current
+        end
+        else Buffer.add_string current character)
+      (list_characters line);
+    match List.rev !cells with _ :: cells -> cells | [] -> []
+  in
+  let list_joints line =
+    List.filter_map
+      (fun (position, character) ->
+        if List.mem character [ "│"; "┌"; "┐"; "└"; "┘"; "├"; "┤"; "┬"; "┴"; "┼" ] then
+          Some position
+        else None)
+      (List.mapi (fun position character -> (position, character)) (list_characters line))
+  in
+  let show_lines lines = String.concat " / " lines in
+  test "a timed command shows each finished stage as a row of a table, closed before it prints"
     (fun () ->
-      expect_string
-        ~expected:
-          "\r\027[Kparsing 0/2\r\027[Kparsing 2/2\r\027[Kparsing 2/2 in <duration>\n\
-           \r\027[Klinking 3 objects\r\027[Klinking 3 objects in <duration>\n\
-           error\n"
-        (mask_durations (run_timed_stages ~is_terminal:true ~json:false)));
-  test "a timed command leaves no stage on a standard error that is no terminal, or with JSON"
+      match list_shown_lines (run_timed run_two_stages) with
+      | [ top; header; rule; parsing; linking; bottom; "error" ] ->
+          let lead line = List.hd (list_characters line) in
+          expect_strings ~expected:[ "┌"; "├"; "└" ] (List.map lead [ top; rule; bottom ]);
+          expect_strings ~expected:[ "step"; "items"; "time" ] (list_cells header);
+          expect_strings ~expected:[ "parsing"; "2" ] (List.take 2 (list_cells parsing));
+          expect_strings ~expected:[ "linking objects"; "3" ] (List.take 2 (list_cells linking))
+      | lines -> fail "showed %s" (show_lines lines));
+  test "the columns of a timed command's table line up" (fun () ->
+      match
+        List.filter (fun line -> line <> "error") (list_shown_lines (run_timed run_two_stages))
+      with
+      | first :: rest ->
+          List.iter
+            (fun line ->
+              if list_joints line <> list_joints first then
+                fail "%S and %S put their column lines in different places" first line)
+            rest
+      | [] -> fail "showed no table");
+  test "a section's title comes before its table, and the next section begins a new table"
+    (fun () ->
+      let shown =
+        list_shown_lines
+          (run_timed (fun () ->
+               Cli.Output.begin_section (Some "checking the standard library");
+               Cli.Output.show_progress "parsing" ~completed:1 ~total:1;
+               Cli.Output.begin_section None;
+               Cli.Output.show_progress "parsing" ~completed:2 ~total:2;
+               Cli.Output.end_table ()))
+      in
+      match shown with
+      | title :: table ->
+          expect_string ~expected:"checking the standard library" title;
+          expect_strings
+            ~expected:[ "┌"; "│"; "├"; "│"; "└"; "┌"; "│"; "├"; "│"; "└" ]
+            (List.map (fun line -> List.hd (list_characters line)) table)
+      | [] -> fail "showed nothing");
+  test "a stage's duration is yellow past a second and red past ten seconds" (fun () ->
+      expect_strings
+        ~expected:[ "500ms"; "\027[33m2.00s\027[0m"; "\027[31m20.00s\027[0m"; "20.00s" ]
+        [
+          Cli.Output.For_testing.paint_duration ~is_colored:true 500_000;
+          Cli.Output.For_testing.paint_duration ~is_colored:true 2_000_000;
+          Cli.Output.For_testing.paint_duration ~is_colored:true 20_000_000;
+          Cli.Output.For_testing.paint_duration ~is_colored:false 20_000_000;
+        ]);
+  test "every stage of the code database fits the step column" (fun () ->
+      List.iter
+        (fun stage ->
+          let activity = Database.Kind.show_activity stage in
+          if String.length activity > Cli.Output.For_testing.step_width then
+            fail "%S is wider than the step column" activity)
+        Database.Kind.stages);
+  test "a timed command shows no table on a standard error that is no terminal, or with JSON"
     (fun () ->
       expect_strings ~expected:[ "error\n"; "error\n" ]
-        [
-          run_timed_stages ~is_terminal:false ~json:false;
-          run_timed_stages ~is_terminal:true ~json:true;
-        ])
+        [ run_timed ~is_terminal:false run_two_stages; run_timed ~json:true run_two_stages ])
 
 let suite = Fixtures.Cli.suite
 

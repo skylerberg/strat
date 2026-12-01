@@ -1,5 +1,6 @@
 type count = { completed : int; total : int }
-type stage = { activity : string; mutable count : count option; started : int }
+type amount = Counted of count | Items of int | Uncounted
+type stage = { activity : string; mutable amount : amount; started : int }
 
 type t = {
   print_out : string -> unit;
@@ -11,6 +12,8 @@ type t = {
   mutable is_timed : bool;
   mutable status : string;
   mutable stage : stage option;
+  mutable is_table_open : bool;
+  mutable section : string option;
 }
 
 let create ~print_out ~print_err ~is_terminal ~is_colored ~columns =
@@ -24,6 +27,8 @@ let create ~print_out ~print_err ~is_terminal ~is_colored ~columns =
     is_timed = false;
     status = "";
     stage = None;
+    is_table_open = false;
+    section = None;
   }
 
 let forbids_color () =
@@ -56,18 +61,67 @@ let show_duration microseconds =
   else Printf.sprintf "%dµs" microseconds
 
 let erase_line = "\r\027[K"
+let reset_color = "\027[0m"
 
 let measure_width output =
   match output.columns with Some columns when columns > 10 -> columns - 1 | _ -> 79
 
+let find_escape_end text index =
+  let rec find position =
+    if position >= String.length text then position
+    else match text.[position] with '@' .. '~' -> position + 1 | _ -> find (position + 1)
+  in
+  if index + 1 < String.length text && text.[index + 1] = '[' then find (index + 2) else index + 1
+
 let cut text limit =
   let rec cut_at index count =
     if index >= String.length text then text
+    else if text.[index] = '\027' then cut_at (find_escape_end text index) count
     else if Char.code text.[index] land 0xC0 = 0x80 then cut_at (index + 1) count
     else if count = limit then String.sub text 0 index
     else cut_at (index + 1) (count + 1)
   in
   cut_at 0 0
+
+let measure_text text =
+  let rec count_from index count =
+    if index >= String.length text then count
+    else if text.[index] = '\027' then count_from (find_escape_end text index) count
+    else if Char.code text.[index] land 0xC0 = 0x80 then count_from (index + 1) count
+    else count_from (index + 1) (count + 1)
+  in
+  count_from 0 0
+
+let pad_right text width = text ^ String.make (max 0 (width - measure_text text)) ' '
+let pad_left text width = String.make (max 0 (width - measure_text text)) ' ' ^ text
+let step_width = 43
+let items_width = 11
+let time_width = 8
+
+let make_rule ~left ~middle ~right =
+  let draw_column width = String.concat "" (List.init (width + 2) (fun _ -> "─")) in
+  left ^ String.concat middle (List.map draw_column [ step_width; items_width; time_width ]) ^ right
+
+let top_rule = make_rule ~left:"┌" ~middle:"┬" ~right:"┐"
+let header_rule = make_rule ~left:"├" ~middle:"┼" ~right:"┤"
+let bottom_rule = make_rule ~left:"└" ~middle:"┴" ~right:"┘"
+
+let make_row ~step ~items ~time =
+  Printf.sprintf "│ %s │ %s │ %s │"
+    (pad_right (cut step step_width) step_width)
+    (pad_left items items_width) (pad_left time time_width)
+
+let header_row = make_row ~step:"step" ~items:"items" ~time:"time"
+
+let paint_duration ~is_colored microseconds =
+  let shown = show_duration microseconds in
+  let color =
+    if not is_colored then None
+    else if microseconds > 10_000_000 then Some "\027[31m"
+    else if microseconds > 1_000_000 then Some "\027[33m"
+    else None
+  in
+  match color with Some start -> start ^ shown ^ reset_color | None -> shown
 
 let shows_status output = output.is_terminal && not output.json
 
@@ -77,17 +131,44 @@ let draw_status output text =
 
 let show_status text =
   let output = !current in
-  let text = cut text (measure_width output) in
-  if shows_status output && text <> output.status then draw_status output text
+  let shown = cut text (measure_width output) in
+  let shown =
+    if String.length shown < String.length text && String.contains shown '\027' then
+      shown ^ reset_color
+    else shown
+  in
+  if shows_status output && shown <> output.status then draw_status output shown
 
 let clear_status () =
   let output = !current in
   if output.status <> "" then draw_status output ""
 
+let is_tabled output = shows_status output && output.is_timed
+
 let describe_stage stage =
-  match stage.count with
-  | Some { completed; total } -> Printf.sprintf "%s %d/%d" stage.activity completed total
-  | None -> stage.activity
+  match stage.amount with
+  | Counted { completed; total } -> Printf.sprintf "%s %d/%d" stage.activity completed total
+  | Items items -> Printf.sprintf "%s %d" stage.activity items
+  | Uncounted -> stage.activity
+
+let describe_items ~is_running = function
+  | Counted { completed; total } when is_running || completed <> total ->
+      Printf.sprintf "%d/%d" completed total
+  | Counted { total; _ } -> string_of_int total
+  | Items items -> string_of_int items
+  | Uncounted -> ""
+
+let make_stage_row output stage ~is_running =
+  make_row ~step:stage.activity
+    ~items:(describe_items ~is_running stage.amount)
+    ~time:(paint_duration ~is_colored:output.is_colored (read_microseconds () - stage.started))
+
+let open_table output =
+  if is_tabled output && not output.is_table_open then begin
+    output.is_table_open <- true;
+    output.print_err
+      (String.concat "" (List.map (fun line -> line ^ "\n") [ top_rule; header_row; header_rule ]))
+  end
 
 let end_stage () =
   let output = !current in
@@ -95,11 +176,27 @@ let end_stage () =
   Option.iter
     (fun stage ->
       output.stage <- None;
-      if shows_status output && output.is_timed then
-        output.print_err
-          (Printf.sprintf "%s in %s\n" (describe_stage stage)
-             (show_duration (read_microseconds () - stage.started))))
+      if is_tabled output then
+        output.print_err (make_stage_row output stage ~is_running:false ^ "\n"))
     output.stage
+
+let end_table () =
+  end_stage ();
+  let output = !current in
+  if output.is_table_open then begin
+    output.is_table_open <- false;
+    output.print_err (bottom_rule ^ "\n")
+  end
+
+let begin_section section =
+  let output = !current in
+  if section <> output.section then begin
+    end_table ();
+    output.section <- section;
+    match section with
+    | Some title when is_tabled output -> output.print_err (title ^ "\n")
+    | Some _ | None -> ()
+  end
 
 let begin_stage activity =
   let output = !current in
@@ -107,29 +204,37 @@ let begin_stage activity =
   | Some stage when String.equal stage.activity activity -> stage
   | Some _ | None ->
       end_stage ();
-      let stage = { activity; count = None; started = read_microseconds () } in
+      open_table output;
+      let stage = { activity; amount = Uncounted; started = read_microseconds () } in
       output.stage <- Some stage;
       stage
 
 let show_stage ?(details = []) stage =
-  show_status (String.concat " · " (describe_stage stage :: details))
+  let output = !current in
+  let shown =
+    if is_tabled output then make_stage_row output stage ~is_running:true else describe_stage stage
+  in
+  show_status (String.concat " · " (shown :: details))
 
-let show_activity activity = show_stage (begin_stage activity)
+let show_activity ?items activity =
+  let stage = begin_stage activity in
+  stage.amount <- (match items with Some items -> Items items | None -> Uncounted);
+  show_stage stage
 
 let show_progress ?details activity ~completed ~total =
   let stage = begin_stage activity in
-  stage.count <- Some { completed; total };
+  stage.amount <- Counted { completed; total };
   show_stage ?details stage
 
 let print text =
-  end_stage ();
+  end_table ();
   !current.print_out text
 
 let print_line text = print (text ^ "\n")
 let printf format = Printf.ksprintf print format
 
 let eprint text =
-  end_stage ();
+  end_table ();
   !current.print_err text
 
 let eprint_line text = eprint (text ^ "\n")
@@ -152,4 +257,6 @@ let show_list = function
 
 module For_testing = struct
   let cut = cut
+  let step_width = step_width
+  let paint_duration = paint_duration
 end
