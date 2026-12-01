@@ -933,6 +933,18 @@ develop as well as make it easier to bootstrap the compiler in parts.
   its invariant, and assumes the other clauses. `visited` and
   `final(result)` are separate MIR nodes, and each reads its own field of
   the symbolic state.
+- **A claim that the prover decides is no obligation.**
+  `Obligations.make_obligation` makes none where the path condition is
+  `false` or the goal is `true`, the two cases in which `Logic`'s
+  constructors reduce the claim `condition ==> goal` to `true`. The
+  constructors decide such a claim before any solver runs: a cost that a
+  literal bound covers, a postcondition that the return's value states
+  term for term, any goal on a path whose condition is `false`. As an
+  obligation, each would prune every fact of the query and ask Z3 to refute
+  `false`, and its site would show a verdict that no solver reached. A
+  claim decided `false` is still an obligation, since it reports a failure
+  such as a circular proof. stage1's `make_obligation` follows the same
+  rule.
 - **An obligation carries its refutation.** `Obligation.refutation` is the
   negated goal under the obligation's path condition, and no refutation
   for a goal of `false`, which only an unreachable path proves. `Prover`

@@ -7,11 +7,14 @@ let find_ruled_out (symbolic_state : State.symbolic_state) =
   | Some _ | None -> None
 
 let make_obligation ?condition (symbolic_state : State.symbolic_state) location obligation goal =
-  Query.make_obligation symbolic_state.query ~find_signature:Signatures.find_signature
-    ~list_axioms:(Signatures.list_axioms symbolic_state.environment)
-    ~list_constructors:(Encoding.list_constructors symbolic_state.environment)
-    ~condition:(Option.value condition ~default:symbolic_state.condition)
-    location obligation goal
+  match (Option.value condition ~default:symbolic_state.condition, goal) with
+  | Logic.Boolean false, _ | _, Logic.Boolean true -> None
+  | condition, goal ->
+      Some
+        (Query.make_obligation symbolic_state.query ~find_signature:Signatures.find_signature
+           ~list_axioms:(Signatures.list_axioms symbolic_state.environment)
+           ~list_constructors:(Encoding.list_constructors symbolic_state.environment)
+           ~condition location obligation goal)
 
 let is_failing_operation : Diagnostic.Code.prover -> bool = function
   | Overflow | Division | Shift -> true
@@ -52,7 +55,7 @@ let make_deferred_under ~condition ?holds_when (symbolic_state : State.symbolic_
   then None
   else if
     not (Logic.mentions symbolic_state.bound goal || Logic.mentions symbolic_state.bound condition)
-  then Some (make_obligation ~condition symbolic_state location obligation goal)
+  then make_obligation ~condition symbolic_state location obligation goal
   else
     let names = List.map (fun (name, _, _) -> name) symbolic_state.binders in
     let goal =
@@ -62,8 +65,7 @@ let make_deferred_under ~condition ?holds_when (symbolic_state : State.symbolic_
     in
     match Facts.close_over_binders symbolic_state (Logic.( ==> ) condition goal) with
     | Some closed ->
-        Some
-          (make_obligation ~condition:(Logic.Boolean true) symbolic_state location obligation closed)
+        make_obligation ~condition:(Logic.Boolean true) symbolic_state location obligation closed
     | None -> None
 
 let make_deferred ?holds_when (symbolic_state : State.symbolic_state) location obligation goal =
@@ -88,10 +90,13 @@ let oblige_isolated ?cited ?(transform = Fun.id) (symbolic_state : State.symboli
            symbolic_state.environment isolated_query symbolic_state.source)
     in
     let isolated, goal = read isolated_base in
-    let built = make_obligation isolated location obligation goal in
     Conditions.merge_undecided ~from:isolated_query ~into:symbolic_state.query;
     List.iter (Query.add_hole symbolic_state.query) (Query.list_holes isolated_query);
-    Query.add_obligation symbolic_state.query { built with query = transform built.query; cited }
+    Option.iter
+      (fun (built : Obligation.t) ->
+        Query.add_obligation symbolic_state.query
+          { built with query = transform built.query; cited })
+      (make_obligation isolated location obligation goal)
   end
 
 let oblige ?cited ?(is_proven_by_evaluation = false) ?holds_when ?under
