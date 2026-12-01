@@ -2943,7 +2943,11 @@ let () =
   Harness.test "with updates a field once" (fun () ->
       expect_one_diagnostic Fixtures.Infer.record_update_of_a_field_twice "types.repeated_argument";
       expect_one_diagnostic Fixtures.Infer.record_update_of_a_field_and_its_part
-        "types.repeated_argument")
+        "types.repeated_argument");
+  Harness.test "a record update of a type whose field failed to resolve reports nothing more"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.record_update_of_a_type_with_an_unresolved_field
+        "resolve.unknown_name")
 
 let () =
   Harness.test "a clause is checked with its condition's bounds" (fun () ->
