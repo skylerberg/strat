@@ -10,6 +10,8 @@ the lexer and the parser, with their diagnostics.
 | `compare/` | The comparison program in two implementations: `compare.ml` prints stage0's results, and the Truss package `compare` prints stage1's, in the same formats |
 | `compare.sh` | Builds both implementations and compares their output on every `.truss` file in the repository |
 | `tools/benchmark.py` | The standard benchmark of the two implementations |
+| `tools/run_tests.sh` | Runs `truss test` on each package of `toolchain/` that has a test file |
+| `DIVERGENCES.md` | The stage0 tests whose claims stage1 does not meet, and whether each difference is a regression |
 | `tools/find_unused_definitions.py` | The definitions of `toolchain/` that the `main` functions of `toolchain/` and `compare/` cannot reach, and the variants of reachable types that no reachable definition constructs |
 | `tools/` | Generators of `lexer`'s table of forbidden characters and of mutated copies of the corpus |
 
