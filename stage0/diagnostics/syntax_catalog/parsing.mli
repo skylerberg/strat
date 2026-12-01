@@ -146,7 +146,7 @@ type problem =
   | Self_outside_method
   | Self_not_first
   | Self_in_capability
-  | Lends_own
+  | Lends_without_mut
   | Repeated_uses
   | Repeated_decreases
   | Repeated_modifies
@@ -176,6 +176,8 @@ type problem =
   | Let_else_brace
   | Amortized_loop_cost
   | Amortized_bound
+  | Expected_loop_cost
+  | Expected_bound
   | Interpolated_pattern
   | Float_pattern
   | Rest_not_last

@@ -21,7 +21,7 @@ let find_unallowed_part ~(expected : Types.signature) ~(written : Types.signatur
       | Some _ | None -> None)
     written.modifies
 
-let signatures_agree (expected : Types.signature) (written : Types.signature) =
+let signatures_agree ~normalize (expected : Types.signature) (written : Types.signature) =
   let sort_bounds (signature : Types.signature) =
     { signature with generics = Types.map_bounds (List.sort compare) signature.generics }
   in
@@ -40,7 +40,7 @@ let signatures_agree (expected : Types.signature) (written : Types.signature) =
   && List.for_all2
        (fun expected_type written_type ->
          holds_error expected_type || holds_error written_type
-         || Types.equal expected_type written_type)
+         || Types.equal (normalize expected_type) (normalize written_type))
        (list_types expected) (list_types written)
 
 type conformance = {
@@ -66,6 +66,7 @@ let compiler_implements (impl : Types.impl_interface) =
   Well_known.is Copyable impl.implements.trait
   || Well_known.is Plain impl.implements.trait
   || Well_known.is Storable impl.implements.trait
+  || Well_known.is View_by_value impl.implements.trait
 
 let find_conformance lookups ~list_bounds (impl : Types.impl_interface) =
   if
@@ -292,7 +293,9 @@ let check_impl_method (state : Checking.state) (name : Syntax.name) (written : T
             in
             if
               not
-                (signatures_agree expected
+                (signatures_agree
+                   ~normalize:(Impls.normalize state.lookups ~list_bounds)
+                   expected
                    (Impls.Conformance.normalize_signature_in_impl state.lookups ~list_bounds
                       implementation written))
             then

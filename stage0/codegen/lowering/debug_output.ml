@@ -107,6 +107,7 @@ let build_debug env ty =
   | _, Shape shape -> (
       match (ty, shape) with
       | Never, _ -> ()
+      | _, View_pointer viewed -> emit_output_call viewed (Lowered.project value Deref)
       | Function _, _ -> write_output_text "fn"
       | _, Scalar scalar -> write_scalar_debug env builder ~output scalar value
       | Named { path; _ }, Record [] ->

@@ -56,6 +56,7 @@ let encode env ty =
   | Handle | Shared _ ->
       Emit_c.Ir_builder.finish builder Unreachable;
       Emit_c.Ir_builder.start builder (Emit_c.Ir_builder.allocate_block builder)
+  | Shape (View_pointer _) -> raise_bug "a view of a place, which has no value while compiling"
   | Shape (Scalar _) -> append_bytes value (Memory_layout.of_type env ty).size
   | Shape (Record members) -> encode_fields value None members
   | Shape (Array (element, count)) ->
@@ -137,6 +138,7 @@ let decode env ty encoded : Lowered.static_value =
           Static_storage { element; elements = decode_elements element; capacity }
       | Handle -> raise_bug "a handle computed while compiling"
       | Shared _ -> raise_bug "a shared value computed while compiling"
+      | Shape (View_pointer _) -> raise_bug "a view of a place computed while compiling"
       | Shape (Scalar kind) -> Static_scalar (decode_scalar reader kind)
       | Shape (Record members) -> Static_record (decode_fields members)
       | Shape (Array (element, count)) ->

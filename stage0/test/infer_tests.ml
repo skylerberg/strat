@@ -1334,9 +1334,8 @@ let () =
       expect_fine Fixtures.Infer.views_in_ordered_positions);
   Harness.test "a view is written as a type argument of a function and of a type" (fun () ->
       expect_fine Fixtures.Infer.view_written_as_a_type_argument);
-  Harness.test "a view of a number is no type argument" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.view_of_a_number_written_as_a_type_argument
-        "types.not_viewable");
+  Harness.test "a view of a number written as a type argument is the number" (fun () ->
+      expect_fine Fixtures.Infer.view_of_a_number_written_as_a_type_argument);
   Harness.test "a `mut self` method that a trait provides rebinds a view receiver" (fun () ->
       expect_fine Fixtures.Infer.view_receiver_of_a_provided_method_that_rebinds_self);
   Harness.test "a view satisfies no bound whose impl writes a method that takes `self` by `own`"
@@ -1452,6 +1451,54 @@ let () =
       expect_fine Fixtures.Infer.circle_as_a_function);
   Harness.test "a variant with several fields is not a function, because fields have no order"
     (fun () -> expect_one_diagnostic Fixtures.Infer.rectangle_as_a_function "types.not_a_value");
+  List.iter
+    (fun (subject, signature, body) ->
+      Harness.test (Printf.sprintf "a lending method cannot lend %s, which is not a place" subject)
+        (fun () ->
+          expect_one_diagnostic
+            ("type Shelf(books: List[String], count: Int64)\n\
+              type Numbered(index: UInt64, title: String)\n\
+              fn Shelf.counted(self) -> Int64 { self.count }\n\
+              fn Shelf.part(mut self) lends mut " ^ signature ^ " {\n  " ^ body ^ "\n}\n")
+            "types.lent_value" ~says:"return the value with `->`"))
+    [
+      ("a record it builds from a place", "Numbered", "Numbered(index: 0, title: mut self.books[0])");
+      ("a variant it builds from a place", "Option[String]", "Some(mut self.books[0])");
+      ("a dataless variant", "Option[String]", "None");
+      ("a literal", "Int64", "5");
+      ("the value a call returns", "Int64", "self.counted()");
+    ];
+  Harness.test "a lending method lends a place in each branch, and a diverging branch lends nothing"
+    (fun () ->
+      expect_fine
+        "type Shelf(books: List[String])\n\
+         fn Shelf.first(mut self) lends mut String uses Panic {\n\
+        \  if self.books.length() > 0 { mut self.books[0] } else { Panic.crash(\"empty\") }\n\
+         }\n");
+  Harness.test "a literal is compared with a view of an element type that is not yet known"
+    (fun () ->
+      expect_fine
+        "use standard.core\n\n\
+         type Counter(next: Int64)\n\n\
+         impl core.Cursor for Counter {\n\
+        \  type Element = Int64\n\n\
+        \  fn next(mut self) -> Option[Int64] {\n\
+        \    self.next += 1\n\
+        \    Some(self.next)\n\
+        \  }\n\
+         }\n\n\
+         fn f() -> Bool {\n\
+        \  var cursor = Counter(next: 7).peekable()\n\
+        \  mut cursor.peek() == Some(8)\n\
+         }\n");
+  Harness.test "a constructor whose expected type is a view of a header takes views of its fields"
+    (fun () ->
+      expect_fine
+        "type Rope(pieces: List[String], length: UInt64)\n\
+        \  derives ViewByValue\n\n\
+         fn Rope.first_two(self) -> view Rope {\n\
+        \  Rope(pieces: self.pieces[..2], length: 2)\n\
+         }\n");
   Harness.test "a lending method is not a function value, because a function type cannot lend"
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.lending_method_as_a_value "types.not_a_value"

@@ -62,7 +62,7 @@ value through such a helper takes quadratic time. Update in place instead:
 | A list rebuilt to insert one element | `mut xs.insert_at(i, item: ...)` |
 | `let saved = s.f.copy()`, then `s.f = []` | `let saved = own s.f`, then `s.f = []` |
 | A visited list copied into each recursive call | A `mut` list, pushed before the call and popped after it |
-| A lookup that returns a copy of a table's entry | `lends T`, or `-> view List[T]` |
+| A lookup that returns a copy of a table's entry | `-> view T`, or `-> Option[view T]` |
 
 Copy where the old value must survive, as when a scope splits into two
 branches; the `.copy()` then shows the cost where it is paid.

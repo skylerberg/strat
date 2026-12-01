@@ -95,8 +95,7 @@ let lower_intrinsic state ?reported (operation : Intrinsic.operation) ~type_argu
     (arguments : Mir.argument list) ~destination ~site =
   match (operation, arguments) with
   | Runtime Shared_update, [ shared; input; change ] ->
-      lower_shared_update state ~shared ~input ~change ~destination ~site;
-      None
+      lower_shared_update state ~shared ~input ~change ~destination ~site
   | _ ->
       let type_arguments, value_arguments = Mir_places.split_arguments state type_arguments in
       let arguments =

@@ -1,5 +1,6 @@
 type t =
   | Amortized
+  | Expected
   | Metric of Language.Metric.t
   | Calls
   | O

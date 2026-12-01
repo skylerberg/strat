@@ -8,6 +8,7 @@ type clauses = {
   ensures : Mir.formula list;
   decreases : Mir.formula list;
   costs : Mir.cost list;
+  expected_costs : Mir.cost list;
   callbacks : (int * Mir.callback) list;
   inherited : bool;
   bindings : Types.substitution;
@@ -264,6 +265,9 @@ let collapse_unchanged_condition ~(outer : symbolic_state) ~(entered : symbolic_
 
 let without_obligations (symbolic_state : symbolic_state) =
   { symbolic_state with makes_obligations = false }
+
+let with_obligations (symbolic_state : symbolic_state) =
+  { symbolic_state with makes_obligations = true }
 
 let run_without_obligations (symbolic_state : symbolic_state) run =
   Option.map

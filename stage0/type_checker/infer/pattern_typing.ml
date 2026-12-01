@@ -79,6 +79,7 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                   check_qualified_constant state bound.id (Written bound.id) constant type_)
             [ start; stop ])
   | Variant { name = variant_name; fields } -> (
+      let type_ = Types.strip_view type_ in
       match type_ with
       | Types.Named { path; arguments } -> (
           match Members.find_variants state.lookups path arguments with
@@ -126,6 +127,7 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                (No_variants { at = Written written.id; type_ = State.normalize_known state type_ }))
       )
   | Record fields -> (
+      let type_ = Types.strip_view type_ in
       match type_ with
       | Types.Named { path; arguments } -> (
           match Members.find_fields state.lookups path arguments with

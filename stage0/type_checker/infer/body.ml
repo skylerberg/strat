@@ -39,7 +39,7 @@ let check_block state (env : State.env) (written : Syntax.block) =
             | Expression _, Some (Returns output) when State.resolve state output = Types.unit ->
                 Statements.check_statement state env last ~last:false
             | Expression value, Some (Returns output) -> Expressions.check state env value output
-            | Expression value, Some (Lends (_, part)) ->
+            | Expression value, Some (Lends part) ->
                 State.mark_lent_tails state value;
                 Expressions.check state env value part
             | _, Some (Returns output) ->
@@ -407,7 +407,7 @@ let start (lookups : Lookups.t) (key : Names.key) (definition : Syntax.definitio
       keyword_modes = [];
       places_without_keyword = [];
       mode_keywords = [];
-      yielded = Hashtbl.create 4;
+      lent_parts = Hashtbl.create 4;
       lent_tails = Hashtbl.create 4;
       lambdas = [];
       unsolved = None;

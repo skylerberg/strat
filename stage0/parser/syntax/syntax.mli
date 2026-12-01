@@ -77,7 +77,7 @@ and capability_use = {
 
 and condition = bound_condition list
 and bound_condition = { subject : type_expression; bounds : path_type list; id : id }
-and cost = { amortized : bool; resource : resource; bound : bound }
+and cost = { amortized : bool; expected : bool; resource : resource; bound : bound }
 and resource = Metric of Language.Metric.t | Calls of call_target
 
 and call_target =
@@ -236,7 +236,7 @@ and parameter_kind =
     }
   | Parameter_error
 
-type result = Returns of type_expression | Lends of mode option * type_expression
+type result = Returns of type_expression | Lends of type_expression
 
 type signature = {
   name : definition_name;

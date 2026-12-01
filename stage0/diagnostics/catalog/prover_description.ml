@@ -491,6 +491,23 @@ let describe_obligation = function
                   ])
                 unstated)
       @ [ Description.Text ", which the cost here depends on." ]
+  | Expected_cost_promise { clause; plain = Some plain } ->
+      [
+        Description.Text "The average over the seed of `";
+        quote_in plain;
+        Text "` may exceed `";
+        quote_in clause;
+        Text
+          "`. A theorem called in a `proof` block bounds `core.seed_total` of the plain bound with \
+           `core.seed()` replaced by the lambda's parameter.";
+      ]
+  | Expected_cost_promise { clause; plain = None } ->
+      tick clause
+      @ [
+          Text
+            " averages the function's plain `O(...)` bound on the same resource over the seed, and \
+             the function states none.";
+        ]
   | Impl_precondition { clause } ->
       tick clause
       @ [
@@ -646,7 +663,7 @@ let find_code : Prover.obligation -> Diagnostic.Code.prover = function
   | Precondition_may_use _ | Uses_where_ruled_out _ -> Capability_condition
   | Upper_bound_in_exact_cost _ | Lambda_cost _ | Lambda_call_above_bound _ | Loop_cost_clause _
   | May_not_return_under_no_allocation _ | Iteration_above_inferred_bound
-  | Unbounded_iteration_cost _ | Cost_promise _ | Negative_potential _ ->
+  | Unbounded_iteration_cost _ | Cost_promise _ | Expected_cost_promise _ | Negative_potential _ ->
       Cost
   | Out_of_bounds _ -> Out_of_bounds
   | Invariant_may_fail _ | Preserved_invariant _ | Loop_invariant _ | Visited_out_of_order

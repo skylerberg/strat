@@ -9,6 +9,7 @@ let items : Well_known.t list =
     Equal;
     Ordered;
     Ordering;
+    Encode;
     Hash;
     Hasher;
     Default;
@@ -18,6 +19,7 @@ let items : Well_known.t list =
     Copyable;
     Plain;
     Storable;
+    View_by_value;
     Exit_code;
     String;
     List;
