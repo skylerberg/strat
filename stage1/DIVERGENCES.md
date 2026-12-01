@@ -26,7 +26,6 @@ A regression is fixed in stage1, and its test is ported with the fix.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "lends own" | stage0 accepts only `lends mut T` and reports `parser.lends_without_mut` at any other mode. stage1 still accepts read-only `lends T`, reports `parser.lends_own` at `lends own T`, and has no `lends_without_mut` code. A method that lends a read-only part lets the caller hold a view that stage0's ownership rules do not check, so stage1 accepts a program that stage0 rejects. | Regression |
 | "a definition records where its syntax errors are" | stage0 parses each definition apart and stores its tree with spans relative to the definition's base, so that a moved definition keeps an equal tree and the database reuses what was computed from it. stage1 parses a file whole, with spans from the start of the file, and records no positions per definition. Without an incremental database nothing reads the relative positions. | Neutral |
 | "a missing body's syntax error is where the body starts" | As above. | Neutral |
 | "spans are relative to the definition" | As above. | Neutral |
