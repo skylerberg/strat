@@ -14,15 +14,7 @@ use standard_library.well_known
 use support.language
 use support.path
 use type_checker.core
-use type_checker.interface
 use type_checker.types
-
-type DeferredAction =
-  | DeferredDrop(type_value: ground.Type)
-  | DeferredWriteBack(source: lowered.Place, type_value: ground.Type)
-  | DeferredFree(variant: String)
-
-type DeferredEntry(projections: List[lowered.Projection], action: DeferredAction)
 
 type CapturedPlace(name: String, place: lowered.Place, capture_type: ground.Type)
 
@@ -278,48 +270,6 @@ fn set_frame_move_state(
   state.mir_frames[frame_id].move_state = own move_state
 }
 
-fn record_placed_part(state: mut LoweringState, frame_id: UInt64, part: UInt64)
-  uses Panic
-{
-  if frame_id >= state.mir_frames.length() {
-    Panic.crash("Lower: MIR frame index out of bounds")
-  }
-  mut state.mir_frames[frame_id].placed_parts.insert(part)
-}
-
-fn select_lend_slot_operand(
-  state: LoweringState,
-  builder: mut emit_c.IrBuilder,
-  frame_id: UInt64,
-  part: UInt64,
-  part_type: ground.Type,
-) -> lowered.Operand
-  uses Panic
-{
-  match state.mir_frames.get(frame_id) {
-    Some(frame) => match frame.lending {
-      Some(lending_info) => match lending_info.slot {
-        Some(slot_place) if is_forwarded_whole(state, frame_id, part) && lending_info.part == part_type =>
-          lowered.Operand.Copy(place: slot_place.copy())
-        _ if frame.ended_after_lend.contains(part) =>
-          lowered.Operand.Constant(constant: lowered.Constant.Null)
-        _ => lowered.Operand.Address(
-          place: allocate_local_place(
-            mut builder,
-            lowered.Type.Value(type_value: part_type.copy()),
-          ),
-          is_writable: true,
-        )
-      }
-      None => lowered.Operand.Address(
-        place: allocate_local_place(mut builder, lowered.Type.Value(type_value: part_type.copy())),
-        is_writable: true,
-      )
-    }
-    None => Panic.crash("Lower: MIR frame index out of bounds")
-  }
-}
-
 fn lower_block_statements(
   context: LoweringContext,
   state: mut LoweringState,
@@ -522,7 +472,6 @@ fn lower_concurrent_block(
       mut nested_layout_env,
       fn(outlined_builder, inner_cache, inner_layout_env) {
         var inner_state = state.copy()
-        inner_state.lend_record = None
         let end_block = mut outlined_builder.allocate_block()
         let task_depth = inner_state.scopes.length()
         mut inner_state.tasks.push(
@@ -655,7 +604,6 @@ fn lower_basic(
       mut cache,
       mut layout_env,
       mut builder,
-      forwards: 0,
       part: part,
       call: call,
       origin: origin,
@@ -663,7 +611,7 @@ fn lower_basic(
     Live(_) | LoanStart(..) | LoanEnd(_) | GhostAssert(..) | Proof(_) | EvaluatedAssert(_) => {}
     Dead(locals) => {
       for local in locals {
-        end_local(context, mut state, mut cache, mut layout_env, mut builder, move_analysis, local)
+        drop_local(context, mut state, mut cache, mut layout_env, mut builder, move_analysis, local)
       }
     }
     Assert(condition) => {
@@ -686,7 +634,6 @@ fn lower_basic(
           message: lowered.Operand.Constant(constant: lowered.Constant.Bytes(bytes: message.copy())),
           length: lowered.make_uint64_constant(message.length()),
           site: locate_site(context, state, origin),
-          reported: None,
           trace: None,
         ),
       )
@@ -917,7 +864,6 @@ fn lower_rvalue_into(
         lowered_args,
         Some(destination.copy()),
         locate_site(context, state, origin),
-        reported: find_reported_site(state),
         trace: find_panic_trace(state),
       )
     }
@@ -1011,7 +957,7 @@ fn lower_rvalue_into(
       }
     }
     IsVariant(place, variant) => {
-      let lowered_place = lower_mir_place(
+      let lowered_place = lower_mir_viewed_place(
         context,
         mut state,
         mut cache,
@@ -1073,6 +1019,7 @@ fn lower_rvalue_into(
     Convert(conversion: ToInteger | FromInteger, ..) =>
       Panic.crash("Lower: a conversion that exists only in specifications")
     Convert(conversion: ToView, value, ..) => {
+      let source_type = compute_operand_type(context, state, value)
       let place = lower_mir_operand_place(
         context,
         mut state,
@@ -1081,11 +1028,13 @@ fn lower_rvalue_into(
         mut builder,
         value,
       )
-      mut builder.emit(
-        lowered.Statement.Assign(
-          place: destination.copy(),
-          rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: own place)),
-        ),
+      write_view(
+        mut layout_env,
+        mut builder,
+        destination,
+        source: place,
+        source_type: source_type,
+        view_type: target_type,
       )
     }
     Copy(source) => {
@@ -1448,7 +1397,7 @@ fn lower_call_into(
       }
     }
     Intrinsic(operation, type_arguments) => {
-      match lower_mir_intrinsic(
+      lower_mir_intrinsic(
         context,
         mut state,
         mut cache,
@@ -1459,10 +1408,7 @@ fn lower_call_into(
         arguments: call.arguments,
         destination: Some(destination.copy()),
         site: locate_site(context, state, origin),
-      ) {
-        Some(_) => Panic.crash("Lower: a lending intrinsic that lends no part")
-        None => {}
-      }
+      )
     }
     CapabilityMethod(capability_path, name) => {
       let method_slot = match lookup_capability_method(context, mut state, capability_path, name) {
@@ -1563,16 +1509,21 @@ fn lower_call_into(
         function_value,
       )
       var places: List[lowered.Place] = List.with_capacity(call.arguments.length())
-      for argument in call.arguments {
+      for index in 0..call.arguments.length() {
         let arg = lower_argument_place(
           context,
           mut state,
           mut cache,
           mut layout_env,
           mut builder,
-          argument,
+          call.arguments[index],
         )
-        mut places.push(own arg.place)
+        let passed_place = match function_type.parameters.get(index) {
+          Some(parameter) =>
+            pass_view_as_viewed(mut layout_env, own arg.place, arg.argument_type, parameter_type: parameter.value)
+          None => own arg.place
+        }
+        mut places.push(own passed_place)
       }
       lower_indirect_call(
         context,
@@ -1590,128 +1541,18 @@ fn lower_call_into(
   }
 }
 
-fn lower_forwarded_setup_entries(
-  context: LoweringContext,
-  state: mut LoweringState,
-  cache: mut DropAndCopyCache,
-  layout_env: mut memory_layout.LayoutEnvironment,
-  builder: mut emit_c.IrBuilder,
-  frame_id: UInt64,
-  setup_entries: List[ForwardedSetup],
-  origin: core.Origin,
-)
-  uses Panic, RunForever
-{
-  for setup_entry in setup_entries {
-    let dest_type = ground_in_state(context, state, setup_entry.value_type)
-    let dest = allocate_local_place(mut builder, lowered.Type.Value(type_value: own dest_type))
-    if frame_id < state.mir_frames.length() {
-      mut state.mir_frames[frame_id].places.insert(setup_entry.local, dest.copy())
-    }
-    lower_call_into(
-      context,
-      mut state,
-      mut cache,
-      mut layout_env,
-      mut builder,
-      setup_entry.call,
-      destination: dest,
-      origin: origin,
-    )
-  }
-}
-
 fn lower_lend(
   context: LoweringContext,
   state: mut LoweringState,
   cache: mut DropAndCopyCache,
   layout_env: mut memory_layout.LayoutEnvironment,
   builder: mut emit_c.IrBuilder,
-  forwards: UInt64,
   part: UInt64,
   call: mir.Call,
   origin: core.Origin,
 )
   uses Panic, RunForever
 {
-  let forwarded = if forwards < 8 {
-    find_forwarded_call(context, mut state, mut cache, layout_env, call)
-  } else {
-    None
-  }
-  match call.callee.target {
-    Intrinsic(operation, type_arguments) => {
-      let frame_id = require_mir_frame_id(state)
-      mut state.mir_frames[frame_id].placed_parts.insert(part)
-      let stmt_scope = open_scope(mut state, kind: ScopeKind.Statement)
-      let lent_place = lower_mir_intrinsic(
-        context,
-        mut state,
-        mut cache,
-        mut layout_env,
-        mut builder,
-        find_reported_site(state),
-        operation,
-        type_arguments,
-        call.arguments,
-        destination: None,
-        site: locate_site(context, state, origin),
-      )
-      match lent_place {
-        Some(place) => bind_local(mut state, part, place)
-        None => Panic.crash("Lower: a lent place from an intrinsic that does not lend")
-      }
-      close_scope(mut state, mut builder, stmt_scope)
-      return
-    }
-    _ => {}
-  }
-  match forwarded {
-    Some(fwd) => {
-      let frame_id = require_mir_frame_id(state)
-      lower_forwarded_setup_entries(
-        context,
-        mut state,
-        mut cache,
-        mut layout_env,
-        mut builder,
-        frame_id,
-        fwd.setup,
-        origin,
-      )
-      match fwd.lent {
-        Call(inner) => lower_lend(
-          context,
-          mut state,
-          mut cache,
-          mut layout_env,
-          mut builder,
-          forwards + 1,
-          part,
-          call: inner,
-          origin: origin,
-        )
-        Place(place) => {
-          record_placed_part(mut state, frame_id, part)
-          let stmt_scope = open_scope(mut state, kind: ScopeKind.Statement)
-          let lowered_place = lower_mir_place(
-            context,
-            mut state,
-            mut cache,
-            mut layout_env,
-            mut builder,
-            place,
-          )
-          bind_local(mut state, part, lowered_place)
-          close_scope(mut state, mut builder, stmt_scope)
-        }
-      }
-      return
-    }
-    None => {}
-  }
-  let frame_id = require_mir_frame_id(state)
-  let lent = obtain_lent_call(mut state, mut builder, part)
   match call.callee.target {
     Function(..) | TraitMethod(..) => {
       let resolved = resolve_call_item(context, state, call.callee)
@@ -1726,29 +1567,11 @@ fn lower_lend(
         sig_info.substitution,
         call.arguments,
       )
-      let lend_mode = match sig_info.signature.output {
-        Lends(mode, value: _) => mode
-        Returns(_) => Panic.crash("Lower: a lending call of a method that does not lend")
-      }
       let part_type = match sig_info.signature.output {
-        Lends(mode: _, value: ty) => ground_type_in(context, sig_info.substitution, ty)
+        Lends(value: lent_type) => ground_type_in(context, sig_info.substitution, lent_type)
         Returns(_) => Panic.crash("Lower: a lending call of a method that does not lend")
       }
-      emit_lend_mark(mut builder, intrinsic_op: lowered.Intrinsic.LendBegin, call: lent)
-      var lent_operands: List[lowered.Operand] = []
       let zero_sized = mut layout_env.has_zero_size(part_type)
-      if !zero_sized {
-        let slot_op = select_lend_slot_operand(state, mut builder, frame_id, part, part_type)
-        mut lent_operands.push(own slot_op)
-      }
-      mut lent_operands.push(lent.record.copy())
-      let site_op = match find_reported_site(state) {
-        Some(reported) => reported
-        None => lowered.Operand.Constant(
-          constant: lowered.Constant.Site(site: locate_site(context, state, origin)),
-        )
-      }
-      mut lent_operands.push(own site_op)
       let place = if zero_sized {
         let discard = make_discard_place(mut state, mut cache, layout_env, mut builder)
         lower_item_call(
@@ -1761,7 +1584,6 @@ fn lower_lend(
           sig_info.signature,
           sig_info.substitution,
           arguments,
-          lent_operands,
           destination: discard,
           site: Some(locate_site(context, state, origin)),
         )
@@ -1769,10 +1591,7 @@ fn lower_lend(
       } else {
         let pointer = allocate_local_place(
           mut builder,
-          lowered.Type.Pointer(
-            target: lowered.Type.Value(type_value: own part_type),
-            is_writable: lend_mode == language.Mode.Mut,
-          ),
+          lowered.Type.Pointer(target: lowered.Type.Value(type_value: own part_type), is_writable: true),
         )
         lower_item_call(
           context,
@@ -1784,13 +1603,11 @@ fn lower_lend(
           sig_info.signature,
           sig_info.substitution,
           arguments,
-          lent_operands,
           destination: pointer,
           site: Some(locate_site(context, state, origin)),
         )
         lowered.project(pointer, projection: lowered.Projection.Deref)
       }
-      emit_lend_mark(mut builder, intrinsic_op: lowered.Intrinsic.LendCalled, call: lent)
       bind_local(mut state, part, place)
     }
     CapabilityMethod(capability_path, name) => record_unsupported(
@@ -1801,14 +1618,7 @@ fn lower_lend(
       ),
     )
     Indirect(_) => Panic.crash("Lower: a lending call of a function value, whose type cannot lend")
-    Intrinsic(..) => Panic.crash("Lower: a lending call of an intrinsic that lends no part")
-  }
-}
-
-fn is_owned_local_place(move_analysis: moves.Analysis, place: mir.Place) -> Bool {
-  match place.root {
-    Local(local) => moves.owns(move_analysis, local)
-    _ => false
+    Intrinsic(..) => Panic.crash("Lower: a lending call of an intrinsic, which lends no part")
   }
 }
 
@@ -1819,359 +1629,38 @@ fn is_returned_local_place(returned: List[UInt64], place: mir.Place) -> Bool {
   }
 }
 
-fn check_outlives_in_state(
-  context: LoweringContext,
-  state: LoweringState,
-  move_analysis: moves.Analysis,
-  body: mir.GraphBody,
-  place: mir.Place,
-) -> Bool
-  uses Panic, RunForever
-{
-  let interface_table = context.mir_context.interface_table
-  let program = context.mir_context.program
-  let substitution = state.frame.code.substitution
-  outlives_call(
-    move_analysis,
-    body,
-    is_view: fn(ty) {
-      match interface.is_view(
-        interface_table,
-        program,
-        bounds: interface.Bounds.none(),
-        type_value: types.substitute(substitution, type_value: ty),
-      ) {
-        Ok(result) => result
-        Err(_) => false
-      }
-    },
-    place: place,
-  )
-}
-
-fn write_yielded_part(
-  context: LoweringContext,
-  state: mut LoweringState,
-  cache: mut DropAndCopyCache,
-  layout_env: mut memory_layout.LayoutEnvironment,
-  builder: mut emit_c.IrBuilder,
-  move_analysis: moves.Analysis,
-  mode: language.Mode,
-  yielded: mir.Yielded,
-  destination: lowered.Place,
-) -> List[DeferredEntry]
-  uses Panic, RunForever
-{
-  let frame_id = require_mir_frame_id(state)
-  let body = state.mir_frames[frame_id].body.copy()
-  match yielded {
-    Part(operand) => {
-      let ty = compute_operand_type(context, state, operand)
-      match operand {
-        Borrow(place: written, ..) if written.projections.is_empty() && is_owned_local_place(move_analysis, written) =>
-        {
-          let source = lower_mir_place(
-            context,
-            mut state,
-            mut cache,
-            mut layout_env,
-            mut builder,
-            written,
-          )
-          take_value(
-            mut state,
-            mut cache,
-            mut layout_env,
-            mut builder,
-            place: source,
-            type_value: ty,
-            destination: destination,
-          )
-          if is_trivial_type(mut cache, layout_env, ty) {
-            []
-          } else {
-            [DeferredEntry(projections: [], action: DeferredAction.DeferredDrop(type_value: own ty))]
-          }
-        }
-        Borrow(place: written, ..) => {
-          let lowered_place = lower_mir_place(
-            context,
-            mut state,
-            mut cache,
-            mut layout_env,
-            mut builder,
-            written,
-          )
-          mut builder.emit(
-            lowered.Statement.Assign(
-              place: destination.copy(),
-              rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: lowered_place.copy())),
-            ),
-          )
-          let outlives = check_outlives_in_state(
-            context,
-            state,
-            move_analysis,
-            body,
-            place: written,
-          )
-          let through_ptr = is_reached_through_pointer(builder, mut layout_env, lowered_place)
-          if outlives && through_ptr {
-            if mode == language.Mode.Mut {
-              [
-                DeferredEntry(
-                  projections: [],
-                  action: DeferredAction.DeferredWriteBack(
-                    source: own lowered_place,
-                    type_value: own ty,
-                  ),
-                ),
-              ]
-            } else {
-              []
-            }
-          } else if mode == language.Mode.Mut && outlives {
-            Panic.crash("Lower: a place lent `mut` that is not reached through a pointer")
-          } else {
-            if !outlives && !is_trivial_type(mut cache, layout_env, ty) {
-              Panic.crash("Lower: a lent part of ${ground.to_string(ty)} that the method owns")
-            }
-            []
-          }
-        }
-        Use(..) | Take(..) | Immediate(..) => {
-          write_mir_operand(
-            context,
-            mut state,
-            mut cache,
-            mut layout_env,
-            mut builder,
-            operand,
-            destination,
-          )
-          if is_trivial_type(mut cache, layout_env, ty) {
-            []
-          } else {
-            [DeferredEntry(projections: [], action: DeferredAction.DeferredDrop(type_value: own ty))]
-          }
-        }
-      }
-    }
-    Built(variant, fields, yielded_type) => {
-      let ty = ground_in_state(context, state, yielded_type)
-      let variants = list_type_variants(layout_env, ty)
-      let field_types = find_variant_fields(variants, variant)
-      var built_fields: List[lowered.FieldOperand] = List.with_capacity(fields.length())
-      var all_deferred: List[DeferredEntry] = []
-      match variant {
-        Some(variant_name) => {
-          let is_indirect_variant = mut layout_env.is_indirect(ty, variant_name)
-          if is_indirect_variant {
-            mut all_deferred.push(
-              DeferredEntry(
-                projections: [],
-                action: DeferredAction.DeferredFree(variant: variant_name.copy()),
-              ),
-            )
-          }
-        }
-        None => {}
-      }
-      for field in fields {
-        let field_type = find_named_field_type(field_types, field.name)
-        let value = allocate_local_place(
-          mut builder,
-          lowered.Type.Value(type_value: field_type.copy()),
-        )
-        let child_deferred = write_yielded_part(
-          context,
-          mut state,
-          mut cache,
-          mut layout_env,
-          mut builder,
-          move_analysis,
-          mode,
-          field.value,
-          destination: value,
-        )
-        let operand = if is_trivial_type(mut cache, layout_env, field_type) {
-          lowered.Operand.Copy(place: own value)
-        } else {
-          lowered.Operand.Move(place: own value)
-        }
-        mut built_fields.push(lowered.FieldOperand(name: field.name.copy(), operand: own operand))
-        let proj = make_field_projection(variant, field.name)
-        for entry in own child_deferred {
-          var nested_projs: List[lowered.Projection] = [proj.copy()]
-          mut nested_projs.append(own entry.projections)
-          mut all_deferred.push(
-            DeferredEntry(projections: own nested_projs, action: own entry.action),
-          )
-        }
-      }
-      mut builder.emit(
-        lowered.Statement.Assign(
-          place: destination.copy(),
-          rvalue: lowered.Rvalue.Build(
-            type_value: own ty,
-            variant: variant.copy(),
-            fields: own built_fields,
-          ),
-        ),
-      )
-      all_deferred
-    }
-  }
-}
-
 fn lend_part(
   context: LoweringContext,
   state: mut LoweringState,
   cache: mut DropAndCopyCache,
   layout_env: mut memory_layout.LayoutEnvironment,
   builder: mut emit_c.IrBuilder,
-  move_analysis: moves.Analysis,
-  mode: language.Mode,
-  part: mir.Yielded,
+  part: mir.Operand,
 )
   uses Panic, RunForever
 {
-  let frame_id = require_mir_frame_id(state)
-  let lending = match state.mir_frames[frame_id].lending {
-    Some(info) => info.copy()
-    None => Panic.crash("Lower: a part lent outside a lending method")
+  let lent_place = match part {
+    Borrow(place, ..) => place.copy()
+    Use(..) | Take(..) | Immediate(..) => Panic.crash("Lower: a lent part that is not a place")
   }
-  let interface_table = context.mir_context.interface_table
-  let program = context.mir_context.program
-  let substitution = state.frame.code.substitution.copy()
-  let is_view: (fn(types.Type) -> Bool uses Panic, RunForever) = fn(ty) {
-    match interface.is_view(
-      interface_table,
-      program,
-      bounds: interface.Bounds.none(),
-      type_value: types.substitute(substitution, type_value: ty),
-    ) {
-      Ok(result) => result
-      Err(_) => false
-    }
-  }
-  let body = state.mir_frames[frame_id].body.copy()
-  match lending.slot {
+  let lowered_place = lower_mir_place(
+    context,
+    mut state,
+    mut cache,
+    mut layout_env,
+    mut builder,
+    lent_place,
+  )
+  match find_result_place(state) {
+    Some(result) => mut builder.emit(
+      lowered.Statement.Assign(
+        place: own result,
+        rvalue: lowered.Rvalue.Use(
+          operand: lowered.Operand.Address(place: own lowered_place, is_writable: true),
+        ),
+      ),
+    )
     None => {}
-    Some(slot_pointer) => {
-      var direct_place: Option[lowered.Place] = None
-      match part {
-        Part(Borrow(place: written, ..)) => {
-          let lowered_place = lower_mir_place(
-            context,
-            mut state,
-            mut cache,
-            mut layout_env,
-            mut builder,
-            written,
-          )
-          if outlives_call(move_analysis, body, is_view, place: written)
-            && is_reached_through_pointer(builder, mut layout_env, lowered_place)
-          {
-            direct_place = Some(own lowered_place)
-          }
-        }
-        _ => {}
-      }
-      let pointer = match own direct_place {
-        Some(lent_place) => lowered.Operand.Address(
-          place: own lent_place,
-          is_writable: mode == language.Mode.Mut,
-        )
-        None => {
-          mut builder.emit_when(
-            emit_c.Condition.Test(
-              condition: lowered.Test(
-                comparison: lowered.Comparison.Equal,
-                left: lowered.Operand.Copy(place: slot_pointer.copy()),
-                right: lowered.Operand.Constant(constant: lowered.Constant.Null),
-              ),
-            ),
-            fn(alloc_builder) {
-              mut alloc_builder.emit(
-                lowered.Statement.Call(
-                  target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.LendAllocate),
-                  arguments: [
-                    lending.record.copy(),
-                    lowered.Operand.Constant(
-                      constant: lowered.Constant.SizeOf(type_value: lending.part.copy()),
-                    ),
-                    lowered.Operand.Constant(
-                      constant: lowered.Constant.AlignmentOf(type_value: lending.part.copy()),
-                    ),
-                  ],
-                  result: lowered.Destination.Returned(place: slot_pointer.copy()),
-                ),
-              )
-            },
-          )
-          let slot = lowered.project(slot_pointer, projection: lowered.Projection.Deref)
-          let deferred_list = write_yielded_part(
-            context,
-            mut state,
-            mut cache,
-            mut layout_env,
-            mut builder,
-            move_analysis,
-            mode,
-            part,
-            destination: slot,
-          )
-          for entry in own deferred_list {
-            var target = slot.copy()
-            mut target.projections.append(own entry.projections)
-            match own entry.action {
-              DeferredDrop(ty) => mut builder.emit(
-                lowered.Statement.Call(
-                  target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.LendDeferDrop),
-                  arguments: [
-                    lending.record.copy(),
-                    lowered.Operand.Constant(
-                      constant: lowered.Constant.SymbolAddress(
-                        item: lowered.Item.UntypedDrop(type_value: own ty),
-                      ),
-                    ),
-                    lowered.Operand.Address(place: own target, is_writable: true),
-                  ],
-                  result: lowered.Destination.Discarded,
-                ),
-              )
-              DeferredWriteBack(source, type_value: ty) => mut builder.emit(
-                lowered.Statement.Call(
-                  target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.LendDeferWriteBack),
-                  arguments: [
-                    lending.record.copy(),
-                    lowered.Operand.Address(place: own source, is_writable: true),
-                    lowered.Operand.Address(place: own target, is_writable: true),
-                    lowered.Operand.Constant(constant: lowered.Constant.SizeOf(type_value: own ty)),
-                  ],
-                  result: lowered.Destination.Discarded,
-                ),
-              )
-              DeferredFree(variant) => mut builder.emit(
-                lowered.Statement.DeferFreeBlock(
-                  lend: lending.record.copy(),
-                  place: own target,
-                  variant: own variant,
-                ),
-              )
-            }
-          }
-          lowered.Operand.Address(place: own slot, is_writable: mode == language.Mode.Mut)
-        }
-      }
-      match find_result_place(state) {
-        Some(result) => mut builder.emit(
-          lowered.Statement.Assign(place: own result, rvalue: lowered.Rvalue.Use(operand: own pointer)),
-        )
-        None => Panic.crash("Lower: a lending method with no result")
-      }
-    }
   }
 }
 
@@ -2236,7 +1725,6 @@ fn lower_non_concurrent_fork(
           layout_env: mut nested_layout_env,
           body: fn(outlined_builder, inner_cache, inner_layout_env) {
             var inner_state = state.copy()
-            inner_state.lend_record = None
             let end_block = mut outlined_builder.allocate_block()
             let inner_region = make_region(
               mut inner_state,
@@ -2320,7 +1808,6 @@ fn lower_terminator(
           message: lowered.Operand.Constant(constant: lowered.Constant.Bytes(bytes: message.copy())),
           length: lowered.make_uint64_constant(message.length()),
           site: locate_site(context, state, origin),
-          reported: None,
           trace: None,
         ),
       )
@@ -2431,7 +1918,7 @@ fn lower_terminator(
       let next_block = mut builder.allocate_block()
       mut builder.start(next_block)
     }
-    Yield(mode, part, resume) => {
+    Yield(part, resume) => {
       let stmt_scope = open_scope(mut state, kind: ScopeKind.Statement)
       lend_part(
         context,
@@ -2439,8 +1926,6 @@ fn lower_terminator(
         mut cache,
         mut layout_env,
         mut builder,
-        move_analysis,
-        mode,
         part,
       )
       close_scope(mut state, mut builder, stmt_scope)
@@ -2624,7 +2109,6 @@ public fn lower_code(
   builder: mut emit_c.IrBuilder,
   item_path: path.ItemPath,
   parameters: List[lowered.Place],
-  lending: Option[LendingInfo] = None,
 )
   uses Panic, RunForever
 {
@@ -2639,15 +2123,10 @@ public fn lower_code(
     layout_env,
     mut builder,
     Some(lookup_innermost_scope_index(state)),
-    lending: lending,
     lambdas: code_mir.lambdas,
     body: code_mir.body,
   )
   state.frame.mir_frame_id = Some(built.frame_id)
-  match lending {
-    Some(lending_info) => state.lend_record = Some(lending_info.record.copy())
-    None => {}
-  }
   for index in 0..code_mir.body.parameters.length().min(parameters.length()) {
     bind_local(mut state, code_mir.body.parameters[index], parameters[index])
   }

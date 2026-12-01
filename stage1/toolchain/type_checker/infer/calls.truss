@@ -152,7 +152,7 @@ fn check_function_value_call(
                 arguments: own checked,
                 omitted_defaults: [],
                 callee_result: result_type.copy(),
-                lent_mode: None,
+                is_lending: false,
               ),
             ),
           )
@@ -237,7 +237,7 @@ fn view_parts(state: mut InferenceState, program: names.Program, interface_table
       let viewed = match original {
         Type(inner) => {
           let inner_viewed = view_parts(mut state, program, interface_table, value_type: inner)
-          let wrapped = if types.is_viewable(inner_viewed) {
+          let wrapped = if interface.is_header(interface_table, inner_viewed) {
             types.make_view(inner_viewed)
           } else {
             inner_viewed
@@ -370,7 +370,9 @@ fn check_passed(
           all_construction_or_variant = false
         }
       }
-      if types.is_viewable(head) {
+      let is_viewed = state_is_viewable(mut state, program, interface_table, head)
+        && types.is_view(state_make_view(mut state, program, interface_table, value_type: head))
+      if is_viewed {
         if is_branching_expression(inner) {
           let viewed = if has_construction {
             view_parts(mut state, program, interface_table, expected_type)
@@ -391,16 +393,17 @@ fn check_passed(
     }
     Mut | Own => expected_type.copy()
   }
-  let actual = check_expression(mut state, program, resolutions, interface_table, env, inner, Some(own expected))
+  let checked = check_expression(mut state, program, resolutions, interface_table, env, inner, Some(own expected))
+  let actual = if mode == language.Mode.Mut {
+    read_mutated_type(state, value: inner, value_type: checked)
+  } else {
+    checked
+  }
   if inner.id != value.id {
     record_expression_type(mut state, value, actual)
     check_keyword_operand(mut state, env, keyword: value, mutates: false, operand: inner)
   }
-  let effective_mode = match find_lent_field_mode(mut state, program, interface_table, value, value_type: actual) {
-    Some(lent_mode) => lent_mode
-    None => mode
-  }
-  if effective_mode == language.Mode.Own {
+  if mode == language.Mode.Own {
     infer_view_of_borrowed_place(
       mut state,
       program,
@@ -419,10 +422,10 @@ fn check_passed(
     value,
     actual,
     expected_type,
-    Some(effective_mode),
+    Some(mode),
   )
-  check_mode(mut state, env, value, recipient, effective_mode, value_type: actual)
-  effective_mode
+  check_mode(mut state, env, value, recipient, mode, value_type: actual)
+  mode
 }
 
 fn find_punned_expression_name(expression: syntax.Expression) -> Option[String] {
@@ -784,6 +787,79 @@ fn make_field_parameters(
   parameters
 }
 
+fn builds_view_of(
+  state: mut InferenceState,
+  program: names.Program,
+  interface_table: interface.InterfaceTable,
+  expected: types.Type,
+  type_path: path.ItemPath,
+) -> Bool
+  uses Panic, RunForever
+{
+  match types.find_viewed(read_expected_head(mut state, program, interface_table, value_type: expected)) {
+    Some(viewed) => match viewed {
+      Named(item_path, ..) =>
+        item_path == type_path
+          && interface.is_header(interface_table, viewed)
+          && are_fields_visible(interface_table, state.package, type_path)
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn make_viewed_field_parameters(
+  state: mut InferenceState,
+  program: names.Program,
+  interface_table: interface.InterfaceTable,
+  fields: List[types.Field],
+) -> List[types.ParameterInfo]
+  uses Panic, RunForever
+{
+  var parameters: List[types.ParameterInfo] = []
+  for field in fields {
+    mut parameters.push(
+      types.ParameterInfo(
+        name: field.field_name.copy(),
+        mode: language.Mode.Read,
+        parameter_type: state_make_view(mut state, program, interface_table, value_type: field.field_type),
+        has_default: field.field_has_default,
+      ),
+    )
+  }
+  parameters
+}
+
+fn reject_owned_parts(
+  state: mut InferenceState,
+  program: names.Program,
+  interface_table: interface.InterfaceTable,
+  view_type: types.Type,
+  arguments: List[syntax.Argument],
+)
+  uses Panic, RunForever
+{
+  for argument in arguments {
+    let written = strip_parentheses(argument.value)
+    let argument_type = match state.tables.types.get(written.id) {
+      Some(Some(value_type)) => state_zonk(state, value_type)
+      _ => continue
+    }
+    if !is_borrowed(state.resolved, state.tables, value: written)
+      && !types.is_view(argument_type)
+      && !(state_decide_property(mut state, program, interface_table, types.Property.Plain, argument_type) is Holds)
+    {
+      report(
+        mut state,
+        catalog_inference.InferenceDiagnostic.OwnedPartOfView(
+          origin: written.id,
+          view_type: view_type.copy(),
+        ),
+      )
+    }
+  }
+}
+
 fn construct_value(
   state: mut InferenceState,
   program: names.Program,
@@ -807,8 +883,17 @@ fn construct_value(
     item_path: type_path.copy(),
     arguments: resolved_type_args.copy(),
   )
+  let builds_view = match expected {
+    Some(expected_type) => builds_view_of(mut state, program, interface_table, expected_type, type_path)
+    None => false
+  }
   if expected is Some(expected_type) {
-    unify_as_hint(mut state, program, interface_table, actual: owner_type, expected: expected_type)
+    let hinted = if builds_view {
+      types.strip_view(read_expected_head(mut state, program, interface_table, value_type: expected_type))
+    } else {
+      expected_type.copy()
+    }
+    unify_as_hint(mut state, program, interface_table, actual: owner_type, expected: hinted)
   }
   let fields_result: Result[List[types.Field], types.Type] = match variant {
     None => match find_record_fields(
@@ -888,11 +973,10 @@ fn construct_value(
   match fields_result {
     Err(err) => check_arguments_alone(mut state, program, resolutions, interface_table, env, arguments, unknown: err)
     Ok(fields) => {
-      let parameters = make_field_parameters(keeps_unlisted: false, fields: fields)
-      if state.yielded.get(value.id) is Some(yielded_mode) {
-        for argument in arguments {
-          mut state.yielded.insert(argument.value.id, yielded_mode)
-        }
+      let parameters = if builds_view {
+        make_viewed_field_parameters(mut state, program, interface_table, fields)
+      } else {
+        make_field_parameters(keeps_unlisted: false, fields: fields)
       }
       let bare_named = types.Type.Named(item_path: type_path.copy(), arguments: [])
       let site = match variant {
@@ -927,6 +1011,13 @@ fn construct_value(
         Ok(checked) => match opaque_error {
           Some(err) => err.copy()
           None => {
+            let constructed_type = if builds_view {
+              let view_type = state_make_view(mut state, program, interface_table, value_type: owner_type)
+              reject_owned_parts(mut state, program, interface_table, view_type, arguments)
+              view_type
+            } else {
+              owner_type.copy()
+            }
             elaborate(
               mut state,
               value.id,
@@ -939,12 +1030,12 @@ fn construct_value(
                   ),
                   arguments: own checked.arguments,
                   omitted_defaults: own checked.left_out,
-                  callee_result: owner_type.copy(),
-                  lent_mode: None,
+                  callee_result: constructed_type.copy(),
+                  is_lending: false,
                 ),
               ),
             )
-            owner_type
+            constructed_type
           }
         }
       }

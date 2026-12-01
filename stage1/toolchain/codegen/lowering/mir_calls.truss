@@ -146,6 +146,151 @@ public fn lower_call_with_places(
   )
 }
 
+public fn pass_view_as_viewed(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  place: own lowered.Place,
+  operand_type: ground.Type,
+  parameter_type: ground.Type,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  if ground.find_viewed(parameter_type) is None && mut layout_env.views_by_pointer(operand_type) {
+    lowered.project(place, projection: lowered.Projection.Deref)
+  } else {
+    own place
+  }
+}
+
+public fn write_view(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  destination: lowered.Place,
+  source: lowered.Place,
+  source_type: ground.Type,
+  view_type: ground.Type,
+)
+  uses Panic, RunForever
+{
+  if ground.find_viewed(view_type) is Some(_) {
+    let viewed = if mut layout_env.views_by_pointer(view_type) {
+      lowered.Operand.Address(place: source.copy(), is_writable: false)
+    } else {
+      lowered.Operand.Copy(place: source.copy())
+    }
+    mut builder.emit(
+      lowered.Statement.Assign(place: destination.copy(), rvalue: lowered.Rvalue.Use(operand: own viewed)),
+    )
+  } else if mut layout_env.erase_copied_views(view_type) == mut layout_env.erase_copied_views(source_type) {
+    mut builder.emit(
+      lowered.Statement.Assign(
+        place: destination.copy(),
+        rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: source.copy())),
+      ),
+    )
+  } else {
+    write_wrapped_views(mut layout_env, mut builder, destination, source, source_type, view_type)
+  }
+}
+
+fn write_wrapped_variant(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  destination: lowered.Place,
+  source: lowered.Place,
+  variant: Option[String],
+  source_fields: List[NamedGroundField],
+  view_type: ground.Type,
+  view_fields: List[NamedGroundField],
+)
+  uses Panic, RunForever
+{
+  var built: List[lowered.FieldOperand] = List.with_capacity(view_fields.length())
+  for view_field in view_fields {
+    let source_field_type = find_named_field_type(source_fields, view_field.name)
+    let source_field = lowered.project(source, projection: make_field_projection(variant, view_field.name))
+    let field_view = allocate_local_place(
+      mut builder,
+      lowered.Type.Value(type_value: view_field.field_type.copy()),
+    )
+    write_view(
+      mut layout_env,
+      mut builder,
+      destination: field_view,
+      source: source_field,
+      source_type: source_field_type,
+      view_type: view_field.field_type,
+    )
+    mut built.push(
+      lowered.FieldOperand(name: view_field.name.copy(), operand: lowered.Operand.Copy(place: own field_view)),
+    )
+  }
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: destination.copy(),
+      rvalue: lowered.Rvalue.Build(type_value: view_type.copy(), variant: variant.copy(), fields: own built),
+    ),
+  )
+}
+
+fn write_wrapped_views(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  destination: lowered.Place,
+  source: lowered.Place,
+  source_type: ground.Type,
+  view_type: ground.Type,
+)
+  uses Panic, RunForever
+{
+  let source_variants = list_type_variants(layout_env, source_type)
+  let view_variants = list_type_variants(layout_env, view_type)
+  match layout_env.compute_shape(view_type) {
+    Sum(_) => {
+      let after = mut builder.allocate_block()
+      var cases: List[lowered.VariantCase] = List.with_capacity(view_variants.length())
+      for view_variant in view_variants {
+        let block = mut builder.allocate_block()
+        mut cases.push(
+          lowered.VariantCase(
+            variant: view_variant.variant.copy().unwrap_or(""),
+            target: block,
+          ),
+        )
+      }
+      mut builder.finish(
+        lowered.Terminator.SwitchVariant(place: source.copy(), cases: cases.copy(), default_target: None),
+      )
+      for case in cases {
+        mut builder.start(case.target)
+        let variant = Some(case.variant.copy())
+        write_wrapped_variant(
+          mut layout_env,
+          mut builder,
+          destination,
+          source,
+          variant,
+          source_fields: find_variant_fields(source_variants, variant),
+          view_type: view_type,
+          view_fields: find_variant_fields(view_variants, variant),
+        )
+        mut builder.finish(lowered.Terminator.Goto(target: after))
+      }
+      mut builder.start(after)
+    }
+    Record(_) | Scalar(_) | Array(..) | ViewOf(_) =>
+      write_wrapped_variant(
+        mut layout_env,
+        mut builder,
+        destination,
+        source,
+        variant: None,
+        source_fields: find_variant_fields(source_variants, None),
+        view_type: view_type,
+        view_fields: find_variant_fields(view_variants, None),
+      )
+  }
+}
+
 public fn evaluate_call_arguments(
   context: LoweringContext,
   state: mut LoweringState,
@@ -168,6 +313,7 @@ public fn evaluate_call_arguments(
   for index in 0..parameters.length() {
     let param = parameters[index]
     let grounded = ground_type_in(context, substitution, param.parameter_type)
+    let operand_type = compute_operand_type(context, state, arguments[index].value)
     let place = lower_mir_operand_place(
       context,
       mut state,
@@ -176,7 +322,8 @@ public fn evaluate_call_arguments(
       mut builder,
       arguments[index].value,
     )
-    mut evaluated.push(CallArgument(mode: param.mode, argument_type: own grounded, place: own place))
+    let passed_place = pass_view_as_viewed(mut layout_env, own place, operand_type, parameter_type: grounded)
+    mut evaluated.push(CallArgument(mode: param.mode, argument_type: own grounded, place: own passed_place))
   }
   evaluated
 }
@@ -300,13 +447,12 @@ public fn lower_mir_intrinsic(
   cache: mut DropAndCopyCache,
   layout_env: mut memory_layout.LayoutEnvironment,
   builder: mut emit_c.IrBuilder,
-  reported: Option[lowered.Operand] = None,
   operation: intrinsic.Operation,
   type_arguments: List[types.Argument],
   arguments: List[mir.Argument],
   destination: Option[lowered.Place],
   site: lowered.Site,
-) -> Option[lowered.Place]
+)
   uses Panic, RunForever
 {
   match operation {
@@ -323,7 +469,7 @@ public fn lower_mir_intrinsic(
         destination: destination,
         site: site,
       )
-      return None
+      return
     }
     _ => {}
   }
@@ -396,7 +542,6 @@ public fn lower_mir_intrinsic(
     lowered_args,
     destination,
     site,
-    reported,
     trace,
   )
 }
