@@ -138,8 +138,7 @@ and list_extended_by_block (body : Core.block) =
 and list_extended_by (value : Core.expression) =
   match value.kind with
   | Use base -> list_extended_by_base base
-  | Construct { fields; _ } ->
-      List.concat_map (fun (_, field) -> list_extended_temporaries field) fields
+  | Construct { fields; _ } -> List.concat_map (fun (_, field) -> list_extended_by field) fields
   | Record_update { base; updates } ->
       list_extended_by base @ List.concat_map (fun (_, update) -> list_extended_by update) updates
   | Collection_literal { elements; construction = Array } ->
@@ -519,15 +518,8 @@ and construct_fields builder fields =
   In_order.run builder
     (In_order.all
        (List.map
-          (fun (name, (field : Core.operand)) ->
-            In_order.map
-              (fun value -> (name, value))
-              (In_order.evaluate_operand builder
-                 (fun () ->
-                   match field with
-                   | Place _ -> raise_bug "a constructor field that is a place"
-                   | Value value -> lower_expression builder value)
-                 (compute_core_operand_type field) (compute_operand_origin field)))
+          (fun (name, (field : Core.expression)) ->
+            In_order.map (fun value -> (name, value)) (plan_expression builder field))
           fields))
 
 and lower_operand builder (mode : Language.Mode.t) (passed : Core.operand) =
@@ -1485,8 +1477,8 @@ and lower_statement builder (node : Core.statement) =
                   }))
             origin
       | Yield written -> (
-          match lower_operand builder Mut written with
-          | Some part -> Emitter.emit builder (Yield part) origin
+          match lower_place builder written with
+          | Some part -> Emitter.emit builder (Yield (make_borrow written part Mut)) origin
           | None -> ()))
 
 and bind_or_match ?matched ?owned builder (pattern : Core.pattern) place ~origin =

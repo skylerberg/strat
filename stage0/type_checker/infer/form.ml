@@ -375,7 +375,7 @@ let build_variant_value form (value : Syntax.expression) type_path variant : Cor
                             List.map
                               (fun ((field : Types.field), local) ->
                                 ( field.field_name,
-                                  Core.Value (make_local_use form ~origin field.field_type local) ))
+                                  make_local_use form ~origin field.field_type local ))
                               fields;
                         }));
             };
@@ -402,10 +402,7 @@ let build_record fields : Core.kind =
   Construct
     {
       variant = None;
-      fields =
-        List.map
-          (fun (field, value) -> (Well_known.show_field field, Operands.build Own value))
-          fields;
+      fields = List.map (fun (field, value) -> (Well_known.show_field field, value)) fields;
     }
 
 let list_capability_impls (lookups : Lookups.t) ~list_bounds ~package (type_ : Types.ty) =
@@ -568,7 +565,8 @@ let rec lend_statements form (value : Core.expression) : Core.statement list =
            })
   | Block body -> make_branching (Block (lend_block form body))
   | _ when value.type_ = Types.Never -> make_statements (Evaluate value)
-  | _ -> make_statements (Yield (Operands.build Mut value))
+  | Use part -> make_statements (Yield part)
+  | _ -> raise_bug "a lent part that is not a place"
 
 and lend_block form (body : Core.block) : Core.block =
   match body.value with
@@ -1137,26 +1135,23 @@ and build_call_kind ?function_value form env (value : Syntax.expression) (record
         List.map
           (fun (argument : Tables.argument) ->
             let field = List.nth declared argument.core_argument_index in
-            ( field.field_name,
-              Operands.build argument.mode
-                (copy_view_into field (build_expression form env argument.expression)) ))
+            (field.field_name, copy_view_into field (build_expression form env argument.expression)))
           recorded.arguments
       in
-      let build_default (field : Types.field) : Core.operand =
+      let build_default (field : Types.field) : Core.expression =
         let default =
           Operands.make_field_default form.lookups.interface ~origin ~type_ ~type_arguments ~variant
             field
         in
         let view = normalize form (Types.make_view field.field_type) in
         if Types.is_view recorded.callee_result && Types.is_view view then
-          Value
-            (make view
-               (Convert
-                  {
-                    conversion = To_view;
-                    value = make (Core_walk.compute_place_type default) (Use default);
-                  }))
-        else Operands.build_default ~make Own default
+          make view
+            (Convert
+               {
+                 conversion = To_view;
+                 value = make (Core_walk.compute_place_type default) (Use default);
+               })
+        else Operands.copy_default ~make default
       in
       let defaulted =
         List.filter_map
@@ -1511,7 +1506,7 @@ and build_try form env (value : Syntax.expression) (inner : Syntax.expression) ~
                                    fields =
                                      List.map2
                                        (fun (field : Types.field) (_, field_value) ->
-                                         (field.field_name, Operands.build Own field_value))
+                                         (field.field_name, field_value))
                                        (Option.value ~default:[] returned_failure.fields)
                                        failure_fields;
                                  })))));
