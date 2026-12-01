@@ -14,6 +14,8 @@ public type GraphStatementKind =
 
 public type GraphStatement(kind: GraphStatementKind, origin: core.Origin)
 
+public type Resumption(winner: UInt64, exits: List[GraphEarlyExit])
+
 public type LoopHead(
   iteration: Iteration,
   part: UInt64,
@@ -21,6 +23,7 @@ public type LoopHead(
   body: UInt64,
   blocks: List[UInt64],
   after: UInt64,
+  resumption: Option[Resumption],
   loop_info: Loop,
 )
 
@@ -28,19 +31,23 @@ public type Terminator =
   | Goto(target: UInt64)
   | Branch(condition: Operand, yes: UInt64, no: UInt64)
   | For(head: LoopHead)
-  | Fork(fork: UInt64, is_concurrent: Bool, branches: List[GraphBranch], join: Option[UInt64])
-  | Join(fork: UInt64, next: UInt64)
+  | Fork(
+    fork: UInt64,
+    is_concurrent: Bool,
+    branches: List[GraphBranch],
+    join: Option[UInt64],
+    resumption: Option[Resumption],
+  )
+  | Join(fork: UInt64)
   | IterationEnd(loop_block: UInt64)
   | Yield(mode: language.Mode, part: Yielded, resume: UInt64)
   | Return(value: Option[Operand])
   | Cancel(
     task: Task,
-    task_end: Option[UInt64],
     winner: UInt64,
     number: UInt64,
     returned: Option[CancelReturn],
   )
-  | Resume(winner: UInt64, exits: List[GraphEarlyExit], next: UInt64)
   | Unreachable
   | WrittenUnreachable
   | Todo
@@ -68,34 +75,168 @@ public type Graph(body: GraphBody, lambdas: List[GraphBody])
 
 type InnermostLoop(loop_block: UInt64, size: UInt64)
 
-public fn list_successors(terminator: Terminator) -> List[UInt64] {
+fn list_exits(resumption: Option[Resumption]) -> List[UInt64] {
+  var exits: List[UInt64] = []
+  match resumption {
+    Some(resumed) => {
+      for exit in resumed.exits {
+        mut exits.push(exit.resume)
+      }
+    }
+    None => {}
+  }
+  exits
+}
+
+fn find_group(task: Task) -> UInt64 {
+  match task {
+    Branch(fork, ..) => fork
+    Iteration(loop_node) => loop_node
+  }
+}
+
+fn list_loop_successors(head: LoopHead) -> List[UInt64] {
+  var successors = [head.body, head.after]
+  mut successors.append(list_exits(head.resumption))
+  successors
+}
+
+public opaque type Successors(
+  group_exits: Map[UInt64, List[UInt64]],
+  loop_successors: Map[UInt64, List[UInt64]],
+  chained: Map[UInt64, UInt64],
+)
+
+type JoinedFork(block: UInt64, fork: UInt64, branches: List[GraphBranch], join: UInt64)
+
+type SuccessorTables(
+  group_exits: Map[UInt64, List[UInt64]],
+  loop_successors: Map[UInt64, List[UInt64]],
+  branch_ends: Map[UInt64, List[UInt64]],
+  joined_forks: List[JoinedFork],
+)
+
+fn make_successor_tables() -> SuccessorTables {
+  SuccessorTables(group_exits: [:], loop_successors: [:], branch_ends: [:], joined_forks: [])
+}
+
+fn SuccessorTables.add(mut self, block: UInt64, terminator: Terminator) {
+  match terminator {
+    For(head) => {
+      mut self.group_exits.insert(head.loop_info.node, list_exits(head.resumption))
+      mut self.loop_successors.insert(block, list_loop_successors(head))
+    }
+    Fork(fork, branches, join, resumption, ..) => {
+      mut self.group_exits.insert(fork, list_exits(resumption))
+      match join {
+        Some(join_block) => mut self.joined_forks.push(
+          JoinedFork(block: block, fork: fork, branches: branches.copy(), join: join_block),
+        )
+        None => {}
+      }
+    }
+    Join(fork) => mut self.branch_ends.get_or_insert(fork, default: []).push(block)
+    _ => {}
+  }
+}
+
+fn find_branch_end(
+  branch_ends: Map[UInt64, List[UInt64]],
+  fork: UInt64,
+  branch: GraphBranch,
+) -> UInt64
+  uses Panic
+{
+  match branch_ends.get(fork) {
+    Some(ends) => {
+      for block in branch.blocks {
+        if ends.contains(block) {
+          return block
+        }
+      }
+    }
+    None => {}
+  }
+  Panic.crash("compiler bug in MIR: a joined block has a branch that never ends")
+}
+
+fn make_successors(tables: own SuccessorTables, is_chained: Bool) -> Successors
+  uses Panic
+{
+  var chained: Map[UInt64, UInt64] = [:]
+  if is_chained {
+    for joined_fork in tables.joined_forks {
+      var previous = joined_fork.block
+      for branch in joined_fork.branches {
+        mut chained.insert(previous, branch.entry)
+        previous = find_branch_end(tables.branch_ends, fork: joined_fork.fork, branch: branch)
+      }
+      mut chained.insert(previous, joined_fork.join)
+    }
+  }
+  Successors(
+    group_exits: own tables.group_exits,
+    loop_successors: own tables.loop_successors,
+    chained: own chained,
+  )
+}
+
+fn Successors.list_group_exits(self, group: UInt64) -> List[UInt64] {
+  match self.group_exits.get(group) {
+    Some(exits) => exits.copy()
+    None => []
+  }
+}
+
+public fn Successors.list(self, block: UInt64, terminator: Terminator) -> List[UInt64]
+  uses Panic
+{
   match terminator {
     Goto(target) => [target]
     Branch(yes, no, ..) => [yes, no]
-    For(head) => [head.body, head.after]
-    Fork(branches, ..) => {
-      if branches.is_empty() {
-        []
-      } else {
-        [branches[0].entry]
-      }
-    }
-    Join(next, ..) => [next]
-    Yield(resume, ..) => [resume]
-    Cancel(task_end, ..) => match task_end {
-      Some(end_block) => [end_block]
-      None => []
-    }
-    Resume(exits, next, ..) => {
+    For(head) => list_loop_successors(head)
+    Fork(fork, branches, ..) => {
       var successors: List[UInt64] = []
-      for exit in exits {
-        mut successors.push(exit.resume)
+      match self.chained.get(block) {
+        Some(next) => mut successors.push(next)
+        None => {
+          for branch in branches {
+            mut successors.push(branch.entry)
+          }
+        }
       }
-      mut successors.push(next)
+      mut successors.append(self.list_group_exits(fork))
       successors
     }
-    IterationEnd(_) | Return(_) | Unreachable | WrittenUnreachable | Todo => []
+    Join(fork) => {
+      var successors: List[UInt64] = []
+      match self.chained.get(block) {
+        Some(next) => mut successors.push(next)
+        None => {}
+      }
+      mut successors.append(self.list_group_exits(fork))
+      successors
+    }
+    IterationEnd(loop_block) => match self.loop_successors.get(loop_block) {
+      Some(successors) => successors.copy()
+      None => Panic.crash(
+        "compiler bug in MIR: the end of an iteration names block ${loop_block}, which is no loop",
+      )
+    }
+    Yield(resume, ..) => [resume]
+    Cancel(task, ..) => self.list_group_exits(find_group(task))
+    Return(_) | Unreachable | WrittenUnreachable | Todo => []
   }
+}
+
+public fn make_block_successors(body: GraphBody) -> Successors
+  uses Panic
+{
+  var tables = make_successor_tables()
+  for block in 0..body.blocks.length() {
+    mut tables.add(block, body.blocks[block].terminator)
+  }
+  make_successors(own tables, is_chained: true)
 }
 
 fn read_closed_block(closed: List[Option[BasicBlock]], block: UInt64) lends BasicBlock
@@ -124,6 +265,7 @@ fn take_closed_block(closed: mut List[Option[BasicBlock]], block: UInt64) -> Bas
 
 fn visit_closed_block(
   closed: List[Option[BasicBlock]],
+  successors: Successors,
   visited: mut List[Bool],
   post_order: mut List[UInt64],
   block: UInt64,
@@ -135,12 +277,52 @@ fn visit_closed_block(
   }
   if !visited[block] {
     visited[block] = true
-    let successors = list_successors(read_closed_block(closed, block).terminator)
-    for successor in successors {
-      visit_closed_block(closed, mut visited, mut post_order, successor)
+    let successor_blocks = successors.list(block, read_closed_block(closed, block).terminator)
+    for successor in successor_blocks {
+      visit_closed_block(closed, successors, mut visited, mut post_order, successor)
     }
     mut post_order.push(block)
   }
+}
+
+fn visit_closed_blocks_from(
+  closed: List[Option[BasicBlock]],
+  successors: Successors,
+  visited: mut List[Bool],
+  order: mut List[UInt64],
+  root: UInt64,
+)
+  uses Panic, RunForever
+{
+  var post_order: List[UInt64] = []
+  visit_closed_block(closed, successors, mut visited, mut post_order, root)
+  mut post_order.reverse()
+  mut order.append(own post_order)
+}
+
+fn ends_branch(closed: List[Option[BasicBlock]], fork: UInt64, block: UInt64) -> Bool {
+  block < closed.length() && match closed[block] {
+    Some(basic) => match basic.terminator {
+      Join(fork: joined) => joined == fork
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn is_joined(
+  closed: List[Option[BasicBlock]],
+  visited: List[Bool],
+  fork: UInt64,
+  branches: List[GraphBranch],
+) -> Bool {
+  branches.all(
+    fn(branch) {
+      branch.blocks.any(
+        fn(block) { block < visited.length() && visited[block] && ends_branch(closed, fork, block) },
+      )
+    },
+  )
 }
 
 fn read_renumbered_target(renumbered: List[Option[UInt64]], block: UInt64) -> UInt64
@@ -168,10 +350,26 @@ fn renumber_blocks(renumbered: List[Option[UInt64]], blocks: List[UInt64]) -> Li
   result
 }
 
-fn renumber_optional_block(renumbered: List[Option[UInt64]], target: Option[UInt64]) -> Option[UInt64] {
-  match target {
-    Some(block) if block < renumbered.length() => renumbered[block]
-    _ => None
+fn renumber_resumption(
+  renumbered: List[Option[UInt64]],
+  resumption: Option[Resumption],
+) -> Option[Resumption]
+  uses Panic
+{
+  match resumption {
+    Some(resumed) => {
+      var exits: List[GraphEarlyExit] = []
+      for exit in resumed.exits {
+        mut exits.push(
+          GraphEarlyExit(
+            resume: read_renumbered_target(renumbered, block: exit.resume),
+            returned: exit.returned,
+          ),
+        )
+      }
+      Some(Resumption(winner: resumed.winner, exits: own exits))
+    }
+    None => None
   }
 }
 
@@ -193,6 +391,7 @@ fn renumber_terminator(
   innermost: Map[UInt64, InnermostLoop],
   block: UInt64,
   terminator: Terminator,
+  is_joined_fork: Bool,
 ) -> Terminator
   uses Panic
 {
@@ -211,67 +410,40 @@ fn renumber_terminator(
         body: read_renumbered_target(renumbered, block: head.body),
         blocks: renumber_blocks(renumbered, head.blocks),
         after: read_renumbered_target(renumbered, block: head.after),
+        resumption: renumber_resumption(renumbered, head.resumption),
         loop_info: head.loop_info.copy(),
       ),
     )
-    Fork(fork, is_concurrent, branches, join) => {
+    Fork(fork, is_concurrent, branches, join, resumption) => {
       var renumbered_branches: List[GraphBranch] = []
       for branch in branches {
-        if branch.entry < renumbered.length() {
-          match renumbered[branch.entry] {
-            Some(entry) => mut renumbered_branches.push(
-              GraphBranch(entry: entry, blocks: renumber_blocks(renumbered, branch.blocks)),
-            )
-            None => {}
-          }
-        }
+        mut renumbered_branches.push(
+          GraphBranch(
+            entry: read_renumbered_target(renumbered, block: branch.entry),
+            blocks: renumber_blocks(renumbered, branch.blocks),
+          ),
+        )
       }
       Terminator.Fork(
         fork: fork,
         is_concurrent: is_concurrent,
         branches: own renumbered_branches,
-        join: renumber_optional_block(renumbered, target: join),
+        join: match join {
+          Some(join_block) if is_joined_fork => Some(read_renumbered_target(renumbered, join_block))
+          _ => None
+        },
+        resumption: renumber_resumption(renumbered, resumption),
       )
     }
-    Join(fork, next) => Terminator.Join(
-      fork: fork,
-      next: read_renumbered_target(renumbered, block: next),
-    )
     Yield(mode, part, resume) => Terminator.Yield(
       mode: mode,
       part: part.copy(),
       resume: read_renumbered_target(renumbered, block: resume),
     )
-    Cancel(task, task_end, winner, number, returned) => Terminator.Cancel(
-      task: task,
-      task_end: renumber_optional_block(renumbered, target: task_end),
-      winner: winner,
-      number: number,
-      returned: returned.copy(),
-    )
-    Resume(winner, exits, next) => {
-      var renumbered_exits: List[GraphEarlyExit] = []
-      for exit in exits {
-        mut renumbered_exits.push(
-          GraphEarlyExit(
-            resume: read_renumbered_target(renumbered, block: exit.resume),
-            returned: exit.returned,
-          ),
-        )
-      }
-      Terminator.Resume(
-        winner: winner,
-        exits: own renumbered_exits,
-        next: read_renumbered_target(renumbered, block: next),
-      )
-    }
     IterationEnd(_) => Terminator.IterationEnd(
       loop_block: renumber_loop(renumbered, innermost, block),
     )
-    Return(value) => Terminator.Return(value: value.copy())
-    Unreachable => Terminator.Unreachable
-    WrittenUnreachable => Terminator.WrittenUnreachable
-    Todo => Terminator.Todo
+    Join(_) | Cancel(..) | Return(_) | Unreachable | WrittenUnreachable | Todo => terminator.copy()
   }
 }
 
@@ -279,17 +451,49 @@ public fn canonicalize(closed: own List[Option[BasicBlock]]) -> List[BasicBlock]
   uses Panic, RunForever
 {
   let count = closed.length()
+  var tables = make_successor_tables()
+  for block in 0..closed.length() {
+    match closed[block] {
+      Some(basic) => mut tables.add(block, basic.terminator)
+      None => {}
+    }
+  }
+  let successors = make_successors(own tables, is_chained: false)
   var visited = List.filled(false, count: count)
-  var renumbered: List[Option[UInt64]] = List.filled(None, count: count)
   var order: List[UInt64] = []
-  visit_closed_block(closed, mut visited, mut order, 0)
-  mut order.reverse()
+  visit_closed_blocks_from(closed, successors, mut visited, mut order, root: 0)
+  var is_reaching_joins = true
+  while is_reaching_joins {
+    var joins: List[UInt64] = []
+    for block in order {
+      match read_closed_block(closed, block).terminator {
+        Fork(fork, branches, join: Some(join_block), ..) => {
+          let is_reached = join_block < visited.length() && visited[join_block]
+          if !is_reached && is_joined(closed, visited, fork, branches) {
+            mut joins.push(join_block)
+          }
+        }
+        _ => {}
+      }
+    }
+    is_reaching_joins = !joins.is_empty()
+    for join_block in joins {
+      visit_closed_blocks_from(closed, successors, mut visited, mut order, root: join_block)
+    }
+  }
+  var renumbered: List[Option[UInt64]] = List.filled(None, count: count)
+  var joined_forks: Set[UInt64] = []
   for index in 0..order.length() {
     let block = order[index]
     if block >= renumbered.length() {
       Panic.crash("compiler bug in MIR: block ${block} is out of range")
     }
     renumbered[block] = Some(index)
+    match read_closed_block(closed, block).terminator {
+      Fork(fork, branches, ..) if is_joined(closed, visited, fork, branches) =>
+        mut joined_forks.insert(block)
+      _ => {}
+    }
   }
   var innermost: Map[UInt64, InnermostLoop] = [:]
   for loop_block in order {
@@ -316,7 +520,13 @@ public fn canonicalize(closed: own List[Option[BasicBlock]]) -> List[BasicBlock]
     mut canonical.push(
       BasicBlock(
         statements: own basic.statements,
-        terminator: renumber_terminator(renumbered, innermost, block, basic.terminator),
+        terminator: renumber_terminator(
+          renumbered,
+          innermost,
+          block,
+          basic.terminator,
+          is_joined_fork: joined_forks.contains(block),
+        ),
         terminator_origin: basic.terminator_origin,
       ),
     )
@@ -343,26 +553,4 @@ public fn read_loop_head(body: GraphBody, loop_block: UInt64) lends LoopHead
       "compiler bug in MIR: the end of an iteration names block ${loop_block}, which is no loop",
     )
   }
-}
-
-public fn list_block_successors(body: GraphBody, block: UInt64) -> List[UInt64]
-  uses Panic
-{
-  if block >= body.blocks.length() {
-    Panic.crash("compiler bug in MIR: block ${block} is out of range")
-  }
-  let terminator = body.blocks[block].terminator
-  var successors: List[UInt64] = []
-  match find_iteration_loop(terminator) {
-    Some(loop_block) => match read_loop_head(body, loop_block) {
-      (body: loop_body, after, ..) => {
-        mut successors.push(loop_body)
-        mut successors.push(after)
-      }
-    }
-    None => {}
-  }
-  let direct = list_successors(terminator)
-  mut successors.append_items(direct)
-  successors
 }
