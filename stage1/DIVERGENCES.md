@@ -219,7 +219,6 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a Float32 literal is rounded once, from its decimal" | stage1 rounds a `Float32` literal through `Float64`, so a literal halfway between two `Float32` values can round to the wrong one. | Regression |
 | "a bound that a literal local's default type fails and several of its types meet is one error that says to declare the local with a type" | stage1 reports the mismatch without the note that says where the literal local took its default type and that it should be declared with a type. | Regression |
 | "a bound that a literal local's default type fails is one error that says to declare the local with a type" | As above. | Regression |
 | "a literal local given its default type by a member read is one error, with a note, that says to declare the local with a type" | As above. | Regression |
