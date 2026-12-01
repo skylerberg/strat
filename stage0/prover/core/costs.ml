@@ -59,7 +59,8 @@ let make_conditional_amount condition amount =
 let list_stated_bounds (costs : Types.cost list) (metric : Language.Metric.t) ~amortized =
   List.filter_map
     (fun (cost : Types.cost) ->
-      if cost.resource = Types.Metric metric && cost.amortized = amortized then Some cost.bound
+      if cost.resource = Types.Metric metric && cost.amortized = amortized && not cost.expected then
+        Some cost.bound
       else None)
     costs
 
