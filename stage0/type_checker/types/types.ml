@@ -477,7 +477,7 @@ let substitute_evidence outer = function
   | Bound -> Bound
 
 let extract_result_type = function Returns type_ | Lends type_ -> type_
-let find_lent_mode = function Lends _ -> Some Language.Mode.Mut | Returns _ -> None
+let is_lending = function Lends _ -> true | Returns _ -> false
 
 let map_argument map argument =
   match argument with

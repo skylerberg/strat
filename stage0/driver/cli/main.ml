@@ -1,6 +1,11 @@
 type command =
   | In_client of (unit -> Outcome.t)
-  | In_project of { directory : string; has_no_server_flag : bool; run : unit -> Outcome.t }
+  | In_project of {
+      directory : string;
+      has_no_server_flag : bool;
+      is_timed : bool;
+      run : unit -> Outcome.t;
+    }
 
 let directory_option =
   let make_absolute directory =
@@ -41,17 +46,20 @@ let make_client_term run =
             run ()))
     $ directory_option $ run)
 
-let make_project_term run =
+let make_project_term ?(is_timed = false) run =
   Cmdliner.Term.(
     const (fun directory json has_no_server_flag run ->
+        let is_timed = is_timed && not json in
         In_project
           {
             directory;
             has_no_server_flag;
+            is_timed;
             run =
               (fun () ->
                 Sys.chdir directory;
                 Output.set_json json;
+                Output.set_timed is_timed;
                 run ());
           })
     $ directory_option $ json_flag $ no_server_flag $ run)
@@ -84,7 +92,7 @@ let check =
     ~doc:
       "Report every diagnostic of the packages and of the project's packages they depend on. Once \
        they have no error, prove them and report the prover's diagnostics."
-    (make_project_term
+    (make_project_term ~is_timed:true
        Cmdliner.Term.(
          const (fun skip_proofs () -> Outcome.Exit (Check_command.run ~skip_proofs))
          $ skip_proofs_flag))
@@ -111,7 +119,7 @@ let test =
           ~doc:"Run every selected test without reading cached results, and cache the new ones.")
   in
   make_command "test" ~doc:"Check the packages, then run the tests without a cached result."
-    (make_project_term
+    (make_project_term ~is_timed:true
        Cmdliner.Term.(
          const (fun paths match_ timings rerun skip_proofs () ->
              Outcome.Exit (Test_command.run ~paths ~match_ ~timings ~rerun ~skip_proofs))
@@ -133,7 +141,7 @@ let run =
           "Every argument after $(b,--) is the program's, as in $(b,truss run -- input.txt -v). \
            Before $(b,--), an argument that begins with $(b,-) is an option of $(b,truss run).";
       ]
-    (make_project_term
+    (make_project_term ~is_timed:true
        Cmdliner.Term.(
          const (fun release skip_proofs arguments () ->
              Program_command.run ~release ~skip_proofs ~arguments)
@@ -162,7 +170,7 @@ let build =
     ~doc:
       "Check the package and build its program for release, rejecting a program whose $(b,main) \
        reaches a $(b,todo) or an $(b,echo)."
-    (make_project_term
+    (make_project_term ~is_timed:true
        Cmdliner.Term.(
          const (fun dev skip_proofs output () -> Program_command.build ~dev ~skip_proofs ~output)
          $ dev $ skip_proofs_flag $ output))
@@ -204,7 +212,7 @@ let install =
           "The install directory is $(b,--root)/bin, else $(b,TRUSS_BIN), else \
            $(b,TRUSS_HOME)/bin, else $(b,HOME)/.truss/bin.";
       ]
-    (make_project_term
+    (make_project_term ~is_timed:true
        Cmdliner.Term.(
          const (fun path root name () -> Program_command.install ~path ~root ~name)
          $ path $ root $ name))
@@ -481,10 +489,11 @@ let with_directory directory work =
 let show_database_progress : Database.progress option -> unit = function
   | Some { stage; completed; total } ->
       Output.show_progress (Database.Kind.show_activity stage) ~completed ~total
-  | None -> Output.clear_status ()
+  | None -> Output.end_stage ()
 
 let execute ~doing run =
   Output.set_json false;
+  Output.set_timed false;
   let outcome =
     with_directory (Sys.getcwd ()) (fun () ->
         Database.with_progress show_database_progress (fun () ->
@@ -512,7 +521,7 @@ let execute ~doing run =
                     Output.eprintf "The compiler failed: %s\n" (Printexc.to_string exception_);
                     Outcome.Exit 2)))
   in
-  Output.clear_status ();
+  Output.end_stage ();
   outcome
 
 let forwarded =
@@ -733,7 +742,13 @@ let finish (outcome : Outcome.t) =
         ~finally:(fun () -> try Sys.remove program with Sys_error _ -> ())
         (fun () -> Process.run_attached program arguments)
 
+let print_total_duration ~started =
+  if Output.is_terminal () then
+    Output.eprint_line
+      ("finished in " ^ Output.show_duration (Output.read_microseconds () - started))
+
 let run_client argv =
+  let started = Output.read_microseconds () in
   let arguments = List.tl (Arguments.move_leading_options argv) in
   let run_here run =
     let outcome = execute ~doing:(fun () -> describe_command_line arguments) run in
@@ -744,21 +759,25 @@ let run_client argv =
     (match parse_command_line arguments with
     | Error status -> Outcome.Exit status
     | Ok (In_client run) -> run_here run
-    | Ok (In_project { directory; has_no_server_flag; run }) -> (
-        match Workspace.find_project_root directory with
-        | Some root when uses_server ~has_no_server_flag -> (
-            match
-              (Workspace.call ~key:root ~report_progress:Output.eprint
-                 (make_request (Command_line arguments))
-                : (response, string) result)
-            with
-            | Ok response ->
-                Output.print response.output;
-                response.outcome
-            | Error message ->
-                Output.eprint_line message;
-                Outcome.Exit 2)
-        | Some _ | None -> run_here run))
+    | Ok (In_project { directory; has_no_server_flag; is_timed; run }) ->
+        let outcome =
+          match Workspace.find_project_root directory with
+          | Some root when uses_server ~has_no_server_flag -> (
+              match
+                (Workspace.call ~key:root ~report_progress:Output.eprint
+                   (make_request (Command_line arguments))
+                  : (response, string) result)
+              with
+              | Ok response ->
+                  Output.print response.output;
+                  response.outcome
+              | Error message ->
+                  Output.eprint_line message;
+                  Outcome.Exit 2)
+          | Some _ | None -> run_here run
+        in
+        if is_timed then print_total_duration ~started;
+        outcome)
 
 module For_testing = struct
   let run_command_line arguments =

@@ -6,6 +6,7 @@ type ending = Panicked | Assertion_failed | Incomplete | Timed_out | Crashed
 
 type stop =
   | Depends_on_itself of Path.t
+  | Depends_on_seed
   | Ended of { ending : ending; message : string }
   | Unbuildable of failure
 

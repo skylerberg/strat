@@ -28,6 +28,14 @@ A regression is fixed in stage1, and its test is ported with the fix.
 |---|---|---|
 | "lends own" | stage0 accepts only `lends mut T` and reports `parser.lends_without_mut` at any other mode. stage1 still accepts read-only `lends T`, reports `parser.lends_own` at `lends own T`, and has no `lends_without_mut` code. A method that lends a read-only part lets the caller hold a view that stage0's ownership rules do not check, so stage1 accepts a program that stage0 rejects. | Regression |
 
+## Documents
+
+| stage0 test | Divergence | Verdict |
+|---|---|---|
+| "a signature without a body in an example is checked" | stage0 parses a document's examples with a snippet grammar that accepts a signature without a body, so `fn f(x: Int64)` followed by a clause reports only `parser.needs_parentheses`. stage1 has no snippet parser; it parses an example as a file and also reports `parser.missing_body`. | Neutral |
+| "Menhir resolves the grammar's three known conflicts by precedence, and no other" | stage0 holds a reference grammar in Menhir beside its parser; stage1 has only its parser, so it has no grammar whose conflicts a test can count. | Neutral |
+| "<document> block <n> parses cleanly, and the grammar accepts it" | stage1's document tests check that every block parses with stage1's parser. The second half, that the Menhir reference grammar accepts the block's tokens, has no stage1 counterpart. | Neutral |
+
 ## Patterns
 
 | stage0 test | Divergence | Verdict |

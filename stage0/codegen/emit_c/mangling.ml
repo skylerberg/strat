@@ -113,6 +113,7 @@ let rec mangle_item : Lowered.Item.t -> string = function
   | Encode ty -> marker "Encode" ^ mangle_ty ty
   | Untyped_drop ty -> marker "UntypedDrop" ^ mangle_ty ty
   | Evaluator evaluated -> marker "Evaluator" ^ mangle_item evaluated
+  | Initializer evaluated -> marker "Initializer" ^ mangle_item evaluated
   | Assertion { definition; condition } ->
       marker "Assertion" ^ mangle_path definition ^ marker "Condition" ^ mangle_number condition
   | Generated (Adapter { function_; instantiation; ty }) ->

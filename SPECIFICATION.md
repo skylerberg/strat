@@ -800,7 +800,9 @@ compiler checks the declaration. A type that declares it is one of two kinds:
 - **A wrapper** has a field whose type is one of its type parameters. Every
   field's type is a type parameter, or a `Plain` type that holds no `Array`
   and mentions no type parameter. An opaque type cannot be a wrapper, because
-  other packages could not see the fields that decide its normal form.
+  other packages could not see the fields that decide its normal form. A
+  wrapper has no `indirect` variant: its view would build the variant again
+  in a new block, which nothing frees, since a view is never dropped.
   `view W[A, B]` is `W[view A, view B]`. `Option`, `Result`, `core.Pair`,
   `core.Indexed`, and `map.Entry` are wrappers.
 - **A header** has no field whose type is one of its type parameters. Every
@@ -1485,6 +1487,17 @@ fn probe(count: UInt64) -> UInt64
 - A program has one seed, `core.seed()`, of type `core.Seed`. The
   runtime draws it uniformly from the values of `core.Seed` when the program
   starts, and proofs know only that it is one of them.
+- `TRUSS_SEED=point,scale,shift` in a program's environment sets its seed
+  instead, so a run can be repeated.
+- A constant whose value reads `core.seed()`, directly or through another
+  constant, is computed when the program starts, after the seed is drawn,
+  and before any other code runs. Constants that read each other start in
+  the order of their reads. A constant `Set` or `Map` is such a constant,
+  since its index hashes its keys. Proofs know such a constant only
+  through the contracts of the calls that build it.
+- `assert condition by evaluation` cannot read `core.seed()`: the
+  condition is evaluated at compile time, and the seed is drawn at run
+  time.
 - A plain cost bound holds for every seed. `cost expected R O(f)` bounds the
   average over every seed of the cost, for every input.
 - `expected` applies only to `O(...)` bounds on `time`, `allocations`, or
