@@ -1160,7 +1160,7 @@ let list_constructor_case_queries query =
         | Some most when not (has_more_cases cases most) -> widest
         | _ -> Some cases)
       None
-      (List.filter_map find_cases (list_free_constants query.goal))
+      (List.filter_map find_cases (List.concat_map list_free_constants (query.goal :: query.facts)))
   in
   match widest with
   | None -> []

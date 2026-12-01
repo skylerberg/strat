@@ -51,6 +51,28 @@ let () =
       in
       if List.length cases <> 4 || not (List.for_all splits_first cases) then
         Harness.fail "expected four cases on `first`, got %d" (List.length cases));
+  Harness.test "a goal is split by a constant that only a fact names" (fun () ->
+      let ordering = Types.make_builtin Language.Builtin_type.Int8
+      and path = Types.make_builtin Language.Builtin_type.UInt8 in
+      let order = variable "order" and first = variable "first" and compare = variable "compare" in
+      let query : Logic.query =
+        {
+          declarations =
+            [
+              make_datatype ordering [ "Less"; "Equal"; "Greater" ];
+              make_datatype path [ "Top"; "Method"; "Impl"; "Test" ];
+              Logic.Constant (order, Logic.Type_sort ordering);
+              Logic.Constant (first, Logic.Type_sort path);
+              Logic.Function (compare, [ Logic.Type_sort path ], Logic.Type_sort ordering);
+            ];
+          facts =
+            [ Logic.equal (Logic.Symbol order) (Logic.Apply (compare, [ Logic.Symbol first ])) ];
+          goal = Logic.equal (Logic.Symbol order) (Logic.Symbol order);
+        }
+      in
+      let cases = Logic.list_constructor_case_queries query in
+      if List.length cases <> 4 then
+        Harness.fail "expected four cases on `first`, got %d" (List.length cases));
   Harness.test "normal queries render cleanly" (fun () ->
       let x = variable "x" in
       let query : Logic.query =
