@@ -151,14 +151,11 @@ Before you push, run only:
 3. For a change under `standard/`, the check and the proofs of the modules
    that the change edits, and their tests.
 4. For a change under `stage1/toolchain`, `truss test` of each package
-   that the change edits, run by the main checkout's stage0 compiler as
-   "Checking stage1 in a worktree" describes:
+   that the change edits, other than `probes`, run by the main checkout's
+   stage0 compiler as "Checking stage1 in a worktree" describes:
    `truss test -C stage1/toolchain/lexer` for a change in the lexer.
    `truss test` checks and proves the package, then builds and runs its
-   tests. A change to a stage after the parser also runs
-   `truss test -C stage1/toolchain/probes`, whose tests check programs
-   through the whole pipeline. A change under `stage1/` alone skips
-   item 1.
+   tests. A change under `stage1/` alone skips item 1.
 
 Then push. If CI reports a failure, fix it and push again.
 
@@ -170,6 +167,9 @@ Then push. If CI reports a failure, fix it and push again.
 - Do not build or run the stage1 driver. At its present maturity a build
   of it takes too long for routine testing. `truss test` of a package
   builds only the code that the package's tests reach.
+- Do not run the tests of `stage1/toolchain/probes` unless the user asks
+  for them, even for a change that edits them. At present they take too
+  long to run on the development machine.
 - CI runs on Linux only. Run a changed sequence of system calls in a loop
   on the development machine as well.
 

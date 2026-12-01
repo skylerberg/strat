@@ -579,6 +579,7 @@ let build_agreement_proof writer shape =
       let otherwise () =
         block_arm writer [ pattern writer Wildcard ] (block writer [ conclusion () ])
       in
+      let list_other_variant_arms () = if List.length variants > 1 then [ otherwise () ] else [] in
       let same_variant_arm variant =
         let count = count_fields variant in
         let first_values = list_bound_values writer ~prefix:first_prefix count
@@ -600,26 +601,25 @@ let build_agreement_proof writer shape =
         arm writer
           [ variant_pattern writer ~prefix:first_prefix variant ]
           (match_on writer (local writer "second")
-             [
-               block_arm writer
-                 [ variant_pattern writer ~prefix:second_prefix variant ]
-                 (block writer
-                    (field_facts
-                    @ [
-                        assert_encoding writer first (list_encodings writer first_values);
-                        assert_encoding writer second (list_encodings writer second_values);
-                        conclusion ();
-                      ]));
-               otherwise ();
-             ])
+             (block_arm writer
+                [ variant_pattern writer ~prefix:second_prefix variant ]
+                (block writer
+                   (field_facts
+                   @ [
+                       assert_encoding writer first (list_encodings writer first_values);
+                       assert_encoding writer second (list_encodings writer second_values);
+                       conclusion ();
+                     ]))
+             :: list_other_variant_arms ()))
       in
+      let fieldless_arms = if List.exists is_fieldless variants then [ otherwise () ] else [] in
       [
         statement writer
           (Expression
              (match_on writer (local writer "first")
                 (List.map same_variant_arm
                    (List.filter (fun variant -> not (is_fieldless variant)) variants)
-                @ [ otherwise () ])));
+                @ fieldless_arms)));
       ]
   | No_body | Record _ | Sum _ -> []
 
@@ -689,6 +689,7 @@ let build_encoding_law_proof writer law shape =
       let otherwise () =
         block_arm writer [ pattern writer Wildcard ] (block writer [ conclusion () ])
       in
+      let list_other_variant_arms () = if List.length variants > 1 then [ otherwise () ] else [] in
       let same_variant_arm variant =
         let count = count_fields variant in
         let first_values = list_bound_values writer ~prefix:first_prefix count
@@ -718,12 +719,10 @@ let build_encoding_law_proof writer law shape =
         arm writer
           [ variant_pattern writer ~prefix:first_prefix variant ]
           (match_on writer (local writer "second")
-             [
-               block_arm writer
-                 [ variant_pattern writer ~prefix:second_prefix variant ]
-                 (block writer hints);
-               otherwise ();
-             ])
+             (block_arm writer
+                [ variant_pattern writer ~prefix:second_prefix variant ]
+                (block writer hints)
+             :: list_other_variant_arms ()))
       in
       let same_discriminant =
         match_on writer (local writer "first") (List.map same_variant_arm variants)
