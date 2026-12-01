@@ -1134,16 +1134,21 @@ deterministic, and compares no golden file. Its form follows from Truss:
   `diagnostic.LexerCode.Semicolon`, so a test of a renamed or removed code
   fails to compile instead of failing when it runs.
 - **A helper that checks a claim crashes with the expected and the actual
-  value.** A failed `assert` reports only its line. Helpers such as
-  `expect_tokens` and `expect_error` in `lexer.tests.truss` crash with a
-  message that names both, and the tests that call them declare
-  `uses Panic`.
+  value.** A failed `assert` reports only its line. The checks that every
+  stage's tests share are in `support.testing`: `expect_strings`,
+  `expect_codes`, and `expect_diagnostic`, which checks a diagnostic's
+  code, its message, and the occurrence of the source text it starts at.
+  Each crashes with a message that names what it expected and what it got,
+  and the tests that call them declare `uses Panic`.
+- **A test file shares its module's namespace,** so a helper's name must
+  not repeat a definition of the module. The parser defines `parse_body`,
+  so the parser's tests parse statements with `parse_in_function`.
 - **A test does not widen its package's grants.** A grant in `truss.toml`
   covers the package's code as well as its tests, so a grant added for a
   test lets the package's code use it unnoticed. A test that needs an
   operation it cannot prove safe, such as an index it cannot prove in
-  bounds, checks the condition itself and crashes, as `element` in
-  `lexer.tests.truss` does.
+  bounds, checks the condition itself and crashes, as `testing.element`
+  does.
 - **CI runs `truss test` on each package that has a test file,** with
   stage0's compiler, in `.github/scripts/stage1-tests.sh`. A test that uses
   at most `Panic` and `RunForever` is cached until the code it reaches
@@ -1151,3 +1156,8 @@ deterministic, and compares no golden file. Its form follows from Truss:
 - **A stage0 test of a behavior that stage1 cannot have is not ported.**
   stage1 reads source as a `String`, which is always valid UTF-8, so the
   lexer's tests of bytes that are not UTF-8 have no stage1 counterpart.
+- **A stage0 test of a representation that stage1 changed tests the same
+  claim in stage1's representation.** stage1 records a node's span as its
+  offset in the file, and a syntax error as the broken part of its
+  definition, so the parser's tests of relative spans check offsets in the
+  file, and its tests of error spans check broken parts.

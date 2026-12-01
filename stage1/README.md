@@ -20,13 +20,11 @@ directories of the packages in `toolchain/` that it reaches:
 |---|---|---|
 | `support` | Source text and spans in `support.source`, diagnostics and their codes in `support.diagnostic`, and the toolchain's other shared modules | None |
 | `token` | Tokens, and the tables of names, numbers, and string literals that they index | `support` |
-| `syntax` | The syntax tree | `support`, `token` |
+| `syntax` | The syntax tree, and `syntax.printer`, which prints it in the format of `stage0/test/syntax_print` | `support`, `token` |
 | `lexer` | The lexer, with its insertion of line breaks and closing brackets | `support`, `token` |
 | `parser` | The parser, with its precedence and context checks | `support`, `syntax`, `token` |
 
-`compare.syntax_print` prints the syntax tree in the format of
-`stage0/test/syntax_print`. `truss build` in `compare/` writes the program to
-`compare/compare`.
+`truss build` in `compare/` writes the program to `compare/compare`.
 
 The lexer and the parser are independent: `lexer.lex` returns a
 `token.Lexed`, and `parser.parse` takes one.
