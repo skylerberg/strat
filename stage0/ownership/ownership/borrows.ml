@@ -5,7 +5,15 @@ type effects = {
 }
 
 let is_borrow_of_root (root : Place.root) (view : Actions.view) =
-  match view with Borrow_of place -> place.root = root | Copy_of_view_in _ -> false
+  match view with
+  | Borrow_of place -> place.root = root
+  | Capture_of local -> root = Local local
+  | Copy_of_view_in _ -> false
+
+let is_capture_of_root (root : Place.root) (view : Actions.view) =
+  match view with
+  | Capture_of local -> root = Local local
+  | Borrow_of _ | Copy_of_view_in _ -> false
 
 let lifetime_ends_at_return (context : Context.context) (view : Actions.view) =
   let place = Actions.extract_viewed_place view in
@@ -272,40 +280,44 @@ let check_body context (actions : Actions.t) moves =
                   end)
                 borrowed_arguments)
             view_arguments
-      | Drop dropped ->
+      | End_scopes ended ->
           List.iter
-            (fun (dropped : Actions.dropped_owner) ->
-              let views_owner ((holder : Place.root), viewed) =
+            (fun (ended : Actions.scope_end) ->
+              let is_owner = Context.classify_binding_mode context ended.root = Own in
+              let ends_view =
+                if is_owner then is_borrow_of_root ended.root else is_capture_of_root ended.root
+              in
+              let holds_ended_view ((holder : Place.root), viewed) =
                 (match holder with
                   | Local local ->
                       here.is_live_after local
                       && not (outlives_function context { root = holder; steps = [] })
                   | Temporary local -> here.is_temporary_live_after local
                   | Constant _ | Environment -> false)
-                && List.exists (is_borrow_of_root dropped.owner) viewed
+                && List.exists ends_view viewed
               in
-              match List.find_opt views_owner here.views with
-              | Some (holder, _) when not (Hashtbl.mem reported_owners dropped.origin) -> (
-                  Hashtbl.replace reported_owners dropped.origin ();
+              match List.find_opt holds_ended_view here.views with
+              | Some (holder, _) when not (Hashtbl.mem reported_owners ended.origin) -> (
+                  Hashtbl.replace reported_owners ended.origin ();
                   let holder =
                     match holder with
                     | Local local -> Context.Local_table.find_opt context.names local
                     | _ -> None
                   in
-                  match dropped.owner with
+                  match ended.root with
                   | Temporary _ ->
                       Context.report context
-                        (Temporary_dropped_while_viewed { at = dropped.origin; holder })
+                        (Temporary_dropped_while_viewed { at = ended.origin; holder })
                   | Local _ | Constant _ | Environment ->
+                      let root = Context.find_root context ended.root in
                       Context.report context
-                        (Dropped_while_viewed
-                           {
-                             at = dropped.origin;
-                             owner = Context.find_root context dropped.owner;
-                             holder;
-                           }))
+                        (if is_owner then
+                           Dropped_while_viewed { at = ended.origin; owner = root; holder }
+                         else
+                           Captured_view_out_of_scope { at = ended.origin; variable = root; holder })
+                  )
               | _ -> ())
-            dropped
+            ended
       | Bind_lent_part -> Context.report context (Lent_part_bound { at })
       | Pass_owned_function views -> (
           match
@@ -431,8 +443,8 @@ let check_body context (actions : Actions.t) moves =
             | Moves -> mutations := (place, here.origin) :: !mutations
             | Reads | Refused _ -> ())
         | Move_out_of_lent | Bind _ | Yield_point _ | Bind_views _ | Store _ | Return_view _
-        | Drop _ | Bind_lent_part | Pass_owned_function _ | Start_loan _ | End_loans _ | Arguments _
-          ->
+        | End_scopes _ | Bind_lent_part | Pass_owned_function _ | Start_loan _ | End_loans _
+        | Arguments _ ->
             ());
     { mutations = !mutations; calls = List.rev !calls; uses = !uses }
   in

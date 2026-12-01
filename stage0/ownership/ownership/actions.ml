@@ -1,6 +1,8 @@
-type view = Borrow_of of Place.t | Copy_of_view_in of Place.t
+type view = Borrow_of of Place.t | Copy_of_view_in of Place.t | Capture_of of Mir.source_local
 
-let extract_viewed_place = function Borrow_of place | Copy_of_view_in place -> place
+let extract_viewed_place = function
+  | Borrow_of place | Copy_of_view_in place -> place
+  | Capture_of local -> { root = Local local; steps = [] }
 
 type loan = { borrowed : Place.t; mode : Language.Mode.t; duration : Mir.loan_duration }
 
@@ -16,7 +18,7 @@ let modifies_through_captures (argument : borrowed_argument) =
   match argument.access with Listed_by_lambda | Modifying_function -> true | Passed _ -> false
 
 type view_argument = { position : int; views : view list; origin : Source.origin }
-type dropped_owner = { owner : Place.root; origin : Source.origin }
+type scope_end = { root : Place.root; origin : Source.origin }
 type escaping_root = Owned_by_method of Place.root | Other_parameter of Place.root
 
 type action =
@@ -31,7 +33,7 @@ type action =
   | Bind_views of { locals : Mir.source_local list; views : view list }
   | Store of { place : Place.t; views : view list; replaces_root : bool }
   | Return_view of view list
-  | Drop of dropped_owner list
+  | End_scopes of scope_end list
   | Bind_lent_part
   | Pass_owned_function of view list
   | Start_loan of { loan : int; loans : loan list }
@@ -563,8 +565,7 @@ let compute_rvalue_held builder (value : Mir.rvalue) : held =
         (Borrow_of { root = Environment; steps = [] }
         :: List.filter_map
              (fun (capture : Mir.capture) ->
-               if capture.is_modified then None
-               else Some (Borrow_of { root = Local capture.local; steps = [] }))
+               if capture.is_modified then None else Some (Capture_of capture.local))
              captures)
 
 let emit_bound_value builder (local : Mir.local) (source_local : Mir.source_local)
@@ -698,18 +699,18 @@ let emit_statement builder (statement : Mir.Graph.statement) =
               if List.mem bound.part locals && not (List.mem bound.binding locals) then
                 emit builder Bind_lent_part bound.origin)
             builder.lent_part_bindings;
-          let dropped =
+          let ended =
             List.filter_map
               (fun local ->
                 let info = lookup_local_info builder local in
                 match info.kind with
-                | Temporary -> Some { owner = Place.Temporary local; origin = info.origin }
-                | Source { local = core; mode = Own; _ } ->
-                    Some { owner = Place.Local core; origin = info.origin }
-                | Source _ | Lent _ -> None)
+                | Temporary -> Some { root = Place.Temporary local; origin = info.origin }
+                | Source { local = core; _ } ->
+                    Some { root = Place.Local core; origin = info.origin }
+                | Lent _ -> None)
               locals
           in
-          if dropped <> [] then emit builder (Drop dropped) origin;
+          if ended <> [] then emit builder (End_scopes ended) origin;
           builder.lent_part_bindings <-
             List.filter
               (fun (bound : lent_part_binding) ->

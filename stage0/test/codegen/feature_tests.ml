@@ -27,6 +27,9 @@ let () =
 let () =
   Codegen_support.test "a list inserts and removes an element of zero size" (fun () ->
       Codegen_support.expect_output Fixtures.Feature.zero_size_elements_inserted_and_removed
+        "test 0 passed\ntest 1 passed\n");
+  Codegen_support.test "a lambda captures, and a range views, values of zero size" (fun () ->
+      Codegen_support.expect_output Fixtures.Feature.zero_size_values_captured_and_viewed
         "test 0 passed\ntest 1 passed\n")
 
 let () =

@@ -142,6 +142,16 @@ let describe : Ownership.t -> Nodes.description = function
                   would dangle."
                  (show_holder holder));
           ])
+  | Captured_view_out_of_scope { at = origin; variable; holder } ->
+      make View_escapes (Build.at origin)
+        (code_of (show_root variable)
+        @ [
+            Text
+              (Printf.sprintf
+                 " goes out of scope while %s may still store a lambda that captures it. A lambda \
+                  captures a variable by view, so the lambda would dangle."
+                 (show_holder holder));
+          ])
   | Lent_part_bound { at = origin } ->
       make Lent_part_escapes (Build.at origin)
         [

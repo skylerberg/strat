@@ -513,7 +513,16 @@ let () =
   expect_accepted "an owned local that a lambda captures can be moved once the lambda is dead"
     (keep ^ Fixtures.Ownership.captured_local_moved_after_the_call);
   expect_accepted "a capturing lambda can be passed to a call and stored in a local record"
-    Fixtures.Ownership.capturing_lambda_passed_and_stored_in_a_local
+    Fixtures.Ownership.capturing_lambda_passed_and_stored_in_a_local;
+  expect_rejected "a lambda that captures a loop variable cannot outlive the iteration"
+    ~says:"`name` goes out of scope"
+    Fixtures.Ownership.lambda_capturing_a_loop_variable_stored_outside_the_loop
+    "ownership.view_escapes";
+  expect_rejected "a lambda that captures a range bound in a block cannot outlive the block"
+    ~says:"`part` goes out of scope"
+    Fixtures.Ownership.lambda_capturing_a_range_stored_outside_its_block "ownership.view_escapes";
+  expect_accepted "lambdas that capture a view can be stored while the view is in scope"
+    Fixtures.Ownership.lambdas_capturing_a_variable_stored_in_its_scope
 
 let () =
   Harness.test
