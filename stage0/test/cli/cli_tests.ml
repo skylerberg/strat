@@ -1740,8 +1740,8 @@ let () =
       in
       expect_read lines ~reader:"demo.four" ~parts:[ "checked body" ] ~reads:"interface"
         ~of_:"demo.double";
-      expect_read lines ~reader:"demo.four" ~parts:[ "proof" ] ~reads:"MIR of the contract"
-        ~of_:"demo.double");
+      expect_read lines ~reader:"demo.four" ~parts:[ "proof obligations" ]
+        ~reads:"MIR of the contract" ~of_:"demo.double");
   test "dependencies list the parts of other definitions that a definition reads" (fun () ->
       let lines =
         list_reads "dependencies" (make_package [ ("main.truss", Fixtures.Cli.doubling) ]) "four"
@@ -1813,7 +1813,8 @@ let () =
       in
       if not (List.exists writes_the_file (String.split_on_char '\n' output)) then
         fail "no row counts the statement that writes the file, run once: %s" output);
-  test "a second release build of an unchanged package computes no body, proof, or code" (fun () ->
+  test "a second release build of an unchanged package computes no body, proof obligations, or code"
+    (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.main_returning_success) ] in
       Unix.putenv "TRUSS_DATABASE_COUNTS" "1";
       let first_status, first = run_truss [ "build"; "-C"; root ] in
@@ -1829,7 +1830,7 @@ let () =
           match find_counts second kind with
           | None | Some ("0" :: _) -> ()
           | Some _ -> fail "the second build computed parts of kind %s: %s" kind second)
-        [ "parsed file"; "checked body"; "proof"; "lowered code" ])
+        [ "parsed file"; "checked body"; "proof obligations"; "lowered code" ])
 
 let list_holes root =
   list_objects (Cli.Json.lookup_field "holes" (run_json [ "holes"; "-C"; root ]))
