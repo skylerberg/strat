@@ -109,6 +109,8 @@ type flow = {
   receivers : Lowered.local list;
 }
 
+let pointee_work_limit = 4_000_000
+
 let find_pointees flows ~candidates =
   let flows =
     Array.of_list
@@ -139,38 +141,44 @@ let find_pointees flows ~candidates =
   let pointees = Hashtbl.create 64 in
   let read local = Option.value (Hashtbl.find_opt pointees local) ~default:Locals.empty in
   let additions = Queue.create () in
+  let work = ref 0 in
   let add_pointees target added =
+    work := !work + Locals.cardinal added;
+    if !work > pointee_work_limit then raise_notrace Exit;
     let added = Locals.diff (Locals.remove target added) (read target) in
     if not (Locals.is_empty added) then begin
       Hashtbl.replace pointees target (Locals.union (read target) added);
       Queue.add (target, added) additions
     end
   in
-  Array.iter
-    (fun flow -> Locals.iter (fun target -> add_pointees target flow.reached) flow.targets)
-    flows;
-  while not (Queue.is_empty additions) do
-    let local, added = Queue.pop additions in
-    List.iter
-      (fun index ->
-        let flow = flows.(index) in
-        let reached = Locals.diff added flow.reached in
-        if not (Locals.is_empty reached) then begin
-          flow.reached <- Locals.union flow.reached reached;
-          Locals.iter (fun target -> add_pointees target reached) flow.targets
-        end)
-      (read_by local);
-    List.iter
-      (fun index ->
-        let flow = flows.(index) in
-        let targets = Locals.diff added flow.targets in
-        if not (Locals.is_empty targets) then begin
-          flow.targets <- Locals.union flow.targets targets;
-          Locals.iter (fun target -> add_pointees target flow.reached) targets
-        end)
-      (received_by local)
-  done;
-  read
+  match
+    Array.iter
+      (fun flow -> Locals.iter (fun target -> add_pointees target flow.reached) flow.targets)
+      flows;
+    while not (Queue.is_empty additions) do
+      let local, added = Queue.pop additions in
+      List.iter
+        (fun index ->
+          let flow = flows.(index) in
+          let reached = Locals.diff added flow.reached in
+          if not (Locals.is_empty reached) then begin
+            flow.reached <- Locals.union flow.reached reached;
+            Locals.iter (fun target -> add_pointees target reached) flow.targets
+          end)
+        (read_by local);
+      List.iter
+        (fun index ->
+          let flow = flows.(index) in
+          let targets = Locals.diff added flow.targets in
+          if not (Locals.is_empty targets) then begin
+            flow.targets <- Locals.union flow.targets targets;
+            Locals.iter (fun target -> add_pointees target flow.reached) targets
+          end)
+        (received_by local)
+    done
+  with
+  | () -> Some read
+  | exception Exit -> None
 
 let list_intervals ~blocks ~candidates =
   let flows = ref [] in
@@ -189,7 +197,18 @@ let list_intervals ~blocks ~candidates =
         (block, steps, terminator))
       blocks
   in
-  let pointees = find_pointees !flows ~candidates in
+  let pointees, candidates =
+    match find_pointees !flows ~candidates with
+    | Some pointees -> (pointees, candidates)
+    | None ->
+        let addressed =
+          List.fold_left
+            (fun addressed (flow_addressed, _, _) ->
+              Locals.union addressed (Locals.of_list flow_addressed))
+            Locals.empty !flows
+        in
+        ((fun _ -> Locals.empty), Locals.diff candidates addressed)
+  in
   let list_used step =
     List.fold_left
       (fun used local ->
