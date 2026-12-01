@@ -211,6 +211,7 @@ type parameter_info = { name : string; mode : Language.Mode.t; type_ : ty; has_d
 
 val list_capture_free_parameters : parameter_info list -> string list
 val mentions_specification_only_type : parameter_info list -> result -> bool
+val never_allocates : function_type -> bool
 
 type signature = {
   generics : generic list;
