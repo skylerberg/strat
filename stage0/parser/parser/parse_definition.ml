@@ -42,56 +42,47 @@ let parse_definition_name cursor =
       Syntax.Member_name (head, Atoms.lower_name cursor Method_name_after_dot)
   | _ -> Plain_name (Atoms.lower_name cursor Name)
 
-type written_parameter = Receiver of Syntax.receiver | Parameter of Syntax.parameter
-
-let parse_written_parameter cursor =
+let parse_parameter cursor : Syntax.parameter =
   let start = Cursor.index cursor in
-  match (Cursor.peek_kind cursor, Cursor.peek_ahead cursor 1) with
-  | Keyword Self_value, _ | Keyword (Mut | Own), Keyword Self_value ->
-      let mode = Atoms.parse_mode cursor in
-      Cursor.advance cursor;
-      Receiver { mode; id = Cursor.allocate_id_from cursor start }
-  | _ ->
-      let name = Atoms.lower_name cursor Parameter_name in
-      Cursor.expect_punctuation cursor Colon;
-      let mode = Atoms.parse_mode cursor in
-      let type_ = Parse_expression.parse_type_expression cursor in
-      let default =
-        if Cursor.accept_punctuation cursor Equal then
-          Some (Parse_expression.parse_expression cursor)
-        else None
-      in
-      Parameter
-        {
-          kind = Parameter_declaration { name; mode; type_; default };
-          id = Cursor.allocate_id_from cursor start;
-        }
+  let name = Atoms.lower_name cursor Parameter_name in
+  Cursor.expect_punctuation cursor Colon;
+  let mode = Atoms.parse_mode cursor in
+  let type_ = Parse_expression.parse_type_expression cursor in
+  let default =
+    if Cursor.accept_punctuation cursor Equal then Some (Parse_expression.parse_expression cursor)
+    else None
+  in
+  {
+    kind = Parameter_declaration { name; mode; type_; default };
+    id = Cursor.allocate_id_from cursor start;
+  }
 
-let parse_written_parameters cursor =
+let parse_parameters cursor ~misplaced_self =
   if not (Cursor.is_punctuation cursor (Open Paren)) then Cursor.fail cursor Parameters_start;
-  Cursor.parse_bracketed cursor ~parse_item:parse_written_parameter ~recover:(fun span ->
-      Parameter { kind = Parameter_error; id = Cursor.allocate_id cursor span })
-
-let reject_receiver cursor problem : written_parameter -> Syntax.parameter = function
-  | Parameter parameter -> parameter
-  | Receiver receiver ->
-      Cursor.report cursor (Cursor.read_file_span cursor receiver.id) problem;
-      { kind = Parameter_error; id = receiver.id }
-
-let parse_parameters_without_receiver cursor problem =
-  List.map (reject_receiver cursor problem) (parse_written_parameters cursor)
-
-type receiver_rule = Takes_receiver | Takes_no_receiver of Syntax_catalog.Parsing.problem
-
-let parse_receiver_and_parameters cursor = function
-  | Takes_no_receiver problem -> (None, parse_parameters_without_receiver cursor problem)
-  | Takes_receiver ->
-      let receiver, parameters =
-        match parse_written_parameters cursor with
-        | Receiver receiver :: parameters -> (Some receiver, parameters)
-        | parameters -> (None, parameters)
-      in
-      (receiver, List.map (reject_receiver cursor Self_not_first) parameters)
+  let first = Cursor.index cursor + 1 in
+  let receiver = ref None in
+  let parse_item cursor : Syntax.parameter option =
+    match (Cursor.peek_kind cursor, Cursor.peek_ahead cursor 1) with
+    | Keyword Self_value, _ | Keyword (Mut | Own), Keyword Self_value -> (
+        let start = Cursor.index cursor in
+        let mode = Atoms.parse_mode cursor in
+        Cursor.advance cursor;
+        let id = Cursor.allocate_id_from cursor start in
+        match misplaced_self with
+        | None when start = first ->
+            receiver := Some ({ mode; id } : Syntax.receiver);
+            None
+        | problem ->
+            Cursor.report cursor (Cursor.read_file_span cursor id)
+              (Option.value problem ~default:Syntax_catalog.Parsing.Self_not_first);
+            Some { kind = Parameter_error; id })
+    | _ -> Some (parse_parameter cursor)
+  in
+  let parameters =
+    Cursor.parse_bracketed cursor ~parse_item ~recover:(fun span ->
+        Some { kind = Parameter_error; id = Cursor.allocate_id cursor span })
+  in
+  (!receiver, List.filter_map Fun.id parameters)
 
 let parse_result cursor =
   if Cursor.accept_punctuation cursor Arrow then
@@ -129,20 +120,18 @@ let parse_body cursor =
       end
       else Cursor.fail cursor Body_start
 
-let parse_signature cursor ~name ~receiver_rule : Syntax.signature =
+let parse_signature cursor ~name ~misplaced_self : Syntax.signature =
   let generics = Parse_expression.parse_generics cursor in
-  let receiver, parameters = parse_receiver_and_parameters cursor receiver_rule in
+  let receiver, parameters = parse_parameters cursor ~misplaced_self in
   let result = parse_result cursor in
   let clauses = parse_clauses cursor in
   { name; generics; receiver; parameters; result; clauses }
 
 let parse_function_signature cursor ~name =
-  let receiver_rule =
-    match name with
-    | Syntax.Member_name _ -> Takes_receiver
-    | Plain_name _ -> Takes_no_receiver Self_outside_method
+  let misplaced_self : Syntax_catalog.Parsing.problem option =
+    match name with Syntax.Member_name _ -> None | Plain_name _ -> Some Self_outside_method
   in
-  parse_signature cursor ~name ~receiver_rule
+  parse_signature cursor ~name ~misplaced_self
 
 let parse_members cursor ~parse_member ~error =
   Parse_expression.expect_body_opening cursor;
@@ -171,7 +160,7 @@ let parse_trait_member cursor =
   | Keyword Law ->
       Cursor.advance cursor;
       let name = Atoms.lower_name cursor Law_name in
-      let parameters = parse_parameters_without_receiver cursor Self_outside_method in
+      let _, parameters = parse_parameters cursor ~misplaced_self:(Some Self_outside_method) in
       let rec list_premises list =
         if Cursor.accept_keyword cursor Requires then
           list_premises (Parse_expression.parse_expression cursor :: list)
@@ -200,12 +189,10 @@ let parse_capability_member cursor : Syntax.capability_member = Cursor.fail curs
 type container = In_trait | In_impl | In_capability
 
 let parse_method_kind cursor ~(container : container) ~name =
-  let receiver_rule =
-    match container with
-    | In_trait | In_impl -> Takes_receiver
-    | In_capability -> Takes_no_receiver Self_in_capability
+  let misplaced_self : Syntax_catalog.Parsing.problem option =
+    match container with In_trait | In_impl -> None | In_capability -> Some Self_in_capability
   in
-  let signature = parse_signature cursor ~name ~receiver_rule in
+  let signature = parse_signature cursor ~name ~misplaced_self in
   let kind =
     match container with
     | In_trait -> (
@@ -362,7 +349,7 @@ let test cursor =
 
 let parse_theorem cursor ~name =
   let generics = Parse_expression.parse_generics cursor in
-  let parameters = parse_parameters_without_receiver cursor Self_outside_method in
+  let _, parameters = parse_parameters cursor ~misplaced_self:(Some Self_outside_method) in
   let clauses = parse_clauses cursor in
   Syntax.Theorem { name; generics; parameters; clauses; body = Parse_expression.parse_body cursor }
 
