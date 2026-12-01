@@ -631,10 +631,10 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
   let check_binds_own subject (value : Core.operand) (pattern : Core.pattern) =
     check_operand value;
     match value with
-    | Value _ ->
+    | Value { type_; _ } when not (Types.exists Types.is_view type_) ->
         if List.exists (fun (_, _, mode) -> mode <> Language.Mode.Own) (list_bindings pattern) then
-          report "%s on a value binds a name that is not `own`" subject
-    | Place _ -> ()
+          report "%s on a value that holds no view binds a name that is not `own`" subject
+    | Value _ | Place _ -> ()
   in
   Core_walk.walk_definition
     (track_location at
