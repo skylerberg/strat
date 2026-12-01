@@ -22,7 +22,7 @@ val lex_file :
 val lex_interpolation :
   source:Source.t ->
   diagnostics:Syntax_catalog.Lexing.t Dynarray.t ->
-  (unit -> input) ->
+  (has_open_curly:bool -> input) ->
   Token.t array
 
 val starts_definition : Source.t -> int -> bool

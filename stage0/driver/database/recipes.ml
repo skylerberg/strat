@@ -1564,6 +1564,7 @@ let drain_decide (database : Tracker.t) ?on_bug ~scope solver =
   with
   | [] -> ()
   | rows ->
+      Tracker.track_progress Decide ~total:(List.length rows) @@ fun () ->
       let solver = Lazy.force solver in
       let outputs = Hashtbl.create 64 in
       let flush_batch batch =
@@ -1601,12 +1602,11 @@ let drain_decide (database : Tracker.t) ?on_bug ~scope solver =
       in
       drain_rows [] 0 0 rows
 
-let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
+let run_stale_units (database : Tracker.t) ?on_bug (stage : Kind.stage) stale =
   let rank = Kind.rank_stage stage in
-  let stale = list_stale_units database stage ~scope in
   let guard = guard_units database ?on_bug stage in
   let run_each = run_units database ?on_bug stage stale in
-  (match stage with
+  match stage with
   | Parse -> run_each run_parse
   | Declare -> run_each run_declare
   | Resolve_grant -> run_each run_grant
@@ -1753,7 +1753,12 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
   | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Check_signature | Check_body
   | List_calls | Check_ownership | Check_impl | Check_type | Check_test | Prove ->
       let recipe = find_recipe stage in
-      run_each (fun database id -> recipe.run database (read_first_definition database recipe id)));
+      run_each (fun database id -> recipe.run database (read_first_definition database recipe id))
+
+let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
+  let stale = list_stale_units database stage ~scope in
+  Tracker.track_progress stage ~total:(List.length stale) (fun () ->
+      run_stale_units database ?on_bug stage stale);
   stale <> []
 
 let drain_test_keys (database : Tracker.t) ?on_bug ~graph packages =
@@ -1818,11 +1823,17 @@ let drain_test_keys (database : Tracker.t) ?on_bug ~graph packages =
 let drain_items_live_in (database : Tracker.t) ?on_bug ~graph packages =
   let rec lower_each = function
     | [] -> ()
-    | id :: pending ->
-        let referenced = ref [] in
+    | id :: pending -> (
+        let referenced = ref None in
         run_units database ?on_bug Lower [ id ] (fun database id ->
-            referenced := List.map Ids.of_item (run_lower database id));
-        lower_each (!referenced @ pending)
+            referenced := Some (List.map Ids.of_item (run_lower database id)));
+        match !referenced with
+        | Some referenced ->
+            Tracker.resize_progress (List.length referenced);
+            lower_each (referenced @ pending)
+        | None ->
+            Tracker.resize_progress (-1);
+            lower_each pending)
   in
   let rec lower_live () =
     match
@@ -1833,7 +1844,7 @@ let drain_items_live_in (database : Tracker.t) ?on_bug ~graph packages =
     with
     | [] -> ()
     | live ->
-        lower_each live;
+        Tracker.track_progress Lower ~total:(List.length live) (fun () -> lower_each live);
         lower_live ()
   in
   lower_live ();
@@ -1846,4 +1857,5 @@ let drain_evaluated_items database ?on_bug packages =
   drain_items_live_in database ?on_bug ~graph:evaluation_graph packages
 
 let render_units (database : Tracker.t) ?on_bug profile items =
-  run_units database ?on_bug (Render profile) items (run_render profile)
+  Tracker.track_progress (Render profile) ~total:(List.length items) (fun () ->
+      run_units database ?on_bug (Render profile) items (run_render profile))

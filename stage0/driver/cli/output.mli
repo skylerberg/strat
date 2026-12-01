@@ -1,11 +1,12 @@
-type t = {
-  print_out : string -> unit;
-  print_err : string -> unit;
-  is_terminal : bool;
-  is_colored : bool;
-  columns : int option;
-  mutable json : bool;
-}
+type t
+
+val create :
+  print_out:(string -> unit) ->
+  print_err:(string -> unit) ->
+  is_terminal:bool ->
+  is_colored:bool ->
+  columns:int option ->
+  t
 
 val with_ : t -> (unit -> 'a) -> 'a
 val print : string -> unit
@@ -14,9 +15,16 @@ val printf : ('a, unit, string, unit) format4 -> 'a
 val eprint : string -> unit
 val eprint_line : string -> unit
 val eprintf : ('a, unit, string, unit) format4 -> 'a
+val show_status : string -> unit
+val show_progress : string -> completed:int -> total:int -> unit
+val clear_status : unit -> unit
 val is_terminal : unit -> bool
 val is_colored : unit -> bool
 val columns : unit -> int option
 val json : unit -> bool
 val set_json : bool -> unit
 val show_list : string list -> string
+
+module For_testing : sig
+  val cut : string -> int -> string
+end
