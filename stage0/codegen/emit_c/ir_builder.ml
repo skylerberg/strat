@@ -600,7 +600,7 @@ let assign_slots builder number (function_ : function_) ~reached ~homed ~paramet
     | Outlined { parts; holder; environment; arrives; _ } ->
         holder :: environment :: arrives :: parts
   in
-  Slots.assign ~local_type:(lookup_local_type builder)
+  Slots.assign builder.env ~local_type:(lookup_local_type builder)
     ~blocks:
       (List.map
          (fun block ->
