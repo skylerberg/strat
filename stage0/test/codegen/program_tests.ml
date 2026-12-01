@@ -36,41 +36,31 @@ let () =
 let () =
   Codegen_support.test
     "a test's standard output and standard error come back whole in its own record" (fun () ->
-      let database, backend = Codegen_support.load Fixtures.Program.tests_writing_to_the_console in
-      let tests = Codegen_support.list_tests database in
-      match Backend.run_tests backend ~time_limit_ms:2000 tests with
-      | Error failure -> Codegen_support.fail "%s" (Codegen_support.describe_failure failure)
-      | Ok records -> (
-          let results_by_name =
-            List.map2
-              (fun (test : Path.t) (record : Backend.Test_report.record) ->
-                match test with
-                | Test { name; _ } -> (name, (record.outcome, record.output))
-                | _ -> failwith "list_tests gave a path that is not a test")
-              tests records
-          in
-          let expected_long_output =
-            String.concat "" (List.init 10000 (Printf.sprintf "line %d\n"))
-          in
-          match
-            List.map
-              (fun name -> List.assoc_opt name results_by_name)
-              [
-                "writes to standard output and standard error";
-                "writes more than a pipe's capacity";
-                "writes nothing";
-              ]
-          with
-          | [
-           Some (Passed, Some both_streams); Some (Passed, Some long_output); Some (Passed, None);
-          ] ->
-              Codegen_support.expect_string ~expected:"to standard output\nto standard error\n"
-                both_streams;
-              if long_output <> expected_long_output then
-                Codegen_support.fail "%d of %d bytes of the long output came back"
-                  (String.length long_output)
-                  (String.length expected_long_output)
-          | _ -> Codegen_support.fail "%s" (Codegen_support.render_records records)))
+      let named_records =
+        Codegen_support.run_named_tests Fixtures.Program.tests_writing_to_the_console
+      in
+      let expected_long_output = String.concat "" (List.init 10000 (Printf.sprintf "line %d\n")) in
+      match
+        List.map
+          (fun name -> List.assoc_opt name named_records)
+          [
+            "writes to standard output and standard error";
+            "writes more than a pipe's capacity";
+            "writes nothing";
+          ]
+      with
+      | [
+       Some { outcome = Passed; output = Some both_streams; _ };
+       Some { outcome = Passed; output = Some long_output; _ };
+       Some { outcome = Passed; output = None; _ };
+      ] ->
+          Codegen_support.expect_string ~expected:"to standard output\nto standard error\n"
+            both_streams;
+          if long_output <> expected_long_output then
+            Codegen_support.fail "%d of %d bytes of the long output came back"
+              (String.length long_output)
+              (String.length expected_long_output)
+      | _ -> Codegen_support.fail "%s" (Codegen_support.render_named_records named_records))
 
 let with_standard_input text work =
   let read_end, write_end = Unix.pipe ~cloexec:true () in
@@ -103,25 +93,15 @@ let () =
   Codegen_support.test
     "a build checks each primitive operation that could fail, and evaluates no requires clause"
     (fun () ->
-      let output = Codegen_support.run_source Fixtures.Program.pick_and_primitive_operations in
-      List.iter
-        (fun text ->
-          if not (String.includes ~affix:text output) then
-            Codegen_support.fail "%S is not in the output:\n%s" text output)
+      Codegen_support.expect_outcomes Fixtures.Program.pick_and_primitive_operations
         [
-          "test 0 passed\n";
-          "test 1 panicked\n";
-          "division by zero\n";
-          "test 2 passed\n";
-          "test 3 panicked\n";
-          "index out of bounds\n  at example/main.truss:19:11\n";
-          "test 4 panicked\n";
-          "arithmetic overflow\n";
-          "test 5 panicked\n";
-          "shift amount out of range\n";
-          "test 6 panicked\n";
-          "range out of bounds\n";
-          "test 7 panicked\n";
+          ("overflow", Panicked, Some "arithmetic overflow");
+          ("division", Panicked, Some "division by zero");
+          ("index", Panicked, Some "index out of bounds\n  at example/main.truss:19:11");
+          ("shift", Panicked, Some "shift amount out of range");
+          ("range", Panicked, Some "range out of bounds");
+          ("a clause that would fail if it ran", Passed, None);
+          ("fine", Passed, None);
         ])
 
 let () =

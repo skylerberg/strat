@@ -1,6 +1,3 @@
-let list_mains snapshot packages =
-  List.filter_map (Database.find_main (Workspace.open_database snapshot)) packages
-
 let require_main database packages =
   let package = Command_packages.require_one packages in
   match Database.find_main database package with

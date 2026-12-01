@@ -853,10 +853,12 @@ Without `invariant power >= 1`, `while power <= limit` fails with
   Default per-test time limit is 10 seconds (configurable under `[test]`).
 - **`todo`** acts as a typed hole (expression, body, or type definition) that
   passes `truss check` so you can build top-down or debug a proof temporarily.
-  `truss holes` lists all holes, their types, bindings in scope, and blocked
-  tests/`main`. Tests reaching a `todo` (or an unfinished constant) report
-  *incomplete*. `truss build` rejects any program whose `main` reaches a `todo`
-  (including inside a `proof` or `theorem`).
+  The summary of `truss check` counts the holes, and `truss check --holes`
+  lists each one: a value's type and the bindings in scope, or a proof's goal,
+  its `ensures` to prove and its `requires` to assume. Tests reaching a `todo`
+  (or an unfinished constant) report *incomplete*. `truss build` rejects any
+  program whose `main` reaches a `todo` (including inside a `proof` or
+  `theorem`).
 - **`echo expression`** prints debug output for any type with source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
@@ -2202,11 +2204,10 @@ From tightest to loosest binding:
 | Command | Effect |
 |---|---|
 | `truss new NAME` | Create package `NAME` in a new directory |
-| `truss check` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
+| `truss check [--holes]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors; count the `todo` holes (`--holes` lists each with its type or goal and the bindings in scope) |
 | `truss test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--rerun`, `--timings`) |
 | `truss run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
 | `truss build [-o PATH]` | Release build; rejects reachable `todo` or `echo` |
-| `truss holes [PATH...]` | List every `todo` with type, scope, and blocked tests/`main` |
 | `truss show PATH...` | Print signatures (`--body` includes implementations) |
 | `truss explain FILE:LINE:COL` | Describe symbol/expression type and signature at position |
 | `truss dependents NAME` / `dependencies NAME` | Query reverse / forward definition dependencies |

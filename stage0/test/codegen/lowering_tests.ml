@@ -75,12 +75,13 @@ let () =
   Codegen_support.test
     "a test that reaches a constant whose evaluation reaches a todo is incomplete, and the others \
      run" (fun () ->
-      Codegen_support.expect_output Fixtures.Lowering.tests_reading_an_unfinished_constant
-        "test 0 passed\n\
-         test 1 incomplete\n\
-         message 76\n\
-         Evaluating `example.table` stopped: todo reached\n\
-        \  at example/main.truss:2:3\n");
+      Codegen_support.expect_outcomes Fixtures.Lowering.tests_reading_an_unfinished_constant
+        [
+          ( "reads an unfinished constant",
+            Incomplete,
+            Some "Evaluating `example.table` stopped: todo reached\n  at example/main.truss:2:3" );
+          ("reads a finished constant", Passed, None);
+        ]);
   Codegen_support.test "a constant drawn from the seed is computed when the program starts"
     (fun () ->
       Unix.putenv "TRUSS_SEED" "1,2,3";

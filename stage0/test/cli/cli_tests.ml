@@ -356,7 +356,8 @@ let gather ?(proofs = false) (snapshot, packages) =
 let select (snapshot, packages) =
   Cli.Test_command.select snapshot (Workspace.open_database snapshot) packages
 
-let list_mains (snapshot, packages) = Cli.Program_command.list_mains snapshot packages
+let list_mains (snapshot, packages) =
+  List.filter_map (Database.find_main (Workspace.open_database snapshot)) packages
 
 let () =
   test "the package is found from a directory below its manifest" (fun () ->
@@ -1972,7 +1973,10 @@ let () =
         [ "parsed file"; "checked body"; "proof"; "lowered code" ])
 
 let list_holes root =
-  list_objects (Cli.Json.lookup_field "holes" (run_json [ "holes"; "-C"; root ]))
+  list_objects (Cli.Json.lookup_field "holes" (run_json [ "check"; "--holes"; "-C"; root ]))
+
+let list_goal field hole =
+  list_strings (Cli.Json.lookup_field field (Cli.Json.lookup_field "goal" hole))
 
 let () =
   test "a hole has the type it must have and the names in scope with theirs" (fun () ->
@@ -1985,48 +1989,6 @@ let () =
                (fun binding ->
                  read_string_field "name" binding ^ ": " ^ read_string_field "type" binding)
                (list_objects (Cli.Json.lookup_field "in_scope" hole)))
-      | found -> fail "found %d holes" (List.length found));
-  test "a hole blocks the tests that can reach it, and only those" (fun () ->
-      match list_holes (make_package [ ("main.truss", Fixtures.Cli.unfinished) ]) with
-      | [ hole ] ->
-          expect_strings ~expected:[ "test demo \"renders\"" ]
-            (list_strings (Cli.Json.lookup_field "blocks" hole))
-      | found -> fail "found %d holes" (List.length found));
-  test "a hole in a capability's method blocks the tests and main that call the method" (fun () ->
-      let list_blocks called =
-        match list_holes (make_speaker_calling called) with
-        | [ hole ] -> list_strings (Cli.Json.lookup_field "blocks" hole)
-        | found -> failwith (Printf.sprintf "found %d holes" (List.length found))
-      in
-      expect_strings ~expected:[] (list_blocks "say");
-      expect_strings ~expected:[ "main"; "test demo \"speaks\"" ] (list_blocks "shout"));
-  test "a hole in a theorem that main's proofs rely on blocks main" (fun () ->
-      match
-        list_holes
-          (make_package
-             [ ("main.truss", Fixtures.Cli.next_through_a_theorem_that_relies_on_a_hole) ])
-      with
-      | [ hole ] ->
-          expect_strings ~expected:[ "main" ] (list_strings (Cli.Json.lookup_field "blocks" hole))
-      | found -> fail "found %d holes" (List.length found));
-  test "a hole blocks a test that also reaches a type defined as todo" (fun () ->
-      match
-        list_holes
-          (make_package [ ("main.truss", Fixtures.Cli.hole_beside_a_type_defined_as_todo) ])
-      with
-      | [ session; greet ] ->
-          expect_strings
-            ~expected:[ "main"; "test demo \"greets\"" ]
-            (list_strings (Cli.Json.lookup_field "blocks" session));
-          expect_strings
-            ~expected:[ "main"; "test demo \"greets\"" ]
-            (list_strings (Cli.Json.lookup_field "blocks" greet))
-      | found -> fail "found %d holes" (List.length found));
-  test "a hole blocks the tests that can reach it while other code has errors" (fun () ->
-      match list_holes (make_package [ ("main.truss", Fixtures.Cli.hole_beside_an_error) ]) with
-      | [ hole ] ->
-          expect_strings ~expected:[ "test demo \"greets\"" ]
-            (list_strings (Cli.Json.lookup_field "blocks" hole))
       | found -> fail "found %d holes" (List.length found));
   test "a hole whose type nothing fixes, such as one interpolated, is not decided yet" (fun () ->
       match
@@ -2042,12 +2004,81 @@ let () =
           if read_string_field "kind" hole <> "type" then
             fail "kind %s" (read_string_field "kind" hole)
       | found -> fail "found %d holes" (List.length found));
-  test "a type defined as todo blocks main and the tests that reach it, and only those" (fun () ->
-      match list_holes (make_package [ ("main.truss", Fixtures.Cli.unfinished_type) ]) with
-      | [ hole ] ->
+  test "a hole in JSON has its definition, position, kind, type, goal, and names in scope"
+    (fun () ->
+      let _, output =
+        run_truss
+          [
+            "check";
+            "--holes";
+            "--json";
+            "-C";
+            make_package [ ("main.truss", Fixtures.Cli.unfinished) ];
+          ]
+      in
+      let hole =
+        "{\"definition\":\"demo.render\",\"file\":\"main.truss\",\"line\":4,\"column\":3,\"kind\":\"value\",\"type\":\"String\",\"goal\":null,\"in_scope\":[{\"name\":\"count\",\"type\":\"Int64\"},{\"name\":\"header\",\"type\":\"String\"},{\"name\":\"title\",\"type\":\"String\"}]}"
+      in
+      if not (String.includes ~affix:("\"holes\":[" ^ hole ^ "]") output) then fail "%s" output);
+  test "check prints each hole after the diagnostics when asked" (fun () ->
+      let status, output =
+        run_truss
+          [
+            "check";
+            "--holes";
+            "-C";
+            make_package [ ("main.truss", Fixtures.Cli.holes_beside_an_error_and_a_warning) ];
+          ]
+      in
+      if status <> 1 then fail "status %d: %s" status output;
+      let holes =
+        "main.truss:1:6: the type demo.Session is defined as todo\n\
+         main.truss:9:3: hole of type String\n\
+        \    in scope: unused: Int64\n"
+      in
+      match
+        (String.find_first ~sub:"usage.unused_variable" output, String.find_first ~sub:holes output)
+      with
+      | Some diagnostic, Some listed when diagnostic < listed -> ()
+      | _ -> fail "%s" output);
+  test "the summary counts the holes after the errors and the warnings" (fun () ->
+      let _, output =
+        run_truss
+          [
+            "check";
+            "-C";
+            make_package [ ("main.truss", Fixtures.Cli.holes_beside_an_error_and_a_warning) ];
+          ]
+      in
+      if not (String.ends_with ~suffix:"1 error, 1 warning, and 2 holes\n" output) then
+        fail "%s" output;
+      if String.includes ~affix:"hole of type" output then fail "listed the holes: %s" output);
+  test "a hole does not fail the check" (fun () ->
+      let status, output =
+        run_truss [ "check"; "-C"; make_package [ ("main.truss", Fixtures.Cli.unfinished) ] ]
+      in
+      if status <> 0 || output <> "1 hole\n" then fail "status %d: %s" status output);
+  test "a hole in a theorem has its ensures as the goal and its requires as assumptions" (fun () ->
+      match list_holes (make_package [ ("main.truss", Fixtures.Cli.proof_holes) ]) with
+      | theorem :: _ ->
+          if read_string_field "kind" theorem <> "proof" then
+            fail "kind %s" (read_string_field "kind" theorem);
           expect_strings
-            ~expected:[ "main"; "test demo \"reaches\"" ]
-            (list_strings (Cli.Json.lookup_field "blocks" hole))
+            ~expected:[ "items.is_sorted()"; "first <= second"; "second < items.length()" ]
+            (list_goal "requires" theorem);
+          expect_strings ~expected:[ "items[first] <= items[second]" ] (list_goal "ensures" theorem)
+      | [] -> fail "found no holes");
+  test "a hole in a law proof has the law as the goal" (fun () ->
+      match list_holes (make_package [ ("main.truss", Fixtures.Cli.proof_holes) ]) with
+      | [ _; law; _ ] ->
+          expect_strings ~expected:[ "value == other" ] (list_goal "requires" law);
+          expect_strings ~expected:[ "value.limit() == other.limit()" ] (list_goal "ensures" law)
+      | found -> fail "found %d holes" (List.length found));
+  test "a hole in a proof block has the enclosing function's contract as the goal" (fun () ->
+      match list_holes (make_package [ ("main.truss", Fixtures.Cli.proof_holes) ]) with
+      | [ _; _; block ] ->
+          expect_strings ~expected:[ "n % 2 == 0" ] (list_goal "requires" block);
+          expect_strings ~expected:[ "result * 2 == n" ] (list_goal "ensures" block)
       | found -> fail "found %d holes" (List.length found));
   test "a test that reaches a type defined as todo is incomplete, and the others run" (fun () ->
       let outcomes =

@@ -3,6 +3,7 @@ val fail : ('a, unit, string, 'b) format4 -> 'a
 val expect_string : expected:String.t -> String.t -> unit
 val expect_int : expected:int -> int -> unit
 val render_records : Backend.Test_report.record list -> string
+val render_named_records : (string * Backend.Test_report.record) list -> string
 val describe_failure : Catalog.Codegen.failure -> string
 val definition : string -> Path.t
 val named : ?arguments:Ground.argument list -> string -> Ground.ty
@@ -105,6 +106,8 @@ val list_tests : Database.t -> Path.t list
 val run_example_tests : Database.t -> Backend.t -> string
 val run_source : string -> string
 val expect_output : string -> String.t -> unit
+val run_named_tests : string -> (string * Backend.Test_report.record) list
+val expect_outcomes : string -> (string * Backend.Test_report.outcome * string option) list -> unit
 val build_program : Backend.t -> main:Path.t -> (string, string) result
 val build_main : ?profile:Backend.profile -> string -> string
 val run_main : ?arguments:string list -> ?input:string -> string -> int * string * string
