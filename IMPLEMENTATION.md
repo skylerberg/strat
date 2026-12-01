@@ -894,18 +894,6 @@ develop as well as make it easier to bootstrap the compiler in parts.
   and `smt.mbqi` off and back on, since a Z3 process keeps its options
   across `(reset)`.
 
-  Last, `Logic.list_constructor_case_queries` splits the goal by the
-  constructors of the constant whose datatype has the most, among the
-  constants of the goal and then of its facts, and Z3 is asked once for
-  each constructor. A law's goal can name only the results of calls on
-  its values, such as the two `Ordering`s of `Ordered.antisymmetric`, and
-  the values themselves only in the facts that define those results. The cases are exhaustive, so
-  the goal holds where every case does. A law of a derived `Ordered` on a
-  type with many variants, such as stage1's `path.ItemPath`, multiplies
-  the variants of its three values, and a case split by one of them brings
-  each query under the step limit. The split runs only after every other
-  attempt ran out of steps, so it costs nothing where those prove the goal.
-
 ### Documents
 
 Each document has one job, and a fact is stated in one of them:

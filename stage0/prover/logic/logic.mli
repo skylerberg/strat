@@ -185,6 +185,5 @@ val declare_derived :
   query
 
 val list_conjunct_queries : query -> query list
-val list_constructor_case_queries : query -> query list
 val show_term : term -> string
 val show_query : query -> string

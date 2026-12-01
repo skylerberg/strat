@@ -1135,41 +1135,6 @@ let list_conjunct_queries query =
           prune ~find_signature:(fun _ -> None) ~list_axioms:(fun _ -> []) { query with goal })
         goals
 
-let list_constructor_case_queries query =
-  let find_sort name =
-    List.find_map
-      (function Constant (symbol, sort) when symbol = name -> Some sort | _ -> None)
-      query.declarations
-  in
-  let find_constructors sort =
-    List.find_map
-      (function
-        | Datatype (ty, constructors) when sort = Type_sort ty -> Some constructors | _ -> None)
-      query.declarations
-  in
-  let find_cases name =
-    match Option.bind (find_sort name) find_constructors with
-    | Some (_ :: _ :: _ as constructors) -> Some (name, constructors)
-    | _ -> None
-  in
-  let has_more_cases (_, constructors) (_, most) = List.length constructors > List.length most in
-  let widest =
-    List.fold_left
-      (fun widest cases ->
-        match widest with
-        | Some most when not (has_more_cases cases most) -> widest
-        | _ -> Some cases)
-      None
-      (List.filter_map find_cases (List.concat_map list_free_constants (query.goal :: query.facts)))
-  in
-  match widest with
-  | None -> []
-  | Some (name, constructors) ->
-      List.map
-        (fun (constructor, _) ->
-          { query with goal = Operation (Implies, [ Is (constructor, Symbol name); query.goal ]) })
-        constructors
-
 let rec render_sort_name numbering sort =
   render_smt_sort sort ~render_named:(fun sort ->
       match Sort_table.find_opt numbering.sort_names sort with
