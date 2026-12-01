@@ -102,16 +102,16 @@ and render_address (emission : Emission.t) fc (place : Lowered.place) ~writable 
             render_cast (C_types.render_type emission.types pointer) address
         | _ -> Text "(" ++ address ++ Text ")"
       in
-      Some (text, pointer)
-  | None -> C_runtime.raise_bug "the address of a place of zero size"
+      (text, pointer)
+  | None -> render_constant emission Storage.empty_buffer
 
 and render_operand (emission : Emission.t) fc : Lowered.operand -> (C_text.t * Lowered.ty) option =
   function
   | Move { root = Static { item; _ }; _ } | Moved_address { root = Static { item; _ }; _ } ->
       C_runtime.raise_bug "a move out of %s, which is static data" (Lowered.Item.to_string item)
   | Copy place | Move place -> render_place emission fc place
-  | Address { place; writable } -> render_address emission fc place ~writable
-  | Moved_address place -> render_address emission fc place ~writable:true
+  | Address { place; writable } -> Some (render_address emission fc place ~writable)
+  | Moved_address place -> Some (render_address emission fc place ~writable:true)
   | Constant constant -> Some (render_constant emission constant)
 
 and render_operand_exn (emission : Emission.t) fc operand =

@@ -1,4 +1,4 @@
-type view = Borrow_of of Place.t | Copy_of_view_in of Place.t
+type view = Borrow_of of Place.t | Copy_of_view_in of Place.t | Capture_of of Mir.source_local
 
 val extract_viewed_place : view -> Place.t
 
@@ -15,7 +15,7 @@ type borrowed_argument = {
 val modifies_through_captures : borrowed_argument -> bool
 
 type view_argument = { position : int; views : view list; origin : Source.origin }
-type dropped_owner = { owner : Place.root; origin : Source.origin }
+type scope_end = { root : Place.root; origin : Source.origin }
 
 type action =
   | Read of Place.t
@@ -29,7 +29,7 @@ type action =
   | Bind_views of { locals : Mir.source_local list; views : view list }
   | Store of { place : Place.t; views : view list; replaces_root : bool }
   | Return_view of view list
-  | Drop of dropped_owner list
+  | End_scopes of scope_end list
   | Bind_lent_part
   | Pass_owned_function of view list
   | Start_loan of { loan : int; loans : loan list }

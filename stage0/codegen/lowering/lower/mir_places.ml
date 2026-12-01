@@ -92,7 +92,7 @@ let fail_out_of_bounds state ~origin condition message =
 
 type sequence =
   | Buffer of { buffer : Lowered.place; element : Ground.ty }
-  | Inline_array of { array : Lowered.place; element : Ground.ty; count : Z.t; is_empty : bool }
+  | Inline_array of { array : Lowered.place; element : Ground.ty; count : Z.t }
 
 let ground_sequence state (sequence : Types.ty) =
   let ty = Lowering.ground state sequence in
@@ -100,15 +100,9 @@ let ground_sequence state (sequence : Types.ty) =
 
 let find_sequence state (place : Lowered.place) (sequence : Types.ty) =
   match ground_sequence state sequence with
-  | Named { path; arguments = [ Type element; Value count ] } as ty
+  | Named { path; arguments = [ Type element; Value count ] }
     when Well_known.find_builtin_type path = Some Array ->
-      Inline_array
-        {
-          array = place;
-          element;
-          count;
-          is_empty = Memory_layout.has_zero_size state.context.env ty;
-        }
+      Inline_array { array = place; element; count }
   | ty ->
       let field, _, element = Targets.read_list_parts state.context.monomorphic ty in
       Buffer { buffer = Lowered.project place (Field field); element }
@@ -120,26 +114,19 @@ let lower_element state place index ~sequence ~origin =
         (Test (Greater_equal, index, Copy (Storage.project_length buffer)))
         "index out of bounds";
       Storage.index_element buffer index
-  | Inline_array { array; count; is_empty; _ } ->
+  | Inline_array { array; count; _ } ->
       fail_out_of_bounds state ~origin
         (Test (Greater_equal, index, Lowered.make_uint64_constant (Z.to_int count)))
         "index out of bounds";
-      if is_empty then array else Lowered.project array (Index index)
+      Lowered.project array (Index index)
 
 let lower_range state place start stop ~sequence ~origin =
-  let first_element, length, element =
+  let first, length, element =
     match find_sequence state place sequence with
     | Buffer { buffer; element } ->
-        ( (if Memory_layout.has_zero_size state.context.env element then
-             Lowered.Constant Storage.empty_buffer
-           else Address { place = Storage.index_element buffer start; writable = false }),
-          Lowered.Copy (Storage.project_length buffer),
-          element )
-    | Inline_array { array; element; count; is_empty } ->
-        ( (if is_empty then Lowered.Constant Storage.empty_buffer
-           else Address { place = Lowered.project array (Index start); writable = false }),
-          Lowered.make_uint64_constant (Z.to_int count),
-          element )
+        (Storage.index_element buffer start, Lowered.Copy (Storage.project_length buffer), element)
+    | Inline_array { array; element; count } ->
+        (Lowered.project array (Index start), Lowered.make_uint64_constant (Z.to_int count), element)
   in
   Option.iter
     (fun stop ->
@@ -155,7 +142,9 @@ let lower_range state place start stop ~sequence ~origin =
     | Named _ | Function _ | Never ->
         Named { path = Well_known.make_path List; arguments = [ Type element ] }
   in
-  Targets.lower_borrowed_sequence state range_type ~buffer:first_element ~length:(Copy count)
+  Targets.lower_borrowed_sequence state range_type
+    ~buffer:(Address { place = first; writable = false })
+    ~length:(Copy count)
 
 let rec lower_place state (written : Mir.place) : Lowered.place =
   let root =
