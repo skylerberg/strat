@@ -887,6 +887,9 @@ let () =
         "types.private_in_public");
   Harness.test "a call to a function whose parameter type is unknown reports nothing" (fun () ->
       expect_one_diagnostic Fixtures.Infer.call_of_a_function_with_a_misspelled_parameter_type
+        "resolve.unknown_name");
+  Harness.test "a call to a method whose parameter type is unknown reports nothing" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.call_of_a_method_with_a_misspelled_parameter_type
         "resolve.unknown_name")
 
 let () =
