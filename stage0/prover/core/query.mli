@@ -49,6 +49,7 @@ val make_obligation :
   Logic.term ->
   Obligation.t
 
+val note_run : t -> Logic.symbol -> Catalog.Codegen.evaluated -> Obligation.run -> unit
 val add_obligation : t -> Obligation.t -> unit
 val note_withheld : t -> Logic.symbol -> Path.t -> unit
 val list_obligations : t -> Obligation.t list

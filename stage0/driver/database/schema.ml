@@ -74,7 +74,9 @@ let tables =
       "definition INTEGER PRIMARY KEY, package TEXT NOT NULL, module INTEGER NOT NULL, position \
        INTEGER NOT NULL, trait INTEGER NOT NULL, type INTEGER NOT NULL, entry BLOB NOT NULL"
       [
-        ("impl_trait", "package, trait"); ("impl_type", "package, type"); ("impl_module", "module");
+        ("impl_trait", "package, trait");
+        ("impl_type", "package, type, trait");
+        ("impl_module", "module");
       ];
     keyed_by_id "law_proof"
       "definition INTEGER PRIMARY KEY, package TEXT NOT NULL, module INTEGER NOT NULL, trait \
@@ -94,7 +96,7 @@ let tables =
      ^ ", generics BLOB, copyable BLOB, plain BLOB, view BLOB, holds_function BLOB, contains BLOB")
       [];
     keyed_by_id "constant_value" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value BLOB") [];
-    fact_of_definition "contract" (state ^ ", mir BLOB, form BLOB");
+    fact_of_definition "contract" (state ^ ", mir BLOB, checked BLOB");
     fact_of_definition ~has_index_without_value:true "body"
       (state ^ ", mir BLOB, form BLOB, tables BLOB, places_without_keyword BLOB, mode_keywords BLOB");
     keyed_by_id "call_node"
@@ -110,7 +112,7 @@ let tables =
     keyed_by_id "aborts_outside_group" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value INTEGER") [];
     keyed_by_id "may_abort" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value INTEGER") [];
     fact_of_definition "ownership" (state ^ ", must_be_disjoint BLOB");
-    fact_of_definition ~has_index_without_value:true "proof" (state ^ ", value BLOB");
+    fact_of_definition ~has_index_without_value:true "proof" state;
     keyed_by_columns "hole"
       "definition INTEGER NOT NULL, position INTEGER NOT NULL, home INTEGER NOT NULL, location \
        BLOB NOT NULL, PRIMARY KEY (definition, position)"

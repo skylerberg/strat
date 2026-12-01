@@ -16,6 +16,7 @@ val walk_expression_children : visit -> Core.expression -> unit
 val walk_statement_children : visit -> Core.statement -> unit
 val walk_pattern_children : visit -> Core.pattern -> unit
 val walk_expression : visit -> Core.expression -> unit
+val walk_block : visit -> Core.block -> unit
 val walk_definition : visit -> Core.definition -> unit
 val binds_variable : Core.pattern -> bool
 val is_functional : Core.block -> bool

@@ -12,6 +12,7 @@ type invariant_moment =
   | When_passed of call
   | Lambda_result
   | Lambda_mut_parameter
+  | Lambda_modified_capture
   | Returned_value
   | Mut_parameter_at_return of string
   | Self_at_return
