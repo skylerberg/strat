@@ -551,19 +551,6 @@ let call_concatenation_divergence writer ~first_head ~second_head ~first_tail ~s
 let call_identical writer first second =
   call writer (local writer "identical") [ argument first; argument second ]
 
-let assert_encoding writer subject encodings =
-  statement writer
-    (Assert
-       {
-         value =
-           call_identical writer
-             (encode writer (build_subject writer subject))
-             (call writer
-                (member writer (build_discriminant_encoding writer subject) "concatenate")
-                [ argument (build_concatenation writer encodings) ]);
-         by = None;
-       })
-
 let assert_value writer value = statement writer (Assert { value; by = None })
 
 let build_agreement_proof writer shape =
@@ -585,31 +572,18 @@ let build_agreement_proof writer shape =
         let first_values = list_bound_values writer ~prefix:first_prefix count
         and second_values = list_bound_values writer ~prefix:second_prefix count in
         let field_facts =
-          List.concat
-            (List.map2
-               (fun first_value second_value ->
-                 [
-                   assert_value writer
-                     (binary writer (Comparison Equal) (first_value ()) (second_value ()));
-                   assert_value writer
-                     (call_identical writer
-                        (encode writer (first_value ()))
-                        (encode writer (second_value ())));
-                 ])
-               first_values second_values)
+          List.map2
+            (fun first_value second_value ->
+              assert_value writer
+                (binary writer (Comparison Equal) (first_value ()) (second_value ())))
+            first_values second_values
         in
         arm writer
           [ variant_pattern writer ~prefix:first_prefix variant ]
           (match_on writer (local writer "second")
              (block_arm writer
                 [ variant_pattern writer ~prefix:second_prefix variant ]
-                (block writer
-                   (field_facts
-                   @ [
-                       assert_encoding writer first (list_encodings writer first_values);
-                       assert_encoding writer second (list_encodings writer second_values);
-                       conclusion ();
-                     ]))
+                (block writer (field_facts @ [ conclusion () ]))
              :: list_other_variant_arms ()))
       in
       let fieldless_arms = if List.exists is_fieldless variants then [ otherwise () ] else [] in
@@ -643,12 +617,6 @@ let state_encoding_law writer law ~first_value ~second_value =
         (call_identical writer (first_encoding ()) (second_encoding ()))
         (call_encodings_diverge writer (first_encoding ()) (second_encoding ()))
 
-let assert_encoding_law_of_pairs writer law first_values second_values =
-  List.map2
-    (fun first_value second_value ->
-      assert_value writer (state_encoding_law writer law ~first_value ~second_value))
-    first_values second_values
-
 let assert_equal_by_fields writer first_values second_values =
   let fields_equal =
     match
@@ -680,10 +648,9 @@ let build_encoding_law_proof writer law shape =
   | Record { fields; _ } ->
       let first_values = list_field_values writer first fields
       and second_values = list_field_values writer second fields in
-      assert_encoding_law_of_pairs writer law first_values second_values
-      @ list_divergence_hints writer
-          ~first:(list_encodings writer first_values)
-          ~second:(list_encodings writer second_values)
+      list_divergence_hints writer
+        ~first:(list_encodings writer first_values)
+        ~second:(list_encodings writer second_values)
       @ [ conclusion () ]
   | Sum variants ->
       let otherwise () =
@@ -702,8 +669,7 @@ let build_encoding_law_proof writer law shape =
           | Prefix_free -> []
         in
         let hints =
-          assert_encoding_law_of_pairs writer law first_values second_values
-          @ equal_by_fields
+          equal_by_fields
           @ list_divergence_hints writer ~first:first_encodings ~second:second_encodings
           @ [
               call_concatenation_divergence writer
@@ -711,8 +677,6 @@ let build_encoding_law_proof writer law shape =
                 ~second_head:(build_discriminant_encoding writer second)
                 ~first_tail:(build_concatenation writer first_encodings)
                 ~second_tail:(build_concatenation writer second_encodings);
-              assert_encoding writer first first_encodings;
-              assert_encoding writer second second_encodings;
               conclusion ();
             ]
         in

@@ -1288,8 +1288,10 @@ Rules: [Strings](SPECIFICATION.md#strings).
 | Adjacent literals do not join. | A missing comma in `["a" "b", "c"]` would silently merge two elements. |
 | A `String` holds well-formed UTF-8. | Prevents overlong-encoding bypasses and slicing mid-character; every reader decodes the same characters. |
 | The model of text is its bytes, and an offset counts bytes. | Byte-offset slicing is `O(1)` and matches stored bytes directly; character offsets require scanning. |
-| Bytes become text only through validation, at run time or in a proof. | `from_utf8` and `from_utf8_lossy` check bytes at run time; `from_valid_utf8` requires `utf8.is_valid` at compile time with zero runtime cost. |
+| Bytes become text only through validation, at run time or in a proof. | `from_utf8`, `from_utf8_lossy`, and `utf8_chunks` check bytes at run time; `from_valid_utf8` requires `utf8.is_valid` at compile time with zero runtime cost. |
+| `from_utf8` stops at the first malformed byte; `utf8_chunks` yields every maximal subpart of an ill-formed sequence, each after the valid text before it. | Validation needs one counterexample and allocates nothing. A tool that reports or repairs bytes, such as a compiler or `from_utf8_lossy`, needs every malformed sequence and its offset. |
 | A lossy conversion replaces each maximal subpart of an ill-formed sequence with one U+FFFD. | Matches Unicode and WHATWG decoding, so bytes (including OS file names) decode identically to browsers. |
+| Reading a file as text fails with `InvalidData` when its bytes are not UTF-8. | A silent replacement hides corrupt or binary input from the program. A program that wants replacement reads the bytes and calls `from_utf8_lossy`. |
 
 ### Tagged templates
 

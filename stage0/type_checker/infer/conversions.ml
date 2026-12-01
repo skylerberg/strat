@@ -104,14 +104,14 @@ let convert (state : State.state) (env : State.env) ?argument
   let actual_type = read_head state ~default_at:at actual in
   let wanted = read_expected_head state expected in
   let is_read = argument = Some Language.Mode.Read in
+  let is_mut = argument = Some Language.Mode.Mut in
   let refuse () =
     let is_view_of_wanted () =
       match Types.find_viewed actual_type with
       | Some viewed -> State.unify ~modulo_views:true state viewed wanted
       | None -> false
     in
-    if argument = Some Language.Mode.Mut && is_view_of_wanted () then
-      State.report state (View_passed_mut { at })
+    if is_mut && is_view_of_wanted () then State.report state (View_passed_mut { at })
     else
       Failures.report_mismatch
         ~holds_view:
@@ -138,8 +138,9 @@ let convert (state : State.state) (env : State.env) ?argument
     (not (Types.equal view normalized_actual)) && Types.equal (State.normalize state wanted) view
   in
   match Types.find_viewed wanted with
-  | None when is_wrapper_view () -> record_conversions [ (Tables.To_view, expected) ]
-  | Some viewed when is_known actual_type && not (Types.is_view actual_type) -> (
+  | None when (not is_mut) && is_wrapper_view () ->
+      record_conversions [ (Tables.To_view, expected) ]
+  | Some viewed when (not is_mut) && is_known actual_type && not (Types.is_view actual_type) -> (
       match find_list_of_array ~wanted_list:viewed with
       | Some list ->
           if State.unify ~modulo_views:true state viewed list then

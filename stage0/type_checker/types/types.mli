@@ -275,6 +275,7 @@ type type_interface = {
 val instantiate_fields : type_interface -> argument list -> field list option
 val instantiate_variants : type_interface -> argument list -> variant list option
 val list_field_types : type_interface -> ty list
+val list_instance_field_types : type_interface -> argument list -> ty list
 
 type associated_type = { associated_name : string; associated_bounds : trait_reference list }
 
