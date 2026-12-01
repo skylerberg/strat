@@ -2223,6 +2223,10 @@ let () =
         Fixtures.Ownership.capture_modifying_function_called_in_a_parallel_for "ownership.data_race");
   Harness.test "a function that may modify its captures is called and passed on in sequence"
     (fun () -> expect_fine Fixtures.Ownership.capture_modifying_function_used_in_sequence);
+  Harness.test "a method's modifies clause covers what its lambdas modify" (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.lambda_modifying_a_part_of_self_its_method_does_not_list
+        "ownership.undeclared_change");
   Harness.test "a lambda reinitializes a variable that it modifies before it returns" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.lambda_moving_out_of_a_variable_it_modifies
         "ownership.not_reinitialized";

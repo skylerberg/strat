@@ -246,6 +246,10 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
   let note_arguments origin (call : Tree.call) =
     List.iteri
       (fun position (argument : Tree.argument) ->
+        (match argument.function_ with
+        | Some (Lambda_expression { modified_captures; _ }) ->
+            List.iter (note origin) modified_captures
+        | Some (Function_reference _) | None -> ());
         match argument with
         | { mode = Language.Mode.Mut; value = Borrow { place; _ } | Use { place; _ }; _ } ->
             note_passed origin call.callee position place

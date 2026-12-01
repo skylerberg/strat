@@ -5210,6 +5210,10 @@ let () =
   Harness.test "a variable that a lambda modifies is unknown after the call" (fun () ->
       expect_not_proven Fixtures.Prover.variable_a_lambda_modifies_is_unknown_after_the_call
         "prover.ensures");
+  Harness.test "a variable that a lambda modifies in a loop is unknown after the loop" (fun () ->
+      expect_not_proven
+        Fixtures.Prover.variable_a_lambda_modifies_in_a_loop_is_unknown_after_the_loop
+        "prover.ensures");
   Harness.test "a variable that a lambda does not list keeps its value across the call" (fun () ->
       expect_proven Fixtures.Prover.variable_a_lambda_does_not_list_keeps_its_value);
   Harness.test "a lambda reads an unknown value of a variable that it modifies" (fun () ->

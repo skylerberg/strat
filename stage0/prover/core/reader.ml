@@ -413,19 +413,19 @@ let evaluate_call_values (frame : State.frame) run ~at (callee : Callee.t)
        arguments)
 
 let forget_modified_captures (frame : State.frame) run (call : Mir.call) =
-  List.fold_left
-    (fun frame ({ function_; _ } : Mir.argument) ->
-      match function_ with
-      | Some (Lambda_expression { modified_captures; _ }) ->
-          List.fold_left
-            (fun frame place ->
-              let ty = compute_place_type frame run place in
-              let changed = Encoding.arrive frame "changed" ty in
-              Validity.assume_valid frame ty changed;
-              write_place frame run place changed)
-            frame modified_captures
-      | Some (Function_reference _) | None -> frame)
-    frame call.arguments
+  let modified_captures =
+    List.concat_map
+      (fun ({ function_; _ } : Mir.argument) ->
+        match function_ with
+        | Some (Lambda_expression { modified_captures; _ }) -> modified_captures
+        | Some (Function_reference _) | None -> [])
+      call.arguments
+  in
+  match modified_captures with
+  | [] -> frame
+  | _ :: _ ->
+      Kernel.forget_changes frame
+        (compute_changes ~also:modified_captures frame.environment run frame [])
 
 let read_call (frame : State.frame) run (call : Mir.call) ~result_type =
   match (call.callee.target, call.arguments) with
