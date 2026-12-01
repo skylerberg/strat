@@ -53,6 +53,7 @@ let track_progress stage ~total run =
     !progress_reporter (Some started);
     Fun.protect
       ~finally:(fun () ->
+        !progress_reporter !current_progress;
         current_progress := outer;
         !progress_reporter outer)
       run

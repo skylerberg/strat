@@ -581,6 +581,7 @@ let check_classified (database : Tracker.t) stage classified =
       match reported with
       | Some check -> check_package_units database stage ~unit [ check ]
       | None ->
+          Tracker.report_computed stage [ unit ];
           if Store.has_diagnostic database.store ~stage:(Kind.rank_stage stage) ~unit then
             Tracker.forget database stage unit)
     classified
@@ -1586,6 +1587,7 @@ let run_stale_units (database : Tracker.t) ?on_bug (stage : Kind.stage) stale =
             else None)
           stale
       in
+      Tracker.resize_progress (List.length rows - List.length stale);
       if rows <> [] then
         guard
           (List.map (identify_unit recipe) rows)

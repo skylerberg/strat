@@ -16,8 +16,10 @@ type source = { name : string; text_hash : string; read_text : unit -> string }
 val hash_text : string -> string
 val make_source : name:string -> string -> source
 
+type progress = Compiling of { compiled : int; total : int } | Linking of { objects : int }
+
 val build_executable :
-  ?report_progress:(int -> int -> unit) ->
+  ?report_progress:(progress -> unit) ->
   ?dsym_bundle:string ->
   t ->
   Profile.t ->

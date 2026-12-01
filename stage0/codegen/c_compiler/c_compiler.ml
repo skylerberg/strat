@@ -254,7 +254,9 @@ let run_parallel jobs run_job =
   | Ok (), None -> ());
   Array.to_list (Array.map Option.get results)
 
-let compile_objects ?report_progress compiler profile sources =
+type progress = Compiling of { compiled : int; total : int } | Linking of { objects : int }
+
+let compile_objects ?(report_progress = ignore) compiler profile sources =
   File_system.make_directory compiler.objects;
   let fingerprint = make_fingerprint compiler profile in
   let jobs = List.map (make_job compiler ~fingerprint) sources in
@@ -262,10 +264,8 @@ let compile_objects ?report_progress compiler profile sources =
   let compiled = Atomic.make 0 in
   let lock = Mutex.create () in
   let report () =
-    Option.iter
-      (fun report_progress ->
-        Mutex.protect lock (fun () -> report_progress (Atomic.get compiled) missing))
-      report_progress
+    Mutex.protect lock (fun () ->
+        report_progress (Compiling { compiled = Atomic.get compiled; total = missing }))
   in
   if missing > 0 then report ();
   let results =
@@ -323,10 +323,11 @@ let link_with_dsym_bundle compiler flags ~objects ~output ~bundle =
   File_system.remove lto_objects;
   result
 
-let build_executable ?report_progress ?dsym_bundle compiler profile ~sources ~output =
-  match compile_objects ?report_progress compiler profile sources with
+let build_executable ?(report_progress = ignore) ?dsym_bundle compiler profile ~sources ~output =
+  match compile_objects ~report_progress compiler profile sources with
   | Error message -> Error message
   | Ok objects -> (
+      report_progress (Linking { objects = List.length objects });
       let flags = list_link_flags compiler profile in
       match dsym_bundle with
       | None -> link compiler flags ~objects ~output

@@ -21,7 +21,3 @@ val run_tests :
 
 val run :
   paths:string list -> match_:string option -> timings:bool -> rerun:bool -> skip_proofs:bool -> int
-
-module For_testing : sig
-  val show_duration : int -> string
-end
