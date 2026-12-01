@@ -1834,8 +1834,8 @@ and lower_loop_clauses builder (clauses : Core.loop_clause Core.conditional list
       match clause with
       | Core.Invariant invariant -> Mir.Invariant (lower_formula invariant)
       | Decreases measures -> Decreases (List.map lower_formula measures)
-      | Cost { origin; amortized; resource; bound = written } ->
-          Cost { origin; amortized; resource; bound = lower_bound written; holds_when })
+      | Cost { origin; amortized; expected; resource; bound = written } ->
+          Cost { origin; amortized; expected; resource; bound = lower_bound written; holds_when })
     clauses
 
 and build_expression_body (written : Core.expression) ~return =

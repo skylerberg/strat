@@ -130,7 +130,7 @@ says, and is an ordinary name elsewhere:
 
 | Words | Meaning |
 |---|---|
-| `amortized`, `time`, `allocations`, `allocated_bytes`, `calls`, `O`, `potential` | The fixed words of a `cost` clause |
+| `amortized`, `expected`, `time`, `allocations`, `allocated_bytes`, `calls`, `O`, `potential` | The fixed words of a `cost` clause |
 | `time(...)`, `allocations(...)`, `allocated_bytes(...)`, `calls(...)` | The cost functions, inside a `cost` bound |
 | `log(...)`, `power(...)` | Functions on exact integers, inside a specification |
 | `result` | The return value, inside `ensures` and `cost` |
@@ -1332,7 +1332,7 @@ fn serve(listener: mut Listener)
 ### Cost clauses
 
 ```ebnf
-cost        = [ "amortized" ] resource bound ;
+cost        = [ "amortized" ] [ "expected" ] resource bound ;
 resource    = "time" | "allocations" | "allocated_bytes"
             | "calls" "(" call_target ")" ;
 call_target = LOWER_NAME | path_type [ "." LOWER_NAME ] ;
@@ -1451,7 +1451,9 @@ fn List[Element].push(mut self, item: own Element)
   plain bound, they add the callee's bound plus the net potential change of
   values the call mutates, consumes, or returns. They also count potential
   introduced directly by value construction and field writes.
-- **Plain callers** count a callee's plain bound when present. When calling
+- **Plain callers** count a callee's plain bound when present. A callee may
+  state several plain bounds on one resource; each holds, so a call counts
+  the least of them. When calling
   an amortized-only callee, they count its bound plus any net potential
   spent (potential saved by one call may offset potential spent by a later
   call, but never pays for caller steps). Pushing onto a freshly created
@@ -1459,6 +1461,52 @@ fn List[Element].push(mut self, item: own Element)
 - **Capability method `O(...)` bounds** (plain or amortized) include changes
   in the provider's potential, checked in the `impl`. A `provide` block's
   enclosing plain bound pays for the provider's initial potential on entry.
+
+#### Expected costs
+
+```truss
+fn parity(value: UInt64) -> Integer
+  ensures result == value % 2
+{
+  value % 2
+}
+
+fn probe(count: UInt64) -> UInt64
+  cost time O(count + count * parity(core.seed().point))
+  cost expected time O(2 * count)
+{
+  proof {
+    core.seed_total_is_bounded(fn(each) { parity(each.point) }, bound: 1)
+  }
+  count
+}
+```
+
+- A program has one seed, `core.seed()`, of type `core.Seed`. The
+  runtime draws it uniformly from the values of `core.Seed` when the program
+  starts, and proofs know only that it is one of them.
+- A plain cost bound holds for every seed. `cost expected R O(f)` bounds the
+  average over every seed of the cost, for every input.
+- `expected` applies only to `O(...)` bounds on `time`, `allocations`, or
+  `allocated_bytes`, never to a loop's `cost`.
+- **An expected bound averages the function's plain bound** on the same
+  resource, with the same `amortized`: the function must state a plain
+  `cost R O(h)`, preferably one that names `core.seed()`. Because the actual
+  cost is `O(h)` for every seed, the average of `h` bounds the average cost.
+- **The average is taken by linearity.** `h` is expanded into a sum of
+  products over `+`, `-`, `*`, and integer literals; any other subterm is a
+  factor. In each product, the factors that name `core.seed()` form one
+  term `t`, and the other factors are constant for the average. The proof
+  must show that the sum, over the products, of the constant factors times
+  `core.seed_total(fn(s) { t' })` (or times `core.seed_count()` when the
+  product names no seed) is at most `f * core.seed_count()`, where `t'` is
+  `t` with `core.seed()` replaced by `s`. A theorem called in a `proof`
+  block, such as `core.seed_total_is_bounded`, bounds each
+  `core.seed_total`.
+- Callers count a callee's plain bound, never its expected bound. A function
+  may state a worst-case plain bound beside one that names `core.seed()`,
+  such as `O(log(n))` beside `O(1 + collisions(core.seed()))`, and callers
+  count the least of them.
 
 ### Function types
 

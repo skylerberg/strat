@@ -9,6 +9,9 @@ type t =
   | After_concatenation
   | Concatenation_preserves_divergence
   | Encodings_diverge
+  | Seed
+  | Run_seed
+  | Seed_total
   | Copyable
   | Plain
   | Storable

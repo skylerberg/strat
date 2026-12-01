@@ -1873,6 +1873,20 @@ let () =
   Harness.test "a specification learns nothing from a method of a bound that may abort" (fun () ->
       expect_codes Fixtures.Prover.specification_naming_a_method_of_a_bound_that_aborts
         [ "prover.assertion" ]);
+  Harness.test "an expected bound holds when the plain bound's average over the seed is below it"
+    (fun () -> expect_proven Fixtures.Prover.expected_cost_of_a_constant_bound);
+  Harness.test "an expected bound needs a proof that the plain bound's average is below it"
+    (fun () -> expect_codes Fixtures.Prover.expected_cost_without_an_average [ "prover.cost" ]);
+  Harness.test "an expected bound needs a plain bound to average" (fun () ->
+      expect_codes Fixtures.Prover.expected_cost_without_a_plain_bound [ "prover.cost" ]);
+  Harness.test "an expected bound averages a plain bound that names the seed" (fun () ->
+      expect_proven Fixtures.Prover.expected_cost_of_a_bound_on_the_seed);
+  Harness.test "an expected bound averages only the factors that name the seed" (fun () ->
+      expect_proven Fixtures.Prover.expected_cost_of_a_scaled_bound_on_the_seed);
+  Harness.test "an expected bound holds when only the average of the plain bound is known"
+    (fun () -> expect_proven Fixtures.Prover.expected_cost_known_only_on_average);
+  Harness.test "a call costs at most the least of its callee's plain bounds" (fun () ->
+      expect_proven Fixtures.Prover.call_charged_the_least_of_its_callees_bounds);
   Harness.test "a specification learns nothing from a function value that may abort" (fun () ->
       expect_codes Fixtures.Prover.specification_applying_a_function_value_that_aborts
         [ "prover.assertion"; "prover.assertion" ]);

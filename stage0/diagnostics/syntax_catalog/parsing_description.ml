@@ -172,6 +172,8 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Let_else_brace -> Let_else_brace
   | Amortized_loop_cost -> Loop_cost_bound
   | Amortized_bound -> Amortized_bound
+  | Expected_loop_cost -> Loop_cost_bound
+  | Expected_bound -> Expected_bound
   | Float_pattern -> Float_pattern
   | Use_after_definition -> Use_after_definition
   | Lowest_operand | Chained _ | Mixed_and_or | Unordered_operators | Mixed_bitwise
@@ -502,6 +504,15 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
         "`amortized` applies only to an `O(...)` bound on `time`, `allocations`, or \
          `allocated_bytes`. Potential is credit spent on time or memory, so it pays for no calls, \
          and an exact count with `<=` or `==` cannot borrow from it."
+  | Expected_loop_cost ->
+      say
+        "A loop's `cost` bounds the loop's cost so far on every path, so it is never `expected`. \
+         The function's own `cost expected` averages over the seed."
+  | Expected_bound ->
+      say
+        "`expected` applies only to an `O(...)` bound on `time`, `allocations`, or \
+         `allocated_bytes`. An average over the seed bounds an amount, not a count of calls, and \
+         an exact count with `<=` or `==` holds for every seed or not at all."
   | Interpolated_pattern -> say "A string in a pattern cannot have interpolations."
   | Float_pattern ->
       say
