@@ -85,10 +85,10 @@ let parse_result cursor =
   if Cursor.accept_punctuation cursor Arrow then
     Some (Syntax.Returns (Parse_expression.parse_type_expression cursor))
   else if Cursor.accept_keyword cursor Lends then begin
-    let own = Cursor.peek cursor in
+    let keyword = Cursor.peek cursor in
     let mode = Atoms.parse_mode cursor in
-    if mode = Some Own then Cursor.report cursor own.span Lends_own;
-    Some (Lends (mode, Parse_expression.parse_type_expression cursor))
+    if mode <> Some Mut then Cursor.report cursor keyword.span Lends_without_mut;
+    Some (Lends (Parse_expression.parse_type_expression cursor))
   end
   else None
 

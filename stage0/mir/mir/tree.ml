@@ -61,10 +61,6 @@ type argument = {
 type call = { callee : callee; arguments : argument list; node : node; origin : Source.origin }
 type capture = { local : source_local; type_ : Types.ty; place : place; is_modified : bool }
 
-type yielded =
-  | Part of operand
-  | Built of { variant : string option; fields : (string * yielded) list; type_ : Types.ty }
-
 type provided = {
   mode : Language.Mode.t;
   value : operand;
@@ -158,6 +154,7 @@ and bound = Order_of of formula | At_most of formula | Exactly of formula
 and cost = {
   origin : Source.origin;
   amortized : bool;
+  expected : bool;
   resource : Core.resource;
   bound : bound;
   holds_when : Types.condition;
@@ -177,7 +174,7 @@ and loop = {
 and elements = { element : loop_element; collection : place; count : block }
 
 and loop_element =
-  | Lent_by_call of local
+  | From_call of local
   | Sequence_element of { place : place; mode : Language.Mode.t }
 
 and compared = {
@@ -231,7 +228,7 @@ and statement_kind =
   | Fork of { fork : node; concurrent : bool; branches : block list }
   | Provide of { target : place; provided : provided list; can_use_tasks : bool; body : block }
   | Resume of { winner : local; exits : early_exit list }
-  | Yield of { mode : Language.Mode.t; part : yielded }
+  | Yield of operand
   | Jump of jump
 
 and jump =

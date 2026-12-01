@@ -2,11 +2,20 @@ type t =
   | Equal
   | Ordered
   | Ordering
+  | Encode
   | Hash
   | Hasher
+  | After_no_words
+  | After_concatenation
+  | Concatenation_preserves_divergence
+  | Encodings_diverge
+  | Seed
+  | Run_seed
+  | Seed_total
   | Copyable
   | Plain
   | Storable
+  | View_by_value
   | Display
   | Default
   | From
@@ -183,11 +192,20 @@ let items =
     (Equal, [ "core" ], "Equal");
     (Ordered, [ "core" ], "Ordered");
     (Ordering, [ "core" ], "Ordering");
+    (Encode, [ "core" ], "Encode");
     (Hash, [ "core" ], "Hash");
     (Hasher, [ "core" ], "Hasher");
+    (After_no_words, [ "core" ], "after_no_words");
+    (After_concatenation, [ "core" ], "after_concatenation");
+    (Concatenation_preserves_divergence, [ "core" ], "concatenation_preserves_divergence");
+    (Encodings_diverge, [ "core" ], "encodings_diverge");
+    (Seed, [ "core" ], "Seed");
+    (Run_seed, [ "core" ], "seed");
+    (Seed_total, [ "core" ], "seed_total");
     (Copyable, [ "core" ], "Copyable");
     (Plain, [ "core" ], "Plain");
     (Storable, [ "core" ], "Storable");
+    (View_by_value, [ "core" ], "ViewByValue");
     (Display, [ "core" ], "Display");
     (Default, [ "core" ], "Default");
     (From, [ "core" ], "From");

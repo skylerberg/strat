@@ -208,28 +208,6 @@ let find_invariants (environment : State.environment) (ty : Types.ty) =
       Some (source, List.map (fun (invariant : Mir.requirement) -> invariant.clause) invariants)
   | _ -> None
 
-let find_module (environment : State.environment) path =
-  Option.map (fun (key : Names.key) -> key.module_) (environment.lookups.interface.find_key path)
-
-let is_private_to_another_module (environment : State.environment) ~current path =
-  match environment.lookups.interface.find_key path with
-  | Some key -> environment.lookups.is_private key && Some key.module_ <> current
-  | None -> false
-
-let names_private_definition (environment : State.environment) ~current (clause : Mir.formula) =
-  let is_hidden = ref false in
-  Mir.iter_formula
-    (fun statement ->
-      List.iter
-        (fun (edge : Call_edges.edge) ->
-          let paths = match edge with Calls path -> [ path ] | Passes { code; _ } -> code in
-          if List.exists (is_private_to_another_module environment ~current) paths then
-            is_hidden := true)
-        (Call_edges.list_statement_edges environment.lookups.interface Types.no_substitution
-           statement))
-    clause;
-  !is_hidden
-
 let is_among (ty : Types.ty) types = List.exists (Types.equal ty) types
 
 let list_parts (environment : State.environment) ty =
@@ -319,9 +297,8 @@ let read_invariants (symbolic_state : State.symbolic_state) ty term =
   match find_invariants symbolic_state.environment ty with
   | None -> Logic.Boolean true
   | Some (source, written) ->
-      let current = find_module symbolic_state.environment symbolic_state.environment.current in
       let hidden, shown =
-        List.partition (names_private_definition symbolic_state.environment ~current) written
+        List.partition (Contracts.names_hidden_definition symbolic_state.environment) written
       in
       let inner = make_type_state (State.guard_validating symbolic_state ty) source ty term in
       Logic.conjunction

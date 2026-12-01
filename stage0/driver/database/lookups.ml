@@ -259,7 +259,7 @@ let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Loo
     list_proof_group = list_group database recorder Facts.proof_group;
     may_abort = may_abort database recorder;
     list_contained = names.list_contained;
-    is_private = (fun key -> (names.read_declaration key).visibility = Names.Private);
+    read_visibility = (fun key -> (names.read_declaration key).visibility);
     find_run = find_run database recorder interface;
   }
 

@@ -15,4 +15,4 @@ val lower :
   destination:Lowered.place option ->
   site:Lowered.site ->
   trace:Lowered.operand option ->
-  Lowered.place option
+  unit
