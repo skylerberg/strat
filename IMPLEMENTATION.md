@@ -415,15 +415,6 @@ develop as well as make it easier to bootstrap the compiler in parts.
   facts compare powers of two, and `Operations.make_power` states the
   lemmas of a power only for an exponent that names no bound value.
 
-  A call whose argument names a value that a quantifier binds has no
-  ground instance, so the solver never instantiates the axiom at it. When
-  an `ensures` that the axiom states fixes the result as a term built from
-  the arguments' fields, constructors, and literals, such as
-  `result == self.value`, `Calls.assume_ensures` takes that term as the
-  call's value, and `forall value in twins => value > 0` then constrains
-  `twins.value`. A term that applies a function or holds a quantifier is
-  not taken: the call keeps the form that ground facts about it use.
-
   A definition that may abort returns for no argument that the prover
   knows of, so it has no axiom, and a call of it in a specification or a
   proof assumes neither its `ensures` nor that its result is valid. It may

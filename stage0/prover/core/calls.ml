@@ -271,18 +271,6 @@ let state_axiom (after : State.symbolic_state) (call : call) applied =
           ~group_member:call.callee.group_member ~is_on_bound_values)
       applied
 
-let is_built_from_fields definition =
-  (not (Logic.has_quantifier definition))
-  && not
-       (Logic.exists_subterm
-          (function
-            | Logic.Apply
-                ((Field _ | Constructor _ | Literal _ | Unit | Variable _ | Named_term _), _) ->
-                false
-            | Logic.Apply _ -> true
-            | _ -> false)
-          definition)
-
 let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~applied ~result ~final
     is_kept =
   let arguments = list_arguments call.values in
@@ -309,12 +297,6 @@ let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~appli
         (position, Option.value (List.assoc_opt position changed) ~default:entry))
       arguments
   in
-  let has_no_ground_instance =
-    (match applied with Some { application; _ } -> not application.is_limited | None -> false)
-    && List.exists
-         (fun (passed : State.passed) -> Logic.mentions call.at_call.bound passed.term)
-         call.values
-  in
   List.fold_left
     (fun defining_term (clauses : State.clauses) ->
       let ensures_state =
@@ -326,24 +308,13 @@ let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~appli
       in
       List.fold_left
         (fun defining_term (clause : Mir.formula) ->
-          let read_definition term =
-            match (applied, defining_term) with
-            | Some { application; _ }, None -> Contract_axioms.find_definition application term
-            | (Some _ | None), _ -> defining_term
-          in
-          if not (is_kept clause) then defining_term
-          else if not (is_in_axiom clauses clause) then
-            match Validity.read_specification ensures_state clause with
-            | _, term ->
-                Facts.assume after (Logic.( ==> ) call.required term);
-                read_definition term
-            | exception Facts.Unsupported _ -> defining_term
-          else if has_no_ground_instance then
+          if is_kept clause && not (is_in_axiom clauses clause) then
             match Validity.read_specification ensures_state clause with
             | _, term -> (
-                match read_definition term with
-                | Some definition when is_built_from_fields definition -> Some definition
-                | Some _ | None -> defining_term)
+                Facts.assume after (Logic.( ==> ) call.required term);
+                match (applied, defining_term) with
+                | Some { application; _ }, None -> Contract_axioms.find_definition application term
+                | (Some _ | None), _ -> defining_term)
             | exception Facts.Unsupported _ -> defining_term
           else defining_term)
         defining_term clauses.ensures)
