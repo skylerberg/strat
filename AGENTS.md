@@ -138,9 +138,10 @@ tests read, never a whole module. CI rejects a use of `For_testing` outside
 
 ## Testing
 
-CI is the full gate. It runs every test suite and every proof of the
-standard library on the pull request merged with `main`. Do not repeat it
-on the development machine, which every session shares.
+CI is the full gate for stage0 and the standard library. It runs every
+stage0 test suite and every proof of the standard library on the pull
+request merged with `main`. Do not repeat it on the development machine,
+which every session shares.
 
 Before you push, run only:
 
@@ -158,6 +159,9 @@ Before you push, run only:
    tests. A change under `stage1/` alone skips item 1.
 
 Then push. If CI reports a failure, fix it and push again.
+
+CI tests no stage1 code: it checks stage1's files only for comments. A
+change under `stage1/` alone therefore merges without waiting for CI.
 
 - Do not run `dune build @runtest`, `dune test`, or the proofs of the whole
   standard library.
