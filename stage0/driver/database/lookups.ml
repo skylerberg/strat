@@ -225,6 +225,7 @@ let rec make_value : Lowered.static_value -> Prover.Obligation.value = function
       Constructed { variant = Some variant; fields = make_fields fields }
   | Static_array elements | Static_storage { elements; _ } ->
       Elements (List.map make_value elements)
+  | Static_pointer { value; _ } -> make_value value
 
 and make_fields fields = List.map (fun (name, value) -> (name, make_value value)) fields
 

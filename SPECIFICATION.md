@@ -800,7 +800,9 @@ compiler checks the declaration. A type that declares it is one of two kinds:
 - **A wrapper** has a field whose type is one of its type parameters. Every
   field's type is a type parameter, or a `Plain` type that holds no `Array`
   and mentions no type parameter. An opaque type cannot be a wrapper, because
-  other packages could not see the fields that decide its normal form.
+  other packages could not see the fields that decide its normal form. A
+  wrapper has no `indirect` variant: its view would build the variant again
+  in a new block, which nothing frees, since a view is never dropped.
   `view W[A, B]` is `W[view A, view B]`. `Option`, `Result`, `core.Pair`,
   `core.Indexed`, and `map.Entry` are wrappers.
 - **A header** has no field whose type is one of its type parameters. Every

@@ -331,6 +331,14 @@ let find_view_by_value_failure lookups (interface : Types.type_interface) =
       find_field Catalog.Interface.Not_held_by_wrapper (fun type_ ->
           not (is_held type_ || is_plain_without_array type_))
 
+let find_indirect_wrapper_variant (interface : Types.type_interface) =
+  match (Impls.list_held_parameters interface, interface.shape) with
+  | _ :: _, Sum variants ->
+      Option.map
+        (fun (variant : Types.variant) -> variant.variant_name)
+        (List.find_opt (fun (variant : Types.variant) -> variant.indirect) variants)
+  | _ -> None
+
 let check_derives state (interface : Types.type_interface) (clauses : Syntax.type_clause list)
     resolved =
   let field_types = Types.list_field_types interface in
@@ -361,11 +369,16 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
       in
       if is_repeated then ()
       else if Well_known.is View_by_value trait then
-        Option.iter
-          (fun (field, field_type, failure) ->
+        match find_indirect_wrapper_variant interface with
+        | Some variant ->
             Checking.report state
-              (View_by_value_field { at = Written written.id; field; field_type; failure }))
-          (find_view_by_value_failure state.lookups interface)
+              (View_by_value_indirect_variant { at = Written written.id; variant })
+        | None ->
+            Option.iter
+              (fun (field, field_type, failure) ->
+                Checking.report state
+                  (View_by_value_field { at = Written written.id; field; field_type; failure }))
+              (find_view_by_value_failure state.lookups interface)
       else if Well_known.is Copyable trait || Well_known.is Plain trait then
         begin if not interface.opaque then
           Checking.report state (Derives_inferred { at = Written written.id; written = shown })

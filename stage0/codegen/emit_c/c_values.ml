@@ -510,6 +510,17 @@ let rec render_initializer (emission : Emission.t) ty (value : Lowered.static_va
     in
     Text "((" ++ key ++ Text " *)&" ++ name ++ Text ")"
   in
+  let render_pointer target value =
+    let target_c = C_types.render_value_type emission.types target in
+    match render_initializer emission target value with
+    | Some initializer_ ->
+        let name =
+          Emission.add_static emission (fun name ->
+              render_static ~c_type:target_c ~name ~dimension:"" initializer_)
+        in
+        Text "((" ++ target_c ++ Text " *)&" ++ name ++ Text ")"
+    | None -> C_runtime.raise_bug "a pointer to static data of no size"
+  in
   let render_buffer element elements =
     let element_c = C_types.render_value_type emission.types element in
     let count = List.length elements in
@@ -548,6 +559,8 @@ let rec render_initializer (emission : Emission.t) ty (value : Lowered.static_va
   | Zero_size, _ -> None
   | _, Static_storage { element; elements; capacity } ->
       render_sequence (list_storage_fields capacity) element elements
+  | Scalar (Pointer (Data _)), Static_pointer { target; value } ->
+      Some (render_pointer target value)
   | Scalar _, Static_scalar constant -> Some (fst (render_constant emission constant))
   | Struct fields, Static_record values ->
       Some (C_text.render_braces (render_fields fields values ""))
