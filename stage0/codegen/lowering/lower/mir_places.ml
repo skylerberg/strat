@@ -370,7 +370,12 @@ let rec make_view_operand state ~(source : Lowered.place) ~source_ty destination
   then Copy source
   else
     match Memory_layout.find_view_target env destination_ty with
-    | Some _ -> Address { place = source; writable = false }
+    | Some viewed ->
+        let pointer = Lowering.allocate_local state (Raw (Pointer (Data viewed))) in
+        Emit_c.Ir_builder.emit state.builder
+          (Assign
+             (pointer, Convert (Address { place = source; writable = false }, Pointer (Data viewed))));
+        Copy pointer
     | None ->
         let built = Lowering.allocate_temporary state destination_ty in
         write_view state ~source ~source_ty ~destination:built destination_ty;

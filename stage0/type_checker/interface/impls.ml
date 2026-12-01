@@ -384,31 +384,33 @@ type obligation =
   | Bounds_associated_type of { name : string; chosen : Types.ty; bound : Types.trait_reference }
   | Requires of Types.trait_reference
 
-let rec holds_array ?(containing = []) lookups (type_ : Types.ty) =
-  match type_ with
-  | Named _ when List.exists (Types.equal type_) containing -> false
-  | Named { path; arguments } -> (
-      Types.is_builtin Array type_
-      ||
-      match Definition.find_type_interface lookups path with
-      | Some interface ->
-          let holds_array_in fields =
-            List.exists
-              (fun (field : Types.field) ->
-                holds_array ~containing:(type_ :: containing) lookups field.field_type)
-              fields
-          in
-          Option.fold ~none:false ~some:holds_array_in
-            (Types.instantiate_fields interface arguments)
-          || List.exists
-               (fun (variant : Types.variant) ->
-                 Option.fold ~none:false ~some:holds_array_in variant.fields)
-               (Option.value ~default:[] (Types.instantiate_variants interface arguments))
-      | None -> false)
-  | Parameter _ | Projection _ -> true
-  | Function _ | Never | Integer | Variable _ | Hole | Error _ -> false
-
-let holds_array lookups type_ = holds_array lookups type_
+let holds_array lookups type_ =
+  let visited = Hashtbl.create 8 in
+  let rec visit ~enclosing (type_ : Types.ty) =
+    match type_ with
+    | Named _ when Types.is_builtin Array type_ -> true
+    | Named { path; _ } when Hashtbl.mem visited type_ || List.exists (Path.equal path) enclosing ->
+        false
+    | Named { path; arguments } -> (
+        Hashtbl.replace visited type_ ();
+        match Definition.find_type_interface lookups path with
+        | Some interface ->
+            let visit_fields fields =
+              List.exists
+                (fun (field : Types.field) -> visit ~enclosing:(path :: enclosing) field.field_type)
+                fields
+            in
+            Option.fold ~none:false ~some:visit_fields
+              (Types.instantiate_fields interface arguments)
+            || List.exists
+                 (fun (variant : Types.variant) ->
+                   Option.fold ~none:false ~some:visit_fields variant.fields)
+                 (Option.value ~default:[] (Types.instantiate_variants interface arguments))
+        | None -> false)
+    | Parameter _ | Projection _ -> true
+    | Function _ | Never | Integer | Variable _ | Hole | Error _ -> false
+  in
+  visit ~enclosing:[] type_
 
 type view_by_value = Wrapper of Types.parameter list | Header
 
