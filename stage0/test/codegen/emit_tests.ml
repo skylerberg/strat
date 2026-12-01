@@ -1300,3 +1300,70 @@ let () =
               (Int8, Negate_without_overflow, "127", "-127");
               (Int64, Negate_without_overflow, "-9223372036854775807", "9223372036854775807");
             ]))
+
+let () =
+  let int32 = Codegen_support.value Codegen_support.int32 in
+  let expect_declarations program ~declared ~undeclared =
+    let c_file = render_c_file (Codegen_support.make_shape_env ()) [ (program, External) ] in
+    List.iter
+      (fun local ->
+        let declaration = Printf.sprintf "int32_t l%d;" local in
+        if not (String.includes ~affix:declaration c_file) then
+          Codegen_support.fail "no %S in:\n%s" declaration c_file)
+      declared;
+    List.iter
+      (fun local ->
+        let declaration = Printf.sprintf "int32_t l%d;" local in
+        if String.includes ~affix:declaration c_file then
+          Codegen_support.fail "%S, though its range follows another local's, in:\n%s" declaration
+            c_file)
+      undeclared
+  in
+  let disjoint =
+    Codegen_support.entry
+      [ Codegen_support.local int32; Codegen_support.local int32; Codegen_support.local int32 ]
+      [
+        Codegen_support.block
+          [
+            Assign (Codegen_support.at 0, Use (Codegen_support.constant_int32 3));
+            Assign (Codegen_support.at 2, Use (Codegen_support.copy 0));
+            Assign (Codegen_support.at 1, Use (Codegen_support.constant_int32 5));
+            Assign
+              (Codegen_support.at 2, Binary (Add, Codegen_support.copy 2, Codegen_support.copy 1));
+          ]
+          (Return (Some (Codegen_support.copy 2)));
+      ]
+  in
+  Codegen_support.test "a local whose range begins after another's ends shares its declaration"
+    (fun () ->
+      expect_declarations disjoint ~declared:[ 0; 2 ] ~undeclared:[ 1 ];
+      Codegen_support.expect_status 8 [ disjoint ]);
+  let pointed_into =
+    Codegen_support.entry
+      [
+        Codegen_support.local int32;
+        Codegen_support.local int32;
+        Codegen_support.local (Pointer { target = int32; writable = false });
+        Codegen_support.local int32;
+      ]
+      [
+        Codegen_support.block
+          [
+            Assign (Codegen_support.at 0, Use (Codegen_support.constant_int32 3));
+            Assign
+              ( Codegen_support.at 2,
+                Use (Address { place = Codegen_support.at 0; writable = false }) );
+            Assign (Codegen_support.at 1, Use (Codegen_support.constant_int32 5));
+            Assign
+              ( Codegen_support.at 3,
+                Binary (Add, Codegen_support.copy ~projections:[ Deref ] 2, Codegen_support.copy 1)
+              );
+          ]
+          (Return (Some (Codegen_support.copy 3)));
+      ]
+  in
+  Codegen_support.test
+    "a local that a pointer still points into keeps its declaration while the pointer is read"
+    (fun () ->
+      expect_declarations pointed_into ~declared:[ 0; 1 ] ~undeclared:[];
+      Codegen_support.expect_status 8 [ pointed_into ])
