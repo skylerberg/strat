@@ -1475,6 +1475,22 @@ let () =
          fn Shelf.first(mut self) lends mut String uses Panic {\n\
         \  if self.books.length() > 0 { mut self.books[0] } else { Panic.crash(\"empty\") }\n\
          }\n");
+  Harness.test "a literal is compared with a view of an element type that is not yet known"
+    (fun () ->
+      expect_fine
+        "use standard.core\n\n\
+         type Counter(next: Int64)\n\n\
+         impl core.Cursor for Counter {\n\
+        \  type Element = Int64\n\n\
+        \  fn next(mut self) -> Option[Int64] {\n\
+        \    self.next += 1\n\
+        \    Some(self.next)\n\
+        \  }\n\
+         }\n\n\
+         fn f() -> Bool {\n\
+        \  var cursor = Counter(next: 7).peekable()\n\
+        \  mut cursor.peek() == Some(8)\n\
+         }\n");
   Harness.test "a constructor whose expected type is a view of a header takes views of its fields"
     (fun () ->
       expect_fine

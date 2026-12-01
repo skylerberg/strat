@@ -235,6 +235,21 @@ let rec unify ?(modulo_views = false) ?(is_header = fun _ -> false) ?(is_nested 
     | Variable _ | Error _ | Hole -> false
     | Named _ | Parameter _ | Projection _ | Function _ | Never | Integer -> true
   in
+  let is_scalar : Types.ty -> bool = function
+    | Variable index -> Option.is_some (find_domain unifier index)
+    | Integer -> true
+    | type_ -> (
+        match Types.find_builtin type_ with
+        | Some
+            ( Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64
+            | Bool | Character | Unit ) ->
+            true
+        | Some (Never | Integer | Array | Storage | View | Handle | Shared) | None -> false)
+  in
+  let is_view_of_scalar viewed ~scalar =
+    is_scalar scalar
+    && match resolve unifier viewed with Variable _ -> true | viewed -> is_scalar viewed
+  in
   let left, right, modulo_views =
     match (Types.find_viewed left, Types.find_viewed right) with
     | Some left, Some right -> (resolve unifier left, resolve unifier right, true)
@@ -242,6 +257,10 @@ let rec unify ?(modulo_views = false) ?(is_header = fun _ -> false) ?(is_nested 
         (resolve unifier viewed, right, true)
     | None, Some viewed when ignores_view viewed && is_known left ->
         (left, resolve unifier viewed, true)
+    | Some viewed, None when is_view_of_scalar viewed ~scalar:right ->
+        (resolve unifier viewed, right, modulo_views)
+    | None, Some viewed when is_view_of_scalar viewed ~scalar:left ->
+        (left, resolve unifier viewed, modulo_views)
     | _ -> (left, right, modulo_views)
   in
   match (left, right) with
