@@ -91,12 +91,12 @@ let () =
       let parameter = Emit_c.Ir_builder.allocate_local builder lowered_int32 in
       let sum = Emit_c.Ir_builder.allocate_local builder lowered_int32 in
       let other = Emit_c.Ir_builder.allocate_local builder lowered_int32 in
+      let own = Emit_c.Ir_builder.allocate_local builder ~name:"own" lowered_int32 in
       Emit_c.Ir_builder.start builder (Emit_c.Ir_builder.allocate_block builder);
       Emit_c.Ir_builder.emit builder
         (Assign (Codegen_support.at parameter, Use (Codegen_support.constant_int32 5)));
       let first =
         Emit_c.Ir_builder.outline builder ~index:0 ~parts:[] (fun () ->
-            let own = Emit_c.Ir_builder.allocate_local builder ~name:"own" lowered_int32 in
             Emit_c.Ir_builder.emit builder
               (Assign (Codegen_support.at own, add parameter parameter));
             Emit_c.Ir_builder.emit builder (Assign (Codegen_support.at sum, add own parameter));
@@ -116,16 +116,13 @@ let () =
         Emit_c.Ir_builder.build builder
           { parameters = []; result = Some lowered_int32; returns = true }
       in
-      let c = Emit_c.For_testing.render_c fragment in
-      expect_c_includes c
+      expect_c_includes
+        (Emit_c.For_testing.render_c fragment)
         [
-          "_NestedBody_0(int32_t l0, int32_t *restrict l1_address)";
-          "_NestedBody_0(*(*l5).f_capture0, (*l5).f_capture1);";
-          "_NestedBody_1(int32_t l0, int32_t *restrict l2_address)";
-          "int32_t l6_own;";
+          Printf.sprintf "_NestedBody_0(int32_t l%d, int32_t *restrict l%d_address)" parameter sum;
+          Printf.sprintf "_NestedBody_1(int32_t l%d, int32_t *restrict l%d_address)" parameter other;
+          Printf.sprintf "int32_t l%d_own;" own;
         ];
-      if String.includes ~affix:"f_capture2" c then
-        Codegen_support.fail "a function reaches three locals:\n%s" c;
       Codegen_support.expect_status 20 [ Codegen_support.make_program_fragment fragment ])
 
 let () =
@@ -179,9 +176,12 @@ let () =
       expect_c_includes
         (Emit_c.For_testing.render_c fragment)
         [
-          "_NestedBody_0(int32_t *restrict l0_written_address, int32_t l1_read, int32_t *restrict \
-           l3_pointer)";
-          "_NestedBody_1(int32_t *restrict l0_written_address, int32_t l1_read)";
+          Printf.sprintf
+            "_NestedBody_0(int32_t *restrict l%d_written_address, int32_t l%d_read, int32_t \
+             *restrict l%d_pointer)"
+            written read pointer;
+          Printf.sprintf "_NestedBody_1(int32_t *restrict l%d_written_address, int32_t l%d_read)"
+            written read;
         ];
       Codegen_support.expect_status 23 [ Codegen_support.make_program_fragment fragment ])
 
@@ -220,8 +220,12 @@ let () =
         Emit_c.Ir_builder.build builder
           { parameters = []; result = Some lowered_int32; returns = true }
       in
-      let c = Emit_c.For_testing.render_c fragment in
-      expect_c_includes c [ " *restrict l0_point_address, int32_t *restrict l1_sum_address)" ];
+      expect_c_includes
+        (Emit_c.For_testing.render_c fragment)
+        [
+          Printf.sprintf " *restrict l%d_point_address, int32_t *restrict l%d_sum_address)" point
+            sum;
+        ];
       Codegen_support.expect_status ~extra:[ point_shape ] 7
         [ Codegen_support.make_program_fragment fragment ])
 

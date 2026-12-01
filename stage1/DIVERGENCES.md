@@ -218,11 +218,6 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a build checks each primitive operation that could fail, and evaluates no requires clause" | stage1 numbers a program's tests in the order they are written, and stage0 in the order of their names, so the records the test expects come under other numbers. | Neutral |
-| "a test that reaches a constant whose evaluation reaches a todo is incomplete, and the others run" | As above. | Neutral |
-| "a region nested in another reaches the enclosing function's locals through it, by address where the inner region writes them and by value where it only reads them" | stage1 numbers the outlined function's parameters after the enclosing function's locals, so the C text the test expects, such as `_NestedBody_0(int32_t l0, ...)`, names other locals. | Neutral |
-| "a shared record that a region only reads arrives as a restrict pointer, not as a copy" | As above. | Neutral |
-| "an outlined function's own local goes with it, a shared local it only reads arrives by value, and one it writes arrives as a restrict pointer" | As above. | Neutral |
 | "a test that reaches a type defined as todo is incomplete, and the others run" | stage1 stops with the compiler bug "todo type" when it lowers a type defined as `todo`. | Regression |
 | "build refuses a program whose main can reach a type defined as todo" | As above. | Regression |
 | "build refuses a todo that main reaches beside a type defined as todo" | As above. | Regression |
