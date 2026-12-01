@@ -96,12 +96,14 @@ let add_bitwise_definitions (query : Logic.query) =
   in
   { query with facts = query.facts @ List.filter_map find_defined (List.rev !bitwise_terms) }
 
-let assert_bit_vector (state : State.symbolic_state) ~named ~origin
+let assert_bit_vector (symbolic_state : State.symbolic_state) ~named ~origin
     ~(read : State.symbolic_state -> Logic.term) =
-  let cited = if not (Facts.is_home state) then Some (state.source.key, origin) else None in
-  Obligations.oblige_isolated ?cited ~transform:add_bitwise_definitions state
-    (Facts.locate state origin)
-    (Bit_vector_assertion_may_fail { clause = Facts.quote state.source origin })
+  let cited =
+    if not (Facts.is_home symbolic_state) then Some (symbolic_state.source.key, origin) else None
+  in
+  Obligations.oblige_isolated ?cited ~transform:add_bitwise_definitions symbolic_state
+    (Facts.locate symbolic_state origin)
+    (Bit_vector_assertion_may_fail { clause = Facts.quote symbolic_state.source origin })
     ~read:(fun isolated ->
       let isolated =
         List.fold_left
@@ -114,13 +116,14 @@ let assert_bit_vector (state : State.symbolic_state) ~named ~origin
       in
       (isolated, read isolated))
 
-let check_assertion (state : State.symbolic_state) ~origin ~bit_vector term =
+let check_assertion (symbolic_state : State.symbolic_state) ~origin ~bit_vector term =
   (match bit_vector with
-  | Some (named, read) when not (is_test state.environment) ->
-      assert_bit_vector state ~named ~origin ~read
+  | Some (named, read) when not (is_test symbolic_state.environment) ->
+      assert_bit_vector symbolic_state ~named ~origin ~read
   | _ -> ());
-  if is_test state.environment || bit_vector <> None then Facts.assume state term
+  if is_test symbolic_state.environment || bit_vector <> None then Facts.assume symbolic_state term
   else
-    Obligations.oblige state (Facts.locate state origin)
-      (Assertion_may_fail { clause = Facts.quote state.source origin })
+    Obligations.oblige symbolic_state
+      (Facts.locate symbolic_state origin)
+      (Assertion_may_fail { clause = Facts.quote symbolic_state.source origin })
       term

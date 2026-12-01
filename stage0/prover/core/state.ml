@@ -101,7 +101,7 @@ and definition_entry = {
 and ranked_value = { position : int; type_ : Types.ty; value : Logic.term }
 
 and function_exit = {
-  state : symbolic_state;
+  symbolic_state : symbolic_state;
   returned : Logic.term option;
   return_origin : Source.origin;
 }
@@ -182,9 +182,9 @@ let make_empty_state ?(substitution = Types.no_substitution) ?(is_ghost = false)
     final_result = None;
   }
 
-let enter_top_level ?(bound = []) (state : symbolic_state) =
+let enter_top_level ?(bound = []) (symbolic_state : symbolic_state) =
   {
-    state with
+    symbolic_state with
     condition = Logic.Boolean true;
     bound;
     binders = [];
@@ -200,30 +200,31 @@ let enter_top_level ?(bound = []) (state : symbolic_state) =
   }
 
 let make_clause_state ?(locals = Locals.empty) ?(types = Locals.empty) ?old_locals ?(result = None)
-    ?(substitution = Types.no_substitution) ?(callbacks = []) (state : symbolic_state) source =
+    ?(substitution = Types.no_substitution) ?(callbacks = []) (symbolic_state : symbolic_state)
+    source =
   {
-    (make_empty_state state.environment state.query source) with
+    (make_empty_state symbolic_state.environment symbolic_state.query source) with
     locals;
     types;
     old_locals = Option.value old_locals ~default:locals;
     result;
-    condition = state.condition;
+    condition = symbolic_state.condition;
     makes_obligations = false;
-    is_ghost = state.is_ghost;
-    bound = state.bound;
-    binders = state.binders;
+    is_ghost = symbolic_state.is_ghost;
+    bound = symbolic_state.bound;
+    binders = symbolic_state.binders;
     substitution;
     callbacks;
-    validating = state.validating;
-    instantiating = state.instantiating;
-    callees_whose_requires_are_read = state.callees_whose_requires_are_read;
-    terminates = state.terminates;
-    definition_entry = state.definition_entry;
+    validating = symbolic_state.validating;
+    instantiating = symbolic_state.instantiating;
+    callees_whose_requires_are_read = symbolic_state.callees_whose_requires_are_read;
+    terminates = symbolic_state.terminates;
+    definition_entry = symbolic_state.definition_entry;
   }
 
-let in_caller_context ~(from : symbolic_state) (state : symbolic_state) =
+let in_caller_context ~(from : symbolic_state) (symbolic_state : symbolic_state) =
   {
-    state with
+    symbolic_state with
     query = from.query;
     condition = from.condition;
     bound = from.bound;
@@ -234,155 +235,182 @@ let in_caller_context ~(from : symbolic_state) (state : symbolic_state) =
   }
 
 let enter_body ?(remove_temporaries = false) ?is_ghost ?available ?terminates
-    (state : symbolic_state) =
+    (symbolic_state : symbolic_state) =
   {
-    state with
-    locals = (if remove_temporaries then remove_temporary_locals state.locals else state.locals);
+    symbolic_state with
+    locals =
+      (if remove_temporaries then remove_temporary_locals symbolic_state.locals
+       else symbolic_state.locals);
     aliases = Locals.empty;
     lends = Locals.empty;
-    is_ghost = Option.value is_ghost ~default:state.is_ghost;
-    available = Option.value available ~default:state.available;
-    terminates = Option.value terminates ~default:state.terminates;
+    is_ghost = Option.value is_ghost ~default:symbolic_state.is_ghost;
+    available = Option.value available ~default:symbolic_state.available;
+    terminates = Option.value terminates ~default:symbolic_state.terminates;
   }
 
-let restrict (state : symbolic_state) condition =
-  { state with condition = Logic.conjoin_condition state.condition condition }
+let restrict (symbolic_state : symbolic_state) condition =
+  { symbolic_state with condition = Logic.conjoin_condition symbolic_state.condition condition }
 
-let is_unreachable (state : symbolic_state) =
-  match state.condition with Logic.Boolean false -> true | _ -> false
+let is_unreachable (symbolic_state : symbolic_state) =
+  match symbolic_state.condition with Logic.Boolean false -> true | _ -> false
 
-let restrict_unless_proven (state : symbolic_state) precondition =
-  if state.makes_obligations then state else restrict state precondition
+let restrict_unless_proven (symbolic_state : symbolic_state) precondition =
+  if symbolic_state.makes_obligations then symbolic_state else restrict symbolic_state precondition
 
 let collapse_unchanged_condition ~(outer : symbolic_state) ~(entered : symbolic_state)
     (after : symbolic_state) =
   if after.condition == entered.condition then { after with condition = outer.condition } else after
 
-let without_obligations (state : symbolic_state) = { state with makes_obligations = false }
+let without_obligations (symbolic_state : symbolic_state) =
+  { symbolic_state with makes_obligations = false }
 
-let run_without_obligations (state : symbolic_state) run =
+let run_without_obligations (symbolic_state : symbolic_state) run =
   Option.map
-    (fun (after : symbolic_state) -> { after with makes_obligations = state.makes_obligations })
-    (run (without_obligations state))
+    (fun (after : symbolic_state) ->
+      { after with makes_obligations = symbolic_state.makes_obligations })
+    (run (without_obligations symbolic_state))
 
-let with_bound (state : symbolic_state) bound = { state with bound = bound @ state.bound }
+let with_bound (symbolic_state : symbolic_state) bound =
+  { symbolic_state with bound = bound @ symbolic_state.bound }
 
-let under_binder (state : symbolic_state) symbol sort premise =
-  let bound = if List.mem symbol state.bound then state.bound else symbol :: state.bound in
-  restrict { state with bound; binders = (symbol, sort, premise) :: state.binders } premise
+let under_binder (symbolic_state : symbolic_state) symbol sort premise =
+  let bound =
+    if List.mem symbol symbolic_state.bound then symbolic_state.bound
+    else symbol :: symbolic_state.bound
+  in
+  restrict
+    { symbolic_state with bound; binders = (symbol, sort, premise) :: symbolic_state.binders }
+    premise
 
-let filter_binders (state : symbolic_state) keep =
-  { state with binders = List.filter keep state.binders }
+let filter_binders (symbolic_state : symbolic_state) keep =
+  { symbolic_state with binders = List.filter keep symbolic_state.binders }
 
-let outside_binders ?(clear_binders = false) (state : symbolic_state) =
-  if clear_binders then { state with binders = []; condition = Logic.Boolean true }
+let outside_binders ?(clear_binders = false) (symbolic_state : symbolic_state) =
+  if clear_binders then { symbolic_state with binders = []; condition = Logic.Boolean true }
   else
-    let binder_names = List.map (fun (name, _, _) -> name) state.binders in
+    let binder_names = List.map (fun (name, _, _) -> name) symbolic_state.binders in
     let outer_conditions =
       List.filter
         (fun conjunct -> not (Logic.mentions binder_names conjunct))
-        (Logic.list_conjuncts state.condition)
+        (Logic.list_conjuncts symbolic_state.condition)
     in
-    { state with condition = Logic.conjunction outer_conditions }
+    { symbolic_state with condition = Logic.conjunction outer_conditions }
 
-let bind (state : symbolic_state) local ty term =
+let bind (symbolic_state : symbolic_state) local ty term =
   {
-    state with
-    locals = Locals.add local term state.locals;
-    types = Locals.add local ty state.types;
+    symbolic_state with
+    locals = Locals.add local term symbolic_state.locals;
+    types = Locals.add local ty symbolic_state.types;
   }
 
-let update_local (state : symbolic_state) local term =
-  { state with locals = Locals.add local term state.locals }
+let update_local (symbolic_state : symbolic_state) local term =
+  { symbolic_state with locals = Locals.add local term symbolic_state.locals }
 
-let snapshot_entry (state : symbolic_state) = { state with old_locals = state.locals }
-let at_entry (state : symbolic_state) = { state with locals = state.old_locals }
-let with_result (state : symbolic_state) result = { state with result }
-let with_final_result (state : symbolic_state) final = { state with final_result = Some final }
-let with_visited (state : symbolic_state) visited = { state with visited }
+let snapshot_entry (symbolic_state : symbolic_state) =
+  { symbolic_state with old_locals = symbolic_state.locals }
 
-let bind_alias (state : symbolic_state) key ty place =
+let at_entry (symbolic_state : symbolic_state) =
+  { symbolic_state with locals = symbolic_state.old_locals }
+
+let with_result (symbolic_state : symbolic_state) result = { symbolic_state with result }
+
+let with_final_result (symbolic_state : symbolic_state) final =
+  { symbolic_state with final_result = Some final }
+
+let with_visited (symbolic_state : symbolic_state) visited = { symbolic_state with visited }
+
+let bind_alias (symbolic_state : symbolic_state) key ty place =
   {
-    state with
-    aliases = Locals.add key [ (Logic.Boolean true, place) ] state.aliases;
-    types = Locals.add key ty state.types;
+    symbolic_state with
+    aliases = Locals.add key [ (Logic.Boolean true, place) ] symbolic_state.aliases;
+    types = Locals.add key ty symbolic_state.types;
   }
 
-let bind_lend (state : symbolic_state) key end_lend =
-  { state with lends = Locals.add key [ (Logic.Boolean true, end_lend) ] state.lends }
+let bind_lend (symbolic_state : symbolic_state) key end_lend =
+  {
+    symbolic_state with
+    lends = Locals.add key [ (Logic.Boolean true, end_lend) ] symbolic_state.lends;
+  }
 
-let drop_locals (state : symbolic_state) keys =
+let drop_locals (symbolic_state : symbolic_state) keys =
   let remove map = List.fold_left (fun map key -> Locals.remove key map) map keys in
   {
-    state with
-    locals = remove state.locals;
-    aliases = remove state.aliases;
-    lends = remove state.lends;
+    symbolic_state with
+    locals = remove symbolic_state.locals;
+    aliases = remove symbolic_state.aliases;
+    lends = remove symbolic_state.lends;
   }
 
-let bind_callback (state : symbolic_state) term function_type known =
-  { state with callbacks = (term, (function_type, known)) :: state.callbacks }
+let bind_callback (symbolic_state : symbolic_state) term function_type known =
+  { symbolic_state with callbacks = (term, (function_type, known)) :: symbolic_state.callbacks }
 
-let set_costs ?conditional_counters (state : symbolic_state) spent =
+let set_costs ?conditional_counters (symbolic_state : symbolic_state) spent =
   {
-    state with
+    symbolic_state with
     spent;
-    conditional_counters = Option.value conditional_counters ~default:state.conditional_counters;
+    conditional_counters =
+      Option.value conditional_counters ~default:symbolic_state.conditional_counters;
   }
 
-let stop_counting (state : symbolic_state) = { state with spent = []; conditional_counters = [] }
+let stop_counting (symbolic_state : symbolic_state) =
+  { symbolic_state with spent = []; conditional_counters = [] }
 
-let copy_costs ~(from : symbolic_state) (state : symbolic_state) =
-  { state with spent = from.spent; conditional_counters = from.conditional_counters }
+let copy_costs ~(from : symbolic_state) (symbolic_state : symbolic_state) =
+  { symbolic_state with spent = from.spent; conditional_counters = from.conditional_counters }
 
-let run_providing (state : symbolic_state) provided run =
-  let pop (inside : symbolic_state) = { inside with provided = state.provided } in
-  run ~pop { state with provided = provided :: state.provided }
+let run_providing (symbolic_state : symbolic_state) provided run =
+  let pop (inside : symbolic_state) = { inside with provided = symbolic_state.provided } in
+  run ~pop { symbolic_state with provided = provided :: symbolic_state.provided }
 
-let run_as_specification ?is_ghost ?holds_when (state : symbolic_state) read =
+let run_as_specification ?is_ghost ?holds_when (symbolic_state : symbolic_state) read =
   let after, value =
     read
       {
-        state with
-        is_ghost = Option.value is_ghost ~default:state.is_ghost;
+        symbolic_state with
+        is_ghost = Option.value is_ghost ~default:symbolic_state.is_ghost;
         spent = [];
         conditional_counters = [];
         available = Types.no_capabilities;
         provided = [];
-        obligation_condition = Option.value holds_when ~default:state.obligation_condition;
+        obligation_condition = Option.value holds_when ~default:symbolic_state.obligation_condition;
       }
   in
   ( {
       after with
-      is_ghost = state.is_ghost;
-      spent = state.spent;
-      conditional_counters = state.conditional_counters;
-      available = state.available;
-      provided = state.provided;
-      obligation_condition = state.obligation_condition;
-      is_reading_callback = state.is_reading_callback;
+      is_ghost = symbolic_state.is_ghost;
+      spent = symbolic_state.spent;
+      conditional_counters = symbolic_state.conditional_counters;
+      available = symbolic_state.available;
+      provided = symbolic_state.provided;
+      obligation_condition = symbolic_state.obligation_condition;
+      is_reading_callback = symbolic_state.is_reading_callback;
     },
     value )
 
-let reading_callback (state : symbolic_state) read = read { state with is_reading_callback = true }
+let reading_callback (symbolic_state : symbolic_state) read =
+  read { symbolic_state with is_reading_callback = true }
 
-let run_reading_callback (state : symbolic_state) read =
-  let after, value = reading_callback state read in
-  ({ after with is_reading_callback = state.is_reading_callback }, value)
+let run_reading_callback (symbolic_state : symbolic_state) read =
+  let after, value = reading_callback symbolic_state read in
+  ({ after with is_reading_callback = symbolic_state.is_reading_callback }, value)
 
-let guard_validating (state : symbolic_state) ty =
-  { state with validating = ty :: state.validating }
+let guard_validating (symbolic_state : symbolic_state) ty =
+  { symbolic_state with validating = ty :: symbolic_state.validating }
 
-let guard_instantiation (state : symbolic_state) path size =
-  { state with instantiating = (path, size) :: state.instantiating }
+let guard_instantiation (symbolic_state : symbolic_state) path size =
+  { symbolic_state with instantiating = (path, size) :: symbolic_state.instantiating }
 
-let guard_requires (state : symbolic_state) path =
-  { state with callees_whose_requires_are_read = path :: state.callees_whose_requires_are_read }
+let guard_requires (symbolic_state : symbolic_state) path =
+  {
+    symbolic_state with
+    callees_whose_requires_are_read = path :: symbolic_state.callees_whose_requires_are_read;
+  }
 
-let with_definition_entry (state : symbolic_state) entry =
-  { state with definition_entry = Some entry }
+let with_definition_entry (symbolic_state : symbolic_state) entry =
+  { symbolic_state with definition_entry = Some entry }
 
-let with_lent_part_type (state : symbolic_state) ty = { state with lent_part_type = Some ty }
+let with_lent_part_type (symbolic_state : symbolic_state) ty =
+  { symbolic_state with lent_part_type = Some ty }
 
 let join_state (first : symbolic_state) ~condition ~locals ~types ~aliases ~lends ~spent ~result
     ~final_result =

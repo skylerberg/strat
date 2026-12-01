@@ -1,5 +1,5 @@
 type applied = {
-  state : State.symbolic_state;
+  symbolic_state : State.symbolic_state;
   result : Logic.term;
   end_lend : (State.symbolic_state -> Logic.term -> State.symbolic_state) option;
 }

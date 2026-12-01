@@ -28,11 +28,11 @@ type t = {
   uses : Types.capability_set;
 }
 
-let substitute_arguments (state : State.symbolic_state) arguments =
+let substitute_arguments (symbolic_state : State.symbolic_state) arguments =
   List.map
     (fun argument ->
-      match Types.substitute_argument_erased state.substitution argument with
-      | Types.Type ty -> Types.Type (Encoding.substitute_type state ty)
+      match Types.substitute_argument_erased symbolic_state.substitution argument with
+      | Types.Type ty -> Types.Type (Encoding.substitute_type symbolic_state ty)
       | other -> other)
     arguments
 
@@ -83,14 +83,14 @@ let add_restated_clauses (environment : State.environment) (method_ : trait_meth
 let bind_clauses substitution_of (clauses : State.clauses) =
   Types.combine_substitutions (substitution_of clauses) clauses.bindings
 
-let rec resolve_target (state : State.symbolic_state) (written : _ Mir.target) =
+let rec resolve_target (symbolic_state : State.symbolic_state) (written : _ Mir.target) =
   let substitute_instantiation (instantiation : Types.instantiation) : Types.instantiation =
     {
-      type_arguments = substitute_arguments state instantiation.type_arguments;
+      type_arguments = substitute_arguments symbolic_state instantiation.type_arguments;
       capability_arguments =
         List.map
           (fun (name, argument) ->
-            (name, Types.substitute_capabilities state.substitution argument))
+            (name, Types.substitute_capabilities symbolic_state.substitution argument))
           instantiation.capability_arguments;
     }
   in
@@ -98,12 +98,12 @@ let rec resolve_target (state : State.symbolic_state) (written : _ Mir.target) =
   | Function { path; instantiation } ->
       let instantiation = substitute_instantiation instantiation in
       let substitution =
-        bind_generics state.environment path instantiation ~fixed:Types.no_substitution
+        bind_generics symbolic_state.environment path instantiation ~fixed:Types.no_substitution
       in
       Definition
         {
           path;
-          contract = Contracts.find_function_contract state.environment path;
+          contract = Contracts.find_function_contract symbolic_state.environment path;
           substitution_of = bind_clauses (fun _ -> substitution);
           type_arguments = instantiation.type_arguments;
           declaration = path;
@@ -114,29 +114,33 @@ let rec resolve_target (state : State.symbolic_state) (written : _ Mir.target) =
   | Trait_method { trait; name; evidence; self_type; instantiation } ->
       let instantiation = substitute_instantiation instantiation in
       let evidence =
-        Interface.Impls.resolve_evidence state.environment.lookups.interface state.substitution
-          ~self_type ~trait evidence
+        Interface.Impls.resolve_evidence symbolic_state.environment.lookups.interface
+          symbolic_state.substitution ~self_type ~trait evidence
       in
       let method_ =
         {
-          trait = { trait with trait_arguments = substitute_arguments state trait.trait_arguments };
+          trait =
+            {
+              trait with
+              trait_arguments = substitute_arguments symbolic_state trait.trait_arguments;
+            };
           name;
-          self_type = Encoding.substitute_type state self_type;
+          self_type = Encoding.substitute_type symbolic_state self_type;
           evidence;
         }
       in
       let declaration = Path.Method { owner = trait.trait; name } in
       let declaration_substitution =
-        bind_generics state.environment declaration instantiation
+        bind_generics symbolic_state.environment declaration instantiation
           ~fixed:
-            (Contracts.make_trait_substitution state.environment.lookups method_.trait
+            (Contracts.make_trait_substitution symbolic_state.environment.lookups method_.trait
                method_.self_type)
       in
       let path, substitution =
         match evidence with
         | Impl { impl; substitution } | Derived_for_view { viewed = impl; substitution } ->
             let path = Path.Method { owner = impl; name } in
-            (path, bind_generics state.environment path instantiation ~fixed:substitution)
+            (path, bind_generics symbolic_state.environment path instantiation ~fixed:substitution)
         | Bound -> (declaration, declaration_substitution)
       in
       Definition
@@ -144,8 +148,8 @@ let rec resolve_target (state : State.symbolic_state) (written : _ Mir.target) =
           path;
           contract =
             Option.map
-              (add_restated_clauses state.environment method_ instantiation)
-              (Contracts.find_method_contract state.environment method_.trait name evidence);
+              (add_restated_clauses symbolic_state.environment method_ instantiation)
+              (Contracts.find_method_contract symbolic_state.environment method_.trait name evidence);
           substitution_of =
             bind_clauses (fun clauses ->
                 if clauses.inherited then declaration_substitution else substitution);
@@ -162,7 +166,7 @@ let rec resolve_target (state : State.symbolic_state) (written : _ Mir.target) =
       Definition
         {
           path;
-          contract = Contracts.find_capability_contract state.environment capability name;
+          contract = Contracts.find_capability_contract symbolic_state.environment capability name;
           substitution_of = bind_clauses (fun _ -> Types.no_substitution);
           type_arguments = [];
           declaration = path;
@@ -173,16 +177,16 @@ let rec resolve_target (state : State.symbolic_state) (written : _ Mir.target) =
   | Indirect _ -> Function_value
   | Intrinsic { operation; type_arguments } when Intrinsic.has_contract operation ->
       let path = Intrinsic.make_contract_path operation in
-      if Option.is_none (Contracts.find_callee_clauses state.environment path) then
+      if Option.is_none (Contracts.find_callee_clauses symbolic_state.environment path) then
         Facts.raise_bug "`%s` has no contract in `standard.intrinsic_contracts`"
           (Intrinsic.show_operation operation);
-      resolve_target state
+      resolve_target symbolic_state
         (Function { path; instantiation = { type_arguments; capability_arguments = [] } })
   | Intrinsic { operation; type_arguments } -> Intrinsic { operation; type_arguments }
 
-let keep_holding_clauses (state : State.symbolic_state) (definition : definition) =
+let keep_holding_clauses (symbolic_state : State.symbolic_state) (definition : definition) =
   let keep clauses =
-    Conditions.keep_holding state.environment state.query
+    Conditions.keep_holding symbolic_state.environment symbolic_state.query
       ~substitution:(definition.substitution_of clauses)
       clauses
   in
@@ -200,13 +204,13 @@ let keep_holding_clauses (state : State.symbolic_state) (definition : definition
         definition.contract;
   }
 
-let resolve (state : State.symbolic_state) written ~lends ~uses =
+let resolve (symbolic_state : State.symbolic_state) written ~lends ~uses =
   {
     target =
-      (match resolve_target state written with
-      | Definition definition -> Definition (keep_holding_clauses state definition)
+      (match resolve_target symbolic_state written with
+      | Definition definition -> Definition (keep_holding_clauses symbolic_state definition)
       | (Function_value | Intrinsic _) as target -> target);
-    group_member = Cycles.find_group_member state written;
+    group_member = Cycles.find_group_member symbolic_state written;
     lends;
     uses;
   }
@@ -233,24 +237,24 @@ let find_parameter_type (environment : State.environment) (callee : t) index =
           Option.map (Types.substitute_erased declaration_substitution) (List.nth_opt types index))
   | Function_value | Intrinsic _ -> None
 
-let find_callback (state : State.symbolic_state) (callee : t) position ~known =
+let find_callback (symbolic_state : State.symbolic_state) (callee : t) position ~known =
   match callee.target with
   | Definition { declaration; declaration_substitution; _ } -> (
       let lookup clauses substitution =
         Option.map
           (fun callback ->
             ( clauses.State.callee,
-              Contracts.make_entry_state state clauses ~arguments:known ~substitution,
+              Contracts.make_entry_state symbolic_state clauses ~arguments:known ~substitution,
               callback ))
           (List.assoc_opt position clauses.callbacks)
       in
       match
-        Option.bind (Contracts.find_callee_clauses state.environment declaration) (fun clauses ->
-            lookup clauses declaration_substitution)
+        Option.bind (Contracts.find_callee_clauses symbolic_state.environment declaration)
+          (fun clauses -> lookup clauses declaration_substitution)
       with
       | Some _ as callback -> callback
       | None ->
-          Option.bind (Contracts.find_inherited_clauses state.environment declaration)
+          Option.bind (Contracts.find_inherited_clauses symbolic_state.environment declaration)
             (fun (trait_clauses, trait_substitution) ->
               lookup trait_clauses
                 (Types.combine_substitutions

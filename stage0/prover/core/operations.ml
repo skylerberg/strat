@@ -51,10 +51,11 @@ let check_widened location ~is_written actual expected =
       Facts.raise_unsupported location Function_value_costs
   | _ -> ()
 
-let convert_from_integer state (site : Invocation.site) term =
-  let ty = Encoding.substitute_type state site.type_ in
-  Obligations.oblige state (Facts.locate state site.origin)
-    (Out_of_range { at = Facts.quote state.source site.origin; type_ = ty })
+let convert_from_integer symbolic_state (site : Invocation.site) term =
+  let ty = Encoding.substitute_type symbolic_state site.type_ in
+  Obligations.oblige symbolic_state
+    (Facts.locate symbolic_state site.origin)
+    (Out_of_range { at = Facts.quote symbolic_state.source site.origin; type_ = ty })
     (Encoding.make_in_range ty term);
   term
 
@@ -86,17 +87,17 @@ let find_equal (environment : State.environment) (query : Query.t) ty left right
       | _ -> None)
   | _ -> None
 
-let make_equality (state : State.symbolic_state) (ty : Types.ty) left right =
-  if Encoding.is_equality_identity state.environment ty then Logic.equal left right
+let make_equality (symbolic_state : State.symbolic_state) (ty : Types.ty) left right =
+  if Encoding.is_equality_identity symbolic_state.environment ty then Logic.equal left right
   else if Encoding.find_float_format ty <> None then make_float_equal left right
   else
-    match find_equal state.environment state.query ty left right with
+    match find_equal symbolic_state.environment symbolic_state.query ty left right with
     | Some equal -> equal
     | None -> Logic.Apply (Logic.Symbol.Equal ty, [ left; right ])
 
 let find_width (ty : Types.ty) = Option.map fst (Types.find_integer_bits ty)
 
-let declare_opaque_operation (state : State.symbolic_state) ty operation arguments =
+let declare_opaque_operation (symbolic_state : State.symbolic_state) ty operation arguments =
   let sorts = List.map (fun _ -> Logic.Int) arguments in
   let integer =
     Option.map
@@ -105,15 +106,15 @@ let declare_opaque_operation (state : State.symbolic_state) ty operation argumen
       (find_width ty)
   in
   let symbol = Logic.Symbol.Opaque_operation { operation; type_ = ty; integer } in
-  Query.declare state.query (Logic.Function (symbol, sorts, Encoding.sort_of ty));
+  Query.declare symbolic_state.query (Logic.Function (symbol, sorts, Encoding.sort_of ty));
   let term = Logic.Apply (symbol, arguments) in
-  Facts.assume state (Encoding.make_in_range ty term);
+  Facts.assume symbolic_state (Encoding.make_in_range ty term);
   term
 
-let translate_arithmetic (state : State.symbolic_state) (site : Invocation.site) ty
+let translate_arithmetic (symbolic_state : State.symbolic_state) (site : Invocation.site) ty
     (operation : Intrinsic.scalar) left right =
-  let source = state.source in
-  let location = Facts.locate state site.origin in
+  let source = symbolic_state.source in
+  let location = Facts.locate symbolic_state site.origin in
   let exact, is_division =
     match operation with
     | Add -> (Logic.add left right, false)
@@ -124,18 +125,18 @@ let translate_arithmetic (state : State.symbolic_state) (site : Invocation.site)
     | _ -> Facts.raise_bug "`%s` is not arithmetic" (Intrinsic.show_operation (Scalar operation))
   in
   if is_division then
-    Obligations.oblige state location
+    Obligations.oblige symbolic_state location
       (Divisor_may_be_zero { at = Facts.quote source site.origin })
       (Logic.not_ (Logic.equal right (Logic.int 0)));
   (match Encoding.find_bounds ty with
   | Some (low, _) when is_division ->
       if Z.sign low < 0 then
-        Obligations.oblige state location
+        Obligations.oblige symbolic_state location
           (Division_overflow { at = Facts.quote source site.origin; type_ = ty })
           (Logic.not_ Logic.(equal left (Integer low) &&& equal right (int (-1))))
   | Some (low, high) ->
       let unsigned = Z.sign low = 0 && not (Types.is_builtin Character ty) in
-      Obligations.oblige state location
+      Obligations.oblige symbolic_state location
         (Overflow { at = Facts.quote source site.origin; type_ = ty })
         (match operation with
         | (Add | Multiply) when unsigned -> Logic.less_equal exact (Integer high)
@@ -184,32 +185,33 @@ type private_state = { mutable powers : (Logic.term * Logic.term) list }
 
 let private_state = Private_state.make_key (fun () -> { powers = [] })
 
-let make_power (state : State.symbolic_state) base exponent =
-  let private_state = Query.read_private_state state.query private_state in
+let make_power (symbolic_state : State.symbolic_state) base exponent =
+  let private_state = Query.read_private_state symbolic_state.query private_state in
   let add exponent =
     if not (List.mem (base, exponent) private_state.powers) then begin
       List.iter
         (fun (other_base, other) ->
           if other_base = base then
-            Facts.add_theorem state ~because:Lemma (make_power_order base exponent other))
+            Facts.add_theorem symbolic_state ~because:Lemma (make_power_order base exponent other))
         private_state.powers;
       private_state.powers <- (base, exponent) :: private_state.powers;
       let facts, step = make_power_facts base exponent in
-      List.iter (Facts.add_theorem state ~because:Lemma) facts;
+      List.iter (Facts.add_theorem symbolic_state ~because:Lemma) facts;
       Some step
     end
     else None
   in
-  (if not (Logic.mentions state.bound base || Logic.mentions state.bound exponent) then
+  (if not (Logic.mentions symbolic_state.bound base || Logic.mentions symbolic_state.bound exponent)
+   then
      match add exponent with
      | Some (step, previous) ->
-         Facts.add_theorem state ~because:Lemma step;
+         Facts.add_theorem symbolic_state ~because:Lemma step;
          ignore (add previous)
      | None -> ());
   (match (base, exponent) with
   | Logic.Integer base_value, Logic.Integer exponent_value
     when Z.sign exponent_value >= 0 && Z.leq exponent_value (Z.of_int 256) ->
-      Facts.define state
+      Facts.define symbolic_state
         (Logic.Apply (Logic.Symbol.Integer_power, [ base; exponent ]))
         (Logic.Integer (Z.pow base_value (Z.to_int exponent_value)))
   | _ -> ());
@@ -224,31 +226,32 @@ let compute_exactly (operation : Intrinsic.scalar) left right =
       Facts.raise_bug "`%s` has no exact integer result"
         (Intrinsic.show_operation (Scalar operation))
 
-let translate_shift (state : State.symbolic_state) ~(site : Invocation.site) ~amount_origin
+let translate_shift (symbolic_state : State.symbolic_state) ~(site : Invocation.site) ~amount_origin
     (operation : Intrinsic.scalar) ty left right =
-  let source = state.source and location = Facts.locate state site.origin in
+  let source = symbolic_state.source and location = Facts.locate symbolic_state site.origin in
   (match find_width ty with
   | Some bits ->
       let at_amount, (amount, is_operand) =
         match amount_origin with
-        | Some amount -> (Facts.locate state amount, (Facts.quote source amount, true))
+        | Some amount -> (Facts.locate symbolic_state amount, (Facts.quote source amount, true))
         | None -> (location, (Facts.quote source site.origin, false))
       in
-      Obligations.oblige state at_amount
+      Obligations.oblige symbolic_state at_amount
         (Shift_amount { amount; is_operand; bits })
         Logic.(less right (int bits))
   | None -> Facts.raise_unsupported location (Shift_of ty));
-  let shifted = declare_opaque_operation state ty operation [ left; right ] in
+  let shifted = declare_opaque_operation symbolic_state ty operation [ left; right ] in
   (match (Encoding.find_bounds ty, find_width ty) with
-  | Some (low, high), Some bits when Z.equal low Z.zero && not (Logic.mentions state.bound right) ->
-      let scale = make_power state (Logic.int 2) right in
-      Facts.assume state
+  | Some (low, high), Some bits
+    when Z.equal low Z.zero && not (Logic.mentions symbolic_state.bound right) ->
+      let scale = make_power symbolic_state (Logic.int 2) right in
+      Facts.assume symbolic_state
         Logic.(
           less_equal (int 0) right
           &&& less right (int bits)
           ==> (less_equal (int 1) scale
               &&& less_equal scale (Integer (Z.shift_left Z.one (bits - 1)))));
-      Facts.assume state
+      Facts.assume symbolic_state
         (match operation with
         | Shift_left ->
             Logic.(
@@ -258,28 +261,29 @@ let translate_shift (state : State.symbolic_state) ~(site : Invocation.site) ~am
   | _ -> ());
   shifted
 
-let translate_bitwise (state : State.symbolic_state) (operation : Intrinsic.scalar) ty left right =
-  let term = declare_opaque_operation state ty operation [ left; right ] in
+let translate_bitwise (symbolic_state : State.symbolic_state) (operation : Intrinsic.scalar) ty left
+    right =
+  let term = declare_opaque_operation symbolic_state ty operation [ left; right ] in
   (match Encoding.find_bounds ty with
   | Some (low, _) when Z.sign low < 0 && operation = Bit_and ->
       let masked_by operand =
         Logic.(less_equal (int 0) operand ==> (less_equal (int 0) term &&& less_equal term operand))
       in
-      Facts.assume state Logic.(masked_by left &&& masked_by right)
+      Facts.assume symbolic_state Logic.(masked_by left &&& masked_by right)
   | Some (low, _) when Z.equal low Z.zero -> (
       let at_most bound = Logic.less_equal term bound in
       match operation with
-      | Bit_and -> Facts.assume state Logic.(at_most left &&& at_most right)
+      | Bit_and -> Facts.assume symbolic_state Logic.(at_most left &&& at_most right)
       | _ ->
           let sum = Logic.add left right in
           if operation = Bit_or then
-            Facts.assume state Logic.(less_equal left term &&& less_equal right term);
-          Facts.assume state (at_most sum);
+            Facts.assume symbolic_state Logic.(less_equal left term &&& less_equal right term);
+          Facts.assume symbolic_state (at_most sum);
           let exponent = Logic.Symbol (Query.make_variable "exponent") in
           let below value =
             Logic.less value (Logic.Apply (Logic.Symbol.Integer_power, [ Logic.int 2; exponent ]))
           in
-          Facts.assume state
+          Facts.assume symbolic_state
             (Logic.forall
                ( [ (Query.make_variable "exponent", Logic.Int) ],
                  Logic.(less_equal (int 0) exponent &&& below left &&& below right ==> below term)
@@ -287,8 +291,8 @@ let translate_bitwise (state : State.symbolic_state) (operation : Intrinsic.scal
   | _ -> ());
   term
 
-let translate_bit_count (state : State.symbolic_state) (operation : Intrinsic.scalar) ty value
-    ~fallback =
+let translate_bit_count (symbolic_state : State.symbolic_state) (operation : Intrinsic.scalar) ty
+    value ~fallback =
   let low, _ = Option.get (Encoding.find_bounds ty) in
   match find_width ty with
   | Some bits ->
@@ -297,13 +301,13 @@ let translate_bit_count (state : State.symbolic_state) (operation : Intrinsic.sc
         Logic.Apply (symbol, [ value ])
       in
       let term = count operation value in
-      Facts.assume state Logic.(less_equal (int 0) term &&& less_equal term (int bits));
+      Facts.assume symbolic_state Logic.(less_equal (int 0) term &&& less_equal term (int bits));
       (if Z.equal low Z.zero then
-         Contract_axioms.assume_ground_facts state value @@ fun () ->
+         Contract_axioms.assume_ground_facts symbolic_state value @@ fun () ->
          let leading = count Leading_zeros value
          and trailing = count Trailing_zeros value
          and ones = count Count_ones value in
-         let power exponent = make_power state (Logic.int 2) exponent in
+         let power exponent = make_power symbolic_state (Logic.int 2) exponent in
          let width = Logic.int bits in
          let nonzero = Logic.not_ (Logic.equal value (Logic.int 0)) in
          let below_highest = Logic.subtract width leading in
@@ -329,7 +333,7 @@ let translate_bit_count (state : State.symbolic_state) (operation : Intrinsic.sc
       term
   | None -> fallback ()
 
-let translate_conversion (state : State.symbolic_state) ~(site : Invocation.site)
+let translate_conversion (symbolic_state : State.symbolic_state) ~(site : Invocation.site)
     (operation : Intrinsic.scalar) types operands ~fallback =
   match (operation, types) with
   | Convert, [ source; target ]
@@ -340,8 +344,9 @@ let translate_conversion (state : State.symbolic_state) ~(site : Invocation.site
     when Encoding.find_float_format source <> None && Encoding.find_bounds target <> None -> (
       match operands with
       | [ value ] -> (
-          Obligations.oblige state (Facts.locate state site.origin)
-            (Float_conversion { at = Facts.quote state.source site.origin; target })
+          Obligations.oblige symbolic_state
+            (Facts.locate symbolic_state site.origin)
+            (Float_conversion { at = Facts.quote symbolic_state.source site.origin; target })
             (make_float_fits source target value);
           match (find_width target, Encoding.find_bounds target) with
           | Some width, Some (low, _) ->
@@ -368,15 +373,16 @@ let translate_conversion (state : State.symbolic_state) ~(site : Invocation.site
   | Convert, [ _; target ] when Types.is_builtin Character target -> (
       match operands with
       | [ value ] ->
-          Obligations.oblige state (Facts.locate state site.origin)
-            (Not_a_scalar_value { at = Facts.quote state.source site.origin })
+          Obligations.oblige symbolic_state
+            (Facts.locate symbolic_state site.origin)
+            (Not_a_scalar_value { at = Facts.quote symbolic_state.source site.origin })
             (Encoding.make_in_range target value);
           value
       | _ -> fallback ())
   | _ -> fallback ()
 
-let translate_float_or_bit_operation (state : State.symbolic_state) ~(site : Invocation.site)
-    (operation : Intrinsic.scalar) types operands ~fallback =
+let translate_float_or_bit_operation (symbolic_state : State.symbolic_state)
+    ~(site : Invocation.site) (operation : Intrinsic.scalar) types operands ~fallback =
   match (operation, types) with
   | (Ieee_equal | Ieee_less), ty :: _ when Encoding.find_float_format ty <> None -> (
       match operands with
@@ -415,11 +421,11 @@ let translate_float_or_bit_operation (state : State.symbolic_state) ~(site : Inv
             Logic.Symbol.Opaque_operation
               { operation = To_bits; type_ = bits; integer = Some (width, false) }
           in
-          Query.declare state.query
+          Query.declare symbolic_state.query
             (Logic.Function (symbol, [ Encoding.sort_of source ], Encoding.sort_of bits));
           let term = Logic.Apply (symbol, [ value ]) in
-          Facts.assume state (Encoding.make_in_range bits term);
-          Facts.assume state
+          Facts.assume symbolic_state (Encoding.make_in_range bits term);
+          Facts.assume symbolic_state
             Logic.(
               not_ (is_nan value)
               ==> equal
@@ -436,14 +442,14 @@ let translate_float_or_bit_operation (state : State.symbolic_state) ~(site : Inv
             (Div, [ Logic.multiply left right; Logic.Integer (Z.shift_left Z.one bits) ])
       | _ -> fallback ())
   | (Rotate_left | Rotate_right | Swap_bytes), ty :: _ when Encoding.find_bounds ty <> None ->
-      declare_opaque_operation state ty operation operands
-  | _ -> translate_conversion state ~site operation types operands ~fallback
+      declare_opaque_operation symbolic_state ty operation operands
+  | _ -> translate_conversion symbolic_state ~site operation types operands ~fallback
 
-let translate_primitive_operation (state : State.symbolic_state) ~(site : Invocation.site)
+let translate_primitive_operation (symbolic_state : State.symbolic_state) ~(site : Invocation.site)
     (operation : Intrinsic.scalar) types operands ~(arguments : Source.origin option list) ~fallback
     =
-  let source = state.source in
-  let location = Facts.locate state site.origin in
+  let source = symbolic_state.source in
+  let location = Facts.locate symbolic_state site.origin in
   (match List.find_opt (function Types.Parameter _ | Projection _ -> true | _ -> false) types with
   | Some parameter ->
       Facts.raise_unsupported location
@@ -464,22 +470,24 @@ let translate_primitive_operation (state : State.symbolic_state) ~(site : Invoca
       Logic.Operation (Fp_div Nearest_ties_to_even, [ left; right ])
   | Negate, _ :: _, [ value ] when is_float -> Logic.Operation (Fp_neg, [ value ])
   | (Add | Subtract | Multiply | Divide | Remainder), ty :: _, [ left; right ] when not is_float ->
-      let result = translate_arithmetic state site ty operation left right in
-      if Encoding.find_bounds ty <> None then Facts.assume state (Encoding.make_in_range ty result);
+      let result = translate_arithmetic symbolic_state site ty operation left right in
+      if Encoding.find_bounds ty <> None then
+        Facts.assume symbolic_state (Encoding.make_in_range ty result);
       result
   | Negate, ty :: _, [ inner ] when not is_float ->
       let negated = Logic.negate inner in
       if Encoding.find_bounds ty <> None then
-        Obligations.oblige state location
+        Obligations.oblige symbolic_state location
           (Overflow { at = Facts.quote source site.origin; type_ = ty })
           (Encoding.make_in_range ty negated)
       else if ty <> Types.Integer then Facts.raise_unsupported location (Negation_of ty);
       negated
-  | Complement, ty :: _, [ inner ] -> declare_opaque_operation state ty Complement [ inner ]
+  | Complement, ty :: _, [ inner ] ->
+      declare_opaque_operation symbolic_state ty Complement [ inner ]
   | (Shift_left | Shift_right), ty :: _, [ left; right ] ->
-      translate_shift state ~site ~amount_origin:(find_argument 1) operation ty left right
+      translate_shift symbolic_state ~site ~amount_origin:(find_argument 1) operation ty left right
   | (Bit_and | Bit_or | Bit_xor), ty :: _, [ left; right ] ->
-      translate_bitwise state operation ty left right
+      translate_bitwise symbolic_state operation ty left right
   | (Wrapping_add | Wrapping_subtract | Wrapping_multiply), ty :: _, [ left; right ]
     when Encoding.find_bounds ty <> None ->
       let low, high = Option.get (Encoding.find_bounds ty) in
@@ -511,12 +519,12 @@ let translate_primitive_operation (state : State.symbolic_state) ~(site : Invoca
       Logic.ite
         (Encoding.make_in_range target value)
         value
-        (declare_opaque_operation state target Convert [ value ])
+        (declare_opaque_operation symbolic_state target Convert [ value ])
   | (Leading_zeros | Trailing_zeros | Count_ones), ty :: _, [ value ]
     when Encoding.find_bounds ty <> None ->
-      translate_bit_count state operation ty value ~fallback
+      translate_bit_count symbolic_state operation ty value ~fallback
   | Discriminant, ty :: _, [ value ] ->
-      if Encoding.find_constructors state.environment ty = None then
+      if Encoding.find_constructors symbolic_state.environment ty = None then
         Facts.raise_unsupported location (Hidden_variant_of ty);
       Logic.Apply (Logic.Symbol.Discriminant ty, [ value ])
-  | _ -> translate_float_or_bit_operation state ~site operation types operands ~fallback
+  | _ -> translate_float_or_bit_operation symbolic_state ~site operation types operands ~fallback

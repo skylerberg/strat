@@ -8,14 +8,14 @@ type branch = {
 
 type outcomes = { ended : State.symbolic_state option; exits : exit list }
 
-let read_alone (state : State.symbolic_state) branch =
-  let ended, exits = branch.read (snd (Facts.suppose state "branch")) in
+let read_alone (symbolic_state : State.symbolic_state) branch =
+  let ended, exits = branch.read (snd (Facts.suppose symbolic_state "branch")) in
   { ended; exits }
 
-let read_end_of_every_branch (state : State.symbolic_state) branches alone =
+let read_end_of_every_branch (symbolic_state : State.symbolic_state) branches alone =
   if List.exists (fun outcomes -> Option.is_none outcomes.ended) alone then None
   else
-    State.run_without_obligations state (fun without ->
+    State.run_without_obligations symbolic_state (fun without ->
         List.fold_left
           (fun after_earlier branch -> Option.bind after_earlier branch.read_end)
           (Some (snd (Facts.suppose without "ended")))
@@ -26,7 +26,8 @@ let parts_overlap (first : State.changed_part) (second : State.changed_part) =
   && (Types.is_field_path_prefix first.fields second.fields
      || Types.is_field_path_prefix second.fields first.fields)
 
-let assume_an_outcome (state : State.symbolic_state) (left : State.symbolic_state) parts outcomes =
+let assume_an_outcome (symbolic_state : State.symbolic_state) (left : State.symbolic_state) parts
+    outcomes =
   let amounts =
     List.map (fun (counter, _) -> (counter, Facts.declare_fresh left "spent" Logic.Int)) left.spent
   in
@@ -42,20 +43,20 @@ let assume_an_outcome (state : State.symbolic_state) (left : State.symbolic_stat
           (fun (counter, amount) ->
             Logic.equal amount
               (Costs.since
-                 ~start:(Counters.lookup_spent state counter)
+                 ~start:(Counters.lookup_spent symbolic_state counter)
                  (Counters.lookup_spent at counter)))
           amounts)
   in
   Facts.assume left
     (Logic.disjunction
-       (describe state
+       (describe symbolic_state
        :: List.map
             (fun (at : State.symbolic_state) -> Logic.( &&& ) at.condition (describe at))
             outcomes));
   Counters.spend left (fun counter ->
       Option.value (List.assoc_opt counter amounts) ~default:Costs.zero)
 
-let leave_other_branches (state : State.symbolic_state) others exit =
+let leave_other_branches (symbolic_state : State.symbolic_state) others exit =
   let _, left_early = Facts.suppose exit.exited "cancel" in
   let others =
     List.map
@@ -71,23 +72,23 @@ let leave_other_branches (state : State.symbolic_state) others exit =
   in
   List.fold_left
     (fun left (parts, outcomes) ->
-      assume_an_outcome state left (List.filter is_changed_by_one_branch parts) outcomes)
+      assume_an_outcome symbolic_state left (List.filter is_changed_by_one_branch parts) outcomes)
     (Kernel.forget_changes left_early (List.concat_map fst others))
     others
 
-let read (state : State.symbolic_state) origin ~concurrent branches =
+let read (symbolic_state : State.symbolic_state) origin ~concurrent branches =
   if concurrent then
-    Obligations.check_ruled_out_uses state origin
+    Obligations.check_ruled_out_uses symbolic_state origin
       (Types.make_capability_set [ Capability (Well_known.make_path Tasks) ]);
-  let alone = List.map (read_alone state) branches in
-  let ended = read_end_of_every_branch state branches alone in
+  let alone = List.map (read_alone symbolic_state) branches in
+  let ended = read_end_of_every_branch symbolic_state branches alone in
   let with_outcomes = List.combine branches alone in
   let other_branches index = List.filteri (fun other _ -> other <> index) with_outcomes in
   let left =
     List.concat
       (List.mapi
          (fun index outcomes ->
-           List.map (leave_other_branches state (other_branches index)) outcomes.exits)
+           List.map (leave_other_branches symbolic_state (other_branches index)) outcomes.exits)
          alone)
   in
   let joined = Kernel.join_states (Option.to_list ended @ left) in

@@ -47,8 +47,8 @@ let list_promises (environment : State.environment) (query : Query.t) (source : 
           Some { counter; clause = cost; written_in = source; inherited })
     costs
 
-let enter_definition (state : State.symbolic_state) promises ~body =
-  Counters.enter_body state
+let enter_definition (symbolic_state : State.symbolic_state) promises ~body =
+  Counters.enter_body symbolic_state
     (List.map (fun promise -> (promise.counter, promise.clause.holds_when)) promises)
     ~body
 
@@ -70,9 +70,9 @@ let check_promise_amounts (start : State.symbolic_state) promises ~output =
             Validity.check_defined at_return ~holds_when:promise.clause.holds_when amount)
     promises
 
-let check_promise ?cited (state : State.symbolic_state) promise ~(at : State.symbolic_state)
-    ~location =
-  let spent = Counters.lookup_spent state promise.counter in
+let check_promise ?cited (symbolic_state : State.symbolic_state) promise
+    ~(at : State.symbolic_state) ~location =
+  let spent = Counters.lookup_spent symbolic_state promise.counter in
   let amount =
     match promise.clause.bound with
     | Order_of amount | At_most amount | Exactly amount ->
@@ -87,14 +87,14 @@ let check_promise ?cited (state : State.symbolic_state) promise ~(at : State.sym
   let unstated =
     List.filter
       (fun unbounded ->
-        not (List.mem unbounded (Counters.list_unbounded_method_costs state.query amount)))
-      (Counters.list_unbounded_method_costs state.query spent)
+        not (List.mem unbounded (Counters.list_unbounded_method_costs symbolic_state.query amount)))
+      (Counters.list_unbounded_method_costs symbolic_state.query spent)
   in
   let goal = if unstated = [] then goal else Logic.Boolean false in
   let counting : Catalog.Prover.counting =
     match promise.counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact
   and clause = Facts.quote promise.written_in promise.clause.origin in
-  Obligations.oblige ?cited state location ~holds_when:promise.clause.holds_when
+  Obligations.oblige ?cited symbolic_state location ~holds_when:promise.clause.holds_when
     (Cost_promise
        {
          unstated;

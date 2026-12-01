@@ -24,17 +24,23 @@ let list_valid_at (query : Query.t) term =
     (Tables.Term_table.find_opt (Query.read_private_state query private_state).valid_values term)
     ~default:[]
 
-let is_known_valid (state : State.symbolic_state) ty term =
+let is_known_valid (symbolic_state : State.symbolic_state) ty term =
   List.exists
     (fun (valid_type, condition) ->
       Types.equal valid_type ty
-      && (condition = Logic.Boolean true || Fact_list.encloses condition ~inner:state.condition))
-    (list_valid_at state.query term)
+      && (condition = Logic.Boolean true
+         || Fact_list.encloses condition ~inner:symbolic_state.condition))
+    (list_valid_at symbolic_state.query term)
 
-let note_valid (state : State.symbolic_state) ty term =
-  if not (Logic.mentions state.bound term || Logic.mentions state.bound state.condition) then
-    Tables.Term_table.replace (Query.read_private_state state.query private_state).valid_values term
-      ((ty, state.condition) :: list_valid_at state.query term)
+let note_valid (symbolic_state : State.symbolic_state) ty term =
+  if
+    not
+      (Logic.mentions symbolic_state.bound term
+      || Logic.mentions symbolic_state.bound symbolic_state.condition)
+  then
+    Tables.Term_table.replace
+      (Query.read_private_state symbolic_state.query private_state).valid_values term
+      ((ty, symbolic_state.condition) :: list_valid_at symbolic_state.query term)
 
 let combine_conditions left right =
   if left == right || left = right then Some left
@@ -103,16 +109,16 @@ let make_apart left right =
           Logic.less_equal other_stop other_start;
         ]
 
-let note_place (state : State.symbolic_state) ~node ~origin value =
+let note_place (symbolic_state : State.symbolic_state) ~node ~origin value =
   let mentions (first, second) = List.mem node first || List.mem node second in
   if
-    state.makes_obligations && Facts.is_home state
-    && (not (mentions_bound_in_place state.bound value))
-    && (not (Logic.mentions state.bound state.condition))
-    && List.exists mentions state.environment.disjoint
+    symbolic_state.makes_obligations && Facts.is_home symbolic_state
+    && (not (mentions_bound_in_place symbolic_state.bound value))
+    && (not (Logic.mentions symbolic_state.bound symbolic_state.condition))
+    && List.exists mentions symbolic_state.environment.disjoint
   then begin
-    let private_state = Query.read_private_state state.query private_state in
-    let entry = { origin; condition = state.condition; value } in
+    let private_state = Query.read_private_state symbolic_state.query private_state in
+    let entry = { origin; condition = symbolic_state.condition; value } in
     if not (List.mem (node, entry) private_state.noted_places) then begin
       let existing = private_state.noted_places in
       private_state.noted_places <- (node, entry) :: existing;
@@ -133,35 +139,36 @@ let note_place (state : State.symbolic_state) ~node ~origin value =
                 (fun right ->
                   Option.iter
                     (fun condition ->
-                      Obligations.oblige ~under:condition state (Facts.locate state origin)
+                      Obligations.oblige ~under:condition symbolic_state
+                        (Facts.locate symbolic_state origin)
                         (May_alias
                            {
-                             first = Facts.quote state.source left.origin;
-                             second = Facts.quote state.source right.origin;
+                             first = Facts.quote symbolic_state.source left.origin;
+                             second = Facts.quote symbolic_state.source right.origin;
                            })
                         (make_apart left.value right.value))
                     (combine_conditions left.condition right.condition))
                 right_places)
             left_places)
-        state.environment.disjoint
+        symbolic_state.environment.disjoint
     end
   end
 
-let read_specification ?holds_when (state : State.symbolic_state) (formula : Mir.formula) =
-  State.run_as_specification ?holds_when state (fun specification ->
-      state.environment.read_formula specification formula ~arguments:[])
+let read_specification ?holds_when (symbolic_state : State.symbolic_state) (formula : Mir.formula) =
+  State.run_as_specification ?holds_when symbolic_state (fun specification ->
+      symbolic_state.environment.read_formula specification formula ~arguments:[])
 
-let check_defined (state : State.symbolic_state) ~holds_when (formula : Mir.formula) =
-  ignore (read_specification ~holds_when state formula)
+let check_defined (symbolic_state : State.symbolic_state) ~holds_when (formula : Mir.formula) =
+  ignore (read_specification ~holds_when symbolic_state formula)
 
-let make_type_state (state : State.symbolic_state) source (ty : Types.ty) self =
+let make_type_state (symbolic_state : State.symbolic_state) source (ty : Types.ty) self =
   let substitution =
-    match Encoding.find_visible_type state.environment ty with
+    match Encoding.find_visible_type symbolic_state.environment ty with
     | Some (_, substitution) -> substitution
     | None -> Types.no_substitution
   in
   let key = Locals.Core_local Self in
-  State.make_clause_state state source ~locals:(Locals.singleton key self)
+  State.make_clause_state symbolic_state source ~locals:(Locals.singleton key self)
     ~types:(Locals.singleton key ty) ~substitution
 
 let find_type_declaration (environment : State.environment) (ty : Types.ty) =
@@ -296,15 +303,15 @@ let needs_predicate (environment : State.environment) ty =
   let reach = find_reach environment ty in
   reach.has_invariants || (reach.is_recursive && reach.has_bounded_scalar)
 
-let read_invariants (state : State.symbolic_state) ty term =
-  match find_invariants state.environment ty with
+let read_invariants (symbolic_state : State.symbolic_state) ty term =
+  match find_invariants symbolic_state.environment ty with
   | None -> Logic.Boolean true
   | Some (source, written) ->
-      let current = find_module state.environment state.environment.current in
+      let current = find_module symbolic_state.environment symbolic_state.environment.current in
       let hidden, shown =
-        List.partition (names_private_definition state.environment ~current) written
+        List.partition (names_private_definition symbolic_state.environment ~current) written
       in
-      let inner = make_type_state (State.guard_validating state ty) source ty term in
+      let inner = make_type_state (State.guard_validating symbolic_state ty) source ty term in
       Logic.conjunction
         ((if hidden = [] then [] else [ Logic.Apply (Logic.Symbol.Hidden_invariants ty, [ term ]) ])
         @ List.map (fun invariant -> snd (read_specification inner invariant)) shown)
@@ -341,55 +348,58 @@ let rec is_built_in_place ty = function
       is_built_in_place ty chosen || is_built_in_place ty other
   | _ -> false
 
-let rec make_typed_validity (state : State.symbolic_state) ~includes_ranges ty term =
-  match (Encoding.find_constructors state.environment ty, term) with
+let rec make_typed_validity (symbolic_state : State.symbolic_state) ~includes_ranges ty term =
+  match (Encoding.find_constructors symbolic_state.environment ty, term) with
   | None, _ -> if includes_ranges then Encoding.make_in_range ty term else Logic.Boolean true
-  | Some _, _ when is_among ty state.validating -> Logic.Boolean true
+  | Some _, _ when is_among ty symbolic_state.validating -> Logic.Boolean true
   | Some _, Logic.Operation (Ite, [ condition; chosen; other ]) when is_built_in_place ty term -> (
       match
-        ( make_typed_validity state ~includes_ranges ty chosen,
-          make_typed_validity state ~includes_ranges ty other )
+        ( make_typed_validity symbolic_state ~includes_ranges ty chosen,
+          make_typed_validity symbolic_state ~includes_ranges ty other )
       with
       | Logic.Boolean true, Logic.Boolean true -> Logic.Boolean true
       | valid_chosen, valid_other -> Logic.ite condition valid_chosen valid_other)
   | Some _, Logic.Apply (Logic.Symbol.Constructor _, _)
-    when is_built_in_place ty term && has_predicate state ty -> (
-      match read_invariants state ty term with
+    when is_built_in_place ty term && has_predicate symbolic_state ty -> (
+      match read_invariants symbolic_state ty term with
       | invariants ->
           Logic.( &&& ) invariants
             (Logic.conjunction
-               (map_parts state.environment ty term (make_typed_validity state ~includes_ranges)))
+               (map_parts symbolic_state.environment ty term
+                  (make_typed_validity symbolic_state ~includes_ranges)))
       | exception Facts.Unsupported _ -> Logic.Apply (Logic.Symbol.Valid ty, [ term ]))
-  | Some _, _ when has_predicate state ty -> Logic.Apply (Logic.Symbol.Valid ty, [ term ])
-  | Some _, _ when includes_ranges && has_bounded_scalar state.environment ty ->
+  | Some _, _ when has_predicate symbolic_state ty -> Logic.Apply (Logic.Symbol.Valid ty, [ term ])
+  | Some _, _ when includes_ranges && has_bounded_scalar symbolic_state.environment ty ->
       Logic.conjunction
-        (map_parts state.environment ty term
-           (make_typed_validity (State.guard_validating state ty) ~includes_ranges))
+        (map_parts symbolic_state.environment ty term
+           (make_typed_validity (State.guard_validating symbolic_state ty) ~includes_ranges))
   | Some _, _ -> Logic.Boolean true
 
-and has_predicate (state : State.symbolic_state) ty =
-  let predicates = (Query.read_private_state state.query private_state).has_predicate in
+and has_predicate (symbolic_state : State.symbolic_state) ty =
+  let predicates = (Query.read_private_state symbolic_state.query private_state).has_predicate in
   match Tables.Type_table.find_opt predicates ty with
   | Some has -> has
   | None ->
-      let has = needs_predicate state.environment ty in
+      let has = needs_predicate symbolic_state.environment ty in
       Tables.Type_table.replace predicates ty has;
-      if has then state_predicate state ty;
+      if has then state_predicate symbolic_state ty;
       has
 
-and state_predicate (state : State.symbolic_state) ty =
-  let query = state.query and environment = state.environment in
+and state_predicate (symbolic_state : State.symbolic_state) ty =
+  let query = symbolic_state.query and environment = symbolic_state.environment in
   let symbol = Query.make_fresh_name query "valid" in
   let value = Logic.Symbol symbol in
   let sort = Encoding.sort_of ty in
   let holds term = Logic.Apply (Logic.Symbol.Valid ty, [ term ]) in
-  let outside = State.guard_validating (State.enter_top_level ~bound:[ symbol ] state) ty in
+  let outside =
+    State.guard_validating (State.enter_top_level ~bound:[ symbol ] symbolic_state) ty
+  in
   let is_recursive_predicate field_type =
     is_recursive_part environment ~whole:ty field_type && has_predicate outside field_type
   in
   let mark = Query.mark query in
   let invariants, facts =
-    Facts.run_in_axiom_scope state [ symbol ] (fun scope ->
+    Facts.run_in_axiom_scope symbolic_state [ symbol ] (fun scope ->
         match read_invariants (State.guard_validating scope ty) ty value with
         | invariants when not (Query.mentions_fresh_since query mark invariants) -> Some invariants
         | _ -> None
@@ -465,48 +475,50 @@ and state_predicate (state : State.symbolic_state) ty =
           | _ -> Logic.forall ~trigger:[ holds constructed ] (parts, stated)))
     (list_parts environment ty)
 
-let rec make_checked_validity (state : State.symbolic_state) ~deep ty term =
-  match (Encoding.find_constructors state.environment ty, term) with
+let rec make_checked_validity (symbolic_state : State.symbolic_state) ~deep ty term =
+  match (Encoding.find_constructors symbolic_state.environment ty, term) with
   | None, _ -> Logic.Boolean true
-  | Some _, _ when is_among ty state.validating -> Logic.Boolean true
+  | Some _, _ when is_among ty symbolic_state.validating -> Logic.Boolean true
   | Some _, Logic.Operation (Ite, [ condition; chosen; other ]) ->
       Logic.ite condition
-        (make_checked_validity state ~deep ty chosen)
-        (make_checked_validity state ~deep ty other)
+        (make_checked_validity symbolic_state ~deep ty chosen)
+        (make_checked_validity symbolic_state ~deep ty other)
   | Some _, _ ->
-      let invariants = read_invariants state ty term in
+      let invariants = read_invariants symbolic_state ty term in
       let check_part field_type part =
-        if not (has_invariants state.environment field_type) then Logic.Boolean true
+        if not (has_invariants symbolic_state.environment field_type) then Logic.Boolean true
         else if is_built_in_place field_type part then
-          make_checked_validity state ~deep field_type part
-        else make_typed_validity state ~includes_ranges:false field_type part
+          make_checked_validity symbolic_state ~deep field_type part
+        else make_typed_validity symbolic_state ~includes_ranges:false field_type part
       in
       Logic.( &&& ) invariants
-        (if deep then Logic.conjunction (map_parts state.environment ty term check_part)
+        (if deep then Logic.conjunction (map_parts symbolic_state.environment ty term check_part)
          else Logic.Boolean true)
 
-let make_validity (state : State.symbolic_state) ~assuming ?(deep = true) ?(includes_ranges = false)
-    ty term =
-  if assuming then make_typed_validity state ~includes_ranges ty term
-  else make_checked_validity state ~deep ty term
+let make_validity (symbolic_state : State.symbolic_state) ~assuming ?(deep = true)
+    ?(includes_ranges = false) ty term =
+  if assuming then make_typed_validity symbolic_state ~includes_ranges ty term
+  else make_checked_validity symbolic_state ~deep ty term
 
-let assume_valid (state : State.symbolic_state) ty term =
-  Facts.assume state (make_validity state ~assuming:true ty term);
-  note_valid state ty term
+let assume_valid (symbolic_state : State.symbolic_state) ty term =
+  Facts.assume symbolic_state (make_validity symbolic_state ~assuming:true ty term);
+  note_valid symbolic_state ty term
 
-let assume_parts_valid (state : State.symbolic_state) ty term =
-  Facts.assume state
+let assume_parts_valid (symbolic_state : State.symbolic_state) ty term =
+  Facts.assume symbolic_state
     (Logic.conjunction
-       (map_parts state.environment ty term (fun field_type part ->
-            make_typed_validity state ~includes_ranges:false field_type part)))
+       (map_parts symbolic_state.environment ty term (fun field_type part ->
+            make_typed_validity symbolic_state ~includes_ranges:false field_type part)))
 
-let check_valid (state : State.symbolic_state) location ty term ~deep ~moment =
-  if state.makes_obligations && not (is_known_valid state ty term) then begin
-    (match make_validity state ~assuming:false ~deep ty term with
+let check_valid (symbolic_state : State.symbolic_state) location ty term ~deep ~moment =
+  if symbolic_state.makes_obligations && not (is_known_valid symbolic_state ty term) then begin
+    (match make_validity symbolic_state ~assuming:false ~deep ty term with
     | Logic.Boolean true -> ()
-    | valid -> Obligations.oblige state location (Invariant_may_fail { type_ = ty; moment }) valid);
+    | valid ->
+        Obligations.oblige symbolic_state location (Invariant_may_fail { type_ = ty; moment }) valid);
     if deep then begin
-      Facts.assume state (make_typed_validity state ~includes_ranges:false ty term);
-      note_valid state ty term
+      Facts.assume symbolic_state
+        (make_typed_validity symbolic_state ~includes_ranges:false ty term);
+      note_valid symbolic_state ty term
     end
   end

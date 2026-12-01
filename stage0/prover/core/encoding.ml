@@ -200,9 +200,9 @@ let make_in_range ty term =
              Logic.(less_equal (Integer low) term &&& less_equal term (Integer high)))
            ranges)
 
-let arrive (state : State.symbolic_state) prefix ty =
-  let value = Facts.declare_fresh state prefix (sort_of ty) in
-  Facts.assume state (make_in_range ty value);
+let arrive (symbolic_state : State.symbolic_state) prefix ty =
+  let value = Facts.declare_fresh symbolic_state prefix (sort_of ty) in
+  Facts.assume symbolic_state (make_in_range ty value);
   value
 
 let list_definition_bounds (lookups : Lookups.t) ~(current : Path.t) ~(condition : Types.condition)
@@ -246,16 +246,16 @@ let list_definition_bounds (lookups : Lookups.t) ~(current : Path.t) ~(condition
          list_self_bounds parameter @ Types.list_bounds generics parameter))
     condition
 
-let substitute_declared_type (state : State.symbolic_state) ty =
-  (Interface.Impls.normalize state.environment.lookups.interface
-     ~list_bounds:state.environment.bounds)
-    (Types.substitute state.substitution ty)
+let substitute_declared_type (symbolic_state : State.symbolic_state) ty =
+  (Interface.Impls.normalize symbolic_state.environment.lookups.interface
+     ~list_bounds:symbolic_state.environment.bounds)
+    (Types.substitute symbolic_state.substitution ty)
 
-let substitute_type (state : State.symbolic_state) ty =
-  Types.erase_views (substitute_declared_type state ty)
+let substitute_type (symbolic_state : State.symbolic_state) ty =
+  Types.erase_views (substitute_declared_type symbolic_state ty)
 
-let find_local_type (state : State.symbolic_state) local =
-  Option.map (substitute_type state) (Locals.find_opt local state.types)
+let find_local_type (symbolic_state : State.symbolic_state) local =
+  Option.map (substitute_type symbolic_state) (Locals.find_opt local symbolic_state.types)
 
 let find_impl (environment : State.environment) (trait : Types.trait_reference) (ty : Types.ty) =
   match
@@ -292,14 +292,14 @@ let rec find_part (environment : State.environment) ty term = function
       Option.bind (find_field_type environment ty None field) (fun field_type ->
           find_part environment field_type (select_field environment ty None field term) fields)
 
-let find_root (state : State.symbolic_state) root =
-  match (find_local_type state root, Locals.find_opt root state.locals) with
+let find_root (symbolic_state : State.symbolic_state) root =
+  match (find_local_type symbolic_state root, Locals.find_opt root symbolic_state.locals) with
   | Some ty, Some term -> Some (ty, term)
   | _ -> None
 
-let find_changed_part (state : State.symbolic_state) (part : State.changed_part) =
-  Option.bind (find_root state part.root) (fun (ty, term) ->
-      find_part state.environment ty term part.fields)
+let find_changed_part (symbolic_state : State.symbolic_state) (part : State.changed_part) =
+  Option.bind (find_root symbolic_state part.root) (fun (ty, term) ->
+      find_part symbolic_state.environment ty term part.fields)
 
 let rec replace_part (environment : State.environment) ty whole fields make_part =
   match fields with

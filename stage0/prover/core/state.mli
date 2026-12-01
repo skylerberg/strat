@@ -101,7 +101,7 @@ and definition_entry = {
 and ranked_value = { position : int; type_ : Types.ty; value : Logic.term }
 
 and function_exit = {
-  state : symbolic_state;
+  symbolic_state : symbolic_state;
   returned : Logic.term option;
   return_origin : Source.origin;
 }

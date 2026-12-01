@@ -80,13 +80,15 @@ let measure_held_gains (entry : State.symbolic_state) (changed : State.changed_p
        @ (No_gain :: (if elements_on_entry = Costs.zero then [] else [ Potential_without_elements ])),
        measure_gained ))
 
-let list_loop_costs (state : State.symbolic_state) (clauses : Mir.loop_clause list) ~held_gains =
+let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Mir.loop_clause list)
+    ~held_gains =
   List.map
     (fun (counter : Costs.counter) ->
       let gains, measure_gained = Lazy.force held_gains in
       let measure_gained =
         if counter.amortized then measure_gained
-        else fun gain at -> Counters.make_potential_credit state.query (measure_gained gain at)
+        else fun gain at ->
+          Counters.make_potential_credit symbolic_state.query (measure_gained gain at)
       in
       let gains =
         if counter.amortized then
@@ -98,13 +100,13 @@ let list_loop_costs (state : State.symbolic_state) (clauses : Mir.loop_clause li
             gains
         else gains
       in
-      let entry = Counters.lookup_spent state counter in
+      let entry = Counters.lookup_spent symbolic_state counter in
       let written =
         List.find_map
           (fun (clause : Mir.loop_clause) ->
             match clause with
             | Cost cost
-              when Costs.is_same_resource cost ~locals:state.locals counter
+              when Costs.is_same_resource cost ~locals:symbolic_state.locals counter
                    && Costs.classify_counting cost = counter.counting ->
                 Some cost
             | _ -> None)
@@ -115,7 +117,7 @@ let list_loop_costs (state : State.symbolic_state) (clauses : Mir.loop_clause li
         | Some written ->
             let gained_at_head =
               if List.mem Whole_potential gains && counter.counting <> Exactly then
-                Some (Facts.declare_fresh state "gained" Logic.Int)
+                Some (Facts.declare_fresh symbolic_state "gained" Logic.Int)
               else None
             in
             Clause_bound { written; gained_at_head; gain = No_gain }
@@ -127,7 +129,7 @@ let list_loop_costs (state : State.symbolic_state) (clauses : Mir.loop_clause li
                   List.filter_map
                     (fun gain ->
                       if gain = Potential_without_elements && needs_whole_potential then None
-                      else Some (gain, Facts.declare_fresh state "per" Logic.Int))
+                      else Some (gain, Facts.declare_fresh symbolic_state "per" Logic.Int))
                     gains;
                 one_iteration_bound = None;
               }
@@ -136,17 +138,17 @@ let list_loop_costs (state : State.symbolic_state) (clauses : Mir.loop_clause li
         match written with
         | Some written ->
             Conditions.find_obligation_condition
-              (Conditions.decide state.environment state.query ~substitution:Types.no_substitution
-                 written.holds_when)
+              (Conditions.decide symbolic_state.environment symbolic_state.query
+                 ~substitution:Types.no_substitution written.holds_when)
             <> Some []
         | None -> false
       in
       let holds_when =
-        if is_conditional_clause then state.environment.condition
-        else Counters.read_condition state counter
+        if is_conditional_clause then symbolic_state.environment.condition
+        else Counters.read_condition symbolic_state counter
       in
       { counter; entry; rule; measure_gained; holds_when })
-    (List.map fst state.spent)
+    (List.map fst symbolic_state.spent)
 
 let read_amount ?holds_when (at : State.symbolic_state) (cost : Mir.cost) =
   match cost.bound with
@@ -159,32 +161,34 @@ let make_clause_bound (counter : Costs.counter) ~since ~amount =
   | Exactly -> Logic.equal since amount
   | At_most -> Logic.less_equal since amount
 
-let oblige_clause (state : State.symbolic_state) cost (written : Mir.cost) ~moment ~since =
-  let amount = read_amount ~holds_when:cost.holds_when state written in
-  Obligations.oblige ~holds_when:cost.holds_when state
-    (Facts.locate state written.origin)
-    (Loop_cost_clause { clause = Facts.quote state.source written.origin; moment })
+let oblige_clause (symbolic_state : State.symbolic_state) cost (written : Mir.cost) ~moment ~since =
+  let amount = read_amount ~holds_when:cost.holds_when symbolic_state written in
+  Obligations.oblige ~holds_when:cost.holds_when symbolic_state
+    (Facts.locate symbolic_state written.origin)
+    (Loop_cost_clause { clause = Facts.quote symbolic_state.source written.origin; moment })
     (make_clause_bound cost.counter ~since ~amount)
 
 let make_count_bound ~(counter : Costs.counter) ~at ~bound =
   if counter.counting = Exactly then Logic.equal at bound else Logic.less_equal at bound
 
-let check_entry (state : State.symbolic_state) costs =
+let check_entry (symbolic_state : State.symbolic_state) costs =
   List.iter
     (fun cost ->
       match cost.rule with
       | Clause_bound { written; _ } ->
-          oblige_clause state cost written ~moment:On_entry ~since:Costs.zero
+          oblige_clause symbolic_state cost written ~moment:On_entry ~since:Costs.zero
       | Per_iteration _ -> ())
     costs
 
-let enter (state : State.symbolic_state) ~entry clauses ~holds ~changed =
-  let costs = list_loop_costs state clauses ~held_gains:(measure_held_gains state holds) in
+let enter (symbolic_state : State.symbolic_state) ~entry clauses ~holds ~changed =
+  let costs =
+    list_loop_costs symbolic_state clauses ~held_gains:(measure_held_gains symbolic_state holds)
+  in
   check_entry entry costs;
   {
     costs;
-    mark = Query.mark state.query;
-    recursive_costs_mark = Counters.count_recursive_costs_assumed state.query;
+    mark = Query.mark symbolic_state.query;
+    recursive_costs_mark = Counters.count_recursive_costs_assumed symbolic_state.query;
     changed;
   }
 
@@ -235,7 +239,8 @@ let make_step_cost (counter : Costs.counter) =
   | Metric Time -> Logic.int 1
   | Metric (Allocations | Allocated_bytes) | Calls _ -> Costs.zero
 
-let spend_step (state : State.symbolic_state) = Counters.spend state make_step_cost
+let spend_step (symbolic_state : State.symbolic_state) =
+  Counters.spend symbolic_state make_step_cost
 
 let find_constant_count bounds =
   List.find_map
@@ -325,7 +330,8 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
     ~(inside : State.symbolic_state) ~ends ~breaks =
   let location = Facts.locate head loop_at in
   let facts = Query.list_facts_since head.query loop.mark @ [ inside.condition ] in
-  let states = ends @ breaks and varies = Query.mentions_fresh_since head.query loop.mark in
+  let symbolic_states = ends @ breaks
+  and varies = Query.mentions_fresh_since head.query loop.mark in
   let constant_count =
     if assumes_recursive_costs head.query loop then None
     else
@@ -334,13 +340,15 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
   in
   List.iter
     (fun cost ->
-      let measure_spent (state : State.symbolic_state) =
+      let measure_spent (symbolic_state : State.symbolic_state) =
         Costs.since
           ~start:(Counters.lookup_spent head cost.counter)
-          (Counters.lookup_spent state cost.counter)
+          (Counters.lookup_spent symbolic_state cost.counter)
       in
       let spends_potential =
-        List.exists (fun state -> Costs.mentions_potential (measure_spent state)) states
+        List.exists
+          (fun symbolic_state -> Costs.mentions_potential (measure_spent symbolic_state))
+          symbolic_states
       in
       match cost.rule with
       | Clause_bound clause ->
@@ -353,8 +361,9 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
               Costs.mentions_potential term && not (List.mem term held_at_head)
             in
             List.exists
-              (fun state -> Costs.grows_with ~varies:is_moved_in (measure_spent state))
-              states
+              (fun symbolic_state ->
+                Costs.grows_with ~varies:is_moved_in (measure_spent symbolic_state))
+              symbolic_states
           in
           clause.gain <-
             (if Option.is_none clause.gained_at_head || not spends_potential then No_gain
@@ -364,26 +373,29 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
             (fun gained -> Facts.define head gained (cost.measure_gained clause.gain head))
             clause.gained_at_head;
           List.iter
-            (fun (state, moment) ->
-              oblige_clause state cost clause.written ~moment
+            (fun (symbolic_state, moment) ->
+              oblige_clause symbolic_state cost clause.written ~moment
                 ~since:
                   (Logic.add
-                     (Logic.subtract (Counters.lookup_spent state cost.counter) cost.entry)
-                     (cost.measure_gained clause.gain state)))
+                     (Logic.subtract (Counters.lookup_spent symbolic_state cost.counter) cost.entry)
+                     (cost.measure_gained clause.gain symbolic_state)))
             (List.map (fun exit_state -> (exit_state, Catalog.Prover.After_iteration)) ends
             @ List.map (fun exit_state -> (exit_state, Catalog.Prover.Where_left)) breaks)
       | Per_iteration per_iteration -> (
           let facts =
-            facts @ List.map (fun (state : State.symbolic_state) -> state.condition) states
+            facts
+            @ List.map
+                (fun (symbolic_state : State.symbolic_state) -> symbolic_state.condition)
+                symbolic_states
           in
           let measure_most (gain, per) =
             let gained_before = cost.measure_gained gain head in
-            let measure_iteration (state : State.symbolic_state) =
-              let gained = Logic.subtract (cost.measure_gained gain state) gained_before in
-              if gain = No_gain then measure_spent state
-              else Logic.normalize_linear (Logic.add (measure_spent state) gained)
+            let measure_iteration (symbolic_state : State.symbolic_state) =
+              let gained = Logic.subtract (cost.measure_gained gain symbolic_state) gained_before in
+              if gain = No_gain then measure_spent symbolic_state
+              else Logic.normalize_linear (Logic.add (measure_spent symbolic_state) gained)
             in
-            let spent = List.map measure_iteration states in
+            let spent = List.map measure_iteration symbolic_states in
             let amortize amount = Logic.normalize_linear (Costs.take_potential_as_zero amount) in
             let most =
               match
@@ -420,11 +432,11 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
                   per_iteration.one_iteration_bound <- Some { spent_at_head; bound }
               | _ -> ());
               List.iter2
-                (fun (state : State.symbolic_state) spent ->
-                  Obligations.oblige ~holds_when:cost.holds_when state location
+                (fun (symbolic_state : State.symbolic_state) spent ->
+                  Obligations.oblige ~holds_when:cost.holds_when symbolic_state location
                     Iteration_above_inferred_bound
                     (make_count_bound ~counter:cost.counter ~at:spent ~bound:per))
-                states spent
+                symbolic_states spent
           | Error unbounded ->
               let parts =
                 match List.map (Costs.list_unbounded_parts ~varies ~facts) unbounded with

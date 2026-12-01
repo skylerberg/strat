@@ -566,12 +566,12 @@ develop as well as make it easier to bootstrap the compiler in parts.
   the contract follows the value into a local and out of it, and nothing
   reads the form of the expression that an argument was written as. The
   contract of a parameter belongs to the symbolic state that binds the
-  parameter, `state.callbacks`: the first state of the definition being
-  proven, and the state that `Contracts.make_entry_state` builds to read a
-  clause of another definition, where the key is the argument. So a clause
-  that applies its function parameter finds that parameter's `requires`
-  wherever the clause is read: at a call, in a callee's axiom, in a
-  relation. Every other function value promises nothing. Each use of a
+  parameter, `symbolic_state.callbacks`: the first state of the definition
+  being proven, and the state that `Contracts.make_entry_state` builds to
+  read a clause of another definition, where the key is the argument. So a
+  clause that applies its function parameter finds that parameter's
+  `requires` wherever the clause is read: at a call, in a callee's axiom, in
+  a relation. Every other function value promises nothing. Each use of a
   function value reads that contract in one function:
 
   | Use | Function | Rule |

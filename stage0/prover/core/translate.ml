@@ -70,16 +70,16 @@ let rec run_blocking ?blocked_holders translate =
 let bind_parameters (empty : State.symbolic_state) (parameters : Mir.parameter list) =
   let bound =
     List.fold_left
-      (fun state (parameter : Mir.parameter) ->
-        let ty = Encoding.substitute_type state parameter.type_ in
+      (fun symbolic_state (parameter : Mir.parameter) ->
+        let ty = Encoding.substitute_type symbolic_state parameter.type_ in
         let prefix =
           match parameter.local with
           | Self -> "self"
           | _ -> "parameter." ^ Facts.read_parameter_name parameter
         in
-        let term = Encoding.arrive state prefix ty in
-        Validity.assume_valid state ty term;
-        State.bind state (Core_local parameter.local) ty term)
+        let term = Encoding.arrive symbolic_state prefix ty in
+        Validity.assume_valid symbolic_state ty term;
+        State.bind symbolic_state (Core_local parameter.local) ty term)
       empty parameters
   in
   State.snapshot_entry bound
@@ -113,12 +113,12 @@ let assume_precondition (start : State.symbolic_state) (source : State.source)
   let declared_requires = Facts.list_clauses own.requires in
   let assume_own () =
     List.fold_left
-      (fun state (requirement : Mir.formula) ->
-        let state, term =
-          Validity.read_specification ~holds_when:requirement.holds_when state requirement
+      (fun symbolic_state (requirement : Mir.formula) ->
+        let symbolic_state, term =
+          Validity.read_specification ~holds_when:requirement.holds_when symbolic_state requirement
         in
-        Facts.assume state term;
-        state)
+        Facts.assume symbolic_state term;
+        symbolic_state)
       start declared_requires
   in
   match (inherited, declared_requires) with
@@ -128,15 +128,16 @@ let assume_precondition (start : State.symbolic_state) (source : State.source)
   | Some (trait_clauses, inside), restated :: _ when start.environment.inherits_precondition ->
       ignore
         (List.fold_left
-           (fun state (requirement : Mir.formula) ->
-             let state, term =
-               Validity.read_specification ~holds_when:requirement.holds_when state requirement
+           (fun symbolic_state (requirement : Mir.formula) ->
+             let symbolic_state, term =
+               Validity.read_specification ~holds_when:requirement.holds_when symbolic_state
+                 requirement
              in
-             Obligations.oblige ~holds_when:requirement.holds_when state
-               (Facts.locate state requirement.origin)
+             Obligations.oblige ~holds_when:requirement.holds_when symbolic_state
+               (Facts.locate symbolic_state requirement.origin)
                (Impl_precondition { clause = Facts.quote source requirement.origin })
                term;
-             state)
+             symbolic_state)
            (State.restrict start trait_requires)
            declared_requires);
       let assumed = assume_own () in
@@ -181,17 +182,19 @@ let check_capability_conditions_against_the_trait (start : State.symbolic_state)
               in
               ignore
                 (List.fold_left
-                   (fun state (requirement : Mir.requirement) ->
-                     let state, term = Validity.read_specification state requirement.clause in
-                     Obligations.oblige state
-                       (Facts.locate state requirement.clause.origin)
+                   (fun symbolic_state (requirement : Mir.requirement) ->
+                     let symbolic_state, term =
+                       Validity.read_specification symbolic_state requirement.clause
+                     in
+                     Obligations.oblige symbolic_state
+                       (Facts.locate symbolic_state requirement.clause.origin)
                        (Impl_capability_condition
                           {
                             capability = conditional.capability;
                             clause = Facts.quote source requirement.clause.origin;
                           })
                        term;
-                     state)
+                     symbolic_state)
                    (State.restrict (State.restrict start trait_requires) trait_condition)
                    conditional.unless))
         own.conditional_uses
@@ -488,10 +491,12 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
     match ruled_out with
     | Some capability ->
         List.fold_left
-          (fun state (requirement : Mir.requirement) ->
-            let state, term = Validity.read_specification state requirement.clause in
-            Facts.assume state term;
-            state)
+          (fun symbolic_state (requirement : Mir.requirement) ->
+            let symbolic_state, term =
+              Validity.read_specification symbolic_state requirement.clause
+            in
+            Facts.assume symbolic_state term;
+            symbolic_state)
           start
           (list_conditions ~substitution capability own.conditional_uses)
     | None -> start
@@ -503,10 +508,10 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
     environment.measures;
   { start; cases; code = mir; parameters; output }
 
-let check_ensures entered (state : State.symbolic_state) location ~is_checked ~moment =
+let check_ensures entered (symbolic_state : State.symbolic_state) location ~is_checked ~moment =
   List.iter
     (fun case ->
-      let inside = case.bind_values state in
+      let inside = case.bind_values symbolic_state in
       List.iter
         (fun (ensured : Mir.formula) ->
           if is_checked ensured then
@@ -515,7 +520,7 @@ let check_ensures entered (state : State.symbolic_state) location ~is_checked ~m
             in
             Obligations.oblige ~holds_when:ensured.holds_when
               ~cited:(case.clauses.callee.key, ensured.origin)
-              state location
+              symbolic_state location
               (Postcondition
                  {
                    clause = Facts.quote case.clauses.callee ensured.origin;
@@ -536,42 +541,44 @@ let check_lent_part entered ({ lent_state; lent_origin } : State.lent_part) =
 
 let bind_returned entered (exit_ : State.function_exit) : State.function_exit =
   if Option.is_some entered.start.lent_part_type then exit_
-  else { exit_ with state = State.with_result exit_.state exit_.returned }
+  else { exit_ with symbolic_state = State.with_result exit_.symbolic_state exit_.returned }
 
-let check_returned_values entered ({ state; returned; return_origin } : State.function_exit) =
-  let exit_location = Facts.locate state return_origin in
+let check_returned_values entered
+    ({ symbolic_state; returned; return_origin } : State.function_exit) =
+  let exit_location = Facts.locate symbolic_state return_origin in
   (match (returned, entered.output) with
   | Some term, Some output ->
-      Validity.check_valid state exit_location output term ~deep:true ~moment:Returned_value
+      Validity.check_valid symbolic_state exit_location output term ~deep:true
+        ~moment:Returned_value
   | _ -> ());
   List.iter
     (fun (parameter : Mir.parameter) ->
       if parameter.mode = Language.Mode.Mut then
-        match Encoding.find_root state (Core_local parameter.local) with
+        match Encoding.find_root symbolic_state (Core_local parameter.local) with
         | Some (ty, term) ->
             let moment : Catalog.Prover.invariant_moment =
               match parameter.local with
               | Self -> Self_at_return
               | _ -> Mut_parameter_at_return (Facts.read_parameter_name parameter)
             in
-            Validity.check_valid state exit_location ty term ~deep:true ~moment
+            Validity.check_valid symbolic_state exit_location ty term ~deep:true ~moment
         | None -> ())
     entered.parameters
 
-let check_return entered ({ state; returned; return_origin } : State.function_exit) =
+let check_return entered ({ symbolic_state; returned; return_origin } : State.function_exit) =
   let lends = Option.is_some entered.start.lent_part_type in
-  let exit_location = Facts.locate state return_origin in
-  check_ensures entered state exit_location
+  let exit_location = Facts.locate symbolic_state return_origin in
+  check_ensures entered symbolic_state exit_location
     ~is_checked:(fun clause -> not (lends && Lending.holds_where_lent clause))
     ~moment:(if lends then At_lend_end else At_return);
   List.iter
     (fun case ->
-      let inside = case.bind_values ~result:returned state in
+      let inside = case.bind_values ~result:returned symbolic_state in
       List.iter
         (fun (promise : Cost_promises.promise) ->
           Cost_promises.check_promise
             ~cited:(promise.written_in.key, promise.clause.origin)
-            state promise ~at:(State.at_entry inside) ~location:exit_location)
+            symbolic_state promise ~at:(State.at_entry inside) ~location:exit_location)
         case.costs)
     entered.cases
 
@@ -738,18 +745,20 @@ let is_generic_owner (lookups : Lookups.t) (owner : Path.t) =
       | Some signature -> signature.generics <> [] || signature.capability_parameters <> []
       | None -> true)
 
-let prove_defaults (state : State.symbolic_state) owner =
-  let lookups = state.environment.lookups in
+let prove_defaults (symbolic_state : State.symbolic_state) owner =
+  let lookups = symbolic_state.environment.lookups in
   let is_generic = is_generic_owner lookups owner in
   List.filter_map
     (fun (default : Mir.code Mir.default) ->
       let path = Path.Default { owner; variant = default.variant; name = default.name } in
       ignore
-        (Lambdas.run_code state default.value.tree
+        (Lambdas.run_code symbolic_state default.value.tree
            ~type_:
-             (Encoding.substitute_type state
+             (Encoding.substitute_type symbolic_state
                 (Interface.Definition.read_constant_type lookups.interface path)));
-      if (not is_generic) && Cycles.is_evaluated_constant state.environment path default.value.tree
+      if
+        (not is_generic)
+        && Cycles.is_evaluated_constant symbolic_state.environment path default.value.tree
       then Some path
       else None)
     (match Mir.read_defaults lookups.mir owner with
@@ -805,10 +814,10 @@ let translate_constant (lookups : Lookups.t) (source : State.source) ~path =
   let start = start_proof lookups source ~current:path in
   match Mir.read_initializer lookups.mir path with
   | Some { form = code; _ } ->
-      let state = start in
-      Cycles.reject_constant_cycle state ~is_constant:true code;
+      let symbolic_state = start in
+      Cycles.reject_constant_cycle symbolic_state ~is_constant:true code;
       ignore
-        (Lambdas.run_code state code
+        (Lambdas.run_code symbolic_state code
            ~type_:(Interface.Definition.read_constant_type start.environment.lookups.interface path));
       {
         (make_outcome start.query) with

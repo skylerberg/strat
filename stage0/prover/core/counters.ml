@@ -71,13 +71,15 @@ let read_lambda_cost query lambda metric =
           cost.bound)
         (List.assoc_opt metric record.costs))
 
-let lookup_spent (state : State.symbolic_state) counter =
-  match List.assoc_opt counter state.spent with
+let lookup_spent (symbolic_state : State.symbolic_state) counter =
+  match List.assoc_opt counter symbolic_state.spent with
   | Some spent -> spent
-  | None -> Facts.raise_bug "a state is asked for the amount of a counter that it does not count"
+  | None ->
+      Facts.raise_bug "a symbolic state is asked for the amount of a counter that it does not count"
 
-let read_condition (state : State.symbolic_state) counter =
-  if List.mem counter state.conditional_counters then state.environment.condition else []
+let read_condition (symbolic_state : State.symbolic_state) counter =
+  if List.mem counter symbolic_state.conditional_counters then symbolic_state.environment.condition
+  else []
 
 let list_loop_counters (environment : State.environment) (query : Query.t) locals (body : Mir.body)
     =
@@ -126,21 +128,24 @@ let deduplicate counters =
     (fun distinct counter -> if List.mem counter distinct then distinct else distinct @ [ counter ])
     [] counters
 
-let count (state : State.symbolic_state) (sources : (Costs.counter * Types.condition) list) =
+let count (symbolic_state : State.symbolic_state) (sources : (Costs.counter * Types.condition) list)
+    =
   let counters = deduplicate (List.map fst sources) in
   State.set_costs
     ~conditional_counters:
       (List.filter (fun counter -> not (List.mem (counter, []) sources)) counters)
-    state
+    symbolic_state
     (List.map (fun counter -> (counter, Costs.zero)) counters)
 
-let spend (state : State.symbolic_state) (amount_of : Costs.counter -> Logic.term) =
-  State.set_costs state
-    (List.map (fun (counter, term) -> (counter, Logic.add term (amount_of counter))) state.spent)
+let spend (symbolic_state : State.symbolic_state) (amount_of : Costs.counter -> Logic.term) =
+  State.set_costs symbolic_state
+    (List.map
+       (fun (counter, term) -> (counter, Logic.add term (amount_of counter)))
+       symbolic_state.spent)
 
-let declare_unknown_amount (state : State.symbolic_state) (counter : Costs.counter) =
-  let amount = Facts.declare_fresh state "spent" Logic.Int in
-  Facts.assume state (Logic.less_equal (Costs.least_amount counter.resource) amount);
+let declare_unknown_amount (symbolic_state : State.symbolic_state) (counter : Costs.counter) =
+  let amount = Facts.declare_fresh symbolic_state "spent" Logic.Int in
+  Facts.assume symbolic_state (Logic.less_equal (Costs.least_amount counter.resource) amount);
   amount
 
 let make_potential_credit (query : Query.t) change =
@@ -213,10 +218,10 @@ let block_saved_potential (environment : State.environment) (query : Query.t) (h
         raise (Blocks_credited_potential (reached @ blocked));
       private_state.newly_blocked_holders <- reached @ private_state.newly_blocked_holders
 
-let spend_operation (state : State.symbolic_state) ~potential_change ~held ?(note = fun _ _ -> ())
-    (charge_of : Costs.counter -> Costs.charge) =
+let spend_operation (symbolic_state : State.symbolic_state) ~potential_change ~held
+    ?(note = fun _ _ -> ()) (charge_of : Costs.counter -> Costs.charge) =
   let change = Option.map Lazy.from_fun potential_change in
-  spend state (fun counter ->
+  spend symbolic_state (fun counter ->
       let ({ amount; counted } : Costs.charge) = charge_of counter in
       let find_change () =
         match Option.map Lazy.force change with
@@ -227,37 +232,40 @@ let spend_operation (state : State.symbolic_state) ~potential_change ~held ?(not
         match (counted, counter.amortized) with
         | No_potential, false -> amount
         | (Potential_change | Potential_growth), true ->
-            block_saved_potential state.environment state.query (held ());
+            block_saved_potential symbolic_state.environment symbolic_state.query (held ());
             amount
         | No_potential, true -> (
             match find_change () with
             | Some change ->
-                Logic.add amount (count_whole_potential state.environment state.query change)
-            | None -> declare_unknown_amount state counter)
+                Logic.add amount
+                  (count_whole_potential symbolic_state.environment symbolic_state.query change)
+            | None -> declare_unknown_amount symbolic_state counter)
         | Potential_change, false -> (
             match find_change () with
-            | Some change -> Logic.subtract amount (make_potential_credit state.query change)
-            | None -> declare_unknown_amount state counter)
+            | Some change ->
+                Logic.subtract amount (make_potential_credit symbolic_state.query change)
+            | None -> declare_unknown_amount symbolic_state counter)
         | Potential_growth, false -> (
             match find_change () with
             | Some change ->
                 Logic.subtract amount
-                  (make_potential_credit state.query (Logic.at_least_zero change))
+                  (make_potential_credit symbolic_state.query (Logic.at_least_zero change))
             | None -> amount)
       in
       note counter amount;
       amount)
 
-let spend_quantifier (state : State.symbolic_state) ~count ~mark ~bound
+let spend_quantifier (symbolic_state : State.symbolic_state) ~count ~mark ~bound
     ~(before : State.symbolic_state) ~(after : State.symbolic_state) =
-  spend state (fun counter ->
+  spend symbolic_state (fun counter ->
       let spent =
         match (List.assoc_opt counter before.spent, List.assoc_opt counter after.spent) with
         | Some start, Some total -> Costs.since ~start total
         | _ -> Costs.zero
       in
-      if Query.mentions_fresh_since state.query mark spent || Logic.mentions [ bound ] spent then
-        declare_unknown_amount state counter
+      if
+        Query.mentions_fresh_since symbolic_state.query mark spent || Logic.mentions [ bound ] spent
+      then declare_unknown_amount symbolic_state counter
       else
         match counter.counting with
         | Units ->
@@ -265,14 +273,16 @@ let spend_quantifier (state : State.symbolic_state) ~count ~mark ~bound
               (Logic.multiply (Logic.at_least_zero count) (Logic.add spent (Logic.int 1)))
               (Logic.int 1)
         | At_most | Exactly ->
-            if spent = Costs.zero then Costs.zero else declare_unknown_amount state counter)
+            if spent = Costs.zero then Costs.zero else declare_unknown_amount symbolic_state counter)
 
-let enter_body (state : State.symbolic_state) sources ~body =
-  count state
+let enter_body (symbolic_state : State.symbolic_state) sources ~body =
+  count symbolic_state
     (sources
     @
     match body with
-    | Some body -> list_loop_counters state.environment state.query state.locals body
+    | Some body ->
+        list_loop_counters symbolic_state.environment symbolic_state.query symbolic_state.locals
+          body
     | None -> [])
 
 type lambda_counters = {
@@ -395,13 +405,13 @@ let has_another_cost (query : Query.t) term ~captures ~bounds =
   | Some noted -> noted <> (list_bound_terms bounds, captures)
   | None -> false
 
-let note_lambda (state : State.symbolic_state) counters term ~captures ~bounds =
-  let private_state = read_private_state state.query in
+let note_lambda (symbolic_state : State.symbolic_state) counters term ~captures ~bounds =
+  let private_state = read_private_state symbolic_state.query in
   let assumes_recursive_costs =
     private_state.recursive_costs_assumed > counters.recursive_costs_mark
   in
   let checked_bounds =
-    if state.makes_obligations then Some (list_bound_terms bounds, captures) else None
+    if symbolic_state.makes_obligations then Some (list_bound_terms bounds, captures) else None
   in
   match Tables.Term_table.find_opt private_state.lambdas term with
   | None ->
@@ -415,7 +425,7 @@ let note_lambda (state : State.symbolic_state) counters term ~captures ~bounds =
           match List.assoc_opt metric record.costs with
           | Some existing when existing.bound = incoming.bound ->
               if existing.emitted then
-                List.iter (Obligations.emit_deferred state.query) incoming.obligations
+                List.iter (Obligations.emit_deferred symbolic_state.query) incoming.obligations
               else existing.obligations <- existing.obligations @ incoming.obligations
           | Some _ | None ->
               record.costs <- (metric, incoming) :: List.remove_assoc metric record.costs)

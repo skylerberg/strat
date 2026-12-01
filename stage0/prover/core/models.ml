@@ -10,10 +10,10 @@ let run_under_binder :
     Logic.term ->
     (State.symbolic_state -> 'read) ->
     State.symbolic_state * 'read * (Logic.term -> Logic.term) =
- fun state bound_symbol sort premise read ->
-  let body_state = State.under_binder state bound_symbol sort premise in
+ fun symbolic_state bound_symbol sort premise read ->
+  let body_state = State.under_binder symbolic_state bound_symbol sort premise in
   let body, with_facts =
-    Query.run_under_binder state.query bound_symbol (fun () -> read body_state)
+    Query.run_under_binder symbolic_state.query bound_symbol (fun () -> read body_state)
   in
   (body_state, body, with_facts)
 
@@ -177,31 +177,33 @@ let find_model (environment : State.environment) (query : Query.t) (ty : Types.t
     (fun model_of -> model_of term)
     (find_model_function environment query ty ~model:(Encoding.make_sequence_type element))
 
-let quantify_over (state : State.symbolic_state) (quantifier : Language.Quantifier.t)
+let quantify_over (symbolic_state : State.symbolic_state) (quantifier : Language.Quantifier.t)
     (range : quantified_range) ~bind ~read =
   let make ?count bound_symbol sort premise body_state bound_value =
-    let mark = Query.mark state.query in
+    let mark = Query.mark symbolic_state.query in
     let body_state, (after, body_value), with_facts =
       run_under_binder body_state bound_symbol sort premise (fun body_state ->
           read body_state bound_value)
     in
     let bound = [ (bound_symbol, sort) ] in
-    let state =
+    let symbolic_state =
       match count with
-      | Some count when state.makes_obligations ->
-          Counters.spend_quantifier state ~count ~mark ~bound:bound_symbol ~before:body_state ~after
-      | _ -> state
+      | Some count when symbolic_state.makes_obligations ->
+          Counters.spend_quantifier symbolic_state ~count ~mark ~bound:bound_symbol
+            ~before:body_state ~after
+      | _ -> symbolic_state
     in
     let term =
       match quantifier with
       | Forall -> Logic.forall (bound, Logic.( ==> ) premise body_value)
       | Exists -> Logic.Exists (bound, Logic.( &&& ) premise body_value)
     in
-    if Facts.is_in_home_package state then Query.note_written_quantifier state.query term;
-    (state, with_facts term)
+    if Facts.is_in_home_package symbolic_state then
+      Query.note_written_quantifier symbolic_state.query term;
+    (symbolic_state, with_facts term)
   in
-  let symbol = Query.make_fresh_name state.query "bound" in
-  let inner = State.with_bound state [ symbol ] in
+  let symbol = Query.make_fresh_name symbolic_state.query "bound" in
+  let inner = State.with_bound symbolic_state [ symbol ] in
   let each = Logic.Symbol symbol in
   match range with
   | Range_of_type ty ->
@@ -217,22 +219,24 @@ let quantify_over (state : State.symbolic_state) (quantifier : Language.Quantifi
         (Encoding.make_in_values type_ each ~low ~high ~inclusive)
         inner each
 
-let rec make_value_term (state : State.symbolic_state) (value : Types.value) =
+let rec make_value_term (symbolic_state : State.symbolic_state) (value : Types.value) =
   match value with
   | Value_parameter parameter -> (
-      match Types.find_argument parameter state.substitution with
+      match Types.find_argument parameter symbolic_state.substitution with
       | Some (Types.Value argument) when argument <> Value_parameter parameter ->
-          make_value_term state argument
+          make_value_term symbolic_state argument
       | _ -> substitute_value_term value)
   | Known _ | Value_variable _ | Value_error _ -> substitute_value_term value
 
-let make_array_model (state : State.symbolic_state) (ty : Types.ty) term =
+let make_array_model (symbolic_state : State.symbolic_state) (ty : Types.ty) term =
   match ty with
   | Types.Named { arguments = [ Types.Type element; Types.Value count ]; _ } -> (
-      match find_model state.environment state.query ty term ~element with
+      match find_model symbolic_state.environment symbolic_state.query ty term ~element with
       | Some sequence ->
-          Facts.assume state
-            (Logic.equal (make_sequence_length element sequence) (make_value_term state count));
+          Facts.assume symbolic_state
+            (Logic.equal
+               (make_sequence_length element sequence)
+               (make_value_term symbolic_state count));
           sequence
       | None -> Facts.raise_unsupported Whole_definition (Elements_of ty))
   | _ -> Facts.raise_unsupported Whole_definition (Elements_of ty)
