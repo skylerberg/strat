@@ -1450,7 +1450,8 @@ test "traits and conditional impl" {
 |---|---|---|
 | `Equal` | `==`, `!=` | `derives` or manual |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | `derives` (requires `Equal`) or manual |
-| `Hash` | `Map` key / `Set` element: `hash`, and `tiebreak`, a total order that agrees with `==` | `derives` (requires `Equal`) or manual |
+| `Encode` | `encoding`, the words that `hash` writes, where no unequal value's words start with another's | `derives Hash` writes it, or manual |
+| `Hash` | `Map` key / `Set` element: `hash`, which writes the words of `encoding`, and `tiebreak`, a total order that agrees with `==` | `derives` (requires `Equal`; writes `Encode` too) or manual |
 | `Default` | `Type.default()` | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |

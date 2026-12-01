@@ -265,6 +265,9 @@ let collapse_unchanged_condition ~(outer : symbolic_state) ~(entered : symbolic_
 let without_obligations (symbolic_state : symbolic_state) =
   { symbolic_state with makes_obligations = false }
 
+let with_obligations (symbolic_state : symbolic_state) =
+  { symbolic_state with makes_obligations = true }
+
 let run_without_obligations (symbolic_state : symbolic_state) run =
   Option.map
     (fun (after : symbolic_state) ->
