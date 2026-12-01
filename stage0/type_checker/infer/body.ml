@@ -103,12 +103,17 @@ let check_callback_contracts state env (written : Syntax.parameter list)
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
       | Parameter_declaration
-          { name; type_ = { kind = Function_type { inputs; clauses; _ }; _ }; _ }
-        when List.for_all (fun (input : Syntax.function_input) -> Option.is_some input.name) inputs
-             && List.exists
-                  (fun (clause : Syntax.clause) ->
-                    match clause.kind with Requires _ | Ensures _ -> true | _ -> false)
-                  clauses -> (
+          {
+            name;
+            type_ = { kind = Function_type { inputs = Named_inputs inputs; clauses; _ }; _ };
+            _;
+          }
+        when List.exists
+               (fun (clause : Syntax.function_type_clause) ->
+                 match clause.kind with
+                 | Function_requires _ | Function_ensures _ -> true
+                 | Function_uses _ | Function_modifies _ | Function_cost _ -> false)
+               clauses -> (
           match
             List.find_opt
               (fun (info : Types.parameter_info) -> info.name = name.text)
@@ -116,22 +121,20 @@ let check_callback_contracts state env (written : Syntax.parameter list)
           with
           | Some { type_ = Types.Function elaborated; _ } ->
               List.iter2
-                (fun (input : Syntax.function_input) (mode, type_) ->
-                  Option.iter
-                    (fun input_name -> State.declare state input_name type_ ~binding:Let ~mode)
-                    input.name)
+                (fun (input_name, _) (mode, type_) ->
+                  State.declare state input_name type_ ~binding:Let ~mode)
                 inputs elaborated.inputs;
               let check_clause env (value : Syntax.expression) =
                 Solver.run_in_statement state env (Written value.id) (fun () ->
                     Expressions.check state env value Types.bool)
               in
               List.iter
-                (fun (clause : Syntax.clause) ->
+                (fun (clause : Syntax.function_type_clause) ->
                   match clause.kind with
-                  | Requires value -> check_clause env value
-                  | Ensures value ->
+                  | Function_requires value -> check_clause env value
+                  | Function_ensures value ->
                       check_clause { env with output = Some (Returns elaborated.output) } value
-                  | _ -> ())
+                  | Function_uses _ | Function_modifies _ | Function_cost _ -> ())
                 clauses
           | _ -> ())
       | _ -> ())

@@ -90,14 +90,11 @@ and clone_type_expression writer (type_ : Syntax.type_expression) : Syntax.type_
         Function_type
           {
             inputs =
-              List.map
-                (fun (input : Syntax.function_input) : Syntax.function_input ->
-                  {
-                    name = Option.map (clone_name writer) input.name;
-                    mode = input.mode;
-                    type_ = clone_type_expression writer input.type_;
-                  })
-                inputs;
+              Unnamed_inputs
+                (List.map
+                   (fun (input : Syntax.function_input) : Syntax.function_input ->
+                     { mode = input.mode; type_ = clone_type_expression writer input.type_ })
+                   (Syntax_walk.list_function_inputs inputs));
             output = Option.map (clone_type_expression writer) output;
             clauses = [];
             may_modify_captures = false;

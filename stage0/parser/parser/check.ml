@@ -88,15 +88,15 @@ and check_placement cursor ~top (type_ : Syntax.type_expression) =
   | Function_type { inputs; output; clauses; _ } ->
       if not top then
         List.iter
-          (fun (clause : Syntax.clause) ->
+          (fun (clause : Syntax.function_type_clause) ->
             match clause.kind with
-            | Requires _ -> report cursor clause.id Misplaced_callback_requires
-            | Ensures _ -> report cursor clause.id Misplaced_callback_ensures
-            | _ -> ())
+            | Function_requires _ -> report cursor clause.id Misplaced_callback_requires
+            | Function_ensures _ -> report cursor clause.id Misplaced_callback_ensures
+            | Function_uses _ | Function_modifies _ | Function_cost _ -> ())
           clauses;
       List.iter
         (fun (input : Syntax.function_input) -> check_placement cursor ~top:false input.type_)
-        inputs;
+        (Syntax_walk.list_function_inputs inputs);
       Option.iter (check_placement cursor ~top:false) output
   | Path_type path -> check_path_placement cursor path
   | View_type viewed -> check_placement cursor ~top:false viewed

@@ -7,7 +7,7 @@ val check_integer :
   State.state -> State.env -> Syntax.expression -> subject:Catalog.Inference.integer_subject -> unit
 
 val check_measures : State.state -> State.env -> Syntax.expression list -> unit
-val check_cost : State.state -> State.env -> Syntax.cost -> unit
+val check_cost : State.state -> State.env -> Syntax.expression Syntax.cost -> unit
 val check_time_terminates : State.state -> Syntax.clause -> uses:Types.capability_set -> unit
 
 val check_under_condition :

@@ -44,6 +44,27 @@ let () =
         ~code:Function_type_names ~at:"fn(mut A) modifies a.b";
       Parse_support.expect_error "fn f(visit: (fn(a: mut A) modifies a.b modifies a.c)) {}"
         ~code:Repeated_clause ~at:"modifies a.c");
+  Harness.test "a function type with a rejected clause is an erroneous type" (fun () ->
+      Parse_support.expect_recovered_definitions ~codes:[ "parser.misplaced_condition" ]
+        "fn f(visit: (fn(a: A) requires a.b when A: Display)) {}"
+        [ "(fn f ((visit: error)) (block))" ];
+      Parse_support.expect_recovered_definitions ~codes:[ "parser.misplaced_condition" ]
+        "fn f(visit: (fn(A) uses Clock unless A: Display)) {}"
+        [ "(fn f ((visit: error)) (block))" ];
+      Parse_support.expect_recovered_definitions
+        ~codes:[ "parser.function_type_cost_bound" ]
+        "fn f(n: UInt64, visit: (fn(A) cost time <= n)) {}"
+        [ "(fn f ((n: UInt64) (visit: error)) (block))" ];
+      Parse_support.expect_recovered_definitions ~codes:[ "parser.function_type_names" ]
+        "fn f(visit: (fn(mut A) modifies a.b)) {}"
+        [ "(fn f ((visit: error)) (block))" ]);
+  Harness.test "a function type without a contract has unnamed inputs" (fun () ->
+      Parse_support.expect_recovered_definitions ~codes:[ "parser.function_type_names" ]
+        "fn f(visit: fn(a: A)) {}"
+        [ "(fn f ((visit: (fn (A)))) (block))" ];
+      Parse_support.expect_recovered_definitions ~codes:[ "parser.function_type_names" ]
+        "fn f(visit: (fn(a: A) uses Clock)) {}"
+        [ "(fn f ((visit: (fn (A) (uses Clock)))) (block))" ]);
   Harness.test "a missing body is reported" (fun () ->
       Parse_support.expect_error "fn f() -> Int64\nfn g() {}" ~code:Missing_body ~at:"\nfn g");
   Harness.test "self only in a method" (fun () ->

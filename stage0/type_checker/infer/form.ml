@@ -1659,8 +1659,8 @@ and build_for_loop form env (written : Syntax.statement) (iterable : Syntax.expr
                   { statements = [ statement ]; value = None })))
   | _ -> raise_bug "the checker recorded no iteration for a `for` loop"
 
-and build_cost form env ~origin ({ amortized; resource = written; bound } : Syntax.cost) : Core.cost
-    =
+and build_cost form env ~origin
+    ({ amortized; resource = written; bound } : Syntax.expression Syntax.cost) : Core.cost =
   {
     origin;
     amortized;
@@ -1947,36 +1947,34 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
                 default;
                 callback_contract =
                   (match type_.kind with
-                  | Function_type { inputs; clauses; _ }
+                  | Function_type { inputs = Named_inputs inputs; clauses; _ }
                     when List.exists
-                           (fun (clause : Syntax.clause) ->
-                             match clause.kind with Requires _ | Ensures _ -> true | _ -> false)
-                           clauses
-                         && List.for_all
-                              (fun (input : Syntax.function_input) -> Option.is_some input.name)
-                              inputs ->
+                           (fun (clause : Syntax.function_type_clause) ->
+                             match clause.kind with
+                             | Function_requires _ | Function_ensures _ -> true
+                             | Function_uses _ | Function_modifies _ | Function_cost _ -> false)
+                           clauses ->
                       let list_clauses select =
                         List.filter_map
-                          (fun (clause : Syntax.clause) ->
+                          (fun (clause : Syntax.function_type_clause) ->
                             Option.map (build_expression form env) (select clause.kind))
                           clauses
                       in
                       Some
                         {
                           inputs =
-                            List.filter_map
-                              (fun (input : Syntax.function_input) ->
-                                Option.map
-                                  (fun (input_name : Syntax.name) : Core.local ->
-                                    Declared { origin = input_name.id; name = input_name.text })
-                                  input.name)
+                            List.map
+                              (fun ((input_name : Syntax.name), _) : Core.local ->
+                                Declared { origin = input_name.id; name = input_name.text })
                               inputs;
                           requires =
                             list_clauses (function
-                              | Syntax.Requires value -> Some value
+                              | Syntax.Function_requires value -> Some value
                               | _ -> None);
                           ensures =
-                            list_clauses (function Syntax.Ensures value -> Some value | _ -> None);
+                            list_clauses (function
+                              | Syntax.Function_ensures value -> Some value
+                              | _ -> None);
                         }
                   | _ -> None);
               })

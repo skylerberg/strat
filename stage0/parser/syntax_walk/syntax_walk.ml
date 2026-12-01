@@ -11,6 +11,10 @@ let walk_path visit (path : Syntax.path) =
   List.iter visit.name path.modules;
   visit.name path.last
 
+let list_function_inputs : Syntax.function_inputs -> Syntax.function_input list = function
+  | Unnamed_inputs inputs -> inputs
+  | Named_inputs inputs -> List.map snd inputs
+
 let walk_block visit (block : Syntax.block) = List.iter visit.statement block.statements
 
 let rec walk_type_expression visit (type_ : Syntax.type_expression) =
@@ -21,13 +25,19 @@ let rec walk_type_expression visit (type_ : Syntax.type_expression) =
       visit.name base;
       visit.name key
   | Function_type { inputs; output; clauses; _ } ->
-      List.iter
-        (fun (input : Syntax.function_input) ->
-          Option.iter visit.name input.name;
-          walk_type_expression visit input.type_)
-        inputs;
+      (match inputs with
+      | Unnamed_inputs inputs ->
+          List.iter
+            (fun (input : Syntax.function_input) -> walk_type_expression visit input.type_)
+            inputs
+      | Named_inputs inputs ->
+          List.iter
+            (fun (name, (input : Syntax.function_input)) ->
+              visit.name name;
+              walk_type_expression visit input.type_)
+            inputs);
       Option.iter (walk_type_expression visit) output;
-      List.iter (walk_clause visit) clauses
+      List.iter (walk_function_type_clause visit) clauses
   | View_type viewed -> walk_type_expression visit viewed
   | Type_error -> ()
 
@@ -63,15 +73,24 @@ and walk_capability_use visit (use : Syntax.capability_use) =
   walk_condition visit use.unless;
   List.iter visit.expression use.unless_values
 
-and walk_cost visit (cost : Syntax.cost) =
-  (match cost.resource with
+and walk_resource visit : Syntax.resource -> unit = function
   | Calls (Call_parameter name) -> visit.name name
   | Calls (Call_capability capability) -> walk_path_type visit capability
   | Calls (Call_method (capability, name)) ->
       walk_path_type visit capability;
       visit.name name
-  | Metric _ -> ());
+  | Metric _ -> ()
+
+and walk_cost visit (cost : Syntax.expression Syntax.cost) =
+  walk_resource visit cost.resource;
   match cost.bound with Big_o value | At_most value | Exactly value -> visit.expression value
+
+and walk_function_type_clause visit (clause : Syntax.function_type_clause) =
+  match clause.kind with
+  | Function_uses capabilities -> List.iter (walk_capability_reference visit) capabilities
+  | Function_requires value | Function_ensures value -> visit.expression value
+  | Function_modifies parts -> List.iter visit.expression parts
+  | Function_cost cost -> walk_resource visit cost.resource
 
 and walk_clause visit (clause : Syntax.clause) =
   (match clause.kind with

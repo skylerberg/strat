@@ -36,13 +36,26 @@ and type_argument =
   | Constraint of name * type_expression
 
 and function_type = {
-  inputs : function_input list;
+  inputs : function_inputs;
   output : type_expression option;
-  clauses : clause list;
+  clauses : function_type_clause list;
   may_modify_captures : bool;
 }
 
-and function_input = { name : name option; mode : mode option; type_ : type_expression }
+and function_inputs =
+  | Unnamed_inputs of function_input list
+  | Named_inputs of (name * function_input) list
+
+and function_input = { mode : mode option; type_ : type_expression }
+and function_type_clause = function_type_clause_kind node
+
+and function_type_clause_kind =
+  | Function_uses of capability_reference list
+  | Function_requires of expression
+  | Function_ensures of expression
+  | Function_modifies of expression list
+  | Function_cost of Z.t cost
+
 and generic_parameter = generic_kind node
 
 and generic_kind =
@@ -66,7 +79,7 @@ and clause_kind =
   | Ensures of expression
   | Decreases of expression list
   | Modifies of expression list
-  | Cost of cost
+  | Cost of expression cost
   | Clause_error
 
 and capability_use = {
@@ -77,7 +90,7 @@ and capability_use = {
 
 and condition = bound_condition list
 and bound_condition = { subject : type_expression; bounds : path_type list; id : id }
-and cost = { amortized : bool; resource : resource; bound : bound }
+and 'amount cost = { amortized : bool; resource : resource; bound : 'amount bound }
 and resource = Metric of Language.Metric.t | Calls of call_target
 
 and call_target =
@@ -85,7 +98,7 @@ and call_target =
   | Call_capability of path_type
   | Call_method of path_type * name
 
-and bound = Big_o of expression | At_most of expression | Exactly of expression
+and 'amount bound = Big_o of 'amount | At_most of 'amount | Exactly of 'amount
 and expression = expression_kind node
 
 and expression_kind =
@@ -190,7 +203,7 @@ and loop_clause = { kind : loop_clause_kind; condition : condition; id : id }
 and loop_clause_kind =
   | Invariant of expression
   | Loop_decreases of expression list
-  | Loop_cost of cost
+  | Loop_cost of expression cost
 
 and arm = { patterns : pattern list; guard : expression option; body : statement; id : id }
 and pattern = pattern_kind node

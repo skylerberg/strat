@@ -79,19 +79,28 @@ and show_type_argument = function
   | Constraint (name, type_) -> name.text ^ " = " ^ show_type_expression type_
 
 and show_function_type { inputs; output; clauses; may_modify_captures } =
+  let show_input (input : Syntax.function_input) = show_moded input.mode input.type_ in
   make_form "fn"
     ([
        make_form ""
-         (List.map
-            (fun (input : Syntax.function_input) ->
-              (match input.name with Some name -> name.text ^ ": " | None -> "")
-              ^ (match input.mode with Some input_mode -> show_mode input_mode ^ " " | None -> "")
-              ^ show_type_expression input.type_)
-            inputs);
+         (match inputs with
+         | Unnamed_inputs inputs -> List.map show_input inputs
+         | Named_inputs inputs ->
+             List.map
+               (fun ((name : Syntax.name), input) -> name.text ^ ": " ^ show_input input)
+               inputs);
      ]
     @ [ show_optional (fun output -> "-> " ^ show_type_expression output) output ]
-    @ list show_clause clauses
+    @ list show_function_type_clause clauses
     @ if may_modify_captures then [ make_form "modifies" [ "captures" ] ] else [])
+
+and show_function_type_clause (clause : Syntax.function_type_clause) =
+  match clause.kind with
+  | Function_uses capabilities -> make_form "uses" (list show_capability_reference capabilities)
+  | Function_requires value -> make_form "requires" [ show_expression value ]
+  | Function_ensures value -> make_form "ensures" [ show_expression value ]
+  | Function_modifies parts -> make_form "modifies" (list show_expression parts)
+  | Function_cost cost_ -> show_cost Z.to_string cost_
 
 and show_moded written type_ =
   (match written with Some written -> show_mode written ^ " " | None -> "")
@@ -146,11 +155,12 @@ and show_clause (clause : Syntax.clause) =
     | Ensures value -> make_form "ensures" [ show_expression value ]
     | Decreases measures -> make_form "decreases" (list show_expression measures)
     | Modifies parts -> make_form "modifies" (list show_expression parts)
-    | Cost cost_ -> show_cost cost_
+    | Cost cost_ -> show_cost show_expression cost_
     | Clause_error -> "error")
     clause.condition
 
-and show_cost { amortized; resource; bound } =
+and show_cost : 'amount. ('amount -> string) -> 'amount Syntax.cost -> string =
+ fun show_amount { amortized; resource; bound } ->
   let resource =
     match resource with
     | Metric metric -> Language.Metric.show metric
@@ -161,9 +171,9 @@ and show_cost { amortized; resource; bound } =
   in
   let bound =
     match bound with
-    | Big_o value -> make_form "O" [ show_expression value ]
-    | At_most value -> make_form "<=" [ show_expression value ]
-    | Exactly value -> make_form "==" [ show_expression value ]
+    | Big_o amount -> make_form "O" [ show_amount amount ]
+    | At_most amount -> make_form "<=" [ show_amount amount ]
+    | Exactly amount -> make_form "==" [ show_amount amount ]
   in
   make_form "cost" [ (if amortized then "amortized" else ""); resource; bound ]
 
@@ -289,7 +299,7 @@ and show_loop_clause (clause : Syntax.loop_clause) =
     (match clause.kind with
     | Invariant value -> make_form "invariant" [ show_expression value ]
     | Loop_decreases measures -> make_form "decreases" (list show_expression measures)
-    | Loop_cost cost_ -> show_cost cost_)
+    | Loop_cost cost_ -> show_cost show_expression cost_)
     clause.condition
 
 and show_statement (statement : Syntax.statement) =

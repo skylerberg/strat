@@ -6,6 +6,7 @@ type visit = {
 }
 
 val ignore_all : visit
+val list_function_inputs : Syntax.function_inputs -> Syntax.function_input list
 val make_expression_visitor : (Syntax.expression -> unit) -> visit
 val walk_expression_children : visit -> Syntax.expression -> unit
 val walk_statement_children : visit -> Syntax.statement -> unit

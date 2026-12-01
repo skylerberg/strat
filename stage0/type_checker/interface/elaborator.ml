@@ -152,7 +152,7 @@ let resolve_parameter context (name : Syntax.name) =
       | None -> Ok parameter)
   | _ -> raise_bug "`%s` is not resolved as a generic parameter" name.text
 
-let find_literal_bound (bound : Syntax.bound) : Types.cost_bound option =
+let find_literal_bound (bound : Syntax.expression Syntax.bound) : Types.cost_bound option =
   match bound with
   | Big_o { kind = Integer _; _ } -> Some Order_of
   | At_most { kind = Integer limit; _ } -> Some (No_more_than limit)
@@ -175,8 +175,8 @@ let split_part (value : Syntax.expression) =
       Option.map (fun (root, fields) -> (root, fields, true)) (split_field_path base)
   | _ -> Option.map (fun (root, fields) -> (root, fields, false)) (split_field_path value)
 
-let elaborate_modifies context ~(parameters : clause_parameter list) (clauses : Syntax.clause list)
-    =
+let elaborate_modifies context ~(parameters : clause_parameter list)
+    (modified : Syntax.expression list list) =
   let report diagnostic = ignore (record_diagnostic context.diagnostics diagnostic) in
   let rec has_index (value : Syntax.expression) =
     match value.kind with
@@ -224,44 +224,40 @@ let elaborate_modifies context ~(parameters : clause_parameter list) (clauses : 
     && (other <> part || other_index < index)
   in
   List.concat_map
-    (fun (clause : Syntax.clause) ->
-      match clause.kind with
-      | Modifies entries -> (
-          let entry_parts = List.map elaborate_entry entries in
-          match List.filter_map Fun.id entry_parts with
-          | parts when List.length parts < List.length entry_parts -> []
-          | parts ->
-              let numbered_parts = List.mapi (fun index part -> (index, part)) parts in
-              List.filter_map
-                (fun ( index,
-                       ( (value : Syntax.expression),
-                         parameter,
-                         root_type,
-                         names,
-                         (part : Types.modified) ) ) ->
-                  match
-                    List.find_map
-                      (fun (other_index, (_, _, _, _, other)) ->
-                        if is_contained ~index part ~other_index other then Some other else None)
-                      numbered_parts
-                  with
-                  | Some (container : Types.modified) ->
-                      report (Repeated_part { at = Written value.id; parameter; part; container });
-                      None
-                  | None ->
-                      record_application context value.id
-                        (Modified_part_application
-                           {
-                             parameter;
-                             root_type;
-                             fields =
-                               List.map (fun (name : Syntax.name) -> (name.id, name.text)) names;
-                             is_elements = part.is_elements;
-                           });
-                      Some { Environment.origin = Written value.id; part })
-                numbered_parts)
-      | Uses _ | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error -> [])
-    clauses
+    (fun entries ->
+      let entry_parts = List.map elaborate_entry entries in
+      match List.filter_map Fun.id entry_parts with
+      | parts when List.length parts < List.length entry_parts -> []
+      | parts ->
+          let numbered_parts = List.mapi (fun index part -> (index, part)) parts in
+          List.filter_map
+            (fun ( index,
+                   ( (value : Syntax.expression),
+                     parameter,
+                     root_type,
+                     names,
+                     (part : Types.modified) ) ) ->
+              match
+                List.find_map
+                  (fun (other_index, (_, _, _, _, other)) ->
+                    if is_contained ~index part ~other_index other then Some other else None)
+                  numbered_parts
+              with
+              | Some (container : Types.modified) ->
+                  report (Repeated_part { at = Written value.id; parameter; part; container });
+                  None
+              | None ->
+                  record_application context value.id
+                    (Modified_part_application
+                       {
+                         parameter;
+                         root_type;
+                         fields = List.map (fun (name : Syntax.name) -> (name.id, name.text)) names;
+                         is_elements = part.is_elements;
+                       });
+                  Some { Environment.origin = Written value.id; part })
+            numbered_parts)
+    modified
 
 let list_modified_parts entries =
   List.map (fun (entry : Environment.modifies_entry) -> entry.part) entries
@@ -602,10 +598,20 @@ and elaborate_mode = function
   | Some Syntax.Mut -> Language.Mode.Mut
   | Some Own -> Language.Mode.Own
 
-and elaborate_common_clauses context ~parameters clauses =
+and elaborate_common_clauses context ~parameters (clauses : Syntax.clause list) =
   let uses = elaborate_uses context clauses in
-  report_time_of_run_forever context ~uses clauses;
-  let modifies_entries = elaborate_modifies context ~parameters clauses in
+  report_time_of_run_forever context ~uses
+    (List.filter_map
+       (fun (clause : Syntax.clause) ->
+         match clause.kind with Cost { resource = Metric Time; _ } -> Some clause.id | _ -> None)
+       clauses);
+  let modifies_entries =
+    elaborate_modifies context ~parameters
+      (List.filter_map
+         (fun (clause : Syntax.clause) ->
+           match clause.kind with Modifies entries -> Some entries | _ -> None)
+         clauses)
+  in
   (uses, modifies_entries)
 
 and elaborate_parameter_type context (written : Syntax.type_expression) : Types.ty =
@@ -618,23 +624,47 @@ and elaborate_parameter_type context (written : Syntax.type_expression) : Types.
 
 and elaborate_function_type context (written : Syntax.function_type) :
     (Types.function_type, Catalog.reported) Stdlib.result =
+  let written_inputs = Syntax_walk.list_function_inputs written.inputs in
   let inputs =
     List.map
       (fun (input : Syntax.function_input) ->
         let mode = elaborate_mode input.mode in
         (mode, elaborate_type context input.type_))
-      written.inputs
+      written_inputs
   in
   let output =
     match written.output with Some output -> elaborate_type context output | None -> Types.unit
   in
-  let parameters =
-    List.map2
-      (fun (input : Syntax.function_input) (mode, type_) ->
-        { name = Option.map (fun (name : Syntax.name) -> name.text) input.name; mode; type_ })
-      written.inputs inputs
+  let names =
+    match written.inputs with
+    | Unnamed_inputs unnamed -> List.map (fun _ -> None) unnamed
+    | Named_inputs named -> List.map (fun ((name : Syntax.name), _) -> Some name.text) named
   in
-  let uses, modifies_entries = elaborate_common_clauses context ~parameters written.clauses in
+  let parameters = List.map2 (fun name (mode, type_) -> { name; mode; type_ }) names inputs in
+  let uses =
+    Types.make_capability_set
+      (List.concat_map
+         (fun (clause : Syntax.function_type_clause) ->
+           match clause.kind with
+           | Function_uses capabilities ->
+               List.concat_map (elaborate_capability context) capabilities
+           | Function_requires _ | Function_ensures _ | Function_modifies _ | Function_cost _ -> [])
+         written.clauses)
+  in
+  report_time_of_run_forever context ~uses
+    (List.filter_map
+       (fun (clause : Syntax.function_type_clause) ->
+         match clause.kind with
+         | Function_cost { resource = Metric Time; _ } -> Some clause.id
+         | _ -> None)
+       written.clauses);
+  let modifies_entries =
+    elaborate_modifies context ~parameters
+      (List.filter_map
+         (fun (clause : Syntax.function_type_clause) ->
+           match clause.kind with Function_modifies entries -> Some entries | _ -> None)
+         written.clauses)
+  in
   match elaborate_costs context written.clauses with
   | Ok costs ->
       Ok
@@ -648,20 +678,16 @@ and elaborate_function_type context (written : Syntax.function_type) :
         }
   | Error report -> Error report
 
-and report_time_of_run_forever context ~uses (clauses : Syntax.clause list) =
+and report_time_of_run_forever context ~uses (time_costs : Syntax.id list) =
   if
     Types.has_capability (Built_in Run_forever) uses
     || Types.has_capability (Capability_unless_values (Built_in Run_forever)) uses
   then
     List.iter
-      (fun (clause : Syntax.clause) ->
-        match clause.kind with
-        | Cost { resource = Metric Time; _ } ->
-            ignore
-              (record_diagnostic context.diagnostics
-                 (Time_of_run_forever { at = Written clause.id }))
-        | _ -> ())
-      clauses
+      (fun time_cost ->
+        ignore
+          (record_diagnostic context.diagnostics (Time_of_run_forever { at = Written time_cost })))
+      time_costs
 
 and elaborate_uses context clauses =
   Types.make_capability_set
@@ -691,7 +717,8 @@ and elaborate_capability_uses context uses =
           else List.map (fun capability -> Types.Capability_unless_values capability) capabilities)
     uses
 
-and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib.result =
+and elaborate_costs context (clauses : Syntax.function_type_clause list) :
+    (Types.cost list, Catalog.reported) Stdlib.result =
   let report_error diagnostic = Error (record_diagnostic context.diagnostics diagnostic) in
   let elaborate_counted (path : Syntax.path_type) (method_ : Syntax.name option) :
       (Types.resource, Catalog.reported) Stdlib.result =
@@ -717,9 +744,9 @@ and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib
   in
   let costs =
     List.filter_map
-      (fun (clause : Syntax.clause) ->
+      (fun (clause : Syntax.function_type_clause) ->
         match clause.kind with
-        | Cost cost ->
+        | Function_cost cost ->
             let resource : (Types.resource, Catalog.reported) Stdlib.result =
               match cost.resource with
               | Metric metric -> Ok (Metric metric)
@@ -728,16 +755,17 @@ and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib
               | Calls (Call_parameter name) ->
                   report_error (Calls_through_parameter { at = Written name.id; name = name.text })
             in
-            let bound =
-              match find_literal_bound cost.bound with
-              | Some bound -> bound
-              | None -> raise_bug "a function type's cost bound is not an integer literal"
+            let bound : Types.cost_bound =
+              match cost.bound with
+              | Big_o _ -> Order_of
+              | At_most limit -> No_more_than limit
+              | Exactly amount -> Exactly_cost amount
             in
             Some
               (Result.map
                  (fun resource -> { Types.amortized = cost.amortized; resource; bound })
                  resource)
-        | _ -> None)
+        | Function_uses _ | Function_requires _ | Function_ensures _ | Function_modifies _ -> None)
       clauses
   in
   match List.find_map (function Error report -> Some report | Ok _ -> None) costs with
