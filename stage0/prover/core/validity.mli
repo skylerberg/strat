@@ -24,11 +24,14 @@ val make_validity :
   assuming:bool ->
   ?deep:bool ->
   ?includes_ranges:bool ->
+  ?includes_part_predicates:bool ->
   Types.ty ->
   Logic.term ->
   Logic.term
 
-val assume_valid : State.symbolic_state -> Types.ty -> Logic.term -> unit
+val assume_valid :
+  ?includes_part_predicates:bool -> State.symbolic_state -> Types.ty -> Logic.term -> unit
+
 val assume_parts_valid : State.symbolic_state -> Types.ty -> Logic.term -> unit
 
 val check_valid :

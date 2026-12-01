@@ -240,6 +240,7 @@ type reach = {
   has_invariants : bool;
   has_bounded_scalar : bool;
   needs_predicate : bool;
+  reaches_predicate : bool;
 }
 
 type components = { reaches : reach Tables.Type_table.t; mutable count : int }
@@ -271,15 +272,16 @@ let add_component (environment : State.environment) components members =
     List.exists (fun (reached : reach) -> reached.has_bounded_scalar) reached_outside
     || List.exists (fun part -> Option.is_some (Encoding.find_bounds part)) part_types
   in
+  let needs_predicate = has_invariants || (is_recursive && has_bounded_scalar) in
   let reach =
     {
       component = components.count;
       has_invariants;
       has_bounded_scalar;
-      needs_predicate =
-        has_invariants
-        || (is_recursive && has_bounded_scalar)
-        || List.exists (fun (reached : reach) -> reached.needs_predicate) reached_outside;
+      needs_predicate;
+      reaches_predicate =
+        needs_predicate
+        || List.exists (fun (reached : reach) -> reached.reaches_predicate) reached_outside;
     }
   in
   components.count <- components.count + 1;
@@ -309,6 +311,9 @@ let has_bounded_scalar (environment : State.environment) ty =
 
 let needs_predicate (environment : State.environment) ty =
   (find_reach environment ty).needs_predicate
+
+let reaches_predicate (environment : State.environment) ty =
+  (find_reach environment ty).reaches_predicate
 
 let read_invariants (symbolic_state : State.symbolic_state) ty term =
   match find_invariants symbolic_state.environment ty with
@@ -355,14 +360,17 @@ let rec is_built_in_place ty = function
       is_built_in_place ty chosen || is_built_in_place ty other
   | _ -> false
 
-let rec make_typed_validity (symbolic_state : State.symbolic_state) ~includes_ranges ty term =
-  match (Encoding.find_constructors symbolic_state.environment ty, term) with
+let rec make_typed_validity ?(includes_part_predicates = false)
+    (symbolic_state : State.symbolic_state) ~includes_ranges ty term =
+  let make_part_validity = make_typed_validity ~includes_part_predicates in
+  let environment = symbolic_state.environment in
+  match (Encoding.find_constructors environment ty, term) with
   | None, _ -> if includes_ranges then Encoding.make_in_range ty term else Logic.Boolean true
   | Some _, _ when is_among ty symbolic_state.validating -> Logic.Boolean true
   | Some _, Logic.Operation (Ite, [ condition; chosen; other ]) when is_built_in_place ty term -> (
       match
-        ( make_typed_validity symbolic_state ~includes_ranges ty chosen,
-          make_typed_validity symbolic_state ~includes_ranges ty other )
+        ( make_part_validity symbolic_state ~includes_ranges ty chosen,
+          make_part_validity symbolic_state ~includes_ranges ty other )
       with
       | Logic.Boolean true, Logic.Boolean true -> Logic.Boolean true
       | valid_chosen, valid_other -> Logic.ite condition valid_chosen valid_other)
@@ -372,14 +380,15 @@ let rec make_typed_validity (symbolic_state : State.symbolic_state) ~includes_ra
       | invariants ->
           Logic.( &&& ) invariants
             (Logic.conjunction
-               (map_parts symbolic_state.environment ty term
-                  (make_typed_validity symbolic_state ~includes_ranges)))
+               (map_parts environment ty term (make_part_validity symbolic_state ~includes_ranges)))
       | exception Facts.Unsupported _ -> Logic.Apply (Logic.Symbol.Valid ty, [ term ]))
   | Some _, _ when has_predicate symbolic_state ty -> Logic.Apply (Logic.Symbol.Valid ty, [ term ])
-  | Some _, _ when includes_ranges && has_bounded_scalar symbolic_state.environment ty ->
+  | Some _, _
+    when (includes_ranges && has_bounded_scalar environment ty)
+         || (includes_part_predicates && reaches_predicate environment ty) ->
       Logic.conjunction
-        (map_parts symbolic_state.environment ty term
-           (make_typed_validity (State.guard_validating symbolic_state ty) ~includes_ranges))
+        (map_parts environment ty term
+           (make_part_validity (State.guard_validating symbolic_state ty) ~includes_ranges))
   | Some _, _ -> Logic.Boolean true
 
 and has_predicate (symbolic_state : State.symbolic_state) ty =
@@ -503,12 +512,14 @@ let rec make_checked_validity (symbolic_state : State.symbolic_state) ~deep ty t
          else Logic.Boolean true)
 
 let make_validity (symbolic_state : State.symbolic_state) ~assuming ?(deep = true)
-    ?(includes_ranges = false) ty term =
-  if assuming then make_typed_validity symbolic_state ~includes_ranges ty term
+    ?(includes_ranges = false) ?includes_part_predicates ty term =
+  if assuming then
+    make_typed_validity ?includes_part_predicates symbolic_state ~includes_ranges ty term
   else make_checked_validity symbolic_state ~deep ty term
 
-let assume_valid (symbolic_state : State.symbolic_state) ty term =
-  Facts.assume symbolic_state (make_validity symbolic_state ~assuming:true ty term);
+let assume_valid ?includes_part_predicates (symbolic_state : State.symbolic_state) ty term =
+  Facts.assume symbolic_state
+    (make_validity symbolic_state ~assuming:true ?includes_part_predicates ty term);
   note_valid symbolic_state ty term
 
 let assume_parts_valid (symbolic_state : State.symbolic_state) ty term =

@@ -655,7 +655,7 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
       List.map
         (fun ty ->
           let term = Encoding.arrive start "law" ty in
-          Validity.assume_valid start ty term;
+          Validity.assume_valid ~includes_part_predicates:true start ty term;
           term)
         types
     in
