@@ -2871,3 +2871,28 @@ let () =
       in
       if bad_status <> 2 || not (String.includes ~affix:"Invalid binary name" bad_output) then
         fail "invalid name exited %d: %s" bad_status bad_output)
+
+let () =
+  test "a default argument computed by running is run again after the code it runs changes"
+    (fun () ->
+      let write elements count =
+        Printf.sprintf
+          "fn make_set() -> Set[Int64] {\n\
+          \  [%s]\n\
+           }\n\n\
+           fn count(values: own Set[Int64] = make_set()) -> UInt64 {\n\
+          \  values.length()\n\
+           }\n\n\
+           test \"counts the default set\" {\n\
+          \  assert count() == %d\n\
+           }\n"
+          elements count
+      in
+      let root = make_package [ ("main.truss", write "1, 2" 2) ] in
+      (match run_truss [ "test"; "--skip-proofs"; "-C"; root ] with
+      | 0, _ -> ()
+      | status, output -> fail "the first run exited with %d: %s" status output);
+      rewrite root "main.truss" (write "1, 2, 3" 3);
+      match run_truss [ "test"; "--skip-proofs"; "-C"; root ] with
+      | 0, _ -> ()
+      | status, output -> fail "the run after the edit exited with %d: %s" status output)
