@@ -230,9 +230,10 @@ let list_parts (environment : State.environment) ty =
 
 type reach = {
   component : int;
-  is_recursive : bool;
   has_invariants : bool;
   has_bounded_scalar : bool;
+  needs_predicate : bool;
+  reaches_predicate : bool;
 }
 
 type components = { reaches : reach Tables.Type_table.t; mutable count : int }
@@ -251,20 +252,29 @@ let add_component (environment : State.environment) components members =
   let reached_outside =
     List.filter_map (Tables.Type_table.find_opt components.reaches) part_types
   in
+  let is_recursive = List.exists is_in_component part_types in
+  let has_invariants =
+    List.exists (fun (reached : reach) -> reached.has_invariants) reached_outside
+    || List.exists
+         (fun member ->
+           Option.is_some (Encoding.find_constructors environment member)
+           && Option.is_some (find_invariants environment member))
+         members
+  in
+  let has_bounded_scalar =
+    List.exists (fun (reached : reach) -> reached.has_bounded_scalar) reached_outside
+    || List.exists (fun part -> Option.is_some (Encoding.find_bounds part)) part_types
+  in
+  let needs_predicate = has_invariants || (is_recursive && has_bounded_scalar) in
   let reach =
     {
       component = components.count;
-      is_recursive = List.exists is_in_component part_types;
-      has_invariants =
-        List.exists (fun (reached : reach) -> reached.has_invariants) reached_outside
-        || List.exists
-             (fun member ->
-               Option.is_some (Encoding.find_constructors environment member)
-               && Option.is_some (find_invariants environment member))
-             members;
-      has_bounded_scalar =
-        List.exists (fun (reached : reach) -> reached.has_bounded_scalar) reached_outside
-        || List.exists (fun part -> Option.is_some (Encoding.find_bounds part)) part_types;
+      has_invariants;
+      has_bounded_scalar;
+      needs_predicate;
+      reaches_predicate =
+        needs_predicate
+        || List.exists (fun (reached : reach) -> reached.reaches_predicate) reached_outside;
     }
   in
   components.count <- components.count + 1;
@@ -289,12 +299,12 @@ let is_recursive_part (environment : State.environment) ~whole field_type =
 
 let has_invariants (environment : State.environment) ty = (find_reach environment ty).has_invariants
 
-let has_bounded_scalar (environment : State.environment) ty =
-  (find_reach environment ty).has_bounded_scalar
-
 let needs_predicate (environment : State.environment) ty =
+  (find_reach environment ty).needs_predicate
+
+let has_part_validity (environment : State.environment) ~includes_ranges ty =
   let reach = find_reach environment ty in
-  reach.has_invariants || (reach.is_recursive && reach.has_bounded_scalar)
+  reach.reaches_predicate || (includes_ranges && reach.has_bounded_scalar)
 
 let read_invariants (frame : State.frame) ty term =
   match find_invariants frame.environment ty with
@@ -361,7 +371,7 @@ let rec make_typed_validity (frame : State.frame) ~includes_ranges ty term =
                (map_parts frame.environment ty term (make_typed_validity frame ~includes_ranges)))
       | exception Facts.Unsupported _ -> Logic.Apply (Logic.Symbol.Valid ty, [ term ]))
   | Some _, _ when has_predicate frame ty -> Logic.Apply (Logic.Symbol.Valid ty, [ term ])
-  | Some _, _ when includes_ranges && has_bounded_scalar frame.environment ty ->
+  | Some _, _ when has_part_validity frame.environment ~includes_ranges ty ->
       Logic.conjunction
         (map_parts frame.environment ty term
            (make_typed_validity (State.guard_validating frame ty) ~includes_ranges))

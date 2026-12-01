@@ -815,10 +815,14 @@ develop as well as make it easier to bootstrap the compiler in parts.
   solver needs no constructor axiom for a value that the proof itself
   built. A loop preserves the validity of each value it changes whose type
   has invariants; it decides that from the type, since the validity of a
-  value built in place may unfold to `true`. A type whose validity is only
-  the ranges of its fields has no predicate: its validity is those ranges,
-  written where a premise asks for them, and nothing where a value is
-  assumed valid. A type that holds itself, as a tree does, has the
+  value built in place may unfold to `true`. A type that reaches no
+  invariant and does not hold itself has no predicate. Its validity is the
+  ranges of its scalar fields and the predicates of its other parts,
+  written where a premise asks for them. Assuming such a value valid
+  states the predicate of each part whose type has one, and nothing of its
+  scalar fields, whose ranges typing gives. A record that holds a tree thus
+  assumes the tree valid, and the tree's laws, which hold of valid trees,
+  apply to it. A type that holds itself, as a tree does, has the
   predicate even without invariants, since its constructor axioms state the
   ranges of every part. A valid tree has valid children, which an
   induction over the tree's size needs: for a recursive part whose type
