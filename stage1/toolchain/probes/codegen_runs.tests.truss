@@ -1,9 +1,16 @@
 use codegen.backend
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.lowering
+use codegen.memory_layout
 use codegen.profile
 use pipeline
 use standard.files
 use standard.processes
+use standard_library.well_known
 use support.diagnostic
+use support.language
 use support.path
 use support.testing
 use support.x86_64_level
@@ -52,7 +59,12 @@ fn run_named_example_tests(text: String) -> List[NamedRecord]
   named
 }
 
-fn run_probe_tests(probe: Probe) -> List[backend.TestRecord]
+fn try_run_probe_tests(
+  probe: Probe,
+  evaluation_cpu_time_limit_ms: UInt64 = backend.default_evaluation_cpu_time_limit_ms,
+  test_packages: List[String] = ["example"],
+  time_limit_ms: UInt64 = 2000,
+) -> Result[List[backend.TestRecord], String]
   uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, Tasks
 {
   let frontend = check_probe_frontend(probe)
@@ -62,7 +74,10 @@ fn run_probe_tests(probe: Probe) -> List[backend.TestRecord]
     Panic.crash("the source has diagnostics: ${testing.show_diagnostics(diagnostics)}")
   }
   let lowered = pipeline.lower_and_check_ownership(frontend, is_proving: false, report_progress: fn(_) {})
-  let tests = list_probe_test_paths(frontend, package_name: "example")
+  var tests: List[path.ItemPath] = []
+  for package_name in test_packages {
+    mut tests.append(list_probe_test_paths(frontend, package_name: package_name))
+  }
   let ran = files.with_temporary_directory(fn(directory) {
     let setup = match pipeline.prepare_backend_setup(directory, x86_64_level.default) {
       Ok(prepared) => own prepared
@@ -75,15 +90,25 @@ fn run_probe_tests(probe: Probe) -> List[backend.TestRecord]
       setup.compiler,
       build_profile: profile.Profile.Development,
       programs_directory: setup.programs_dir,
+      evaluation_cpu_time_limit_ms: evaluation_cpu_time_limit_ms,
     )
-    match mut code_backend.run_tests(2000, tests, report_progress: fn(_) {}) {
-      Ok(records) => own records
-      Err(failure) => Panic.crash(code_backend.describe_failure(failure))
+    match mut code_backend.run_tests(time_limit_ms, tests, report_progress: fn(_) {}) {
+      Ok(records) => Ok(own records)
+      Err(failure) => Err(code_backend.describe_failure(failure))
     }
   })
   match own ran {
     Ok(records) => own records
     Err(error) => Panic.crash("no temporary directory: ${error}")
+  }
+}
+
+fn run_probe_tests(probe: Probe) -> List[backend.TestRecord]
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, Tasks
+{
+  match try_run_probe_tests(probe) {
+    Ok(records) => own records
+    Err(message) => Panic.crash(message)
   }
 }
 
@@ -2098,4 +2123,1231 @@ test "a caller without `Console` calls a copy of a callee whose `Console` has a 
 
     """
   expect_main_run(run_example_main(report_unless_quiet), expected: "count 1\ncount 2\n")
+}
+
+type CompiledItem(fragment: emit_c.Fragment, unit_text: String)
+
+fn compile_example_items(
+  text: String,
+  items: List[lowered.Item],
+  roots: List[path.ItemPath],
+  build_profile: profile.Profile = profile.Profile.Development,
+) -> List[CompiledItem]
+  uses Environment, FileRead, Panic, RunForever
+{
+  let frontend = check_probe_frontend(make_example_probe(text))
+  expect_probe_parses(frontend)
+  let lowered_program = pipeline.lower_and_check_ownership(frontend, is_proving: false, report_progress: fn(_) {})
+  var run_context = lowered_program.mir_context.copy()
+  pipeline.lower_run_closure(mut run_context, frontend.resolutions, roots, has_tests: false, report_progress: fn(_) {})
+  let lowering_context = lowering.make_lowering_context(run_context)
+  var cache = lowering.DropAndCopyCache.create()
+  var layout_env = memory_layout.LayoutEnvironment.create(
+    layout_system,
+    compute_shape: fn(shaped) { lowering.compute_lowering_shape(run_context.interface_table, run_context.program, shaped) },
+  )
+  var compiled: List[CompiledItem] = []
+  for item in items {
+    var current = item.copy()
+    var fragment: Option[emit_c.Fragment] = None
+    while fragment is None {
+      match lowering.lower_with_context(lowering_context, mut cache, mut layout_env, current) {
+        Ok(Compiled(lowered_fragment)) | Ok(Folded(fragment: lowered_fragment, ..)) => fragment = Some(own lowered_fragment)
+        Ok(Evaluate(evaluator, ..)) => current = own evaluator
+        Err(_) => Panic.crash("${lowered.show_item(current)} cannot be built")
+      }
+    }
+    let Some(built) = own fragment else {
+      Panic.crash("no fragment")
+    }
+    let unit_text = emit_c.render_units(
+      mut layout_env,
+      build_profile,
+      resolve_position: fn(site) { lowering.resolve_position(lowering_context, site) },
+      is_worked_on: fn(_) { true },
+      find_fragment: fn(_) { None },
+      fragments: [built.copy()],
+    )
+    mut compiled.push(CompiledItem(fragment: own built, unit_text: own unit_text))
+  }
+  compiled
+}
+
+fn compile_example_item(text: String, item: lowered.Item, root: path.ItemPath, build_profile: profile.Profile = profile.Profile.Development) -> CompiledItem
+  uses Environment, FileRead, Panic, RunForever
+{
+  match compile_example_items(text, items: [item.copy()], roots: [root.copy()], build_profile: build_profile).get(0) {
+    Some(compiled) => compiled.copy()
+    None => Panic.crash("nothing was compiled")
+  }
+}
+
+fn make_example_path(name: String) -> path.ItemPath
+  uses Panic
+{
+  path.ItemPath.Top(module_path: parse_probe_module("example.main"), name: name.copy())
+}
+
+fn make_example_item(name: String, assumed: List[path.ItemPath] = []) -> lowered.Item
+  uses Panic
+{
+  lowered.Item.Code(item_path: make_example_path(name), instantiation: ground.no_instantiation(), assumed: assumed.copy())
+}
+
+test "the console a program is given is a value its start owns and drops" uses Environment, FileRead, Panic, RunForever {
+  let main_using_the_console = """
+    fn main(arguments: List[String]) -> ExitCode
+      uses Console
+    {
+      Console.print_line("started")
+      ExitCode(0)
+    }
+
+    """
+  let compiled = compile_example_item(
+    main_using_the_console,
+    item: lowered.Item.Generated(generated: lowered.Generated.ProgramMain(entry_path: make_example_path("main"))),
+    root: make_example_path("main"),
+  )
+  let is_console_drop = compiled.fragment.references().any(fn(reference) {
+    reference is Drop(type_value: Named(item_path: Top(name, ..), ..)) && name == "SystemConsole"
+  })
+  if !is_console_drop {
+    Panic.crash("no drop of the console:\n${compiled.unit_text}")
+  }
+}
+
+test "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration" uses Environment, FileRead, Panic, RunForever {
+  let call_of_a_lending_method_that_never_lends = """
+    type Grid(cells: List[Int64])
+
+    fn Grid.broken(mut self) lends mut Int64
+      uses Panic
+    {
+      Panic.crash("no cell")
+    }
+
+    fn read(grid: mut Grid) -> Int64
+      uses Panic
+    {
+      mut grid.broken() + 1
+    }
+
+    test "reads" uses Panic {
+      var grid = Grid(cells: [1])
+      assert read(mut grid) == 2
+    }
+
+    """
+  let unit_text = compile_example_item(call_of_a_lending_method_that_never_lends, item: make_example_item("read"), root: make_example_path("read")).unit_text
+  if unit_text.contains("truss_lend") {
+    Panic.crash("a lend record in:\n${unit_text}")
+  }
+  if unit_text.contains("= {0};") {
+    Panic.crash("a zeroed declaration in:\n${unit_text}")
+  }
+}
+
+test "a derived equal stops at the first field that differs" uses Environment, FileRead, Panic, RunForever {
+  let impl_path = path.ItemPath.Impl(
+    module_path: parse_probe_module("example.main"),
+    trait_reference: path.Reference(path: well_known.make_path(well_known.Item.Equal), arguments: [], associated: []),
+    for_type: make_example_path("Both"),
+  )
+  let equal_path = well_known.make_impl_method_path(well_known.Method.EqualEqual, impl_path: own impl_path)
+  let unit_text = compile_example_item(
+    "type Both(first: Int64, second: Int64)\n  derives Equal\n",
+    item: lowered.Item.Code(item_path: equal_path.copy(), instantiation: ground.no_instantiation(), assumed: []),
+    root: equal_path,
+  ).unit_text
+  var branches: UInt64 = 0
+  for line in unit_text.split("\n") {
+    if line.starts_with("  if (") {
+      branches += 1
+    }
+  }
+  if branches != 1 {
+    Panic.crash("expected a branch after each field but the last, got ${branches}:\n${unit_text}")
+  }
+}
+
+test "an index of a list, a range, or an array, and a loop over one, call no lending method" uses Environment, FileRead, Panic, RunForever {
+  let names = ["list_at", "range_at", "array_at", "list_add", "array_add", "list_sum", "array_sum", "list_bump"]
+  var items: List[lowered.Item] = []
+  var roots: List[path.ItemPath] = []
+  for name in names {
+    mut items.push(make_example_item(name))
+    mut roots.push(make_example_path(name))
+  }
+  let source = """
+    fn list_at(items: own List[Int64]) -> Int64 {
+      items[2]
+    }
+
+    fn range_at(items: List[Int64]) -> Int64 {
+      items[2]
+    }
+
+    fn array_at(items: Array[Int64, 4]) -> Int64 {
+      items[2]
+    }
+
+    fn list_add(items: mut List[Int64]) {
+      items[2] += 5
+    }
+
+    fn array_add(items: mut Array[Int64, 4]) {
+      items[2] += 5
+    }
+
+    fn list_sum(items: own List[Int64]) -> Int64 {
+      var total: Int64 = 0
+      for item in items {
+        total += item
+      }
+      total
+    }
+
+    fn array_sum(items: Array[Int64, 4]) -> Int64 {
+      var total: Int64 = 0
+      for item in items {
+        total += item
+      }
+      total
+    }
+
+    fn list_bump(items: mut List[Int64]) {
+      for item in mut items {
+        item += 1
+      }
+    }
+
+    """
+  let compiled = compile_example_items(source, items: items, roots: roots)
+  for index in 0..names.length() {
+    if compiled[index].unit_text.contains("truss_lend") {
+      Panic.crash("expected no lend record in `${names[index]}`:\n${compiled[index].unit_text}")
+    }
+  }
+}
+
+test "a C local is named after the Truss local it holds, and no other is named" uses Environment, FileRead, Panic, RunForever {
+  let unit_text = compile_example_item(
+    "fn sum(items: List[Int64]) -> Int64 {\n  var total: Int64 = 0\n  for item in items {\n    total += item\n  }\n  total\n}\n",
+    item: make_example_item("sum"),
+    root: make_example_path("sum"),
+  ).unit_text
+  for name in ["_items", "_total", "_item"] {
+    if !unit_text.contains(name) {
+      Panic.crash("no ${name} in:\n${unit_text}")
+    }
+  }
+  for name in ["_binding", "_index", "_position"] {
+    if unit_text.contains(name) {
+      Panic.crash("${name} in:\n${unit_text}")
+    }
+  }
+}
+
+type PresumedLine(text: String, file: String, line: UInt64)
+
+fn parse_line_number(text: String) -> UInt64
+  uses Panic
+{
+  var number: UInt64 = 0
+  for byte in text.bytes() {
+    if byte < 48 || byte > 57 {
+      Panic.crash("a line control without a number: ${text}")
+    }
+    number = number * 10 + UInt64.from(byte - 48)
+  }
+  number
+}
+
+fn list_presumed_lines(unit_text: String) -> List[PresumedLine]
+  uses Panic
+{
+  var file = "".copy()
+  var line: UInt64 = 0
+  var presumed: List[PresumedLine] = []
+  for text in unit_text.split("\n") {
+    if text.starts_with("#line ") {
+      let rest = text.substring(6, to: text.length())
+      let Some(parts) = rest.split_once(" ") else {
+        Panic.crash("a line control without a file: ${text}")
+      }
+      line = parse_line_number(parts.first)
+      let unquoted = parts.second.strip_prefix("\"").unwrap_or(parts.second)
+      file = unquoted.strip_suffix("\"").unwrap_or(unquoted).copy()
+    } else {
+      mut presumed.push(PresumedLine(text: text.copy(), file: file.copy(), line: line))
+      line += 1
+    }
+  }
+  presumed
+}
+
+fn expect_presumed_at(unit_text: String, affix: String, line: UInt64)
+  uses Panic
+{
+  var found: Option[PresumedLine] = None
+  for presumed in list_presumed_lines(unit_text) {
+    if presumed.text.contains(affix) {
+      found = Some(presumed.copy())
+    }
+  }
+  match found {
+    Some(presumed) => if presumed.file != "example/main.truss" || presumed.line != line {
+      Panic.crash("${affix} is at ${presumed.file}:${presumed.line}, not example/main.truss:${line}, in:\n${unit_text}")
+    }
+    None => Panic.crash("no line has ${affix} in:\n${unit_text}")
+  }
+}
+
+fn calls_of(name: String) -> String
+  uses Panic
+{
+  "${emit_c.make_symbol(make_example_item(name))}("
+}
+
+fn render_example_unit(text: String, name: String, build_profile: profile.Profile) -> String
+  uses Environment, FileRead, Panic, RunForever
+{
+  compile_example_item(text, item: make_example_item(name), root: make_example_path(name), build_profile: build_profile).unit_text
+}
+
+test "a release unit puts each call on the line of the Truss call" uses Environment, FileRead, Panic, RunForever {
+  let calls_on_two_lines = """
+    fn scale(value: Int64, factor: Int64) -> Int64 {
+      let product = multiply(value, factor)
+      offset(product)
+    }
+
+    fn multiply(value: Int64, factor: Int64) -> Int64 {
+      value * factor
+    }
+
+    fn offset(product: Int64) -> Int64 {
+      product + 1
+    }
+
+    """
+  let unit_text = render_example_unit(calls_on_two_lines, name: "scale", build_profile: profile.Profile.Release)
+  expect_presumed_at(unit_text, affix: calls_of("scale"), line: 1)
+  expect_presumed_at(unit_text, affix: calls_of("multiply"), line: 2)
+  expect_presumed_at(unit_text, affix: calls_of("offset"), line: 3)
+}
+
+test "a development unit has no line control" uses Environment, FileRead, Panic, RunForever {
+  let calls_on_two_lines = """
+    fn scale(value: Int64, factor: Int64) -> Int64 {
+      let product = multiply(value, factor)
+      offset(product)
+    }
+
+    fn multiply(value: Int64, factor: Int64) -> Int64 {
+      value * factor
+    }
+
+    fn offset(product: Int64) -> Int64 {
+      product + 1
+    }
+
+    """
+  let unit_text = render_example_unit(calls_on_two_lines, name: "scale", build_profile: profile.Profile.Development)
+  if unit_text.contains("#line") {
+    Panic.crash("a line control in:\n${unit_text}")
+  }
+}
+
+test "every C line of an allocating assignment is on the line of its Truss call" uses Environment, FileRead, Panic, RunForever {
+  let indirect_variant = """
+    type Boxed =
+      | Empty
+      | indirect Full(value: Int64)
+
+    fn box(value: Int64) -> Boxed {
+      Boxed.Full(value)
+    }
+
+    """
+  let unit_text = render_example_unit(indirect_variant, name: "box", build_profile: profile.Profile.Release)
+  var allocating: List[PresumedLine] = []
+  for presumed in list_presumed_lines(unit_text) {
+    if presumed.file == "example/main.truss" && presumed.text.contains("block") {
+      mut allocating.push(presumed.copy())
+    }
+  }
+  if allocating.length() < 3 {
+    Panic.crash("an allocating assignment of fewer than three lines in:\n${unit_text}")
+  }
+  for presumed in allocating {
+    if presumed.line != 6 {
+      Panic.crash("`${presumed.text}` is at line ${presumed.line}, not 6, in:\n${unit_text}")
+    }
+  }
+}
+
+test "every line of a release unit for a drop is on <generated>" uses Environment, FileRead, Panic, RunForever {
+  let named = ground.Type.Named(item_path: make_example_path("Named"), arguments: [])
+  let unit_text = compile_example_item(
+    "type Named(name: String)\n",
+    item: lowered.Item.Drop(type_value: own named),
+    root: make_example_path("Named"),
+    build_profile: profile.Profile.Release,
+  ).unit_text
+  for presumed in list_presumed_lines(unit_text) {
+    if !presumed.text.is_empty() && presumed.file != "<generated>" {
+      Panic.crash("`${presumed.text}` is at ${presumed.file}:${presumed.line}, in:\n${unit_text}")
+    }
+  }
+}
+
+test "moving a definition changes only the line numbers of its release unit" uses Environment, FileRead, Panic, RunForever {
+  let calls_on_two_lines = """
+    fn scale(value: Int64, factor: Int64) -> Int64 {
+      let product = multiply(value, factor)
+      offset(product)
+    }
+
+    fn multiply(value: Int64, factor: Int64) -> Int64 {
+      value * factor
+    }
+
+    fn offset(product: Int64) -> Int64 {
+      product + 1
+    }
+
+    """
+  let moved = "\n\n${calls_on_two_lines}"
+  testing.expect_strings(
+    "development unit",
+    expected: [render_example_unit(calls_on_two_lines, name: "scale", build_profile: profile.Profile.Development)],
+    actual: [render_example_unit(moved, name: "scale", build_profile: profile.Profile.Development)],
+  )
+  expect_presumed_at(render_example_unit(moved, name: "scale", build_profile: profile.Profile.Release), affix: calls_of("multiply"), line: 4)
+}
+
+fn make_panic_assumed() -> List[path.ItemPath] {
+  [well_known.make_builtin_capability_path(language.BuiltinCapability.Panic)]
+}
+
+test "a caller without `Panic` calls a copy of a callee with a condition on values that panics nowhere" uses Environment, FileRead, Panic, RunForever {
+  let callee_with_a_condition_on_values = """
+    fn scaled(count: Int64) -> Int64
+      uses Panic unless Int64.minimum <= count * 1000 && count * 1000 <= Int64.maximum
+      ensures result == count * 1000
+    {
+      count * 1000
+    }
+
+    fn five_thousand() -> Int64 {
+      scaled(5)
+    }
+
+    fn scaled_or_panic(count: Int64) -> Int64
+      uses Panic
+    {
+      scaled(count)
+    }
+
+    """
+  let assuming = make_example_item("scaled", assumed: make_panic_assumed())
+  let checking = make_example_item("scaled")
+  let compiled = compile_example_items(
+    callee_with_a_condition_on_values,
+    items: [make_example_item("five_thousand"), make_example_item("scaled_or_panic"), assuming.copy(), checking.copy()],
+    roots: [make_example_path("five_thousand"), make_example_path("scaled_or_panic")],
+    build_profile: profile.Profile.Release,
+  )
+  if !compiled[0].fragment.references().contains(assuming) {
+    Panic.crash("five_thousand calls no copy of scaled that assumes its condition")
+  }
+  if !compiled[1].fragment.references().contains(checking) {
+    Panic.crash("scaled_or_panic calls no copy of scaled that checks")
+  }
+  if compiled[2].unit_text.contains("truss_runtime_panic") {
+    Panic.crash("the copy that assumes the condition panics:\n${compiled[2].unit_text}")
+  }
+  if !compiled[3].unit_text.contains("truss_runtime_panic") {
+    Panic.crash("the copy that checks does not panic:\n${compiled[3].unit_text}")
+  }
+}
+
+fn find_called_instance(fragment: emit_c.Fragment, name: String) -> Option[lowered.Item] {
+  for reference in fragment.references() {
+    if reference is Code(item_path: Top(name: callee, ..), ..) && callee == name {
+      return Some(reference.copy())
+    }
+  }
+  None
+}
+
+fn list_scaled_copies(fragment: emit_c.Fragment) -> List[Bool] {
+  var copies: List[Bool] = []
+  for reference in fragment.references() {
+    if reference is Code(item_path: Method(name, ..), assumed, ..) && name == "scaled" {
+      mut copies.push(!assumed.is_empty())
+    }
+  }
+  copies
+}
+
+test "a call through a bound reaches the copy of an impl's method that the caller's capabilities pick" uses Environment, FileRead, Panic, RunForever {
+  let trait_method_with_a_condition_on_values = """
+    trait Scaled {
+      fn scaled(self, count: Int64) -> Int64
+        uses Panic unless Int64.minimum <= count * 1000 && count * 1000 <= Int64.maximum
+    }
+
+    type Thousand(unit: Int64)
+
+    impl Scaled for Thousand {
+      fn scaled(self, count: Int64) -> Int64
+        uses Panic unless Int64.minimum <= count * 1000 && count * 1000 <= Int64.maximum
+      {
+        count * 1000
+      }
+    }
+
+    fn five_thousand[Scale: Scaled](scale: Scale) -> Int64 {
+      scale.scaled(5)
+    }
+
+    fn proven() -> Int64 {
+      five_thousand(Thousand(unit: 1))
+    }
+
+    fn scaled_or_panic[Scale: Scaled](scale: Scale, count: Int64) -> Int64
+      uses Panic
+    {
+      scale.scaled(count)
+    }
+
+    fn panicking(count: Int64) -> Int64
+      uses Panic
+    {
+      scaled_or_panic(Thousand(unit: 1), count: count)
+    }
+
+    """
+  let roots = [make_example_path("proven"), make_example_path("panicking")]
+  let callers = compile_example_items(trait_method_with_a_condition_on_values, items: [make_example_item("proven"), make_example_item("panicking")], roots: roots, build_profile: profile.Profile.Release)
+  let Some(five_thousand) = find_called_instance(callers[0].fragment, name: "five_thousand") else {
+    Panic.crash("five_thousand calls no copy of scaled that assumes its condition")
+  }
+  let Some(scaled_or_panic) = find_called_instance(callers[1].fragment, name: "scaled_or_panic") else {
+    Panic.crash("scaled_or_panic calls no copy of scaled that checks")
+  }
+  let instances = compile_example_items(trait_method_with_a_condition_on_values, items: [own five_thousand, own scaled_or_panic], roots: roots, build_profile: profile.Profile.Release)
+  if list_scaled_copies(instances[0].fragment) != [true] {
+    Panic.crash("five_thousand calls no copy of scaled that assumes its condition")
+  }
+  if list_scaled_copies(instances[1].fragment) != [false] {
+    Panic.crash("scaled_or_panic calls no copy of scaled that checks")
+  }
+}
+
+test "a call of a function value in a copy that assumes its condition is unreachable" uses Environment, FileRead, Panic, RunForever {
+  let call_of_a_function_value_in_a_copy_that_assumes_its_condition = """
+    fn measured(size: (fn() -> Int64 uses Panic), count: Int64) -> Int64
+      uses Panic unless count < 10
+    {
+      if count >= 10 {
+        size()
+      } else {
+        count
+      }
+    }
+
+    fn small(size: (fn() -> Int64 uses Panic)) -> Int64 {
+      measured(size, count: 3)
+    }
+
+    """
+  let measured = make_example_item("measured", assumed: make_panic_assumed())
+  let compiled = compile_example_items(
+    call_of_a_function_value_in_a_copy_that_assumes_its_condition,
+    items: [make_example_item("small"), measured.copy()],
+    roots: [make_example_path("small")],
+    build_profile: profile.Profile.Release,
+  )
+  if !compiled[0].fragment.references().contains(measured) {
+    Panic.crash("small calls no copy of measured that assumes its condition")
+  }
+  if compiled[1].unit_text.contains("truss_runtime_panic") {
+    Panic.crash("the copy that assumes the condition panics:\n${compiled[1].unit_text}")
+  }
+}
+
+test "a product that is proven not to overflow is one signed multiplication after its obligation" uses Environment, FileRead, Panic, RunForever {
+  let calls_on_two_lines = """
+    fn scale(value: Int64, factor: Int64) -> Int64 {
+      let product = multiply(value, factor)
+      offset(product)
+    }
+
+    fn multiply(value: Int64, factor: Int64) -> Int64 {
+      value * factor
+    }
+
+    fn offset(product: Int64) -> Int64 {
+      product + 1
+    }
+
+    """
+  let unit_text = render_example_unit(calls_on_two_lines, name: "multiply", build_profile: profile.Profile.Release)
+  let lines = unit_text.split("\n")
+  var obligation: Option[UInt64] = None
+  var product: Option[UInt64] = None
+  for index in 0..lines.length() {
+    if obligation is None && lines[index].contains("TRUSS_FAIL_OBLIGATION_WHEN(") {
+      obligation = Some(index)
+    }
+    if product is None && lines[index].contains(" = ((int64_t)(l") {
+      product = Some(index)
+    }
+  }
+  match obligation {
+    Some(obligation_index) => match product {
+      Some(product_index) if obligation_index < product_index => {
+        let product_line = lines[product_index]
+        if !product_line.contains(" * l") || product_line.contains("uint64_t") {
+          Panic.crash("the product is not one signed multiplication: ${product_line}")
+        }
+      }
+      _ => Panic.crash("no signed multiplication after an obligation in:\n${unit_text}")
+    }
+    None => Panic.crash("no signed multiplication after an obligation in:\n${unit_text}")
+  }
+}
+
+test "a constant set, and a constant read from it, are computed when the program starts, under any seed" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, Tasks {
+  let constant_set_and_a_constant_read_from_it = """
+    let colors: Set[String] = ["red", "green", "red"]
+    let color_count: UInt64 = colors.length()
+
+    test "reads a constant set and a constant computed from it" {
+      assert colors.contains("red") && colors.contains("green") && !colors.contains("blue")
+      assert color_count == 2
+    }
+
+    """
+  expect_output(constant_set_and_a_constant_read_from_it, expected: "test 0 passed\n")
+}
+
+test "a constant whose sum does not fit its type is an error before any code is run" uses Environment, FileRead, Panic, RunForever {
+  testing.expect_strings(
+    "codes",
+    expected: ["types.constant_overflow"],
+    actual: list_file_codes(make_example_probe("let big: Int8 = 100\nlet bigger: Int8 = big + big\n"), file: "example.main", passes: fragment_passes),
+  )
+}
+
+test "a constant whose evaluation uses too much CPU time cannot be built" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, Tasks {
+  let constant_computed_by_a_long_loop = """
+    fn spin() -> UInt64 {
+      var state: UInt64 = 1
+      for round in 0..30_000_000
+        invariant state < 1_000_003
+      {
+        state = (state * 3 + round) % 1_000_003
+      }
+      state
+    }
+
+    let spun: UInt64 = spin()
+
+    test "reads it" {
+      assert spun == 915_721
+    }
+
+    """
+  match try_run_probe_tests(make_example_probe(constant_computed_by_a_long_loop), evaluation_cpu_time_limit_ms: 5) {
+    Ok(_) => Panic.crash("the tests ran")
+    Err(message) => testing.expect_strings("failure", expected: ["Evaluating `example.spun` stopped: it used more than 5 ms of CPU time"], actual: [message])
+  }
+}
+
+fn run_standard_probe_tests(text: String, file_name: String) -> List[backend.TestRecord]
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, Tasks
+{
+  let frontend = check_probe_in_standard(text, file_name: file_name)
+  let lowered_program = pipeline.lower_and_check_ownership(frontend, is_proving: false, report_progress: fn(_) {})
+  let module_path = parse_probe_file(file_name).module_path
+  var tests: List[path.ItemPath] = []
+  for definition_id in frontend.program.list_package_definitions(path.standard_package()) {
+    let item_path = frontend.program.read_declaration(definition_id).item_path
+    if item_path is Test(module_path: test_module, ..) && test_module == module_path {
+      mut tests.push(item_path.copy())
+    }
+  }
+  let ran = files.with_temporary_directory(fn(directory) {
+    let setup = match pipeline.prepare_backend_setup(directory, x86_64_level.default) {
+      Ok(prepared) => own prepared
+      Err(message) => Panic.crash(message)
+    }
+    var run_context = lowered_program.mir_context.copy()
+    pipeline.lower_run_closure(mut run_context, frontend.resolutions, tests, has_tests: true, report_progress: fn(_) {})
+    var code_backend = backend.Backend.create(run_context, setup.compiler, build_profile: profile.Profile.Development, programs_directory: setup.programs_dir)
+    match mut code_backend.run_tests(2000, tests, report_progress: fn(_) {}) {
+      Ok(records) => own records
+      Err(failure) => Panic.crash(code_backend.describe_failure(failure))
+    }
+  })
+  match own ran {
+    Ok(records) => own records
+    Err(error) => Panic.crash("no temporary directory: ${error}")
+  }
+}
+
+fn run_standard_probe_main(text: String, file_name: String, main_inputs: List[MainInput]) -> List[MainRun]
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, Tasks
+{
+  let frontend = check_probe_in_standard(text, file_name: file_name)
+  let lowered_program = pipeline.lower_and_check_ownership(frontend, is_proving: false, report_progress: fn(_) {})
+  let main = path.ItemPath.Top(module_path: parse_probe_file(file_name).module_path.copy(), name: "main")
+  let ran = files.with_temporary_directory(fn(directory) {
+    let setup = match pipeline.prepare_backend_setup(directory, x86_64_level.default) {
+      Ok(prepared) => own prepared
+      Err(message) => Panic.crash(message)
+    }
+    var run_context = lowered_program.mir_context.copy()
+    pipeline.lower_run_closure(mut run_context, frontend.resolutions, [main.copy()], has_tests: false, report_progress: fn(_) {})
+    var code_backend = backend.Backend.create(run_context, setup.compiler, build_profile: profile.Profile.Development, programs_directory: setup.programs_dir)
+    let program = directory.join("program")
+    if mut code_backend.build_program(main, output: program, is_kept: true, report_progress: fn(_) {}) is Err(failure) {
+      Panic.crash(code_backend.describe_failure(failure))
+    }
+    var runs: List[MainRun] = []
+    for index in 0..main_inputs.length() {
+      mut runs.push(run_built_main(directory, program: program, main_input: main_inputs[index], index: index))
+    }
+    runs
+  })
+  match own ran {
+    Ok(runs) => own runs
+    Err(error) => Panic.crash("no temporary directory: ${error}")
+  }
+}
+
+test "shared values are updated, copied, and dropped without a leak" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, Tasks {
+  let shared_probe = $$"""
+    use standard.intrinsic
+
+    type Counter(count: Int64, label: String)
+
+    type Nothing()
+
+    type InOrder(opened: UInt64, cancelled: List[UInt64])
+
+    fn InOrder.is_cancelled(self, task_group: UInt64) -> Bool {
+      for other in self.cancelled {
+        if other == task_group {
+          return true
+        }
+      }
+      false
+    }
+
+    impl Tasks for InOrder {
+      fn open(mut self) -> UInt64 {
+        self.opened += 1
+        self.opened
+      }
+
+      fn spawn(self, task_group: UInt64, work: own fn(UInt64), item: UInt64) -> Bool {
+        if self.is_cancelled(task_group) {
+          return false
+        }
+        work(item)
+        true
+      }
+
+      fn join(self, task_group: UInt64) {}
+
+      fn cancel(mut self, task_group: UInt64) -> Bool {
+        if self.is_cancelled(task_group) {
+          return false
+        }
+        mut self.cancelled.push(task_group)
+        true
+      }
+
+      fn cancelled(self) -> Bool {
+        false
+      }
+
+      fn watch(self, key: UInt64) -> UInt64 {
+        0
+      }
+
+      fn wait(self, key: UInt64, ticket: UInt64, reason: String) {}
+
+      fn wake(self, key: UInt64) {}
+
+      fn lock(self, mutex: UInt64) {}
+
+      fn unlock(self, mutex: UInt64) {}
+
+      fn yield_now(self) {}
+    }
+
+    fn add(counter: intrinsic.Shared[Counter], amount: Int64) -> Int64
+      uses Tasks
+    {
+      intrinsic.shared_update(counter, input: amount, change: fn(value, by) {
+        value.count += by
+        value.count
+      })
+    }
+
+    fn push(texts: intrinsic.Shared[List[String]], text: own String) -> UInt64
+      uses Tasks
+    {
+      intrinsic.shared_update(texts, input: own text, change: fn(list, added) {
+        mut list.push(own added)
+        list.length()
+      })
+    }
+
+    fn pop(texts: intrinsic.Shared[List[String]]) -> Option[String]
+      uses Tasks
+    {
+      intrinsic.shared_update(texts, input: 0, change: fn(list, _) {
+        mut list.pop()
+      })
+    }
+
+    test "a copy refers to the same value" {
+      var tasks = InOrder(opened: 0, cancelled: [])
+      provide mut tasks {
+        let counter = intrinsic.shared_new(Counter(count: 1, label: "a ${1}"))
+        let other = counter.copy()
+        assert add(counter, amount: 2) == 3
+        assert add(other, amount: 4) == 7
+        assert add(counter, amount: 0) == 7
+      }
+    }
+
+    test "an update moves its input into the value and a value out of it" {
+      var tasks = InOrder(opened: 0, cancelled: [])
+      provide mut tasks {
+        let texts: intrinsic.Shared[List[String]] = intrinsic.shared_new([])
+        let other = texts.copy()
+        assert push(texts, text: "first ${1}") == 1
+        assert push(other, text: "second ${2}") == 2
+        assert pop(texts) == Some("second 2")
+        assert push(other, text: "third ${3}") == 2
+      }
+    }
+
+    test "every copy has the same key, and another shared value has another" {
+      var tasks = InOrder(opened: 0, cancelled: [])
+      provide mut tasks {
+        let first = intrinsic.shared_new(Counter(count: 0, label: "first"))
+        let second = intrinsic.shared_new(Counter(count: 0, label: "second"))
+        let copy = first.copy()
+        assert intrinsic.shared_key(first) == intrinsic.shared_key(copy)
+        assert intrinsic.shared_key(first) != intrinsic.shared_key(second)
+      }
+    }
+
+    test "tasks update one value through their own references" {
+      var tasks = InOrder(opened: 0, cancelled: [])
+      provide mut tasks {
+        let counter = intrinsic.shared_new(Counter(count: 0, label: "tasks"))
+        concurrent for index in 1..=4 {
+          let _ = add(counter, amount: index)
+        }
+        concurrent {
+          let _ = add(counter, amount: 100)
+          let _ = add(counter.copy(), amount: 1000)
+        }
+        assert add(counter, amount: 0) == 1110
+      }
+    }
+
+    test "a shared value of no size" {
+      var tasks = InOrder(opened: 0, cancelled: [])
+      provide mut tasks {
+        let nothing = intrinsic.shared_new(Nothing())
+        let other = nothing.copy()
+        assert intrinsic.shared_key(nothing) == intrinsic.shared_key(other)
+      }
+    }
+
+    fn release(reference: own intrinsic.Shared[Counter]) {}
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Console
+    {
+      let counter = intrinsic.shared_new(Counter(count: 0, label: "threads ${1}"))
+      parallel for index in 0..20000 {
+        if index % 2 == 0 {
+          release(counter.copy())
+        }
+      }
+      Console.print_line("released")
+      ExitCode.success
+    }
+
+    """
+  var expected = "".copy()
+  for index in 0..5 {
+    mut expected.push("test ${index} passed\n")
+  }
+  testing.expect_strings("records", expected: [expected], actual: [render_records(run_standard_probe_tests(shared_probe, file_name: "standard.shared_probe/probe"))])
+}
+
+test "on threads, references to one shared value are copied and dropped" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, Tasks {
+  let shared_probe = $$"""
+    use standard.intrinsic
+
+    type Counter(count: Int64, label: String)
+
+    type Nothing()
+
+    type InOrder(opened: UInt64, cancelled: List[UInt64])
+
+    fn InOrder.is_cancelled(self, task_group: UInt64) -> Bool {
+      for other in self.cancelled {
+        if other == task_group {
+          return true
+        }
+      }
+      false
+    }
+
+    impl Tasks for InOrder {
+      fn open(mut self) -> UInt64 {
+        self.opened += 1
+        self.opened
+      }
+
+      fn spawn(self, task_group: UInt64, work: own fn(UInt64), item: UInt64) -> Bool {
+        if self.is_cancelled(task_group) {
+          return false
+        }
+        work(item)
+        true
+      }
+
+      fn join(self, task_group: UInt64) {}
+
+      fn cancel(mut self, task_group: UInt64) -> Bool {
+        if self.is_cancelled(task_group) {
+          return false
+        }
+        mut self.cancelled.push(task_group)
+        true
+      }
+
+      fn cancelled(self) -> Bool {
+        false
+      }
+
+      fn watch(self, key: UInt64) -> UInt64 {
+        0
+      }
+
+      fn wait(self, key: UInt64, ticket: UInt64, reason: String) {}
+
+      fn wake(self, key: UInt64) {}
+
+      fn lock(self, mutex: UInt64) {}
+
+      fn unlock(self, mutex: UInt64) {}
+
+      fn yield_now(self) {}
+    }
+
+    fn add(counter: intrinsic.Shared[Counter], amount: Int64) -> Int64
+      uses Tasks
+    {
+      intrinsic.shared_update(counter, input: amount, change: fn(value, by) {
+        value.count += by
+        value.count
+      })
+    }
+
+    fn push(texts: intrinsic.Shared[List[String]], text: own String) -> UInt64
+      uses Tasks
+    {
+      intrinsic.shared_update(texts, input: own text, change: fn(list, added) {
+        mut list.push(own added)
+        list.length()
+      })
+    }
+
+    fn pop(texts: intrinsic.Shared[List[String]]) -> Option[String]
+      uses Tasks
+    {
+      intrinsic.shared_update(texts, input: 0, change: fn(list, _) {
+        mut list.pop()
+      })
+    }
+
+    test "a copy refers to the same value" {
+      var tasks = InOrder(opened: 0, cancelled: [])
+      provide mut tasks {
+        let counter = intrinsic.shared_new(Counter(count: 1, label: "a ${1}"))
+        let other = counter.copy()
+        assert add(counter, amount: 2) == 3
+        assert add(other, amount: 4) == 7
+        assert add(counter, amount: 0) == 7
+      }
+    }
+
+    test "an update moves its input into the value and a value out of it" {
+      var tasks = InOrder(opened: 0, cancelled: [])
+      provide mut tasks {
+        let texts: intrinsic.Shared[List[String]] = intrinsic.shared_new([])
+        let other = texts.copy()
+        assert push(texts, text: "first ${1}") == 1
+        assert push(other, text: "second ${2}") == 2
+        assert pop(texts) == Some("second 2")
+        assert push(other, text: "third ${3}") == 2
+      }
+    }
+
+    test "every copy has the same key, and another shared value has another" {
+      var tasks = InOrder(opened: 0, cancelled: [])
+      provide mut tasks {
+        let first = intrinsic.shared_new(Counter(count: 0, label: "first"))
+        let second = intrinsic.shared_new(Counter(count: 0, label: "second"))
+        let copy = first.copy()
+        assert intrinsic.shared_key(first) == intrinsic.shared_key(copy)
+        assert intrinsic.shared_key(first) != intrinsic.shared_key(second)
+      }
+    }
+
+    test "tasks update one value through their own references" {
+      var tasks = InOrder(opened: 0, cancelled: [])
+      provide mut tasks {
+        let counter = intrinsic.shared_new(Counter(count: 0, label: "tasks"))
+        concurrent for index in 1..=4 {
+          let _ = add(counter, amount: index)
+        }
+        concurrent {
+          let _ = add(counter, amount: 100)
+          let _ = add(counter.copy(), amount: 1000)
+        }
+        assert add(counter, amount: 0) == 1110
+      }
+    }
+
+    test "a shared value of no size" {
+      var tasks = InOrder(opened: 0, cancelled: [])
+      provide mut tasks {
+        let nothing = intrinsic.shared_new(Nothing())
+        let other = nothing.copy()
+        assert intrinsic.shared_key(nothing) == intrinsic.shared_key(other)
+      }
+    }
+
+    fn release(reference: own intrinsic.Shared[Counter]) {}
+
+    fn main(arguments: List[String]) -> ExitCode
+      uses Console
+    {
+      let counter = intrinsic.shared_new(Counter(count: 0, label: "threads ${1}"))
+      parallel for index in 0..20000 {
+        if index % 2 == 0 {
+          release(counter.copy())
+        }
+      }
+      Console.print_line("released")
+      ExitCode.success
+    }
+
+    """
+  var main_inputs: List[MainInput] = []
+  for workers in [1, 2, 8, 32] {
+    mut main_inputs.push(MainInput(variables: [processes.Variable(name: "TRUSS_WORKERS", value: "${workers}")]))
+  }
+  for main_run in run_standard_probe_main(shared_probe, file_name: "standard.shared_probe/probe", main_inputs: main_inputs) {
+    expect_main_run(main_run, expected: "released\n")
+  }
+}
+
+test "Shared's operations need Tasks except directly in a method of a capability's impl, and its value must be Storable" uses Environment, FileRead, Panic, RunForever {
+  let checks_source = """
+    use standard.intrinsic
+
+    capability Ticker {
+      fn next() -> Int64
+      fn key_in_a_lambda() -> UInt64
+      fn key_in_a_parallel_branch() -> UInt64
+    }
+
+    type Clockwork(ticks: intrinsic.Shared[Int64])
+
+    impl Ticker for Clockwork {
+      fn next(self) -> Int64 {
+        intrinsic.shared_update(self.ticks, input: 1, change: fn(ticks, by) {
+          ticks += by
+          ticks
+        })
+      }
+
+      fn key_in_a_lambda(self) -> UInt64 {
+        let key: fn() -> UInt64 = fn() { intrinsic.shared_key(self.ticks) }
+        key()
+      }
+
+      fn key_in_a_parallel_branch(self) -> UInt64 {
+        parallel {
+          let key = intrinsic.shared_key(self.ticks)
+        }
+        key
+      }
+    }
+
+    type Flag(raised: intrinsic.Shared[Bool])
+
+    impl Tasks for Flag {
+      fn open(self) -> UInt64 {
+        intrinsic.shared_key(self.raised)
+      }
+
+      fn spawn(self, task_group: UInt64, work: own fn(UInt64), item: UInt64) -> Bool {
+        work(item)
+        true
+      }
+
+      fn join(self, task_group: UInt64) {}
+
+      fn cancel(self, task_group: UInt64) -> Bool {
+        intrinsic.shared_update(self.raised, input: true, change: fn(raised, now) {
+          let first = !raised
+          raised = now
+          first
+        })
+      }
+
+      fn cancelled(self) -> Bool {
+        false
+      }
+
+      fn watch(self, key: UInt64) -> UInt64 {
+        0
+      }
+
+      fn wait(self, key: UInt64, ticket: UInt64, reason: String) {}
+
+      fn wake(self, key: UInt64) {}
+
+      fn lock(self, mutex: UInt64) {}
+
+      fn unlock(self, mutex: UInt64) {}
+
+      fn yield_now(self) {}
+    }
+
+    fn with_tasks(ticks: intrinsic.Shared[Int64]) -> UInt64
+      uses Tasks
+    {
+      intrinsic.shared_key(ticks)
+    }
+
+    fn without_tasks(ticks: intrinsic.Shared[Int64]) -> UInt64 {
+      intrinsic.shared_key(ticks)
+    }
+
+    fn of_a_view(numbers: intrinsic.Shared[view List[Int64]]) -> UInt64
+      uses Tasks
+    {
+      intrinsic.shared_key(numbers)
+    }
+
+    """
+  var actual: List[String] = []
+  for item in list_standard_probe_diagnostics(checks_source, passes: fragment_passes, file_name: "standard.shared_checks/checks") {
+    mut actual.push("${item.code.name()} at ${checks_source.substring(item.span.start, to: item.span.stop)}")
+  }
+  testing.expect_strings(
+    "diagnostics",
+    expected: [
+      "capabilities.lambda_uses at fn() { intrinsic.shared_key(self.ticks) }",
+      "capabilities.not_available at intrinsic.shared_key(self.ticks)",
+      "capabilities.not_available at intrinsic.shared_key(ticks)",
+      "types.unsatisfied_bound at intrinsic.Shared[view List[Int64]]",
+    ],
+    actual: actual,
+  )
+}
+
+fn list_example_module_files() -> List[ProbeFile]
+  uses Environment, FileRead, Panic, RunForever
+{
+  let root = testing.locate_repository_root().join("stage0").join("test").join("codegen").join("modules")
+  var probe_files: List[ProbeFile] = []
+  let topics = match FileRead.list(root) {
+    Ok(listed) => own listed
+    Err(error) => Panic.crash("cannot list the modules: ${error}")
+  }
+  var topic_names: List[String] = []
+  for topic in topics {
+    mut topic_names.push(topic.name.copy())
+  }
+  mut topic_names.sort()
+  for topic in topic_names {
+    let entries = match FileRead.list(root.join(topic)) {
+      Ok(listed) => own listed
+      Err(error) => Panic.crash("cannot list ${topic}: ${error}")
+    }
+    var entry_names: List[String] = []
+    for entry in entries {
+      if entry.name.ends_with(".truss") {
+        mut entry_names.push(entry.name.copy())
+      }
+    }
+    mut entry_names.sort()
+    for entry_name in entry_names {
+      let name = entry_name.strip_suffix(".truss").unwrap_or(entry_name)
+      let text = match FileRead.read_text(root.join(topic).join(entry_name)) {
+        Ok(read) => own read
+        Err(error) => Panic.crash("cannot read ${entry_name}: ${error}")
+      }
+      mut probe_files.push(ProbeFile(name: "example.${topic}.${name}", text: own text))
+    }
+  }
+  probe_files
+}
+
+test "the modules' tests build" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, Tasks {
+  let probe = Probe(files: list_example_module_files())
+  let frontend = check_probe_frontend(probe)
+  var tests = list_probe_test_paths(frontend, package_name: "example")
+  mut tests.append(list_probe_test_paths(frontend, package_name: "standard"))
+  let records = match try_run_probe_tests(probe, test_packages: ["example", "standard"], time_limit_ms: 10000) {
+    Ok(ran) => own ran
+    Err(message) => Panic.crash(message)
+  }
+  if records.length() != tests.length() {
+    Panic.crash("${records.length()} records for ${tests.length()} tests")
+  }
+  var failures: List[String] = []
+  for index in 0..tests.length() {
+    let record = records[index]
+    let expected_panic = match tests[index] {
+      Test(module_path, name) if module_path.modules == ["library", "panics"] => Some(name.copy())
+      _ => None
+    }
+    let is_expected = match expected_panic {
+      None => record.outcome == backend.TestOutcome.Passed
+      Some(expected) => record.outcome == backend.TestOutcome.Panicked && record.message is Some(message) && message.contains(expected)
+    }
+    if !is_expected {
+      let shown_message = match record.message {
+        Some(message) => ": ${message}"
+        None => "".copy()
+      }
+      mut failures.push("${path.show(tests[index])}: ${backend.show_outcome(record.outcome)}${shown_message}")
+    }
+  }
+  if !failures.is_empty() {
+    Panic.crash(failures.join("\n"))
+  }
 }

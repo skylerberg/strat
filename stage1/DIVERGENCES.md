@@ -234,6 +234,17 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "exporting a package from a proven database strips proofs and matches a cold build" | As above. | Regression |
 | "TRUSS_TEST accepts a comma-separated list of substrings" | As above. | Regression |
 | "a passing test's pass is recorded, and only a changed test runs again" | stage1 records no test result, so every run builds and runs each test again, and no record is ever `cached`. | Regression |
+| "renaming a definition that a test reaches changes its key" | stage1 records no test result, so it derives no key for a test from the code the test reaches, and groups no items into components to derive one. | Regression |
+| "changing the code a test reaches changes its key" | As above. | Regression |
+| "a caller's key reads its callee's code only through the callee's key" | As above. | Regression |
+| "items that call each other are one component, after the ones they reach" | As above. | Regression |
+| "an item that calls only itself is a component of its own" | As above. | Regression |
+| "a test that reaches items that call each other has a key" | As above. | Regression |
+| "the items of a group have keys of their own" | As above. | Regression |
+| "a development build of a program that was built before reads no unit's text" | stage1 keeps no unit text between builds, so a second build renders and compiles every unit again. | Regression |
+| "a release build of a program that was built before reads no unit's text" | As above. | Regression |
+| "a release build reads the value that a development build evaluated" | stage1 stores no evaluated value, so each build evaluates its computed constants again. | Regression |
+| "a command reads the result that an earlier command recorded, and builds no program" | As above. | Regression |
 | "a stored run is read by its input hash, and Z3 is not run" | stage1 stores no solver run, so every check runs Z3 again for each query. `solve_all` reports each run and its input hash, but nothing reads a run back. | Regression |
 | "an unknown answer's reason is read back from its stored runs" | As above. | Regression |
 | "a falsifiable answer is read back from its stored runs" | As above. | Regression |
@@ -304,6 +315,7 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "a cache is refused in a directory that its group or other users can write, where they could plant compiled objects" | As above. | Regression |
 | "a cache is refused at a path that is not a directory" | As above. | Regression |
 | "with HOME unset, the default cache is in the home directory of the user's account, not in the shared temporary directory" | As above. | Regression |
+| "an object that a build finds again is as new as that build" | As above: stage1 finds no object again. | Regression |
 
 ## File-system paths
 
@@ -398,10 +410,14 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "the console a program is given is a value its start owns and drops" | The test reads the references of the lowered fragment of the program's start. stage1 lowers a fragment inside its backend and exposes no single fragment to a test. | Neutral |
 | "a call that passes fewer arguments than its target takes is a bug" | stage1's emitter makes the same check and reports it with `Panic.crash`, which ends the process. stage0 raises an exception that its test catches; a Truss test cannot observe a panic of the code it calls. | Neutral |
 | "a return of nothing from a function with a result is a bug" | As above. | Neutral |
 | "a value built with a field its type does not have is a bug" | As above. | Neutral |
 | "a call that writes its result to a place it is also given is a bug" | As above. | Neutral |
 | "a move out of a constant's static data is a bug" | As above. | Neutral |
 | "a compiler bug says which item was being lowered" | stage1's lowering reports a compiler bug with the message of the check alone. Nothing adds the item that was being lowered, so a report of a stage1 compiler bug does not name the definition that triggered it. | Regression |
+| "the evaluations of a check share one program for each layer of constants that read each other" | stage0 counts the programs its backend builds; stage1's backend keeps no such count, so a test cannot see how many programs one check builds. | Neutral |
+| "the query of a template states the result of running its check" | The test compares a query built before the evaluation pass with one built after it. stage1 builds every query after its evaluation pass and exposes no query without the runs. | Neutral |
+| "a constant drawn from the seed is computed when the program starts" | The test sets `TRUSS_SEED` in the process that runs the tests. A Truss test cannot set a variable of its own process, and stage1's `Backend.run_tests` passes no variables to the tests it starts. | Neutral |
+| "a program reads the seed that TRUSS_SEED states" | As above. | Neutral |
+| "the test runner reports each test's outcome, message, and echo output, a leak, and a worker that ends without a word" | The test builds a test program from fragments it writes by hand, among them one that leaks a block and one that calls `exit`. stage1's backend builds a test program only from the tests it lowers itself, so a test cannot give it such fragments. | Neutral |
