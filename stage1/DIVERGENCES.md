@@ -326,13 +326,6 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a view of a `match` binding of a parameter can be returned" | stage1 takes a view of a binding of a parameter's part for a view of a temporary, and rejects returning it with `ownership.view_escapes`. | Regression |
-| "a view of an `is` binding of a parameter can be returned" | As above. | Regression |
-| "a view of a loop variable over a parameter can be returned" | As above. | Regression |
-| "a method returns a wrapper of views of its places" | As above. | Regression |
-| "a lending method can lend from a `return` inside a loop" | As above. | Regression |
-| "a view of a `match` binding of a local cannot be returned" | stage1 reports a second escape, at another node. | Regression |
-| "a lambda that captures a loop variable can be passed with a `mut` parameter whose functions take another number of inputs" | stage1 rejects storing the capturing lambda in the `mut` parameter with `ownership.view_escapes`. | Regression |
 | "a loop over a call's view, such as `keys()`, views each element" | stage1 reports a plain mismatch of `String` and `view String`, without saying that the loop variable holds a view where an owned value is expected. | Regression |
 | "a view that a call returns is not passed `own`" | stage1 reports a plain mismatch, without the advice to copy the value with `copy()`. | Regression |
 | "a view that a call returns is not passed `mut`" | stage1 reports `types.wrong_mode` twice at the same argument. | Regression |
