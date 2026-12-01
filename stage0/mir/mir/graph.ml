@@ -161,6 +161,7 @@ let canonicalize (closed : basic_block option array) =
          { basic with terminator = renumber block basic.terminator })
        !order)
 
+let list_entry_locals (body : body) = body.parameters @ body.captures
 let find_iteration_loop = function Iteration_end { loop } -> Some loop | _ -> None
 
 let read_loop_head (body : body) loop =

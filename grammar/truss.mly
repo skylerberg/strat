@@ -546,6 +546,12 @@ map_entry:
 
 lambda:
   | FN LPAREN comma_list(lambda_parameter) RPAREN newline_opt block { () }
+  | FN LPAREN comma_list(lambda_parameter) RPAREN MODIFIES separated_nonempty_list(COMMA, lambda_modified)
+    newline_opt block { () }
+
+lambda_modified:
+  | LOWER { () }
+  | SELF { () }
 
 lambda_parameter:
   | pattern { () }

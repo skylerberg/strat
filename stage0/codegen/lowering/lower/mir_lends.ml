@@ -106,7 +106,7 @@ let outlives_call ~(owns : Mir.local -> bool) ~(is_view : Types.ty -> bool) (bod
         match find_operand_place value with
         | Some (place, holds_view) when holds_view || mode <> Own -> Some (place, holds_view)
         | _ -> None)
-      call.arguments
+      (Mir.list_parameter_arguments call)
   in
   let list_receiver_places (call : Mir.call) =
     match call.arguments with

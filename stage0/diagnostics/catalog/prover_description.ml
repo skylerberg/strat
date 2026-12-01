@@ -58,6 +58,7 @@ let describe_invariant_moment = function
   | When_passed call -> Text "when it is passed to " :: describe_call call
   | Lambda_result -> say "for the value this lambda returns"
   | Lambda_mut_parameter -> say "for a `mut` parameter when this lambda ends"
+  | Lambda_modified_capture -> say "for a variable that this lambda modifies when it ends"
   | Returned_value -> say "for the value returned here"
   | Mut_parameter_at_return name ->
       say (Printf.sprintf "for `%s` when the function returns here" name)
