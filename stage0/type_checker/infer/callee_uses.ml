@@ -26,13 +26,13 @@ let find_result_type signatures (interface : Interface.Lookups.t)
     (target : Core.operand Core.target) : Types.ty option =
   match (target, Signatures.find_declaration signatures interface target) with
   | ( (Function _ | Trait_method _ | Capability_method _),
-      Some { signature = { output = Returns output | Lends (_, output); _ }; substitution; _ } ) ->
+      Some { signature = { output = Returns output | Lends output; _ }; substitution; _ } ) ->
       Some (Types.substitute substitution output)
   | (Function _ | Trait_method _ | Capability_method _), None -> None
   | Intrinsic { operation; type_arguments }, _ ->
       let signature = Intrinsic_signatures.make_signature operation in
       let substitution = Types.make_substitution signature.generics type_arguments in
-      let (Returns output | Lends (_, output)) = signature.output in
+      let (Returns output | Lends output) = signature.output in
       Some (Types.substitute substitution output)
   | Indirect function_value, _ -> (
       match compute_operand_type function_value with

@@ -45,7 +45,7 @@ val remove_assumed :
   Types.capability_set
 
 val classify_result : context -> Types.substitution -> Types.result -> Convention.result * bool
-val list_lending_parameters : context -> Types.substitution -> Types.result -> Lowered.ty list
+val list_lending_parameters : Types.result -> Lowered.ty list
 
 val make_c_signature :
   context ->

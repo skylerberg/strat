@@ -54,18 +54,11 @@ let lower_source_code context ~path ~instantiation ~assumed : Emit_c.fragment =
   let lending_locals =
     List.map
       (fun ty -> Emit_c.Ir_builder.allocate_local state.builder ty)
-      (Definitions.list_lending_parameters context code.substitution code.result)
+      (Definitions.list_lending_parameters code.result)
   in
   let lending : Lowering.lending option =
-    match (code.result, List.rev lending_locals) with
-    | Lends (_, ty), site :: record :: slot ->
-        Some
-          {
-            slot = (match slot with [ slot ] -> Some (Lowered.make_local_place slot) | _ -> None);
-            part = Lowering.ground state ty;
-            record = Copy (Lowered.make_local_place record);
-            site = Copy (Lowered.make_local_place site);
-          }
+    match (code.result, lending_locals) with
+    | Lends _, [ site ] -> Some { site = Copy (Lowered.make_local_place site) }
     | _ -> None
   in
   Mir_form.lower_code state path ~parameters:places ?lending ();
