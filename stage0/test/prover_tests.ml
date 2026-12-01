@@ -414,9 +414,11 @@ let () =
 
 let list_evaluated_definitions text =
   let database = Support.make_database (Support.setup [ ("app.main", text) ]) in
-  List.map
-    (fun item -> Option.fold ~none:"" ~some:Path.show (Lowered.Item.find_definition item))
-    (Database.list_evaluations (Support.prove database (Support.parse_file "app.main")))
+  List.sort compare
+    (List.map
+       (fun item -> Option.fold ~none:"" ~some:Path.show (Lowered.Item.find_definition item))
+       (Database.For_testing.list_evaluation_roots database
+          (In_files [ Support.parse_file "app.main" ])))
 
 let expect_proven_trusting_compiled_code text ~code ~count =
   let database = Support.make_database (Support.setup [ ("app.main", text) ]) in
@@ -435,7 +437,7 @@ let expect_proven_trusting_compiled_code text ~code ~count =
 let unfinished_constant = "fn build() -> UInt64 {\n  todo\n}\n\nlet unfinished: UInt64 = build()\n"
 
 let () =
-  Harness.test "the proofs of a file ask for each constant whose value calls a function" (fun () ->
+  Harness.test "a file's evaluations are its constants whose values call a function" (fun () ->
       match list_evaluated_definitions Fixtures.Prover.computed_constants with
       | [ "app.main.corner"; "app.main.day_is_even"; "app.main.seconds_per_day"; "app.main.shape" ]
         ->
@@ -445,6 +447,36 @@ let () =
     (fun () ->
       expect_proven_trusting_compiled_code Fixtures.Prover.computed_constants ~code:"prover.ensures"
         ~count:6);
+  Harness.test
+    "code that reads a dependency's computed constant knows its value, and trusts compiled code"
+    (fun () ->
+      let standard = Workspace.For_testing.load_standard_package_database () in
+      let library = Filename.concat (Harness.make_scratch_directory "library") "library.sqlite" in
+      Database.build_package ~loaded:[ standard ]
+        (List.hd
+           (Support.setup
+              [
+                ( "lib.main",
+                  "fn twice(value: UInt64) -> UInt64 {\n\
+                  \  value.saturating_add(value)\n\
+                   }\n\n\
+                   public let four: UInt64 = twice(2)\n" );
+              ]))
+        ~into:library;
+      let database =
+        Database.create ~loaded:[ standard; library ]
+          (Support.setup
+             ~dependencies:[ ("app", "lib") ]
+             [
+               ( "app.main",
+                 "use lib.main\n\nfn f() -> UInt64\n  ensures result == 4\n{\n  main.four\n}\n" );
+             ])
+      in
+      match Support.list_proof_states database (Support.parse_file "app.main") with
+      | [ (state : Database.proof_state) ] ->
+          if not (state.is_proven && state.trusts_compiled_code) then
+            Harness.fail "the ensures is not proven by the evaluation of `lib.main.four`"
+      | states -> Harness.fail "%d states" (List.length states));
   Harness.test "a proof that needs the value of an unfinished constant says that it has none"
     (fun () ->
       Support.expect_one_diagnostic ~check
@@ -3943,7 +3975,7 @@ let () =
           (Support.setup [ ("app.main", Fixtures.Prover.addition_that_can_overflow) ])
       in
       let file = Support.parse_file "app.main" in
-      Database.decide (Support.prove database file) (Lazy.from_val solver);
+      ignore (Database.prove database (In_files [ file ]) (Lazy.from_val solver));
       match Database.list_proof_diagnostics database file with
       | [ diagnostic ] ->
           if
@@ -3989,7 +4021,7 @@ let () =
       in
       let decide () =
         let solver = find_solver () in
-        Database.decide (Support.prove database file) (Lazy.from_val solver);
+        ignore (Database.prove database (In_files [ file ]) (Lazy.from_val solver));
         Solver.For_testing.count_queries_run solver
       in
       let from_nothing = decide () in

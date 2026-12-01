@@ -1740,8 +1740,8 @@ let () =
       in
       expect_read lines ~reader:"demo.four" ~parts:[ "checked body" ] ~reads:"interface"
         ~of_:"demo.double";
-      expect_read lines ~reader:"demo.four" ~parts:[ "proof obligations" ]
-        ~reads:"MIR of the contract" ~of_:"demo.double");
+      expect_read lines ~reader:"demo.four" ~parts:[ "proof" ] ~reads:"MIR of the contract"
+        ~of_:"demo.double");
   test "dependencies list the parts of other definitions that a definition reads" (fun () ->
       let lines =
         list_reads "dependencies" (make_package [ ("main.truss", Fixtures.Cli.doubling) ]) "four"
@@ -1830,7 +1830,7 @@ let () =
           match find_counts second kind with
           | None | Some ("0" :: _) -> ()
           | Some _ -> fail "the second build computed parts of kind %s: %s" kind second)
-        [ "parsed file"; "checked body"; "proof obligations"; "lowered code" ])
+        [ "parsed file"; "checked body"; "proof"; "lowered code" ])
 
 let list_holes root =
   list_objects (Cli.Json.lookup_field "holes" (run_json [ "holes"; "-C"; root ]))

@@ -27,7 +27,6 @@ type stage =
   | Evaluate
   | Run_test
   | Render of Profile.t
-  | Decide
 
 val stages : stage list
 val rank_stage : stage -> int
