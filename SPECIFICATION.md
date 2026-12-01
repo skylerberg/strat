@@ -1456,10 +1456,14 @@ fn for_each(items: List[Item], visit: (fn(Item) modifies captures uses generic G
     pass it on, and the body of a `parallel for` or `concurrent for` cannot
     ([Parallelism](#parallelism)), which prevents a data race on those
     variables;
-  - one call cannot take it through two arguments, which would let the
-    callee call it concurrently through both;
   - a lambda that calls it or passes it on lists it in its `modifies`, and
     cannot assign it.
+- **A function calls the functions it receives with `modifies captures`
+  sequentially, one at a time.** Two such functions may modify the same
+  variables, so two branches of a `parallel` or `concurrent` block cannot
+  call or pass on two different ones either. In exchange, one call may take
+  several arguments that modify the same variables: two lambdas that list
+  the same variable, or one function passed through two parameters.
 - A function whose parameter's type says `modifies captures` is an ordinary
   function value: `let run = for_each` binds it.
 
@@ -2064,9 +2068,11 @@ for_each(scores, fn(score) modifies highest { highest = max(highest, score) })
   call's parentheses, to a parameter whose function type says
   `modifies captures`** ([Function types](#function-types)). Its listed
   variables are lent `mut` for that call, as `mut` arguments: no other
-  argument of the call, and no other variable that the lambda captures, may
-  use or view them, and no other branch of a `parallel` or `concurrent` block
-  may use them while the call runs. Such a lambda cannot be bound, stored,
+  argument of the call may use or view them, except another lambda that
+  lists them too or a function passed to a parameter whose type says
+  `modifies captures`; no other variable that the lambda captures may view
+  them; and no other branch of a `parallel` or `concurrent` block may use them
+  while the call runs. Such a lambda cannot be bound, stored,
   or returned.
 - Inside the lambda, a listed variable is lent `mut` as a `mut` parameter is:
   the lambda may move out of it, and reinitializes it before it returns.
