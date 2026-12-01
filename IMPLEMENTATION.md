@@ -532,13 +532,24 @@ develop as well as make it easier to bootstrap the compiler in parts.
   parameter of the code, an argument of the generic function that holds the
   type parameter (resolving associated-type projections through concrete
   `impl`s, including `Derived_for_view` on inherited trait methods). The
-  List calls stage stores the graphs with the call
-  edges. The Group recursion stage, once for each group, decides the group
-  with `Size_change.decide`: it closes the graphs of the members without
-  `decreases` under composition, lists the calls on a cycle whose
-  idempotent graph has no strict self-arc, builds the ranking below, and
-  writes each member's part as its `termination`; a change to a member's
-  graphs makes the group recompute, as a change to its call edges does.
+  List calls stage stores with the call edges whether the definition needs
+  a termination verdict, `Size_change.needs_termination_verdict`: whether
+  it is specification-only or does not use `RunForever` unconditionally.
+  The Group recursion stage, once for each group with a member that needs
+  a verdict, decides the group with `Size_change.decide`: it closes the
+  graphs of the members without `decreases` under composition, lists the
+  calls on a cycle whose idempotent graph has no strict self-arc, builds
+  the ranking below, and writes each member's part as its `termination`.
+  No proof in any other group reads a verdict, so a definition in no
+  recursion group, or in a group whose members all use `RunForever`, has
+  no graphs listed. The stage lists each member's graphs in that member's
+  unit, which records only the reads of those graphs; a group that recorded
+  the reads of all its members in each member would write edges in the
+  square of its size. A change to
+  those reads, to a member's need for a verdict, or to its call edges makes
+  the group recompute. Without the second, a member that stopped using
+  `RunForever` would keep its group's missing verdict, and its proof would
+  accept a recursion that does not end.
   Each member's proof reports those calls where it reads them, under the
   condition of their path, and at the end of the proof the calls that it
   did not read. A
@@ -691,6 +702,18 @@ develop as well as make it easier to bootstrap the compiler in parts.
   derived through `State`'s transitions (`State.make_clause_state`,
   `State.enter_top_level`, `State.enter_body`, `State.under_binder`,
   `State.restrict`, `State.run_as_specification`, `State.join_state`).
+
+- **A proof asks the code database each question once.**
+  `Lookups.make_proof` memoizes every lookup of the record that it builds,
+  keyed by the lookup's argument with `Structural_key.memoize`. The prover
+  asks the same question at each call that it reads: resolving a trait
+  method's evidence lists the trait's impls for the type, and assuming the
+  trait's laws reads the trait's interface again. A lookup that the memo
+  answers hashes no key to a row id, records no dependency edge again, and
+  runs no SQL query. `Lookups.make_call_edges` memoizes the record of a
+  call graph's unit the same way. A caller builds such a record for reads
+  between which nothing writes to the database: a write between two reads
+  would make the second return a stale value.
 
 - **A formula enters a query in one of three ways.** A fact that is true
   on one path and stated for every path makes the query prove false

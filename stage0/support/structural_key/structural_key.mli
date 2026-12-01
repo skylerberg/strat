@@ -7,3 +7,5 @@ end) : sig
   val hash : t -> int
   val compare : t -> t -> int
 end
+
+val memoize : ('key -> 'value) -> 'key -> 'value

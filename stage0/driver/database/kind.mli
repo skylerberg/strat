@@ -49,7 +49,7 @@ type fact =
   | Body_mir
   | Contract_mir
   | Callees
-  | Size_changes
+  | Needs_termination_verdict
   | Recursion_group
   | Proof_group
   | Termination

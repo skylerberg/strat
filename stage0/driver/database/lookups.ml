@@ -167,8 +167,7 @@ let make_ownership database recorder : Ownership.Lookups.t =
     interface = make_interface_with database recorder ~is_checked:true names;
   }
 
-let make_mir (database : Tracker.t) recorder : Mir.lookups =
-  let interface = make_interface database recorder ~is_checked:true in
+let make_mir_with (database : Tracker.t) recorder interface : Mir.lookups =
   {
     find_source =
       (fun path ->
@@ -180,11 +179,45 @@ let make_mir (database : Tracker.t) recorder : Mir.lookups =
     read_contract_part = read_of_key database recorder Facts.contract_mir;
   }
 
-let make_call_edges database recorder : Call_edges.lookups =
+let make_mir database recorder =
+  make_mir_with database recorder (make_interface database recorder ~is_checked:true)
+
+let memoize_interface (interface : Interface.Lookups.t) : Interface.Lookups.t =
+  let memoize = Structural_key.memoize in
+  let find_grant = memoize (fun (package, dependency) -> interface.find_grant package dependency)
+  and list_impls_of_type =
+    memoize (fun (package, type_) -> interface.list_impls_of_type package type_)
+  and list_impls_of_trait =
+    memoize (fun (package, trait) -> interface.list_impls_of_trait package trait)
+  and list_impls_of_trait_for_type =
+    memoize (fun (package, trait, type_) ->
+        interface.list_impls_of_trait_for_type package ~trait ~type_)
+  and list_law_proofs = memoize (fun (package, name) -> interface.list_law_proofs package name) in
   {
-    interface = make_interface database recorder ~is_checked:true;
-    mir = make_mir database recorder;
+    find_interface = memoize interface.find_interface;
+    read_interface = memoize interface.read_interface;
+    read_scope = memoize interface.read_scope;
+    read_type_facts = memoize interface.read_type_facts;
+    find_grant = (fun package dependency -> find_grant (package, dependency));
+    find_key = memoize interface.find_key;
+    find_container = memoize interface.find_container;
+    list_impls_of_type = (fun package type_ -> list_impls_of_type (package, type_));
+    list_impls_of_trait = (fun package trait -> list_impls_of_trait (package, trait));
+    list_impls_of_trait_for_type =
+      (fun package ~trait ~type_ -> list_impls_of_trait_for_type (package, trait, type_));
+    list_law_proofs = (fun package name -> list_law_proofs (package, name));
   }
+
+let memoize_mir (mir : Mir.lookups) : Mir.lookups =
+  {
+    find_source = Structural_key.memoize mir.find_source;
+    read_body_part = Structural_key.memoize mir.read_body_part;
+    read_contract_part = Structural_key.memoize mir.read_contract_part;
+  }
+
+let make_call_edges database recorder : Call_edges.lookups =
+  let interface = memoize_interface (make_interface database recorder ~is_checked:true) in
+  { interface; mir = memoize_mir (make_mir_with database recorder interface) }
 
 let read_source (database : Tracker.t) (recorder : Tracker.recorder) (file : Path.file) =
   let id = Ids.of_file file in
@@ -244,24 +277,27 @@ let find_run (database : Tracker.t) (recorder : Tracker.recorder) interface eval
   | _, (Some (Value (Ran _ | Computed_at_start) | Failed | Blocked) | None) -> None
 
 let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Lookups.t =
+  let memoize = Structural_key.memoize in
   let names = make_names database recorder in
-  let interface = make_interface_with database recorder ~is_checked:true names in
+  let interface =
+    memoize_interface (make_interface_with database recorder ~is_checked:true names)
+  in
   {
     interface;
-    mir = make_mir database recorder;
-    list_must_be_disjoint = read_of_key database recorder Facts.ownership.whole;
-    list_recursion_group = list_recursion_group database recorder;
+    mir = memoize_mir (make_mir_with database recorder interface);
+    list_must_be_disjoint = memoize (read_of_key database recorder Facts.ownership.whole);
+    list_recursion_group = memoize (list_recursion_group database recorder);
     find_termination =
-      (fun path ->
-        Option.value
-          ~default:{ Size_change.calls_without_decrease = []; ranking = None }
-          (Tracker.find_value database recorder Facts.termination.whole (Path.locate_package path)
-             ~id:(Ids.of_path path)));
-    list_proof_group = list_group database recorder Facts.proof_group;
-    may_abort = may_abort database recorder;
-    list_contained = names.list_contained;
-    read_visibility = (fun key -> (names.read_declaration key).visibility);
-    find_run = find_run database recorder interface;
+      memoize (fun path ->
+          Option.value
+            ~default:{ Size_change.calls_without_decrease = []; ranking = None }
+            (Tracker.find_value database recorder Facts.termination.whole (Path.locate_package path)
+               ~id:(Ids.of_path path)));
+    list_proof_group = memoize (list_group database recorder Facts.proof_group);
+    may_abort = memoize (may_abort database recorder);
+    list_contained = memoize names.list_contained;
+    read_visibility = memoize (fun key -> (names.read_declaration key).visibility);
+    find_run = memoize (find_run database recorder interface);
   }
 
 let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :

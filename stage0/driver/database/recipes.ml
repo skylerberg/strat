@@ -441,7 +441,36 @@ let run_list_calls database (row : Store.definition) =
       let note marker target = recorder.note marker (Entity Definition) (Ids.of_path target) "" in
       List.iter (note Calls) callees;
       List.iter (note Assumes) (Call_edges.list_assumed_paths lookups path);
-      (Value { Facts.callees; size_changes = Size_change.summarize lookups path }, []))
+      ( Value
+          {
+            Facts.callees;
+            needs_termination_verdict =
+              (try Size_change.needs_termination_verdict lookups.interface path
+               with Tracker.Reads_failed_fact -> true);
+          },
+        [] ))
+
+let needs_termination_verdict (database : Tracker.t) (id, path) =
+  match
+    Tracker.find database Tracker.untracked Facts.needs_termination_verdict
+      (Path.locate_package path) ~id
+  with
+  | Some (Value needs_verdict) -> needs_verdict
+  | Some (Failed | Blocked) | None -> true
+
+let summarize_member (database : Tracker.t) (id, path) =
+  Tracker.record database Group_recursion id (fun recorder ->
+      try Size_change.summarize (Lookups.make_call_edges database recorder) path
+      with Tracker.Reads_failed_fact -> { Size_change.sites = []; ranked_parameters = [] })
+
+let decide_termination database members =
+  if List.exists (needs_termination_verdict database) members then
+    Size_change.decide
+      (List.map (fun ((_, path) as member) -> (path, summarize_member database member)) members)
+  else begin
+    Tracker.record_group database Group_recursion (List.map fst members) ~own:[] ignore;
+    []
+  end
 
 module Integer_node = struct
   type t = int
@@ -498,7 +527,9 @@ let group_recursion (database : Tracker.t) ~is_node (rows : Store.definition lis
           List.sort_uniq Int.compare
             (seeds @ List.filter (fun node -> is_node ~package:package_name node) nodes)
         in
-        Tracker.report_computed Group_recursion targets;
+        let ungrouped = List.filter (fun node -> not (Hashtbl.mem recursion_groups node)) targets in
+        if ungrouped <> [] then
+          Tracker.record_group database Group_recursion ungrouped ~own:[] ignore;
         let write fact groups node =
           ignore
             (Tracker.write database fact ~id:node
@@ -514,20 +545,10 @@ let group_recursion (database : Tracker.t) ~is_node (rows : Store.definition lis
           | Some decided -> decided
           | None ->
               let decided =
-                Size_change.decide
+                decide_termination database
                   (List.filter_map
                      (fun member ->
-                       Option.map
-                         (fun path ->
-                           ( path,
-                             match
-                               Tracker.find database Tracker.untracked Facts.size_changes
-                                 (Path.locate_package path) ~id:member
-                             with
-                             | Some (Value summary) -> summary
-                             | Some (Failed | Blocked) | None ->
-                                 { Size_change.sites = []; ranked_parameters = [] } ))
-                         (Hashtbl.find_opt paths member))
+                       Option.map (fun path -> (member, path)) (Hashtbl.find_opt paths member))
                      members)
               in
               Hashtbl.replace verdicts members decided;
@@ -537,13 +558,11 @@ let group_recursion (database : Tracker.t) ~is_node (rows : Store.definition lis
           ignore
             (Tracker.write database Facts.termination ~id:node
                (Option.bind (Hashtbl.find_opt recursion_groups node) (fun members ->
+                    let verdicts = decide members in
                     Option.bind (Hashtbl.find_opt paths node) (fun path ->
                         Option.map
-                          (fun verdict : Size_change.verdict Tracker.outcome -> Value verdict)
-                          (Option.map snd
-                             (List.find_opt
-                                (fun (member, _) -> Path.equal member path)
-                                (decide members)))))))
+                          (fun (_, verdict) : Size_change.verdict Tracker.outcome -> Value verdict)
+                          (List.find_opt (fun (member, _) -> Path.equal member path) verdicts)))))
         in
         List.iter
           (fun node ->
