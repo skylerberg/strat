@@ -46,6 +46,7 @@ type name =
   | Text of Names.key
   | Place of Names.key
   | Impls_of_type of Path.package * Path.t
+  | Impls_of_trait_for_type of { package : Path.package; trait : Path.t; type_ : Path.t }
   | Dependencies of Path.package
 
 type read = Stored of part | Name of name
@@ -89,6 +90,12 @@ let list_targets : read -> (Database.Kind.target * int * string) list = function
   | Name (Impls_of_type (package, type_)) ->
       [
         (Lookup Impls_of_type, Database.For_testing.identify_path type_, Path.show_package package);
+      ]
+  | Name (Impls_of_trait_for_type { package; trait; type_ }) ->
+      [
+        ( Lookup Impls_of_trait_for_type,
+          Database.For_testing.identify_trait_for_type ~trait ~type_,
+          Path.show_package package );
       ]
   | Name (Dependencies package) ->
       [ (Lookup Dependencies, Database.For_testing.identify_package package, "") ]
@@ -945,14 +952,40 @@ let () =
       in
       if not (List.mem (locate (Type_facts (make_main_path "Outer"))) recomputed) then
         Harness.fail "recomputed only %s" (show_parts recomputed));
-  Harness.test "a body that compares a type reads the impls of the type" (fun () ->
+  Harness.test "a body that compares a type reads the impls of the trait for the type" (fun () ->
       expect_reads
         (check_text
            "type Box(value: Int64) derives Equal\n\
             fn same(left: Box, right: Box) -> Bool { left == right }\n")
         (Checked_body (make_main_key "same"))
-        ~includes:[ Name (Impls_of_type (app, make_main_path "Box")) ]
-        ~excludes:[]);
+        ~includes:
+          [
+            Name
+              (Impls_of_trait_for_type
+                 { package = app; trait = Well_known.make_path Equal; type_ = make_main_path "Box" });
+          ]
+        ~excludes:[ Name (Impls_of_type (app, make_main_path "Box")) ]);
+  Harness.test "an impl of another trait for a type leaves the bodies that compare the type"
+    (fun () ->
+      let boxes_compared =
+        "trait Marker {}\n\n\
+         type Box(value: Int64) derives Equal\n\n\
+         fn same(left: Box, right: Box) -> Bool { left == right }\n\n"
+      in
+      expect_untouched
+        (list_propagated
+           ~before:[ ("app.main", boxes_compared) ]
+           ~after:[ ("app.main", boxes_compared ^ "impl Marker for Box {}\n") ])
+        ~is_excluded:(fun computed -> computed = locate (Checked_body (make_main_key "same"))));
+  Harness.test "a checked body reads its contract and not the interfaces that its contract calls"
+    (fun () ->
+      expect_reads
+        (check_text
+           "public fn positive(x: Int64) -> Bool { x > 0 }\n\
+            public fn f(x: Int64) -> Int64 requires positive(x) { x }\n")
+        (Checked_body (make_main_key "f"))
+        ~includes:[ Stored (Contract (make_main_key "f")) ]
+        ~excludes:[ Stored (Interface (make_main_key "positive")) ]);
   Harness.test
     "a call that closes a cycle recomputes the proofs of the cycle's members and no other"
     (fun () ->

@@ -132,6 +132,7 @@ module For_testing : sig
   val observe : (unit -> 'result) -> 'result * observed
   val identify_key : Names.key -> int
   val identify_path : Path.t -> int
+  val identify_trait_for_type : trait:Path.t -> type_:Path.t -> int
   val identify_file : Path.file -> int
   val identify_module : Path.module_ -> int
   val identify_package : Path.package -> int

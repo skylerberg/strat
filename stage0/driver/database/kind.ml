@@ -171,6 +171,7 @@ type lookup =
   | Traits_declaring
   | Impls_of_type
   | Impls_of_trait
+  | Impls_of_trait_for_type
   | Law_proofs
   | Tests
 
@@ -195,6 +196,7 @@ let lookups =
     Traits_declaring;
     Impls_of_type;
     Impls_of_trait;
+    Impls_of_trait_for_type;
     Law_proofs;
     Tests;
   ]
@@ -336,7 +338,7 @@ let show_lookup = function
   | File_declarations -> "declarations of a file"
   | Members -> "members"
   | Traits_declaring -> "traits that declare a member"
-  | Impls_of_type | Impls_of_trait -> "impls"
+  | Impls_of_type | Impls_of_trait | Impls_of_trait_for_type -> "impls"
   | Law_proofs -> "proofs of a law"
   | Tests -> "tests of a name"
 

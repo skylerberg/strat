@@ -8,6 +8,7 @@ type t = {
   find_container : Names.key -> Names.key option;
   list_impls_of_type : Path.package -> Path.t -> (Path.t * Path.t) list;
   list_impls_of_trait : Path.package -> Path.t -> Path.t list;
+  list_impls_of_trait_for_type : Path.package -> trait:Path.t -> type_:Path.t -> Path.t list;
   list_law_proofs : Path.package -> Names.law_proof_name -> Names.key list;
 }
 

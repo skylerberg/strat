@@ -380,3 +380,14 @@ let publish (tables : t) : published =
         (function Some (Call { callee = Function { path; _ }; _ }) -> Some path | _ -> None)
         tables.elaborations;
   }
+
+let union_published (first : published) (second : published) =
+  let union first second =
+    Array.map2 (fun first second -> if Option.is_some first then first else second) first second
+  in
+  {
+    types = union first.types second.types;
+    local_types = union first.local_types second.local_types;
+    resolutions = union first.resolutions second.resolutions;
+    callees = union first.callees second.callees;
+  }

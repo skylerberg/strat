@@ -397,27 +397,28 @@ let run_check_signature database (row : Store.definition) =
           | diagnostics -> (Failed, of_interface diagnostics))
       | Failed | Blocked -> (Blocked, []))
 
-let check_types check database recorder key : Infer.checked Tracker.outcome * _ =
+let check_types check database recorder key =
   match check (Lookups.make_infer database recorder) key with
-  | Ok (checked, warnings) -> (Value checked, warnings)
-  | Error [] -> (Blocked, [])
-  | Error descriptions -> (Failed, descriptions)
+  | Ok (checked, warnings) -> (Tracker.Value checked, warnings)
+  | Error [] -> (Tracker.Blocked, [])
+  | Error descriptions -> (Tracker.Failed, descriptions)
 
 let run_check_contract database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
   run_fact database Check_contract Facts.contract row ~id:row.id (fun recorder ->
       match check_types Infer.check_contract database recorder key with
-      | Value checked, diagnostics ->
+      | Value (contract : Infer.contract), diagnostics ->
+          let form = contract.checked.form in
           let type_interface =
-            match checked.form.definition with
+            match form.definition with
             | Type _ ->
                 Interface.Definition.find_type_interface
                   (Lookups.make_interface database recorder ~is_checked:true)
                   key.path
             | Function _ | Trait _ | Constant _ | Test _ | Law_proof _ | Empty -> None
           in
-          let mir = Mir_builder.make_contract_part ?type_interface key.path checked.form in
-          (Value { Facts.form = checked.form; mir }, diagnostics)
+          let mir = Mir_builder.make_contract_part ?type_interface key.path form in
+          (Value { Facts.checked = contract; mir }, diagnostics)
       | Failed, diagnostics -> (Failed, diagnostics)
       | Blocked, diagnostics -> (Blocked, diagnostics))
 
@@ -429,9 +430,14 @@ let run_check_body (database : Tracker.t) (row : Store.definition) =
   let key = Declarations.decode_key row.key in
   let package = Ids.of_package key.module_.package in
   run_fact database Check_body Facts.body row ~id:row.id (fun recorder ->
-      let outcome, diagnostics = check_types Infer.check_body database recorder key in
+      let contract =
+        Tracker.read_value database recorder Facts.checked_contract key.module_.package ~id:row.id
+      in
+      let outcome, diagnostics =
+        check_types (fun lookups key -> Infer.check_body lookups key contract) database recorder key
+      in
       match outcome with
-      | Value checked ->
+      | Value (checked : Infer.checked) ->
           let elaboration = Lookups.make_elaboration database recorder ~is_checked:true in
           let definition = elaboration.names.read_definition key in
           List.iter

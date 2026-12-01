@@ -654,29 +654,35 @@ let list_uses checking =
         (Types.subtract_capabilities ~implies (Types.make_capability_set used) recorded.provided))
     Types.no_capabilities checking.recorded_uses
 
-let check (state : State.state) (elaborated : Interface.Environment.elaborated_interface)
-    (form : Core.t) =
-  let checking = { state; provides = []; recorded_uses = [] } in
-  let make_function_body_scope allowed =
-    let path = state.key.path in
-    make_scope ~allowed
-      (Function_body
-         {
-           path;
-           implementation =
-             (match path with
-             | Method { owner = Impl _ as owner; _ } ->
-                 Interface.Impls.find_implementation state.lookups.interface owner
-             | _ -> None);
-         })
+let finish checking =
+  let state = checking.state in
+  solve state;
+  let read_solved variable =
+    match state.capability_solution with
+    | Some solution ->
+        Option.value ~default:Types.no_capabilities (Hashtbl.find_opt solution variable)
+    | None -> Types.no_capabilities
   in
+  List.iter
+    (fun (available, implementations, body) ->
+      match Core_walk.compute_tasks_use ~read_solved body with
+      | No_tasks -> ()
+      | Through_parameter -> check_monitor_callbacks checking implementations
+      | Uses_tasks ->
+          check_monitor_callbacks checking implementations;
+          check_monitor_lock checking ~read_solved available implementations)
+    (List.rev checking.provides);
+  list_uses checking
+
+let check_contract (state : State.state) (form : Core.t) =
+  let checking = { state; provides = []; recorded_uses = [] } in
   let check_specification = check_expression checking (make_no_capabilities_scope Specification) in
-  let check_default = check_expression checking make_constant_expression_scope in
+  let check_constant = check_expression checking make_constant_expression_scope in
   (match form.definition with
   | Function { parameters; contract; _ } ->
       List.iter
         (fun (parameter : Core.parameter) ->
-          Option.iter check_default parameter.default;
+          Option.iter check_constant parameter.default;
           Option.iter
             (fun (contract : Core.callback_contract) ->
               List.iter check_specification contract.requires)
@@ -702,7 +708,7 @@ let check (state : State.state) (elaborated : Interface.Environment.elaborated_i
           | Order_of value | At_most value | Exactly value -> check_specification value)
         contract.costs
   | Type { defaults; invariants; potential } ->
-      List.iter (fun (_, _, default) -> check_default default) defaults;
+      List.iter (fun (_, _, default) -> check_constant default) defaults;
       List.iter (fun (invariant : Core.condition) -> check_specification invariant.value) invariants;
       Option.iter check_specification potential
   | Trait laws ->
@@ -711,38 +717,36 @@ let check (state : State.state) (elaborated : Interface.Environment.elaborated_i
           List.iter check_specification law.requires;
           check_block checking (make_no_capabilities_scope Law) law.body)
         laws
-  | Constant _ | Test _ | Law_proof _ | Empty -> ());
-  (match (form.definition, state.definition.kind, elaborated.interface) with
-  | Function { body = Some body; _ }, (Function _ | Method_declaration _), Function_interface _
-  | Test (Some body), _, Test_interface _ ->
+  | Constant value -> Option.iter check_constant value
+  | Test _ | Law_proof _ | Empty -> ());
+  finish checking
+
+let check_body (state : State.state) (elaborated : Interface.Environment.elaborated_interface)
+    (body : Core.block) =
+  let checking = { state; provides = []; recorded_uses = [] } in
+  (match (state.definition.kind, elaborated.interface) with
+  | Function _, Function_interface _ | Test _, Test_interface _ ->
+      let path = state.key.path in
       let signature =
-        match Signatures.read state.signatures state.lookups.interface state.key.path with
+        match Signatures.read state.signatures state.lookups.interface path with
         | Some signature -> signature
         | None -> State.raise_bug "a checked function or test has no signature"
       in
       check_block checking
-        (make_function_body_scope
-           (Interface.Impls.normalize_capabilities state.lookups.interface
-              ~list_bounds:(State.lookup_bounds state) signature.uses))
+        (make_scope
+           ~allowed:
+             (Interface.Impls.normalize_capabilities state.lookups.interface
+                ~list_bounds:(State.lookup_bounds state) signature.uses)
+           (Function_body
+              {
+                path;
+                implementation =
+                  (match path with
+                  | Method { owner = Impl _ as owner; _ } ->
+                      Interface.Impls.find_implementation state.lookups.interface owner
+                  | _ -> None);
+              }))
         body
-  | Function { body = Some body; _ }, Theorem _, _ | Law_proof { body = Some body; _ }, _, _ ->
-      check_block checking (make_no_capabilities_scope Proof) body
-  | Constant (Some value), _, _ -> check_expression checking make_constant_expression_scope value
+  | (Theorem _ | Law_proof _), _ -> check_block checking (make_no_capabilities_scope Proof) body
   | _ -> ());
-  solve state;
-  let read_solved variable =
-    match state.capability_solution with
-    | Some solution ->
-        Option.value ~default:Types.no_capabilities (Hashtbl.find_opt solution variable)
-    | None -> Types.no_capabilities
-  in
-  List.iter
-    (fun (available, implementations, body) ->
-      match Core_walk.compute_tasks_use ~read_solved body with
-      | No_tasks -> ()
-      | Through_parameter -> check_monitor_callbacks checking implementations
-      | Uses_tasks ->
-          check_monitor_callbacks checking implementations;
-          check_monitor_lock checking ~read_solved available implementations)
-    (List.rev checking.provides);
-  list_uses checking
+  finish checking
