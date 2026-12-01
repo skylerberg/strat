@@ -288,6 +288,11 @@ let () =
       expect_proven Fixtures.Prover.tree_hash_stating_its_hash_of_children);
   Harness.test "the laws of derived `Hash` over mutually recursive types are proven" (fun () ->
       expect_proven Fixtures.Prover.derived_hash_over_mutually_recursive_types);
+  Harness.test
+    "the derived laws of a type that holds itself in a field are proven from that field's validity"
+    (fun () -> expect_proven Fixtures.Prover.derived_laws_over_a_field_whose_type_holds_itself);
+  Harness.test "a law proven by induction is proven once for each constructor of its first value"
+    (fun () -> expect_proven Fixtures.Prover.derived_ordering_of_paths_with_eight_variants);
   Harness.test "an induction on size proves no law that fails for the smallest values" (fun () ->
       expect_codes Fixtures.Prover.tree_equal_stating_an_order_of_values
         [ "prover.law"; "prover.law" ]);

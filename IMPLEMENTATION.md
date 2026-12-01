@@ -571,6 +571,13 @@ develop as well as make it easier to bootstrap the compiler in parts.
   the group's functions limited, `Contract_axioms.run_limiting`, which the
   unfolding of a definition matches. A rank is never a trigger: it appears
   only in premises.
+
+  A law proven by induction is obliged once for each constructor of its
+  first value, `Translate.list_induction_cases`, as a structural induction
+  has one case for each constructor, and a failure names its case. In one
+  query the solver splits the variants of every value of the law at once,
+  and a type with many variants, such as stage1's `path.ItemPath`, takes it
+  past the step limit.
 - **`Callbacks` holds the rules of a function value.** A function value has
   two terms in the logic: its application, where its type uses no capability
   and has no `mut` input, and the relation that holds of the arguments and
@@ -829,7 +836,13 @@ develop as well as make it easier to bootstrap the compiler in parts.
   value built in place may unfold to `true`. A type whose validity is only
   the ranges of its fields has no predicate: its validity is those ranges,
   written where a premise asks for them, and nothing where a value is
-  assumed valid. A type that holds itself, as a tree does, has the
+  assumed valid. A law is the exception: its proof assumes each of its
+  values valid with the predicates of its parts, and every use of the law
+  takes the same premise. A record that holds a tree has no predicate, and
+  the laws of the tree's impls hold only of valid trees, so without the
+  parts' predicates no law of a derived impl on the record could be proven.
+  The ranges of scalar parts stay out of both: in a law's premise they
+  would become its trigger, a field selector that no use names. A type that holds itself, as a tree does, has the
   predicate even without invariants, since its constructor axioms state the
   ranges of every part. A valid tree has valid children, which an
   induction over the tree's size needs: for a recursive part whose type

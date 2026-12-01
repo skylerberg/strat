@@ -29,7 +29,6 @@ module Symbol : sig
     | Capacity of Types.ty
     | Range_of of Types.ty
     | Model of Types.ty
-    | Sequence_range of Types.ty
     | Slack of Types.ty
     | Potential of Types.ty
     | Potential_measure of Types.ty
@@ -49,7 +48,6 @@ module Symbol : sig
     | Bit_count of { count : Intrinsic.scalar; width : int }
     | System of Intrinsic.runtime
     | Libc_number of Libc.number
-    | Compare_bytes_order
     | Cost_most
     | Integer_log
     | Integer_power

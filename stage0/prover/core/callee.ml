@@ -36,29 +36,6 @@ let substitute_arguments (symbolic_state : State.symbolic_state) arguments =
       | other -> other)
     arguments
 
-let bind_generics (environment : State.environment) path (instantiation : Types.instantiation)
-    ~fixed =
-  let generics, capability_parameters =
-    match Contracts.read_signature environment path with
-    | Some (signature : Types.signature) ->
-        ( List.map (fun (generic : Types.generic) -> generic.generic) signature.generics,
-          signature.capability_parameters )
-    | None -> ([], [])
-  in
-  let rec bind_remaining substitution parameters arguments =
-    match (parameters, arguments) with
-    | parameter :: parameters, argument :: arguments ->
-        bind_remaining (Types.bind_argument parameter argument substitution) parameters arguments
-    | _ -> substitution
-  in
-  Types.combine_substitutions
-    (bind_remaining fixed
-       (List.filter
-          (fun parameter -> Option.is_none (Types.find_argument parameter fixed))
-          generics)
-       instantiation.type_arguments)
-    (Types.make_capability_substitution capability_parameters instantiation.capability_arguments)
-
 let add_restated_clauses (environment : State.environment) (method_ : trait_method) instantiation
     (contract : State.contract) =
   {
@@ -69,7 +46,7 @@ let add_restated_clauses (environment : State.environment) (method_ : trait_meth
           {
             clauses with
             bindings =
-              bind_generics environment
+              Contracts.bind_generics environment
                 (Path.Method { owner = subtrait.trait; name = method_.name })
                 instantiation
                 ~fixed:
@@ -98,7 +75,8 @@ let rec resolve_target (symbolic_state : State.symbolic_state) (written : _ Mir.
   | Function { path; instantiation } ->
       let instantiation = substitute_instantiation instantiation in
       let substitution =
-        bind_generics symbolic_state.environment path instantiation ~fixed:Types.no_substitution
+        Contracts.bind_generics symbolic_state.environment path instantiation
+          ~fixed:Types.no_substitution
       in
       Definition
         {
@@ -131,7 +109,7 @@ let rec resolve_target (symbolic_state : State.symbolic_state) (written : _ Mir.
       in
       let declaration = Path.Method { owner = trait.trait; name } in
       let declaration_substitution =
-        bind_generics symbolic_state.environment declaration instantiation
+        Contracts.bind_generics symbolic_state.environment declaration instantiation
           ~fixed:
             (Contracts.make_trait_substitution symbolic_state.environment.lookups method_.trait
                method_.self_type)
@@ -140,7 +118,9 @@ let rec resolve_target (symbolic_state : State.symbolic_state) (written : _ Mir.
         match evidence with
         | Impl { impl; substitution } | Derived_for_view { viewed = impl; substitution } ->
             let path = Path.Method { owner = impl; name } in
-            (path, bind_generics symbolic_state.environment path instantiation ~fixed:substitution)
+            ( path,
+              Contracts.bind_generics symbolic_state.environment path instantiation
+                ~fixed:substitution )
         | Bound -> (declaration, declaration_substitution)
       in
       Definition

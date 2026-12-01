@@ -88,6 +88,8 @@ type unpromised =
   | Type_may_not_promise of string
   | Ensures_may_not_promise of Path.t
 
+type law_case = { value : string; variant : string }
+
 type obligation =
   | Assertion_may_fail of { clause : quoted }
   | Bit_vector_assertion_may_fail of { clause : quoted }
@@ -138,7 +140,12 @@ type obligation =
   | Trait_callback_ensures of { parameter : string; clause : quoted }
   | Impl_capability_condition of { capability : Types.capability; clause : quoted }
   | Postcondition of { clause : quoted; promiser : Path.t option; moment : postcondition_moment }
-  | Law_may_fail of { trait : Types.trait_reference; law : string; for_type : Types.ty }
+  | Law_may_fail of {
+      trait : Types.trait_reference;
+      law : string;
+      for_type : Types.ty;
+      case : law_case option;
+    }
   | Negative_potential of { type_ : Types.ty }
   | May_alias of { first : quoted; second : quoted }
   | Function_requirement of { function_ : function_value; use : function_use; clause : quoted }
