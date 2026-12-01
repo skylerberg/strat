@@ -915,7 +915,7 @@ let emit_terminator builder ~returns_to_caller (basic : Mir.Graph.basic_block) =
   | Cancel { returned; _ } -> return_value (Option.map fst returned)
   | Iteration_end { loop } ->
       pull builder (Mir.Graph.read_loop_head builder.body loop).iteration origin
-  | Join _ | Goto _ | Fork _ | Resume _ | Unreachable | Written_unreachable | Todo -> ()
+  | Join _ | Goto _ | Fork _ | Unreachable | Written_unreachable | Todo -> ()
 
 let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
   let builder =

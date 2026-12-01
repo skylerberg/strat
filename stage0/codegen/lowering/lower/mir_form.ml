@@ -107,7 +107,7 @@ and lower_from state (region : Mir_drops.region) block index =
       lower_terminator state region basic.terminator ~origin:basic.terminator_origin)
 
 and lower_concurrent_block state (region : Mir_drops.region) ~fork
-    ~(branches : Mir.Graph.branch list) ~join =
+    ~(branches : Mir.Graph.branch list) =
   let function_type = Mir_tasks.compute_task_function_type state in
   let item = Emit_c.Ir_builder.allocate_local state.builder (Value (Ground.make_builtin UInt64)) in
   Emit_c.Ir_builder.emit state.builder
@@ -135,10 +135,41 @@ and lower_concurrent_block state (region : Mir_drops.region) ~fork
           ignore
             (Mir_tasks.call_tasks_bool state Tasks_spawn
                [ group; function_value; Lowered.make_local_place item ]))
-        functions);
-  match join with
-  | Some join -> Mir_drops.goto state region join
-  | None -> Lowering.emit_unreachable_block state
+        functions)
+
+and lower_branch (state : Lowering.state) (region : Mir_drops.region) ~fork
+    (branch : Mir.Graph.branch) =
+  let end_block = Emit_c.Ir_builder.allocate_block state.builder in
+  run_region state
+    (Mir_drops.make_region state ~enclosing:region ~ending:(fork, end_block))
+    ~entry:(branch.entry, 0);
+  Emit_c.Ir_builder.finish state.builder (Goto end_block);
+  Emit_c.Ir_builder.start state.builder end_block
+
+and resume_after_group state (region : Mir_drops.region) ~next
+    ~(resumption : Mir.Graph.resumption option) =
+  match (resumption, next) with
+  | None, Some next -> Mir_drops.goto state region next
+  | None, None -> Lowering.emit_unreachable_block state
+  | Some { winner; exits }, _ ->
+      let cases =
+        List.mapi
+          (fun index (exit : Mir.Graph.early_exit) ->
+            (Z.of_int (index + 1), Mir_drops.resolve_jump state region exit.resume))
+          exits
+      in
+      let default =
+        match next with
+        | Some next -> Mir_drops.resolve_jump state region next
+        | None ->
+            let unreachable = Emit_c.Ir_builder.allocate_block state.builder in
+            Emit_c.Ir_builder.run_in_block state.builder unreachable (fun () ->
+                Emit_c.Ir_builder.finish state.builder Unreachable);
+            unreachable
+      in
+      Emit_c.Ir_builder.finish state.builder
+        (Switch { value = Copy (Mir_places.lookup_local_place state winner); cases; default });
+      Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)
 
 and lower_statement state (statement : Mir.Graph.statement) =
   let origin = statement.origin in
@@ -713,18 +744,7 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
       | _ -> ());
       Mir_drops.return_from_frame state
   | Iteration_end _ -> Mir_drops.continue_loop state
-  | Cancel { task; task_end; winner; number; returned } ->
-      Option.iter
-        (fun target ->
-          let rec locate_branch_region (around : Mir_drops.region) =
-            match (around.ending, task, around.enclosing) with
-            | Some (ending, _), Branch { fork; _ }, _ when ending = fork -> around
-            | _, _, Some enclosing -> locate_branch_region enclosing
-            | _, _, None -> Definitions.raise_bug "an early exit from a branch outside its block"
-          in
-          let branch = locate_branch_region region in
-          ignore (Mir_drops.resolve_jump ~entry:branch.start state branch target))
-        task_end;
+  | Cancel { task; winner; number; returned; _ } ->
       let value =
         Option.map
           (fun (returned, slot) ->
@@ -737,58 +757,37 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
           returned
       in
       Mir_tasks.cancel state ~task ~winner ~number ~value
-  | Resume { winner; exits; next } ->
-      let cases =
-        List.mapi
-          (fun index (exit : Mir.Graph.early_exit) ->
-            (Z.of_int (index + 1), Mir_drops.resolve_jump state region exit.resume))
-          exits
-      in
-      Emit_c.Ir_builder.finish state.builder
-        (Switch
-           {
-             value = Copy (Mir_places.lookup_local_place state winner);
-             cases;
-             default = Mir_drops.resolve_jump state region next;
-           });
-      Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)
   | Yield { mode; part; resume } ->
       Lowering.run_in_statement state (fun () -> lend_part state ~mode part);
       Mir_drops.goto state region resume
-  | For { iteration; part; body; after; loop; _ } ->
+  | For { iteration; part; body; after; resumption; loop; _ } ->
       Mir_drops.claim state region after;
       lower_for_loop state region ~iteration ~part ~body ~loop;
-      Mir_drops.goto state region after
-  | Fork { fork; concurrent = true; branches; join } ->
-      lower_concurrent_block state region ~fork ~branches ~join
-  | Fork { fork; concurrent = false; branches; join } -> (
-      match branches with
-      | [] -> Lowering.emit_unreachable_block state
-      | first :: _ when not (Lowering.may_fork state) -> Mir_drops.goto state region first.entry
-      | _ -> (
-          let forked =
-            List.map
-              (fun (branch : Mir.Graph.branch) ->
-                Lowering.outline state ~parts:[] (fun () ->
-                    let end_block = Emit_c.Ir_builder.allocate_block state.builder in
-                    run_region state
-                      (Mir_drops.make_region state ~enclosing:region ~ending:(fork, end_block))
-                      ~entry:(branch.entry, 0);
-                    Emit_c.Ir_builder.finish state.builder (Goto end_block);
-                    Emit_c.Ir_builder.start state.builder end_block;
-                    Emit_c.Ir_builder.finish state.builder (Return None)))
-              branches
-          in
-          Emit_c.Ir_builder.emit state.builder (Fork { branches = forked });
-          match join with
-          | Some join -> Mir_drops.goto state region join
-          | None -> Lowering.emit_unreachable_block state))
-  | Join { fork; next } -> (
+      resume_after_group state region ~next:(Some after) ~resumption
+  | Fork { fork; concurrent = true; branches; join; resumption } ->
+      lower_concurrent_block state region ~fork ~branches;
+      resume_after_group state region ~next:join ~resumption
+  | Fork { fork; concurrent = false; branches; join; resumption } ->
+      if Lowering.may_fork state && List.compare_length_with branches 1 > 0 then
+        Emit_c.Ir_builder.emit state.builder
+          (Fork
+             {
+               branches =
+                 List.map
+                   (fun branch ->
+                     Lowering.outline state ~parts:[] (fun () ->
+                         lower_branch state region ~fork branch;
+                         Emit_c.Ir_builder.finish state.builder (Return None)))
+                   branches;
+             })
+      else List.iter (lower_branch state region ~fork) branches;
+      resume_after_group state region ~next:join ~resumption
+  | Join { fork; _ } -> (
       match region.ending with
       | Some (ending, end_block) when ending = fork ->
           Emit_c.Ir_builder.finish state.builder (Goto end_block);
           Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)
-      | _ -> Mir_drops.goto state region next)
+      | _ -> Definitions.raise_bug "the end of a branch outside its block")
 
 and lower_loop_body (state : Lowering.state) (region : Mir_drops.region) ~part ~body
     (value : Lowered.place) =
