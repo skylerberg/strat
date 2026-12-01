@@ -7,6 +7,11 @@ use support.grant
 use support.path
 use support.source
 use support.testing
+use syntax
+use syntax.walk
+use type_checker.core
+use type_checker.core_walk
+use type_checker.types
 
 type ProbeFile(name: String, text: String)
 
@@ -206,10 +211,15 @@ fn list_file_codes(probe: Probe, file: String, passes: List[pipeline.Pass]) -> L
   testing.list_code_names(list_file_diagnostics(probe, file, passes))
 }
 
-fn make_probe_with(text: String, others: List[ProbeFile]) -> Probe {
-  var files = [ProbeFile(name: "app.main", text: text.copy())]
+fn make_probe_with(
+  text: String,
+  others: List[ProbeFile],
+  file: String = "app.main",
+  dependencies: List[ProbeDependency] = [],
+) -> Probe {
+  var files = [ProbeFile(name: file.copy(), text: text.copy())]
   mut files.append(others.copy())
-  Probe(own files)
+  Probe(own files, dependencies: dependencies.copy())
 }
 
 fn expect_one_diagnostic(
@@ -220,16 +230,20 @@ fn expect_one_diagnostic(
   occurrence: UInt64 = 1,
   says: Option[String] = None,
   others: List[ProbeFile] = [],
+  file: String = "app.main",
+  notes: Option[List[testing.ExpectedNote]] = None,
+  dependencies: List[ProbeDependency] = [],
 )
   uses Environment, FileRead, Panic, RunForever
 {
   testing.expect_diagnostic(
-    list_file_diagnostics(make_probe_with(text, others), file: "app.main", passes: passes),
+    list_file_diagnostics(make_probe_with(text, others, file: file, dependencies: dependencies), file: file, passes: passes),
     text,
     code: code,
     at: at,
     occurrence: occurrence,
     says: says,
+    notes: notes,
   )
 }
 
@@ -245,7 +259,13 @@ fn expect_fine(text: String, passes: List[pipeline.Pass])
   expect_no_diagnostics([ProbeFile(name: "app.main", text: text.copy())], passes)
 }
 
-fn expect_codes(text: String, expected: List[diagnostic.Code], passes: List[pipeline.Pass], others: List[ProbeFile] = [])
+fn expect_codes(
+  text: String,
+  expected: List[diagnostic.Code],
+  passes: List[pipeline.Pass],
+  others: List[ProbeFile] = [],
+  dependencies: List[ProbeDependency] = [],
+)
   uses Environment, FileRead, Panic, RunForever
 {
   var expected_names: List[String] = []
@@ -253,7 +273,7 @@ fn expect_codes(text: String, expected: List[diagnostic.Code], passes: List[pipe
     mut expected_names.push(code.name())
   }
   mut expected_names.sort()
-  var actual_names = list_file_codes(make_probe_with(text, others), file: "app.main", passes: passes)
+  var actual_names = list_file_codes(make_probe_with(text, others, dependencies: dependencies), file: "app.main", passes: passes)
   mut actual_names.sort()
   testing.expect_strings("codes", expected: expected_names, actual: actual_names)
 }
@@ -309,3 +329,242 @@ let package_passes: List[pipeline.Pass] = [
   pipeline.Pass.PackageChecks,
   pipeline.Pass.Unexported,
 ]
+
+type CoreCollector(
+  expressions: List[core.Expression],
+  statements: List[core.Statement],
+  patterns: List[core.Pattern],
+)
+
+fn make_core_collector() -> CoreCollector {
+  CoreCollector(expressions: [], statements: [], patterns: [])
+}
+
+impl core_walk.Visitor for CoreCollector {
+  fn visit_expression(mut self, expression: core.Expression) {
+    mut self.expressions.push(expression.copy())
+  }
+
+  fn visit_statement(mut self, statement: core.Statement) {
+    mut self.statements.push(statement.copy())
+  }
+
+  fn visit_pattern(mut self, pattern: core.Pattern) {
+    mut self.patterns.push(pattern.copy())
+  }
+}
+
+fn collect_core_nodes(text: String, of_function: String = "f") -> CoreCollector
+  uses Environment, FileRead, Panic, RunForever
+{
+  let frontend = check_probe_frontend(make_probe(text))
+  expect_probe_parses(frontend)
+  var collector = make_core_collector()
+  core_walk.walk_definition(mut collector, find_checked_form(frontend, of_function))
+  collector
+}
+
+fn find_checked_form(frontend: pipeline.FrontendOutput, of_function: String) -> core.Definition
+  uses Panic
+{
+  let item_path = path.ItemPath.Top(module_path: parse_probe_module("app.main"), name: of_function.copy())
+  let Some(definition_id) = frontend.program.find_id(item_path) else {
+    Panic.crash("no function ${of_function}")
+  }
+  match frontend.inferences.find_checked(definition_id) {
+    Some(checked) => checked.form.copy()
+    None => Panic.crash("${of_function} did not check")
+  }
+}
+
+fn list_core_expressions(text: String, of_function: String) -> List[core.Expression]
+  uses Environment, FileRead, Panic, RunForever
+{
+  collect_core_nodes(text, of_function: of_function).expressions
+}
+
+fn list_lambda_capabilities(text: String, of_function: String) -> List[String]
+  uses Environment, FileRead, Panic, RunForever
+{
+  var shown: List[String] = []
+  for expression in list_core_expressions(text, of_function) {
+    if expression.kind is Lambda(..) && expression.expression_type is Function(function_type) {
+      mut shown.push(types.show_capabilities(function_type.used_capabilities))
+    }
+  }
+  shown
+}
+
+type ExpressionFinder(spans: List[source.Span], offset: UInt64, length: UInt64, best: Option[UInt64])
+
+fn ExpressionFinder.measure(self, expression_id: UInt64) -> Option[UInt64] {
+  match self.spans.get(expression_id) {
+    Some(span) => if span.start == self.offset { Some(span.stop - span.start) } else { None }
+    None => None
+  }
+}
+
+impl walk.Visitor for ExpressionFinder {
+  capability Uses = RunForever
+
+  fn visit_expression(mut self, expression: syntax.Expression)
+    uses RunForever
+  {
+    let Some(measure) = self.measure(expression.id) else {
+      return
+    }
+    let is_exact = measure == self.length
+    let is_better = match self.best {
+      Some(best_id) => match self.measure(best_id) {
+        Some(best_measure) => !(best_measure == self.length || (!is_exact && best_measure <= measure))
+        None => true
+      }
+      None => true
+    }
+    if is_better {
+      self.best = Some(expression.id)
+    }
+  }
+}
+
+type WrittenExpression(definition_id: names.DefinitionId, expression_id: UInt64)
+
+fn locate_written(frontend: pipeline.FrontendOutput, text: String, written: String, occurrence: UInt64) -> WrittenExpression
+  uses Panic, RunForever
+{
+  let offset = testing.locate_occurrence(text, written: written, occurrence: occurrence)
+  for definition_id in frontend.program.list_package_definitions(path.Package(owner: None, name: "app")) {
+    var finder = ExpressionFinder(
+      spans: frontend.program.read_definition(definition_id).spans.copy(),
+      offset: offset,
+      length: written.length(),
+      best: None,
+    )
+    walk.walk_definition(mut finder, frontend.program.read_definition(definition_id))
+    if finder.best is Some(expression_id) {
+      return WrittenExpression(definition_id: definition_id, expression_id: expression_id)
+    }
+  }
+  Panic.crash("no expression at ${diagnostic.quote(written)}")
+}
+
+fn find_expression_type(text: String, written: String, occurrence: UInt64 = 1) -> types.Type
+  uses Environment, FileRead, Panic, RunForever
+{
+  let frontend = check_probe_frontend(make_probe(text))
+  expect_probe_parses(frontend)
+  let located = locate_written(frontend, text, written: written, occurrence: occurrence)
+  let Some(checked) = frontend.inferences.find_checked(located.definition_id) else {
+    Panic.crash("the definition holding `${written}` did not check")
+  }
+  match checked.tables.types.get(located.expression_id) {
+    Some(Some(found)) => found.copy()
+    _ => Panic.crash("`${written}` has no type")
+  }
+}
+
+fn expect_type(text: String, written: String, expected: String, occurrence: UInt64 = 1)
+  uses Environment, FileRead, Panic, RunForever
+{
+  let actual = types.show(find_expression_type(text, written: written, occurrence: occurrence))
+  if actual != expected {
+    Panic.crash("`${written}` has type ${actual}, not ${expected}")
+  }
+}
+
+fn list_core_at(text: String, written: String, occurrence: UInt64 = 1) -> List[core.Expression]
+  uses Environment, FileRead, Panic, RunForever
+{
+  let frontend = check_probe_frontend(make_probe(text))
+  expect_probe_parses(frontend)
+  let located = locate_written(frontend, text, written: written, occurrence: occurrence)
+  let Some(checked) = frontend.inferences.find_checked(located.definition_id) else {
+    Panic.crash("the definition holding `${written}` did not check")
+  }
+  var collector = make_core_collector()
+  core_walk.walk_definition(mut collector, checked.form)
+  var at: List[core.Expression] = []
+  for expression in collector.expressions {
+    if expression.origin == core.Origin.Written(node_id: located.expression_id) {
+      mut at.push(expression.copy())
+    }
+  }
+  at
+}
+
+fn locate_core_call(text: String, written: String, occurrence: UInt64 = 1) -> core.Call
+  uses Environment, FileRead, Panic, RunForever
+{
+  for expression in list_core_at(text, written: written, occurrence: occurrence) {
+    if expression.kind is Call(call) {
+      return call.copy()
+    }
+  }
+  Panic.crash("`${written}` is not a call")
+}
+
+fn show_passed_local(argument: core.Argument) -> String {
+  match argument.value {
+    Place(place: Local(local: Declared(name, ..), ..)) => name.copy()
+    _ => "".copy()
+  }
+}
+
+fn check_probe_in_standard(text: String) -> pipeline.FrontendOutput
+  uses Environment, FileRead, Panic, RunForever
+{
+  let working_directory = match Environment.current_directory() {
+    Ok(directory) => own directory
+    Err(error) => Panic.crash("no working directory: ${error}")
+  }
+  var standard_package = match standard_sources.load_standard_package(working_directory) {
+    Ok(loaded) => own loaded
+    Err(message) => Panic.crash(message)
+  }
+  let file_path = parse_probe_file("standard.probe")
+  let shown = path.show_file(file_path)
+  mut standard_package.files.push(project.PackageFile(file: own file_path, path: own shown, text: text.copy()))
+  let frontend = pipeline.check_frontend([own standard_package], [path.standard_package()], report_progress: fn(_) {})
+  expect_probe_parses(frontend)
+  frontend
+}
+
+fn list_standard_probe_diagnostics(text: String, passes: List[pipeline.Pass]) -> List[diagnostic.Diagnostic[source.Span]]
+  uses Environment, FileRead, Panic, RunForever
+{
+  let frontend = check_probe_in_standard(text)
+  let file_path = parse_probe_file("standard.probe")
+  var selected: List[diagnostic.Diagnostic[source.Span]] = []
+  for item in frontend.diagnostics {
+    if item.file == file_path && passes.contains(item.pass) {
+      mut selected.push(item.diagnostic.copy())
+    }
+  }
+  selected
+}
+
+fn expect_one_in_standard(
+  text: String,
+  code: diagnostic.Code,
+  passes: List[pipeline.Pass],
+  at: Option[String] = None,
+  occurrence: UInt64 = 1,
+  says: Option[String] = None,
+)
+  uses Environment, FileRead, Panic, RunForever
+{
+  testing.expect_diagnostic(
+    list_standard_probe_diagnostics(text, passes: passes),
+    text,
+    code: code,
+    at: at,
+    occurrence: occurrence,
+    says: says,
+  )
+}
+
+fn expect_fine_in_standard(text: String, passes: List[pipeline.Pass])
+  uses Environment, FileRead, Panic, RunForever
+{
+  testing.expect_no_diagnostics(list_standard_probe_diagnostics(text, passes: passes))
+}

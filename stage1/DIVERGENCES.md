@@ -28,3 +28,23 @@ A regression is fixed in stage1, and its test is ported with the fix.
 |---|---|---|
 | "a match on a type whose field failed to resolve reports nothing more" | A field of `Broken`'s variant `B` names an unknown type. stage1 then has no interface for `Broken`, and reports the arm `A` as `types.unknown_variant` after the resolver's `resolve.unknown_name`. stage0 reports only the unknown name. | Regression |
 | "code that builds a type that failed to parse reports nothing more" | `type Entry = { name: String }` does not parse. stage1 reports `Entry(name: …)` as `types.not_a_record`; stage0 reports nothing beyond the syntax error. | Regression |
+
+## Interfaces
+
+| stage0 test | Divergence | Verdict |
+|---|---|---|
+| "a substitution returns the type itself where it replaces no parameter" | The test checks that OCaml returns the same physical value, a property of stage0's sharing. A Truss value has no identity apart from its contents, so the claim has no stage1 counterpart. | Neutral |
+| "erasing views returns each part that holds no view itself" | As above: the test checks physical sharing. | Neutral |
+| "a test declares Panic or RunForever, which leaves it deterministic" | stage1 does not tell a deterministic test from an external one, so its `truss test` cannot cache a test's result. | Regression |
+
+## Capabilities
+
+| stage0 test | Divergence | Verdict |
+|---|---|---|
+| "a capability's name alone grants only one of the prelude" | stage1 reports the call as `capabilities.not_granted`, as stage0 does, but reports no problem with the grant itself: a grant of `Ledger` names no capability of the prelude, and stage0 reports it as `Not_a_capability`. | Regression |
+| "a dependency that nothing in the package names is reported" | stage1 never reports an unused dependency. `project_catalog.UnusedDependency` exists, but nothing constructs it. | Regression |
+| "a dependency named in a path is used" | As above: the test checks that a used dependency is not reported unused, which stage1 cannot get wrong while it reports none. | Regression |
+| "a dependency whose trait's method is called with a dot is used" | As above. | Regression |
+| "an unused dependency is reported for every kind of definition in the package" | As above. | Regression |
+| "an unused dependency is not reported for a package with an error" | As above. | Regression |
+| "a dependency that only a test uses is left out of the code's packages" | stage1 does not compute the packages that a package's code, apart from its tests, depends on. | Regression |
