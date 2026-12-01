@@ -11,6 +11,7 @@ type t = {
   mutable called : Lowered.Item.t list;
   mutable calls : (Path.t * int) list;
   mutable failures : (C_runtime.failure * Lowered.site) list;
+  mutable reads_seed : bool;
 }
 
 let create env ~item =
@@ -27,6 +28,7 @@ let create env ~item =
     called = [];
     calls = [];
     failures = [];
+    reads_seed = false;
   }
 
 let add_once ~equal value values =

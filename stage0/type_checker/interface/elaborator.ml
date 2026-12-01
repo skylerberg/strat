@@ -289,8 +289,7 @@ let rec elaborate_type context (written : Syntax.type_expression) : Types.ty =
   | View_type viewed -> (
       match elaborate_type context viewed with
       | (Types.Error _ | Types.Hole) as unknown -> unknown
-      | type_ when Types.is_viewable type_ -> Types.make_view type_
-      | type_ -> report_error_type context (Not_viewable_type { at = Written written.id; type_ }))
+      | type_ -> Types.make_view type_)
   | Type_error -> Types.Error Catalog.reported_elsewhere
 
 and elaborate_self context (at : Source.origin) =
@@ -735,7 +734,8 @@ and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib
             in
             Some
               (Result.map
-                 (fun resource -> { Types.amortized = cost.amortized; resource; bound })
+                 (fun resource ->
+                   { Types.amortized = cost.amortized; expected = cost.expected; resource; bound })
                  resource)
         | _ -> None)
       clauses
@@ -779,9 +779,9 @@ let list_constant_costs (clauses : Syntax.clause list) : Types.cost list =
   List.filter_map
     (fun (clause : Syntax.clause) ->
       match clause.kind with
-      | Cost { amortized; resource = Metric metric; bound } when clause.condition = [] ->
+      | Cost { amortized; expected; resource = Metric metric; bound } when clause.condition = [] ->
           Option.map
-            (fun bound -> { Types.amortized; resource = Metric metric; bound })
+            (fun bound -> { Types.amortized; expected; resource = Metric metric; bound })
             (find_literal_bound bound)
       | _ -> None)
     clauses
@@ -1000,7 +1000,7 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
     match written.result with
     | None -> Types.Returns Types.unit
     | Some (Returns result) -> Types.Returns (elaborate_type context result)
-    | Some (Lends (mode, result)) -> Types.Lends (elaborate_mode mode, elaborate_type context result)
+    | Some (Lends result) -> Types.Lends (elaborate_type context result)
   in
   let clause_parameters =
     Option.to_list (Option.map (fun (mode, type_) -> { name = Some "self"; mode; type_ }) receiver)

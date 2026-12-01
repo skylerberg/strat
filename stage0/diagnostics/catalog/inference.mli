@@ -309,6 +309,7 @@ type t =
   | Method_as_field of { at : Source.origin; name : string }
   | Lending_function_value of { at : Source.origin }
   | View_passed_mut of { at : Source.origin }
+  | Lent_value of { at : Source.origin }
   | View_receiver of { at : Source.origin; name : string; receiver : Language.Mode.t }
   | No_member of { at : Source.origin; type_ : Types.ty; name : string; list : string option }
   | Type_argument_count of { at : Source.origin; expected : int; given : int }

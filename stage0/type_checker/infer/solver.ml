@@ -260,7 +260,11 @@ let decide_implements state (goal : State.goal) trait =
         match Types.find_viewed subject with
         | Some viewed -> (
             match State.find_evidence state subject wanted with
-            | Some _ -> select state goal trait ~subject:(State.normalize state viewed) ~wanted
+            | Some _ -> (
+                match State.normalize state viewed with
+                | (Types.Parameter _ | Projection _) as viewed ->
+                    decide_by_bounds state goal trait ~subject:viewed ~wanted
+                | viewed -> select state goal trait ~subject:viewed ~wanted)
             | None when has_unknowns state [ Types.Type subject ] -> Waits
             | None -> Fails Unmet)
         | None -> select state goal trait ~subject ~wanted)

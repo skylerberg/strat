@@ -36,7 +36,6 @@ type t =
       access : argument_access;
       also : place;
       call : Source.origin;
-      is_yielded : bool;
     }
   | View_argument_overlap of {
       at : Source.origin Description.range;
@@ -87,7 +86,6 @@ type t =
       collection : Types.ty option;
     }
   | Pulled_view of { at : Source.origin; element : Types.ty }
-  | Lent_mut_in_variant of { at : Source.origin Description.range; variant : string }
   | Needs_lent_mut of { at : Source.origin; place : place }
   | Returned_view_of_scrutinee of { at : Source.origin; place : place; scrutinee : scrutinee }
   | Returned_unowned of { at : Source.origin; place : place; views_literal : bool }

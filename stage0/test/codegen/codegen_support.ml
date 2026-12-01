@@ -57,7 +57,9 @@ let compute_shape extra (ty : Ground.ty) : Memory_layout.shape =
       | Some shape -> shape
       | None -> invalid_arg ("no shape for " ^ Ground.to_string ty))
 
-let make_shape_env ?(extra = []) () = Memory_layout.create host ~compute_shape:(compute_shape extra)
+let make_shape_env ?(extra = []) () =
+  Memory_layout.create host ~compute_shape:(fun _ -> compute_shape extra)
+
 let lay_out ?extra ty = Memory_layout.of_type (make_shape_env ?extra ()) ty
 let describe ?extra ty = Memory_layout.For_testing.to_string (lay_out ?extra ty)
 

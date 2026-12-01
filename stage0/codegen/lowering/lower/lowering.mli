@@ -9,14 +9,7 @@ type loop = {
   break_depth : int;
 }
 
-type lending = {
-  slot : Lowered.place option;
-  part : Ground.ty;
-  record : Lowered.operand;
-  site : Lowered.operand;
-}
-
-type lent_call = { mark : Lowered.place; record : Lowered.operand }
+type lending = { site : Lowered.operand }
 
 type frame = {
   code : Definitions.code;
@@ -39,12 +32,6 @@ and mir_frame = {
   mutable move_state : Moves.state;
   mutable move_state_at_return : Moves.state option;
   lending : lending option;
-  called_parts : Mir.local list;
-  lent_calls : (Mir.local, lent_call) Hashtbl.t;
-  placed_parts : (Mir.local, unit) Hashtbl.t;
-  mutable forwarded_locals : int;
-  ended_after_lend : Mir.local list;
-  after_lend : bool array;
   mutable block : Mir.Graph.block;
 }
 
@@ -71,7 +58,6 @@ type state = {
   mutable evidence : (Path.t * Lowered.operand) list;
   mutable tasks : task list;
   mutable moved : Lowered.place list;
-  mutable lend_record : Lowered.operand option;
 }
 
 val make_frame : Definitions.code -> frame
@@ -136,6 +122,7 @@ val run_in_loop :
   state -> continue_:Lowered.block -> break_:Lowered.block -> depth:int -> (unit -> unit) -> unit
 
 val find_place_type : state -> Lowered.place -> Lowered.ty option
+val read_through_view : state -> Lowered.place -> Lowered.place
 val is_reached_through_pointer : state -> Lowered.place -> bool
 val make_int_constant : Memory_layout.integer -> Z.t -> Lowered.operand
 val classify_scalar : state -> Ground.ty -> Memory_layout.scalar
