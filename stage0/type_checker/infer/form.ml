@@ -2126,16 +2126,6 @@ let build_contract_definition form ~(key : Names.key) ~(definition : Syntax.defi
   | Law_proof _, _ -> build_law_proof_contract form
   | _ -> Empty
 
-let build_body_block form ~(key : Names.key) ~(definition : Syntax.definition)
-    ~(elaborated : Interface.Environment.elaborated_interface) =
-  match (definition.kind, elaborated.interface) with
-  | Function { body = written; _ }, Function_interface _ ->
-      Some (build_function_body form written (read_effective_signature form key))
-  | Theorem { body = written; _ }, Theorem_interface _
-  | (Test { body = written; _ } | Law_proof { body = written; _ }), _ ->
-      Some (build_block form unit_output_env written)
-  | _ -> None
-
 let rec replace_holes type_ =
   Types.map ~map_capabilities:replace_capability_holes
     (function Types.Hole -> Some Types.Never | _ -> None)
@@ -2184,11 +2174,14 @@ let build_contract lookups ~signatures ~resolved ~tables ~context ~package ~key 
   let contract = build_contract_definition form ~key ~definition ~elaborated ~has_syntax_error in
   ({ definition = contract; origin = Written definition.id }, count_allocated form)
 
-let build_body lookups ~signatures ~resolved ~tables ~context ~package ~key ~definition ~elaborated
-    ~law_parameters ~counts =
-  build_body_block
-    (create lookups ~signatures ~resolved ~tables ~context ~package ~law_parameters ~counts)
-    ~key ~definition ~elaborated
+let build_body lookups ~signatures ~resolved ~tables ~context ~package ~law_parameters ~counts
+    ~signature written =
+  let form =
+    create lookups ~signatures ~resolved ~tables ~context ~package ~law_parameters ~counts
+  in
+  match signature with
+  | Some signature -> build_function_body form written signature
+  | None -> build_block form unit_output_env written
 
 let attach_body (contract : Core.t) (body : Core.block) : Core.t =
   {

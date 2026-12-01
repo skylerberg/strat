@@ -721,32 +721,30 @@ let check_contract (state : State.state) (form : Core.t) =
   | Test _ | Law_proof _ | Empty -> ());
   finish checking
 
-let check_body (state : State.state) (elaborated : Interface.Environment.elaborated_interface)
-    (body : Core.block) =
+let make_function_body_scope (state : State.state) =
+  let path = state.key.path in
+  let signature =
+    match Signatures.read state.signatures state.lookups.interface path with
+    | Some signature -> signature
+    | None -> State.raise_bug "a checked function or test has no signature"
+  in
+  make_scope
+    ~allowed:
+      (Interface.Impls.normalize_capabilities state.lookups.interface
+         ~list_bounds:(State.lookup_bounds state) signature.uses)
+    (Function_body
+       {
+         path;
+         implementation =
+           (match path with
+           | Method { owner = Impl _ as owner; _ } ->
+               Interface.Impls.find_implementation state.lookups.interface owner
+           | _ -> None);
+       })
+
+let check_body (state : State.state) ~is_proof (body : Core.block) =
   let checking = { state; provides = []; recorded_uses = [] } in
-  (match (state.definition.kind, elaborated.interface) with
-  | Function _, Function_interface _ | Test _, Test_interface _ ->
-      let path = state.key.path in
-      let signature =
-        match Signatures.read state.signatures state.lookups.interface path with
-        | Some signature -> signature
-        | None -> State.raise_bug "a checked function or test has no signature"
-      in
-      check_block checking
-        (make_scope
-           ~allowed:
-             (Interface.Impls.normalize_capabilities state.lookups.interface
-                ~list_bounds:(State.lookup_bounds state) signature.uses)
-           (Function_body
-              {
-                path;
-                implementation =
-                  (match path with
-                  | Method { owner = Impl _ as owner; _ } ->
-                      Interface.Impls.find_implementation state.lookups.interface owner
-                  | _ -> None);
-              }))
-        body
-  | (Theorem _ | Law_proof _), _ -> check_block checking (make_no_capabilities_scope Proof) body
-  | _ -> ());
+  check_block checking
+    (if is_proof then make_no_capabilities_scope Proof else make_function_body_scope state)
+    body;
   finish checking

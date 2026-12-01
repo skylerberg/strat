@@ -310,27 +310,25 @@ let check_contract_parts (state : State.state)
       check_clauses state proof_env ~uses:Types.no_capabilities clauses
   | _ -> ()
 
-let has_body_part (definition : Syntax.definition) =
+type body_part = { written : Syntax.block; parameters : Syntax.parameter list; is_proof : bool }
+
+let find_body_part (definition : Syntax.definition) =
   match definition.kind with
-  | Function _ | Test _ | Theorem _ | Law_proof _ -> true
+  | Function { signature; body = written } ->
+      Some { written; parameters = signature.parameters; is_proof = false }
+  | Test { body = written; _ } -> Some { written; parameters = []; is_proof = false }
+  | Theorem { parameters; body = written; _ } -> Some { written; parameters; is_proof = true }
+  | Law_proof { body = written; _ } -> Some { written; parameters = []; is_proof = true }
   | Method_declaration _ | Type_definition _ | Trait _ | Constant _ | Impl _ | Capability _
   | Definition_error _ ->
-      false
+      None
 
-let check_body_part (state : State.state) (elaborated : Interface.Environment.elaborated_interface)
-    =
-  match (state.definition.kind, elaborated.interface) with
-  | Function { signature; body = written }, Function_interface _ ->
-      let effective = read_effective_signature state in
-      declare_parameters state signature.parameters effective;
-      check_block state (make_function_env effective) written
-  | Test { body = written; _ }, _ ->
-      check_block state { no_output with output = Some (Returns Types.unit) } written
-  | Theorem { parameters; body = written; _ }, Theorem_interface signature ->
-      declare_parameters state parameters signature;
-      check_block state proof_env written
-  | Law_proof { body = written; _ }, _ -> check_block state proof_env written
-  | _ -> ()
+let check_body_part state (part : body_part) (signature : Types.signature option) =
+  match signature with
+  | Some signature ->
+      declare_parameters state part.parameters signature;
+      check_block state (make_function_env signature) part.written
+  | None -> check_block state proof_env part.written
 
 let list_used_packages (resolved : Resolve.resolved) ~evidence_packages (form : Core.t) =
   let named =
@@ -520,41 +518,37 @@ let check_contract (lookups : Lookups.t) (key : Names.key) =
 
 let check_body (lookups : Lookups.t) (key : Names.key) (contract : contract) =
   let definition = lookups.names.read_definition key in
-  if not (has_body_part definition) then Ok (contract.checked, [])
-  else if List.mem Names.Parts.Body (lookups.names.list_broken_parts key) then Error []
-  else
-    let state, elaborated, context = start lookups key definition ~sections:Resolve.sections in
-    infer state context (fun () -> check_body_part state elaborated);
-    Result.bind
-      (complete state
-         ~build:(fun tables ->
-           Form.build_body lookups ~signatures:state.signatures ~resolved:state.resolved ~tables
-             ~context ~package:state.package ~key ~definition ~elaborated
-             ~law_parameters:state.law_parameters ~counts:contract.counts)
-         ~check_built:(function
-           | Some body ->
-               Core_walk.walk_block (make_bit_vector_check state) body;
-               Capabilities.check_body state elaborated body
-           | None -> Types.no_capabilities))
-      (fun (body, tables, capability_uses) ->
-        let form =
-          Option.fold ~none:contract.checked.form
-            ~some:(Form.attach_body contract.checked.form)
-            body
-        in
-        reject_pattern_errors
-          (Option.fold ~none:[] ~some:(Patterns.check_body lookups key) body)
-          {
-            form;
-            tables = Tables.union_published tables contract.checked.tables;
-            used_packages =
-              List.sort_uniq compare
-                (contract.checked.used_packages
-                @ list_used_packages state.resolved ~evidence_packages:state.evidence_packages form
-                );
-            places_without_keyword =
-              state.places_without_keyword @ contract.checked.places_without_keyword;
-            mode_keywords = state.mode_keywords @ contract.checked.mode_keywords;
-            capability_uses =
-              Types.union_capabilities capability_uses contract.checked.capability_uses;
-          })
+  match find_body_part definition with
+  | None -> Ok (contract.checked, [])
+  | Some _ when List.mem Names.Parts.Body (lookups.names.list_broken_parts key) -> Error []
+  | Some part ->
+      let state, _, context = start lookups key definition ~sections:Resolve.sections in
+      let signature = Signatures.read state.signatures lookups.interface key.path in
+      infer state context (fun () -> check_body_part state part signature);
+      Result.bind
+        (complete state
+           ~build:(fun tables ->
+             Form.build_body lookups ~signatures:state.signatures ~resolved:state.resolved ~tables
+               ~context ~package:state.package ~law_parameters:state.law_parameters
+               ~counts:contract.counts ~signature part.written)
+           ~check_built:(fun body ->
+             Core_walk.walk_block (make_bit_vector_check state) body;
+             Capabilities.check_body state ~is_proof:part.is_proof body))
+        (fun (body, tables, capability_uses) ->
+          let form = Form.attach_body contract.checked.form body in
+          reject_pattern_errors
+            (Patterns.check_body lookups key body)
+            {
+              form;
+              tables = Tables.union_published tables contract.checked.tables;
+              used_packages =
+                List.sort_uniq compare
+                  (contract.checked.used_packages
+                  @ list_used_packages state.resolved ~evidence_packages:state.evidence_packages
+                      form);
+              places_without_keyword =
+                state.places_without_keyword @ contract.checked.places_without_keyword;
+              mode_keywords = state.mode_keywords @ contract.checked.mode_keywords;
+              capability_uses =
+                Types.union_capabilities capability_uses contract.checked.capability_uses;
+            })

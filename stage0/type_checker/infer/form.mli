@@ -21,12 +21,11 @@ val build_body :
   tables:Tables.t ->
   context:Interface.Elaborator.t ->
   package:Path.package ->
-  key:Names.key ->
-  definition:Syntax.definition ->
-  elaborated:Interface.Environment.elaborated_interface ->
   law_parameters:(string * Types.ty) list ->
   counts:counts ->
-  Core.block option
+  signature:Types.signature option ->
+  Syntax.block ->
+  Core.block
 
 val attach_body : Core.t -> Core.block -> Core.t
 val find_measure_condition : Core.loop_clause Core.conditional list -> Types.condition option
