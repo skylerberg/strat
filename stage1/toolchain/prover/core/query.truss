@@ -32,6 +32,8 @@ type NotedPlace(origin: core.Origin, condition: logic.Term, value: PlaceValue)
 
 type NotedPlaceEntry(node: UInt64, entry: NotedPlace)
 
+type NotedRun(evaluation: Evaluation, run: EvaluationRun)
+
 type OpenAxiom(
   parameters: List[logic.Symbol],
   typing_facts: List[logic.Term],
@@ -132,6 +134,7 @@ type Query(
   quantifier_symbols: List[logic.Symbol],
   obligations: List[Obligation],
   withheld: SymbolTable[path.ItemPath],
+  runs: SymbolTable[NotedRun],
   fresh: UInt64,
   fresh_order: SymbolTable[UInt64],
   lend_count: UInt64,
@@ -185,6 +188,7 @@ fn query_create() -> Query {
     quantifier_symbols: [],
     obligations: [],
     withheld: symbol_table_new(),
+    runs: symbol_table_new(),
     fresh: 0,
     fresh_order: symbol_table_new(),
     lend_count: 0,
@@ -656,6 +660,96 @@ fn query_mentions_fresh_since(query: Query, since: QueryMark, term: logic.Term) 
   )
 }
 
+fn state_evaluated_value(
+  declarations: List[logic.Declaration],
+  term: logic.Term,
+  sort: logic.Sort,
+  value: EvaluatedValue,
+) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  match sort {
+    Bool => match value {
+      BooleanValue(holds) => [logic.equal(term.copy(), right: logic.Term.Boolean(value: holds))]
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    Int => match value {
+      IntegerValue(number) => [logic.equal(term.copy(), right: logic.Term.Integer(value: number.copy()))]
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    Float(exponent, significand) => match value {
+      FloatValue(number) =>
+        [logic.equal(term.copy(), right: make_float_literal(FloatFormat(exponent, significand), value: number))]
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    TypeSort(value_type) => match value {
+      ElementsValue(_) => []
+      ConstructedValue(variant, fields) => {
+        var found_constructors: Option[List[logic.Constructor]] = None
+        for declaration in declarations {
+          if declaration is Datatype(value_type: declared, constructors) && types.equal(declared, right: value_type) {
+            found_constructors = Some(constructors.copy())
+          }
+        }
+        match found_constructors {
+          None => []
+          Some(constructors) => {
+            if constructors.length() == 1
+              && constructors[0].symbol is Unit
+              && constructors[0].fields.is_empty()
+            {
+              return []
+            }
+            var matched_constructor: Option[logic.Constructor] = None
+            for constructor_decl in constructors {
+              if constructor_decl.symbol is Constructor(variant: declared, ..) && declared == variant {
+                matched_constructor = Some(constructor_decl.copy())
+              }
+            }
+            match own matched_constructor {
+              Some(constructor_decl) => {
+                var facts: List[logic.Term] = [
+                  logic.Term.Is(constructor: constructor_decl.symbol.copy(), argument: term.copy()),
+                ]
+                for selector_decl in constructor_decl.fields {
+                  match selector_decl.symbol {
+                    Field(field, ..) => {
+                      var found_field: Option[EvaluatedValue] = None
+                      for field_entry in fields {
+                        if field_entry.name == field {
+                          found_field = Some(field_entry.value.copy())
+                        }
+                      }
+                      match own found_field {
+                        Some(field_value) => {
+                          let nested = state_evaluated_value(
+                            declarations,
+                            logic.Term.Apply(symbol: selector_decl.symbol.copy(), arguments: [term.copy()]),
+                            selector_decl.sort,
+                            field_value,
+                          )
+                          mut facts.append(own nested)
+                        }
+                        None => Panic.crash("Prover: an evaluation gave no value for the field ${field}")
+                      }
+                    }
+                    _ => Panic.crash("Prover: a datatype's selector is not a field")
+                  }
+                }
+                facts
+              }
+              None =>
+                Panic.crash("Prover: an evaluation gave a variant that `${types.show(value_type)}` does not have")
+            }
+          }
+        }
+      }
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    FunctionSort(..) => Panic.crash("Prover: an evaluation gave a value of another sort")
+  }
+}
+
 fn query_make_obligation(
   query: Query,
   context: ProverContext,
@@ -705,6 +799,32 @@ fn query_make_obligation(
     }
   }
   let sorted_withheld = path.sort_unique(own withheld_paths)
+  var run_facts: List[logic.Term] = []
+  var failed_runs: List[catalog.FailedRun] = []
+  for declaration in pruned.declarations {
+    if declaration is Constant(symbol, sort) && symbol_table_find(query.runs, symbol) is Some(noted) {
+      match noted.run {
+        Evaluated(value) => {
+          let stated = state_evaluated_value(
+            pruned.declarations,
+            logic.Term.Symbol(symbol: symbol.copy()),
+            sort,
+            value,
+          )
+          mut run_facts.append(own stated)
+        }
+        Unfinished(reason) | Failed(reason) => mut failed_runs.push(
+          match noted.evaluation {
+            ConstantValue(item_path) =>
+              catalog.FailedRun.ConstantRun(item_path: item_path.copy(), reason: reason.copy())
+            Assertion(..) => catalog.FailedRun.AssertionRun(reason: reason.copy())
+          },
+        )
+      }
+    }
+  }
+  var facts = pruned.facts.copy()
+  mut facts.append_items(run_facts)
   let refutation = match goal {
     Boolean(value: false) => None
     _ => Some(logic.implies(condition.copy(), conclusion: logic.not(goal.copy())))
@@ -714,12 +834,25 @@ fn query_make_obligation(
     instance: catalog.Instance(builtins: [], condition: []),
     location: location.copy(),
     cited: None,
-    query: own pruned,
+    query: logic.Query(declarations: pruned.declarations.copy(), facts: own facts, goal: pruned.goal.copy()),
     has_untriggered_written_fact: has_untriggered,
     withheld: own sorted_withheld,
     refutation: own refutation,
+    has_run_result: !run_facts.is_empty(),
+    failed_runs: own failed_runs,
   )
 }
+
+fn query_note_run(query: mut Query, symbol: logic.Symbol, evaluation: Evaluation, run: EvaluationRun) {
+  symbol_table_replace(mut query.runs, symbol.copy(), NotedRun(evaluation: evaluation.copy(), run: run.copy()))
+}
+
+fn note_run(query: mut Query, context: ProverContext, evaluation: Evaluation, symbol: logic.Symbol) {
+  if find_run(context, evaluation) is Some(run) {
+    query_note_run(mut query, symbol, evaluation, run)
+  }
+}
+
 
 fn query_add_obligation(query: mut Query, obligation: own Obligation) {
   mut query.obligations.push(own obligation)
