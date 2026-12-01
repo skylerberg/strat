@@ -9,13 +9,10 @@ let provide (state : Lowering.state) (provided : Mir.provided list) ~can_use_tas
               Mir_places.lower_place state written
           | value -> Mir_places.lower_operand_place state value
         in
-        let pointer =
-          if Lowering.is_zero_size state (Lowering.ground state implementation.type_) then
-            Lowered.Constant Null
-          else Address { place; writable = true }
-        in
         ( implementation.mode,
-          Targets.lower_provided_evidence state ~implementation:pointer ~site
+          Targets.lower_provided_evidence state
+            ~implementation:(Address { place; writable = true })
+            ~site
             (List.map
                (fun (provided : Mir.provided_capability) ->
                  (provided.capability, provided.impl, provided.arguments))

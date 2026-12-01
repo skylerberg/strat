@@ -2085,6 +2085,11 @@ for_each(scores, fn(score) modifies highest { highest = max(highest, score) })
 - A lambda captures local variables by view. A lambda that captures a
   variable is a view; one that captures none can be returned, stored, and
   moved.
+- **A lambda views each variable it captures, not only what the variable
+  views.** It cannot outlive the scope of a captured variable, even of a
+  variable that is itself a view: a lambda that captures a loop variable
+  cannot outlive its iteration. The lambda would otherwise read the
+  variable after its scope ends, a dangling view.
 - **A lambda mutates a captured variable only if its `modifies` lists it.**
   Each listed name is a `var`, a `mut` parameter, a `mut` loop variable,
   `mut self`, a `mut` parameter of an enclosing lambda, a variable that an

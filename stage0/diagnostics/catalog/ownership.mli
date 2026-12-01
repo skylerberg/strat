@@ -45,6 +45,7 @@ type t =
     }
   | Temporary_dropped_while_viewed of { at : Source.origin; holder : string option }
   | Dropped_while_viewed of { at : Source.origin; owner : root; holder : string option }
+  | Captured_view_out_of_scope of { at : Source.origin; variable : root; holder : string option }
   | Lent_part_bound of { at : Source.origin }
   | Capturing_lambda_stored of { at : Source.origin }
   | Unowned_function_stored of { at : Source.origin; viewed : place }

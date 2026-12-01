@@ -12,7 +12,8 @@ let () =
               ] );
         ]
       in
-      Codegen_support.expect_string ~expected:"16/8 struct(large@0 small@8 flag@9) niche flag 2+254"
+      Codegen_support.expect_string
+        ~expected:"16/8 struct(large@0 small@8 flag@9) niche flag 2..255"
         (Codegen_support.describe ~extra (Codegen_support.named "Mixed")));
   Codegen_support.test "a record with one field has the field's size and alignment" (fun () ->
       let extra =
@@ -51,7 +52,7 @@ let () =
               ] );
         ]
       in
-      Codegen_support.expect_string ~expected:"1/1 tag(UInt8: Less Equal Greater) niche . 3+253"
+      Codegen_support.expect_string ~expected:"1/1 tag(UInt8: Less Equal Greater) niche . 3..255"
         (Codegen_support.describe ~extra (Codegen_support.named "Ordering")));
   Codegen_support.test "a sum type with one variant offers no niche when its field's niche is full"
     (fun () ->
@@ -98,7 +99,7 @@ let () =
         ]
       in
       Codegen_support.expect_string
-        ~expected:"24/8 tagged(UInt8, payload@8: Circle Square Empty) niche tag 3+253"
+        ~expected:"24/8 tagged(UInt8, payload@8: Circle Square Empty) niche tag 3..255"
         (Codegen_support.describe ~extra (Codegen_support.named "Shape")));
   Codegen_support.test "Option of a List has no tag" (fun () ->
       Codegen_support.expect_string ~expected:"24/8 niche-encoded(Some; None=0 at value.buffer)"
@@ -106,14 +107,32 @@ let () =
            (Codegen_support.option (Codegen_support.list Codegen_support.int64))));
   Codegen_support.test "Option of a Bool is one byte" (fun () ->
       Codegen_support.expect_string
-        ~expected:"1/1 niche-encoded(Some; None=2 at value) niche value 3+253"
+        ~expected:"1/1 niche-encoded(Some; None=2 at value) niche value 3..255"
         (Codegen_support.describe (Codegen_support.option Codegen_support.bool)));
+  Codegen_support.test "a niche that ends at the scalar's largest value ends at that value"
+    (fun () ->
+      let many =
+        Memory_layout.Sum
+          (List.init 255 (fun index -> Codegen_support.variant (Printf.sprintf "V%d" index) []))
+      in
+      let layout =
+        Codegen_support.lay_out
+          ~extra:[ ("Many", many) ]
+          (Codegen_support.option (Codegen_support.named "Many"))
+      in
+      Codegen_support.expect_string ~expected:"1/1 niche-encoded(Some; None=255 at value)"
+        (Memory_layout.For_testing.to_string layout);
+      match Memory_layout.compute_discriminant layout "Some" with
+      | Not_niche { first; last; _ }
+        when Z.equal first (Z.of_int 255) && Z.equal last (Z.of_int 255) ->
+          ()
+      | _ -> Codegen_support.fail "Some is not the dataful variant, outside the niche value 255");
   Codegen_support.test "Option of a Character is the size of a Character" (fun () ->
       Codegen_support.expect_int ~expected:4
         (Codegen_support.lay_out (Codegen_support.option Codegen_support.character)).size);
   Codegen_support.test "Option of an Option of a Bool uses the next spare value" (fun () ->
       Codegen_support.expect_string
-        ~expected:"1/1 niche-encoded(Some; None=3 at value.value) niche value.value 4+252"
+        ~expected:"1/1 niche-encoded(Some; None=3 at value.value) niche value.value 4..255"
         (Codegen_support.describe
            (Codegen_support.option (Codegen_support.option Codegen_support.bool))));
   Codegen_support.test "Option of a sum with no fields uses the tag's spare values" (fun () ->
@@ -125,11 +144,11 @@ let () =
         ]
       in
       Codegen_support.expect_string
-        ~expected:"1/1 niche-encoded(Some; None=2 at value) niche value 3+253"
+        ~expected:"1/1 niche-encoded(Some; None=2 at value) niche value 3..255"
         (Codegen_support.describe ~extra (Codegen_support.option (Codegen_support.named "Bit"))));
   Codegen_support.test "Option of an Int64 has a tag, since every value is in use" (fun () ->
       Codegen_support.expect_string
-        ~expected:"16/8 tagged(UInt8, payload@8: Some None) niche tag 2+254"
+        ~expected:"16/8 tagged(UInt8, payload@8: Some None) niche tag 2..255"
         (Codegen_support.describe (Codegen_support.option Codegen_support.int64)));
   Codegen_support.test "an indirect variant holds one pointer" (fun () ->
       let tree =
@@ -189,7 +208,7 @@ let () =
       Codegen_support.expect_int ~expected:24
         (Codegen_support.lay_out (Codegen_support.list Codegen_support.int64)).size);
   Codegen_support.test "a variant whose fields have zero size counts as having none" (fun () ->
-      Codegen_support.expect_string ~expected:"1/1 tag(UInt8: Some None) niche . 2+254"
+      Codegen_support.expect_string ~expected:"1/1 tag(UInt8: Some None) niche . 2..255"
         (Codegen_support.describe (Codegen_support.option Codegen_support.unit)));
   Codegen_support.test "a sum type with one variant has no tag" (fun () ->
       let extra =
@@ -212,9 +231,9 @@ let () =
       | Niche_value { value; _ } when Z.equal value (Z.of_int 2) -> ()
       | _ -> Codegen_support.fail "None is not stored as 2");
       match Memory_layout.compute_discriminant layout "Some" with
-      | Not_niche { stop; _ } when Z.equal stop (Z.of_int 3) -> ()
-      | _ ->
-          Codegen_support.fail "Some is not the dataful variant, outside the niche values below 3")
+      | Not_niche { first; last; _ } when Z.equal first (Z.of_int 2) && Z.equal last (Z.of_int 2) ->
+          ()
+      | _ -> Codegen_support.fail "Some is not the dataful variant, outside the niche value 2")
 
 let () =
   let int64 = Ground.make_builtin Int64 in
@@ -237,6 +256,6 @@ let () =
            (option bool))
           .size);
   Codegen_support.test "a String is its storage's buffer, length, and capacity" (fun () ->
-      Codegen_support.expect_string ~expected:"24/8 struct(storage@0) niche storage.buffer 0+1"
+      Codegen_support.expect_string ~expected:"24/8 struct(storage@0) niche storage.buffer 0..0"
         (Codegen_support.show_standard_layout
            (Codegen_support.make_standard_type "text" "String" ())))

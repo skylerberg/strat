@@ -2217,7 +2217,12 @@ From tightest to loosest binding:
 - Every command accepts `-C DIRECTORY` and `--json`. Exit codes: `0` (ok), `1`
   (code error), `2` (invocation/tool error). `NO_COLOR` disables ANSI colors.
 - `--no-server` (`TRUSS_NO_SERVER=1`) bypasses the background server.
-  `TRUSS_CC` and `TRUSS_Z3` override the C compiler and Z3 paths. Release
+  `TRUSS_CC` and `TRUSS_Z3` override the C compiler and Z3 paths.
+  `TRUSS_CFLAGS` adds arguments to every compile and link of C. It splits
+  into arguments as a POSIX shell splits words, without expansion: blanks
+  separate arguments, single quotes keep every character, double quotes keep
+  every character but read `\"` and `\\` as `"` and `\`, and a backslash
+  outside quotes keeps the next character. Release
   builds include debug line tables and frame pointers; x86-64 CPU level is set
   under `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
 - Useful `truss show` queries: `truss show List`, `truss show String.split`,

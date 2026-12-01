@@ -14,10 +14,6 @@ let classify_form (ty : Ground.ty) : form =
 let int64 = Ground.make_builtin Int64
 let uint64 = Ground.make_builtin UInt64
 
-let make_signature env ty =
-  Writing.make_signature env
-    (if Memory_layout.has_zero_size env ty then [] else [ Writing.make_value_parameter ty ])
-
 let write_text env builder ~output value =
   if value <> "" then
     Writing.emit_write_bytes_call env builder ~output Writing_append
@@ -25,15 +21,12 @@ let write_text env builder ~output value =
       ~length:(Lowered.make_uint64_constant (String.length value))
 
 let emit_debug_call env builder ~output ty (place : Lowered.place) =
-  let value_argument =
-    if Memory_layout.has_zero_size env ty then []
-    else [ Lowered.Address { place; writable = false } ]
-  in
   Emit_c.Ir_builder.emit builder
     (Call
        {
-         target = Direct { function_ = Item (Debug ty); signature = make_signature env ty };
-         arguments = value_argument @ [ output ];
+         target =
+           Direct { function_ = Item (Debug ty); signature = Writing.make_writer_signature env ty };
+         arguments = Writing.list_writer_arguments env ty place ~output;
          result = Discarded;
        })
 
@@ -56,19 +49,7 @@ let write_scalar_debug env builder ~output (scalar : Memory_layout.scalar) (plac
 
 let build_debug env ty =
   let builder = Emit_c.Ir_builder.create env ~item:(Debug ty) in
-  let parameter =
-    if Memory_layout.has_zero_size env ty then None
-    else Some (Emit_c.Ir_builder.allocate_local builder (Writing.make_value_parameter ty))
-  in
-  let value : Lowered.place =
-    match parameter with
-    | Some parameter_local -> Lowered.make_deref_place parameter_local
-    | None -> Lowered.make_local_place 0
-  in
-  let output_pointer =
-    Emit_c.Ir_builder.allocate_local builder (Writing.make_output_parameter env)
-  in
-  let output = Lowered.Copy (Lowered.make_local_place output_pointer) in
+  let { Writing.value; output; parameters } = Writing.start_writer env builder ty in
   let write_output_text = write_text env builder ~output in
   let emit_output_call = emit_debug_call env builder ~output in
   Emit_c.Ir_builder.start builder (Emit_c.Ir_builder.allocate_block builder);
@@ -157,5 +138,4 @@ let build_debug env ty =
           Emit_c.Ir_builder.finish builder (Switch_variant { place = value; cases; default = None });
           Emit_c.Ir_builder.start builder after));
   Emit_c.Ir_builder.finish builder (Return None);
-  Emit_c.Ir_builder.build builder
-    { parameters = Option.to_list parameter @ [ output_pointer ]; result = None; returns = true }
+  Emit_c.Ir_builder.build builder { parameters; result = None; returns = true }

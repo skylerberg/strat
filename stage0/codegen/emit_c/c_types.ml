@@ -93,6 +93,8 @@ let rec render_value_type types (ty : Ground.ty) : C_text.t =
   | Scalar scalar -> render_scalar_type types scalar
   | _ -> render_key types (Type ty)
 
+and render_block_type types ty variant = render_key types (Block (Ground.erase_views ty, variant))
+
 and render_scalar_type types : Memory_layout.scalar -> C_text.t = function
   | Integer integer -> Text (C_runtime.render_integer_type integer)
   | Float32 -> Text "float"
@@ -103,7 +105,7 @@ and render_scalar_type types : Memory_layout.scalar -> C_text.t = function
 
 and render_pointee_type types : Memory_layout.pointee -> C_text.t = function
   | Data ty -> render_value_type types ty ++ Text " *"
-  | Block (ty, variant) -> render_key types (Block (ty, variant)) ++ Text " *"
+  | Block (ty, variant) -> render_block_type types ty variant ++ Text " *"
   | Code function_type -> render_key types (Code function_type)
   | Opaque -> Text "void *"
 

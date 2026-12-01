@@ -282,8 +282,7 @@ let lower (context : Context.t) (buffer : Intrinsic.buffer) =
         "range out of bounds";
       let count = emit_uint64 (Binary (Subtract, read_operand 2, read_operand 1)) in
       let first_element : Lowered.operand =
-        if Memory_layout.has_zero_size env (read_element_type ()) then Constant Storage.empty_buffer
-        else Address { place = Storage.index_element storage (read_operand 1); writable = false }
+        Address { place = Storage.index_element storage (read_operand 1); writable = false }
       in
       set
         (Storage.build_borrowed

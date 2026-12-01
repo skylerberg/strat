@@ -137,13 +137,8 @@ let lookup_evidence (state : Lowering.state) capability =
         when Path.equal (Definitions.read_impl_interface state.context impl).implements.trait
                capability ->
           let interface = Definitions.read_impl_interface state.context impl in
-          let self_ty =
-            Monomorphic.ground state.context.monomorphic state.frame.code.substitution
-              interface.for_type
-          in
           let implementation =
             match state.frame.self_place with
-            | _ when Memory_layout.has_zero_size state.context.env self_ty -> Lowered.Constant Null
             | Some self -> Lowered.Address { place = self; writable = true }
             | None -> raise_missing ()
           in

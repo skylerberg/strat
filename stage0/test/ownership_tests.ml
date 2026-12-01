@@ -335,6 +335,82 @@ let () =
            \      }\n\
            \    }\n\
            \    None => 0\n\
+           \  }\n"));
+  let pantry =
+    "type Entry(name: String, note: Option[String])\n\n\
+     type Pantry(label: String, first: Option[String], entries: List[Entry], counts: \
+     Option[UInt64])\n\n"
+  in
+  let make_method_source ?(parameters = "") ?(viewed = "String") ?(clauses = "") body =
+    pantry ^ "fn Pantry.part(self" ^ parameters ^ ") -> view " ^ viewed ^ clauses ^ " {\n" ^ body
+    ^ "}\n"
+  in
+  let routes owner =
+    [
+      ( "a `match`",
+        "",
+        "  match " ^ owner ^ ".first {\n    Some(text) => text\n    None => self.label\n  }\n" );
+      ( "a nested pattern",
+        "",
+        "  match " ^ owner
+        ^ ".entries.get(0) {\n    Some((note: Some(note), ..)) => note\n    _ => self.label\n  }\n"
+      );
+      ( "a view a call returned",
+        "",
+        "  match " ^ owner
+        ^ ".entries.get(0) {\n    Some(entry) => entry.name\n    None => self.label\n  }\n" );
+      ( "an element",
+        "",
+        "  match " ^ owner
+        ^ ".entries[0] {\n    (note: Some(note), ..) => note\n    _ => self.label\n  }\n" );
+      ( "an `if ... is`",
+        "",
+        "  if " ^ owner ^ ".first is Some(text) {\n    text\n  } else {\n    self.label\n  }\n" );
+      ( "a `let ... else`",
+        "",
+        "  let Some(text) = " ^ owner ^ ".first else {\n    return self.label\n  }\n  text\n" );
+      ( "a `while ... is`",
+        "\n  uses RunForever\n",
+        "  while " ^ owner ^ ".first is Some(text) {\n    return text\n  }\n  self.label\n" );
+    ]
+  in
+  List.iter
+    (fun (route, clauses, body) ->
+      Harness.test
+        ("a method returns a view of a part of its receiver that " ^ route ^ " binds")
+        (fun () -> expect_fine (make_method_source ~clauses body)))
+    (routes "self");
+  List.iter
+    (fun (route, clauses, body) ->
+      Harness.test
+        ("a method cannot return a view of a part of a local it owns that " ^ route ^ " binds")
+        (fun () ->
+          expect_one_diagnostic ~says:"`local`"
+            (make_method_source ~clauses ("  let local = self.copy()\n" ^ body))
+            "ownership.view_escapes"))
+    (routes "local");
+  Harness.test "a method returns a view of a part of another parameter that a `match` binds"
+    (fun () ->
+      expect_fine
+        (make_method_source ~parameters:", other: Pantry"
+           "  match other.first {\n    Some(text) => text\n    None => self.label\n  }\n"));
+  Harness.test "a method cannot return a view of a part that a `match` moves out of a call's result"
+    (fun () ->
+      expect_one_diagnostic
+        (make_method_source ~parameters:", pick: fn(Option[String]) -> Option[String]"
+           "  match pick(self.first.copy()) {\n\
+           \    Some(text) => text\n\
+           \    None => self.label\n\
+           \  }\n")
+        "ownership.view_escapes");
+  Harness.test "a view of a `Plain` part of a local it owns that a `match` binds is a copy"
+    (fun () ->
+      expect_fine
+        (make_method_source ~viewed:"UInt64"
+           "  let local = self.copy()\n\
+           \  match local.counts {\n\
+           \    Some(count) => count\n\
+           \    None => 0\n\
            \  }\n"))
 
 let () =
@@ -379,7 +455,16 @@ let () =
   expect_accepted "an owned local that a lambda captures can be moved once the lambda is dead"
     (keep ^ Fixtures.Ownership.captured_local_moved_after_the_call);
   expect_accepted "a capturing lambda can be passed to a call and stored in a local record"
-    Fixtures.Ownership.capturing_lambda_passed_and_stored_in_a_local
+    Fixtures.Ownership.capturing_lambda_passed_and_stored_in_a_local;
+  expect_rejected "a lambda that captures a loop variable cannot outlive the iteration"
+    ~says:"`name` goes out of scope"
+    Fixtures.Ownership.lambda_capturing_a_loop_variable_stored_outside_the_loop
+    "ownership.view_escapes";
+  expect_rejected "a lambda that captures a range bound in a block cannot outlive the block"
+    ~says:"`part` goes out of scope"
+    Fixtures.Ownership.lambda_capturing_a_range_stored_outside_its_block "ownership.view_escapes";
+  expect_accepted "lambdas that capture a view can be stored while the view is in scope"
+    Fixtures.Ownership.lambdas_capturing_a_variable_stored_in_its_scope
 
 let () =
   Harness.test
