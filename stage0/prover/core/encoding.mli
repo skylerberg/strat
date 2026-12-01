@@ -33,14 +33,14 @@ val make_in_values :
 
 val count_values : Types.ty -> low:Logic.term -> high:Logic.term -> inclusive:bool -> Logic.term
 val offset_value : Types.ty -> low:Logic.term -> Logic.term -> Logic.term
-val arrive : State.frame -> string -> Types.ty -> Logic.term
+val arrive : State.symbolic_state -> string -> Types.ty -> Logic.term
 
 val list_definition_bounds :
   Lookups.t -> current:Path.t -> condition:Types.condition -> Interface.Impls.bounds
 
-val substitute_declared_type : State.frame -> Types.ty -> Types.ty
-val substitute_type : State.frame -> Types.ty -> Types.ty
-val find_local_type : State.frame -> Locals.key -> Types.ty option
+val substitute_declared_type : State.symbolic_state -> Types.ty -> Types.ty
+val substitute_type : State.symbolic_state -> Types.ty -> Types.ty
+val find_local_type : State.symbolic_state -> Locals.key -> Types.ty option
 
 val find_impl :
   State.environment -> Types.trait_reference -> Types.ty -> (Path.t * Types.substitution) option
@@ -51,8 +51,8 @@ val select_field :
 val replace_field :
   State.environment -> Types.ty -> string option -> string -> Logic.term -> Logic.term -> Logic.term
 
-val find_root : State.frame -> Locals.local -> (Types.ty * Logic.term) option
-val find_changed_part : State.frame -> State.changed_part -> (Types.ty * Logic.term) option
+val find_root : State.symbolic_state -> Locals.local -> (Types.ty * Logic.term) option
+val find_changed_part : State.symbolic_state -> State.changed_part -> (Types.ty * Logic.term) option
 
 val replace_part :
   State.environment ->

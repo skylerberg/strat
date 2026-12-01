@@ -1,23 +1,33 @@
 val branch :
-  State.frame ->
+  State.symbolic_state ->
   Logic.term ->
-  then_:(State.frame -> (State.frame * 'value) option) ->
-  else_:(State.frame -> (State.frame * 'value) option) ->
+  then_:(State.symbolic_state -> (State.symbolic_state * 'value) option) ->
+  else_:(State.symbolic_state -> (State.symbolic_state * 'value) option) ->
   choose:(Logic.term -> 'value -> 'value -> 'value) ->
-  (State.frame * 'value) option
+  (State.symbolic_state * 'value) option
 
-val when_ : State.frame -> Logic.term -> (State.frame -> State.frame) -> State.frame
+val when_ :
+  State.symbolic_state ->
+  Logic.term ->
+  (State.symbolic_state -> State.symbolic_state) ->
+  State.symbolic_state
 
 val join :
   ?value_type:Types.ty ->
-  (State.frame * Logic.term option) list ->
-  (State.frame * Logic.term option) option
+  (State.symbolic_state * Logic.term option) list ->
+  (State.symbolic_state * Logic.term option) option
 
-val join_frames : State.frame list -> State.frame option
-val leave_loop_scope : outer:State.frame -> State.frame list -> State.frame option
+val join_states : State.symbolic_state list -> State.symbolic_state option
+
+val leave_loop_scope :
+  outer:State.symbolic_state -> State.symbolic_state list -> State.symbolic_state option
 
 type preserved_validity
 
-val check_preserved_validity : State.frame -> Obligation.location -> preserved_validity -> unit
-val havoc : State.frame -> State.changed_part list -> State.frame * preserved_validity
-val forget_changes : State.frame -> State.changed_part list -> State.frame
+val check_preserved_validity :
+  State.symbolic_state -> Obligation.location -> preserved_validity -> unit
+
+val havoc :
+  State.symbolic_state -> State.changed_part list -> State.symbolic_state * preserved_validity
+
+val forget_changes : State.symbolic_state -> State.changed_part list -> State.symbolic_state

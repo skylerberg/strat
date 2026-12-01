@@ -9,21 +9,26 @@ exception Unsupported of unsupported
 let is_home_source (environment : State.environment) (source : State.source) =
   source.key = environment.home && Path.equal source.definition environment.home.path
 
-let is_home (frame : State.frame) = is_home_source frame.environment frame.source
+let is_home (symbolic_state : State.symbolic_state) =
+  is_home_source symbolic_state.environment symbolic_state.source
 
-let is_in_home_package (frame : State.frame) =
+let is_in_home_package (symbolic_state : State.symbolic_state) =
   Path.compare_package
-    (Path.locate_package frame.source.definition)
-    (Path.locate_package frame.environment.home.path)
+    (Path.locate_package symbolic_state.source.definition)
+    (Path.locate_package symbolic_state.environment.home.path)
   = 0
 
 let raise_unsupported location construct =
   raise (Unsupported { location; construct; foreign_definition = None })
 
-let run_in_source (frame : State.frame) read =
+let run_in_source (symbolic_state : State.symbolic_state) read =
   try read ()
-  with Unsupported ({ foreign_definition = None; _ } as unsupported) when not (is_home frame) ->
-    raise (Unsupported { unsupported with foreign_definition = Some frame.source.definition })
+  with
+  | Unsupported ({ foreign_definition = None; _ } as unsupported)
+  when not (is_home symbolic_state)
+  ->
+    raise
+      (Unsupported { unsupported with foreign_definition = Some symbolic_state.source.definition })
 
 let raise_bug format = Compiler_bug.raise_bug ~stage:"Prover" format
 
@@ -38,25 +43,28 @@ let read_parameter_name (parameter : Mir.parameter) =
 let list_clauses (requires : Mir.requirement list) =
   List.map (fun (requirement : Mir.requirement) -> requirement.clause) requires
 
-let declare_value_symbol (frame : State.frame) name sort =
-  match List.rev frame.binders with
+let declare_value_symbol (symbolic_state : State.symbolic_state) name sort =
+  match List.rev symbolic_state.binders with
   | [] ->
-      Query.declare frame.query (Logic.Constant (name, sort));
+      Query.declare symbolic_state.query (Logic.Constant (name, sort));
       Logic.Symbol name
   | outermost_first ->
-      Query.declare frame.query
+      Query.declare symbolic_state.query
         (Logic.Function (name, List.map (fun (_, sort, _) -> sort) outermost_first, sort));
       Logic.Apply (name, List.map (fun (bound, _, _) -> Logic.Symbol bound) outermost_first)
 
-let declare_fresh (frame : State.frame) label sort =
-  declare_value_symbol frame (Query.make_ordered_fresh_name frame.query label) sort
+let declare_fresh (symbolic_state : State.symbolic_state) label sort =
+  declare_value_symbol symbolic_state
+    (Query.make_ordered_fresh_name symbolic_state.query label)
+    sort
 
-let close_over_binders (frame : State.frame) term =
-  let names = List.map (fun (name, _, _) -> name) frame.binders in
-  if Logic.mentions (List.filter (fun name -> not (List.mem name names)) frame.bound) term then None
+let close_over_binders (symbolic_state : State.symbolic_state) term =
+  let names = List.map (fun (name, _, _) -> name) symbolic_state.binders in
+  if Logic.mentions (List.filter (fun name -> not (List.mem name names)) symbolic_state.bound) term
+  then None
   else if not (Logic.mentions names term) then Some term
   else
-    let outermost_first = List.rev frame.binders in
+    let outermost_first = List.rev symbolic_state.binders in
     Some
       (Logic.forall
          ( List.map (fun (name, sort, _) -> (name, sort)) outermost_first,
@@ -64,29 +72,35 @@ let close_over_binders (frame : State.frame) term =
              (Logic.conjunction (List.map (fun (_, _, premise) -> premise) outermost_first))
              term ))
 
-let add_theorem (frame : State.frame) ~because theorem =
-  if not (Logic.mentions frame.bound theorem) then Query.add_theorem frame.query ~because theorem
-  else Query.add_scoped_fact frame.query ~bound:frame.bound theorem
+let add_theorem (symbolic_state : State.symbolic_state) ~because theorem =
+  if not (Logic.mentions symbolic_state.bound theorem) then
+    Query.add_theorem symbolic_state.query ~because theorem
+  else Query.add_scoped_fact symbolic_state.query ~bound:symbolic_state.bound theorem
 
-let define (frame : State.frame) defined value =
+let define (symbolic_state : State.symbolic_state) defined value =
   let definition = Logic.equal defined value in
-  if Logic.mentions frame.bound definition then
-    Query.add_scoped_fact frame.query ~bound:frame.bound definition
-  else Query.define frame.query defined value
+  if Logic.mentions symbolic_state.bound definition then
+    Query.add_scoped_fact symbolic_state.query ~bound:symbolic_state.bound definition
+  else Query.define symbolic_state.query defined value
 
-let assume ?under (frame : State.frame) term =
-  let condition = Option.value under ~default:frame.condition in
+let assume ?under (symbolic_state : State.symbolic_state) term =
+  let condition = Option.value under ~default:symbolic_state.condition in
   match term with
   | Logic.Boolean true -> ()
   | _ ->
-      if not (Logic.mentions frame.bound term || Logic.mentions frame.bound condition) then
-        Query.assume frame.query ~under:condition term
-      else Query.add_scoped_fact frame.query ~bound:frame.bound (Logic.( ==> ) condition term)
+      if
+        not
+          (Logic.mentions symbolic_state.bound term || Logic.mentions symbolic_state.bound condition)
+      then Query.assume symbolic_state.query ~under:condition term
+      else
+        Query.add_scoped_fact symbolic_state.query ~bound:symbolic_state.bound
+          (Logic.( ==> ) condition term)
 
 let locate_source environment source origin =
   if is_home_source environment source then Obligation.Node origin else Whole_definition
 
-let locate (frame : State.frame) origin = locate_source frame.environment frame.source origin
+let locate (symbolic_state : State.symbolic_state) origin =
+  locate_source symbolic_state.environment symbolic_state.source origin
 
 let remove_panic (uses : Types.capability_set) =
   Types.replace_capabilities
@@ -97,13 +111,13 @@ let remove_panic (uses : Types.capability_set) =
 
 let quote (source : State.source) origin : Catalog.Prover.quoted = { key = source.key; origin }
 
-let run_once_at_top_level (frame : State.frame) stated run =
-  Query.run_once frame.query stated (fun () -> run (State.enter_top_level frame))
+let run_once_at_top_level (symbolic_state : State.symbolic_state) stated run =
+  Query.run_once symbolic_state.query stated (fun () -> run (State.enter_top_level symbolic_state))
 
-let run_in_axiom_scope (frame : State.frame) bound read =
-  let inside = State.enter_top_level ~bound frame in
-  Query.run_in_scope frame.query bound (fun () -> read inside)
+let run_in_axiom_scope (symbolic_state : State.symbolic_state) bound read =
+  let inside = State.enter_top_level ~bound symbolic_state in
+  Query.run_in_scope symbolic_state.query bound (fun () -> read inside)
 
-let suppose (frame : State.frame) label =
-  let hypothesis = declare_fresh frame label Logic.Bool in
-  (hypothesis, State.restrict frame hypothesis)
+let suppose (symbolic_state : State.symbolic_state) label =
+  let hypothesis = declare_fresh symbolic_state label Logic.Bool in
+  (hypothesis, State.restrict symbolic_state hypothesis)

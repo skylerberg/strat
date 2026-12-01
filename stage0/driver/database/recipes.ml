@@ -923,7 +923,9 @@ let run_decide (database : Tracker.t) answered (row : Store.definition) =
             List.iter (fun (marker, target, id, name) -> recorder.note marker target id name) notes;
             match unit with
             | Some { posed; has_unfinished_run } ->
-                (Prover.list_states posed ~answers ~refutations, has_unfinished_run, solver_runs)
+                ( Prover.list_proof_states posed ~answers ~refutations,
+                  has_unfinished_run,
+                  solver_runs )
             | None -> ([], false, [])))
   in
   Store.replace_solver_runs database.store ~definition:row.id solver_runs;
@@ -931,8 +933,8 @@ let run_decide (database : Tracker.t) answered (row : Store.definition) =
     ~is_changed:
       (Store.replace_verdicts database.store ~definition:row.id
          (List.map
-            (fun ({ site; is_proven; trusts_compiled_code; failure } : Prover.state) : Store.verdict
-               ->
+            (fun ({ site; is_proven; trusts_compiled_code; failure } : Prover.proof_state) :
+                 Store.verdict ->
               {
                 code = Diagnostic.Code.name (Catalog.describe (Prover site)).code;
                 site = Marshal.to_string site [];
