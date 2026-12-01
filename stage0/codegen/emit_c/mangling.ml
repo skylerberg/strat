@@ -118,6 +118,7 @@ let rec mangle : Lowered.Item.t -> string = function
   | Encode ty -> render_marker "Encode" ^ mangle_ty ty
   | Untyped_drop ty -> render_marker "UntypedDrop" ^ mangle_ty ty
   | Evaluator evaluated -> render_marker "Evaluator" ^ mangle evaluated
+  | Initializer evaluated -> render_marker "Initializer" ^ mangle evaluated
   | Assertion { definition; condition } ->
       render_marker "Assertion" ^ mangle_path definition ^ render_marker "Value"
       ^ mangle_text (string_of_int condition)

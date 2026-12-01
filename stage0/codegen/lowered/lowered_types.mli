@@ -106,6 +106,7 @@ type intrinsic =
   | Run_test
   | Report_tests_to
   | Live_blocks
+  | Seed_part
   | Environment
   | Terminated_length
   | Evidence_implementation

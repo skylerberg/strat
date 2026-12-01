@@ -83,6 +83,7 @@ type runtime =
   | Run_test
   | Report_tests_to
   | Live_blocks
+  | Seed_part
   | Environment_entry
   | Coroutine_start
   | Coroutine_resume
@@ -179,6 +180,7 @@ let list_runtime_operations =
     Run_test;
     Report_tests_to;
     Live_blocks;
+    Seed_part;
     Environment_entry;
     Coroutine_start;
     Coroutine_resume;
@@ -275,6 +277,7 @@ let show_runtime : runtime -> string = function
   | Run_test -> "run_test"
   | Report_tests_to -> "report_tests_to"
   | Live_blocks -> "live_blocks"
+  | Seed_part -> "seed_part"
   | Environment_entry -> "environment_entry"
   | Coroutine_start -> "coroutine_start"
   | Coroutine_resume -> "coroutine_resume"
@@ -311,7 +314,7 @@ let has_contract = function
       ( Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen
       | Storage_shorten | Storage_push | Storage_pop | Storage_insert | Storage_remove
       | Storage_swap | Storage_range | Storage_from_array | Array_from_storage | Find_byte )
-  | Runtime (Handle_from | Handle_descriptor) ->
+  | Runtime (Handle_from | Handle_descriptor | Seed_part) ->
       true
   | Buffer
       ( Compare_bytes | Storage_length | Storage_capacity | Storage_as | Storage_address
@@ -363,7 +366,7 @@ let classify_cost = function
   | Lend Storage_at
   | Runtime
       ( Crash | Handle_from | Handle_descriptor | Handle_release | Report_tests_to | Live_blocks
-      | Libc_number _ | System_is_os _ | System_is_architecture _ ) ->
+      | Seed_part | Libc_number _ | System_is_os _ | System_is_architecture _ ) ->
       { time = Constant_time; allocations = No_allocations }
   | Buffer (Compare_bytes | Storage_remove | Storage_insert) ->
       { time = Linear_in 0; allocations = No_allocations }

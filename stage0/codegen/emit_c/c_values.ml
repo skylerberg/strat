@@ -53,7 +53,7 @@ let rec render_place (emission : Emission.t) fc (place : Lowered.place) :
     | Static { item; ty } ->
         let symbol = Emission.render_item emission item in
         Emission.declare_prototype emission symbol
-          (Text "extern const "
+          (Text "extern "
           ++ C_types.render_value_type emission.types ty
           ++ Text " " ++ symbol ++ Text ";\n");
         (symbol, Lowered.Value ty)

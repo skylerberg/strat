@@ -33,6 +33,7 @@ type t = {
   calls : (Path.t * int) list;
   called : Lowered.Item.t list;
   failures : (C_runtime.failure * Lowered.site) list;
+  reads_seed : bool;
   hash : string;
 }
 
@@ -112,6 +113,7 @@ let make (emission : Emission.t) ~kind ~references ~functions ~definition =
     calls = List.rev emission.calls;
     called = List.rev emission.called;
     failures = List.rev emission.failures;
+    reads_seed = emission.reads_seed;
     hash =
       Blake3.derive_key ~context:"truss 2026-11-23 item fragment hash"
         (String.concat "\n"

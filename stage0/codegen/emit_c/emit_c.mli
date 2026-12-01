@@ -8,9 +8,14 @@ val make_symbol : Lowered.Item.t -> string
 type fragment = Fragment.t
 
 val make_data_fragment : Memory_layout.env -> Lowered.data -> fragment
+
+val make_global_fragment :
+  Memory_layout.env -> item:Lowered.Item.t -> ty:Ground.ty -> computed_by:Lowered.Item.t -> fragment
+
 val make_table_fragment : Memory_layout.env -> Lowered.table -> fragment
 val item : fragment -> Lowered.Item.t
 val references : fragment -> Lowered.Item.t list
+val reads_seed : fragment -> bool
 val called : fragment -> Lowered.Item.t list
 val sites : fragment -> Lowered.site list
 

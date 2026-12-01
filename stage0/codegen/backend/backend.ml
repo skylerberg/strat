@@ -9,6 +9,7 @@ type 'value ran = 'value Lowering.ran =
   | Ran of 'value
   | Unfinished of Catalog.Codegen.stop
   | Stopped of Catalog.Codegen.stop
+  | Computed_at_start
 
 type progress =
   | Compiling of { compiled : int; total : int }
@@ -112,6 +113,20 @@ let list_needed_evaluators backend roots =
       | Unbuildable unbuildable -> raise_unbuildable backend unbuildable)
     (backend.lookups.list_linked backend.profile roots)
 
+let reads_seed backend evaluator =
+  List.exists
+    (fun (fragment, _) -> Emit_c.reads_seed fragment)
+    (Emit_c.trace_reachable
+       ~lookup:(fun item ->
+         match backend.lookups.find_lowered item with
+         | Some (Ok (Compiled fragment | Folded (_, fragment))) -> Some fragment
+         | Some (Ok (Evaluate (evaluator, _))) -> (
+             match backend.lookups.find_lowered evaluator with
+             | Some (Ok (Compiled fragment)) -> Some fragment
+             | Some (Ok (Folded _ | Evaluate _) | Error _) | None -> None)
+         | Some (Error _) | None -> None)
+       [ evaluator ])
+
 let read_evaluated : Lowered.Item.t -> Lowered.Item.t = function
   | Evaluator evaluated -> evaluated
   | item -> raise_bug "%s is no evaluator" (Lowered.Item.to_string item)
@@ -119,7 +134,7 @@ let read_evaluated : Lowered.Item.t -> Lowered.Item.t = function
 let find_run backend evaluator =
   let evaluated = read_evaluated evaluator in
   match backend.lookups.find_evaluation evaluated with
-  | Some (Ran _) as run -> run
+  | Some (Ran _ | Computed_at_start) as run -> run
   | Some (Unfinished _ | Stopped _) as run when Item_table.mem backend.attempted evaluated -> run
   | Some (Unfinished _ | Stopped _) | None -> None
 
@@ -135,6 +150,7 @@ let compile_fragment backend item =
     | Evaluate (evaluator, ty) -> (
         match find_run backend evaluator with
         | Some (Ran encoded) -> Lowering.make_data (make_env backend) item ty encoded
+        | Some Computed_at_start -> Lowering.make_computed_at_start (make_env backend) item ty
         | Some (Unfinished stop | Stopped stop) -> raise_cannot_build (stop_evaluation item stop)
         | None -> raise_bug "%s is compiled before it is evaluated" (Lowered.Item.to_string item))
   in
@@ -221,6 +237,7 @@ let make_batch_source backend ~lock ~make_worker_env index items : C_compiler.so
 
 let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
   let linked = list_linked backend roots in
+  let startup = startup ~initializers:(order_initializers backend linked) in
   let sorted_units =
     List.sort
       (fun (left_item, _, _) (right_item, _, _) ->
@@ -255,6 +272,37 @@ let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
   | Ok () -> ()
   | Error message -> raise_cannot_build (C_compiler_failed message)
 
+and order_initializers backend linked =
+  let initialized =
+    List.filter_map
+      (fun (item, _, _) ->
+        match item with Lowered.Item.Initializer constant -> Some constant | _ -> None)
+      linked
+  in
+  let reads_constants constant =
+    List.filter
+      (fun read ->
+        (not (Lowered.Item.equal read constant))
+        && List.exists (Lowered.Item.equal read) initialized)
+      (Emit_c.references (compile_fragment backend (Initializer constant)))
+  in
+  let rec order ordered pending =
+    match
+      List.partition
+        (fun constant ->
+          List.for_all
+            (fun read -> List.exists (Lowered.Item.equal read) ordered)
+            (reads_constants constant))
+        pending
+    with
+    | [], [] -> List.rev ordered
+    | [], _ :: _ -> raise_bug "constants computed at the start read each other"
+    | ready, rest -> order (List.rev_append ready ordered) rest
+  in
+  List.map
+    (fun constant -> Emit_c.make_symbol (Initializer constant))
+    (order [] (List.sort Lowered.Item.compare initialized))
+
 and list_linked backend roots =
   let linked = backend.lookups.list_linked backend.profile roots in
   match
@@ -276,15 +324,16 @@ and list_linked backend roots =
               match find_run backend evaluator with
               | Some (Unfinished stop | Stopped stop) ->
                   raise_cannot_build (stop_evaluation item stop)
-              | Some (Ran _) | None ->
+              | Some (Ran _ | Computed_at_start) | None ->
                   raise_bug "%s is evaluated, and has no unit" (Lowered.Item.to_string item))
           | Unbuildable unbuildable -> raise_unbuildable backend unbuildable)
         linked
 
-and build_test_program ?(cpu_time_limit_ms = 0) backend ~time_limit_ms ~roots ~output =
+and build_test_program ?(cpu_time_limit_ms = 0) backend ~time_limit_ms ~is_evaluation ~roots ~output
+    =
   build backend ~tests:true ~roots:(Lowering.test_runner :: roots)
     ~startup:
-      (Startup.render_tests_start ~time_limit_ms ~cpu_time_limit_ms
+      (Startup.render_tests_start ~time_limit_ms ~cpu_time_limit_ms ~is_evaluation
          ~runner:(Emit_c.make_symbol Lowering.test_runner)
          (List.map Emit_c.make_symbol roots))
     ~output
@@ -310,11 +359,16 @@ and run_evaluators backend evaluators =
           record_run backend evaluator (Stopped (Unbuildable failure))
   in
   List.iter (note_dependencies []) evaluators;
+  let start_or_stop : Lowered.Item.t -> Lowering.evaluation = function
+    | Evaluator (Constant _) -> Computed_at_start
+    | _ -> Stopped Depends_on_seed
+  in
   let find_run_without_a_program evaluator =
     List.find_map
       (fun needed ->
         match find_run backend needed with
         | Some (Ran _) -> None
+        | Some Computed_at_start -> Some (start_or_stop evaluator)
         | Some (Unfinished stop) -> Some (Unfinished stop)
         | Some (Stopped stop) ->
             Some (Stopped (Unbuildable (stop_evaluation (read_evaluated needed) stop)))
@@ -330,13 +384,16 @@ and run_evaluators backend evaluators =
              | Some run ->
                  record_run backend evaluator run;
                  false
+             | None when reads_seed backend evaluator ->
+                 record_run backend evaluator (start_or_stop evaluator);
+                 false
              | None -> true)
            ready)
     in
     if Array.length runnable > 0 then begin
       let cpu_time_limit_ms = max 1 backend.evaluation_cpu_time_limit_ms in
       let program = make_program_path backend in
-      build_test_program backend ~cpu_time_limit_ms
+      build_test_program backend ~cpu_time_limit_ms ~is_evaluation:true
         ~time_limit_ms:(wall_clock_factor * cpu_time_limit_ms)
         ~roots:(Array.to_list runnable) ~output:program;
       run_test_program program ~count:(Array.length runnable) (fun number record ->
@@ -406,7 +463,7 @@ let find_unfinished backend evaluators =
     (fun evaluator ->
       match find_run backend evaluator with
       | Some (Unfinished stop) -> Some (read_evaluated evaluator, stop)
-      | Some (Ran _ | Stopped _) | None -> None)
+      | Some (Ran _ | Stopped _ | Computed_at_start) | None -> None)
     evaluators
 
 let run_tests ?(rerun = false) backend ~time_limit_ms tests =
@@ -468,7 +525,7 @@ let run_tests ?(rerun = false) backend ~time_limit_ms tests =
   in
   if Array.length runnable > 0 then begin
     let program = make_program_path backend in
-    build_test_program backend ~time_limit_ms
+    build_test_program backend ~time_limit_ms ~is_evaluation:false
       ~roots:(Array.to_list (Array.map (fun (_, root, _, _) -> root) runnable))
       ~output:program;
     report_progress (Running { tests = Array.length runnable });
@@ -608,6 +665,7 @@ let evaluate backend evaluated =
           | Some (Ran encoded) -> Ran (Lowering.Encoding.decode (make_env backend) ty encoded)
           | Some (Unfinished stop) -> Unfinished stop
           | Some (Stopped stop) -> Stopped stop
+          | Some Computed_at_start -> Stopped Depends_on_seed
           | None -> raise_bug "%s is not evaluated" (Lowered.Item.to_string item))
       | Ok (Compiled _), _ -> raise_bug "%s is lowered to code" (Lowered.Item.to_string item))
     evaluated lowered
@@ -636,7 +694,8 @@ module For_testing = struct
     | Compiled _ -> raise_bug "%s is not a constant" (Path.show path)
 
   let build_test_program backend ~time_limit_ms roots ~output =
-    capture_failure (fun () -> build_test_program backend ~time_limit_ms ~roots ~output)
+    capture_failure (fun () ->
+        build_test_program backend ~time_limit_ms ~is_evaluation:false ~roots ~output)
 
   let compile_fragment backend item =
     run_evaluators backend (list_needed_evaluators backend [ item ]);

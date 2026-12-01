@@ -44,6 +44,10 @@ let () =
         "The call to `Shout.is_valid_template` that `Shout\"hey\"` makes may not give `true`. Its \
          evaluation stopped, so its result is not known: todo reached"
         (prove_with_running Fixtures.Evaluate.shout_with_a_todo_check));
+  Codegen_support.test "an assertion by evaluation that reads the seed fails, saying why" (fun () ->
+      expect_failure_saying
+        "it reads `core.seed()`, which the runtime draws when the program starts"
+        (prove_with_running Fixtures.Evaluate.assertion_reading_the_seed));
   Codegen_support.test "a template check whose code has errors is not run" (fun () ->
       let database =
         Codegen_support.make_database

@@ -397,7 +397,10 @@ let () =
       in
       match
         C_compiler.For_testing.compile_objects c_compiler Release
-          [ C_compiler.make_source ~name:"startup" (Startup.render_program_start "truss_entry") ]
+          [
+            C_compiler.make_source ~name:"startup"
+              (Startup.render_program_start "truss_entry" ~initializers:[]);
+          ]
       with
       | Ok [ path ] ->
           let object_bytes = In_channel.with_open_bin path In_channel.input_all in

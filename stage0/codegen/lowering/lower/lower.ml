@@ -16,6 +16,7 @@ type evaluated = Constants.evaluated = Folded of Lowered.data | Run of Ground.ty
 
 let lower_evaluated = Constants.compile
 let lower_evaluator = Constants.build_evaluator
+let lower_initializer = Constants.build_initializer
 let lower_generated = Generated.lower
 let lower_table = Generated.lower_table
 
