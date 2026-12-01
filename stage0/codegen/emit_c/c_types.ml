@@ -112,7 +112,7 @@ and render_pointee_type types : Memory_layout.pointee -> C_text.t = function
 let rec render_type types : Lowered.ty -> C_text.t = function
   | Value ty -> render_value_type types ty
   | Pointer { target; writable } ->
-      Text (if writable then "" else "const ") ++ render_type types target ++ Text " *"
+      render_type types target ++ Text (if writable then " *" else " const *")
   | Raw scalar -> render_scalar_type types scalar
   | Environment nested_index -> render_key types (make_environment_key types nested_index)
   | Evidence nested_index -> render_key types (Evidence (max nested_index 1))

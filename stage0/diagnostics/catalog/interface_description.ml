@@ -511,6 +511,16 @@ let describe : Interface.t -> Nodes.description = function
                   that derives `ViewByValue` is a `Plain` type with no `Array`, a type that \
                   derives `ViewByValue`, or a type such as `Option` holding such types."
                  field shown))
+  | View_by_value_indirect_variant { at = origin; variant } ->
+      make Cannot_derive (Build.at origin)
+        (say
+           (Printf.sprintf
+              "The variant `%s` is `indirect`, and this type holds a type parameter, so its view \
+               holds a view of each type argument and is laid out unlike the type. Making that \
+               view would build the variant again in a new block, which nothing frees, since a \
+               view is never dropped. A type that holds a type parameter and derives `ViewByValue` \
+               has no `indirect` variant."
+              variant))
   | Field_lacks_impl { at = origin; type_; written } ->
       make Cannot_derive (Build.at origin)
         (say (Printf.sprintf "A field of type `%s` does not implement " (Types.show type_))
