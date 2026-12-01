@@ -31,9 +31,10 @@ and function_type = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
+  may_modify_captures : bool;
 }
 
-and result = Returns of ty | Lends of Language.Mode.t * ty
+and result = Returns of ty | Lends of ty
 
 and capability =
   | Built_in of Language.Builtin_capability.t
@@ -48,7 +49,7 @@ and capability =
 and condition = bound_condition list
 and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = capability list
-and cost = { amortized : bool; resource : resource; bound : cost_bound }
+and cost = { amortized : bool; expected : bool; resource : resource; bound : cost_bound }
 and modified = { position : int; field_path : string list; is_elements : bool }
 
 and resource =
@@ -255,13 +256,16 @@ let find_viewed = function
   | _ -> None
 
 let strip_view type_ = Option.value ~default:type_ (find_viewed type_)
+
+let may_modify_captures type_ =
+  match strip_view type_ with
+  | Function function_type -> function_type.may_modify_captures
+  | _ -> false
+
 let is_view type_ = Option.is_some (find_viewed type_)
 
 let make_view viewed =
   if is_view viewed then viewed else make_builtin View ~arguments:[ Type viewed ]
-
-let is_viewable type_ =
-  is_well_known List type_ || is_well_known String type_ || is_builtin Storage type_
 
 let signed_integer_types : Language.Builtin_type.t list = [ Int8; Int16; Int32; Int64 ]
 let unsigned_integer_types : Language.Builtin_type.t list = [ UInt8; UInt16; UInt32; UInt64 ]
@@ -439,12 +443,11 @@ and substitute_trait substitution (trait : trait_reference) =
 
 and substitute_function substitution (function_type : function_type) =
   {
+    function_type with
     inputs =
       List.map (fun (mode, type_) -> (mode, substitute substitution type_)) function_type.inputs;
     output = substitute substitution function_type.output;
     uses = substitute_capabilities substitution function_type.uses;
-    costs = function_type.costs;
-    modifies = function_type.modifies;
   }
 
 let map_substitution ~argument ~capabilities substitution =
@@ -473,8 +476,8 @@ let substitute_evidence outer = function
       Derived_for_view { viewed; substitution = substitute_substitution outer substitution }
   | Bound -> Bound
 
-let extract_result_type = function Returns type_ | Lends (_, type_) -> type_
-let find_lent_mode = function Lends (mode, _) -> Some mode | Returns _ -> None
+let extract_result_type = function Returns type_ | Lends type_ -> type_
+let find_lent_mode = function Lends _ -> Some Language.Mode.Mut | Returns _ -> None
 
 let map_argument map argument =
   match argument with
@@ -549,6 +552,17 @@ let rec exists ?(resolve = Fun.id) transform type_ =
   | Function { inputs; output; _ } ->
       List.exists (fun (_, type_) -> exists type_) inputs || exists output
   | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
+
+let rec holds_modifying_function type_ =
+  may_modify_captures type_
+  ||
+  match type_ with
+  | Function { output; _ } -> holds_modifying_function output
+  | Named { arguments; _ } ->
+      List.exists
+        (function Type type_ -> holds_modifying_function type_ | Value _ -> false)
+        arguments
+  | Projection _ | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
 
 let is_specification_only = function
   | Integer -> true
@@ -631,6 +645,7 @@ let has_same_clauses (left : function_type) (right : function_type) =
   left.uses = right.uses
   && List.sort_uniq compare left.costs = List.sort_uniq compare right.costs
   && List.sort_uniq compare left.modifies = List.sort_uniq compare right.modifies
+  && left.may_modify_captures = right.may_modify_captures
 
 let bound_implies (provided : cost_bound) (required : cost_bound) =
   match (provided, required) with
@@ -731,7 +746,7 @@ and show_trait trait =
 and show_output = function
   | Returns type_ when type_ = unit -> ""
   | Returns type_ -> " -> " ^ show type_
-  | Lends (written, type_) -> " lends " ^ Language.Mode.show_prefix written ^ show type_
+  | Lends type_ -> " lends mut " ^ show type_
 
 and show_function (function_type : function_type) =
   let has_modifies = function_type.modifies <> [] in
@@ -750,6 +765,7 @@ and show_function (function_type : function_type) =
       (fun (part : modified) ->
         show_modified_part ~root:(Printf.sprintf "input%d" part.position) part)
       function_type.modifies
+    @ if function_type.may_modify_captures then [ "captures" ] else []
   in
   let costs =
     List.map
@@ -828,6 +844,10 @@ let list_capture_free_parameters parameters =
       | Own, Function _ -> Some parameter.name
       | _ -> None)
     parameters
+
+let never_allocates (function_type : function_type) =
+  states_no_allocation function_type.costs
+  || Option.is_some (find_specification_only_type (Function function_type))
 
 let mentions_specification_only_type parameters output =
   List.exists
@@ -943,7 +963,7 @@ let map_signature transform (signature : signature) =
     output =
       (match signature.output with
       | Returns type_ -> Returns (transform type_)
-      | Lends (mode, type_) -> Lends (mode, transform type_));
+      | Lends type_ -> Lends (transform type_));
   }
 
 let substitute_signature substitution (signature : signature) =
@@ -976,6 +996,7 @@ let make_function_type (signature : signature) =
               signature.uses;
           costs = signature.costs;
           modifies = List.sort_uniq compare signature.modifies;
+          may_modify_captures = false;
         }
 
 type field = { field_name : string; field_type : ty; field_has_default : bool }

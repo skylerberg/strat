@@ -593,6 +593,16 @@ let () =
           ("geometry/truss.toml", make_manifest "acme.geometry");
         ]
         "The package name `acme` is the owner in `acme.geometry`");
+  test "a directory whose name is not a module's name is a problem" (fun () ->
+      let source = "fn value() -> Int64 {\n  1\n}\n" in
+      let files =
+        [ manifest; ("my-dir/x.truss", source); ("a__b/x.truss", source); ("a/b/x.truss", source) ]
+      in
+      expect_problem ~file:"my-dir" files "The directory is the module `my-dir`";
+      expect_problem ~file:"a__b" files "The directory is the module `a__b`";
+      let problems = list_problems files in
+      if List.length problems <> 2 then
+        fail "problems: [%s]" (String.concat "; " (List.map Project.show_problem problems)));
   test "two packages of a project cannot have one name" (fun () ->
       expect_problem ~file:"two/truss.toml"
         [
@@ -1813,7 +1823,8 @@ let () =
       in
       if not (List.exists writes_the_file (String.split_on_char '\n' output)) then
         fail "no row counts the statement that writes the file, run once: %s" output);
-  test "a second release build of an unchanged package computes no body, proof, or code" (fun () ->
+  test "a second release build of an unchanged package computes no body, proof obligations, or code"
+    (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.main_returning_success) ] in
       Unix.putenv "TRUSS_DATABASE_COUNTS" "1";
       let first_status, first = run_truss [ "build"; "-C"; root ] in

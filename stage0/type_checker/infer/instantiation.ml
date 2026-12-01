@@ -46,9 +46,6 @@ let read_type_generics (state : State.state) (path : Path.t) =
   | Some interface -> interface.type_generics
   | None -> []
 
-let make_generic_origin ~written ~declared_on parameter : State.origin =
-  Generic_argument { written; parameter; declared_on }
-
 let make_fresh_trait_reference (state : State.state) (trait : Path.t) =
   Types.make_trait_reference trait
     ~arguments:
@@ -68,8 +65,8 @@ let require_type_bounds (state : State.state) span path arguments =
 
 let instantiate_type state ~written path =
   let arguments =
-    State.make_fresh_generic_arguments state (read_type_generics state path)
-      (make_generic_origin ~written ~declared_on:path)
+    State.make_fresh_generic_arguments state ~written ~declared_on:path
+      (read_type_generics state path)
   in
   require_type_bounds state (Written written) path arguments;
   arguments
@@ -192,8 +189,7 @@ let instantiate (state : State.state) ~written ~declared_on ?(extra = Types.no_s
   let instantiation : Types.instantiation =
     {
       type_arguments =
-        State.make_fresh_generic_arguments state signature.generics
-          (make_generic_origin ~written ~declared_on);
+        State.make_fresh_generic_arguments state ~written ~declared_on signature.generics;
       capability_arguments =
         List.map
           (fun (parameter : Types.parameter) ->
@@ -216,7 +212,7 @@ let instantiate (state : State.state) ~written ~declared_on ?(extra = Types.no_s
         output =
           (match substituted.output with
           | Returns output -> Returns (flatten output)
-          | Lends (mode, part) -> Lends (mode, flatten part));
+          | Lends part -> Lends (flatten part));
       };
     substitution;
     instantiation;

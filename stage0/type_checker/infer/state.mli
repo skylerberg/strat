@@ -1,5 +1,6 @@
 type binding = Parameter | Var | Let
 type local = { name : string; type_ : Types.ty; binding : binding; mode : Language.Mode.t }
+type lambda = { id : Syntax.id; modified : Syntax.id list }
 
 type env = {
   output : Types.result option;
@@ -99,9 +100,9 @@ type state = {
   mutable keyword_modes : (Syntax.id * Language.Mode.t) list;
   mutable places_without_keyword : (Syntax.id * Language.Mode.t) list;
   mutable mode_keywords : (Source.node_id * Source.node_id) list;
-  yielded : (Syntax.id, Language.Mode.t) Hashtbl.t;
+  lent_parts : (Syntax.id, unit) Hashtbl.t;
   lent_tails : (Syntax.id, unit) Hashtbl.t;
-  mutable lambdas : Syntax.id list;
+  mutable lambdas : lambda list;
   mutable unsolved : Catalog.reported option;
   mutable capability_constraints : subset_constraint list;
   mutable capability_solution : (int, Types.capability_set) Hashtbl.t option;
@@ -138,7 +139,7 @@ val zonk : state -> Types.ty -> Types.ty
 val make_fresh_type : state -> origin -> Types.ty
 
 val make_fresh_generic_arguments :
-  state -> Types.generic list -> (Types.generic -> origin) -> Types.argument list
+  state -> written:Syntax.id -> declared_on:Path.t -> Types.generic list -> Types.argument list
 
 val list_class_log : state -> int -> logged list
 val find_class_origin : state -> int -> (int * origin) option
@@ -171,7 +172,9 @@ val resolve_capabilities : state -> Types.capability_set -> Types.capability_set
 val finalize_type : state -> Types.ty -> Types.ty
 val finalize_capabilities : state -> Types.capability_set -> Types.capability_set
 val finalize_argument : state -> Types.argument -> Types.argument
-val unify : ?modulo_views:bool -> state -> Types.ty -> Types.ty -> bool
+val is_header : state -> Types.ty -> bool
+val find_owned_of_view : state -> Types.ty -> Types.ty
+val unify : ?modulo_views:bool -> ?ignores_views:bool -> state -> Types.ty -> Types.ty -> bool
 val unify_as_hint : state -> Types.ty -> Types.ty -> unit
 val normalize_trait : state -> Types.trait_reference -> Types.trait_reference
 

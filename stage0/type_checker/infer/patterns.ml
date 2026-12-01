@@ -21,7 +21,7 @@ let read_variants context path arguments =
     (fun interface -> Types.instantiate_variants interface arguments)
 
 let read_constructor_fields context type_ constructor =
-  match (type_, constructor) with
+  match (Types.strip_view type_, constructor) with
   | Types.Named { path; arguments }, Variant name -> (
       match read_variants context path arguments with
       | Some variants -> (
@@ -45,7 +45,7 @@ let compute_arity context type_ constructor =
 
 let list_constructors context type_ : (constructor * Types.ty list) list option =
   let list_types = List.map (fun (field : Types.field) -> field.field_type) in
-  match type_ with
+  match Types.strip_view type_ with
   | Types.Named { path; arguments } -> (
       match Interface.Definition.find_type_interface context.lookups.interface path with
       | Some ({ shape = Sum _; _ } as interface) ->
@@ -480,11 +480,12 @@ let check_irrefutable context (written : Core.pattern) : Catalog.Inference.t lis
       ]
   | None -> []
 
-let check_definition context (definition : Core.definition) =
+let check_with walk (lookups : Lookups.t) (key : Names.key) =
+  let context = { lookups; module_ = key.module_ } in
   let diagnostics = ref [] in
   let report site_diagnostics = diagnostics := List.rev_append site_diagnostics !diagnostics in
   let report_refutable written = report (check_irrefutable context written) in
-  Core_walk.walk_definition
+  walk
     {
       Core_walk.ignore_all with
       expression =
@@ -501,11 +502,11 @@ let check_definition context (definition : Core.definition) =
           | Evaluate _ | Assign _ | Compound_assign _ | While _ | Parallel _ | Concurrent _
           | Proof _ | Assert _ | Yield _ ->
               ());
-    }
-    definition;
-  List.rev !diagnostics
+    };
+  List.rev_map (fun diagnostic -> Catalog.Inference diagnostic) !diagnostics
 
-let check (lookups : Lookups.t) (key : Names.key) (form : Core.t) =
-  List.map
-    (fun diagnostic -> Catalog.Inference diagnostic)
-    (check_definition { lookups; module_ = key.module_ } form.definition)
+let check_contract lookups key (form : Core.t) =
+  check_with (fun visit -> Core_walk.walk_definition visit form.definition) lookups key
+
+let check_body lookups key (body : Core.block) =
+  check_with (fun visit -> Core_walk.walk_block visit body) lookups key

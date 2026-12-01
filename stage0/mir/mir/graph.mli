@@ -8,6 +8,7 @@ type statement_kind =
   | Provide_end
 
 type statement = { kind : statement_kind; origin : Source.origin }
+type resumption = { winner : Tree.local; exits : early_exit list }
 
 type loop_head = {
   iteration : Tree.iteration;
@@ -16,6 +17,7 @@ type loop_head = {
   body : block;
   blocks : block list;
   after : block;
+  resumption : resumption option;
   loop : Tree.loop;
 }
 
@@ -23,19 +25,23 @@ type terminator =
   | Goto of block
   | Branch of { condition : Tree.operand; yes : block; no : block }
   | For of loop_head
-  | Fork of { fork : Tree.node; concurrent : bool; branches : branch list; join : block option }
-  | Join of { fork : Tree.node; next : block }
+  | Fork of {
+      fork : Tree.node;
+      concurrent : bool;
+      branches : branch list;
+      join : block option;
+      resumption : resumption option;
+    }
+  | Join of { fork : Tree.node }
   | Iteration_end of { loop : block }
-  | Yield of { mode : Language.Mode.t; part : Tree.yielded; resume : block }
+  | Yield of { part : Tree.operand; resume : block }
   | Return of Tree.operand option
   | Cancel of {
       task : Tree.task;
-      task_end : block option;
       winner : Tree.local;
       number : int;
       returned : (Tree.operand * Tree.local) option;
     }
-  | Resume of { winner : Tree.local; exits : early_exit list; next : block }
   | Unreachable
   | Written_unreachable
   | Todo
@@ -56,10 +62,7 @@ type body = {
 type t = { body : body; lambdas : body array }
 
 val canonicalize : basic_block option array -> basic_block array
+val list_entry_locals : body -> Tree.local list
 val find_iteration_loop : terminator -> block option
 val read_loop_head : body -> block -> loop_head
 val list_block_successors : body -> block -> block list
-
-module For_testing : sig
-  val list_successors : terminator -> block list
-end

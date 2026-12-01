@@ -35,7 +35,8 @@ let havoc_mut (symbolic_state : State.symbolic_state) (values : State.passed lis
       match (passed.mode, passed.passed_place) with
       | Language.Mode.Mut, Some place ->
           let changed =
-            Option.bind (list_modified passed.position)
+            Option.bind
+              (if passed.is_lent_capture then None else list_modified passed.position)
               (Intrinsics.havoc_modified_parts symbolic_state passed.type_ passed.term)
           in
           let term =
@@ -516,7 +517,8 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
     | Some _ | None -> Facts.raise_bug "a call through a value that is not a function"
   in
   let location = Facts.locate symbolic_state site.origin in
-  let entries = List.map (fun (passed : State.passed) -> passed.term) values in
+  let inputs = List.filter (fun (passed : State.passed) -> not passed.is_lent_capture) values in
+  let entries = List.map (fun (passed : State.passed) -> passed.term) inputs in
   let is_defined = Callbacks.oblige_requires symbolic_state site called entries in
   let before = symbolic_state in
   let havoc =
@@ -535,7 +537,7 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
     else Encoding.arrive symbolic_state "result" result_type
   in
   let is_unspecified_application =
-    symbolic_state.is_ghost && not (Types.states_no_allocation function_type.costs)
+    symbolic_state.is_ghost && not (Types.never_allocates function_type)
   in
   if not is_unspecified_application then
     Validity.assume_valid
@@ -549,7 +551,7 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
     Callbacks.assume_returned
       (State.restrict_unless_proven symbolic_state is_defined)
       function_type called ~entries
-      ~exits:(List.map (find_written havoc) values)
+      ~exits:(List.map (find_written havoc) inputs)
       ~result;
   List.iter
     (fun (passed : State.passed) ->
@@ -564,7 +566,7 @@ let call_intrinsic (symbolic_state : State.symbolic_state) ~(site : Invocation.s
     type_arguments (values : State.passed list) ~result_type ~declared_result_type =
   let havoc =
     match (operation : Intrinsic.operation) with
-    | Lend _ -> { after = symbolic_state; written = []; end_writes = ignore }
+    | Buffer Storage_at -> { after = symbolic_state; written = []; end_writes = ignore }
     | Scalar _ | Buffer _ | Runtime _ -> havoc_whole_arguments symbolic_state values
   in
   let symbolic_state = havoc.after in

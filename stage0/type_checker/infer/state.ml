@@ -1,5 +1,6 @@
 type binding = Parameter | Var | Let
 type local = { name : string; type_ : Types.ty; binding : binding; mode : Language.Mode.t }
+type lambda = { id : Syntax.id; modified : Syntax.id list }
 
 type env = {
   output : Types.result option;
@@ -100,9 +101,9 @@ type state = {
   mutable keyword_modes : (Syntax.id * Language.Mode.t) list;
   mutable places_without_keyword : (Syntax.id * Language.Mode.t) list;
   mutable mode_keywords : (Source.node_id * Source.node_id) list;
-  yielded : (Syntax.id, Language.Mode.t) Hashtbl.t;
+  lent_parts : (Syntax.id, unit) Hashtbl.t;
   lent_tails : (Syntax.id, unit) Hashtbl.t;
-  mutable lambdas : Syntax.id list;
+  mutable lambdas : lambda list;
   mutable unsolved : Catalog.reported option;
   mutable capability_constraints : subset_constraint list;
   mutable capability_solution : (int, Types.capability_set) Hashtbl.t option;
@@ -219,11 +220,20 @@ let make_fresh_type state origin =
   record_in_log state state.unifier.next (Origin origin);
   fresh
 
-let make_fresh_generic_arguments state generics (origin_of : Types.generic -> origin) =
+let make_fresh_generic_arguments state ~written ~declared_on generics =
   List.map
-    (fun generic ->
+    (fun (generic : Types.generic) ->
       let argument = Unify.make_fresh_argument state.unifier generic in
-      record_in_log state state.unifier.next (Origin (origin_of generic));
+      (match argument with
+      | Type type_ ->
+          check_when_final state (fun () ->
+              if Types.holds_modifying_function (zonk state type_) then
+                report state
+                  (Copied_modifying_function
+                     { at = Written written; copy = Type_argument_copy generic.generic.name }))
+      | Value _ -> ());
+      record_in_log state state.unifier.next
+        (Origin (Generic_argument { written; parameter = generic; declared_on }));
       argument)
     generics
 
@@ -248,7 +258,19 @@ let has_projection_of_unknown state type_ =
     type_
 
 let normalize state type_ =
-  let zonked = zonk state type_ in
+  let zonked =
+    Types.map
+      (function
+        | Types.Named _ as view when Types.is_view view -> (
+            match Types.strip_view view with
+            | Types.Variable index as viewed
+              when Option.is_some
+                     (Unify.find_domain state.unifier (Unify.read_root state.unifier index)) ->
+                Some viewed
+            | _ -> None)
+        | _ -> None)
+      (zonk state type_)
+  in
   if has_projection_of_unknown state zonked then
     raise_bug "`%s` holds a projection of an unknown" (Types.show zonked);
   Interface.Impls.normalize state.lookups.interface ~list_bounds:(lookup_bounds state) zonked
@@ -354,8 +376,45 @@ and finalize_argument state = function
       | Types.Value_variable _ -> Types.Value (Types.Value_error (read_unsolved_report state))
       | value -> Types.Value value)
 
-let unify ?modulo_views state left right =
-  Unify.unify ?modulo_views state.unifier (normalize state left) (normalize state right)
+let is_header state type_ =
+  match normalize state type_ with
+  | Types.Named { path; _ } ->
+      Interface.Impls.classify_view_by_value state.lookups.interface path = Some Header
+  | _ -> false
+
+let rec find_owned_of_view state type_ =
+  match normalize state type_ with
+  | view when Types.is_view view -> Types.strip_view view
+  | Types.Named { path; arguments } as named -> (
+      match
+        ( Interface.Impls.classify_view_by_value state.lookups.interface path,
+          Interface.Definition.find_type_interface state.lookups.interface path )
+      with
+      | Some (Wrapper held), Some interface
+        when List.length interface.type_generics = List.length arguments ->
+          Types.Named
+            {
+              path;
+              arguments =
+                List.map2
+                  (fun (generic : Types.generic) (argument : Types.argument) ->
+                    match argument with
+                    | Type argument when List.mem generic.generic held ->
+                        Types.Type (find_owned_of_view state argument)
+                    | argument -> argument)
+                  interface.type_generics arguments;
+            }
+      | _ -> named)
+  | other -> other
+
+let unify ?modulo_views ?(ignores_views = false) state left right =
+  if ignores_views then
+    Unify.unify ~modulo_views:true
+      ~is_header:(fun _ -> true)
+      state.unifier (normalize state left) (normalize state right)
+  else
+    Unify.unify ?modulo_views ~is_header:(is_header state) state.unifier (normalize state left)
+      (normalize state right)
 
 let unify_as_hint state actual expected =
   let is_output index =
@@ -397,6 +456,11 @@ let rec diverges ~is_never (written : Syntax.statement) =
 
 let declare state (name : Syntax.name) type_ ~binding ~mode =
   Hashtbl.replace state.locals name.id { name = name.text; type_; binding; mode };
+  if binding <> Parameter then
+    check_when_final state (fun () ->
+        if Types.may_modify_captures (zonk state type_) then
+          report state
+            (Copied_modifying_function { at = Written name.id; copy = Bound_copy name.text }));
   state.tables.local_types.(name.id) <- Some type_;
   let frame = read_current_frame state in
   frame.bindings <- name.id :: frame.bindings;

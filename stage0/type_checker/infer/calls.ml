@@ -32,6 +32,20 @@ let make_arity_error state site ~has_receiver (value : Syntax.expression) ~param
          given = argument_count;
        })
 
+let rec check_modifying_function_use (state : State.state) (written : Syntax.expression) =
+  match written.kind with
+  | Parenthesized inner -> check_modifying_function_use state inner
+  | Name name -> (
+      match Modes.find_immutable_name state name with
+      | Some (Captured _) ->
+          State.report state
+            (Unlisted_modifying_capture { at = Written written.id; name = name.text })
+      | Some (Read_only _ | Lent_read_only | Not_a_place) | None -> ())
+  | Lambda _ -> ()
+  | _ ->
+      State.report state
+        (Copied_modifying_function { at = Written written.id; copy = Computed_copy })
+
 let rec check_function_value_call state env (value : Syntax.expression) (callee : Syntax.expression)
     arguments =
   let callee_type = Conversions.read_checked_head state env callee in
@@ -42,6 +56,7 @@ let rec check_function_value_call state env (value : Syntax.expression) (callee 
            ~parameter_count:(List.length function_type.inputs)
            ~argument_count:(List.length arguments))
   | Types.Function function_type -> (
+      if function_type.may_modify_captures then check_modifying_function_use state callee;
       let label_errors =
         List.filter_map
           (fun (argument : Syntax.argument) ->
@@ -115,7 +130,7 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
                     | Types.Type inner ->
                         let inner = view_parts inner in
                         Types.Type
-                          (if Types.is_viewable inner then Types.make_view inner else inner)
+                          (if State.is_header state inner then Types.make_view inner else inner)
                     | Types.Value _ as count -> count
                   in
                   let chosen =
@@ -179,7 +194,7 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
           List.filter (fun tail -> not (is_diverging_tail tail)) (list_tail_expressions inner)
         in
         let has_construction = List.exists is_value_construction live_tails in
-        if Types.is_viewable head then
+        if State.is_header state head then
           if is_branching inner then
             let viewed = if has_construction then view_parts type_ else type_ in
             Types.make_view viewed
@@ -199,7 +214,8 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
     State.record state value actual;
     Modes.check_keyword_operand state env ~keyword:value ~mutates:false inner
   end;
-  let mode = Option.value (Modes.find_lent_field_mode state value actual) ~default:mode in
+  if Types.may_modify_captures (State.normalize state actual) then
+    check_modifying_function_use state inner;
   if mode = Own then Modes.infer_view_of_borrowed_place state env value ~actual ~expected:type_;
   Conversions.coerce state env ~argument:mode value ~actual ~expected:type_;
   Modes.check_mode state env value ~recipient mode actual;
@@ -347,7 +363,20 @@ and construct state env ?expected ?type_arguments (value : Syntax.expression) ty
     | None -> Instantiation.instantiate_type state ~written:value.id type_path
   in
   let type_ = Types.Named { path = type_path; arguments = type_arguments } in
-  (match expected with Some expected -> State.unify_as_hint state type_ expected | None -> ());
+  let viewed_header =
+    match Option.map (State.normalize state) expected with
+    | Some expected -> (
+        match Types.find_viewed expected with
+        | Some (Types.Named { path; _ } as viewed)
+          when path = type_path && State.is_header state viewed ->
+            Some viewed
+        | Some _ | None -> None)
+    | None -> None
+  in
+  (match (viewed_header, expected) with
+  | Some viewed, _ -> State.unify_as_hint state type_ viewed
+  | None, Some expected -> State.unify_as_hint state type_ expected
+  | None, None -> ());
   let report_unknown_variant variant =
     Error
       (State.make_error_type state
@@ -374,17 +403,25 @@ and construct state env ?expected ?type_arguments (value : Syntax.expression) ty
         | None -> report_unknown_variant variant)
   in
   let opaque_error = find_opaque_error state (Core.Written value.id) type_path type_ in
+  let fields =
+    if Hashtbl.mem state.lent_parts value.id then
+      Error (State.make_error_type state (Lent_value { at = Written value.id }))
+    else fields
+  in
+  let fields =
+    match viewed_header with
+    | Some _ ->
+        Result.map
+          (List.map (fun (field : Types.field) ->
+               { field with field_type = State.normalize state (Types.make_view field.field_type) }))
+          fields
+    | None -> fields
+  in
+  let built = match viewed_header with Some _ -> Types.make_view type_ | None -> type_ in
   match fields with
   | Error error -> check_arguments_alone state env arguments error
   | Ok fields -> (
       let parameters = make_field_parameters ~keeps_unlisted:false fields in
-      Option.iter
-        (fun mode ->
-          List.iter
-            (fun (argument : Syntax.argument) ->
-              Hashtbl.replace state.yielded argument.value.id mode)
-            arguments)
-        (Hashtbl.find_opt state.yielded value.id);
       let site =
         match variant with
         | None when Members.is_tuple_type state.lookups type_path ->
@@ -410,10 +447,10 @@ and construct state env ?expected ?type_arguments (value : Syntax.expression) ty
                  callee = Constructor { type_ = type_path; variant; type_arguments };
                  arguments = checked;
                  omitted_defaults = left_out;
-                 callee_result = type_;
+                 callee_result = built;
                  lends = None;
                });
-          type_)
+          built)
 
 and find_record_fields state at type_ =
   match State.normalize state type_ with

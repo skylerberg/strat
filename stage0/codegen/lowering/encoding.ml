@@ -1,25 +1,21 @@
 let raise_bug format = Compiler_bug.raise_bug ~stage:"Encoding" format
 let variant_index : Memory_layout.integer = UInt32
-let make_signature env ty = Writing.make_signature env [ Writing.make_value_parameter ty ]
 
 let encode_call env builder ~output ty (place : Lowered.place) =
   if not (Memory_layout.has_zero_size env ty) then
     Emit_c.Ir_builder.emit builder
       (Call
          {
-           target = Direct { function_ = Item (Encode ty); signature = make_signature env ty };
-           arguments = [ Lowered.Address { place; writable = false }; output ];
+           target =
+             Direct
+               { function_ = Item (Encode ty); signature = Writing.make_writer_signature env ty };
+           arguments = Writing.list_writer_arguments env ty place ~output;
            result = Discarded;
          })
 
 let encode env ty =
   let builder = Emit_c.Ir_builder.create env ~item:(Encode ty) in
-  let parameter = Emit_c.Ir_builder.allocate_local builder (Writing.make_value_parameter ty) in
-  let value = Lowered.make_deref_place parameter in
-  let output_pointer =
-    Emit_c.Ir_builder.allocate_local builder (Writing.make_output_parameter env)
-  in
-  let output = Lowered.Copy (Lowered.make_local_place output_pointer) in
+  let { Writing.value; output; parameters } = Writing.start_writer env builder ty in
   let encode_call = encode_call env builder ~output in
   Emit_c.Ir_builder.start builder (Emit_c.Ir_builder.allocate_block builder);
   let append_bytes (place : Lowered.place) size =
@@ -60,6 +56,7 @@ let encode env ty =
   | Handle | Shared _ ->
       Emit_c.Ir_builder.finish builder Unreachable;
       Emit_c.Ir_builder.start builder (Emit_c.Ir_builder.allocate_block builder)
+  | Shape (View_pointer _) -> raise_bug "a view of a place, which has no value while compiling"
   | Shape (Scalar _) -> append_bytes value (Memory_layout.of_type env ty).size
   | Shape (Record members) -> encode_fields value None members
   | Shape (Array (element, count)) ->
@@ -91,8 +88,7 @@ let encode env ty =
       Emit_c.Ir_builder.finish builder (Switch_variant { place = value; cases; default = None });
       Emit_c.Ir_builder.start builder after);
   Emit_c.Ir_builder.finish builder (Return None);
-  Emit_c.Ir_builder.build builder
-    { parameters = [ parameter; output_pointer ]; result = None; returns = true }
+  Emit_c.Ir_builder.build builder { parameters; result = None; returns = true }
 
 type reader = { encoded : string; mutable offset : int }
 
@@ -142,6 +138,7 @@ let decode env ty encoded : Lowered.static_value =
           Static_storage { element; elements = decode_elements element; capacity }
       | Handle -> raise_bug "a handle computed while compiling"
       | Shared _ -> raise_bug "a shared value computed while compiling"
+      | Shape (View_pointer _) -> raise_bug "a view of a place computed while compiling"
       | Shape (Scalar kind) -> Static_scalar (decode_scalar reader kind)
       | Shape (Record members) -> Static_record (decode_fields members)
       | Shape (Array (element, count)) ->

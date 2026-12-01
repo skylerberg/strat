@@ -92,7 +92,7 @@ let fail_out_of_bounds state ~origin condition message =
 
 type sequence =
   | Buffer of { buffer : Lowered.place; element : Ground.ty }
-  | Inline_array of { array : Lowered.place; element : Ground.ty; count : Z.t; is_empty : bool }
+  | Inline_array of { array : Lowered.place; element : Ground.ty; count : Z.t }
 
 let ground_sequence state (sequence : Types.ty) =
   let ty = Lowering.ground state sequence in
@@ -100,17 +100,11 @@ let ground_sequence state (sequence : Types.ty) =
 
 let find_sequence state (place : Lowered.place) (sequence : Types.ty) =
   match ground_sequence state sequence with
-  | Named { path; arguments = [ Type element; Value count ] } as ty
+  | Named { path; arguments = [ Type element; Value count ] }
     when Well_known.find_builtin_type path = Some Array ->
-      Inline_array
-        {
-          array = place;
-          element;
-          count;
-          is_empty = Memory_layout.has_zero_size state.context.env ty;
-        }
+      Inline_array { array = place; element; count }
   | ty ->
-      let field, _, element = Targets.read_list_parts state.context.monomorphic ty in
+      let field, _, element = Targets.read_list_parts state.context.env ty in
       Buffer { buffer = Lowered.project place (Field field); element }
 
 let lower_element state place index ~sequence ~origin =
@@ -120,26 +114,19 @@ let lower_element state place index ~sequence ~origin =
         (Test (Greater_equal, index, Copy (Storage.project_length buffer)))
         "index out of bounds";
       Storage.index_element buffer index
-  | Inline_array { array; count; is_empty; _ } ->
+  | Inline_array { array; count; _ } ->
       fail_out_of_bounds state ~origin
         (Test (Greater_equal, index, Lowered.make_uint64_constant (Z.to_int count)))
         "index out of bounds";
-      if is_empty then array else Lowered.project array (Index index)
+      Lowered.project array (Index index)
 
 let lower_range state place start stop ~sequence ~origin =
-  let first_element, length, element =
+  let first, length, element =
     match find_sequence state place sequence with
     | Buffer { buffer; element } ->
-        ( (if Memory_layout.has_zero_size state.context.env element then
-             Lowered.Constant Storage.empty_buffer
-           else Address { place = Storage.index_element buffer start; writable = false }),
-          Lowered.Copy (Storage.project_length buffer),
-          element )
-    | Inline_array { array; element; count; is_empty } ->
-        ( (if is_empty then Lowered.Constant Storage.empty_buffer
-           else Address { place = Lowered.project array (Index start); writable = false }),
-          Lowered.make_uint64_constant (Z.to_int count),
-          element )
+        (Storage.index_element buffer start, Lowered.Copy (Storage.project_length buffer), element)
+    | Inline_array { array; element; count } ->
+        (Lowered.project array (Index start), Lowered.make_uint64_constant (Z.to_int count), element)
   in
   Option.iter
     (fun stop ->
@@ -155,7 +142,9 @@ let lower_range state place start stop ~sequence ~origin =
     | Named _ | Function _ | Never ->
         Named { path = Well_known.make_path List; arguments = [ Type element ] }
   in
-  Targets.lower_borrowed_sequence state range_type ~buffer:first_element ~length:(Copy count)
+  Targets.lower_borrowed_sequence state range_type
+    ~buffer:(Address { place = first; writable = false })
+    ~length:(Copy count)
 
 let rec lower_place state (written : Mir.place) : Lowered.place =
   let root =
@@ -167,6 +156,7 @@ let rec lower_place state (written : Mir.place) : Lowered.place =
   in
   List.fold_left
     (fun place (projection : Mir.projection) ->
+      let place = Lowering.read_through_view state place in
       match projection with
       | Field field -> Lowered.project place (Field field)
       | Variant_field { variant; field } -> Lowered.project place (Variant_field { variant; field })
@@ -204,7 +194,7 @@ let list_variants (state : Lowering.state) (ty : Ground.ty) :
         (fun (variant_shape : Memory_layout.variant_shape) ->
           (Some variant_shape.name, ground_fields variant_shape.fields))
         variants
-  | Scalar _ | Array _ ->
+  | Scalar _ | Array _ | View_pointer _ ->
       Definitions.raise_bug "the fields of %s, which has none" (Ground.to_string ty)
 
 let make_body_frame (state : Lowering.state) ?owner ?returns_into ?lending
@@ -239,24 +229,6 @@ let make_body_frame (state : Lowering.state) ?owner ?returns_into ?lending
     | None -> false
   in
   let moves = Moves.analyse ~find_passed:find_passed_mode ~tracks:needs_drop body in
-  let after_lend = Array.make (Array.length body.blocks) false in
-  let rec reach block =
-    if not after_lend.(block) then begin
-      after_lend.(block) <- true;
-      List.iter reach (Mir.Graph.list_block_successors body block)
-    end
-  in
-  Array.iter
-    (fun (basic : Mir.Graph.basic_block) ->
-      match basic.terminator with Yield { resume; _ } -> reach resume | _ -> ())
-    body.blocks;
-  let list_statements_where is_in_block select =
-    List.concat
-      (List.mapi
-         (fun block (basic : Mir.Graph.basic_block) ->
-           if is_in_block block then List.concat_map select basic.statements else [])
-         (Array.to_list body.blocks))
-  in
   {
     body;
     lambdas;
@@ -285,21 +257,25 @@ let make_body_frame (state : Lowering.state) ?owner ?returns_into ?lending
     move_state = Moves.copy_entry_state moves 0;
     move_state_at_return = None;
     lending;
-    called_parts =
-      list_statements_where
-        (fun _ -> true)
-        (fun (statement : Mir.Graph.statement) ->
-          match statement.kind with
-          | Basic (Lend { call = { callee = { target = Intrinsic _; _ }; _ }; _ }) -> []
-          | Basic (Lend { part; _ }) -> [ part ]
-          | Basic _ | Provide_start _ | Provide_end -> []);
-    lent_calls = Hashtbl.create 4;
-    placed_parts = Hashtbl.create 4;
-    forwarded_locals = 0;
-    ended_after_lend = list_statements_where (fun block -> after_lend.(block)) Moves.list_ended;
-    after_lend;
     block = 0;
   }
+
+let make_owned_locals state =
+  let frame = require_mir_frame state in
+  let parts =
+    Array.fold_left
+      (fun parts (block : Mir.Graph.basic_block) ->
+        match block.terminator with For { part; _ } -> part :: parts | _ -> parts)
+      [] frame.body.blocks
+  in
+  Array.iteri
+    (fun local _ ->
+      if
+        Moves.owns frame.moves local
+        && (not (List.mem local frame.body.parameters))
+        && not (List.mem local parts)
+      then ignore (lookup_local_place state local))
+    frame.body.locals
 
 let make_field_projection variant field : Lowered.projection =
   match variant with Some variant -> Variant_field { variant; field } | None -> Field field
@@ -366,6 +342,214 @@ let write_operand state (operand : Mir.operand) (destination : Lowered.place) =
   | Borrow { place = written; _ } ->
       Emit_c.Ir_builder.emit state.builder
         (Assign (destination, Use (Copy (lower_place state written))))
+
+let rec make_view_operand state ~(source : Lowered.place) ~source_ty destination_ty :
+    Lowered.operand =
+  let env = state.Lowering.context.env in
+  let source =
+    match Memory_layout.find_view_target env source_ty with
+    | Some _ -> source
+    | None -> Lowering.read_through_view state source
+  in
+  if
+    Ground.compare
+      (Memory_layout.erase_copied_views env destination_ty)
+      (Memory_layout.erase_copied_views env source_ty)
+    = 0
+  then Copy source
+  else
+    match Memory_layout.find_view_target env destination_ty with
+    | Some viewed ->
+        let pointer = Lowering.allocate_local state (Raw (Pointer (Data viewed))) in
+        Emit_c.Ir_builder.emit state.builder
+          (Assign
+             (pointer, Convert (Address { place = source; writable = false }, Pointer (Data viewed))));
+        Copy pointer
+    | None ->
+        let built = Lowering.allocate_temporary state destination_ty in
+        write_view state ~source ~source_ty ~destination:built destination_ty;
+        Copy built
+
+and write_view state ~(source : Lowered.place) ~source_ty ~(destination : Lowered.place)
+    destination_ty =
+  let env = state.Lowering.context.env in
+  let emit statement = Emit_c.Ir_builder.emit state.builder statement in
+  let list_typed_fields fields =
+    List.filter_map
+      (fun (name, (member : Memory_layout.member)) ->
+        match member with Typed field_ty -> Some (name, field_ty) | Raw _ -> None)
+      fields
+  in
+  let build_fields variant source_fields destination_fields =
+    List.map
+      (fun (name, destination_field_ty) ->
+        let project : Lowered.projection =
+          match variant with
+          | Some variant -> Variant_field { variant; field = name }
+          | None -> Field name
+        in
+        match List.assoc_opt name source_fields with
+        | Some source_field_ty ->
+            ( name,
+              make_view_operand state ~source:(Lowered.project source project)
+                ~source_ty:source_field_ty destination_field_ty )
+        | None -> Definitions.raise_bug "a view with a field %s that its value lacks" name)
+      destination_fields
+  in
+  match
+    (Memory_layout.compute_shape env source_ty, Memory_layout.compute_shape env destination_ty)
+  with
+  | _
+    when Ground.compare
+           (Memory_layout.erase_copied_views env destination_ty)
+           (Memory_layout.erase_copied_views env source_ty)
+         = 0
+         || Option.is_some (Memory_layout.find_view_target env destination_ty) ->
+      emit (Assign (destination, Use (make_view_operand state ~source ~source_ty destination_ty)))
+  | Record source_fields, Record destination_fields ->
+      emit
+        (Assign
+           ( destination,
+             Build
+               {
+                 ty = destination_ty;
+                 variant = None;
+                 fields =
+                   build_fields None (list_typed_fields source_fields)
+                     (list_typed_fields destination_fields);
+               } ))
+  | Sum source_variants, Sum destination_variants ->
+      let after = Emit_c.Ir_builder.allocate_block state.builder in
+      let cases =
+        List.map
+          (fun (destination_variant : Memory_layout.variant_shape) ->
+            let case = Emit_c.Ir_builder.allocate_block state.builder in
+            let source_variant =
+              match
+                List.find_opt
+                  (fun (variant : Memory_layout.variant_shape) ->
+                    variant.name = destination_variant.name)
+                  source_variants
+              with
+              | Some variant -> variant
+              | None ->
+                  Definitions.raise_bug "a view with a variant %s that its value lacks"
+                    destination_variant.name
+            in
+            Emit_c.Ir_builder.run_in_block state.builder case (fun () ->
+                emit
+                  (Assign
+                     ( destination,
+                       Build
+                         {
+                           ty = destination_ty;
+                           variant = Some destination_variant.name;
+                           fields =
+                             build_fields (Some destination_variant.name)
+                               (list_typed_fields source_variant.fields)
+                               (list_typed_fields destination_variant.fields);
+                         } ));
+                Emit_c.Ir_builder.finish state.builder (Goto after));
+            (destination_variant.name, case))
+          destination_variants
+      in
+      Emit_c.Ir_builder.finish state.builder
+        (Switch_variant { place = source; cases; default = None });
+      Emit_c.Ir_builder.start state.builder after
+  | _ ->
+      Definitions.raise_bug "a view of %s as %s" (Ground.to_string source_ty)
+        (Ground.to_string destination_ty)
+
+let rec copy_from_view state ~(source : Lowered.place) ~source_ty ~(destination : Lowered.place)
+    destination_ty =
+  let env = state.Lowering.context.env in
+  let copy_field ~variant (name, (member : Memory_layout.member)) source_fields =
+    let project : Lowered.projection =
+      match variant with
+      | Some variant -> Variant_field { variant; field = name }
+      | None -> Field name
+    in
+    match (member, List.assoc_opt name source_fields) with
+    | Typed field_ty, Some (Memory_layout.Typed source_field_ty) ->
+        let built = Lowering.allocate_local state (Value field_ty) in
+        copy_from_view state ~source:(Lowered.project source project) ~source_ty:source_field_ty
+          ~destination:built field_ty;
+        (name, Lowered.Move built)
+    | _ -> Definitions.raise_bug "a copy of a view with a field %s that its value lacks" name
+  in
+  if
+    Ground.compare
+      (Memory_layout.erase_copied_views env source_ty)
+      (Memory_layout.erase_copied_views env destination_ty)
+    = 0
+  then
+    Drop_and_copy.copy_into state.context.drop_and_copy state.builder ~destination ~source
+      destination_ty
+  else
+    match
+      ( Memory_layout.find_view_target env source_ty,
+        Memory_layout.compute_shape env source_ty,
+        Memory_layout.compute_shape env destination_ty )
+    with
+    | Some viewed, _, _ ->
+        copy_from_view state ~source:(Lowered.project source Deref) ~source_ty:viewed ~destination
+          destination_ty
+    | None, Record source_fields, Record destination_fields ->
+        Emit_c.Ir_builder.emit state.builder
+          (Assign
+             ( destination,
+               Build
+                 {
+                   ty = destination_ty;
+                   variant = None;
+                   fields =
+                     List.map
+                       (fun field -> copy_field ~variant:None field source_fields)
+                       destination_fields;
+                 } ))
+    | None, Sum source_variants, Sum destination_variants ->
+        let after = Emit_c.Ir_builder.allocate_block state.builder in
+        let cases =
+          List.map
+            (fun (destination_variant : Memory_layout.variant_shape) ->
+              let case = Emit_c.Ir_builder.allocate_block state.builder in
+              let source_fields =
+                match
+                  List.find_opt
+                    (fun (variant : Memory_layout.variant_shape) ->
+                      variant.name = destination_variant.name)
+                    source_variants
+                with
+                | Some variant -> variant.fields
+                | None ->
+                    Definitions.raise_bug "a copy of a view with a variant %s that its value lacks"
+                      destination_variant.name
+              in
+              Emit_c.Ir_builder.run_in_block state.builder case (fun () ->
+                  Emit_c.Ir_builder.emit state.builder
+                    (Assign
+                       ( destination,
+                         Build
+                           {
+                             ty = destination_ty;
+                             variant = Some destination_variant.name;
+                             fields =
+                               List.map
+                                 (fun field ->
+                                   copy_field ~variant:(Some destination_variant.name) field
+                                     source_fields)
+                                 destination_variant.fields;
+                           } ));
+                  Emit_c.Ir_builder.finish state.builder (Goto after));
+              (destination_variant.name, case))
+            destination_variants
+        in
+        Emit_c.Ir_builder.finish state.builder
+          (Switch_variant { place = source; cases; default = None });
+        Emit_c.Ir_builder.start state.builder after
+    | None, _, _ ->
+        Definitions.raise_bug "a copy of %s as %s" (Ground.to_string source_ty)
+          (Ground.to_string destination_ty)
 
 let make_discard_place state = Lowering.allocate_temporary state (Ground.make_builtin Unit)
 

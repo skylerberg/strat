@@ -22,6 +22,7 @@ type shape =
   | Record of (string * member) list
   | Sum of variant_shape list
   | Array of Ground.ty * int
+  | View_pointer of Ground.ty
 
 and variant_shape = { name : string; indirect : bool; fields : (string * member) list }
 
@@ -39,14 +40,18 @@ and form =
 and field = { name : string; member : member; layout : t; offset : int }
 and variant = { name : string; index : int; payload : t }
 and dataless = { niche : niche; niche_values : (string * Z.t) list }
-and niche = { path : step list; scalar : scalar; start : Z.t; count : Z.t }
+and niche = { path : step list; scalar : scalar; first : Z.t; last : Z.t }
 and step = Field of string | Tag
 
 type env
 
 exception Infinite_size of Ground.ty
 
-val create : Libc.system -> compute_shape:(Ground.ty -> shape) -> env
+val create : Libc.system -> compute_shape:(env -> Ground.ty -> shape) -> env
+val by_value_limit : int
+val holds_elements : t -> bool
+val find_view_target : env -> Ground.ty -> Ground.ty option
+val erase_copied_views : env -> Ground.ty -> Ground.ty
 val system : env -> Libc.system
 val compute_shape : env -> Ground.ty -> shape
 val of_type : env -> Ground.ty -> t
@@ -63,7 +68,7 @@ type discriminant =
   | Only
   | Tag_value of { tag : tag; value : Z.t }
   | Niche_value of { niche : niche; value : Z.t }
-  | Not_niche of { niche : niche; stop : Z.t }
+  | Not_niche of niche
 
 type 'case dispatch =
   | Switch of { tag : tag; cases : (Z.t * 'case) list }

@@ -7,19 +7,23 @@ let find_mode_keyword (state : State.state) (value : Syntax.expression) =
       Some (mode, operand, Places.classify_keyword_operand state.resolved state.tables operand)
   | _ -> None
 
+let find_capturing_lambda (state : State.state) declaration =
+  match state.lambdas with
+  | lambda :: _ when not (State.contains state ~outer:lambda.id ~inner:declaration) -> Some lambda
+  | _ -> None
+
 let find_immutable_name state (name : Syntax.name) =
   match State.find_target state name with
   | Some (Local id) -> (
-      let captured =
-        match state.lambdas with
-        | lambda :: _ -> not (State.contains state ~outer:lambda ~inner:id)
-        | [] -> false
-      in
-      match Hashtbl.find_opt state.locals id with
-      | _ when captured -> Some (Captured name.text)
-      | Some local ->
+      match (find_capturing_lambda state id, Hashtbl.find_opt state.locals id) with
+      | Some lambda, Some local when List.mem id lambda.State.modified ->
+          if Types.may_modify_captures (State.normalize state local.type_) then
+            Some (Read_only name.text)
+          else None
+      | Some _, _ -> Some (Captured name.text)
+      | None, Some local ->
           if local.binding = Var || local.mode = Mut then None else Some (Read_only name.text)
-      | None -> None)
+      | None, None -> None)
   | Some (Definition _ | Law_parameter _) -> Some (Read_only name.text)
   | _ -> None
 
@@ -28,10 +32,11 @@ let rec find_immutable state (env : State.env) (value : Syntax.expression) : imm
   | Name name -> find_immutable_name state name
   | Member (_, name) when Option.is_some (State.find_target state name) ->
       find_immutable_name state name
-  | Self_value ->
-      if state.lambdas <> [] then Some (Captured "self")
-      else if env.self_mode = Language.Mode.Mut then None
-      else Some (Read_only "self")
+  | Self_value -> (
+      match state.lambdas with
+      | lambda :: _ when List.mem state.definition.id lambda.State.modified -> None
+      | _ :: _ -> Some (Captured "self")
+      | [] -> if env.self_mode = Language.Mode.Mut then None else Some (Read_only "self"))
   | Member (base, _) | Bracket (base, _) | Parenthesized base -> find_immutable state env base
   | Mode (Mut, inner) when Option.is_some (Places.find_keyword_operation inner) ->
       find_immutable state env inner
@@ -186,16 +191,7 @@ let classify_argument state (value : Syntax.expression) =
           if Places.is_place state.State.resolved state.State.tables value then Place else Temporary
       )
 
-let is_known_not_plain state type_ =
-  State.decide_property state Interface.Properties.Plain type_ = Interface.Properties.Fails
-
-let find_lent_field_mode (state : State.state) (value : Syntax.expression) type_ :
-    Language.Mode.t option =
-  match (Hashtbl.find_opt state.yielded value.id, classify_argument state value) with
-  | Some Read, With_mode (Mut, _) -> Some Read
-  | Some Read, (Place | Lent _) when is_known_not_plain state type_ -> Some Read
-  | Some Mut, With_mode (Mut, _) -> Some Mut
-  | _ -> None
+let is_temporary state value = classify_argument state value = Temporary
 
 let check_mode state env (value : Syntax.expression) ~recipient (mode : Language.Mode.t) type_ =
   match (mode, classify_argument state value) with
@@ -207,6 +203,7 @@ let check_mode state env (value : Syntax.expression) ~recipient (mode : Language
   | Mut, Lent Mut -> mutate state env ~by:Passed_mut value
   | Mut, Lent (Read | Own) ->
       State.report state (Lent_read_only_argument { at = Written value.id; recipient })
+  | Mut, (Temporary | With_mode (Own, _)) when Types.is_view (State.normalize state type_) -> ()
   | Mut, (Temporary | With_mode (Own, _)) ->
       State.report state (Temporary_passed_mut { at = Written value.id; recipient })
   | Own, With_mode (Own, _) ->
@@ -218,8 +215,6 @@ let check_mode state env (value : Syntax.expression) ~recipient (mode : Language
               = Interface.Properties.Holds
             then State.report state (Redundant_own { at = Written value.id; type_ = final_type }))
   | Own, (Temporary | Lent _) -> ()
-  | Own, Place when Hashtbl.find_opt state.yielded value.id = Some Mut ->
-      note_place_without_keyword state env value ~needs:Mut
   | Own, Place -> note_place_without_keyword state env value ~needs:Own
   | Own, With_mode (Mut, _) -> State.report state (Mut_for_own { at = Written value.id; recipient })
   | (Mut | Own), With_mode (Read, _) | _, Keyword_on_temporary -> ()
@@ -227,11 +222,10 @@ let check_mode state env (value : Syntax.expression) ~recipient (mode : Language
 let find_view_of_borrowed_place (state : State.state) env (value : Syntax.expression) ~actual =
   if not (State.runs env) then None
   else
-    match (classify_argument state value, Hashtbl.find_opt state.yielded value.id) with
-    | (Place | Lent Read), (None | Some Read) -> (
-        match State.normalize state actual with
-        | viewed when Types.is_viewable viewed -> Some (Types.make_view viewed)
-        | _ -> None)
+    match classify_argument state value with
+    | Place | Lent Read ->
+        let viewed = State.normalize state actual in
+        if State.is_header state viewed then Some (Types.make_view viewed) else None
     | _ -> None
 
 let view_satisfies_goals (state : State.state) undecided view =

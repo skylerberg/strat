@@ -160,20 +160,14 @@ let classify_result context substitution (result : Types.result) =
       ( Convention.classify_result context.env
           (Monomorphic.ground context.monomorphic substitution ty),
         true )
-  | Lends (mode, ty) ->
+  | Lends ty ->
       let part = Monomorphic.ground context.monomorphic substitution ty in
       ( (if Memory_layout.has_zero_size context.env part then Convention.Nothing
-         else Convention.Returned (Pointer { target = Value part; writable = mode = Mut })),
+         else Convention.Returned (Pointer { target = Value part; writable = true })),
         true )
 
-let list_lending_parameters context substitution (result : Types.result) : Lowered.ty list =
-  match result with
-  | Lends (_, ty) ->
-      let part = Monomorphic.ground context.monomorphic substitution ty in
-      (if Memory_layout.has_zero_size context.env part then []
-       else [ Lowered.Pointer { target = Value part; writable = true } ])
-      @ [ Pointer { target = Lend; writable = true }; Raw (Pointer Opaque) ]
-  | Returns _ -> []
+let list_lending_parameters (result : Types.result) : Lowered.ty list =
+  match result with Lends _ -> [ Raw (Pointer Opaque) ] | Returns _ -> []
 
 let make_c_signature context substitution ~(parameters : (Language.Mode.t * Types.ty) list)
     ?(uses = Types.no_capabilities) (result : Types.result) : Lowered.signature * Convention.result
@@ -188,7 +182,7 @@ let make_c_signature context substitution ~(parameters : (Language.Mode.t * Type
   let evidence =
     List.map (fun _ -> Convention.evidence) (list_evidence context substitution uses)
   in
-  let lending = list_lending_parameters context substitution result in
+  let lending = list_lending_parameters result in
   (Convention.make_signature ~returns (written @ evidence @ lending) result_ty, result_ty)
 
 let list_interface_parameters (signature : Types.signature) =

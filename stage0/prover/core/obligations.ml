@@ -72,13 +72,13 @@ let make_deferred ?holds_when (symbolic_state : State.symbolic_state) location o
 
 let emit_deferred query obligation = Query.add_obligation query obligation
 
+let is_in_law_proof (symbolic_state : State.symbolic_state) =
+  Option.is_some symbolic_state.environment.proven_laws && not (Facts.is_home symbolic_state)
+
 let oblige_isolated ?cited ?(transform = Fun.id) (symbolic_state : State.symbolic_state) location
     obligation ~read =
-  let checks_in_law_proof =
-    Option.is_some symbolic_state.environment.proven_laws && not (Facts.is_home symbolic_state)
-  in
   if
-    (symbolic_state.makes_obligations || checks_in_law_proof)
+    (symbolic_state.makes_obligations || is_in_law_proof symbolic_state)
     && not (is_skipped_by_policy symbolic_state obligation)
   then begin
     let isolated_query = Query.create () in

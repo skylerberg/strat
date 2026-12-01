@@ -74,6 +74,14 @@ let show_scrutinee_view scrutinee =
   (if scrutinee.Ownership.is_part then [ Description.Text "part of " ] else [])
   @ code_of (show_root scrutinee.scrutinee)
 
+let describe_argument_access (access : Ownership.argument_access) call =
+  match access with
+  | Passed _ -> Description.Text " is passed `mut` to " :: Build.describe_call call
+  | Listed_by_lambda ->
+      Description.Text " is modified by a lambda passed to " :: Build.describe_call call
+  | Modifying_function ->
+      Description.Text " may modify its captures and is passed to " :: Build.describe_call call
+
 let describe : Ownership.t -> Nodes.description = function
   | Conflicting_loan loan -> make Conflicting_loan (Build.at loan.at) (describe_loan loan)
   | Mutated_while_lent loan -> make Mutated_while_viewed (Build.at loan.at) (describe_loan loan)
@@ -90,22 +98,21 @@ let describe : Ownership.t -> Nodes.description = function
             "This part is lent, so it cannot be moved: the loan ends when the statement ends. Copy \
              it instead.";
         ]
-  | Arguments_overlap { at = range; exclusive; also; call; is_yielded } ->
+  | Arguments_overlap { at = range; exclusive; access; also; call } ->
       make Conflicting_loan (Build.over range)
-        (if is_yielded then
-           code_of (show_place exclusive)
-           @ Description.Text " is lent `mut` to the yielded value, so "
-             :: code_of (show_place also)
-           @ [ Text " cannot be lent to it too." ]
-         else
-           code_of (show_place exclusive)
-           @ (Description.Text " is passed `mut` to " :: Build.describe_call call)
-           @ (Description.Text ", so the call cannot also use " :: code_of (show_place also))
-           @ [ Text "." ])
-  | View_argument_overlap { at = range; passed; call } ->
+        (code_of (show_place exclusive)
+        @ describe_argument_access access call
+        @ (Description.Text ", so the call cannot also use " :: code_of (show_place also))
+        @ [
+            Text
+              (match access with
+              | Modifying_function -> ". The callee could call both concurrently, a data race."
+              | Passed _ | Listed_by_lambda -> ".");
+          ])
+  | View_argument_overlap { at = range; passed; access; call } ->
       make Conflicting_loan (Build.over range)
         (code_of (show_place passed)
-        @ (Description.Text " is passed `mut` to " :: Build.describe_call call)
+        @ describe_argument_access access call
         @ [ Text ", so the call cannot also take a view of it." ])
   | Temporary_dropped_while_viewed { at = origin; holder } ->
       make Views_temporary (Build.at origin)
@@ -127,6 +134,16 @@ let describe : Ownership.t -> Nodes.description = function
               (Printf.sprintf
                  " is dropped at the end of its scope while %s may still store a view of it, which \
                   would dangle."
+                 (show_holder holder));
+          ])
+  | Captured_view_out_of_scope { at = origin; variable; holder } ->
+      make View_escapes (Build.at origin)
+        (code_of (show_root variable)
+        @ [
+            Text
+              (Printf.sprintf
+                 " goes out of scope while %s may still store a lambda that captures it. A lambda \
+                  captures a variable by view, so the lambda would dangle."
                  (show_holder holder));
           ])
   | Lent_part_bound { at = origin } ->
@@ -222,8 +239,8 @@ let describe : Ownership.t -> Nodes.description = function
             (Description.Text "Take the stored part of " :: shown_parameter)
             @ [
                 Text
-                  " as a view, such as a `view List` or a `view String`, so that each caller keeps \
-                   its argument borrowed.";
+                  " as a view parameter of its own, so that each caller keeps its argument \
+                   borrowed.";
               ]
       in
       make View_escapes (Build.at origin)
@@ -270,6 +287,37 @@ let describe : Ownership.t -> Nodes.description = function
               (show_schedule schedule))
          :: code_of (show_place place)
         @ [ Text ", and another branch uses it." ])
+  | Branch_call_race { at = origin; schedule; function_ } ->
+      make Data_race (Build.at origin)
+        (Description.Text
+           (Printf.sprintf "Data race: one branch of this `%s` block calls or passes "
+              (show_schedule schedule))
+         :: code_of (show_place function_)
+        @ [
+            Text
+              ", whose type says that it may modify its captures, and another branch uses it. Call \
+               it from one branch, or call it sequentially.";
+          ])
+  | Concurrent_modifying_calls { at = origin; schedule; function_; other } ->
+      make Data_race (Build.at origin)
+        (Description.Text
+           (Printf.sprintf "Data race: one branch of this `%s` block calls or passes "
+              (show_schedule schedule))
+         :: code_of (show_place function_)
+        @ (Description.Text ", and another calls or passes " :: code_of (show_place other))
+        @ [
+            Text
+              ". Both may modify their captures, and a caller may give them the same variables, so \
+               call them sequentially.";
+          ])
+  | Iteration_call_race { at = origin; schedule; function_ } ->
+      make Data_race (Build.at origin)
+        (Description.Text
+           (Printf.sprintf
+              "Data race: the iterations of a `%s for` run concurrently, and each calls or passes "
+              (show_schedule schedule))
+         :: code_of (show_place function_)
+        @ [ Text ", whose type says that it may modify its captures. Use a sequential `for`." ])
   | Iteration_data_race { at = origin; schedule } ->
       make Data_race (Build.at origin)
         [
@@ -304,16 +352,6 @@ let describe : Ownership.t -> Nodes.description = function
                 drop the value that it views, which would leave the task with a dangling view. Use \
                 a `for` loop, or pull owned values."
                (Types.show element));
-        ]
-  | Lent_mut_in_variant { at = range; variant } ->
-      make Lent_mut_in_variant (Build.over range)
-        [
-          Text
-            (Printf.sprintf
-               "This place is lent `mut` inside the variant `%s`. The caller could replace the \
-                variant, and the place would be left without a value. Lend the place itself, and \
-                give the caller another method that says whether the place is there."
-               variant);
         ]
   | Needs_lent_mut { at = origin; place } ->
       make Needs_lent_mut (Build.at origin)

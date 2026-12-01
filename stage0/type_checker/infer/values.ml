@@ -141,7 +141,7 @@ let rec check_string_literal state env ?expected (value : Syntax.expression)
                             in
                             let view = Types.make_view interpolated_type in
                             if
-                              Types.is_viewable interpolated_type
+                              State.is_header state interpolated_type
                               && Places.is_borrowed state.State.resolved state.State.tables
                                    interpolated
                               && Option.is_some
@@ -340,10 +340,52 @@ and check_map_literal state env ?expected (value : Syntax.expression) entries =
         map from_entries From_entries_from_entries;
       map
 
+and check_modified_capture (state : State.state) env (target : Syntax.expression) =
+  let at : Source.origin = Written target.id in
+  let refuse declaration name ~is_captured =
+    State.report state (Unmodifiable_capture { at; name; is_captured });
+    declaration
+  in
+  let accept_lent_capture declaration name type_ =
+    State.check_when_final state (fun () ->
+        match State.decide_property state Interface.Properties.View type_ with
+        | Fails -> ()
+        | Holds | Depends_on _ ->
+            State.report state
+              (Modified_view_capture { at; name; type_ = State.finalize_type state type_ }));
+    declaration
+  in
+  match target.kind with
+  | Name name -> (
+      match State.find_target state name with
+      | Some (Local id) -> (
+          let type_ =
+            match Hashtbl.find_opt state.locals id with
+            | Some local -> State.normalize state local.type_
+            | None -> State.raise_bug "a lambda lists a local that nothing declares"
+          in
+          match Modes.find_immutable_name state name with
+          | Some (Captured _) -> refuse (Some id) name.text ~is_captured:true
+          | _ when Types.may_modify_captures type_ -> Some id
+          | None -> accept_lent_capture (Some id) name.text type_
+          | Some _ -> refuse (Some id) name.text ~is_captured:false)
+      | _ -> refuse None name.text ~is_captured:false)
+  | Self_value -> (
+      let self = Some state.definition.id in
+      match (Modes.find_immutable state env target, env.self) with
+      | None, Some self_type -> accept_lent_capture self "self" self_type
+      | None, None -> self
+      | Some (Captured _), _ -> refuse self "self" ~is_captured:true
+      | Some _, _ -> refuse self "self" ~is_captured:false)
+  | _ -> State.raise_bug "a lambda lists a modified capture that is neither a name nor `self`"
+
 and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
-    (parameters : Syntax.lambda_parameter list) body =
+    (parameters : Syntax.lambda_parameter list) (modified_captures : Syntax.expression list) body =
+  let modified =
+    List.sort_uniq compare (List.filter_map (check_modified_capture state env) modified_captures)
+  in
   let locals_read_before = state.locals_read in
-  state.lambdas <- value.id :: state.lambdas;
+  state.lambdas <- { id = value.id; modified } :: state.lambdas;
   let annotations =
     List.map
       (fun (parameter : Syntax.lambda_parameter) ->
@@ -412,9 +454,17 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
             uses = Unify.make_fresh_capability_variable state.unifier;
             costs = [];
             modifies = [];
+            may_modify_captures = false;
           }
   in
   state.lambdas <- List.tl state.lambdas;
+  let is_passed_to_modifying_parameter =
+    match Option.map (Conversions.read_expected_head state) expected with
+    | Some expected_type -> Types.may_modify_captures expected_type
+    | None -> false
+  in
+  if modified <> [] && not is_passed_to_modifying_parameter then
+    State.report state (Misplaced_modifying_lambda { at = Written value.id });
   let rec list_newer acc list =
     if list == locals_read_before then acc
     else match list with [] -> acc | id :: rest -> list_newer (id :: acc) rest
@@ -424,7 +474,7 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
   let captures =
     List.fold_left
       (fun acc id -> if is_outer id && not (List.mem id acc) then acc @ [ id ] else acc)
-      [] read
+      [] (read @ modified)
   in
   State.elaborate state value.id
     (Lambda
@@ -438,6 +488,7 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
                  | Some local -> (id, Declared { origin = id; name = local.name })
                  | None -> State.raise_bug "a lambda captures a local that nothing declares")
              captures;
+         modified;
        });
   result
 
@@ -502,7 +553,7 @@ and join state env ~expected branches =
       let is_view (type_, _, _) = Types.is_view (Conversions.read_expected_head state type_) in
       let is_borrowed_place ((type_, _, (expression : Syntax.expression option)) as branch) =
         (not (is_view branch))
-        && Types.is_viewable (Conversions.read_expected_head state type_)
+        && State.is_header state (Conversions.read_expected_head state type_)
         &&
         match expression with
         | Some written -> Places.is_borrowed state.State.resolved state.State.tables written

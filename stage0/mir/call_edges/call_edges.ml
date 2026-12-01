@@ -290,7 +290,7 @@ let list_callee_modified_parts ~read_signature interface instance (callee : Mir.
       Option.bind (resolve_callee interface instance callee.target).callee list_parts_of
   | Capability_method { capability; name } ->
       list_parts_of (Path.Method { owner = capability; name })
-  | Intrinsic { operation = Buffer Storage_swap | Lend Storage_at; _ } when position = 0 ->
+  | Intrinsic { operation = Buffer Storage_swap; _ } when position = 0 ->
       Some [ { position; field_path = []; is_elements = true } ]
   | Intrinsic _ -> None
   | Indirect function_value -> (
@@ -574,7 +574,7 @@ let is_abort_site (lookups : lookups) instance (statement : Mir.statement) =
       | Some { target = Intrinsic { operation; _ }; _ } -> Intrinsic.may_abort operation
       | Some { target = Indirect called; _ } -> (
           match substitute_type lookups.interface instance (Mir.extract_operand_type called) with
-          | Function function_type -> not (Types.states_no_allocation function_type.costs)
+          | Function function_type -> not (Types.never_allocates function_type)
           | called_type ->
               Compiler_bug.raise_bug ~stage:"MIR" "a call through a value of type `%s`"
                 (Types.show called_type))
@@ -716,7 +716,7 @@ let list_signature_types (lookups : lookups) path =
   | Some (Function_interface signature | Test_interface signature | Theorem_interface signature) ->
       List.map snd (Option.to_list signature.receiver)
       @ List.map (fun (parameter : Types.parameter_info) -> parameter.type_) signature.parameters
-      @ [ (match signature.output with Returns type_ | Lends (_, type_) -> type_) ]
+      @ [ (match signature.output with Returns type_ | Lends type_ -> type_) ]
   | Some (Constant_interface _) ->
       [ Interface.Definition.read_constant_type lookups.interface path ]
   | Some (Type_interface _) -> list_field_types lookups.interface path

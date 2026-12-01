@@ -15,6 +15,7 @@ type t = {
   mutable fresh : int;
   fresh_order : int Tables.Symbol_table.t;
   mutable holes : (Names.key * Obligation.location) list;
+  runs : (Catalog.Codegen.evaluated * Obligation.run) Tables.Symbol_table.t;
   private_state : Private_state.t;
 }
 
@@ -36,6 +37,7 @@ let create () =
     fresh = 0;
     fresh_order = Tables.Symbol_table.create 64;
     holes = [];
+    runs = Tables.Symbol_table.create 4;
     private_state = Private_state.create ();
   }
 
@@ -209,23 +211,89 @@ let mentions_fresh_since query since =
     | Logic.Symbol name | Logic.Apply (name, _) -> is_fresh_after name
     | _ -> false)
 
+let rec state_value (declarations : Logic.declaration list) (term : Logic.term) (sort : Logic.sort)
+    (value : Obligation.value) : Logic.term list =
+  let raise_bug format = Compiler_bug.raise_bug ~stage:"Prover" format in
+  match (sort, value) with
+  | Bool, Boolean holds -> [ Logic.equal term (Boolean holds) ]
+  | Int, Integer number -> [ Logic.equal term (Integer number) ]
+  | Float (exponent, significand), Float number ->
+      [ Logic.equal term (Logic.make_float_literal (exponent, significand) number) ]
+  | Type_sort _, Elements _ -> []
+  | Type_sort ty, Constructed { variant; fields } -> (
+      match
+        List.find_map
+          (function
+            | Logic.Datatype (declared, constructors) when Types.equal declared ty ->
+                Some constructors
+            | Datatype _ | Constant _ | Function _ | Definition _ -> None)
+          declarations
+      with
+      | None | Some [ (Unit, []) ] -> []
+      | Some constructors -> (
+          match
+            List.find_opt
+              (fun ((constructor : Logic.symbol), _) ->
+                match constructor with
+                | Constructor { variant = declared; _ } -> declared = variant
+                | _ -> false)
+              constructors
+          with
+          | Some (constructor, selectors) ->
+              Logic.Is (constructor, term)
+              :: List.concat_map
+                   (fun ((selector : Logic.symbol), field_sort) ->
+                     match selector with
+                     | Field { field; _ } -> (
+                         match List.assoc_opt field fields with
+                         | Some field_value ->
+                             state_value declarations
+                               (Logic.Apply (selector, [ term ]))
+                               field_sort field_value
+                         | None -> raise_bug "an evaluation gave no value for the field %s" field)
+                     | _ -> raise_bug "a datatype's selector is not a field")
+                   selectors
+          | None -> raise_bug "an evaluation gave a variant that `%s` does not have" (Types.show ty)
+          ))
+  | (Int | Bool | Float _ | Type_sort _ | Function_sort _), _ ->
+      raise_bug "an evaluation gave a value of another sort"
+
 let make_obligation query ~find_signature ~list_axioms ~list_constructors ~condition location
     obligation goal : Obligation.t =
   let pruned =
     Logic.declare_derived ~find_signature ~list_constructors
       (Logic.prune ~find_signature ~list_axioms
+         ~is_written:(Tables.Term_table.mem query.written_quantifiers)
          {
            declarations = List.rev query.declarations;
            facts = Fact_list.list_oldest_first query.facts;
            goal = Logic.( ==> ) condition goal;
          })
   in
+  let runs =
+    List.filter_map
+      (function
+        | Logic.Constant (symbol, sort) ->
+            Option.map
+              (fun (evaluated, run) -> (symbol, sort, evaluated, run))
+              (Tables.Symbol_table.find_opt query.runs symbol)
+        | Function _ | Definition _ | Datatype _ -> None)
+      pruned.declarations
+  in
+  let run_facts =
+    List.concat_map
+      (fun (symbol, sort, _, (run : Obligation.run)) ->
+        match run with
+        | Evaluated value -> state_value pruned.declarations (Logic.Symbol symbol) sort value
+        | Unfinished _ | Failed _ -> [])
+      runs
+  in
   {
     obligation;
     instance = { builtins = []; condition = [] };
     location;
     cited = None;
-    query = pruned;
+    query = { pruned with facts = pruned.facts @ run_facts };
     has_untriggered_written_fact =
       Logic.has_untriggered_fact pruned
         ~is_counted:(Tables.Term_table.mem query.written_quantifiers);
@@ -240,7 +308,20 @@ let make_obligation query ~find_signature ~list_axioms ~list_constructors ~condi
       (match goal with
       | Logic.Boolean false -> None
       | _ -> Some (Logic.( ==> ) condition (Logic.not_ goal)));
+    has_run_result = run_facts <> [];
+    failed_runs =
+      List.filter_map
+        (fun (_, _, (evaluated : Catalog.Codegen.evaluated), (run : Obligation.run)) ->
+          match (run, evaluated) with
+          | (Unfinished stop | Failed stop), Constant path ->
+              Some (Catalog.Prover.Constant_run { path; stop })
+          | (Unfinished stop | Failed stop), Assertion _ -> Some (Assertion_run stop)
+          | Evaluated _, _ -> None)
+        runs;
   }
+
+let note_run query symbol evaluated run =
+  Tables.Symbol_table.replace query.runs symbol (evaluated, run)
 
 let add_obligation query obligation = query.obligations <- obligation :: query.obligations
 let note_withheld query symbol callee = Tables.Symbol_table.replace query.withheld symbol callee

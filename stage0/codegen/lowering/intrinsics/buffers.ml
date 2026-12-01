@@ -122,6 +122,15 @@ let lower (context : Context.t) (buffer : Intrinsic.buffer) =
         (fun () -> resize_buffer (Lowered.make_local_place result) (read_operand 0));
       set (Use (Move (Lowered.make_local_place result)))
   | Storage_length -> set (Use (Context.copy_length (read_place 0)))
+  | Storage_at ->
+      let sequence = read_place 0 in
+      Context.check_index context (read_operand 1) (Context.copy_length sequence);
+      let element = Storage.index_element sequence (read_operand 1) in
+      set
+        (Use
+           (if Context.is_view_pointer_destination context then
+              Address { place = element; writable = false }
+            else Copy element))
   | Storage_capacity -> set (Use (Copy (Storage.project_capacity (read_place 0))))
   | Storage_set_capacity ->
       let storage = read_place 0 in
@@ -273,20 +282,10 @@ let lower (context : Context.t) (buffer : Intrinsic.buffer) =
         "range out of bounds";
       let count = emit_uint64 (Binary (Subtract, read_operand 2, read_operand 1)) in
       let first_element : Lowered.operand =
-        if Memory_layout.has_zero_size env (read_element_type ()) then Constant Storage.empty_buffer
-        else Address { place = Storage.index_element storage (read_operand 1); writable = false }
+        Address { place = Storage.index_element storage (read_operand 1); writable = false }
       in
       set
         (Storage.build_borrowed
            (Storage.make_storage_type (read_element_type ()))
            ~buffer:first_element ~length:count)
   | Storage_model | Array_model -> Context.raise_bug "a model, which exists only in specifications"
-
-let lower_lend (context : Context.t) (lend : Intrinsic.lend) : Lowered.place =
-  let read_place = Context.read_place context in
-  let read_operand = Context.read_operand context in
-  match lend with
-  | Storage_at ->
-      let sequence = read_place 0 in
-      Context.check_index context (read_operand 1) (Context.copy_length sequence);
-      Storage.index_element sequence (read_operand 1)

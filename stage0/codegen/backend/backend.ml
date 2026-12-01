@@ -12,6 +12,7 @@ type 'value ran = 'value Lowering.ran =
 
 type progress =
   | Compiling of { compiled : int; total : int }
+  | Evaluating of { evaluations : int }
   | Running of { tests : int }
   | Started of { test : int }
   | Ended of { test : int; record : Test_report.record }
@@ -233,7 +234,7 @@ let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
   let lock = Mutex.create () in
   let base_env = make_env backend in
   let make_worker_env () =
-    Memory_layout.create backend.lookups.system ~compute_shape:(fun ty ->
+    Memory_layout.create backend.lookups.system ~compute_shape:(fun _ ty ->
         Mutex.protect lock (fun () -> Memory_layout.compute_shape base_env ty))
   in
   let sources =
@@ -339,6 +340,7 @@ and run_evaluators backend evaluators =
       build_test_program backend ~cpu_time_limit_ms
         ~time_limit_ms:(wall_clock_factor * cpu_time_limit_ms)
         ~roots:(Array.to_list runnable) ~output:program;
+      backend.report_progress (Evaluating { evaluations = Array.length runnable });
       run_test_program program ~count:(Array.length runnable) (fun number record ->
           record_run backend runnable.(number) (make_run record))
     end

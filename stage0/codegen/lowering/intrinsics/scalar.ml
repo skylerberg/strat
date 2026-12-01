@@ -145,7 +145,8 @@ let lower (context : Context.t) (scalar : Intrinsic.scalar) =
             Emit_c.Ir_builder.finish builder (Goto after))
           cases;
         Emit_c.Ir_builder.start builder after
-    | Scalar _ | Record _ | Array _ -> Context.raise_bug "the discriminant of a type that is no sum"
+    | Scalar _ | Record _ | Array _ | View_pointer _ ->
+        Context.raise_bug "the discriminant of a type that is no sum"
   in
   match scalar with
   | Add -> lower_checked_arithmetic Add ~without_overflow:Add_without_overflow Add_overflow

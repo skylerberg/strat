@@ -1,6 +1,7 @@
 let raise_bug format = Compiler_bug.raise_bug ~stage:"Infer" format
 
 type counters = { mutable next_node_id : int; mutable next_synthetic_local : int }
+type counts = { node_count : int; synthetic_local_count : int }
 
 type t = {
   lookups : Lookups.t;
@@ -38,6 +39,24 @@ let make_statement form ~origin kind : Core.statement = { id = allocate_node_id 
 
 let make_local_use form ~origin type_ local =
   make_synthetic_expression form ~origin type_ (Use (Local { local; type_; origin }))
+
+let order_by_first_read (body : Core.block) (captures : Core.capture list) =
+  let read = ref [] in
+  Core_walk.walk_block
+    {
+      Core_walk.ignore_all with
+      place =
+        (fun (place : Core.place) ->
+          match place with
+          | Local { local; _ } when not (List.mem local !read) -> read := local :: !read
+          | _ -> ());
+    }
+    body;
+  let reads = List.rev !read in
+  let position (capture : Core.capture) =
+    Option.value (List.find_index (( = ) capture.local) reads) ~default:(List.length reads)
+  in
+  List.stable_sort (fun first second -> Int.compare (position first) (position second)) captures
 
 let make_binding_match ~origin scrutinee pattern body : Core.kind =
   Match
@@ -88,6 +107,9 @@ let find_evidence form type_ trait =
 let make_callee form (target : Core.operand Core.target) =
   Callee_uses.make_callee form.signatures form.lookups.interface ~list_bounds:(list_bounds form)
     target
+
+let find_part_call_type form (mode : Language.Mode.t) part_type =
+  match mode with Read | Own -> normalize form (Types.make_view part_type) | Mut -> part_type
 
 let make_call form ~callee ~arguments ~lends =
   Callee_uses.make_call form.signatures form.lookups.interface ~list_bounds:(list_bounds form)
@@ -527,8 +549,7 @@ let is_executable form (condition : Core.expression) =
     condition;
   !executable
 
-let rec lend_statements form (mode : Language.Mode.t) (value : Core.expression) :
-    Core.statement list =
+let rec lend_statements form (value : Core.expression) : Core.statement list =
   let make_statements kind = [ make_statement form ~origin:(rewrite_origin value.origin) kind ] in
   let make_branching kind =
     let type_ = if value.type_ = Types.Never then Types.Never else Types.unit in
@@ -537,30 +558,23 @@ let rec lend_statements form (mode : Language.Mode.t) (value : Core.expression) 
   match value.kind with
   | If { condition; then_; else_ = Some else_ } ->
       make_branching
-        (If
-           {
-             condition;
-             then_ = lend_block form mode then_;
-             else_ = Some (lend_block form mode else_);
-           })
+        (If { condition; then_ = lend_block form then_; else_ = Some (lend_block form else_) })
   | Match { scrutinees; arms } ->
       make_branching
         (Match
            {
              scrutinees;
              arms =
-               List.map
-                 (fun (arm : Core.arm) -> { arm with body = lend_block form mode arm.body })
-                 arms;
+               List.map (fun (arm : Core.arm) -> { arm with body = lend_block form arm.body }) arms;
            })
-  | Block body -> make_branching (Block (lend_block form mode body))
+  | Block body -> make_branching (Block (lend_block form body))
   | _ when value.type_ = Types.Never -> make_statements (Evaluate value)
-  | _ -> make_statements (Yield { mode; part = Operands.build mode value })
+  | _ -> make_statements (Yield (Operands.build Mut value))
 
-and lend_block form mode (body : Core.block) : Core.block =
+and lend_block form (body : Core.block) : Core.block =
   match body.value with
   | None -> body
-  | Some value -> { statements = body.statements @ lend_statements form mode value; value = None }
+  | Some value -> { statements = body.statements @ lend_statements form value; value = None }
 
 let rec is_fixed_place : Core.place -> bool = function
   | Local _ | Constant _ -> true
@@ -610,7 +624,10 @@ let apply_conversion form (id : Syntax.id) (inner : Core.expression) (conversion
   | Function_widening -> if Types.equal inner.type_ expected then inner else convert Widen
   | To_integer -> convert To_integer
   | From_integer -> convert From_integer
-  | To_view -> convert To_view
+  | To_view -> (
+      match inner.kind with
+      | Use (Lent ({ kind = Call { lends = Some (Read | Own); _ }; _ } as call)) -> call
+      | _ -> convert To_view)
   | Array_as_list -> (
       let base : Core.place = match inner.kind with Use place -> place | _ -> Temporary inner in
       match Types.find_list_of_array inner.type_ with
@@ -806,13 +823,13 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
   | Echo inner -> Echo (build_expression form env inner)
   | Return inner -> (
       match (inner, env.output) with
-      | Some inner, Some (Lends (mode, _)) ->
+      | Some inner, Some (Lends _) ->
           let origin = make_rewrite_origin value.id in
           let returned = make_synthetic_expression form ~origin Types.Never (Return None) in
           Block
             {
               statements =
-                lend_statements form mode (build_expression form env inner)
+                lend_statements form (build_expression form env inner)
                 @ [ make_statement form ~origin (Evaluate returned) ];
               value = None;
             }
@@ -837,9 +854,11 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
           build_converted_map_literal form value ~key ~value_type call (build_entries ())
       | None -> Map_literal { entries = build_entries () }
       | Some _ -> raise_unexpected ())
-  | Lambda { parameters; body } ->
-      let captures =
-        match elaboration with Some (Lambda { captures }) -> captures | _ -> raise_unexpected ()
+  | Lambda { parameters; body; _ } ->
+      let captures, modified =
+        match elaboration with
+        | Some (Lambda { captures; modified }) -> (captures, modified)
+        | _ -> raise_unexpected ()
       in
       let parameters =
         List.map
@@ -851,20 +870,26 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
         | Types.Function function_type -> function_type.output
         | type_ -> raise_bug "a lambda of type `%s`" (Types.show type_)
       in
-      Lambda
-        {
-          parameters;
-          captures =
-            List.filter_map
-              (fun (id, (local : Core.local)) : Core.capture option ->
-                match local with
-                | Self -> Some { local = Self; type_ = read_self_type env }
-                | _ when was_hole form (fun tables -> tables.local_types) id -> None
-                | _ -> Some { local; type_ = read_local_type form id })
-              captures;
-          body = build_block form { env with output = Some (Returns result) } body;
-          result;
-        }
+      let body = build_block form { env with output = Some (Returns result) } body in
+      let captures =
+        List.filter_map
+          (fun (id, (local : Core.local)) : Core.capture option ->
+            match local with
+            | Self ->
+                Some
+                  { local = Self; type_ = read_self_type env; is_modified = List.mem id modified }
+            | _ when was_hole form (fun tables -> tables.local_types) id -> None
+            | _ ->
+                let type_ = read_local_type form id in
+                Some
+                  {
+                    local;
+                    type_;
+                    is_modified = List.mem id modified && not (Types.may_modify_captures type_);
+                  })
+          captures
+      in
+      Lambda { parameters; captures = order_by_first_read body captures; body; result }
   | If { condition = test; then_; else_ } ->
       let condition = build_expression form env test in
       let then_ = build_block form env then_ in
@@ -1109,18 +1134,28 @@ and build_call_kind ?function_value form env (value : Syntax.expression) (record
           recorded.arguments
       in
       let origin = make_rewrite_origin value.id in
+      let make = make_synthetic_expression form ~origin in
+      let build_default (field : Types.field) : Core.operand =
+        let default =
+          Operands.make_field_default form.lookups.interface ~origin ~type_ ~type_arguments ~variant
+            field
+        in
+        let view = normalize form (Types.make_view field.field_type) in
+        if Types.is_view recorded.callee_result && Types.is_view view then
+          Value
+            (make view
+               (Convert
+                  {
+                    conversion = To_view;
+                    value = make (Core_walk.compute_place_type default) (Use default);
+                  }))
+        else Operands.build_default ~make Own default
+      in
       let defaulted =
         List.filter_map
           (fun (field : Types.field) ->
             if List.mem_assoc field.field_name written then None
-            else
-              Some
-                ( field.field_name,
-                  Operands.build_default
-                    ~make:(make_synthetic_expression form ~origin)
-                    Own
-                    (Operands.make_field_default form.lookups.interface ~origin ~type_
-                       ~type_arguments ~variant field) ))
+            else Some (field.field_name, build_default field))
           declared
       in
       Construct { variant; fields = written @ defaulted }
@@ -1130,12 +1165,13 @@ and build_call_kind ?function_value form env (value : Syntax.expression) (record
         Core.Call (build_call form env ~construct:value.id ~lends ?function_value recorded)
       in
       match lends with
-      | Some _ ->
+      | Some mode ->
           Use
             (Lent
                (make_synthetic_expression form
                   ~origin:(compute_expression_origin value call)
-                  recorded.callee_result call))
+                  (find_part_call_type form mode recorded.callee_result)
+                  call))
       | None -> call)
 
 and build_operator form env (value : Syntax.expression) operation
@@ -1365,7 +1401,13 @@ and build_collection_literal form (value : Syntax.expression) (elements : Core.e
     Core.kind =
   match read_type form value with
   | Types.Named { path; arguments = [ Types.Type element ] } when Well_known.is List path ->
-      build_list_literal form ~origin:(make_rewrite_origin value.id) element elements
+      let is_viewed =
+        List.exists
+          (fun (conversion, _) -> conversion = Tables.To_view)
+          form.tables.conversions.(value.id)
+      in
+      if elements = [] && is_viewed then Literal (Elements [])
+      else build_list_literal form ~origin:(make_rewrite_origin value.id) element elements
   | Types.Named { path; _ } when Well_known.find_builtin_type path = Some Array ->
       Collection_literal { elements; construction = Array }
   | Types.Named { path; _ } when Well_known.is Sequence path || Well_known.is Finite_set path ->
@@ -1519,9 +1561,10 @@ and build_elements form ~origin (collection : Core.place) ~(count : Tables.call)
                       (Types.show sequence));
               origin;
             }
-      | Lent_by_call element ->
+      | From_call element ->
           Lent
-            (make_synthetic_expression form ~origin element.callee_result
+            (make_synthetic_expression form ~origin
+               (find_part_call_type form lends element.callee_result)
                (Call
                   (make_call form
                      ~callee:(convert_callee form element.callee)
@@ -1643,11 +1686,12 @@ and build_for_loop form env (written : Syntax.statement) (iterable : Syntax.expr
                   { statements = [ statement ]; value = None })))
   | _ -> raise_bug "the checker recorded no iteration for a `for` loop"
 
-and build_cost form env ~origin ({ amortized; resource = written; bound } : Syntax.cost) : Core.cost
-    =
+and build_cost form env ~origin ({ amortized; expected; resource = written; bound } : Syntax.cost) :
+    Core.cost =
   {
     origin;
     amortized;
+    expected;
     resource = convert_resource form written;
     bound =
       (match bound with
@@ -1847,7 +1891,7 @@ and build_pattern_fields form (fields : (string * Syntax.pattern) list) =
 
 and build_scrutinee_pattern form written = copy_plain_bindings form (build_pattern form written)
 
-let build_contract form env (clauses : Syntax.clause list) : Core.contract =
+let build_contract_clauses form env (clauses : Syntax.clause list) : Core.contract =
   let collect_each choose =
     List.concat_map
       (fun (clause : Syntax.clause) ->
@@ -1975,18 +2019,19 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
       | Parameter_error -> None)
     written
 
-let build_function form ~holds_body (written : Syntax.signature) (body_block : Syntax.block option)
-    (signature : Types.signature) : Core.definition =
-  let env = { output = Some signature.output; self = Option.map snd signature.receiver } in
+let make_function_env (signature : Types.signature) =
+  { output = Some signature.output; self = Option.map snd signature.receiver }
+
+let build_function_contract form (written : Syntax.signature) (signature : Types.signature) :
+    Core.definition =
+  let env = make_function_env signature in
   let parameters = build_parameters form env written.parameters signature in
-  let contract = build_contract form env written.clauses in
-  let body = if holds_body then Option.map (build_block form env) body_block else None in
-  let body =
-    match signature.output with
-    | Lends (mode, _) -> Option.map (lend_block form mode) body
-    | Returns _ -> body
-  in
-  Function { parameters; contract; body }
+  let contract = build_contract_clauses form env written.clauses in
+  Function { parameters; contract; body = None }
+
+let build_function_body form (written : Syntax.block) (signature : Types.signature) =
+  let body = build_block form (make_function_env signature) written in
+  match signature.output with Lends _ -> lend_block form body | Returns _ -> body
 
 let build_type form ~self (type_body : Syntax.type_body) (clauses : Syntax.type_clause list) :
     Core.definition =
@@ -2072,78 +2117,57 @@ let build_trait form ~self ~is_broken (members : Syntax.trait_member Syntax.node
             | _ -> [])
           members))
 
-let build_law_proof form ~holds_body (written : Syntax.block) : Core.definition =
-  let parameters =
-    List.mapi
-      (fun index (name, type_) : Core.parameter ->
-        {
-          local = Trait_parameter { index; name };
-          mode = Read;
-          type_;
-          default = None;
-          callback_contract = None;
-        })
-      form.law_parameters
-  in
+let build_law_proof_contract form : Core.definition =
   Law_proof
     {
-      parameters;
-      body =
-        (if holds_body then
-           Some (build_block form { output = Some (Returns Types.unit); self = None } written)
-         else None);
+      parameters =
+        List.mapi
+          (fun index (name, type_) : Core.parameter ->
+            {
+              local = Trait_parameter { index; name };
+              mode = Read;
+              type_;
+              default = None;
+              callback_contract = None;
+            })
+          form.law_parameters;
+      body = None;
     }
 
-let build_definition form ~(key : Names.key) ~(definition : Syntax.definition)
-    ~(elaborated : Interface.Environment.elaborated_interface) ~checks_body ~has_syntax_error :
-    Core.definition =
-  let is_broken (part : Names.Parts.part) =
-    has_syntax_error part || (part = Body && not checks_body)
-  in
-  let holds_body = checks_body in
-  let read_effective_signature () =
-    match Signatures.read form.signatures form.lookups.interface key.path with
-    | Some signature -> signature
-    | None -> raise_bug "a function with an interface has no signature"
-  in
-  if is_broken Header then Empty
-  else
-    match (definition.kind, elaborated.interface) with
-    | Function { signature; body = written }, Function_interface _ ->
-        build_function form ~holds_body signature (Some written) (read_effective_signature ())
-    | Method_declaration signature, Function_interface _ ->
-        build_function form ~holds_body signature None (read_effective_signature ())
-    | Type_definition { body = type_body; clauses; _ }, Type_interface interface ->
-        build_type form
-          ~self:
-            (Types.Named
-               { path = key.path; arguments = Types.list_generic_arguments interface.type_generics })
-          type_body clauses
-    | Trait { members; _ }, Trait_interface _ ->
-        build_trait form
-          ~self:(Types.Parameter (Types.make_self_parameter key.path))
-          ~is_broken members
-    | Constant { value; _ }, Constant_interface _ ->
-        Constant
-          (if holds_body then Some (build_expression form { output = None; self = None } value)
-           else None)
-    | Test { body = written; _ }, _ ->
-        Test
-          (if holds_body then
-             Some (build_block form { output = Some (Returns Types.unit); self = None } written)
-           else None)
-    | Theorem { parameters; clauses; body = written; _ }, Theorem_interface signature ->
-        let env = { output = Some (Returns Types.unit); self = None } in
-        let parameters = build_parameters form env parameters signature in
-        let contract = build_contract form env clauses in
-        Function
-          {
-            parameters;
-            contract;
-            body = (if holds_body then Some (build_block form env written) else None);
-          }
-    | Law_proof { body = written; _ }, _ -> build_law_proof form ~holds_body written
-    | _ -> Empty
+let unit_output_env = { output = Some (Returns Types.unit); self = None }
+
+let read_effective_signature form (key : Names.key) =
+  match Signatures.read form.signatures form.lookups.interface key.path with
+  | Some signature -> signature
+  | None -> raise_bug "a function with an interface has no signature"
+
+let build_contract_definition form ~(key : Names.key) ~(definition : Syntax.definition)
+    ~(elaborated : Interface.Environment.elaborated_interface) ~has_syntax_error : Core.definition =
+  match (definition.kind, elaborated.interface) with
+  | (Function { signature; _ } | Method_declaration signature), Function_interface _ ->
+      build_function_contract form signature (read_effective_signature form key)
+  | Type_definition { body = type_body; clauses; _ }, Type_interface interface ->
+      build_type form
+        ~self:
+          (Types.Named
+             { path = key.path; arguments = Types.list_generic_arguments interface.type_generics })
+        type_body clauses
+  | Trait { members; _ }, Trait_interface _ ->
+      build_trait form
+        ~self:(Types.Parameter (Types.make_self_parameter key.path))
+        ~is_broken:has_syntax_error members
+  | Constant { value; _ }, Constant_interface _ ->
+      Constant (Some (build_expression form { output = None; self = None } value))
+  | Test _, _ -> Test None
+  | Theorem { parameters; clauses; _ }, Theorem_interface signature ->
+      Function
+        {
+          parameters = build_parameters form unit_output_env parameters signature;
+          contract = build_contract_clauses form unit_output_env clauses;
+          body = None;
+        }
+  | Law_proof _, _ -> build_law_proof_contract form
+  | _ -> Empty
 
 let rec replace_holes type_ =
   Types.map ~map_capabilities:replace_capability_holes
@@ -2153,34 +2177,65 @@ let rec replace_holes type_ =
 and replace_capability_holes capabilities =
   Types.map_capability_types replace_holes (Types.map_trait replace_holes) capabilities
 
-let build lookups ~signatures ~resolved ~tables ~context ~package ~key ~definition ~elaborated
-    ~law_parameters ~checks_body ~has_syntax_error : Core.t =
+let create lookups ~signatures ~resolved ~tables ~context ~package ~law_parameters
+    ~(counts : counts) =
   let tables_with_holes =
     if Tables.exists_type (function Types.Hole -> true | _ -> false) tables then Some tables
     else None
   in
-  let form =
-    {
-      lookups;
-      signatures;
-      resolved;
-      tables =
-        (match tables_with_holes with
-        | Some _ ->
-            Tables.map ~map_type:replace_holes
-              ~map_argument:(Types.map_argument replace_holes)
-              ~map_capabilities:replace_capability_holes tables
-        | None -> tables);
-      tables_with_holes;
-      context;
-      law_parameters;
-      package;
-      counters = { next_node_id = 0; next_synthetic_local = 0 };
-    }
-  in
   {
-    definition = build_definition form ~key ~definition ~elaborated ~checks_body ~has_syntax_error;
-    origin = Written definition.id;
+    lookups;
+    signatures;
+    resolved;
+    tables =
+      (match tables_with_holes with
+      | Some _ ->
+          Tables.map ~map_type:replace_holes
+            ~map_argument:(Types.map_argument replace_holes)
+            ~map_capabilities:replace_capability_holes tables
+      | None -> tables);
+    tables_with_holes;
+    context;
+    law_parameters;
+    package;
+    counters =
+      { next_node_id = counts.node_count; next_synthetic_local = counts.synthetic_local_count };
+  }
+
+let count_allocated form =
+  {
+    node_count = form.counters.next_node_id;
+    synthetic_local_count = form.counters.next_synthetic_local;
+  }
+
+let build_contract lookups ~signatures ~resolved ~tables ~context ~package ~key ~definition
+    ~elaborated ~law_parameters ~has_syntax_error : Core.t * counts =
+  let form =
+    create lookups ~signatures ~resolved ~tables ~context ~package ~law_parameters
+      ~counts:{ node_count = 0; synthetic_local_count = 0 }
+  in
+  let contract = build_contract_definition form ~key ~definition ~elaborated ~has_syntax_error in
+  ({ definition = contract; origin = Written definition.id }, count_allocated form)
+
+let build_body lookups ~signatures ~resolved ~tables ~context ~package ~law_parameters ~counts
+    ~signature written =
+  let form =
+    create lookups ~signatures ~resolved ~tables ~context ~package ~law_parameters ~counts
+  in
+  match signature with
+  | Some signature -> build_function_body form written signature
+  | None -> build_block form unit_output_env written
+
+let attach_body (contract : Core.t) (body : Core.block) : Core.t =
+  {
+    contract with
+    definition =
+      (match contract.definition with
+      | Function function_ -> Function { function_ with body = Some body }
+      | Test _ -> Test (Some body)
+      | Law_proof proof -> Law_proof { proof with body = Some body }
+      | Type _ | Trait _ | Constant _ | Empty ->
+          raise_bug "a body is attached to a definition that takes none");
   }
 
 module For_testing = struct

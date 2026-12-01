@@ -25,11 +25,13 @@ val lower_implementation_evidence :
 
 val lookup_evidence : Lowering.state -> Path.t -> Lowered.operand
 
+type capture = { place : Lowered.place; type_ : Ground.ty; is_writable : bool }
+
 val lower_nested_function :
   Lowering.state ->
   function_type:Ground.function_type ->
   output:Types.result option ->
-  captures:(Lowered.place * Ground.ty) list ->
+  captures:capture list ->
   body:
     (Lowering.state ->
     captures:Lowered.place list ->
@@ -74,10 +76,10 @@ type literal = Integer_value of Z.t | Float_value of float
 val lower_literal : Lowering.state -> Ground.ty -> literal -> Lowered.operand
 
 val make_static_literal :
-  Monomorphic.context -> Ground.ty -> Language.Literal.t -> Lowered.static_value
+  Memory_layout.env -> Ground.ty -> Language.Literal.t -> Lowered.static_value
 
 val lower_literal_place : Lowering.state -> Ground.ty -> Language.Literal.t -> Lowered.place
-val read_list_parts : Monomorphic.context -> Ground.ty -> string * Ground.ty * Ground.ty
+val read_list_parts : Memory_layout.env -> Ground.ty -> string * Ground.ty * Ground.ty
 
 val lower_borrowed_sequence :
   Lowering.state -> Ground.ty -> buffer:Lowered.operand -> length:Lowered.operand -> Lowered.place

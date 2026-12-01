@@ -78,7 +78,7 @@ and show_type_argument = function
   | Count_name name -> name.text
   | Constraint (name, type_) -> name.text ^ " = " ^ show_type_expression type_
 
-and show_function_type { inputs; output; clauses } =
+and show_function_type { inputs; output; clauses; may_modify_captures } =
   make_form "fn"
     ([
        make_form ""
@@ -90,7 +90,8 @@ and show_function_type { inputs; output; clauses } =
             inputs);
      ]
     @ [ show_optional (fun output -> "-> " ^ show_type_expression output) output ]
-    @ list show_clause clauses)
+    @ list show_clause clauses
+    @ if may_modify_captures then [ make_form "modifies" [ "captures" ] ] else [])
 
 and show_moded written type_ =
   (match written with Some written -> show_mode written ^ " " | None -> "")
@@ -149,7 +150,7 @@ and show_clause (clause : Syntax.clause) =
     | Clause_error -> "error")
     clause.condition
 
-and show_cost { amortized; resource; bound } =
+and show_cost { amortized; expected; resource; bound } =
   let resource =
     match resource with
     | Metric metric -> Language.Metric.show metric
@@ -164,7 +165,13 @@ and show_cost { amortized; resource; bound } =
     | At_most value -> make_form "<=" [ show_expression value ]
     | Exactly value -> make_form "==" [ show_expression value ]
   in
-  make_form "cost" [ (if amortized then "amortized" else ""); resource; bound ]
+  make_form "cost"
+    [
+      (if amortized then "amortized" else "");
+      (if expected then "expected" else "");
+      resource;
+      bound;
+    ]
 
 and show_string_literal (literal : Syntax.string_literal) =
   show_optional show_path literal.tag
@@ -228,8 +235,15 @@ and show_expression (value : Syntax.expression) =
         (list
            (fun (key, value) -> make_form "" [ show_expression key; show_expression value ])
            entries)
-  | Lambda { parameters; body } ->
+  | Lambda { parameters; modified_captures = []; body } ->
       make_form "fn" [ make_form "" (list show_lambda_parameter parameters); show_block body ]
+  | Lambda { parameters; modified_captures; body } ->
+      make_form "fn"
+        [
+          make_form "" (list show_lambda_parameter parameters);
+          make_form "modifies" (list show_expression modified_captures);
+          show_block body;
+        ]
   | If { condition; then_; else_ } ->
       let else_ =
         match else_ with
@@ -399,7 +413,7 @@ let show_signature (signature : Syntax.signature) =
     make_form "" (list show_parameter signature.parameters);
     (match signature.result with
     | Some (Returns type_) -> "-> " ^ show_type_expression type_
-    | Some (Lends (written, type_)) -> "lends " ^ show_moded written type_
+    | Some (Lends type_) -> "lends mut " ^ show_type_expression type_
     | None -> "");
   ]
   @ list show_clause signature.clauses

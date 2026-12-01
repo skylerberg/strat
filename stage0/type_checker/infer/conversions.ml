@@ -22,10 +22,10 @@ let holds_view_for_owner (state : State.state) ~view ~owner =
     | Some viewed -> State.unify ~modulo_views:true state viewed owner
     | None -> false
   in
-  if is_copyable && is_view_of_owner then false
-  else
-    let found = State.zonk state view and wanted = State.zonk state owner in
-    (not (Types.equal found wanted)) && Types.equal (Types.erase_views found) wanted
+  (is_copyable && is_view_of_owner)
+  ||
+  let view_type = State.zonk state view and owner_type = State.zonk state owner in
+  (not (Types.equal view_type owner_type)) && Types.equal (Types.erase_views view_type) owner_type
 
 let convert_scalar_or_function (state : State.state) (env : State.env)
     ?(expression : Syntax.expression option) at ~is_argument ~is_read ~refuse ~actual ~expected
@@ -55,6 +55,7 @@ let convert_scalar_or_function (state : State.state) (env : State.env)
         Types.costs_imply ~provided:actual_function.costs ~required:wanted_function.costs
         && Types.modifies_imply ~provided:actual_function.modifies
              ~required:wanted_function.modifies
+        && ((not actual_function.may_modify_captures) || wanted_function.may_modify_captures)
       in
       if
         Unify.unify state.unifier wanted
@@ -64,6 +65,7 @@ let convert_scalar_or_function (state : State.state) (env : State.env)
                uses = wanted_function.uses;
                costs = wanted_function.costs;
                modifies = wanted_function.modifies;
+               may_modify_captures = wanted_function.may_modify_captures;
              })
         && (unlisted = Types.no_capabilities || unknown)
         && proven
@@ -84,7 +86,12 @@ let convert_scalar_or_function (state : State.state) (env : State.env)
         Some (Tables.Function_widening, expected)
       end
       else refuse ()
-  | _ -> if State.unify ~modulo_views:is_read state wanted actual_type then None else refuse ()
+  | _ ->
+      if
+        State.unify ~modulo_views:is_read ~ignores_views:(State.is_formula env) state wanted
+          actual_type
+      then None
+      else refuse ()
 
 let convert (state : State.state) (env : State.env) ?argument
     ?(expression : Syntax.expression option) at ~actual ~expected =
@@ -121,7 +128,17 @@ let convert (state : State.state) (env : State.env) ?argument
     | Some list when Types.is_well_known List (read_expected_head state wanted_list) -> Some list
     | _ -> None
   in
+  let is_wrapper_view () =
+    is_known actual_type
+    && (not (Types.is_view actual_type))
+    && Unify.list_unknowns state.unifier wanted = []
+    &&
+    let normalized_actual = State.normalize state actual_type in
+    let view = State.normalize state (Types.make_view normalized_actual) in
+    (not (Types.equal view normalized_actual)) && Types.equal (State.normalize state wanted) view
+  in
   match Types.find_viewed wanted with
+  | None when is_wrapper_view () -> record_conversions [ (Tables.To_view, expected) ]
   | Some viewed when is_known actual_type && not (Types.is_view actual_type) -> (
       match find_list_of_array ~wanted_list:viewed with
       | Some list ->

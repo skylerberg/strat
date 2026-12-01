@@ -76,6 +76,7 @@ let rec convert_ty : Ground.ty -> Types.ty = function
           uses = Types.make_capability_set (List.map Types.make_capability function_type.uses);
           costs = [];
           modifies = [];
+          may_modify_captures = false;
         }
 
 and convert_argument : Ground.argument -> Types.argument = function
@@ -190,9 +191,28 @@ let compute_defined_shape context path arguments : Memory_layout.shape =
       | Builtin_type _ -> raise_bug "a built-in type under a path that is not built in"
       | Types.Todo_type -> raise (Todo_type path))
 
-let rec compute_shape context (ty : Ground.ty) =
+let is_header context (ty : Ground.ty) =
+  match ty with
+  | Named { path; _ } -> (
+      match Well_known.find_builtin_type path with
+      | Some Storage -> true
+      | Some _ -> false
+      | None -> (
+          match context.find_type_interface path with
+          | Some interface -> List.exists (Well_known.is View_by_value) interface.derives
+          | None -> false))
+  | Function _ | Never -> false
+
+let rec compute_shape context env (ty : Ground.ty) =
   match Ground.find_viewed ty with
-  | Some viewed -> compute_shape context viewed
+  | Some viewed ->
+      let viewed_layout = Memory_layout.of_type env viewed in
+      if
+        is_header context viewed
+        || viewed_layout.size <= Memory_layout.by_value_limit
+           && not (Memory_layout.holds_elements viewed_layout)
+      then compute_shape context env viewed
+      else Memory_layout.View_pointer viewed
   | None -> (
       match (find_builtin_shape ty, ty) with
       | Some shape, _ -> shape

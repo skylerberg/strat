@@ -500,7 +500,7 @@ let find_value_maker_with ~allow_projections (lookups : Call_edges.lookups)
     match Interface.Impls.read_signature interface declaration with
     | None -> Some declaration
     | Some signature ->
-        let result = match signature.output with Returns ty | Lends (_, ty) -> ty in
+        let result = match signature.output with Returns ty | Lends ty -> ty in
         let writes_self =
           List.exists
             (fun (parameter : Types.parameter_info) ->
@@ -880,7 +880,7 @@ and walk_lambda walk state body (captures : Mir.capture list) =
   let start =
     List.fold_left2
       (fun start local (capture : Mir.capture) ->
-        assign start local (relate_place state capture.place))
+        if capture.is_modified then start else assign start local (relate_place state capture.place))
       empty_state lambda.captures captures
   in
   let start =
@@ -954,7 +954,9 @@ and walk_statement walk state (statement : Mir.statement) =
       joined
   in
   let relate_arguments (call : Mir.call) =
-    List.map (fun (argument : Mir.argument) -> relate_operand state argument.value) call.arguments
+    List.map
+      (fun (argument : Mir.argument) -> relate_operand state argument.value)
+      (Mir.list_parameter_arguments call)
   in
   match statement.kind with
   | Basic (Assign { target; value }) -> (

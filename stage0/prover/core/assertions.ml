@@ -123,6 +123,10 @@ let check_assertion (symbolic_state : State.symbolic_state) ~origin ~bit_vector 
   | _ -> ());
   if is_test symbolic_state.environment || bit_vector <> None then Facts.assume symbolic_state term
   else
+    let symbolic_state =
+      if Obligations.is_in_law_proof symbolic_state then State.with_obligations symbolic_state
+      else symbolic_state
+    in
     Obligations.oblige symbolic_state
       (Facts.locate symbolic_state origin)
       (Assertion_may_fail { clause = Facts.quote symbolic_state.source origin })

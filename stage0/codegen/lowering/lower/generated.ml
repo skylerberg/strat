@@ -52,14 +52,13 @@ let build_entry context (item : Lowered.Item.t) (impl_method : Lowered.Item.impl
   let implementation =
     Emit_c.Ir_builder.allocate_local builder (Pointer { target = Value self_ty; writable = true })
   in
-  if not (Lowering.is_zero_size state self_ty) then
-    Emit_c.Ir_builder.emit builder
-      (Call
-         {
-           target = Intrinsic Evidence_implementation;
-           arguments = [ Copy (Lowered.make_local_place evidence) ];
-           result = Returned (Lowered.make_local_place implementation);
-         });
+  Emit_c.Ir_builder.emit builder
+    (Call
+       {
+         target = Intrinsic Evidence_implementation;
+         arguments = [ Copy (Lowered.make_local_place evidence) ];
+         result = Returned (Lowered.make_local_place implementation);
+       });
   state.evidence <-
     List.mapi
       (fun position capability -> (capability, load_outer_evidence builder ~evidence position))
@@ -204,31 +203,29 @@ let build_real_implementation (state : Lowering.state) ~user capability =
   in
   let for_type = (Definitions.read_impl_interface state.context impl).for_type in
   let ty = Monomorphic.ground state.context.monomorphic Types.no_substitution for_type in
-  let implementation =
-    if Lowering.is_zero_size state ty then Lowered.Constant Null
-    else begin
-      let value = Lowering.allocate_binding state ty in
-      let default =
-        match
-          Interface.Impls.resolve_evidence state.context.lookups.interface Types.no_substitution
-            ~self_type:for_type
-            ~trait:{ trait = Well_known.make_path Default; trait_arguments = []; associated = [] }
-            Bound
-        with
-        | Impl { impl = default_impl; _ } ->
-            Well_known.make_impl_method_path Default_default ~impl:default_impl
-        | Derived_for_view _ | Bound ->
-            Definitions.raise_bug "%s implements %s and has no impl of Default"
-              (Types.show for_type) (Path.show capability)
-      in
-      Targets.lower_item_call state
-        (Lowered.Item.make_code default Ground.no_instantiation)
-        ~signature:(Definitions.read_signature state.context default)
-        ~substitution:Types.no_substitution ~arguments:[] ~destination:value ~site:None ();
-      Address { place = value; writable = true }
-    end
-  in
-  Targets.lower_implementation_evidence state ~impl ~type_arguments:[] ~implementation ~site:None
+  let value = Lowering.allocate_binding state ty in
+  if not (Lowering.is_zero_size state ty) then begin
+    let default =
+      match
+        Interface.Impls.resolve_evidence state.context.lookups.interface Types.no_substitution
+          ~self_type:for_type
+          ~trait:{ trait = Well_known.make_path Default; trait_arguments = []; associated = [] }
+          Bound
+      with
+      | Impl { impl = default_impl; _ } ->
+          Well_known.make_impl_method_path Default_default ~impl:default_impl
+      | Derived_for_view _ | Bound ->
+          Definitions.raise_bug "%s implements %s and has no impl of Default" (Types.show for_type)
+            (Path.show capability)
+    in
+    Targets.lower_item_call state
+      (Lowered.Item.make_code default Ground.no_instantiation)
+      ~signature:(Definitions.read_signature state.context default)
+      ~substitution:Types.no_substitution ~arguments:[] ~destination:value ~site:None ()
+  end;
+  Targets.lower_implementation_evidence state ~impl ~type_arguments:[]
+    ~implementation:(Address { place = value; writable = true })
+    ~site:None
 
 let list_real_implementations (state : Lowering.state) ~user capabilities =
   List.map
@@ -260,7 +257,7 @@ let build_program_main context (item : Lowered.Item.t) main_path : Emit_c.fragme
     | Named { arguments = [ Type string_ty ]; _ } -> string_ty
     | _ -> Definitions.raise_bug "main takes a list of %s" (Ground.to_string list_ty)
   in
-  let storage_field, _, _ = Targets.read_list_parts context.monomorphic list_ty in
+  let storage_field, _, _ = Targets.read_list_parts context.env list_ty in
   let list = Lowering.allocate_temporary state list_ty in
   let lower operation type_arguments arguments destination =
     ignore
@@ -329,9 +326,7 @@ let build_program_main context (item : Lowered.Item.t) main_path : Emit_c.fragme
     ~signature ~substitution:Types.no_substitution
     ~arguments:[ (Read, list_ty, list) ]
     ~destination:exit ~site:None ();
-  (match
-     (Monomorphic.compute_shape context.monomorphic exit_ty, Lowering.find_result_place state)
-   with
+  (match (Memory_layout.compute_shape context.env exit_ty, Lowering.find_result_place state) with
   | Record [ (field, _) ], Some status ->
       Emit_c.Ir_builder.emit builder
         (Assign (status, Convert (Copy (Lowered.project exit (Field field)), Integer Int32)))

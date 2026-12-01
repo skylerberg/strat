@@ -803,9 +803,69 @@ let describe : Inference.t -> Nodes.description = function
       make (code_of_mutation by) (Build.at origin)
         (say
            (Printf.sprintf
-              "A lambda cannot mutate its captures, and `%s` is from outside it. Return the new \
-               value instead, or use a loop."
+              "`%s` is captured from outside this lambda, which can mutate it only if it lists it, \
+               as in `fn(...) modifies %s { ... }`. Such a lambda is passed only to a parameter \
+               whose type says `modifies captures`; otherwise, return the new value or use a loop."
+              name name))
+  | Unmodifiable_capture { at = origin; name; is_captured = true } ->
+      make Unmodifiable_capture (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` is captured by the enclosing lambda, which does not list it in its `modifies`. \
+               List `%s` there too."
+              name name))
+  | Unmodifiable_capture { at = origin; name; is_captured = false } ->
+      make Unmodifiable_capture (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` cannot be modified here. A lambda's `modifies` names a `var`, a `mut` \
+               parameter or loop variable, `mut self`, or a parameter whose type says `modifies \
+               captures`."
               name))
+  | Modified_view_capture { at = origin; name; type_ } ->
+      make Modified_view_capture (Build.at origin)
+        (say
+           (Printf.sprintf
+              "A lambda cannot list `%s` in its `modifies`, because its type `%s` holds a view or \
+               a function. The lambda could store in `%s` a view of a value that is freed first, \
+               leaving a dangling view. Give `%s` a type that owns its value."
+              name (Types.show type_) name name))
+  | Misplaced_modifying_lambda { at = origin } ->
+      make Misplaced_modifying_lambda (Build.at origin)
+        (say
+           "This lambda modifies variables it captures, so it is passed only directly to a \
+            parameter whose function type says `modifies captures`. A parameter of another type \
+            may be called from parallel branches, which would race on those variables.")
+  | Unlisted_modifying_capture { at = origin; name } ->
+      make Unlisted_capture (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` may modify its captures, so calling or passing it changes state outside this \
+               lambda. List `%s` in the lambda's `modifies`."
+              name name))
+  | Copied_modifying_function { at = origin; copy = Bound_copy name } ->
+      make Copied_modifying_function (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` would be an alias of a function that may modify its captures. The alias and \
+               the parameter that holds the function could call it concurrently, a data race. Call \
+               or pass the function through that parameter."
+              name))
+  | Copied_modifying_function { at = origin; copy = Computed_copy } ->
+      make Copied_modifying_function (Build.at origin)
+        (say
+           "This expression gives a function that may modify its captures. Write such a function \
+            as a lambda in the call's parentheses, or pass it by the name of the parameter that \
+            holds it: another expression could give an alias, and the alias and the parameter \
+            could call the function concurrently, a data race.")
+  | Copied_modifying_function { at = origin; copy = Type_argument_copy parameter } ->
+      make Copied_modifying_function (Build.at origin)
+        (say
+           (Printf.sprintf
+              "The type parameter `%s` would stand for a type that holds a function that may \
+               modify its captures. Generic code does not know that, so it could call that \
+               function from concurrent branches, a data race."
+              parameter))
   | Read_only_mutation { at = origin; by; name } ->
       make (code_of_mutation by) (Build.at origin)
         (say
@@ -925,6 +985,11 @@ let describe : Inference.t -> Nodes.description = function
         (say
            "This is a view, and a view is read-only, so it cannot be passed `mut`. Pass the place \
             that it views.")
+  | Lent_value { at = origin } ->
+      make Lent_value (Build.at origin)
+        (say
+           "A lending method lends `mut` access to a place of its first parameter, and this is a \
+            value. Lend each place from a method of its own, or return the value with `->`.")
   | View_receiver { at = origin; name; receiver } ->
       make Wrong_receiver (Build.at origin)
         (say

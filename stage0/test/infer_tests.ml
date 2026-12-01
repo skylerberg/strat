@@ -1334,9 +1334,8 @@ let () =
       expect_fine Fixtures.Infer.views_in_ordered_positions);
   Harness.test "a view is written as a type argument of a function and of a type" (fun () ->
       expect_fine Fixtures.Infer.view_written_as_a_type_argument);
-  Harness.test "a view of a number is no type argument" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.view_of_a_number_written_as_a_type_argument
-        "types.not_viewable");
+  Harness.test "a view of a number written as a type argument is the number" (fun () ->
+      expect_fine Fixtures.Infer.view_of_a_number_written_as_a_type_argument);
   Harness.test "a `mut self` method that a trait provides rebinds a view receiver" (fun () ->
       expect_fine Fixtures.Infer.view_receiver_of_a_provided_method_that_rebinds_self);
   Harness.test "a view satisfies no bound whose impl writes a method that takes `self` by `own`"
@@ -1452,6 +1451,54 @@ let () =
       expect_fine Fixtures.Infer.circle_as_a_function);
   Harness.test "a variant with several fields is not a function, because fields have no order"
     (fun () -> expect_one_diagnostic Fixtures.Infer.rectangle_as_a_function "types.not_a_value");
+  List.iter
+    (fun (subject, signature, body) ->
+      Harness.test (Printf.sprintf "a lending method cannot lend %s, which is not a place" subject)
+        (fun () ->
+          expect_one_diagnostic
+            ("type Shelf(books: List[String], count: Int64)\n\
+              type Numbered(index: UInt64, title: String)\n\
+              fn Shelf.counted(self) -> Int64 { self.count }\n\
+              fn Shelf.part(mut self) lends mut " ^ signature ^ " {\n  " ^ body ^ "\n}\n")
+            "types.lent_value" ~says:"return the value with `->`"))
+    [
+      ("a record it builds from a place", "Numbered", "Numbered(index: 0, title: mut self.books[0])");
+      ("a variant it builds from a place", "Option[String]", "Some(mut self.books[0])");
+      ("a dataless variant", "Option[String]", "None");
+      ("a literal", "Int64", "5");
+      ("the value a call returns", "Int64", "self.counted()");
+    ];
+  Harness.test "a lending method lends a place in each branch, and a diverging branch lends nothing"
+    (fun () ->
+      expect_fine
+        "type Shelf(books: List[String])\n\
+         fn Shelf.first(mut self) lends mut String uses Panic {\n\
+        \  if self.books.length() > 0 { mut self.books[0] } else { Panic.crash(\"empty\") }\n\
+         }\n");
+  Harness.test "a literal is compared with a view of an element type that is not yet known"
+    (fun () ->
+      expect_fine
+        "use standard.core\n\n\
+         type Counter(next: Int64)\n\n\
+         impl core.Cursor for Counter {\n\
+        \  type Element = Int64\n\n\
+        \  fn next(mut self) -> Option[Int64] {\n\
+        \    self.next += 1\n\
+        \    Some(self.next)\n\
+        \  }\n\
+         }\n\n\
+         fn f() -> Bool {\n\
+        \  var cursor = Counter(next: 7).peekable()\n\
+        \  mut cursor.peek() == Some(8)\n\
+         }\n");
+  Harness.test "a constructor whose expected type is a view of a header takes views of its fields"
+    (fun () ->
+      expect_fine
+        "type Rope(pieces: List[String], length: UInt64)\n\
+        \  derives ViewByValue\n\n\
+         fn Rope.first_two(self) -> view Rope {\n\
+        \  Rope(pieces: self.pieces[..2], length: 2)\n\
+         }\n");
   Harness.test "a lending method is not a function value, because a function type cannot lend"
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.lending_method_as_a_value "types.not_a_value"
@@ -2060,7 +2107,7 @@ let () =
       expect_no_diagnostics [ ("app.main", Fixtures.Infer.output_of_a_generic_supertrait) ]);
   Harness.test "string + with escapes is an error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.escaped_string_plus_a_string "types.string_addition");
-  Harness.test "a lambda cannot mutate a captured variable" (fun () ->
+  Harness.test "a lambda cannot mutate a captured variable that it does not list" (fun () ->
       expect_one_diagnostic Fixtures.Infer.lambda_assigning_a_captured_var "types.not_assignable")
 
 let () =
@@ -3082,3 +3129,58 @@ let () =
          \  f(mut s)\n\
           }\n")
         "types.unknown_member")
+
+let () =
+  Harness.test "a lambda modifies a captured variable that its modifies clause lists" (fun () ->
+      expect_fine Fixtures.Infer.lambda_modifying_a_listed_var);
+  Harness.test "a lambda's modifies clause cannot name a read-only parameter" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.lambda_modifying_a_read_only_parameter
+        "types.unmodifiable_capture");
+  Harness.test "a lambda modifies an outer lambda's capture only if the outer lambda lists it"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.lambda_modifying_a_var_its_enclosing_lambda_does_not_list
+        "types.unmodifiable_capture");
+  Harness.test "nested lambdas that both list a variable may modify it" (fun () ->
+      expect_fine Fixtures.Infer.nested_lambdas_listing_one_var);
+  Harness.test "a lambda that modifies its captures needs a parameter that allows it" (fun () ->
+      expect_one_diagnostic
+        Fixtures.Infer.modifying_lambda_passed_to_a_parameter_without_modifies_captures
+        "types.misplaced_modifying_lambda");
+  Harness.test "a lambda that modifies its captures cannot be bound by a let" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.modifying_lambda_bound_by_let
+        "types.misplaced_modifying_lambda");
+  Harness.test "a function that may modify its captures cannot be bound to another name" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.capture_modifying_parameter_bound_by_let
+        "types.copied_modifying_function");
+  Harness.test "a function that may modify its captures is called by its name" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.capture_modifying_parameter_chosen_by_if
+        "types.copied_modifying_function");
+  Harness.test "a lambda that calls a captured function that may modify its captures lists it"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.capture_modifying_parameter_called_by_an_unlisting_lambda
+        "types.unlisted_capture";
+      expect_fine Fixtures.Infer.capture_modifying_parameter_called_by_a_listing_lambda);
+  Harness.test "a function that may modify its captures needs a parameter that allows it" (fun () ->
+      expect_one_diagnostic
+        Fixtures.Infer.capture_modifying_parameter_passed_where_its_type_lacks_modifies_captures
+        "types.mismatch");
+  Harness.test "a named function is passed to a parameter that allows modifying captures" (fun () ->
+      expect_fine Fixtures.Infer.named_function_passed_to_a_capture_modifying_parameter);
+  Harness.test "a lambda in a mut self method modifies self when it lists it" (fun () ->
+      expect_fine Fixtures.Infer.lambda_modifying_self);
+  Harness.test "modifies captures belongs on the type of a function's parameter" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.modifies_captures_on_a_field_type
+        "types.misplaced_captures_clause";
+      expect_one_diagnostic Fixtures.Infer.modifies_captures_on_a_result_type
+        "types.misplaced_captures_clause");
+  Harness.test "a lambda cannot list a variable whose type holds a view" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.lambda_listing_a_variable_that_holds_a_view
+        "types.modified_view_capture");
+  Harness.test "a type argument cannot hold a function that may modify its captures" (fun () ->
+      expect_one_diagnostic ~says:"The type parameter `T`"
+        Fixtures.Infer.capture_modifying_function_as_a_type_argument
+        "types.copied_modifying_function");
+  Harness.test "a lambda cannot assign a function that may modify its captures" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.lambda_assigning_a_listed_function "types.not_assignable");
+  Harness.test "a function whose parameter may modify its captures is bound by a let" (fun () ->
+      expect_fine Fixtures.Infer.function_taking_a_capture_modifying_parameter_bound_by_let)

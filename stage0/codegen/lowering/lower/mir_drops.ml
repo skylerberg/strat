@@ -9,7 +9,6 @@ type region = {
   lowered : (Mir.Graph.block, Lowered.block) Hashtbl.t;
   mutable pending : (Mir.Graph.block * Lowered.block * entry) list;
   depth : int;
-  start : entry;
   enclosing : region option;
   ending : (Mir.node * Lowered.block) option;
 }
@@ -24,7 +23,6 @@ let make_region ?ending ?enclosing (state : Lowering.state) =
     lowered = Hashtbl.create 16;
     pending = [];
     depth = List.length state.scopes;
-    start = save state;
     enclosing;
     ending;
   }
@@ -37,7 +35,7 @@ let rec find_owner region body block =
   if region.region_body == body && Hashtbl.mem region.lowered block then Some region
   else Option.bind region.enclosing (fun enclosing -> find_owner enclosing body block)
 
-let resolve_jump ?entry (state : Lowering.state) region target : Lowered.block =
+let resolve_jump (state : Lowering.state) region target : Lowered.block =
   match find_owner region region.region_body target with
   | Some owner when owner == region -> Hashtbl.find region.lowered target
   | Some owner ->
@@ -50,8 +48,7 @@ let resolve_jump ?entry (state : Lowering.state) region target : Lowered.block =
   | None ->
       let lowered = Emit_c.Ir_builder.allocate_block state.builder in
       Hashtbl.replace region.lowered target lowered;
-      region.pending <-
-        (target, lowered, Option.value entry ~default:(save state)) :: region.pending;
+      region.pending <- (target, lowered, save state) :: region.pending;
       lowered
 
 let claim state region target = ignore (resolve_jump state region target)
@@ -229,10 +226,4 @@ let return_from_frame (state : Lowering.state) =
       Emit_c.Ir_builder.finish state.builder (Lowering.return_result state));
   Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)
 
-let end_local state local =
-  let frame = Mir_places.require_mir_frame state in
-  if List.mem local frame.called_parts && not (Hashtbl.mem frame.placed_parts local) then
-    Mir_lends.emit_mark state
-      (if frame.after_lend.(frame.block) then Lend_transfer else Lend_release)
-      (Mir_lends.obtain_lent_call state local)
-  else drop_local state local
+let end_local state local = drop_local state local

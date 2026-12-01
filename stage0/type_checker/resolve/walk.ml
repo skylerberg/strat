@@ -287,7 +287,7 @@ let rec resolve_type_expression state scope (type_ : Syntax.type_expression) =
   | Self_type _ -> ()
   | Associated (base, member) ->
       resolve_associated_base state scope base member Catalog.Resolve.Associated_type
-  | Function_type { inputs; output; clauses } ->
+  | Function_type { inputs; output; clauses; _ } ->
       List.iter
         (fun (input : Syntax.function_input) -> resolve_type_expression state scope input.type_)
         inputs;
@@ -601,7 +601,8 @@ and resolve_expression state scope (value : Syntax.expression) =
           resolve_expression state scope key;
           resolve_expression state scope item)
         entries
-  | Lambda { parameters; body } ->
+  | Lambda { parameters; modified_captures; body } ->
+      List.iter (resolve_expression state scope) modified_captures;
       let inner =
         List.fold_left
           (fun inner ({ pattern; annotation } : Syntax.lambda_parameter) ->
@@ -860,7 +861,7 @@ let rec list_generic_capabilities (type_ : Syntax.type_expression) : Syntax.name
               list_generic_capabilities argument
           | Count _ | Count_name _ -> [])
         path.arguments
-  | Function_type { inputs; output; clauses } ->
+  | Function_type { inputs; output; clauses; _ } ->
       List.concat_map
         (fun (input : Syntax.function_input) -> list_generic_capabilities input.type_)
         inputs
@@ -959,7 +960,7 @@ let resolve_parameters state scope (parameters_ : Syntax.parameter list) =
     scope parameters_
 
 let resolve_result state scope = function
-  | Some (Syntax.Returns type_ | Lends (_, type_)) -> resolve_type_expression state scope type_
+  | Some (Syntax.Returns type_ | Lends type_) -> resolve_type_expression state scope type_
   | None -> ()
 
 let empty_scope =
@@ -997,7 +998,7 @@ let resolve_signature state scope ~owner ~(broken : bool) (signature_ : Syntax.s
           (list_parameter_types signature_.parameters
           @
           match signature_.result with
-          | Some (Returns type_ | Lends (_, type_)) -> [ type_ ]
+          | Some (Returns type_ | Lends type_) -> [ type_ ]
           | None -> [])
         signature_.clauses
     in

@@ -35,7 +35,7 @@ let rec check_expression cursor context (value : Syntax.expression) =
   | Break | Continue -> check_loop_exit cursor context value
   | _ -> ());
   match value.kind with
-  | Lambda { parameters; body } ->
+  | Lambda { parameters; body; _ } ->
       List.iter
         (fun (parameter : Syntax.lambda_parameter) ->
           Option.iter
@@ -237,7 +237,7 @@ let check_signature cursor (signature : Syntax.signature) =
   let lends = match signature.result with Some (Lends _) -> true | _ -> false in
   check_parameters ~lends cursor signature.parameters;
   (match signature.result with
-  | Some (Returns type_ | Lends (_, type_)) -> check_types cursor plain type_
+  | Some (Returns type_ | Lends type_) -> check_types cursor plain type_
   | None -> ());
   check_clauses cursor signature.clauses
 

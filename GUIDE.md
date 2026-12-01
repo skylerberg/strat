@@ -400,9 +400,12 @@ test "parameter modes" {
 
 Read-only parameters, `let` bindings of places, `for` bindings, and slices are
 *views* of their owner. A view returned from a function or stored in a field or
-`var` writes `view T` (`view List[Int64]`, `view String`). Converting an owned
-`List` or `String` to a view is Truss's only implicit conversion. A record or
-list containing a `view` field is itself a view.
+`var` writes `view T` for any type `T` (`view List[Int64]`, `view String`,
+`view Cell`). Converting a place to a view is Truss's only implicit conversion.
+A record or list containing a `view` field is itself a view. A view of a
+`Plain` type without an `Array` is a copy, so `view Int64` is `Int64`, and a
+view of an `Option` holds a view, so `view Option[String]` is
+`Option[view String]`.
 
 Two rules prevent use-after-free and dangling views:
 
@@ -433,10 +436,13 @@ test "views and lending" {
 }
 ```
 
-A *lending* method writes `lends` in place of `->` (for example,
-`List.get(self, index: UInt64) lends Option[Element]`). The lent part is usable
-**only within the current statement** (`error[ownership.lent_part_escapes]` if
-bound to a non-`Plain` `let`). Indexing a place (`names[0]`) yields a place, so
+A method that gives read access to a part returns a view (for example,
+`List.get(self, index: UInt64) -> Option[view Element]`). The caller keeps the
+receiver borrowed while the view is live. A *lending* method writes
+`lends mut` in place of `->` to give `mut` access to a place of its first
+parameter (for example, `Map.get_or_insert`). The lent part is usable **only within
+the current statement** (`error[ownership.lent_part_escapes]` if bound to a
+non-`Plain` `let`). Indexing a place (`names[0]`) yields a place, so
 `let first = names[0]` binds a view. A `let` viewing a temporary
 (`let middle = make_list()[1..4]`) extends the temporary's lifetime to the end
 of the block; `var` does not.
@@ -1376,7 +1382,7 @@ fn last_of[count: UInt64](values: Array[Int64, count]) -> Int64
 type Pair[Value](first: Value, second: Value)
   derives Equal
 
-fn Pair[Value: Ordered].larger(self) lends Value {
+fn Pair[Value: Ordered].larger(self) -> view Value {
   if self.first >= self.second { self.first } else { self.second }
 }
 
@@ -1444,7 +1450,8 @@ test "traits and conditional impl" {
 |---|---|---|
 | `Equal` | `==`, `!=` | `derives` or manual |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | `derives` (requires `Equal`) or manual |
-| `Hash` | `Map` key / `Set` element: `hash`, and `tiebreak`, a total order that agrees with `==` | `derives` (requires `Equal`) or manual |
+| `Encode` | `encoding`, the words that `hash` writes, where no unequal value's words start with another's | `derives Hash` writes it, or manual |
+| `Hash` | `Map` key / `Set` element: `hash`, which writes the words of `encoding`, and `tiebreak`, a total order that agrees with `==` | `derives` (requires `Equal`; writes `Encode` too) or manual |
 | `Default` | `Type.default()` | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
@@ -1558,8 +1565,11 @@ sum type via `match`.
   annotate parameters (`let halve = fn(x: Int64) { x / 2 }`). Return types are
   inferred from the body.
 - Lambdas capture variables from their enclosing scope **read-only**
-  (`error[types.not_assignable]` on mutating a capture); a lambda parameter may
-  be `mut` when the expected function type allows it.
+  (`error[types.not_assignable]` on mutating a capture) unless the lambda
+  lists them in `modifies`: `fn(item) modifies total { total += item }`. Such
+  a lambda is passed only to a parameter whose type says `modifies captures`,
+  which the callee calls sequentially. A lambda parameter may be `mut`
+  when the expected function type allows it.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.
@@ -1573,6 +1583,7 @@ sum type via `match`.
 | `(fn(String) uses Console)` | Function using `Console` |
 | `(fn(String) uses RunForever)` | Potentially diverging function |
 | `(fn(Item) uses generic Granted)` | Callback with polymorphic capabilities |
+| `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
 
@@ -2016,15 +2027,16 @@ test "cursors" {
 
 | Syntax | Trait | Key methods |
 |---|---|---|
-| `for x in xs` | `core.Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) lends Element` |
+| `for x in xs` | `core.Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) -> view Element` |
 | `for x in mut xs` | `core.IterableMut` | `element_mut(mut self, position: UInt64) lends mut Element` |
 | `for x in own xs` | `core.IntoCursor` | `cursor(own self)` |
-| `xs[k]` | `core.Index` / `core.IndexMut` | `contains_key(self, key)`, `at(self, key) lends Output`, `at_mut(mut self, key) lends mut Output` |
+| `xs[k]` | `core.Index` / `core.IndexMut` | `contains_key(self, key)`, `at(self, key) -> view Output`, `at_mut(mut self, key) lends mut Output` |
 | `xs[k] = v` | `core.IndexAssign` | Insert/update entry (as on `Map`) |
 
 `core.Iterable` automatically provides `map`, `filter`, and `fold`. Both
 `contains_key` and `count` need `ensures` so `at` and `element` can prove
-bounds.
+bounds. A `Bool` is `Plain`, so `at` and `element` return `Bool`, which is
+`view Bool`.
 
 ```truss
 use standard.core
@@ -2042,7 +2054,7 @@ impl core.Index for Board {
     key < self.cells.length()
   }
 
-  fn at(self, key: UInt64) lends Bool
+  fn at(self, key: UInt64) -> Bool
     requires key < self.cells.length()
   {
     self.cells[key]
@@ -2058,7 +2070,7 @@ impl core.Iterable for Board {
     self.cells.length()
   }
 
-  fn element(self, position: UInt64) lends Bool {
+  fn element(self, position: UInt64) -> Bool {
     self.cells[position]
   }
 }
@@ -2078,8 +2090,10 @@ test "custom Index and Iterable" {
 
 ### Custom lending methods
 
-Write `lends T` or `lends mut T` in place of `-> T`. No code runs after the
-lend expression. In `ensures`, clauses mentioning `result` (without
+Write `lends mut T` in place of `-> T`, and lend a place of the first
+parameter, which is `mut`. A lent part is a place, never a constructed value.
+For read access, return a view instead. No code runs after the lend
+expression. In `ensures`, clauses mentioning `result` (without
 `final(result)`) hold when lending begins; `final(result)` refers to the lent
 part when the caller finishes with it, and all other clauses hold when the lend
 ends. Lending methods cannot be passed as function values.
@@ -2204,7 +2218,12 @@ From tightest to loosest binding:
 - Every command accepts `-C DIRECTORY` and `--json`. Exit codes: `0` (ok), `1`
   (code error), `2` (invocation/tool error). `NO_COLOR` disables ANSI colors.
 - `--no-server` (`TRUSS_NO_SERVER=1`) bypasses the background server.
-  `TRUSS_CC` and `TRUSS_Z3` override the C compiler and Z3 paths. Release
+  `TRUSS_CC` and `TRUSS_Z3` override the C compiler and Z3 paths.
+  `TRUSS_CFLAGS` adds arguments to every compile and link of C. It splits
+  into arguments as a POSIX shell splits words, without expansion: blanks
+  separate arguments, single quotes keep every character, double quotes keep
+  every character but read `\"` and `\\` as `"` and `\`, and a backslash
+  outside quotes keeps the next character. Release
   builds include debug line tables and frame pointers; x86-64 CPU level is set
   under `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
 - Useful `truss show` queries: `truss show List`, `truss show String.split`,
@@ -2255,7 +2274,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `text` | `String`, `Parse`, `FromTemplate`, `Template` |
 | `time` | `Instant`, `Duration`, dates, time zones, layouts, `FixedClock`, `ManualClock` |
 | `tls` | TLS client/server |
-| `toml` | TOML parse/encode/decode |
+| `toml` | TOML parse/encode/decode, each key's line and column (`parse_document`) |
 | `trace` | Distributed tracing context |
 | `unicode` | Categories, the identifier properties `XID_Start` and `XID_Continue`, `Bidi_Control`, normalization, case folding, display width |
 | `url` | URL parsing/building, `Url` template |

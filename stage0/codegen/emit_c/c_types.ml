@@ -84,12 +84,16 @@ let is_struct types (ty : Ground.ty) =
       match dataful.payload.form with Struct _ -> true | _ -> false)
   | Zero_size | Scalar _ | Tag_only _ -> false
 
+let erase_copied_views types ty = Memory_layout.erase_copied_views types.env ty
+
 let rec render_value_type types (ty : Ground.ty) : C_text.t =
-  let ty = Ground.erase_views ty in
+  let ty = erase_copied_views types ty in
   match (compute_layout types ty).form with
   | Zero_size -> Text "void"
   | Scalar scalar -> render_scalar_type types scalar
   | _ -> render_key types (Type ty)
+
+and render_block_type types ty variant = render_key types (Block (Ground.erase_views ty, variant))
 
 and render_scalar_type types : Memory_layout.scalar -> C_text.t = function
   | Integer integer -> Text (C_runtime.render_integer_type integer)
@@ -101,7 +105,7 @@ and render_scalar_type types : Memory_layout.scalar -> C_text.t = function
 
 and render_pointee_type types : Memory_layout.pointee -> C_text.t = function
   | Data ty -> render_value_type types ty ++ Text " *"
-  | Block (ty, variant) -> render_key types (Block (ty, variant)) ++ Text " *"
+  | Block (ty, variant) -> render_block_type types ty variant ++ Text " *"
   | Code function_type -> render_key types (Code function_type)
   | Opaque -> Text "void *"
 
@@ -114,15 +118,13 @@ let rec render_type types : Lowered.ty -> C_text.t = function
   | Evidence nested_index -> render_key types (Evidence (max nested_index 1))
   | Capabilities count -> render_key types (Capabilities count)
   | Trace -> Text "struct truss_trace"
-  | Lend -> Text "struct truss_lend"
-  | Lend_mark -> Text "struct truss_lend_mark"
 
 let render_member_type types : Memory_layout.member -> C_text.t = function
   | Typed ty -> render_value_type types ty
   | Raw scalar -> render_scalar_type types scalar
 
 let list_held_keys types : Memory_layout.member -> C_text.key list = function
-  | Typed ty when is_struct types ty -> [ Type (Ground.erase_views ty) ]
+  | Typed ty when is_struct types ty -> [ Type (erase_copied_views types ty) ]
   | Typed _ | Raw _ -> []
 
 let render_member ~indent c_type name = Text indent ++ c_type ++ Text (" " ^ name ^ ";\n")
@@ -251,7 +253,7 @@ and define_text types (key : C_text.key) =
               (fun (_, ty) ->
                 match ty with
                 | Lowered.Value ty when is_struct types ty ->
-                    [ C_text.Type (Ground.erase_views ty) ]
+                    [ C_text.Type (erase_copied_views types ty) ]
                 | _ -> [])
               fields;
         }

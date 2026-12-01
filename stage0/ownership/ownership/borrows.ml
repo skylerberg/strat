@@ -1,5 +1,19 @@
+type effects = {
+  mutations : (Place.t * Source.origin) list;
+  calls : (Place.t * Source.origin) list;
+  uses : Place.t list;
+}
+
 let is_borrow_of_root (root : Place.root) (view : Actions.view) =
-  match view with Borrow_of place -> place.root = root | Copy_of_view_in _ -> false
+  match view with
+  | Borrow_of place -> place.root = root
+  | Capture_of local -> root = Local local
+  | Copy_of_view_in _ -> false
+
+let is_capture_of_root (root : Place.root) (view : Actions.view) =
+  match view with
+  | Capture_of local -> root = Local local
+  | Borrow_of _ | Copy_of_view_in _ -> false
 
 let lifetime_ends_at_return (context : Context.context) (view : Actions.view) =
   let place = Actions.extract_viewed_place view in
@@ -188,7 +202,7 @@ let check_body context (actions : Actions.t) moves =
   check_each_step all_positions (fun here (step : Actions.step) ->
       let at = here.origin in
       match step.action with
-      | Read place -> ignore (check_use here place)
+      | Read place | Call_modifying_function place -> ignore (check_use here place)
       | Mutate { place; modified } ->
           if not (check_use here place) then check_mutations here modified ~verb:Be_passed_mut
       | Assign place -> check_mutations here [ place ] ~verb:Be_assigned
@@ -202,14 +216,19 @@ let check_body context (actions : Actions.t) moves =
           | Reads -> ()
           | Refused diagnostic -> Context.report context diagnostic)
       | Move_out_of_lent -> Context.report context (Moved_out_of_lent { at })
-      | Arguments { borrowed_arguments; view_arguments; is_yielded } ->
+      | Arguments { borrowed_arguments; view_arguments } ->
           List.iteri
             (fun first_index (first : Actions.borrowed_argument) ->
               List.iteri
                 (fun second_index (second : Actions.borrowed_argument) ->
-                  if second_index > first_index then begin
+                  if
+                    second_index > first_index
+                    && not
+                         (Actions.modifies_through_captures first
+                         && Actions.modifies_through_captures second)
+                  then begin
                     let reported = ref false in
-                    let check_pair exclusive also =
+                    let check_pair (owner : Actions.borrowed_argument) exclusive also =
                       if not !reported then
                         check_disjoint context exclusive also ~on_overlap:(fun () ->
                             reported := true;
@@ -218,13 +237,17 @@ let check_body context (actions : Actions.t) moves =
                                  {
                                    at = Context.cover_with_mode_keyword context second.origin;
                                    exclusive = Context.find_place context exclusive;
+                                   access = owner.access;
                                    also = Context.find_place context also;
                                    call = here.origin;
-                                   is_yielded;
                                  }))
                     in
-                    List.iter (fun exclusive -> check_pair exclusive second.place) first.modified;
-                    List.iter (fun exclusive -> check_pair exclusive first.place) second.modified
+                    List.iter
+                      (fun exclusive -> check_pair first exclusive second.place)
+                      first.modified;
+                    List.iter
+                      (fun exclusive -> check_pair second exclusive first.place)
+                      second.modified
                   end)
                 borrowed_arguments)
             borrowed_arguments;
@@ -248,6 +271,7 @@ let check_body context (actions : Actions.t) moves =
                                          at =
                                            Context.cover_with_mode_keyword context argument.origin;
                                          passed = Context.find_place context modified;
+                                         access = passed.access;
                                          call = here.origin;
                                        })))
                           viewed)
@@ -255,40 +279,44 @@ let check_body context (actions : Actions.t) moves =
                   end)
                 borrowed_arguments)
             view_arguments
-      | Drop dropped ->
+      | End_scopes ended ->
           List.iter
-            (fun (dropped : Actions.dropped_owner) ->
-              let views_owner ((holder : Place.root), viewed) =
+            (fun (ended : Actions.scope_end) ->
+              let is_owner = Context.classify_binding_mode context ended.root = Own in
+              let ends_view =
+                if is_owner then is_borrow_of_root ended.root else is_capture_of_root ended.root
+              in
+              let holds_ended_view ((holder : Place.root), viewed) =
                 (match holder with
                   | Local local ->
                       here.is_live_after local
                       && not (outlives_function context { root = holder; steps = [] })
                   | Temporary local -> here.is_temporary_live_after local
                   | Constant _ | Environment -> false)
-                && List.exists (is_borrow_of_root dropped.owner) viewed
+                && List.exists ends_view viewed
               in
-              match List.find_opt views_owner here.views with
-              | Some (holder, _) when not (Hashtbl.mem reported_owners dropped.origin) -> (
-                  Hashtbl.replace reported_owners dropped.origin ();
+              match List.find_opt holds_ended_view here.views with
+              | Some (holder, _) when not (Hashtbl.mem reported_owners ended.origin) -> (
+                  Hashtbl.replace reported_owners ended.origin ();
                   let holder =
                     match holder with
                     | Local local -> Context.Local_table.find_opt context.names local
                     | _ -> None
                   in
-                  match dropped.owner with
+                  match ended.root with
                   | Temporary _ ->
                       Context.report context
-                        (Temporary_dropped_while_viewed { at = dropped.origin; holder })
+                        (Temporary_dropped_while_viewed { at = ended.origin; holder })
                   | Local _ | Constant _ | Environment ->
+                      let root = Context.find_root context ended.root in
                       Context.report context
-                        (Dropped_while_viewed
-                           {
-                             at = dropped.origin;
-                             owner = Context.find_root context dropped.owner;
-                             holder;
-                           }))
+                        (if is_owner then
+                           Dropped_while_viewed { at = ended.origin; owner = root; holder }
+                         else
+                           Captured_view_out_of_scope { at = ended.origin; variable = root; holder })
+                  )
               | _ -> ())
-            dropped
+            ended
       | Bind_lent_part -> Context.report context (Lent_part_bound { at })
       | Pass_owned_function views -> (
           match
@@ -362,8 +390,13 @@ let check_body context (actions : Actions.t) moves =
                       when local <> Self && Context.classify_binding_mode context parameter = Read
                       -> (
                         match Context.Local_table.find_opt context.types local with
-                        | Some type_ when Types.is_viewable type_ -> Some (Types.make_view type_)
-                        | Some _ | None -> None)
+                        | Some type_ ->
+                            let view =
+                              Interface.Impls.normalize context.lookups.interface
+                                ~list_bounds:context.list_bounds (Types.make_view type_)
+                            in
+                            if Types.equal view type_ then None else Some view
+                        | None -> None)
                     | Local _ | Temporary _ | Constant _ | Environment -> None
                   in
                   Context.report context
@@ -375,47 +408,28 @@ let check_body context (actions : Actions.t) moves =
                          view_type;
                        })
               | None, false, None -> ())
-      | Yield_point { views; parts; forwarded } -> (
-          let forwarded = resolve here.views forwarded in
+      | Yield_point { views; escaping } -> (
           let is_dangling =
-            report_dangling_view context at ~views:(resolve here.views views @ forwarded) ~act:Lends
+            report_dangling_view context at ~views:(resolve here.views views) ~act:Lends
           in
-          let owned =
-            List.find_opt
-              (fun (part : Place.t) ->
-                part.steps <> [] && Context.classify_binding_mode context part.root = Own)
-              parts
-          in
-          let receiver =
-            match List.rev context.parameters with first :: _ -> Some first | [] -> None
-          in
-          let other_parameter =
-            List.find_map
-              (fun (part : Place.t) ->
-                match part.root with
-                | Local local
-                  when (local = Self || List.mem local context.parameters)
-                       && Some local <> receiver
-                       && Context.classify_binding_mode context part.root <> Own ->
-                    Some part.root
-                | _ -> None)
-              (parts @ List.map Actions.extract_viewed_place forwarded)
-          in
-          match (owned, other_parameter) with
-          | Some part, _ when not is_dangling ->
-              Context.report context
-                (Lent_owned_part { at; part = Context.find_root context part.root })
-          | None, Some root when not is_dangling ->
+          match escaping with
+          | _ when is_dangling -> ()
+          | Some (Owned_by_method root) ->
+              Context.report context (Lent_owned_part { at; part = Context.find_root context root })
+          | Some (Other_parameter root) ->
               Context.report context
                 (Lent_other_parameter { at; root = Context.find_root context root })
-          | _ -> ())
+          | None -> ())
       | Bind _ | Bind_views _ | Start_loan _ | End_loans _ -> ());
   let list_effects positions =
-    let mutations = ref [] and uses = ref [] in
+    let mutations = ref [] and calls = ref [] and uses = ref [] in
     check_each_step positions (fun here (step : Actions.step) ->
         let list_viewed place = list_viewed_places here [ Copy_of_view_in place ] in
         match step.action with
         | Read place -> uses := (place :: list_viewed place) @ !uses
+        | Call_modifying_function place ->
+            uses := place :: !uses;
+            calls := (place, here.origin) :: !calls
         | Mutate { place; modified } ->
             uses := (place :: list_viewed place) @ !uses;
             List.iter
@@ -433,37 +447,54 @@ let check_body context (actions : Actions.t) moves =
             | Moves -> mutations := (place, here.origin) :: !mutations
             | Reads | Refused _ -> ())
         | Move_out_of_lent | Bind _ | Yield_point _ | Bind_views _ | Store _ | Return_view _
-        | Drop _ | Bind_lent_part | Pass_owned_function _ | Start_loan _ | End_loans _ | Arguments _
-          ->
+        | End_scopes _ | Bind_lent_part | Pass_owned_function _ | Start_loan _ | End_loans _
+        | Arguments _ ->
             ());
-    (!mutations, !uses)
+    { mutations = !mutations; calls = List.rev !calls; uses = !uses }
   in
   List.iter
     (fun ({ schedule; branches } : Actions.fork_join_block) ->
       let branches = List.map list_effects branches in
       List.iteri
-        (fun index (mutations, _) ->
+        (fun index (effects : effects) ->
           let reported_origins = Hashtbl.create 4 in
+          let check_races accesses ~report =
+            List.iteri
+              (fun other (other_effects : effects) ->
+                if other <> index then
+                  let used = other_effects.uses @ List.map fst other_effects.mutations in
+                  List.iter
+                    (fun (place, origin) ->
+                      List.iter
+                        (fun used_place ->
+                          if not (Hashtbl.mem reported_origins origin) then
+                            check_disjoint context place used_place ~on_overlap:(fun () ->
+                                Hashtbl.replace reported_origins origin ();
+                                Context.report context
+                                  (report origin (Context.find_place context place))))
+                        used)
+                    accesses)
+              branches
+          in
+          check_races effects.mutations ~report:(fun at place ->
+              Branch_data_race { at; schedule; place });
+          check_races effects.calls ~report:(fun at function_ ->
+              Branch_call_race { at; schedule; function_ });
           List.iteri
-            (fun other (other_mutations, other_uses) ->
-              if other <> index then
-                let used = other_uses @ List.map fst other_mutations in
-                List.iter
-                  (fun (place, origin) ->
-                    List.iter
-                      (fun used_place ->
-                        if not (Hashtbl.mem reported_origins origin) then
-                          check_disjoint context place used_place ~on_overlap:(fun () ->
-                              Hashtbl.replace reported_origins origin ();
-                              Context.report context
-                                (Branch_data_race
-                                   {
-                                     at = origin;
-                                     schedule;
-                                     place = Context.find_place context place;
-                                   })))
-                      used)
-                  mutations)
+            (fun other (other_effects : effects) ->
+              match (effects.calls, other_effects.calls) with
+              | (function_, at) :: _, (other_function, _) :: _
+                when other <> index && not (Hashtbl.mem reported_origins at) ->
+                  Hashtbl.replace reported_origins at ();
+                  Context.report context
+                    (Concurrent_modifying_calls
+                       {
+                         at;
+                         schedule;
+                         function_ = Context.find_place context function_;
+                         other = Context.find_place context other_function;
+                       })
+              | _ -> ())
             branches)
         branches)
     actions.fork_join_blocks;
@@ -474,17 +505,24 @@ let check_body context (actions : Actions.t) moves =
           match step.action with
           | Bind locals -> iteration_locals := locals @ !iteration_locals
           | _ -> ());
+      let is_outside_iteration (place : Place.t) =
+        match place.root with
+        | Constant _ | Environment | Local Self -> true
+        | Local local -> not (List.mem local !iteration_locals)
+        | Temporary local -> not (List.mem local temporaries)
+      in
+      let effects = list_effects body in
       List.iter
-        (fun ((place : Place.t), origin) ->
-          let is_outside_iteration =
-            match place.root with
-            | Constant _ | Environment | Local Self -> true
-            | Local local -> not (List.mem local !iteration_locals)
-            | Temporary local -> not (List.mem local temporaries)
-          in
-          if is_outside_iteration then
-            Context.report context (Iteration_data_race { at = origin; schedule }))
-        (fst (list_effects body)))
+        (fun (place, at) ->
+          if is_outside_iteration place then
+            Context.report context (Iteration_data_race { at; schedule }))
+        effects.mutations;
+      List.iter
+        (fun (place, at) ->
+          if is_outside_iteration place then
+            Context.report context
+              (Iteration_call_race { at; schedule; function_ = Context.find_place context place }))
+        effects.calls)
     actions.fork_join_loops
 
 let check context ~read_moves ~returns_to_caller (mir : Mir.Graph.t) =

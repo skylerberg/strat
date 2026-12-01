@@ -19,10 +19,8 @@ let find_head = function Types.Named { path; _ } -> Some path | _ -> None
 let list_impls_for_type (lookups : Lookups.t) (type_ : Path.t) package =
   lookups.list_impls_of_type package type_
 
-let list_impls_of_trait_for_type lookups ~trait ~type_ package =
-  List.filter_map
-    (fun (indexed_trait, impl) -> if Path.equal indexed_trait trait then Some impl else None)
-    (list_impls_for_type lookups type_ package)
+let list_impls_of_trait_for_type (lookups : Lookups.t) ~trait ~type_ package =
+  lookups.list_impls_of_trait_for_type package ~trait ~type_
 
 let list_impls_of_trait (lookups : Lookups.t) ~trait package =
   List.sort_uniq Path.compare (lookups.list_impls_of_trait package trait)
@@ -384,6 +382,55 @@ type obligation =
   | Bounds_associated_type of { name : string; chosen : Types.ty; bound : Types.trait_reference }
   | Requires of Types.trait_reference
 
+let holds_array lookups type_ =
+  let visited = Hashtbl.create 8 in
+  let rec visit ~enclosing (type_ : Types.ty) =
+    match type_ with
+    | Named _ when Types.is_builtin Array type_ -> true
+    | Named { path; _ } when Hashtbl.mem visited type_ || List.exists (Path.equal path) enclosing ->
+        false
+    | Named { path; arguments } -> (
+        Hashtbl.replace visited type_ ();
+        match Definition.find_type_interface lookups path with
+        | Some interface ->
+            let visit_fields fields =
+              List.exists
+                (fun (field : Types.field) -> visit ~enclosing:(path :: enclosing) field.field_type)
+                fields
+            in
+            Option.fold ~none:false ~some:visit_fields
+              (Types.instantiate_fields interface arguments)
+            || List.exists
+                 (fun (variant : Types.variant) ->
+                   Option.fold ~none:false ~some:visit_fields variant.fields)
+                 (Option.value ~default:[] (Types.instantiate_variants interface arguments))
+        | None -> false)
+    | Parameter _ | Projection _ -> true
+    | Function _ | Never | Integer | Variable _ | Hole | Error _ -> false
+  in
+  visit ~enclosing:[] type_
+
+type view_by_value = Wrapper of Types.parameter list | Header
+
+let list_held_parameters (interface : Types.type_interface) =
+  List.sort_uniq compare
+    (List.filter_map
+       (function
+         | Types.Parameter parameter
+           when List.exists
+                  (fun (generic : Types.generic) -> generic.generic = parameter)
+                  interface.type_generics ->
+             Some parameter
+         | _ -> None)
+       (Types.list_field_types interface))
+
+let classify_view_by_value lookups path =
+  match Definition.find_type_interface lookups path with
+  | Some { shape = Builtin_type Storage; _ } -> Some Header
+  | Some interface when List.exists (Well_known.is View_by_value) interface.derives -> (
+      match list_held_parameters interface with [] -> Some Header | held -> Some (Wrapper held))
+  | Some _ | None -> None
+
 let rec find_evidence lookups ~(list_bounds : bounds) ?(depth = 0) ?(checks_conditions = true)
     (type_ : Types.ty) (wanted : Types.trait_reference) : solution option =
   let broken_trait =
@@ -415,6 +462,10 @@ let rec find_evidence lookups ~(list_bounds : bounds) ?(depth = 0) ?(checks_cond
               when derives_impl_for_view lookups ~list_bounds ~depth ~checks_conditions ~view:type_
                      viewed substitution ->
                 Some (Evidence (Derived_for_view { viewed; substitution }))
+            | Some (Evidence Bound)
+              when forwards_bound_to_view lookups ~list_bounds ~depth ~checks_conditions ~view:type_
+                     wanted ->
+                Some (Evidence Bound)
             | Some _ | None -> None)
         | Types.Named _ ->
             List.find_map
@@ -499,6 +550,44 @@ and derives_impl_for_view lookups ~list_bounds ~depth ~checks_conditions ~(view 
                ~self:(Types.make_view viewed_impl.for_type))
       | Some _ | None -> false)
 
+and forwards_bound_to_view lookups ~list_bounds ~depth ~checks_conditions ~(view : Types.ty)
+    (bound : Types.trait_reference) =
+  match Definition.find_trait_interface lookups bound.trait with
+  | Some trait when (not trait.is_capability) && trait.associated_types = [] ->
+      let instantiate ~self (declared : Types.trait_method) =
+        Types.substitute_signature
+          (Types.make_trait_substitution trait.trait_generics ~self bound)
+          (Definition.read_method_signature lookups ~owner:bound.trait ~name:declared.method_name)
+      in
+      let passes (mode : Language.Mode.t) argument parameter =
+        mode = Read || Types.equal argument parameter
+      in
+      List.for_all
+        (fun (declared : Types.trait_method) ->
+          let of_view = instantiate ~self:view declared
+          and of_viewed = instantiate ~self:(Types.strip_view view) declared in
+          (match (of_view.receiver, of_viewed.receiver) with
+            | Some (mode, argument), Some (_, parameter) -> passes mode argument parameter
+            | None, None -> true
+            | Some _, None | None, Some _ -> false)
+          && List.for_all2
+               (fun (argument : Types.parameter_info) (parameter : Types.parameter_info) ->
+                 passes parameter.mode argument.type_ parameter.type_)
+               of_view.parameters of_viewed.parameters
+          && Types.equal
+               (Types.extract_result_type of_view.output)
+               (Types.extract_result_type of_viewed.output))
+        trait.methods
+      && List.for_all
+           (fun required ->
+             Option.is_some
+               (find_evidence lookups ~list_bounds ~depth:(depth + 1) ~checks_conditions view
+                  (Types.substitute_trait
+                     (Types.make_trait_substitution trait.trait_generics ~self:view bound)
+                     required)))
+           trait.supertraits
+  | Some _ | None -> false
+
 and forwards_to_viewed_method lookups (trait : Types.trait_interface)
     (viewed_impl : Types.impl_interface) (declared : Types.trait_method) =
   let declared_signature =
@@ -544,6 +633,21 @@ and decide_property_trait lookups ~list_bounds trait type_ =
     Some (Properties.decide_property lookups ~list_bounds ~normalize Plain type_)
   else if Well_known.is Storable trait then
     Some (Properties.decide_storable lookups ~list_bounds ~normalize type_)
+  else if Well_known.is View_by_value trait then
+    Some
+      (match normalize type_ with
+      | Types.Named { path; _ } ->
+          if Option.is_some (classify_view_by_value lookups path) then Properties.Holds
+          else Properties.Fails
+      | (Types.Parameter _ | Types.Projection _) as open_type ->
+          if
+            List.exists
+              (fun (bound : Types.trait_reference) -> Path.equal bound.trait trait)
+              (Properties.list_known_bounds lookups ~list_bounds open_type)
+          then Properties.Holds
+          else Properties.Depends_on open_type
+      | Types.Error _ | Types.Hole | Types.Variable _ -> Properties.Depends_on type_
+      | Types.Function _ | Types.Never | Types.Integer -> Properties.Fails)
   else None
 
 and list_matching_bounds lookups ~list_bounds (type_ : Types.ty) (wanted : Types.trait_reference) =
@@ -757,6 +861,8 @@ and normalize lookups ~list_bounds ?defining (type_ : Types.ty) : Types.ty =
   Types.map
     ~map_capabilities:(normalize_capabilities lookups ~list_bounds)
     (function
+      | Types.Named _ as type_ when Types.is_view type_ ->
+          Some (normalize_view lookups ~list_bounds ?defining (normalize (Types.strip_view type_)))
       | Types.Projection { base; trait; name } -> (
           let base = normalize base in
           let trait = read_declaring_type_trait lookups ~base trait name in
@@ -774,6 +880,40 @@ and normalize lookups ~list_bounds ?defining (type_ : Types.ty) : Types.ty =
               | None -> Some (Types.Projection { base; trait; name })))
       | _ -> None)
     type_
+
+and normalize_view lookups ~list_bounds ?defining (viewed : Types.ty) : Types.ty =
+  let normalize = normalize lookups ~list_bounds ?defining in
+  match viewed with
+  | _ when Types.is_view viewed -> viewed
+  | Types.Error _ | Types.Hole | Types.Never | Types.Integer | Types.Function _ -> viewed
+  | Types.Variable _ -> Types.make_view viewed
+  | Types.Parameter _ | Types.Projection _ ->
+      if Properties.decide_property lookups ~list_bounds ~normalize Plain viewed = Holds then viewed
+      else Types.make_view viewed
+  | Types.Named { path; arguments } -> (
+      if
+        Properties.decide_property lookups ~list_bounds ~normalize Plain viewed = Holds
+        && not (holds_array lookups viewed)
+      then viewed
+      else
+        match
+          (classify_view_by_value lookups path, Definition.find_type_interface lookups path)
+        with
+        | Some (Wrapper held), Some interface
+          when List.length interface.type_generics = List.length arguments ->
+            Types.Named
+              {
+                path;
+                arguments =
+                  List.map2
+                    (fun (generic : Types.generic) (argument : Types.argument) ->
+                      match argument with
+                      | Type argument when List.mem generic.generic held ->
+                          Types.Type (normalize_view lookups ~list_bounds ?defining argument)
+                      | argument -> argument)
+                    interface.type_generics arguments;
+              }
+        | _ -> Types.make_view viewed)
 
 and normalize_in_impl lookups ~list_bounds (impl : Types.impl_interface) type_ =
   Types.map
@@ -1032,31 +1172,36 @@ let is_plain = has_property Plain
 let is_view = has_property View
 let holds_function = has_property Holds_function
 
-let rec holds_array ?(containing = []) lookups (type_ : Types.ty) =
+let rec holds_function_accepting ?(containing = []) lookups (stored : Types.function_type)
+    (type_ : Types.ty) =
+  let holds_in = holds_function_accepting ~containing:(type_ :: containing) lookups stored in
   match type_ with
+  | Function held -> List.map fst held.inputs = List.map fst stored.inputs
   | Named _ when List.exists (Types.equal type_) containing -> false
+  | Named _ when List.length containing > Properties.recursion_limit -> true
   | Named { path; arguments } -> (
-      Types.is_builtin Array type_
-      ||
+      let holds_in_fields fields =
+        List.exists (fun (field : Types.field) -> holds_in field.field_type) fields
+      in
       match Definition.find_type_interface lookups path with
-      | Some interface ->
-          let holds_array_in fields =
-            List.exists
-              (fun (field : Types.field) ->
-                holds_array ~containing:(type_ :: containing) lookups field.field_type)
-              fields
-          in
-          Option.fold ~none:false ~some:holds_array_in
+      | Some ({ shape = Record _; _ } as interface) ->
+          Option.fold ~none:false ~some:holds_in_fields
             (Types.instantiate_fields interface arguments)
-          || List.exists
-               (fun (variant : Types.variant) ->
-                 Option.fold ~none:false ~some:holds_array_in variant.fields)
-               (Option.value ~default:[] (Types.instantiate_variants interface arguments))
+      | Some ({ shape = Sum _; _ } as interface) ->
+          List.exists
+            (fun (variant : Types.variant) ->
+              Option.fold ~none:false ~some:holds_in_fields variant.fields)
+            (Option.value ~default:[] (Types.instantiate_variants interface arguments))
+      | Some { shape = Builtin_type _; _ } ->
+          List.exists
+            (function Types.Type argument -> holds_in argument | Types.Value _ -> false)
+            arguments
+      | Some { shape = Todo_type; _ } -> true
       | None -> false)
   | Parameter _ | Projection _ -> true
-  | Function _ | Never | Integer | Variable _ | Hole | Error _ -> false
+  | Never | Integer | Variable _ | Hole | Error _ -> false
 
-let holds_array lookups type_ = holds_array lookups type_
+let holds_function_accepting lookups stored type_ = holds_function_accepting lookups stored type_
 
 let binding_may_alias lookups ~list_bounds (mode : Language.Mode.t) type_ =
   match mode with

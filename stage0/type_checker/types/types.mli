@@ -31,9 +31,10 @@ and function_type = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
+  may_modify_captures : bool;
 }
 
-and result = Returns of ty | Lends of Language.Mode.t * ty
+and result = Returns of ty | Lends of ty
 
 and capability =
   | Built_in of Language.Builtin_capability.t
@@ -48,7 +49,7 @@ and capability =
 and condition = bound_condition list
 and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = private capability list
-and cost = { amortized : bool; resource : resource; bound : cost_bound }
+and cost = { amortized : bool; expected : bool; resource : resource; bound : cost_bound }
 and modified = { position : int; field_path : string list; is_elements : bool }
 
 and resource =
@@ -86,9 +87,10 @@ val find_builtin : ty -> Language.Builtin_type.t option
 val is_well_known : Well_known.t -> ty -> bool
 val find_viewed : ty -> ty option
 val strip_view : ty -> ty
+val may_modify_captures : ty -> bool
+val holds_modifying_function : ty -> bool
 val is_view : ty -> bool
 val make_view : ty -> ty
-val is_viewable : ty -> bool
 val erase_views : ty -> ty
 val find_integer_bits : ty -> (int * bool) option
 val find_integer_range : ty -> (Z.t * Z.t) option
@@ -211,6 +213,7 @@ type parameter_info = { name : string; mode : Language.Mode.t; type_ : ty; has_d
 
 val list_capture_free_parameters : parameter_info list -> string list
 val mentions_specification_only_type : parameter_info list -> result -> bool
+val never_allocates : function_type -> bool
 
 type signature = {
   generics : generic list;

@@ -17,6 +17,7 @@ type reference =
   | Static of int
   | Helper of C_runtime.helper
   | Capability of Path.t
+  | Site_file of int
 
 type t =
   | Text of string
@@ -30,6 +31,5 @@ val empty : t
 val ( ++ ) : t -> t -> t
 val join : string -> t list -> t
 val render_braces : t list -> t
-val render_key_name : key -> string
 val render : t -> resolve:(reference -> string) -> string
 val render_segments : t -> site:Lowered.site option -> resolve:(reference -> string) -> segment list

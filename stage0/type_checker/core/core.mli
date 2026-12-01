@@ -115,7 +115,7 @@ and kind =
   | Specification_function of { function_ : specification_function; arguments : expression list }
   | Method_cost of { metric : Language.Metric.t; method_ : operand target }
 
-and capture = { local : local; type_ : Types.ty }
+and capture = { local : local; type_ : Types.ty; is_modified : bool }
 
 and specification_function =
   | Log
@@ -161,7 +161,7 @@ and statement_kind =
   | Concurrent of statement list
   | Proof of block
   | Assert of { condition : condition; by : Language.Proof_method.t option }
-  | Yield of { mode : Language.Mode.t; part : operand }
+  | Yield of operand
 
 and iteration =
   | Integer_range of { start : expression; stop : expression; inclusive : bool }
@@ -171,7 +171,15 @@ and iteration =
 and elements = { count : expression; position : pattern; element : place; lends : Language.Mode.t }
 and loop_clause = Invariant of expression | Decreases of expression list | Cost of cost
 and 'clause conditional = { holds_when : Types.condition; clause : 'clause }
-and cost = { origin : origin; amortized : bool; resource : resource; bound : bound }
+
+and cost = {
+  origin : origin;
+  amortized : bool;
+  expected : bool;
+  resource : resource;
+  bound : bound;
+}
+
 and resource = Metric of Language.Metric.t | Calls of calls_target
 
 and calls_target =

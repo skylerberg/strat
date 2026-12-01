@@ -177,7 +177,7 @@ let draw (progress : progress) =
 
 let handle_progress progress ~build_ended (event : Backend.progress) =
   match event with
-  | Compiling _ -> Workspace_backend.show_progress event
+  | Compiling _ | Evaluating _ -> Workspace_backend.show_progress event
   | Running _ ->
       let now = read_microseconds () in
       build_ended := Some now;

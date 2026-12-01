@@ -9,6 +9,7 @@ type associated = Types.associated_kind = Associated_type | Associated_capabilit
 type kind_mismatch = Value_for_type | Type_for_value
 type value_condition = In_capability_method | Joined_with_bound
 type recipient = Main | Test
+type view_by_value_failure = Held_by_opaque_type | Not_held_by_wrapper | Viewed_by_pointer
 
 type member_kind =
   | Field_member
@@ -190,6 +191,12 @@ type t =
   | Derives_inferred of { at : Source.origin; written : Source.origin Description.range }
   | Field_not_derivable of { at : Source.origin; written : Source.origin Description.range }
   | Potential_not_plain of { at : Source.origin }
+  | View_by_value_field of {
+      at : Source.origin;
+      field : string;
+      field_type : Types.ty;
+      failure : view_by_value_failure;
+    }
   | Field_lacks_impl of {
       at : Source.origin;
       type_ : Types.ty;
@@ -199,7 +206,7 @@ type t =
   | Restated_requires of { at : Source.origin; name : string; declared_by : Path.t }
   | Restated_decreases of { at : Source.origin; name : string; declared_by : Path.t }
   | Restated_modifies of { at : Source.origin; name : string; declared_by : Path.t }
-  | Not_viewable_type of { at : Source.origin; type_ : Types.ty }
+  | Misplaced_captures_clause of { at : Source.origin }
   | Indexed_modified_part of { at : Source.origin }
   | Not_a_modified_part of { at : Source.origin }
   | Modified_non_parameter of { at : Source.origin; name : string }

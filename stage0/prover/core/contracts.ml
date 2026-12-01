@@ -16,6 +16,37 @@ let make_trait_substitution (lookups : Lookups.t) (trait : Types.trait_reference
     (Interface.Definition.read_trait_interface lookups.interface trait.trait).trait_generics
     ~self:ty trait
 
+let is_hidden_from (lookups : Lookups.t) ~(current : Path.module_ option) path =
+  match lookups.interface.find_key path with
+  | None -> false
+  | Some key -> (
+      match lookups.read_visibility key with
+      | Private -> current <> Some key.module_
+      | Internal ->
+          Option.fold ~none:true
+            ~some:(fun (current : Path.module_) ->
+              Path.compare_package current.package key.module_.package <> 0)
+            current
+      | Public | Public_opaque -> false)
+
+let names_hidden_definition (environment : State.environment) (clause : Mir.formula) =
+  let lookups = environment.lookups in
+  let current =
+    Option.map
+      (fun (key : Names.key) -> key.module_)
+      (lookups.interface.find_key environment.current)
+  in
+  let is_hidden = ref false in
+  Mir.iter_formula
+    (fun statement ->
+      List.iter
+        (fun (edge : Call_edges.edge) ->
+          let paths = match edge with Calls path -> [ path ] | Passes { code; _ } -> code in
+          if List.exists (is_hidden_from lookups ~current) paths then is_hidden := true)
+        (Call_edges.list_statement_edges lookups.interface Types.no_substitution statement))
+    clause;
+  !is_hidden
+
 let find_clauses (lookups : Lookups.t) path callee =
   Option.map
     (fun (contract : Mir.contract) ->
@@ -26,7 +57,8 @@ let find_clauses (lookups : Lookups.t) path callee =
         requires = contract.requires;
         ensures = contract.ensures;
         decreases = contract.decreases;
-        costs = contract.costs;
+        costs = List.filter (fun (cost : Mir.cost) -> not cost.expected) contract.costs;
+        expected_costs = List.filter (fun (cost : Mir.cost) -> cost.expected) contract.costs;
         callbacks = contract.callbacks;
         inherited = false;
         bindings = Types.no_substitution;
@@ -102,7 +134,18 @@ let find_callee (environment : State.environment) path =
           known_clauses =
             lazy
               (Option.map
-                 (fun (source, _, origin) -> (origin, find_clauses lookups path source))
+                 (fun (source, _, origin) ->
+                   ( origin,
+                     Option.map
+                       (fun (clauses : State.clauses) ->
+                         {
+                           clauses with
+                           ensures =
+                             List.filter
+                               (fun clause -> not (names_hidden_definition environment clause))
+                               clauses.ensures;
+                         })
+                       (find_clauses lookups path source) ))
                  (find_source lookups path));
         }
       in
@@ -111,6 +154,29 @@ let find_callee (environment : State.environment) path =
 
 let read_signature (environment : State.environment) path =
   Lazy.force (find_callee environment path).known_signature
+
+let bind_generics (environment : State.environment) path (instantiation : Types.instantiation)
+    ~fixed =
+  let generics, capability_parameters =
+    match read_signature environment path with
+    | Some (signature : Types.signature) ->
+        ( List.map (fun (generic : Types.generic) -> generic.generic) signature.generics,
+          signature.capability_parameters )
+    | None -> ([], [])
+  in
+  let rec bind_remaining substitution parameters arguments =
+    match (parameters, arguments) with
+    | parameter :: parameters, argument :: arguments ->
+        bind_remaining (Types.bind_argument parameter argument substitution) parameters arguments
+    | _ -> substitution
+  in
+  Types.combine_substitutions
+    (bind_remaining fixed
+       (List.filter
+          (fun parameter -> Option.is_none (Types.find_argument parameter fixed))
+          generics)
+       instantiation.type_arguments)
+    (Types.make_capability_substitution capability_parameters instantiation.capability_arguments)
 
 let list_modified_parts (environment : State.environment) path position =
   Option.bind (read_signature environment path) (fun signature ->
@@ -135,7 +201,8 @@ let make_contract ?trait_clauses (environment : State.environment) path callee_c
                     Compiler_bug.raise_bug ~stage:"Prover" "a capability's base has a condition")
               (Facts.remove_panic signature.uses)))
         && List.for_all
-             (fun (info : Types.parameter_info) -> info.mode <> Language.Mode.Mut)
+             (fun (info : Types.parameter_info) ->
+               info.mode <> Language.Mode.Mut && not (Types.may_modify_captures info.type_))
              signature.parameters
         && match signature.receiver with Some (Mut, _) -> false | _ -> true)
     | None -> false

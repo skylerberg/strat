@@ -56,6 +56,7 @@ type buffer =
   | Storage_empty
   | Storage_with_capacity
   | Storage_length
+  | Storage_at
   | Storage_capacity
   | Storage_set_capacity
   | Storage_lengthen
@@ -72,8 +73,6 @@ type buffer =
   | Storage_model
   | Array_model
   | Storage_address
-
-type lend = Storage_at
 
 type runtime =
   | Crash
@@ -96,7 +95,7 @@ type runtime =
   | Libc of Libc.function_
   | Libc_number of Libc.number
 
-type operation = Scalar of scalar | Buffer of buffer | Lend of lend | Runtime of runtime
+type operation = Scalar of scalar | Buffer of buffer | Runtime of runtime
 
 let list_scalar_operations =
   [
@@ -150,6 +149,7 @@ let list_buffer_operations =
     Storage_empty;
     Storage_with_capacity;
     Storage_length;
+    Storage_at;
     Storage_capacity;
     Storage_set_capacity;
     Storage_lengthen;
@@ -167,8 +167,6 @@ let list_buffer_operations =
     Array_model;
     Storage_address;
   ]
-
-let list_lend_operations = [ Storage_at ]
 
 let list_runtime_operations =
   [
@@ -196,7 +194,6 @@ let list_runtime_operations =
 let operations =
   List.map (fun operation -> Scalar operation) list_scalar_operations
   @ List.map (fun operation -> Buffer operation) list_buffer_operations
-  @ List.map (fun operation -> Lend operation) list_lend_operations
   @ List.map (fun operation -> Runtime operation) list_runtime_operations
 
 let show_scalar : scalar -> string = function
@@ -248,6 +245,7 @@ let show_buffer : buffer -> string = function
   | Storage_empty -> "storage_empty"
   | Storage_with_capacity -> "storage_with_capacity"
   | Storage_length -> "storage_length"
+  | Storage_at -> "storage_at"
   | Storage_capacity -> "storage_capacity"
   | Storage_set_capacity -> "storage_set_capacity"
   | Storage_lengthen -> "storage_lengthen"
@@ -264,8 +262,6 @@ let show_buffer : buffer -> string = function
   | Storage_model -> "storage_model"
   | Array_model -> "array_model"
   | Storage_address -> "storage_address"
-
-let show_lend : lend -> string = function Storage_at -> "storage_at"
 
 let show_runtime : runtime -> string = function
   | Crash -> "crash"
@@ -300,7 +296,6 @@ let show_runtime : runtime -> string = function
 let show_operation = function
   | Scalar operation -> show_scalar operation
   | Buffer operation -> show_buffer operation
-  | Lend operation -> show_lend operation
   | Runtime operation -> show_runtime operation
 
 let make_operation_path operation =
@@ -310,19 +305,20 @@ let has_contract = function
   | Buffer
       ( Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen
       | Storage_shorten | Storage_push | Storage_pop | Storage_insert | Storage_remove
-      | Storage_swap | Storage_range | Storage_from_array | Array_from_storage | Find_byte )
+      | Storage_swap | Storage_range | Storage_from_array | Array_from_storage | Compare_bytes
+      | Find_byte )
   | Runtime (Handle_from | Handle_descriptor) ->
       true
   | Buffer
-      ( Compare_bytes | Storage_length | Storage_capacity | Storage_as | Storage_address
+      ( Storage_length | Storage_at | Storage_capacity | Storage_as | Storage_address
       | Storage_model | Array_model )
-  | Scalar _ | Lend _ | Runtime _ ->
+  | Scalar _ | Runtime _ ->
       false
 
 let may_abort = function
   | Runtime Crash | Buffer (Storage_with_capacity | Storage_set_capacity | Storage_from_array) ->
       true
-  | Scalar _ | Lend _ | Buffer _ | Runtime _ -> false
+  | Scalar _ | Buffer _ | Runtime _ -> false
 
 let make_contract_path operation =
   Path.Top { module_ = Well_known.intrinsic_contracts; name = show_operation operation }
@@ -357,10 +353,9 @@ let classify_cost = function
       | Round_to_even | To_bits | From_bits | Is_nan | Leading_zeros | Trailing_zeros | Count_ones
       | Swap_bytes | Rotate_left | Rotate_right | Multiply_high | Discriminant )
   | Buffer
-      ( Storage_empty | Storage_length | Storage_capacity | Storage_pop | Storage_swap
+      ( Storage_empty | Storage_length | Storage_at | Storage_capacity | Storage_pop | Storage_swap
       | Storage_range | Storage_as | Storage_address | Array_from_storage | Storage_model
       | Array_model | Storage_lengthen | Storage_shorten | Storage_push )
-  | Lend Storage_at
   | Runtime
       ( Crash | Handle_from | Handle_descriptor | Handle_release | Report_tests_to | Live_blocks
       | Libc_number _ | System_is_os _ | System_is_architecture _ ) ->

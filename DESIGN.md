@@ -336,9 +336,10 @@ signatures it calls (*local reasoning*).
 | Use of a reference | Replacement |
 |---|---|
 | Pass an argument by reference | [Parameter modes](#parameter-modes) and [views](#views) |
-| Return a reference to a part of a value | [Lending methods](#lending-methods) |
+| Return a read-only reference to a part of a value | A returned [view](#views) |
+| Return a mutable reference to a part of a value | [Lending methods](#lending-methods) |
 | Iterate with an iterator that borrows its collection | [Loops](#loops) by position, and [cursors](#cursors) |
-| Capture a variable in a closure | Capture by view ([Lambdas](#lambdas)) |
+| Capture a variable in a closure | Capture by view, or lent `mut` for one call through the lambda's `modifies` ([Lambdas](#lambdas)) |
 | Share mutable state between threads | A capability implementation ([Concurrency](#concurrency)) |
 
 ### Parameter modes
@@ -393,16 +394,44 @@ invalidates the check of that body alone (*O(change)*). The cost is that no
 data structure holds a view after the function returns. Code that keeps a
 value takes it as `own` or copies it.
 
-**A returned view is assumed to view every read-only and view argument.** A
-signature therefore never says which argument the result views. Rust says
-which with a lifetime parameter. Truss's rule over-approximates: an argument
-that the result does not view stays immutable while the result is live. The
-rule excludes `Plain` arguments, such as indexes, so that case is rare.
+**A returned view is assumed to view every read-only and view argument, and
+every argument passed `mut`.** A signature therefore never says which
+argument the result views. Rust says which with a lifetime parameter.
+Truss's rule over-approximates: an argument that the result does not view
+stays immutable while the result is live. The rule excludes `Plain`
+arguments, such as indexes, so that case is rare. A `mut` argument is
+included so that a method such as `Peekable.peek(mut self)`, which advances
+its cursor before it returns a view of the buffered element, needs no
+second kind of signature.
 
-**A view is a mode of `List` and `String`, written `view T`, not a separate
-type.** A second type would duplicate every collection method and force
-copies across APIs. With one type, ownership of storage is stated only where
-it matters: fields, type arguments, return types, and stored parameters.
+**A view is a mode of a type, written `view T`, not a separate type.** A
+second type would duplicate every method and force copies across APIs. With
+one type, ownership is stated only where it matters: fields, type
+arguments, return types, and stored parameters. Every type has a view, so a
+method hands out read access to any part by returning `view T`, and a record
+holds a borrowed part in a field of type `view T`.
+
+**A view never costs a copy proportional to the value.** A view of most
+types is a pointer, or the value itself when the value is at most 16 bytes
+and holds no `Array`, which is how a read-only parameter is passed. Copying
+a record to make its view would make an innocent-looking `-> view T` cost as
+much as `-> T`.
+
+**A view of a `Plain` type without an `Array` is the type itself.** Such a
+view would be a copy anyway, and a name bound to such a value is already a
+copy, so `view Int64` and `Int64` are one type and no API needs to choose.
+
+**`ViewByValue` lets a library type say how its view is laid out.** A view
+of a `List` must be a `List`, not a pointer to one: a `List[view String]`
+must pass where a read-only `List[String]` is expected, and a range of a list
+is a `view List` that no place holds. A type declares `ViewByValue` to opt
+in, and the compiler checks the declaration, so `List` and `String` follow
+the same rule as a user's `Rope`. A *header*, such as `List` or `Map`, holds
+only pointers and `Plain` data, so its view is a copy of its bytes. A
+*wrapper*, such as `Option`, holds its type parameters, so its view is the
+wrapper of views, and `Option[view String]` is what `get` returns. The trait
+is never derived from the fields alone, because a view of every record of
+`String` fields would then copy all its fields.
 
 **Views are read-only; elements are mutated through a mutable range,** as in
 `sort(mut items[1..])`. Mutable access always names the underlying place so
@@ -425,8 +454,8 @@ and `clamp`), so views work in `sort`.
 | Generic code that stores a value requires `Storable`. | A type parameter may stand for a view; the bound prevents generic code from letting a view escape. |
 | `mut` access is never stored. | It lasts for one call, loop iteration, or `provide mut` block, so ownership checks never track mutable references across statements. |
 | A range passes `mut` only to a parameter declared `modifies items[..]`. | A range has no capacity of its own, so `push` would overwrite adjacent elements. `modifies items[..]` guarantees unchanged length so one function serves both lists and ranges. |
-| Read-only arguments ignore `view` when matching parameter types. | A view shares the layout of its owned type and read-only parameters cannot mutate, drop, or store it, letting `view String` look up `Map[String, Int64]` without allocating. |
-| A `List` or `String` place at an undecided type parameter infers a view (e.g., `Some(names[0])`). | Moving the place is illegal; inferring a zero-cost tracked view avoids requiring `copy()` unless ownership is declared. |
+| Read-only arguments ignore `view` when matching parameter types: at the top level for every type, and inside a type argument only for a header. | A view of a header shares the header's layout and read-only parameters cannot mutate, drop, or store it, letting `view String` look up `Map[String, Int64]` without allocating. A view of another type inside a type argument is a pointer, so `List[view Declaration]` is laid out unlike `List[Declaration]`. |
+| A place of a header type at an undecided type parameter infers a view (e.g., `Some(names[0])`). | Moving the place is illegal; inferring a zero-cost tracked view avoids requiring `copy()` unless ownership is declared. A place of another type is not inferred as a view, because its view inside a type argument is a pointer, so an inferred `Option[view Cell]` would not pass where a read-only `Option[Cell]` is expected. |
 | A parameter declared `T` is borrowed for the call; `view T` may be stored in the result. | Most functions only read arguments, so `T` promises nothing stays borrowed while `view T` alerts the caller's ownership check. |
 
 ### Lending methods
@@ -437,9 +466,21 @@ Rules: [Lending methods](SPECIFICATION.md#lending-methods),
 A method cannot return `mut` access to a part of `self`, because `mut`
 access is never stored, and `scores[i] += 1` needs that access. A lending
 method lends the part to the caller instead, for the rest of the caller's
-statement. Indexing a type other than a `List` or an `Array` is
-a lending method of the trait `core.Index`, so a user's collection gets
-the syntax of a `List`.
+statement. Mutating an element of a type other than a `List` or an `Array`
+calls a lending method of the trait `core.IndexMut`, so a user's collection
+gets the syntax of a `List`.
+
+**Only `mut` access is lent.** Read access is a returned view, which lasts
+as long as the caller uses it rather than one statement, and which a `let`,
+a record field, or a loop can hold. Two mechanisms for read access would
+make every API choose between them, and the statement-scoped one forced
+callers to copy whatever they wanted to keep.
+
+**A lent part is a place of the first parameter.** Lending a constructed
+value, such as `Some(mut self.items[0])`, would need code after the lend to
+write the caller's changes back into the places it was built from. Since a
+lent part is a place, a lending call compiles to a call that returns a
+pointer to it.
 
 **No code of a lending method runs after the lend.** Swift's `_read` and
 `_modify` accessors also lend a part for one access, but they are
@@ -459,8 +500,7 @@ mutated. Such a type takes the new value in an ordinary method, as
 | Rule | Reason |
 |---|---|
 | Reading an element and mutating it in place are separate traits, `Index` and `IndexMut`. | A packed collection such as `BitSet` has no place to lend `mut`; it implements `Index` and `IndexAssign`. |
-| A method may lend a computed value, and mutating it is not written back. | Writing back would require code to run after the lend. |
-| A method lends a part of its first parameter or a whole value it built, never a part of an owned local. | The method's stack frame need not outlive the call, so it compiles as an ordinary function and supports recursion. |
+| A method lends a place of its first parameter, never a value it built or a part of an owned local. | The method's stack frame need not outlive the call, so it compiles as an ordinary function that returns a pointer and supports recursion. |
 | A lending call lends its whole receiver. | The method was proven assuming nothing else accesses `self` while the part is lent. |
 | An element or range of a `List` or `Array` is a place, not a lending call. | A lending call locks its whole receiver; treating elements as places lets disjoint elements such as `mut items[0]` and `items[1]` pass side by side. |
 
@@ -469,7 +509,8 @@ mutated. Such a type takes the new value in an ordinary method, as
 Rules: [Loops](SPECIFICATION.md#loops).
 
 A `for` loop over a collection visits it by position: the loop evaluates
-`count()` once, and each iteration is lent `element(position)`. The
+`count()` once, and each iteration binds the view `element(position)`
+returns. The
 alternative is a generator: a method that is suspended between
 iterations. A generator keeps its locals alive across the loop's body, and
 it needs rules for the code that runs when the loop exits early. That is
@@ -477,7 +518,7 @@ the coroutine that lending methods avoid.
 
 In a loop by position, the collection's code runs only inside `count` and
 `element`. A loop over a `List` or an `Array` calls no
-`element`: each iteration is lent the element place `items[position]`. The
+`element`: each iteration binds the element place `items[position]`. The
 ownership check, the prover, and code generation therefore treat the loop as
 a loop over a range of positions, and it compiles to a plain loop. The
 prover takes the loop's facts from the contract of `element`: each position
@@ -519,12 +560,15 @@ be stored, passed, and returned.
 Rules: [Lambdas](SPECIFICATION.md#lambdas),
 [Function types](SPECIFICATION.md#function-types).
 
-A lambda captures local variables by view and cannot mutate them. Read-only
-capture makes every lambda safe to call in `parallel` blocks and lets Truss
-use a single function type instead of Rust's `Fn`, `FnMut`, and `FnOnce`.
-The cost is that closures cannot accumulate mutable state: stateful
-iteration uses `for` or `fold`, and stateful callbacks use a record
-implementing a trait.
+A lambda captures local variables by view. It mutates a captured variable
+only if its `modifies` clause lists the variable, as in
+`fn(item) modifies total { total += item }`, and such a lambda is passed only
+to a parameter whose function type says `modifies captures`. Every other
+lambda reads its captures only, so a callee may call it from `parallel`
+branches and a proof may treat it as a function of its inputs. One function
+type covers what Rust splits into `Fn` and `FnMut`: the `modifies captures`
+clause marks the second, and an `own` parameter marks a function that can be
+stored.
 
 A lambda has no `requires` or `ensures` clauses of its own. Its
 preconditions come from the callee's parameter type: for example,
@@ -536,6 +580,15 @@ the callee's contract can reference as `make.ensures(index, element)`
 | Rule | Reason |
 |---|---|
 | Only a lambda that captures nothing can be stored; function parameters are non-escaping unless `own`. | A capturing lambda is a view, and a view cannot escape. |
+| A lambda views each variable it captures, even a variable that is itself a view, and cannot outlive the variable's scope. | A lambda's environment holds the address of each captured variable, so evaluating a lambda copies nothing and allocates nothing. One environment per lambda in each call of the enclosing function then serves every evaluation: the closures alive at once all see the same scopes of their variables. |
+| A lambda lists in `modifies` the captured variables that it mutates. | *Local reasoning.* The call names every variable that it may change, as `mut x` does for an argument. Without the clause, a callback that threads state takes it as a `mut` parameter, and every helper that passes the callback on repeats that parameter and its type. |
+| Only a parameter whose type says `modifies captures` accepts a lambda with `modifies`. | The clause is the callee's promise to call the function sequentially. A callee may call a parameter without it from `parallel` branches, which would race on the lambda's variables. |
+| A callee never calls two `modifies captures` functions at once, and one call may pass several lambdas that modify the same variables. | A visitor with several callbacks, such as one for entering a node and one for leaving it, keeps one state. The cost falls on the rarer callee that would run two callbacks concurrently. A lambda that only reads a variable another one modifies stays rejected, since a proof of it assumes that its captures do not change. |
+| `modifies captures` is a clause of the function type, not a `mut` mode on the parameter. | The callee never mutates the function value, and `mut visit` would read as if it did. The clause names the modified variables: the argument's captures. |
+| A lambda with `modifies` is written as an argument and lends its variables for that call alone. | `mut` access is never stored. Each listed variable is a `mut` argument of the call that the callee does not see, so the checks of `mut` arguments cover it: aliasing among arguments, invariants at the call, races between branches, and the facts a proof keeps across the call. No lifetimes are needed. |
+| A lambda cannot list a variable whose type holds a view or a function. | The lambda could store in the variable a view of a value that ends first. Rejecting the listing is simpler than tracking what each call of the lambda stores. |
+| A function that may modify its captures is called and passed only by its name, and no type argument holds it. | Every call is then a use of one place, so the race check sees two branches that call it. An alias would hide the second call, and generic code cannot tell that a value of a type parameter may modify its captures. |
+| The prover forgets the value of each variable that a lambda modifies, across the call and at each call of the lambda. | Each call may see values that earlier calls left. A `for` loop with an `invariant` is the tool when a proof needs the accumulated value. |
 | Lambda parameter types are decided before the body is checked. | *Local reasoning.* Checking the body first, as in Rust, produces distant "type annotations needed" errors. |
 | A lambda parameter may annotate its mode and type. | Because inference stops at the statement ([Functions](#functions)), annotations avoid restating full types on stored lambdas or generic callees. |
 | Parameter annotations write modes as signatures do; unannotated parameters write none. | Modes match signatures uniformly, and a bare mode keyword on a new binding would add no clarity. |
@@ -1272,8 +1325,8 @@ override a provided method with a faster one. This covers most uses of
 specialization, with no overlapping `impl`s.
 
 **An `impl` can promise more than its trait:** a stronger postcondition.
-`Index` can then say nothing about the lent part, while the `impl` for
-`List` says which element it is.
+`Index` can then say nothing about the element `at` returns, while the
+`impl` for `List` says which element it is.
 
 **An `impl` method keeps its trait's exact precondition.** It may restate
 the precondition in the type's own terms (such as `key < self.length()` for
@@ -1295,7 +1348,7 @@ assumptions.
 | A conditional `impl` of a restating subtrait adds its clauses under the `impl`'s bounds. | `Skip`'s `next` proves decreasing `remaining()` under `Source: FiniteCursor`, matching a `when` clause. |
 | A restated method adds only `ensures` and `cost`, and has no body. | Callers through the supertrait keep their obligations, and a body would give one method two implementations. |
 | A trait can require other traits. | Laws can then span traits: `Ordered` requires `Equal` so `agrees_with_equal` relates `compare` to `==`. |
-| `Hash.hash` returns the updated `Hasher` instead of mutating it. | Specifications cannot call functions with `mut` parameters, so returning `Hasher` lets `agrees_with_equal` state that equal values hash alike. |
+| `Hash.hash` returns the updated `Hasher` instead of mutating it. | Specifications cannot call functions with `mut` parameters, so returning `Hasher` lets the contract of `hash` state that it writes exactly the words of `encoding`. |
 | A type has one `impl` of each trait. | Two traits that both require `Equal` share that `impl`, preventing the diamond problem. |
 
 ### Implementations
@@ -1651,14 +1704,19 @@ run to run, so tests stay deterministic and their results can be cached.
 **A `Map` resists hash flooding deterministically.** Randomized per-process
 hash seeds vary timing and allocation counts across runs, making tests near
 resource limits flaky. Instead, a key whose 16 probed slots are full moves
-into a fallback balanced tree sorted by the key's 64-bit hash and then by
-`Hash.tiebreak`, guaranteeing an `O(log n)` worst case that a `cost` clause
-can promise. Each tree node stores its entry's hash, so a search compares
-integers and calls `tiebreak` only where two full hashes are equal.
+into a balanced tree that belongs to its home slot, sorted by the key's
+64-bit hash and then by `Hash.tiebreak`, guaranteeing an `O(log n)` worst
+case that a `cost` clause can promise. Each tree node stores its entry's
+hash, so a search compares integers and calls `tiebreak` only where two full
+hashes are equal.
 
 | Rule | Reason |
 |---|---|
 | `Hash` declares `tiebreak`, a total order that agrees with `Equal`. | With only `==` and a hash, n keys that share one hash value take n comparisons to search, so no deterministic map proves a worst case below O(n). An order breaks the tie. In the standard library only `Map` hashes values, so the order belongs to `Hash`, and `derives Hash` writes both methods. |
+| `Hash` requires `Encode`, whose `encoding` gives the words that `hash` writes, and whose laws require that the encoding of one key is never a prefix of the encoding of an unequal key. | A hash function, seeded or not, can separate two keys only if they write different words. Before this law, `String` wrote its length after its bytes and `List` before its elements, so the records `("\0", [])` and `("", [0])` of a `String` and a `List[UInt64]` wrote the same words, and a hand-written `hash` could skip a field: such keys collide under every hash function. Distinct encodings alone do not survive concatenation, but prefix-free ones do, so a derived record's encoding is prefix-free when its fields' encodings are. |
+| The laws of `Encode` state that `encoding` agrees with `==` and is injective, and that two encodings that are not identical diverge. They do not state that unequal values diverge. | The prover instantiates a law on each term that matches its trigger. A law whose premise is `!(first == second)` triggers on every `==` between keys, and a proof about a `Map` holds many: each instance unfolds `encodings_diverge` and `starts_with` over two encodings, and simple proofs about the map's index reached the solver's step limit. A law on identical encodings triggers only where a proof compares encodings. The two laws together still give the divergence of unequal values. Each states its condition in its body, not in a `requires`, because a proof of a law assumes its `requires` in every assertion: a disequality of two encodings there made the solver compare the encodings of every pair of variants of a large sum. |
+| `encoding` and its laws belong to `Encode`, a trait of their own. | A recursive type's `encoding` calls `encoding` on its parts, which assumes the laws of their impl. If those laws were `Hash`'s, they would depend on the contract of `hash`, and the contract of `hash` reads `encoding`: a circular proof. `Ordered` and `Equal` are separate traits for the same reason. |
+| Each home slot has its own overflow tree. | A search walks only the tree of its key's home, whose keys all collide with that key, so its cost depends on how many keys share the home and not on every key that overflowed. Under a seeded hash the expected number of keys that share a home is constant, which an expected cost needs. Growth splits each tree by the one hash bit that separates its two new homes and rebuilds balanced trees from the sorted halves, in time linear in the tree and with no call of `hash` or `tiebreak`, so insertion keeps its amortized cost. |
 | `tiebreak` is not `Ordered.compare`. | `Ordered` gives a type `<` and `sort`, an order that callers observe. A key needs only some order, so a type does not gain `<` to be a key. |
 | `Map` stores keys and values in separate lists. | Lending a value `mut` (such as from `get_or_insert`) leaves the key list untouched, preserving the hash index invariant automatically. |
 | `retain` on `Map` and `SortedMap` passes key and value as two parameters. | `Map` has no `Entry` struct to lend, avoiding copies and sharing one callback shape across both map types. |
@@ -1749,7 +1807,7 @@ ARM64 program targets ARMv8.0 on Linux and Apple silicon on macOS.
 | A garbage collector, lifetimes, stored references, and mutable global state | [Values and ownership](#values-and-ownership) |
 | Destructors | [Handles](#handles) |
 | Generators and coroutines | [Lending methods](#lending-methods) and [Loops](#loops) |
-| Closures that mutate captured variables, trailing lambdas, short lambda forms, and implicit lambda parameters | [Lambdas](#lambdas) |
+| Stored closures that mutate captured variables, trailing lambdas, short lambda forms, and implicit lambda parameters | [Lambdas](#lambdas) |
 | Overloading (by parameter type or receiver mode) | [No overloading](#no-overloading) |
 | `into()` | Rust infers the target of `into()` from context, which is a common source of inference failures. A conversion names its target, as in `Int64.from_integer(count)`. |
 | `++`, `--`, and chained comparisons | [Operators](#operators) |

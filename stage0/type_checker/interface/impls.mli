@@ -179,8 +179,14 @@ val decide_property :
 
 val is_copyable : Lookups.t -> list_bounds:bounds -> Types.ty -> bool
 val is_plain : Lookups.t -> list_bounds:bounds -> Types.ty -> bool
+
+type view_by_value = Wrapper of Types.parameter list | Header
+
+val list_held_parameters : Types.type_interface -> Types.parameter list
+val classify_view_by_value : Lookups.t -> Path.t -> view_by_value option
 val is_view : Lookups.t -> list_bounds:bounds -> Types.ty -> bool
 val holds_function : Lookups.t -> list_bounds:bounds -> Types.ty -> bool
 val holds_array : Lookups.t -> Types.ty -> bool
+val holds_function_accepting : Lookups.t -> Types.function_type -> Types.ty -> bool
 val binding_may_alias : Lookups.t -> list_bounds:bounds -> Language.Mode.t -> Types.ty -> bool
 val collect_contents : Lookups.t -> list_bounds:bounds -> Types.ty -> Properties.contents

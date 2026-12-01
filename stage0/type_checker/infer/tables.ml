@@ -50,7 +50,7 @@ let show_resolution = function
   | Specification_value -> "specification"
 
 type literal = Integer_value of Z.t | Float_value of float
-type element_access = Sequence_element | Lent_by_call of call
+type element_access = Sequence_element | From_call of call
 
 type loop =
   | Integer_range of { element : Types.ty; inclusive : bool }
@@ -111,7 +111,7 @@ type elaboration =
   | Specification_call of specification_call
   | Converted_literal of { elements : literal_elements; call : call }
   | Record_update of { paths : (Syntax.id * string list) list }
-  | Lambda of { captures : (Syntax.id * Core.local) list }
+  | Lambda of { captures : (Syntax.id * Core.local) list; modified : Syntax.id list }
   | Loop of loop
   | Discarded
 
@@ -215,7 +215,7 @@ let map ~map_type ~map_argument ~map_capabilities (tables : t) : t =
             element =
               (match element with
               | Sequence_element -> Sequence_element
-              | Lent_by_call element -> Lent_by_call (map_call element));
+              | From_call element -> From_call (map_call element));
             lends;
           }
     | Pulled { cursor; cursor_call; remaining } ->
@@ -324,7 +324,7 @@ let list_arguments_at (tables : t) id =
   let list_loop = function
     | Integer_range { element; _ } -> [ Types.Type element ]
     | Elements { count; element = Sequence_element; _ } -> list_call count
-    | Elements { count; element = Lent_by_call element; _ } -> list_call count @ list_call element
+    | Elements { count; element = From_call element; _ } -> list_call count @ list_call element
     | Pulled { cursor; cursor_call; remaining; _ } ->
         (Types.Type cursor :: Option.fold ~none:[] ~some:list_call cursor_call)
         @ Option.fold ~none:[]
@@ -379,4 +379,15 @@ let publish (tables : t) : published =
       Array.map
         (function Some (Call { callee = Function { path; _ }; _ }) -> Some path | _ -> None)
         tables.elaborations;
+  }
+
+let union_published (first : published) (second : published) =
+  let union first second =
+    Array.map2 (fun first second -> if Option.is_some first then first else second) first second
+  in
+  {
+    types = union first.types second.types;
+    local_types = union first.local_types second.local_types;
+    resolutions = union first.resolutions second.resolutions;
+    callees = union first.callees second.callees;
   }

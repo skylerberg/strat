@@ -148,6 +148,22 @@ develop as well as make it easier to bootstrap the compiler in parts.
   and no value joins. An obligation checked at a return is then checked on
   the path of one branch, where it is located and can be refuted, and a
   value moved on one branch needs no drop flag.
+- **The control-flow graph keeps every branch of a `concurrent` or
+  `parallel` block.** `Graph.canonicalize` finds the reachable blocks with
+  the fork entering every branch, and keeps the block's join only when the
+  end of every branch is reachable. `Graph.list_block_successors` then
+  chains the branches of a block that has a join: the fork enters the
+  first branch, the end of each enters the next, and the last enters the
+  join. Branches cannot conflict, so a forward analysis that runs them in
+  this order derives the state that running them together leaves. A block
+  without a join keeps the fork entering every branch.
+- **A task group's exits belong to its fork or loop head, and every point
+  where a task may stop enters them:** the group's head, the end of every
+  branch or iteration, and every cancellation. At an exit, each branch may
+  not have started, may have ended, or may have stopped at its own exit, so
+  the move analysis gives a `let` of another branch a drop flag. Without the
+  flag, the exit would free a value that a branch that never started left
+  unset, a double free, or leak a value that such a branch would have moved.
 
 ### Progress
 
@@ -571,6 +587,13 @@ develop as well as make it easier to bootstrap the compiler in parts.
   the group's functions limited, `Contract_axioms.run_limiting`, which the
   unfolding of a definition matches. A rank is never a trigger: it appears
   only in premises.
+
+  A law proven by induction is obliged once for each constructor of its
+  first value, `Translate.list_induction_cases`, as a structural induction
+  has one case for each constructor, and a failure names its case. In one
+  query the solver splits the variants of every value of the law at once,
+  and a type with many variants, such as stage1's `path.ItemPath`, takes it
+  past the step limit.
 - **`Callbacks` holds the rules of a function value.** A function value has
   two terms in the logic: its application, where its type uses no capability
   and has no `mut` input, and the relation that holds of the arguments and
@@ -776,7 +799,14 @@ develop as well as make it easier to bootstrap the compiler in parts.
   every fact read so far to `Logic.prune`. A fact whose premises, together
   with the premises of the goal, include a conjunct and its negation holds
   in every model of the negated goal, so `Logic.prune` drops it, then keeps
-  each remaining fact that names a symbol the goal reaches. A `match`
+  each remaining fact that names a symbol the goal reaches. A quantified
+  fact is kept only when the goal reaches every symbol of one of its
+  triggers, since E-matching instantiates it only at such a term. A
+  quantifier written in the code is kept when it names any symbol that the
+  goal reaches: the solver's pass with model-based instantiation uses it
+  without a ground term. `forall value in twins => value > 0` triggers on
+  `element`, which no other fact applies, and it is what proves
+  `twins.value > 0`. A `match`
   enters each arm under the negation of every earlier arm's test, so the
   query of one arm holds no fact of another. Without this, the query of
   the last of n arms holds the facts of all n, and the queries of a
@@ -822,7 +852,13 @@ develop as well as make it easier to bootstrap the compiler in parts.
   value built in place may unfold to `true`. A type whose validity is only
   the ranges of its fields has no predicate: its validity is those ranges,
   written where a premise asks for them, and nothing where a value is
-  assumed valid. A type that holds itself, as a tree does, has the
+  assumed valid. A law is the exception: its proof assumes each of its
+  values valid with the predicates of its parts, and every use of the law
+  takes the same premise. A record that holds a tree has no predicate, and
+  the laws of the tree's impls hold only of valid trees, so without the
+  parts' predicates no law of a derived impl on the record could be proven.
+  The ranges of scalar parts stay out of both: in a law's premise they
+  would become its trigger, a field selector that no use names. A type that holds itself, as a tree does, has the
   predicate even without invariants, since its constructor axioms state the
   ranges of every part. A valid tree has valid children, which an
   induction over the tree's size needs: for a recursive part whose type
@@ -1081,7 +1117,7 @@ stage0's database.
   duplicate or derived.
 - **A stage keys its result for a definition by the definition's
   `DefinitionId`.** No stage copies a definition's syntax:
-  `Program.read_definition` lends it from its file's tree.
+  `Program.read_definition` returns a view of it in its file's tree.
 - **A node's location is its definition and its node id.** `Program.locate`
   gives the node's span in its file. A value that refers to a node of
   another definition, such as `catalog_front.Node.InDefinition` or the

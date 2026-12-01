@@ -18,7 +18,8 @@ type FormBuilder(
   resolved: resolve.Resolved,
   tables: Tables,
   tables_with_holes: Option[Tables],
-  context: interface.Elaborator,
+  bounds: interface.Bounds,
+  written_capabilities: Map[UInt64, List[types.CapabilityUse]],
   law_parameters: List[LawParameterType],
   package: path.Package,
   next_node_id: UInt64,
@@ -178,10 +179,8 @@ fn make_place(node: core.Expression) -> core.Place {
   }
 }
 
-fn form_bounds(form: FormBuilder, interface_table: interface.InterfaceTable) -> interface.Bounds
-  uses Panic
-{
-  form.context.list_known_bounds(interface_table)
+fn form_bounds(form: FormBuilder) -> interface.Bounds {
+  form.bounds.copy()
 }
 
 fn form_normalize(form: FormBuilder, program: names.Program, interface_table: interface.InterfaceTable, value_type: types.Type) -> types.Type
@@ -190,7 +189,7 @@ fn form_normalize(form: FormBuilder, program: names.Program, interface_table: in
   match interface.normalize(
     interface_table,
     program,
-    form_bounds(form, interface_table),
+    form_bounds(form),
     value_type,
   ) {
     Ok(normalized) => normalized
@@ -215,7 +214,7 @@ fn form_find_evidence(
   match interface.find_evidence(
     interface_table,
     program,
-    form_bounds(form, interface_table),
+    form_bounds(form),
     normalized_type,
     normalized_trait,
   ) {
@@ -227,7 +226,7 @@ fn form_find_evidence(
 fn form_make_callee(form: mut FormBuilder, program: names.Program, interface_table: interface.InterfaceTable, target: core.Target[core.Operand]) -> core.Callee
   uses Panic, RunForever
 {
-  let bounds = form_bounds(form, interface_table)
+  let bounds = form_bounds(form)
   make_core_callee(mut form.signatures, interface_table, program, bounds, target)
 }
 
@@ -241,7 +240,7 @@ fn form_make_call(
 ) -> core.Call
   uses Panic, RunForever
 {
-  let bounds = form_bounds(form, interface_table)
+  let bounds = form_bounds(form)
   make_core_call(
     mut form.signatures,
     interface_table,
@@ -259,7 +258,7 @@ fn form_is_plain(form: FormBuilder, program: names.Program, interface_table: int
   match interface.is_plain(
     interface_table,
     program,
-    form_bounds(form, interface_table),
+    form_bounds(form),
     value_type,
   ) {
     Ok(result_flag) => result_flag
@@ -279,7 +278,7 @@ fn form_binding_may_alias(
   match interface.binding_may_alias(
     interface_table,
     program,
-    form_bounds(form, interface_table),
+    form_bounds(form),
     mode,
     value_type,
   ) {
@@ -323,7 +322,7 @@ fn form_is_within(
   uses Panic
 {
   let members = match value_type {
-    Parameter(..) | Projection(..) => list_rigid_members(interface_table, form.context, value_type)
+    Parameter(..) | Projection(..) => list_rigid_members(interface_table, form.bounds, value_type)
     _ => types.list_scalar_members(value_type)
   }
   if members.is_empty() {
@@ -633,7 +632,7 @@ fn find_built_in_operation(
   }
   let self_argument = types.Argument.Type(value: self_type.copy())
   for argument in trait_reference.trait_arguments {
-    if !types.equal_argument(argument, right: self_argument) {
+    if argument != self_argument {
       return None
     }
   }
@@ -1210,6 +1209,41 @@ fn convert_to_operation(operation: syntax.Operation) -> intrinsic.Scalar {
   }
 }
 
+type FirstReads(locals: List[core.Local])
+
+impl core_walk.Visitor for FirstReads {
+  capability Uses = Panic, RunForever
+
+  fn visit_place(mut self, place: core.Place)
+    uses Panic, RunForever
+  {
+    if place is Local(local, ..) && !self.locals.contains(local) {
+      mut self.locals.push(local.copy())
+    }
+  }
+}
+
+fn order_by_first_read(body: core.Block, captures: List[core.Capture]) -> List[core.Capture]
+  uses Panic, RunForever
+{
+  var reads = FirstReads(locals: [])
+  core_walk.walk_block(mut reads, body: body)
+  var ordered: List[core.Capture] = []
+  for local in reads.locals {
+    for capture in captures {
+      if capture.local == local {
+        mut ordered.push(core.Capture(local: capture.local.copy(), value_type: capture.value_type.copy(), is_modified: capture.is_modified))
+      }
+    }
+  }
+  for capture in captures {
+    if !reads.locals.contains(capture.local) {
+      mut ordered.push(core.Capture(local: capture.local.copy(), value_type: capture.value_type.copy(), is_modified: capture.is_modified))
+    }
+  }
+  ordered
+}
+
 type ExecutabilityChecker(
   callees: List[path.ItemPath],
   is_executable: Bool,
@@ -1523,7 +1557,7 @@ fn apply_conversion_step(
   let origin = make_rewrite_origin(id)
   match step.conversion {
     FromNever => inner.copy()
-    FunctionWidening => if types.equal(inner.expression_type, step.expected) {
+    FunctionWidening => if inner.expression_type == step.expected {
       inner.copy()
     } else {
       make_synthetic_expression(
@@ -2138,10 +2172,9 @@ fn build_expression_kind(
         Some(_) => Panic.crash("Infer: ${show_node_id(value.id)} has no elaboration of its form")
       }
     }
-    Lambda(parameters, body) => {
-      let capture_entries = match elaboration {
-        Some(Lambda(captures)) => captures
-        _ => Panic.crash("Infer: ${show_node_id(value.id)} has no elaboration of its form")
+    Lambda(parameters, body, ..) => {
+      let Some(Lambda(captures: capture_entries, modified)) = elaboration else {
+        Panic.crash("Infer: ${show_node_id(value.id)} has no elaboration of its form")
       }
       var built_parameters: List[core.Pattern] = []
       for parameter in parameters {
@@ -2153,17 +2186,19 @@ fn build_expression_kind(
       }
       var captures: List[core.Capture] = []
       for entry in capture_entries {
+        let is_listed = modified.contains(entry.node_id)
         match entry.local {
           SelfLocal => mut captures.push(
-            core.Capture(local: core.Local.SelfLocal, value_type: read_form_self_type(env)),
+            core.Capture(
+              local: core.Local.SelfLocal,
+              value_type: read_form_self_type(env),
+              is_modified: is_listed,
+            ),
           )
           _ => if !was_local_hole(form, entry.node_id) {
-            mut captures.push(
-              core.Capture(
-                local: entry.local.copy(),
-                value_type: read_local_type(form, entry.node_id),
-              ),
-            )
+            let value_type = read_local_type(form, entry.node_id)
+            let is_modified = is_listed && !types.may_modify_captures(value_type)
+            mut captures.push(core.Capture(local: entry.local.copy(), own value_type, is_modified))
           }
         }
       }
@@ -2172,9 +2207,10 @@ fn build_expression_kind(
         self_type: env.self_type.copy(),
       )
       let built_body = build_block(mut form, program, interface_table, lambda_env, body)
+      let ordered_captures = order_by_first_read(built_body, captures: captures)
       core.ExpressionKind.Lambda(
         parameters: own built_parameters,
-        captures: own captures,
+        captures: own ordered_captures,
         body: own built_body,
         result_type: own result_type,
       )
@@ -2532,7 +2568,7 @@ fn build_viewed_default(
     place_type.copy(),
     core.ExpressionKind.Use(place: default_place.copy()),
   )
-  if types.equal(view_type, right: place_type) {
+  if view_type == place_type {
     core.Operand.Value(expression: own read)
   } else {
     core.Operand.Value(
@@ -2846,10 +2882,7 @@ fn build_built_in_comparison(
 {
   let built_left = build_expression(mut form, program, interface_table, env, left)
   let built_right = build_expression(mut form, program, interface_table, env, right)
-  let is_same_type = types.equal(
-    built_left.expression_type,
-    built_right.expression_type,
-  )
+  let is_same_type = built_left.expression_type == built_right.expression_type
   let final_left = if is_same_type {
     built_left.copy()
   } else {
@@ -3036,7 +3069,7 @@ fn build_provide_kind(
   uses Panic, RunForever
 {
   var built_implementations: List[core.Implementation] = []
-  let bounds = form_bounds(form, interface_table)
+  let bounds = form_bounds(form)
   for implementation in implementations {
     let mode = match implementation.kind {
       Mode(mode: Mut, ..) => language.Mode.Mut
@@ -3896,8 +3929,8 @@ fn make_cursor_loop(
 {
   var loop_clauses = clauses.copy()
   if remaining is Some(remaining_check) {
-    let saved_context = form.context.copy()
-    mut form.context.add_condition(remaining_check.condition)
+    let saved_bounds = form.bounds.copy()
+    form.bounds = interface.Bounds.append(first: form.bounds, second: interface.Bounds.from_condition(interface_table, remaining_check.condition))
     let remaining_target = convert_callee(form, program, interface_table, remaining_check.call.callee)
     let remaining_call = form_make_call(
       mut form,
@@ -3915,7 +3948,7 @@ fn make_cursor_loop(
       expression_type: types.make_builtin(language.BuiltinType.UInt64),
       kind: core.ExpressionKind.Call(call: own remaining_call),
     )
-    form.context = own saved_context
+    form.bounds = own saved_bounds
     mut loop_clauses.push(
       core.Conditional(
         holds_when: remaining_check.condition.copy(),
@@ -4169,6 +4202,7 @@ fn build_cost(
   core.Cost(
     origin: origin,
     is_amortized: written.is_amortized,
+    is_expected: written.is_expected,
     resource: convert_resource(form, written.resource),
     bound: own bound,
   )
@@ -4197,9 +4231,9 @@ fn build_loop_clauses(
   var built: List[core.Conditional[core.LoopClause]] = []
   for clause in clauses {
     if resolve_clause_condition(form, clause.id, clause.condition) is Some(holds_when) {
-      let saved_context = form.context.copy()
+      let saved_bounds = form.bounds.copy()
       if !holds_when.is_empty() {
-        mut form.context.add_condition(holds_when)
+        form.bounds = interface.Bounds.append(first: form.bounds, second: interface.Bounds.from_condition(interface_table, holds_when))
       }
       let built_clause = match clause.kind {
         Invariant(value) => core.LoopClause.Invariant(
@@ -4223,7 +4257,7 @@ fn build_loop_clauses(
           ),
         )
       }
-      form.context = own saved_context
+      form.bounds = own saved_bounds
       mut built.push(core.Conditional(holds_when: own holds_when, clause: own built_clause))
     }
   }
@@ -4689,13 +4723,13 @@ fn build_contract(
         clause.id,
         clause.condition,
       ) is Some(holds_when) {
-        let saved_context = form.context.copy()
+        let saved_bounds = form.bounds.copy()
         if !holds_when.is_empty() {
-          mut form.context.add_condition(holds_when)
+          form.bounds = interface.Bounds.append(first: form.bounds, second: interface.Bounds.from_condition(interface_table, holds_when))
         }
         let built_value = build_expression(mut form, program, interface_table, env, value)
         let executable = is_condition_executable(mut form, program, interface_table, built_value)
-        form.context = own saved_context
+        form.bounds = own saved_bounds
         mut preconditions.push(
           core.Conditional(
             holds_when: own holds_when,
@@ -4708,12 +4742,12 @@ fn build_contract(
         clause.id,
         clause.condition,
       ) is Some(holds_when) {
-        let saved_context = form.context.copy()
+        let saved_bounds = form.bounds.copy()
         if !holds_when.is_empty() {
-          mut form.context.add_condition(holds_when)
+          form.bounds = interface.Bounds.append(first: form.bounds, second: interface.Bounds.from_condition(interface_table, holds_when))
         }
         let built_value = build_expression(mut form, program, interface_table, env, value)
-        form.context = own saved_context
+        form.bounds = own saved_bounds
         mut postconditions.push(
           core.Conditional(holds_when: own holds_when, clause: own built_value),
         )
@@ -4723,9 +4757,9 @@ fn build_contract(
         clause.id,
         clause.condition,
       ) is Some(holds_when) {
-        let saved_context = form.context.copy()
+        let saved_bounds = form.bounds.copy()
         if !holds_when.is_empty() {
-          mut form.context.add_condition(holds_when)
+          form.bounds = interface.Bounds.append(first: form.bounds, second: interface.Bounds.from_condition(interface_table, holds_when))
         }
         for measure in measures {
           let built_measure = build_expression(mut form, program, interface_table, env, measure)
@@ -4733,16 +4767,16 @@ fn build_contract(
             core.Conditional(holds_when: holds_when.copy(), clause: own built_measure),
           )
         }
-        form.context = own saved_context
+        form.bounds = own saved_bounds
       }
       Cost(cost_clause) => if resolve_clause_condition(
         form,
         clause.id,
         clause.condition,
       ) is Some(holds_when) {
-        let saved_context = form.context.copy()
+        let saved_bounds = form.bounds.copy()
         if !holds_when.is_empty() {
-          mut form.context.add_condition(holds_when)
+          form.bounds = interface.Bounds.append(first: form.bounds, second: interface.Bounds.from_condition(interface_table, holds_when))
         }
         let built_cost = build_cost(
           mut form,
@@ -4752,7 +4786,7 @@ fn build_contract(
           core.Origin.Written(node_id: clause.id),
           cost_clause,
         )
-        form.context = own saved_context
+        form.bounds = own saved_bounds
         mut costs.push(core.Conditional(holds_when: own holds_when, clause: own built_cost))
       }
       Uses(uses_list) => {
@@ -4764,15 +4798,14 @@ fn build_contract(
                 build_expression(mut form, program, interface_table, env, written_unless),
               )
             }
-            let elaborated_caps = interface.elaborate_capability(
-              interface_table,
-              mut form.context,
-              capability_use.reference,
-            )
+            let elaborated_caps = match form.written_capabilities.get(capability_use.reference.id) {
+              Some(written_uses) => written_uses.copy()
+              _ => Panic.crash("Infer: capability ${capability_use.reference.id} has no elaborated uses")
+            }
             let normalized = match interface.normalize_capabilities(
               interface_table,
               program,
-              form_bounds(form, interface_table),
+              form_bounds(form),
               types.make_capability_set_from_uses(elaborated_caps),
             ) {
               Ok(caps) => caps
@@ -5120,7 +5153,7 @@ fn build_definition_kind(
   interface_table: interface.InterfaceTable,
   definition_id: names.DefinitionId,
   definition: syntax.Definition,
-  elaborated: interface.ElaboratedInterface,
+  elaborated: interface.ElaboratedDefinition,
   checks_body: Bool,
 ) -> core.DefinitionKind
   uses Panic, RunForever
@@ -5311,11 +5344,12 @@ fn build_form(
   signatures: SignatureCache,
   resolved: resolve.Resolved,
   tables: Tables,
-  context: interface.Elaborator,
+  bounds: interface.Bounds,
+  written_capabilities: Map[UInt64, List[types.CapabilityUse]],
   package: path.Package,
   definition_id: names.DefinitionId,
   definition: syntax.Definition,
-  elaborated: interface.ElaboratedInterface,
+  elaborated: interface.ElaboratedDefinition,
   law_parameters: List[LawParameterType],
   checks_body: Bool,
 ) -> core.Definition
@@ -5346,7 +5380,8 @@ fn build_form(
     resolved: resolved.copy(),
     tables: own clean_tables,
     tables_with_holes: own tables_with_holes,
-    context: context.copy(),
+    bounds: bounds.copy(),
+    written_capabilities: written_capabilities.copy(),
     law_parameters: law_parameters.copy(),
     package: package.copy(),
     next_node_id: 0,
