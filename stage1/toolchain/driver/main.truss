@@ -14,6 +14,10 @@ type CliCommand =
   | RunCommand(is_release: Bool, program_arguments: List[String])
   | TestCommand(name_filter: Option[String], path_filters: List[String])
 
+type CommandOutcome =
+  | Exit(code: ExitCode)
+  | RunProgram(program: files.Path, arguments: List[String])
+
 type CliOptions(
   directory: Option[String],
   is_json: Bool,
@@ -294,36 +298,30 @@ fn list_proof_roots(program: names.Program, checked_ids: List[names.DefinitionId
   roots
 }
 
-fn main(arguments: List[String]) -> ExitCode
-  uses Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+fn report_cannot_run(message: String) -> CommandOutcome
+  uses Console
 {
-  let options = match parse_cli(arguments) {
-    Ok(parsed) => own parsed
-    Err(code) => return code
-  }
+  Console.print_error("error: ${message}\n")
+  CommandOutcome.Exit(ExitCode(2))
+}
+
+fn run_command(options: CliOptions, is_colored: Bool) -> CommandOutcome
+  uses Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, StatusLine, Tasks
+{
   let working_directory = match resolve_working_directory(options.directory) {
     Ok(directory) => own directory
-    Err(message) => {
-      Console.print_error("error: ${message}\n")
-      return ExitCode(2)
-    }
+    Err(message) => return report_cannot_run(message)
   }
   let loaded_project = match project.discover_project(working_directory) {
     Ok(Some(discovered)) => own discovered
-    Ok(None) => {
-      Console.print_error("error: no `truss.toml` found in this directory or any parent\n")
-      return ExitCode(2)
-    }
-    Err(error) => {
-      Console.print_error("error: could not load project: ${error}\n")
-      return ExitCode(2)
-    }
+    Ok(None) => return report_cannot_run("no `truss.toml` found in this directory or any parent")
+    Err(error) => return report_cannot_run("could not load project: ${error}")
   }
   for problem in loaded_project.problems {
     Console.print_error("${project.show_problem(problem)}\n")
   }
   if project.has_errors(loaded_project) {
-    return ExitCode.failure
+    return CommandOutcome.Exit(ExitCode.failure)
   }
   let project_root = match loaded_project.root {
     Some(root) => root.copy()
@@ -331,16 +329,12 @@ fn main(arguments: List[String]) -> ExitCode
   }
   let standard_package = match load_standard_package(project_root) {
     Ok(loaded) => own loaded
-    Err(message) => {
-      Console.print_error("error: ${message}\n")
-      return ExitCode(2)
-    }
+    Err(message) => return report_cannot_run(message)
   }
   let requested_directory = compute_relative_directory(project_root, requested: working_directory)
   let target_manifests = project.list_target_packages(loaded_project, requested_directory)
   if target_manifests.is_empty() {
-    Console.print_error("error: no target packages found\n")
-    return ExitCode(2)
+    return report_cannot_run("no target packages found")
   }
   var target_packages: List[path.Package] = []
   for manifest_entry in own target_manifests {
@@ -349,10 +343,8 @@ fn main(arguments: List[String]) -> ExitCode
   var all_packages: List[project.Package] = [own standard_package]
   mut all_packages.append_items(loaded_project.packages)
 
-  let is_terminal = !options.is_json && is_error_output_terminal()
-  let status = StatusLine(is_shown: is_terminal)
-  var collector = DiagnosticCollector.create(is_colored: is_terminal)
-  let frontend = run_frontend(all_packages, target_packages, mut collector, status)
+  var collector = DiagnosticCollector.create(is_colored: is_colored)
+  let frontend = run_frontend(all_packages, target_packages, mut collector)
 
   var mir_context = call_edges.Context(
     interface_table: frontend.interface_table.copy(),
@@ -365,15 +357,19 @@ fn main(arguments: List[String]) -> ExitCode
       mut mir_context,
       frontend.inferences,
       frontend.checked_ids,
-      report_progress: fn(activity, completed, total) { status.show(activity, completed, total) },
+      report_progress: fn(activity, completed, total) {
+        StatusLine.show_progress(activity, completed, total)
+      },
     )
     let lowered_contracts = reachable.lower_contracts(
       mut mir_context,
       frontend.resolutions,
-      report_progress: fn(activity, completed, total) { status.show(activity, completed, total) },
+      report_progress: fn(activity, completed, total) {
+        StatusLine.show_progress(activity, completed, total)
+      },
     )
     if lowered_contracts is Err(failure) {
-      status.clear()
+      StatusLine.abandon_stage()
       crash_on_inference_failure(frontend.program, failure)
     }
     let proof_roots = if options.skip_proofs {
@@ -385,11 +381,13 @@ fn main(arguments: List[String]) -> ExitCode
       mut mir_context,
       frontend.resolutions,
       proof_roots,
-      report_progress: fn(activity, completed, total) { status.show(activity, completed, total) },
+      report_progress: fn(activity, completed, total) {
+        StatusLine.show_progress(activity, completed, total)
+      },
     ) {
       Ok(lowered) => own lowered
       Err(failure) => {
-        status.clear()
+        StatusLine.abandon_stage()
         crash_on_inference_failure(frontend.program, failure)
       }
     }
@@ -400,7 +398,6 @@ fn main(arguments: List[String]) -> ExitCode
       mir_context.mir_table,
       frontend.checked_ids,
       mut collector,
-      status,
     )
     if !collector.has_errors() && !options.skip_proofs {
       match run_prover_pass(
@@ -412,33 +409,27 @@ fn main(arguments: List[String]) -> ExitCode
         frontend.checked_ids,
         own disjoint_pairs,
         mut collector,
-        status,
       ) {
         Ok(_) => {}
         Err(message) => {
-          status.clear()
-          Console.print_error("error: ${message}\n")
-          return ExitCode(2)
+          StatusLine.abandon_stage()
+          return report_cannot_run(message)
         }
       }
     }
   }
 
-  status.clear()
   collector.emit(options.is_json)
   if collector.has_errors() {
-    return ExitCode.failure
+    return CommandOutcome.Exit(ExitCode.failure)
   }
 
   match options.command {
-    CheckCommand => ExitCode.success
+    CheckCommand => CommandOutcome.Exit(ExitCode.success)
     BuildCommand(output, is_dev) => {
       let main_path = match find_single_entry_point(frontend, target_packages) {
         Ok(entry_point) => own entry_point
-        Err(message) => {
-          Console.print_error("error: ${message}\n")
-          return ExitCode(2)
-        }
+        Err(message) => return report_cannot_run(message)
       }
       let output_path = match output {
         Some(written) => {
@@ -454,24 +445,22 @@ fn main(arguments: List[String]) -> ExitCode
           working_directory.join(pkg_name)
         }
       }
-      run_build_command(
-        project_root,
-        loaded_project.layout.x86_64_level,
-        own mir_context,
-        frontend.resolutions,
-        main_path,
-        output_path,
-        is_dev,
-        status,
+      CommandOutcome.Exit(
+        run_build_command(
+          project_root,
+          loaded_project.layout.x86_64_level,
+          own mir_context,
+          frontend.resolutions,
+          main_path,
+          output_path,
+          is_dev,
+        ),
       )
     }
     RunCommand(is_release, program_arguments) => {
       let main_path = match find_single_entry_point(frontend, target_packages) {
         Ok(entry_point) => own entry_point
-        Err(message) => {
-          Console.print_error("error: ${message}\n")
-          return ExitCode(2)
-        }
+        Err(message) => return report_cannot_run(message)
       }
       run_program_command(
         project_root,
@@ -481,20 +470,40 @@ fn main(arguments: List[String]) -> ExitCode
         main_path,
         is_release,
         program_arguments,
-        status,
       )
     }
     TestCommand(name_filter, path_filters) => {
       let test_paths = collect_test_paths(frontend, target_packages, name_filter, path_filters)
-      run_tests_command(
-        project_root,
-        loaded_project.layout.x86_64_level,
-        loaded_project.layout.time_limit_ms,
-        own mir_context,
-        frontend.resolutions,
-        test_paths,
-        status,
+      CommandOutcome.Exit(
+        run_tests_command(
+          project_root,
+          loaded_project.layout.x86_64_level,
+          loaded_project.layout.time_limit_ms,
+          own mir_context,
+          frontend.resolutions,
+          test_paths,
+        ),
       )
     }
+  }
+}
+
+fn main(arguments: List[String]) -> ExitCode
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let started = Clock.monotonic()
+  let options = match parse_cli(arguments) {
+    Ok(parsed) => own parsed
+    Err(code) => return code
+  }
+  let is_terminal = !options.is_json && is_error_output_terminal()
+  var status_line = TerminalStatusLine(is_shown: is_terminal, stage: None)
+  let outcome = provide mut status_line {
+    run_command(options, is_colored: is_terminal)
+  }
+  mut status_line.show_total(started)
+  match own outcome {
+    Exit(code) => code
+    RunProgram(program, arguments: program_arguments) => run_program(program, program_arguments)
   }
 }

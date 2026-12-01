@@ -1435,3 +1435,33 @@ let () =
         \  fn run(self, s: mut State, f: (fn(s: mut State) modifies s.b)) {}\n\
          }\n"
         "types.signature_mismatch")
+
+let () =
+  let expect_accepted name text =
+    Harness.test name (fun () -> expect_no_diagnostics [ ("app.main", text) ])
+  in
+  let expect_rejected name text ~says =
+    Harness.test name (fun () -> expect_one_diagnostic text "types.cannot_derive" ~says)
+  in
+  expect_accepted "a wrapper that holds its type parameter derives `ViewByValue`"
+    "type Tagged[Value](value: Value, tag: UInt8)\n  derives ViewByValue\n";
+  expect_accepted "a header whose fields keep their layout in a view derives `ViewByValue`"
+    "type Rope(pieces: List[String], length: UInt64, first: Option[String])\n\
+    \  derives ViewByValue\n";
+  expect_accepted "a header with an `indirect` variant derives `ViewByValue`"
+    "type Chain =\n  | End\n  | indirect Link(label: String, next: Chain)\n  derives ViewByValue\n";
+  expect_rejected "an opaque type that holds its type parameter directly cannot be a wrapper"
+    "public opaque type Tagged[Value](value: Value)\n  derives ViewByValue\n"
+    ~says:"other packages cannot see the hidden field";
+  expect_rejected "a wrapper cannot hold a field that is neither its parameter nor `Plain`"
+    "type Tagged[Value](value: Value, label: String)\n  derives ViewByValue\n"
+    ~says:"The field `label` has the type `String`";
+  expect_rejected "a header cannot hold a field whose view is a pointer"
+    "type Point(x: Int64, y: Int64, z: Int64)\n\
+     type Path(points: List[Point], last: Point)\n\
+     type Shape(path: Path)\n\
+    \  derives ViewByValue\n"
+    ~says:"whose view is a pointer rather than a copy";
+  expect_rejected "a wrapper with an `indirect` variant cannot derive `ViewByValue`"
+    "type Boxed[Value] =\n  | Empty\n  | indirect Held(value: Value)\n  derives ViewByValue\n"
+    ~says:"The variant `Held` is `indirect`"

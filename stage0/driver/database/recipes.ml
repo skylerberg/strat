@@ -581,6 +581,7 @@ let check_classified (database : Tracker.t) stage classified =
       match reported with
       | Some check -> check_package_units database stage ~unit [ check ]
       | None ->
+          Tracker.report_computed stage [ unit ];
           if Store.has_diagnostic database.store ~stage:(Kind.rank_stage stage) ~unit then
             Tracker.forget database stage unit)
     classified
@@ -1014,30 +1015,13 @@ let render_unit (database : Tracker.t) recorder profile item =
               (Lowering.make_data
                  (Lowering.make_env (Lookups.read_host_system ()) interface)
                  item ty encoded)
+        | Some (Value Computed_at_start) ->
+            Some
+              (Lowering.make_computed_at_start
+                 (Lowering.make_env (Lookups.read_host_system ()) interface)
+                 item ty)
         | Some (Value (Unfinished _ | Stopped _) | Failed | Blocked) | None -> None)
     | None -> None)
-
-let record_evaluation (database : Tracker.t) item (result : Lowering.evaluation) =
-  let id = Ids.of_item item in
-  Tracker.record database Evaluate id (fun recorder ->
-      match
-        ( Tracker.read database recorder Facts.lowered.whole (Lookups.locate_items database) ~id,
-          result )
-      with
-      | Value (Ok (Evaluate (evaluator, ty))), Ran encoded ->
-          recorder.note Reads (Fact Test_key) (Ids.of_item evaluator) "";
-          let env =
-            Lowering.make_env (Lookups.read_host_system ())
-              (Lookups.make_interface database recorder ~is_checked:true)
-          in
-          List.iter
-            (fun referenced -> recorder.note References (Entity Item) (Ids.of_item referenced) "")
-            (Lowering.list_references (Compiled (Lowering.make_data env item ty encoded)))
-      | Value (Ok (Evaluate (evaluator, _))), (Unfinished _ | Stopped _) ->
-          recorder.note Reads (Fact Test_key) (Ids.of_item evaluator) ""
-      | (Value (Ok (Compiled _ | Folded _) | Error _) | Failed | Blocked), _ -> ());
-  ignore (Tracker.write database Facts.evaluation ~id (Some (Value result)));
-  ignore (Store.unmark_stale database.store ~stage:(Kind.rank_stage Evaluate) ~id)
 
 let record_test_run (database : Tracker.t) item (pass : Lowering.test_pass option) =
   let id = Ids.of_item item in
@@ -1498,20 +1482,17 @@ let drain_prove (database : Tracker.t) ?on_bug ~scope solver =
       let solver = Lazy.force solver in
       let outputs = Hashtbl.create 64 in
       let flush_batch batch =
-        if batch <> [] then begin
-          Tracker.check_cancelled ();
-          let batch = List.rev batch in
-          List.iter2
-            (fun ((row : Store.definition), translated) solved ->
-              if Store.unmark_stale database.store ~stage:(Kind.rank_stage Prove) ~id:row.id then
-                guard_units database ?on_bug Prove [ row.id ] (fun () ->
-                    record_proof database row translated solved))
-            batch
-            (solve_batch database solver outputs batch)
-        end
+        Tracker.check_cancelled ();
+        List.iter2
+          (fun ((row : Store.definition), translated) solved ->
+            if Store.unmark_stale database.store ~stage:(Kind.rank_stage Prove) ~id:row.id then
+              guard_units database ?on_bug Prove [ row.id ] (fun () ->
+                  record_proof database row translated solved))
+          batch
+          (solve_batch database solver outputs batch)
       in
-      let rec drain_rows batch definitions obligations = function
-        | [] -> flush_batch batch
+      let rec translate_batch batch ~definitions ~obligations = function
+        | [] -> (List.rev batch, [])
         | row :: rest ->
             Tracker.check_cancelled ();
             let translated = translate_row database row in
@@ -1523,13 +1504,21 @@ let drain_prove (database : Tracker.t) ?on_bug ~scope solver =
             let batch = (row, translated) :: batch in
             let definitions = definitions + 1 in
             let obligations = obligations + added_obligations in
-            if definitions >= prove_batch_definitions || obligations >= prove_batch_obligations then begin
-              flush_batch batch;
-              drain_rows [] 0 0 rest
-            end
-            else drain_rows batch definitions obligations rest
+            if definitions >= prove_batch_definitions || obligations >= prove_batch_obligations then
+              (List.rev batch, rest)
+            else translate_batch batch ~definitions ~obligations rest
       in
-      drain_rows [] 0 0 rows
+      let rec drain_rows = function
+        | [] -> ()
+        | rows ->
+            let batch, rest =
+              Tracker.memoize_reads database (fun () ->
+                  translate_batch [] ~definitions:0 ~obligations:0 rows)
+            in
+            flush_batch batch;
+            drain_rows rest
+      in
+      drain_rows rows
 
 let run_stale_units (database : Tracker.t) ?on_bug (stage : Kind.stage) stale =
   let rank = Kind.rank_stage stage in
@@ -1598,6 +1587,7 @@ let run_stale_units (database : Tracker.t) ?on_bug (stage : Kind.stage) stale =
             else None)
           stale
       in
+      Tracker.resize_progress (List.length rows - List.length stale);
       if rows <> [] then
         guard
           (List.map (identify_unit recipe) rows)
@@ -1749,21 +1739,59 @@ let drain_test_keys (database : Tracker.t) ?on_bug ~graph packages =
          (list_sorted_ids reached))
   end
 
+let rec lower_reached_items (database : Tracker.t) ?on_bug = function
+  | [] -> ()
+  | id :: pending -> (
+      let referenced = ref None in
+      run_units database ?on_bug Lower [ id ] (fun database id ->
+          referenced := Some (List.map Ids.of_item (run_lower database id)));
+      match !referenced with
+      | Some referenced ->
+          Tracker.resize_progress (List.length referenced);
+          lower_reached_items database ?on_bug (referenced @ pending)
+      | None ->
+          Tracker.resize_progress (-1);
+          lower_reached_items database ?on_bug pending)
+
+let record_evaluation (database : Tracker.t) item (result : Lowering.evaluation) =
+  let id = Ids.of_item item in
+  (match result with
+  | Computed_at_start -> ensure_item database (Initializer item)
+  | Ran _ | Unfinished _ | Stopped _ -> ());
+  Tracker.record database Evaluate id (fun recorder ->
+      match
+        ( Tracker.read database recorder Facts.lowered.whole (Lookups.locate_items database) ~id,
+          result )
+      with
+      | Value (Ok (Evaluate (evaluator, ty))), Ran encoded ->
+          recorder.note Reads (Fact Test_key) (Ids.of_item evaluator) "";
+          let env =
+            Lowering.make_env (Lookups.read_host_system ())
+              (Lookups.make_interface database recorder ~is_checked:true)
+          in
+          List.iter
+            (fun referenced -> recorder.note References (Entity Item) (Ids.of_item referenced) "")
+            (Lowering.list_references (Compiled (Lowering.make_data env item ty encoded)))
+      | Value (Ok (Evaluate (evaluator, ty))), Computed_at_start ->
+          recorder.note Reads (Fact Test_key) (Ids.of_item evaluator) "";
+          let env =
+            Lowering.make_env (Lookups.read_host_system ())
+              (Lookups.make_interface database recorder ~is_checked:true)
+          in
+          List.iter
+            (fun referenced -> recorder.note References (Entity Item) (Ids.of_item referenced) "")
+            (Lowering.list_references (Compiled (Lowering.make_computed_at_start env item ty)))
+      | Value (Ok (Evaluate (evaluator, _))), (Unfinished _ | Stopped _) ->
+          recorder.note Reads (Fact Test_key) (Ids.of_item evaluator) ""
+      | (Value (Ok (Compiled _ | Folded _) | Error _) | Failed | Blocked), _ -> ());
+  ignore (Tracker.write database Facts.evaluation ~id (Some (Value result)));
+  ignore (Store.unmark_stale database.store ~stage:(Kind.rank_stage Evaluate) ~id);
+  match result with
+  | Computed_at_start -> lower_reached_items database [ Ids.of_item (Initializer item) ]
+  | Ran _ | Unfinished _ | Stopped _ -> ()
+
 let drain_items_live_in (database : Tracker.t) ?on_bug ~graph packages =
-  let rec lower_each = function
-    | [] -> ()
-    | id :: pending -> (
-        let referenced = ref None in
-        run_units database ?on_bug Lower [ id ] (fun database id ->
-            referenced := Some (List.map Ids.of_item (run_lower database id)));
-        match !referenced with
-        | Some referenced ->
-            Tracker.resize_progress (List.length referenced);
-            lower_each (referenced @ pending)
-        | None ->
-            Tracker.resize_progress (-1);
-            lower_each pending)
-  in
+  let lower_each = lower_reached_items database ?on_bug in
   let rec lower_live () =
     match
       List.filter

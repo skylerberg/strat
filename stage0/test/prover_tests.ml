@@ -1609,6 +1609,24 @@ let () =
   Harness.test "sequences that differ in one element are not identical" (fun () ->
       expect_not_proven Fixtures.Prover.first_element_changed "prover.ensures")
 
+let find_query text ~shows =
+  let database = Support.make_database (Support.setup [ ("app.main", text) ]) in
+  match
+    List.filter
+      (fun ((site : Database.proof_site), _) -> site.shows = shows)
+      (Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ]))
+  with
+  | [ (_, query) ] -> query
+  | queries -> Harness.fail "%d obligations show %S" (List.length queries) shows
+
+let () =
+  Harness.test "identical sequences in one branch add nothing to the other branch's query"
+    (fun () ->
+      let shows = "`first.length() >= 0` may not hold." in
+      Harness.expect_string
+        ~expected:(find_query Fixtures.Prover.branch_that_reads_sequence_lengths ~shows)
+        (find_query Fixtures.Prover.branch_that_reads_identical_sequences ~shows))
+
 let () =
   Harness.test "a value or itself is itself, bit for bit" (fun () ->
       expect_proven Fixtures.Prover.or_with_itself);

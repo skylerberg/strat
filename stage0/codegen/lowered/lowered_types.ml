@@ -104,6 +104,7 @@ type intrinsic =
   | Run_test
   | Report_tests_to
   | Live_blocks
+  | Seed_part
   | Environment
   | Terminated_length
   | Evidence_implementation
@@ -139,6 +140,7 @@ type static_value =
   | Static_variant of string * (string * static_value) list
   | Static_array of static_value list
   | Static_storage of { element : Ground.ty; elements : static_value list; capacity : int }
+  | Static_pointer of { target : Ground.ty; value : static_value }
 
 type rvalue =
   | Use of operand

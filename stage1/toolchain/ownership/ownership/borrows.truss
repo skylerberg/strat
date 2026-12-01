@@ -18,7 +18,15 @@ type BranchEffects(mutations: List[PlaceEffect], calls: List[PlaceEffect], reads
 fn is_borrow_of_root(root: PlaceRoot, view_value: View) -> Bool {
   match view_value {
     BorrowOf(place) => place.root == root
+    CaptureOf(local) => root == PlaceRoot.Local(local: local.copy())
     CopyOfViewIn(_) => false
+  }
+}
+
+fn is_capture_of_root(root: PlaceRoot, view_value: View) -> Bool {
+  match view_value {
+    CaptureOf(local) => root == PlaceRoot.Local(local: local.copy())
+    BorrowOf(_) | CopyOfViewIn(_) => false
   }
 }
 
@@ -468,8 +476,9 @@ fn check_single_step(
         }
       }
     }
-    Drop(dropped_list) => {
-      for dropped in dropped_list {
+    EndScopes(ended) => {
+      for scope_end in ended {
+        let is_owner = classify_binding_mode(context, scope_end.root) == language.Mode.Own
         var viewing_holder: Option[PlaceRoot] = None
         for held in state.views {
           let is_holder_live = match held.holder {
@@ -480,43 +489,53 @@ fn check_single_step(
               liveness.is_live_after(position.block, step: position.index, local: local)
             Constant(_) | Environment => false
           }
-          if is_holder_live {
-            var borrows_owner = false
-            for view_value in held.views {
-              if is_borrow_of_root(dropped.owner, view_value) {
-                borrows_owner = true
-                break
+          let holds_ended_view = is_holder_live
+            && held.views.any(fn(view_value) {
+              if is_owner {
+                is_borrow_of_root(scope_end.root, view_value)
+              } else {
+                is_capture_of_root(scope_end.root, view_value)
               }
-            }
-            if borrows_owner {
-              viewing_holder = Some(held.holder.copy())
-              break
-            }
+            })
+          if holds_ended_view {
+            viewing_holder = Some(held.holder.copy())
+            break
           }
         }
         match viewing_holder {
-          Some(holder) if !reported_owners.contains(dropped.origin) => {
-            mut reported_owners.insert(dropped.origin)
+          Some(holder) if !reported_owners.contains(scope_end.origin) => {
+            mut reported_owners.insert(scope_end.origin)
             let holder_name = match holder {
               Local(local) => context.names.get(local).copy()
               _ => None
             }
-            match dropped.owner {
+            match scope_end.root {
               Temporary(_) => report(
                 mut context,
                 catalog.OwnershipDiagnostic.TemporaryDroppedWhileViewed(
-                  origin: locate_origin(dropped.origin),
+                  origin: locate_origin(scope_end.origin),
                   holder: own holder_name,
                 ),
               )
-              Local(_) | Constant(_) | Environment => report(
-                mut context,
-                catalog.OwnershipDiagnostic.DroppedWhileViewed(
-                  origin: locate_origin(dropped.origin),
-                  owner: find_root(context, dropped.owner),
-                  holder: own holder_name,
-                ),
-              )
+              Local(_) | Constant(_) | Environment => {
+                let root = find_root(context, scope_end.root)
+                report(
+                  mut context,
+                  if is_owner {
+                    catalog.OwnershipDiagnostic.DroppedWhileViewed(
+                      origin: locate_origin(scope_end.origin),
+                      owner: own root,
+                      holder: own holder_name,
+                    )
+                  } else {
+                    catalog.OwnershipDiagnostic.CapturedViewOutOfScope(
+                      origin: locate_origin(scope_end.origin),
+                      variable: own root,
+                      holder: own holder_name,
+                    )
+                  },
+                )
+              }
             }
           }
           _ => {}
@@ -663,59 +682,27 @@ fn check_single_step(
         }
       }
     }
-    YieldPoint(views, parts, forwarded) => {
-      let resolved_forwarded = resolve_views(context, state.views, forwarded)
-      var combined_views = resolve_views(context, state.views, views)
-      mut combined_views.append_items(resolved_forwarded)
+    YieldPoint(views, escaping) => {
       let is_dangling = report_dangling_view(
         mut context,
         origin,
-        combined_views,
+        resolve_views(context, state.views, views),
         act: catalog.DanglingAct.Lends,
       )
-      if !is_dangling {
-        var owned_part: Option[TrackedPlace] = None
-        for part in parts {
-          if classify_binding_mode(context, part.root) == language.Mode.Own {
-            owned_part = Some(part.copy())
-            break
-          }
-        }
-        match owned_part {
-          Some(part) => report(
-            mut context,
-            catalog.OwnershipDiagnostic.LentOwnedPart(
-              origin: located,
-              part: find_root(context, part.root),
-            ),
-          )
-          None => {
-            let receiver: Option[core.Local] = if context.parameters.is_empty() {
-              None
-            } else {
-              Some(context.parameters[0].copy())
-            }
-            var candidate_parts = parts.copy()
-            for view_value in resolved_forwarded {
-              mut candidate_parts.push(extract_viewed_place(view_value))
-            }
-            for part in candidate_parts {
-              match part.root {
-                Local(local) if (local == core.Local.SelfLocal || context.parameters.contains(local)) && Some(local.copy()) != receiver && classify_binding_mode(context, root: part.root) != language.Mode.Own => {
-                  report(
-                    mut context,
-                    catalog.OwnershipDiagnostic.LentOtherParameter(
-                      origin: located,
-                      root: find_root(context, part.root),
-                    ),
-                  )
-                  break
-                }
-                _ => {}
-              }
-            }
-          }
-        }
+      match escaping {
+        _ if is_dangling => {}
+        Some(OwnedByMethod(root)) => report(
+          mut context,
+          catalog.OwnershipDiagnostic.LentOwnedPart(origin: located, part: find_root(context, root)),
+        )
+        Some(OtherParameter(root)) => report(
+          mut context,
+          catalog.OwnershipDiagnostic.LentOtherParameter(
+            origin: located,
+            root: find_root(context, root),
+          ),
+        )
+        None => {}
       }
     }
     Bind(_) | BindViews(..) | StartLoan(..) | EndLoans(_) => {}
@@ -808,7 +795,7 @@ fn collect_effects(
                 | BindViews(..)
                 | Store(..)
                 | ReturnView(_)
-                | Drop(_)
+                | EndScopes(_)
                 | BindLentPart
                 | PassOwnedFunction(_)
                 | StartLoan(..)

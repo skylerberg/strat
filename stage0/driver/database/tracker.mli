@@ -1,11 +1,15 @@
+type memo
+
 type t = {
   store : Store.t;
   records_reads : bool;
   bugs : (int * int, Compiler_bug.t) Hashtbl.t;
   broken : (int * int, unit) Hashtbl.t;
+  memo : memo;
 }
 
 val create : Store.t -> records_reads:bool -> t
+val memoize_reads : t -> (unit -> 'result) -> 'result
 
 exception Cancelled
 

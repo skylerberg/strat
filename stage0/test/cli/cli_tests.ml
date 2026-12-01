@@ -1178,7 +1178,7 @@ let () =
       | records -> fail "read %d records" (List.length records));
   test "a duration is shown in the largest unit under its size" (fun () ->
       expect_strings ~expected:[ "2.31s"; "42ms"; "87µs" ]
-        (List.map Cli.Test_command.For_testing.show_duration [ 2_310_000; 42_000; 87 ]));
+        (List.map Cli.Output.show_duration [ 2_310_000; 42_000; 87 ]));
   test "the status line is cut by characters, never inside one" (fun () ->
       expect_string ~expected:"café" (Cli.Output.For_testing.cut "café au lait" 4));
   test "printing erases the status line first, and a terminal alone shows one" (fun () ->
@@ -1194,7 +1194,48 @@ let () =
       in
       expect_strings
         ~expected:[ "\r\027[Kchecking bodies 1/2\r\027[Kerror\n"; "error\n" ]
-        (List.map (fun is_terminal -> show_status_then_print ~is_terminal) [ true; false ]))
+        (List.map (fun is_terminal -> show_status_then_print ~is_terminal) [ true; false ]));
+  let run_timed_stages ~is_terminal ~json =
+    let err = Buffer.create 64 in
+    Cli.Output.with_
+      (Cli.Output.create ~print_out:ignore ~print_err:(Buffer.add_string err) ~is_terminal
+         ~is_colored:false ~columns:None)
+      (fun () ->
+        Cli.Output.set_json json;
+        Cli.Output.set_timed true;
+        Cli.Output.show_progress "parsing" ~completed:0 ~total:2;
+        Cli.Output.show_progress "parsing" ~completed:2 ~total:2;
+        Cli.Output.show_activity "linking 3 objects";
+        Cli.Output.eprint "error\n");
+    Buffer.contents err
+  in
+  let mask_durations text =
+    String.concat "\n"
+      (List.map
+         (fun line ->
+           match String.rindex_opt line ' ' with
+           | Some index
+             when index + 1 < String.length line
+                  && match line.[index + 1] with '0' .. '9' -> true | _ -> false ->
+               String.sub line 0 (index + 1) ^ "<duration>"
+           | Some _ | None -> line)
+         (String.split_on_char '\n' text))
+  in
+  test "a timed command leaves each stage's last status and duration when the next one begins"
+    (fun () ->
+      expect_string
+        ~expected:
+          "\r\027[Kparsing 0/2\r\027[Kparsing 2/2\r\027[Kparsing 2/2 in <duration>\n\
+           \r\027[Klinking 3 objects\r\027[Klinking 3 objects in <duration>\n\
+           error\n"
+        (mask_durations (run_timed_stages ~is_terminal:true ~json:false)));
+  test "a timed command leaves no stage on a standard error that is no terminal, or with JSON"
+    (fun () ->
+      expect_strings ~expected:[ "error\n"; "error\n" ]
+        [
+          run_timed_stages ~is_terminal:false ~json:false;
+          run_timed_stages ~is_terminal:true ~json:true;
+        ])
 
 let suite = Fixtures.Cli.suite
 

@@ -45,7 +45,7 @@ public opaque type Analysis(
   owners: List[Bool],
   lent_mut: List[Bool],
   type_moves: TypeMoveCache,
-  loop_parts: Map[UInt64, List[UInt64]],
+  given_on_entry: Map[UInt64, List[UInt64]],
   entries: List[State],
   flagged: List[UInt64],
 )
@@ -410,6 +410,48 @@ fn owns_local(owners: List[Bool], local: UInt64) -> Bool {
   }
 }
 
+fn collect_yielded_uses(
+  uses_out: mut List[Use],
+  part: mir.Operand,
+  owners: List[Bool],
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+)
+  uses generic Granted
+{
+  match part {
+    Borrow(place, operand_type, origin, ..) => match place.root {
+      Local(local) if place.projections.is_empty() && owns_local(owners, local) => {
+        mut uses_out.push(
+          Use(
+            place: place.copy(),
+            origin: origin,
+            moves: is_moving(operand_type),
+            operand: Some(part.copy()),
+            passed: None,
+          ),
+        )
+        return
+      }
+      _ => {}
+    }
+    Use(..) | Take(..) | Immediate(..) => {}
+  }
+  collect_operand_uses(mut uses_out, passed: None, by_value: true, operand: part, is_moving: is_moving)
+}
+
+fn collect_resumption_uses(
+  uses_out: mut List[Use],
+  origin: core.Origin,
+  resumption: Option[mir.Resumption],
+) {
+  match resumption {
+    Some(resumed) => mut uses_out.push(
+      make_read(origin, mir.Place(root: mir.Root.Local(local: resumed.winner), projections: [])),
+    )
+    None => {}
+  }
+}
+
 fn list_terminator_uses_with(
   basic: mir.BasicBlock,
   owners: List[Bool],
@@ -427,32 +469,30 @@ fn list_terminator_uses_with(
       operand: condition,
       is_moving: is_moving,
     )
-    For(head) => match head.iteration {
-      Range(start, stop, ..) => {
-        collect_operand_uses(
-          mut uses_out,
-          passed: None,
-          by_value: false,
-          operand: start,
-          is_moving: is_moving,
-        )
-        collect_operand_uses(
-          mut uses_out,
-          passed: None,
-          by_value: false,
-          operand: stop,
-          is_moving: is_moving,
-        )
+    For(head) => {
+      match head.iteration {
+        Range(start, stop, ..) => {
+          collect_operand_uses(
+            mut uses_out,
+            passed: None,
+            by_value: false,
+            operand: start,
+            is_moving: is_moving,
+          )
+          collect_operand_uses(
+            mut uses_out,
+            passed: None,
+            by_value: false,
+            operand: stop,
+            is_moving: is_moving,
+          )
+        }
+        Pull(cursor, ..) => mut uses_out.push(make_read(origin, place: cursor))
       }
-      Pull(cursor, ..) => mut uses_out.push(make_read(origin, place: cursor))
+      collect_resumption_uses(mut uses_out, origin, head.resumption)
     }
-    Yield(part, ..) => collect_operand_uses(
-      mut uses_out,
-      passed: None,
-      by_value: true,
-      operand: part,
-      is_moving: is_moving,
-    )
+    Fork(resumption, ..) => collect_resumption_uses(mut uses_out, origin, resumption)
+    Yield(part, ..) => collect_yielded_uses(mut uses_out, part, owners, is_moving)
     Return(Some(operand)) => collect_operand_uses(
       mut uses_out,
       passed: None,
@@ -467,11 +507,7 @@ fn list_terminator_uses_with(
       operand: cancel_return.value,
       is_moving: is_moving,
     )
-    Resume(winner, ..) => mut uses_out.push(
-      make_read(origin, mir.Place(root: mir.Root.Local(local: winner), projections: [])),
-    )
     Goto(_)
-    | Fork(..)
     | Join(..)
     | IterationEnd(_)
     | Return(None)
@@ -782,8 +818,8 @@ public fn copy_entry_state(analysis: Analysis, block: UInt64) -> State
   analysis.entries[block].copy()
 }
 
-public fn list_initialized_on_entry(analysis: Analysis, block: UInt64) -> List[PlacePath] {
-  match analysis.loop_parts.get(block) {
+public fn list_given_on_entry(analysis: Analysis, block: UInt64) -> List[PlacePath] {
+  match analysis.given_on_entry.get(block) {
     None => []
     Some(locals) => {
       var result: List[PlacePath] = []
@@ -856,35 +892,52 @@ fn mark_needed_flags(
   }
 }
 
-fn find_edge_holds(analysis: Analysis, terminator: mir.Terminator, successor: UInt64) -> Option[List[UInt64]] {
-  match terminator {
-    For(head) => match head.iteration {
-      Pull(..) if successor == head.body => Some(list_affected_by_local(analysis, head.part))
-      _ => None
+fn enter(analysis: Analysis, state: State, block: UInt64) -> State {
+  var entered = state.copy()
+  match analysis.given_on_entry.get(block) {
+    Some(locals) => {
+      for local in locals {
+        set_holds(mut entered, list_affected_by_local(analysis, local))
+      }
     }
-    Resume(exits, ..) => {
-      for exit in exits {
-        if exit.resume == successor {
-          return match exit.returned {
-            Some(local) => Some(list_affected_by_local(analysis, local))
-            None => None
-          }
+    None => {}
+  }
+  entered
+}
+
+fn add_returned_on_exits(
+  given: mut Map[UInt64, List[UInt64]],
+  resumption: Option[mir.Resumption],
+) {
+  match resumption {
+    Some(resumed) => {
+      for exit in resumed.exits {
+        match exit.returned {
+          Some(local) => mut given.get_or_insert(exit.resume, default: []).push(local)
+          None => {}
         }
       }
-      None
     }
-    Goto(_)
-    | Branch(..)
-    | Fork(..)
-    | Join(..)
-    | IterationEnd(_)
-    | Yield(..)
-    | Return(_)
-    | Cancel(..)
-    | Unreachable
-    | WrittenUnreachable
-    | Todo => None
+    None => {}
   }
+}
+
+fn map_given_on_entry(body: mir.GraphBody) -> Map[UInt64, List[UInt64]] {
+  var given: Map[UInt64, List[UInt64]] = [:]
+  for block in body.blocks {
+    match block.terminator {
+      For(head) => {
+        match head.iteration {
+          Pull(..) => mut given.get_or_insert(head.body, default: []).push(head.part)
+          Range(..) => {}
+        }
+        add_returned_on_exits(mut given, head.resumption)
+      }
+      Fork(resumption, ..) => add_returned_on_exits(mut given, resumption)
+      _ => {}
+    }
+  }
+  given
 }
 
 fn make_empty_state(count: UInt64) -> State {
@@ -1007,6 +1060,12 @@ public fn analyse_with(
   for local in mir.list_entry_locals(body) {
     consider_local(mut candidates, owners, lent_mut, local)
   }
+  let given_on_entry = map_given_on_entry(body)
+  for given_locals in given_on_entry.values() {
+    for local in given_locals {
+      consider_local(mut candidates, owners, lent_mut, local)
+    }
+  }
   for basic in body.blocks {
     for statement in basic.statements {
       let stmt_uses = list_uses_with(statement, is_moving: fn(_) { true })
@@ -1049,31 +1108,6 @@ public fn analyse_with(
           consider_place(mut candidates, owners, lent_mut, terminator_use.place)
         }
       }
-    }
-    match basic.terminator {
-      For(head) => match head.iteration {
-        Pull(..) => consider_local(mut candidates, owners, lent_mut, head.part)
-        Range(..) => {}
-      }
-      Resume(exits, ..) => {
-        for exit in exits {
-          match exit.returned {
-            Some(local) => consider_local(mut candidates, owners, lent_mut, local)
-            None => {}
-          }
-        }
-      }
-      Goto(_)
-      | Branch(..)
-      | Fork(..)
-      | Join(..)
-      | IterationEnd(_)
-      | Yield(..)
-      | Return(_)
-      | Cancel(..)
-      | Unreachable
-      | WrittenUnreachable
-      | Todo => {}
     }
   }
   var paths: List[PlacePath] = []
@@ -1124,16 +1158,6 @@ public fn analyse_with(
       mut held_at_entry.push(local)
     }
   }
-  var loop_parts: Map[UInt64, List[UInt64]] = [:]
-  for block in body.blocks {
-    match block.terminator {
-      For(head) => match head.iteration {
-        Pull(..) => mut loop_parts.get_or_insert(head.body, default: []).push(head.part)
-        Range(..) => {}
-      }
-      _ => {}
-    }
-  }
   let path_count = paths.length()
   let block_count = body.blocks.length()
   var entries: List[State] = []
@@ -1171,10 +1195,11 @@ public fn analyse_with(
     owners: own owners,
     lent_mut: own lent_mut,
     type_moves: own type_moves,
-    loop_parts: own loop_parts,
+    given_on_entry: own given_on_entry,
     entries: own entries,
     flagged: [],
   )
+  let successors = mir.make_block_successors(body)
   var has_changed = true
   while has_changed {
     has_changed = false
@@ -1186,30 +1211,17 @@ public fn analyse_with(
           apply(analysis, mut state, statement)
         }
         apply_terminator_moves(analysis, mut state, basic)
-        let successors = mir.list_block_successors(body, block)
-        for successor in successors {
+        for successor in successors.list(block, basic.terminator) {
           if successor < block_count
             && successor < reached.length()
             && successor < analysis.entries.length()
           {
-            let edge_holds = match mir.find_iteration_loop(basic.terminator) {
-              Some(loop_block) if loop_block < block_count =>
-                find_edge_holds(analysis, body.blocks[loop_block].terminator, successor)
-              _ => find_edge_holds(analysis, basic.terminator, successor)
-            }
-            if !reached[successor] || edge_holds is Some(_) {
-              var next_state = state.copy()
-              if edge_holds is Some(held_positions) {
-                set_holds(mut next_state, held_positions)
-              }
-              if !reached[successor] {
-                reached[successor] = true
-                analysis.entries[successor] = own next_state
-                has_changed = true
-              } else if join_state(mut analysis.entries[successor], incoming: next_state) {
-                has_changed = true
-              }
-            } else if join_state(mut analysis.entries[successor], incoming: state) {
+            let entered = enter(analysis, state, block: successor)
+            if !reached[successor] {
+              reached[successor] = true
+              analysis.entries[successor] = own entered
+              has_changed = true
+            } else if join_state(mut analysis.entries[successor], incoming: entered) {
               has_changed = true
             }
           }
@@ -1286,7 +1298,6 @@ public fn analyse_with(
         | Join(..)
         | IterationEnd(_)
         | Cancel(..)
-        | Resume(..)
         | Unreachable
         | WrittenUnreachable
         | Todo => {}
@@ -1431,6 +1442,7 @@ public fn compute_live_after(analysis: Analysis, body: mir.GraphBody) -> Livenes
     mut before.push(List.filled(List.filled(false, count: local_count), count: step_count))
     mut entry.push(List.filled(false, count: local_count))
   }
+  let successors = mir.make_block_successors(body)
   var has_changed = true
   while has_changed {
     has_changed = false
@@ -1443,8 +1455,7 @@ public fn compute_live_after(analysis: Analysis, body: mir.GraphBody) -> Livenes
       let basic = body.blocks[block]
       let last = basic.statements.length()
       var current = List.filled(false, count: local_count)
-      let successors = mir.list_block_successors(body, block)
-      for successor in successors {
+      for successor in successors.list(block, basic.terminator) {
         if successor < entry.length() {
           let succ_entry = entry[successor]
           for local in 0..local_count {

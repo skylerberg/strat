@@ -169,16 +169,31 @@ develop as well as make it easier to bootstrap the compiler in parts.
 
 - **A command shows its progress on one status line.** The database
   reports the stage that it drains, with the units done and the stage's
-  total, and the backend reports the C files that it has compiled. `Output`
-  draws the line on standard error when that is a terminal and the command
-  writes no JSON.
-- **Printing erases the status line first.** `Output.print` and
-  `Output.eprint` erase a drawn line, and `execute` erases it when the
-  command ends, so no command clears it.
+  total. The backend reports its own stages: compiling C files, linking,
+  running evaluations, and running tests. `Output` draws the line on
+  standard error when that is a terminal and the command writes no JSON.
+- **A stage lasts while the status line shows one activity.** It ends when
+  another activity begins, when the command prints, or when the code that
+  reported it calls `Output.end_stage`: the database at the end of each
+  drain, and the commands when a call into the backend returns.
+- **A timed command leaves a line for each stage when the stage ends.** The
+  line is the stage's last status and its duration, such as `checking
+  bodies 120/120 in 1.30s`. `check`, `test`, `run`, `build`, and `install`
+  are timed. After a timed command, the client prints the total duration;
+  for `truss run` it prints it before the program runs. The client measures
+  the total, so it counts starting the background process.
+- **Printing ends the stage first.** `Output.print` and `Output.eprint` end
+  the current stage, and `execute` ends it when the command ends, so a
+  stage's line comes before the text printed after the stage, and no
+  command clears the status line. `Output` flushes standard output before
+  it writes standard error, so a terminal shows the two in the order the
+  command wrote them.
 - **The database reports a stage at its start, at each percent of its
   units, and at its end.** A background process sends each report to its
   client, so a report for each unit would send a message for each unit of
-  the program.
+  the program. The report at the end gives the final count, which the
+  percent rule may have skipped, so a stage's line counts every unit it
+  computed.
 
 ### The prover
 
@@ -1099,12 +1114,25 @@ stage0's database.
 ### Progress
 
 - **A pass reports its progress to a callback that the driver passes.**
-  The callback uses the driver's capabilities through `uses generic
-  Granted`, so a package needs no grant of `Console` to report.
+  The callback calls the driver's `StatusLine` capability through `uses
+  generic Granted`, so a package needs no grant to report.
+- **`main` provides the status line as a capability.** A lambda mutates a
+  captured variable only when the parameter it is passed to says
+  `modifies captures`, and the passes' callbacks do not. A provider passed
+  with `provide mut` keeps its state across calls, so `TerminalStatusLine`
+  records the current stage, and no function passes a status line along.
 - **The driver's status line redraws at each hundredth of a pass's
-  units.** A lambda cannot mutate a variable that it captures, so the
-  callback keeps no record of what it drew. It draws when the count of
-  units done is a multiple of a hundredth of the total.
+  units.** It draws when the count of units done is a multiple of a
+  hundredth of the total.
+- **A stage that ends has done its whole total.** A pass reports each unit
+  before it processes the unit, so its last report counts one unit fewer
+  than the total. A stage ends when another activity begins or when the
+  driver calls `StatusLine.end_stage`, and the status line then leaves
+  `activity total/total` with the stage's duration. Where a failure stops a
+  stage, the driver calls `StatusLine.abandon_stage`, which leaves no line.
+- **`main` prints the total duration after the command.** `run_command`
+  returns the program of `truss run` as `CommandOutcome.RunProgram`, so
+  `main` prints the total before the program runs, as stage0's client does.
 
 ### Declarations
 
