@@ -152,24 +152,7 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "renaming a function rewrites every reference in the package" | stage1's driver has no `rename` command. | Regression |
-| "a rename that would cause a diagnostic changes nothing" | As above. | Regression |
-| "renaming a module moves its files and rewrites its uses and full paths" | As above. | Regression |
-| "renaming a module reached through its parent's import rewrites the names after the import" | As above. | Regression |
-| "renaming a module writes the full path of a submodule reached through its import" | As above. | Regression |
-| "renaming in a package with an owner rewrites a full path into it" | As above. | Regression |
-| "renaming a module of a package with an owner rewrites its uses and full paths" | As above. | Regression |
-| "renaming a method rewrites its calls" | As above. | Regression |
-| "renaming a member constant rewrites its uses" | As above. | Regression |
-| "a method is renamed by a suffix of its path" | As above. | Regression |
-| "a new name with a full path is checked against the renamed definition's module" | As above. | Regression |
-| "a suffix that names two definitions renames neither" | As above. | Regression |
-| "a position's line and column count characters, as diagnostics do" | As above. | Regression |
-| "explaining a name gives its meaning and the signature it refers to" | stage1's driver has no `explain`, `dependents`, `dependencies`, or `hole` command, so nothing answers what a name means, what reads a definition, or what a hole must be. | Regression |
-| "explaining a definition's declared name gives the definition" | As above. | Regression |
-| "explaining a method call's callee gives the method" | As above. | Regression |
-| "explaining a variable where it is bound gives its type" | As above. | Regression |
-| "dependents say which definitions read a definition's interface, and which its contract" | As above. | Regression |
+| "dependents say which definitions read a definition's interface, and which its contract" | stage1's driver has no `dependents`, `dependencies`, or `hole` command, so nothing answers what reads a definition, or what a hole must be. | Regression |
 | "dependencies list the parts of other definitions that a definition reads" | As above. | Regression |
 | "a mut self method's dependents are found by its name without the receiver" | As above. | Regression |
 | "a definition is found by its full path and by every suffix of its path" | As above. | Regression |
