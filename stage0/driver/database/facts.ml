@@ -183,24 +183,28 @@ let ownership : (Mir.node list * Mir.node list) list Tracker.fact =
     ~encode:(fun pairs -> [ Tracker.marshal pairs ])
     ~decode:(fun cells -> Tracker.unmarshal cells.(0))
 
-type call_node = { callees : Path.t list; size_changes : Size_change.summary }
+type call_node = { callees : Path.t list; needs_termination_verdict : bool }
 
 let call_node : call_node Tracker.fact =
   Tracker.make_fact ~stage:List_calls ~table:"call_node" ~id_column:"path" ~fixed:[]
-    ~groups:[ (Callees, [ "callees" ]); (Size_changes, [ "size_changes" ]) ]
-    ~encode:(fun { callees; size_changes } ->
-      [ Tracker.marshal callees; Tracker.marshal size_changes ])
+    ~groups:
+      [ (Callees, [ "callees" ]); (Needs_termination_verdict, [ "needs_termination_verdict" ]) ]
+    ~encode:(fun { callees; needs_termination_verdict } ->
+      [ Tracker.marshal callees; Integer (Bool.to_int needs_termination_verdict) ])
     ~decode:(fun cells ->
-      { callees = Tracker.unmarshal cells.(0); size_changes = Tracker.unmarshal cells.(1) })
+      {
+        callees = Tracker.unmarshal cells.(0);
+        needs_termination_verdict = decode_boolean cells.(1);
+      })
 
-let make_call_node_view target column =
+let make_call_node_view target column decode =
   Tracker.make_view ~stage:List_calls ~table:"call_node" ~id_column:"path" ~fixed:[] ~target
-    ~columns:[ column ] ~decode:(fun cells -> Tracker.unmarshal cells.(0))
+    ~columns:[ column ] ~decode:(fun cells -> decode cells.(0))
 
-let callees : Path.t list Tracker.view = make_call_node_view Callees "callees"
+let callees : Path.t list Tracker.view = make_call_node_view Callees "callees" Tracker.unmarshal
 
-let size_changes : Size_change.summary Tracker.view =
-  make_call_node_view Size_changes "size_changes"
+let needs_termination_verdict : bool Tracker.view =
+  make_call_node_view Needs_termination_verdict "needs_termination_verdict" decode_boolean
 
 let make_group ~table target : Path.t list Tracker.fact =
   Tracker.make_fact ~stage:Group_recursion ~table ~id_column:"path" ~fixed:[]

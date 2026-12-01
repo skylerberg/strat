@@ -25,11 +25,11 @@ val body_mir : Mir.body_part Tracker.view
 val ownership_modes :
   ((Syntax.id * Language.Mode.t) list * (Source.node_id * Source.node_id) list) Tracker.view
 
-type call_node = { callees : Path.t list; size_changes : Size_change.summary }
+type call_node = { callees : Path.t list; needs_termination_verdict : bool }
 
 val call_node : call_node Tracker.fact
 val callees : Path.t list Tracker.view
-val size_changes : Size_change.summary Tracker.view
+val needs_termination_verdict : bool Tracker.view
 val recursion_group : Path.t list Tracker.fact
 val proof_group : Path.t list Tracker.fact
 val termination : Size_change.verdict Tracker.fact

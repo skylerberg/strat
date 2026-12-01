@@ -532,13 +532,24 @@ develop as well as make it easier to bootstrap the compiler in parts.
   parameter of the code, an argument of the generic function that holds the
   type parameter (resolving associated-type projections through concrete
   `impl`s, including `Derived_for_view` on inherited trait methods). The
-  List calls stage stores the graphs with the call
-  edges. The Group recursion stage, once for each group, decides the group
-  with `Size_change.decide`: it closes the graphs of the members without
-  `decreases` under composition, lists the calls on a cycle whose
-  idempotent graph has no strict self-arc, builds the ranking below, and
-  writes each member's part as its `termination`; a change to a member's
-  graphs makes the group recompute, as a change to its call edges does.
+  List calls stage stores with the call edges whether the definition needs
+  a termination verdict, `Size_change.needs_termination_verdict`: whether
+  it is specification-only or does not use `RunForever` unconditionally.
+  The Group recursion stage, once for each group with a member that needs
+  a verdict, decides the group with `Size_change.decide`: it closes the
+  graphs of the members without `decreases` under composition, lists the
+  calls on a cycle whose idempotent graph has no strict self-arc, builds
+  the ranking below, and writes each member's part as its `termination`.
+  No proof in any other group reads a verdict, so a definition in no
+  recursion group, or in a group whose members all use `RunForever`, has
+  no graphs listed. The stage lists each member's graphs in that member's
+  unit, which records only the reads of those graphs; a group that recorded
+  the reads of all its members in each member would write edges in the
+  square of its size. A change to
+  those reads, to a member's need for a verdict, or to its call edges makes
+  the group recompute. Without the second, a member that stopped using
+  `RunForever` would keep its group's missing verdict, and its proof would
+  accept a recursion that does not end.
   Each member's proof reports those calls where it reads them, under the
   condition of their path, and at the end of the proof the calls that it
   did not read. A

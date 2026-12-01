@@ -98,7 +98,7 @@ type fact =
   | Body_mir
   | Contract_mir
   | Callees
-  | Size_changes
+  | Needs_termination_verdict
   | Recursion_group
   | Proof_group
   | Termination
@@ -132,7 +132,7 @@ let facts =
     Body_mir;
     Contract_mir;
     Callees;
-    Size_changes;
+    Needs_termination_verdict;
     Recursion_group;
     Proof_group;
     Termination;
@@ -245,7 +245,7 @@ let show_stage = function
   | Check_signature -> "signature check"
   | Check_contract -> "contract"
   | Check_body -> "checked body"
-  | List_calls -> "call, proof and size-change graphs"
+  | List_calls -> "call and proof graphs"
   | Group_recursion -> "recursion group and termination"
   | Find_aborts -> "abort sites"
   | Check_ownership -> "ownership check"
@@ -276,7 +276,7 @@ let show_activity = function
   | Check_signature -> "checking signatures"
   | Check_contract -> "checking contracts and building their MIR"
   | Check_body -> "checking bodies and building their MIR"
-  | List_calls -> "building call, proof and size-change graphs"
+  | List_calls -> "building call and proof graphs"
   | Group_recursion -> "grouping recursion and deciding termination"
   | Find_aborts -> "finding functions that may abort"
   | Check_ownership -> "checking ownership"
@@ -308,7 +308,7 @@ let show_fact = function
   | Body_mir -> "MIR of the body"
   | Contract_mir -> "MIR of the contract"
   | Callees -> "call edges"
-  | Size_changes -> "size-change graphs"
+  | Needs_termination_verdict -> "need for a termination verdict"
   | Recursion_group -> "recursion group"
   | Proof_group -> "proof group"
   | Termination -> "termination of the recursion group"
@@ -348,9 +348,9 @@ let is_signature = function
   | Header | Trait_header | Constant_value | Interface | Elaboration | Type_facts | Signature_check
   | Checked_interface | Contract | Contract_mir ->
       true
-  | Resolved _ | Grant | Body_form | Ownership_modes | Body_mir | Callees | Size_changes
-  | Recursion_group | Proof_group | Termination | Aborts_outside_group | May_abort | Ownership
-  | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ->
+  | Resolved _ | Grant | Body_form | Ownership_modes | Body_mir | Callees
+  | Needs_termination_verdict | Recursion_group | Proof_group | Termination | Aborts_outside_group
+  | May_abort | Ownership | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ->
       false
 
 let list_read_targets = function
@@ -358,8 +358,9 @@ let list_read_targets = function
   | Signature_check -> [ Checked_interface ]
   | ( Resolved _ | Grant | Trait_header | Constant_value | Header | Elaboration | Type_facts
     | Checked_interface | Contract | Body_form | Ownership_modes | Body_mir | Contract_mir | Callees
-    | Size_changes | Recursion_group | Proof_group | Termination | Aborts_outside_group | May_abort
-    | Ownership | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ) as fact ->
+    | Needs_termination_verdict | Recursion_group | Proof_group | Termination | Aborts_outside_group
+    | May_abort | Ownership | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ) as fact
+    ->
       [ fact ]
 
 let lookups_of_definition = [ Imports; Declaration; Tree; Text; Place; Container; Contained ]

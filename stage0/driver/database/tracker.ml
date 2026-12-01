@@ -625,7 +625,7 @@ let write_observed tracker fact ~id outcome =
   List.iter
     (fun target -> mark_readers tracker (Fact target) id "")
     (List.concat_map Kind.list_read_targets changed);
-  if List.mem Kind.Size_changes changed then mark_groups_stale tracker [ id ];
+  if List.mem Kind.Needs_termination_verdict changed then mark_groups_stale tracker [ id ];
   !observer
     (if changed = [] then Unchanged { stage = fact.whole.stage; id }
      else Written { stage = fact.whole.stage; id; is_removal = Option.is_none outcome });
