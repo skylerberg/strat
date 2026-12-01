@@ -172,6 +172,8 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
                     in
                     branch_on ended decision ~yes ~no origin)
             | None -> ());
+            let loop_blocks = inside :: list_blocks_since first in
+            let resumption = Option.map (expand_resumption targets ~next:after) resumption in
             close (index, emitted)
               (For
                  {
@@ -183,9 +185,9 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
                          { elements with count = { elements.count with statements = [] } })
                        elements;
                    body = inside;
-                   blocks = inside :: list_blocks_since first;
+                   blocks = loop_blocks;
                    after;
-                   resumption = Option.map (expand_resumption targets ~next:after) resumption;
+                   resumption;
                    loop;
                  })
               origin;

@@ -842,7 +842,18 @@ let () =
                    | _ -> false)
                  (list_statements mir.body))
           then Harness.fail "the winner _%d of a group is never given a value" winner)
-        resumptions)
+        resumptions;
+      Array.iter
+        (fun (basic : Mir.Graph.basic_block) ->
+          match basic.terminator with
+          | For { blocks = inside; resumption = Some { exits; _ }; _ } ->
+              List.iter
+                (fun (exit : Mir.Graph.early_exit) ->
+                  if List.mem exit.resume inside then
+                    Harness.fail "exit block %d is a block of the loop it exits" exit.resume)
+                exits
+          | _ -> ())
+        blocks)
 
 let analyse_moves text =
   let mir = lower_graph text in
