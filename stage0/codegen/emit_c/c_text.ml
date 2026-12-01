@@ -38,15 +38,6 @@ let render_braces = function
   | [] -> Text "{ 0 }"
   | parts -> Text "{ " ++ join ", " parts ++ Text " }"
 
-let render_key_name = function
-  | Type ty -> Mangling.make_type_name ty
-  | Block (ty, variant) -> Mangling.make_type_name ty ^ "_Block_" ^ variant
-  | Code function_type -> Mangling.make_type_name (Function function_type) ^ "_Code"
-  | Environment (item, nested_index) ->
-      Printf.sprintf "%s_Environment_%d" (Mangling.make_symbol item) nested_index
-  | Evidence nested_index -> Printf.sprintf "truss_Evidence_%d" nested_index
-  | Capabilities count -> Printf.sprintf "truss_Capabilities_%d" count
-
 let render text ~resolve =
   let buffer = Buffer.create 256 in
   let rec add = function

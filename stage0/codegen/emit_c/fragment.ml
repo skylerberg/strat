@@ -38,28 +38,24 @@ type t = {
 
 let is_environment : C_text.key -> bool = function Environment _ -> true | _ -> false
 
-let resolve ~prefix ~name_item ~name_type ~name_site ~name_local : C_text.reference -> string =
-  function
-  | Item item -> name_item item
-  | Type_name key -> name_type key
-  | Site site -> name_site site
+let resolve ~item ~name_local : C_text.reference -> string = function
   | Local local -> name_local local
-  | Byte_constant index -> Printf.sprintf "%s_bytes_%d" prefix index
-  | Nested_function index -> Printf.sprintf "%s_Nested_%d" prefix index
-  | Nested_body index -> Printf.sprintf "%s_Nested_%d_body" prefix index
-  | Static index -> Printf.sprintf "%s_static_%d" prefix index
   | Helper helper -> C_runtime.render_helper_name helper
-  | Capability capability -> C_runtime.render_capability_symbol capability
+  | Item referenced -> Mangling.render (Item referenced)
+  | Type_name key -> Mangling.render (Type_name key)
+  | Site site -> Mangling.render (Site site)
+  | Byte_constant index -> Mangling.render (Byte_constant (item, index))
+  | Nested_function index -> Mangling.render (Nested_function (item, index))
+  | Nested_body index -> Mangling.render (Nested_body (item, index))
+  | Static index -> Mangling.render (Static (item, index))
+  | Capability capability -> Mangling.render (Capability capability)
 
 let raise_local_outside_function local =
   C_runtime.raise_bug "local %d is named outside the function that holds it" local
 
 let make (emission : Emission.t) ~kind ~references ~functions ~definition =
   let item = emission.item in
-  let resolve =
-    resolve ~prefix:(Mangling.make_symbol item) ~name_item:Mangling.make_symbol
-      ~name_type:C_text.render_key_name ~name_site:C_runtime.render_site_symbol
-  in
+  let resolve = resolve ~item in
   let render_outside text =
     C_text.render text ~resolve:(resolve ~name_local:raise_local_outside_function)
   in
@@ -123,7 +119,7 @@ let make (emission : Emission.t) ~kind ~references ~functions ~definition =
              :: List.concat_map
                   (fun (key, (defined : string C_types.defined)) ->
                     [
-                      C_text.render_key_name key;
+                      Mangling.render (Type_name key);
                       (match defined.definition with
                       | Struct { body; _ } | Typedef body | Code_typedef body -> body);
                     ])

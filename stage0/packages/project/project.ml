@@ -49,6 +49,17 @@ type package = {
 }
 
 type source_file = { path : string; directory : string; file : Path.file }
+
+let find_misnamed_module { directory; file; _ } =
+  let rec find parent = function
+    | [] -> None
+    | name :: rest ->
+        let module_directory = File_system.join_path parent name in
+        if Path.is_lower_snake_case name then find module_directory rest
+        else Some (module_directory, name)
+  in
+  find directory file.module_.modules
+
 type problem = { file : string; line : int option; problem : Project_catalog.Problem.t }
 
 let show_problem { file; line; problem } =
@@ -164,7 +175,7 @@ let lay_out (files_in : files) root =
                 Some (directory, package)))
       parsed
   in
-  let files =
+  let sources =
     List.filter_map
       (fun path ->
         if not (Filename.check_suffix path ".truss") then None
@@ -178,6 +189,19 @@ let lay_out (files_in : files) root =
                 (List.assoc_opt directory packages)))
       files
   in
+  let misnamed, files =
+    List.partition_map
+      (fun source ->
+        match find_misnamed_module source with
+        | Some misnamed -> Left misnamed
+        | None -> Right source)
+      sources
+  in
+  List.iter
+    (fun (module_directory, name) ->
+      problems :=
+        { file = module_directory; line = None; problem = Not_a_module_name name } :: !problems)
+    (List.sort_uniq compare misnamed);
   {
     packages;
     paths;
