@@ -294,6 +294,18 @@ let describe : Ownership.t -> Nodes.description = function
               ", whose type says that it may modify its captures, and another branch uses it. Call \
                it from one branch, or call it sequentially.";
           ])
+  | Concurrent_modifying_calls { at = origin; schedule; function_; other } ->
+      make Data_race (Build.at origin)
+        (Description.Text
+           (Printf.sprintf "Data race: one branch of this `%s` block calls or passes "
+              (show_schedule schedule))
+         :: code_of (show_place function_)
+        @ (Description.Text ", and another calls or passes " :: code_of (show_place other))
+        @ [
+            Text
+              ". Both may modify their captures, and a caller may give them the same variables, so \
+               call them sequentially.";
+          ])
   | Iteration_call_race { at = origin; schedule; function_ } ->
       make Data_race (Build.at origin)
         (Description.Text
