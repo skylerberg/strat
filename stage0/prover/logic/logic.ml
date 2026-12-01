@@ -29,7 +29,6 @@ module Symbol = struct
     | Capacity of Types.ty
     | Range_of of Types.ty
     | Model of Types.ty
-    | Sequence_range of Types.ty
     | Slack of Types.ty
     | Potential of Types.ty
     | Potential_measure of Types.ty
@@ -399,7 +398,6 @@ let rec show_symbol : symbol -> string = function
   | Capacity ty -> "capacity." ^ Types.show ty
   | Range_of sequence -> "range_of." ^ Types.show sequence
   | Model ty -> "model." ^ Types.show ty
-  | Sequence_range element -> "sequence.range." ^ Types.show element
   | Slack ty -> "slack." ^ Types.show ty
   | Potential ty -> "potential." ^ Types.show ty
   | Potential_measure ty -> "potential.measure." ^ Types.show ty

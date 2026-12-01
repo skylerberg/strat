@@ -11,9 +11,6 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Rank ty | Capacity ty | Slack ty | Potential ty -> Some ([ Encoding.sort_of ty ], Int)
   | Model (Named { arguments = [ Type element ]; _ } as ty) ->
       Some ([ Encoding.sort_of ty ], Encoding.sort_of (Encoding.make_sequence_type element))
-  | Sequence_range element ->
-      let sequence = Encoding.sort_of (Encoding.make_sequence_type element) in
-      Some ([ sequence; Int; Int ], sequence)
   | Function { callee; type_arguments = [ Type element ] }
     when Path.equal callee (Well_known.make_method_path Sequence_length) ->
       Some ([ Encoding.sort_of (Encoding.make_sequence_type element) ], Int)
