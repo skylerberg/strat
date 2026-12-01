@@ -1394,14 +1394,20 @@ fn List[Element].push(mut self, item: own Element)
 #### Expected costs
 
 ```truss
-fn probe() -> UInt64
-  cost time O(1 + core.seed().point % 2)
-  cost expected time O(2)
+fn parity(value: UInt64) -> Integer
+  ensures result == value % 2
+{
+  value % 2
+}
+
+fn probe(count: UInt64) -> UInt64
+  cost time O(count + count * parity(core.seed().point))
+  cost expected time O(2 * count)
 {
   proof {
-    core.seed_total_is_bounded(fn(each) { 1 + each.point % 2 }, bound: 2)
+    core.seed_total_is_bounded(fn(each) { parity(each.point) }, bound: 1)
   }
-  0
+  count
 }
 ```
 
@@ -1414,11 +1420,18 @@ fn probe() -> UInt64
   `allocated_bytes`, never to a loop's `cost`.
 - **An expected bound averages the function's plain bound** on the same
   resource, with the same `amortized`: the function must state a plain
-  `cost R O(h)`, and the proof must show `core.seed_total(fn(s) { h' }) <=
-  f * core.seed_count()`, where `h'` is `h` with `core.seed()` replaced by
-  `s`. A theorem called in a `proof` block, such as
-  `core.seed_total_is_bounded`, gives this fact. Because the actual cost is
-  `O(h)` for every seed, its average is then `O(f)`.
+  `cost R O(h)`, preferably one that names `core.seed()`. Because the actual
+  cost is `O(h)` for every seed, the average of `h` bounds the average cost.
+- **The average is taken by linearity.** `h` is expanded into a sum of
+  products over `+`, `-`, `*`, and integer literals; any other subterm is a
+  factor. In each product, the factors that name `core.seed()` form one
+  term `t`, and the other factors are constant for the average. The proof
+  must show that the sum, over the products, of the constant factors times
+  `core.seed_total(fn(s) { t' })` (or times `core.seed_count()` when the
+  product names no seed) is at most `f * core.seed_count()`, where `t'` is
+  `t` with `core.seed()` replaced by `s`. A theorem called in a `proof`
+  block, such as `core.seed_total_is_bounded`, bounds each
+  `core.seed_total`.
 - Callers count a callee's plain bound, never its expected bound.
 
 ### Function types

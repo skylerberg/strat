@@ -151,28 +151,73 @@ let total_over_seeds (symbolic_state : State.symbolic_state) bound =
   in
   Logic.Apply (total, [ measure ])
 
+type monomial = { coefficient : Z.t; factors : Logic.term list }
+
+let negate_monomial monomial = { monomial with coefficient = Z.neg monomial.coefficient }
+
+let multiply_monomials left right =
+  { coefficient = Z.mul left.coefficient right.coefficient; factors = left.factors @ right.factors }
+
+let rec expand_monomials (term : Logic.term) =
+  match term with
+  | Logic.Integer value -> [ { coefficient = value; factors = [] } ]
+  | Operation (Add, operands) -> List.concat_map expand_monomials operands
+  | Operation (Subtract, [ left; right ]) ->
+      expand_monomials left @ List.map negate_monomial (expand_monomials right)
+  | Operation (Negate, [ operand ]) -> List.map negate_monomial (expand_monomials operand)
+  | Operation (Multiply, operands) ->
+      List.fold_left
+        (fun products operand ->
+          List.concat_map
+            (fun product -> List.map (multiply_monomials product) (expand_monomials operand))
+            products)
+        [ { coefficient = Z.one; factors = [] } ]
+        operands
+  | atom -> [ { coefficient = Z.one; factors = [ atom ] } ]
+
+let mentions_seed = Logic.exists_subterm is_seed_call
+
+let total_of_average (symbolic_state : State.symbolic_state) bound =
+  List.fold_left
+    (fun total { coefficient; factors } ->
+      let seeded, constant = List.partition mentions_seed factors in
+      let scale = List.fold_left Logic.multiply (Logic.Integer coefficient) constant in
+      let averaged =
+        match seeded with
+        | [] -> seed_count
+        | _ ->
+            total_over_seeds symbolic_state
+              (List.fold_left Logic.multiply (Logic.Integer Z.one) seeded)
+      in
+      Logic.add total (Logic.multiply scale averaged))
+    (Logic.Integer Z.zero) (expand_monomials bound)
+
 let check_expected_promise (symbolic_state : State.symbolic_state) ~(at : State.symbolic_state)
     ~location ~(written_in : State.source) ~(costs : Mir.cost list) (expected : Mir.cost) =
   let clause = Facts.quote written_in expected.origin in
-  let plain =
-    List.find_map
+  let reading = State.without_obligations at in
+  let plain_bounds =
+    List.filter_map
       (fun (cost : Mir.cost) ->
         match cost.bound with
         | Order_of amount
           when cost.resource = expected.resource && cost.amortized = expected.amortized ->
-            Some (cost, amount)
+            Some (cost, snd (Validity.read_specification reading amount))
         | Order_of _ | At_most _ | Exactly _ -> None)
       costs
   in
+  let plain =
+    match List.find_opt (fun (_, term) -> mentions_seed term) plain_bounds with
+    | None -> List.nth_opt plain_bounds 0
+    | seeded -> seeded
+  in
   match (plain, expected.bound) with
-  | Some (plain_cost, plain_amount), Order_of expected_amount ->
-      let reading = State.without_obligations at in
-      let _, plain_term = Validity.read_specification reading plain_amount in
+  | Some (plain_cost, plain_term), Order_of expected_amount ->
       let _, expected_term = Validity.read_specification reading expected_amount in
       Obligations.oblige symbolic_state location ~holds_when:expected.holds_when
         (Expected_cost_promise { clause; plain = Some (Facts.quote written_in plain_cost.origin) })
         (Logic.less_equal
-           (total_over_seeds symbolic_state plain_term)
+           (total_of_average symbolic_state plain_term)
            (Logic.multiply expected_term seed_count))
   | _ ->
       Obligations.oblige symbolic_state location ~holds_when:expected.holds_when
