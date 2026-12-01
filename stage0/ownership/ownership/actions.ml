@@ -12,6 +12,9 @@ type borrowed_argument = {
   position : int;
 }
 
+let modifies_through_captures (argument : borrowed_argument) =
+  match argument.access with Listed_by_lambda | Modifying_function -> true | Passed _ -> false
+
 type view_argument = { position : int; views : view list; origin : Source.origin }
 type dropped_owner = { owner : Place.root; origin : Source.origin }
 
