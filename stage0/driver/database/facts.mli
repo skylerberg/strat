@@ -10,10 +10,10 @@ val checked_elaborated : Interface.Environment.elaborated_interface Tracker.view
 val type_facts : Interface.Environment.type_facts Tracker.fact
 val signature_check : unit Tracker.fact
 
-type contract = { form : Core.t; mir : Mir.contract_part }
+type contract = { checked : Infer.contract; mir : Mir.contract_part }
 
 val contract : contract Tracker.fact
-val contract_form : Core.t Tracker.view
+val checked_contract : Infer.contract Tracker.view
 val contract_mir : Mir.contract_part Tracker.view
 
 type checked_body = { checked : Infer.checked; mir : Mir.body_part }

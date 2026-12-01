@@ -107,17 +107,18 @@ let signature_check : unit Tracker.fact =
     ~encode:(fun () -> [])
     ~decode:(fun _ -> ())
 
-type contract = { form : Core.t; mir : Mir.contract_part }
+type contract = { checked : Infer.contract; mir : Mir.contract_part }
 
 let contract : contract Tracker.fact =
   Tracker.make_fact ~stage:Check_contract ~table:"contract" ~id_column:"definition" ~fixed:[]
-    ~groups:[ (Contract_mir, [ "mir" ]); (Contract, [ "form" ]) ]
-    ~encode:(fun { form; mir } -> [ Tracker.marshal mir; Tracker.marshal form ])
-    ~decode:(fun cells -> { mir = Tracker.unmarshal cells.(0); form = Tracker.unmarshal cells.(1) })
+    ~groups:[ (Contract_mir, [ "mir" ]); (Contract, [ "checked" ]) ]
+    ~encode:(fun { checked; mir } -> [ Tracker.marshal mir; Tracker.marshal checked ])
+    ~decode:(fun cells ->
+      { mir = Tracker.unmarshal cells.(0); checked = Tracker.unmarshal cells.(1) })
 
-let contract_form : Core.t Tracker.view =
+let checked_contract : Infer.contract Tracker.view =
   Tracker.make_view ~stage:Check_contract ~table:"contract" ~id_column:"definition" ~fixed:[]
-    ~target:Contract ~columns:[ "form" ] ~decode:(fun cells -> Tracker.unmarshal cells.(0))
+    ~target:Contract ~columns:[ "checked" ] ~decode:(fun cells -> Tracker.unmarshal cells.(0))
 
 let contract_mir : Mir.contract_part Tracker.view =
   Tracker.make_view ~stage:Check_contract ~table:"contract" ~id_column:"definition" ~fixed:[]
@@ -148,7 +149,7 @@ let body : checked_body Tracker.fact =
         (Body_form, [ "form"; "tables" ]);
         (Ownership_modes, [ "places_without_keyword"; "mode_keywords" ]);
       ]
-    ~encode:(fun { checked; mir } ->
+    ~encode:(fun ({ checked; mir } : checked_body) ->
       [
         Tracker.marshal mir;
         Tracker.marshal checked.form;
@@ -157,7 +158,7 @@ let body : checked_body Tracker.fact =
         Tracker.marshal checked.mode_keywords;
       ])
     ~decode:(fun cells ->
-      { mir = Tracker.unmarshal cells.(0); checked = decode_checked_body 1 cells })
+      ({ mir = Tracker.unmarshal cells.(0); checked = decode_checked_body 1 cells } : checked_body))
 
 let make_body_view target columns decode =
   Tracker.make_view ~stage:Check_body ~table:"body" ~id_column:"definition" ~fixed:[] ~target

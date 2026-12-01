@@ -83,6 +83,7 @@ type lookup =
   | Traits_declaring
   | Impls_of_type
   | Impls_of_trait
+  | Impls_of_trait_for_type
   | Law_proofs
   | Tests
 

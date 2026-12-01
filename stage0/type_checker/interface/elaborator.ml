@@ -1292,13 +1292,13 @@ let elaborate_container (context : t) (path : Path.t) (definition : Syntax.defin
             context ))
   | _ -> (Ok Capability_parts, context)
 
-let has_broken_elaborated_member (lookups : Lookups.elaboration) (key : Names.key)
+let has_broken_elaborated_member ~(broken_parts : Names.Parts.part list)
     (definition : Syntax.definition) =
   let has_broken_member is_elaborated members =
     List.exists Fun.id
       (List.mapi
          (fun index (member : _ Syntax.node) ->
-           is_elaborated member.kind && Names.is_broken lookups.names key (Member_header index))
+           is_elaborated member.kind && List.mem (Names.Parts.Member_header index) broken_parts)
          members)
   in
   match definition.kind with
@@ -1321,7 +1321,10 @@ let has_broken_elaborated_member (lookups : Lookups.elaboration) (key : Names.ke
 let elaborate_header (lookups : Lookups.elaboration) (key : Names.key) =
   let resolved = lookups.read_resolved Interface key in
   let definition = lookups.names.read_definition key in
-  if Names.is_broken lookups.names key Header || has_broken_elaborated_member lookups key definition
+  let broken_parts = lookups.names.list_broken_parts key in
+  if
+    List.mem Names.Parts.Header broken_parts
+    || has_broken_elaborated_member ~broken_parts definition
   then Error []
   else
     match

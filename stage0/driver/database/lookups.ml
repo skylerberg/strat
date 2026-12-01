@@ -74,6 +74,7 @@ let make_interface_with (database : Tracker.t) (recorder : Tracker.recorder) ~is
     find_container = names.find_container;
     list_impls_of_type = names.list_impls_of_type;
     list_impls_of_trait = names.list_impls_of_trait;
+    list_impls_of_trait_for_type = names.list_impls_of_trait_for_type;
     list_law_proofs = names.list_law_proofs;
   }
 
@@ -128,7 +129,6 @@ let make_infer database recorder : Infer.Lookups.t =
     read_resolved = elaboration.read_resolved;
     find_constant_value = elaboration.find_constant_value;
     read_elaborated_interface = elaboration.read_elaborated_interface;
-    read_contract = read_of_key database recorder Facts.contract_form;
     read_clause_text =
       (fun key origin ->
         Source.Definition_span.quote (source.read_text key)

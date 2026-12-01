@@ -1268,6 +1268,10 @@ module For_testing = struct
 
   let identify_key = Ids.of_key
   let identify_path = Ids.of_path
+
+  let identify_trait_for_type ~trait ~type_ =
+    Ids.of_trait_for_type ~trait:(Ids.of_path trait) ~type_:(Ids.of_path type_)
+
   let identify_file = Ids.of_file
   let identify_module = Ids.of_module
   let identify_package = Ids.of_package
