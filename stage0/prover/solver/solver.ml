@@ -227,7 +227,7 @@ let solve solver ~find_output request =
     has_quantified_facts && check_query (Logic.remove_quantified_facts request.query) = Proven
   in
   let is_proven_by_e_matching () =
-    has_quantified_facts && check (make_e_matching_input ~steps text) = Proven
+    has_quantified_facts && check (make_input ~steps text) = Proven
   in
   let is_proven_one_conjunct_at_a_time () =
     match Logic.list_conjunct_queries request.query with
@@ -236,13 +236,13 @@ let solve solver ~find_output request =
   in
   let stage = ref "first" in
   let answer =
-    match check (make_input ~steps text) with
+    match check (make_e_matching_input ~steps text) with
     | Unknown _ as undecided when request.is_refutation -> undecided
     | Unknown _ when is_proven_from_ground_facts () ->
         stage := "ground_facts";
         Proven
     | Unknown Out_of_steps when is_proven_by_e_matching () ->
-        stage := "e_matching";
+        stage := "mbqi";
         Proven
     | Unknown Out_of_steps when is_proven_one_conjunct_at_a_time () ->
         stage := "conjuncts";
