@@ -1,3 +1,4 @@
+use mir.lent_roots
 use mir.mir
 use mir.moves
 use ownership.catalog
@@ -10,11 +11,13 @@ use type_checker.types
 type View =
   | BorrowOf(place: TrackedPlace)
   | CopyOfViewIn(place: TrackedPlace)
+  | CaptureOf(local: core.Local)
   derives Equal, Hash
 
 fn extract_viewed_place(view_value: View) -> TrackedPlace {
   match view_value {
     BorrowOf(place) | CopyOfViewIn(place) => place.copy()
+    CaptureOf(local) => TrackedPlace(root: PlaceRoot.Local(local: local.copy()), steps: [])
   }
 }
 
@@ -38,7 +41,11 @@ fn modifies_through_captures(argument: BorrowedArgument) -> Bool {
 
 type ViewArgument(position: UInt64, views: List[View], origin: core.Origin)
 
-type DroppedOwner(owner: PlaceRoot, origin: core.Origin)
+type ScopeEnd(root: PlaceRoot, origin: core.Origin)
+
+type EscapingRoot =
+  | OwnedByMethod(root: PlaceRoot)
+  | OtherParameter(root: PlaceRoot)
 
 type Action =
   | Read(place: TrackedPlace)
@@ -48,11 +55,11 @@ type Action =
   | CallModifyingFunction(place: TrackedPlace)
   | Assign(place: TrackedPlace)
   | Bind(locals: List[core.Local])
-  | YieldPoint(views: List[View], parts: List[TrackedPlace], forwarded: List[View])
+  | YieldPoint(views: List[View], escaping: Option[EscapingRoot])
   | BindViews(locals: List[core.Local], views: List[View])
   | Store(place: TrackedPlace, views: List[View], replaces_root: Bool)
   | ReturnView(views: List[View])
-  | Drop(dropped: List[DroppedOwner])
+  | EndScopes(ended: List[ScopeEnd])
   | BindLentPart
   | PassOwnedFunction(views: List[View])
   | StartLoan(loan: UInt64, loans: List[ActiveLoan])
@@ -543,13 +550,6 @@ fn find_operand_type(operand: mir.Operand) -> Option[types.Type] {
   match operand {
     Use(operand_type, ..) | Borrow(operand_type, ..) | Take(operand_type, ..) =>
       Some(operand_type.copy())
-    Immediate(..) => None
-  }
-}
-
-fn find_operand_place(operand: mir.Operand) -> Option[mir.Place] {
-  match operand {
-    Use(place, ..) | Borrow(place, ..) | Take(place, ..) => Some(place.copy())
     Immediate(..) => None
   }
 }
@@ -1265,11 +1265,7 @@ fn compute_rvalue_held(
         ]
         for capture in captures {
           if !capture.is_modified {
-            mut views.push(
-              View.BorrowOf(
-                place: TrackedPlace(root: PlaceRoot.Local(local: capture.local.copy()), steps: []),
-              ),
-            )
+            mut views.push(View.CaptureOf(local: capture.local.copy()))
           }
         }
         make_value_held(own views)
@@ -1507,20 +1503,20 @@ fn emit_statement(
           }
         }
         builder.lent_part_bindings = own retained
-        var dropped: List[DroppedOwner] = []
+        var ended: List[ScopeEnd] = []
         for local in locals {
           match lookup_local_info(builder, local) {
-            (kind: Temporary, origin: local_origin, ..) => mut dropped.push(
-              DroppedOwner(owner: PlaceRoot.Temporary(local: local), origin: local_origin),
+            (kind: Temporary, origin: local_origin, ..) => mut ended.push(
+              ScopeEnd(root: PlaceRoot.Temporary(local: local), origin: local_origin),
             )
-            (kind: Source(local: core_local, mode: Own, ..), origin: local_origin, ..) => mut dropped.push(
-              DroppedOwner(owner: PlaceRoot.Local(local: core_local.copy()), origin: local_origin),
+            (kind: Source(local: core_local, ..), origin: local_origin, ..) => mut ended.push(
+              ScopeEnd(root: PlaceRoot.Local(local: core_local.copy()), origin: local_origin),
             )
-            (kind: Source(..) | Lent(_), ..) => {}
+            (kind: Lent(_), ..) => {}
           }
         }
-        if !dropped.is_empty() {
-          emit_action(mut builder, Action.Drop(dropped: own dropped), origin)
+        if !ended.is_empty() {
+          emit_action(mut builder, Action.EndScopes(ended: own ended), origin)
         }
       }
       Assign(target, value) => {
@@ -1786,18 +1782,54 @@ fn collect_yielded_leaves(leaves: mut List[mir.Operand], yielded: mir.Yielded) {
   }
 }
 
-fn find_lent_by_address(
+fn find_escaping_root(builder: ActionsBuilder, root: lent_roots.Root) -> Option[EscapingRoot]
+  uses Panic
+{
+  match root {
+    EndsAtReturn(local) => Some(EscapingRoot.OwnedByMethod(root: find_lent_root(builder, local)))
+    PartOfParameter(local) if builder.body.parameters.first() != Some(local) =>
+      Some(EscapingRoot.OtherParameter(root: find_lent_root(builder, local)))
+    PartOfParameter(_) | OutsideCall => None
+  }
+}
+
+fn find_lent_root(builder: ActionsBuilder, local: UInt64) -> PlaceRoot
+  uses Panic
+{
+  match find_core_local(builder, local) {
+    Some(core_local) => PlaceRoot.Local(local: own core_local)
+    None => PlaceRoot.Temporary(local: local)
+  }
+}
+
+fn list_lent_roots(
   context: mut CheckContext,
   interface_table: interface.InterfaceTable,
   program: names.Program,
+  moves_analysis: moves.Analysis,
+  builder: ActionsBuilder,
   operand: mir.Operand,
-) -> Option[mir.Place]
+) -> List[lent_roots.Root]
   uses Panic, RunForever
 {
-  match find_operand_place(operand), find_operand_type(operand) {
-    Some(place), Some(type_value) if !is_plain(mut context, interface_table, program, type_value) =>
-      Some(own place)
-    _, _ => None
+  match operand {
+    Borrow(place: (root: Local(local), projections), ..) if projections.is_empty() && moves.owns(moves_analysis, local) =>
+      []
+    Borrow(place, operand_type, ..) if !is_plain(mut context, interface_table, program, operand_type) => {
+      let list_bounds = context.list_bounds
+      lent_roots.list_roots(
+        moves_analysis,
+        builder.body,
+        is_view: fn(type_value) {
+          match interface.is_view(interface_table, program, list_bounds, type_value) {
+            Ok(result) => result
+            Err(_) => false
+          }
+        },
+        place: place,
+      )
+    }
+    Borrow(..) | Use(..) | Take(..) | Immediate(..) => []
   }
 }
 
@@ -1909,23 +1941,19 @@ fn emit_terminator(
           )
         }
       }
-      var parts: List[TrackedPlace] = []
+      var escaping: Option[EscapingRoot] = None
       for leaf in leaves {
-        match find_lent_by_address(mut context, interface_table, program, operand: leaf) {
-          Some(place) => match track_place(builder, place) {
-            Some(tracked) => mut parts.push(own tracked)
-            None => {}
+        for root in list_lent_roots(
+          mut context,
+          interface_table,
+          program,
+          moves_analysis,
+          builder,
+          operand: leaf,
+        ) {
+          if escaping is None {
+            escaping = find_escaping_root(builder, root)
           }
-          None => {}
-        }
-      }
-      var forwarded: List[View] = []
-      for leaf in leaves {
-        match find_lent_by_address(mut context, interface_table, program, operand: leaf), find_operand_type(leaf) {
-          Some(place), Some(type_value) if find_untracked_lent_part(builder, place) is Some(_) && !is_view(mut context, interface_table, program, type_value) => {
-            mut forwarded.append(list_operand_views(mut context, interface_table, program, builder, leaf))
-          }
-          _, _ => {}
         }
       }
       var views: List[View] = []
@@ -1943,7 +1971,7 @@ fn emit_terminator(
       }
       emit_action(
         mut builder,
-        Action.YieldPoint(views: own views, parts: own parts, forwarded: own forwarded),
+        Action.YieldPoint(views: own views, escaping: own escaping),
         origin,
       )
     }
