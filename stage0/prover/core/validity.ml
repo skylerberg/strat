@@ -240,7 +240,6 @@ type reach = {
   has_invariants : bool;
   has_bounded_scalar : bool;
   needs_predicate : bool;
-  reaches_predicate : bool;
 }
 
 type components = { reaches : reach Tables.Type_table.t; mutable count : int }
@@ -272,16 +271,15 @@ let add_component (environment : State.environment) components members =
     List.exists (fun (reached : reach) -> reached.has_bounded_scalar) reached_outside
     || List.exists (fun part -> Option.is_some (Encoding.find_bounds part)) part_types
   in
-  let needs_predicate = has_invariants || (is_recursive && has_bounded_scalar) in
   let reach =
     {
       component = components.count;
       has_invariants;
       has_bounded_scalar;
-      needs_predicate;
-      reaches_predicate =
-        needs_predicate
-        || List.exists (fun (reached : reach) -> reached.reaches_predicate) reached_outside;
+      needs_predicate =
+        has_invariants
+        || (is_recursive && has_bounded_scalar)
+        || List.exists (fun (reached : reach) -> reached.needs_predicate) reached_outside;
     }
   in
   components.count <- components.count + 1;
@@ -306,12 +304,11 @@ let is_recursive_part (environment : State.environment) ~whole field_type =
 
 let has_invariants (environment : State.environment) ty = (find_reach environment ty).has_invariants
 
+let has_bounded_scalar (environment : State.environment) ty =
+  (find_reach environment ty).has_bounded_scalar
+
 let needs_predicate (environment : State.environment) ty =
   (find_reach environment ty).needs_predicate
-
-let has_part_validity (environment : State.environment) ~includes_ranges ty =
-  let reach = find_reach environment ty in
-  reach.reaches_predicate || (includes_ranges && reach.has_bounded_scalar)
 
 let read_invariants (symbolic_state : State.symbolic_state) ty term =
   match find_invariants symbolic_state.environment ty with
@@ -379,7 +376,7 @@ let rec make_typed_validity (symbolic_state : State.symbolic_state) ~includes_ra
                   (make_typed_validity symbolic_state ~includes_ranges)))
       | exception Facts.Unsupported _ -> Logic.Apply (Logic.Symbol.Valid ty, [ term ]))
   | Some _, _ when has_predicate symbolic_state ty -> Logic.Apply (Logic.Symbol.Valid ty, [ term ])
-  | Some _, _ when has_part_validity symbolic_state.environment ~includes_ranges ty ->
+  | Some _, _ when includes_ranges && has_bounded_scalar symbolic_state.environment ty ->
       Logic.conjunction
         (map_parts symbolic_state.environment ty term
            (make_typed_validity (State.guard_validating symbolic_state ty) ~includes_ranges))
