@@ -69,7 +69,11 @@ public type Dataless(niche: Niche, niche_values: List[NicheValue])
 
 public type Field(name: String, member: Member, layout: Layout, offset: UInt64)
 
-public type Variant(name: String, index: UInt64, payload: Layout)
+public type Payload =
+  | Inline(fields: List[Field])
+  | Indirect
+
+public type Variant(name: String, index: UInt64, payload: Option[Payload])
 
 public type Form =
   | ZeroSize
@@ -78,7 +82,7 @@ public type Form =
   | indirect Array(element: ground.Type, element_layout: Layout, count: UInt64)
   | TagOnly(tag: IntegerType, variants: List[String])
   | Tagged(tag: IntegerType, payload_offset: UInt64, variants: List[Variant])
-  | indirect NicheEncoded(dataful: Variant, dataless: Option[Dataless])
+  | NicheEncoded(dataful: String, payload: Payload, dataless: Option[Dataless])
 
 public type Layout(size: UInt64, alignment: UInt64, form: Form, niche: Option[Niche])
 
@@ -95,6 +99,13 @@ public type Discriminant =
   | NotNiche(niche: Niche, stop: math.BigInteger)
   derives Equal, Hash
 
+public type Placement =
+  | Only
+  | TagOnly(tag: Tag, index: UInt64)
+  | Tagged(tag: Tag, index: UInt64, payload: Option[Payload])
+  | Dataful(payload: Payload, dataless: Option[Dataless])
+  | Dataless(niche: Niche, value: math.BigInteger)
+
 public type NamedCase[Case](name: String, case: Case)
 
 public type SwitchCase[Case](value: math.BigInteger, case: Case)
@@ -106,6 +117,12 @@ public type Dispatch[Case] =
   | Tests(cases: List[TestCase[Case]])
 
 type UnplacedField(name: String, member: Member, layout: Layout)
+
+type PlacedFields(fields: List[Field], size: UInt64, alignment: UInt64, niche: Option[Niche])
+
+type MeasuredPayload(payload: Option[Payload], size: UInt64, alignment: UInt64, niche: Option[Niche])
+
+type DatafulVariant(name: String, payload: Payload, size: UInt64, alignment: UInt64, niche: Option[Niche])
 
 public opaque type LayoutCache(layouts: Map[ground.Type, Layout])
 
@@ -317,7 +334,7 @@ fn choose_best_niche(fields: List[Field]) -> Option[Niche] {
   best
 }
 
-fn place_fields(fields: own List[UnplacedField]) -> Layout
+fn place_fields(fields: own List[UnplacedField]) -> PlacedFields
   uses Panic
 {
   var ordered: List[UnplacedField] = []
@@ -347,17 +364,25 @@ fn place_fields(fields: own List[UnplacedField]) -> Layout
       ),
     )
   }
-  if placed.is_empty() {
+  let niche = choose_best_niche(placed)
+  PlacedFields(fields: own placed, size: round_up(offset, alignment), alignment: alignment, niche: own niche)
+}
+
+fn make_record_layout(placed: own PlacedFields) -> Layout {
+  if placed.fields.is_empty() {
     zero_size()
   } else {
-    let niche = choose_best_niche(placed)
     Layout(
-      size: round_up(offset, alignment),
-      alignment: alignment,
-      form: Form.Struct(fields: own placed),
-      niche: own niche,
+      size: placed.size,
+      alignment: placed.alignment,
+      form: Form.Struct(fields: own placed.fields),
+      niche: own placed.niche,
     )
   }
+}
+
+public fn make_block_pointer(sum_type: ground.Type, variant_name: String) -> Scalar {
+  Scalar.Pointer(pointee: Pointee.Block(sum_type: sum_type.copy(), variant_name: variant_name.copy()))
 }
 
 public fn LayoutEnvironment.ensure_type(mut self, type_value: ground.Type)
@@ -403,7 +428,7 @@ fn LayoutEnvironment.of_member(mut self, member: Member) -> Layout
   }
 }
 
-fn LayoutEnvironment.lay_out_fields(mut self, fields: List[FieldShape]) -> Layout
+fn LayoutEnvironment.place_shapes(mut self, fields: List[FieldShape]) -> PlacedFields
   uses Panic, RunForever
 {
   var unplaced: List[UnplacedField] = List.with_capacity(fields.length())
@@ -418,6 +443,12 @@ fn LayoutEnvironment.lay_out_fields(mut self, fields: List[FieldShape]) -> Layou
     )
   }
   place_fields(own unplaced)
+}
+
+fn LayoutEnvironment.lay_out_fields(mut self, fields: List[FieldShape]) -> Layout
+  uses Panic, RunForever
+{
+  make_record_layout(mut self.place_shapes(fields))
 }
 
 fn LayoutEnvironment.lay_out(
@@ -460,20 +491,25 @@ fn LayoutEnvironment.lay_out_payload(
   mut self,
   type_value: ground.Type,
   variant: VariantShape,
-) -> Layout
+) -> MeasuredPayload
   uses Panic, RunForever
 {
   if variant.is_indirect {
-    of_scalar(
-      Scalar.Pointer(
-        pointee: Pointee.Block(
-          sum_type: type_value.copy(),
-          variant_name: variant.name.copy(),
-        ),
-      ),
+    let pointer = of_scalar(make_block_pointer(type_value, variant.name))
+    MeasuredPayload(
+      payload: Some(Payload.Indirect),
+      size: pointer.size,
+      alignment: pointer.alignment,
+      niche: own pointer.niche,
     )
   } else {
-    mut self.lay_out_fields(variant.fields)
+    let placed = mut self.place_shapes(variant.fields)
+    let payload = if placed.fields.is_empty() {
+      None
+    } else {
+      Some(Payload.Inline(fields: own placed.fields))
+    }
+    MeasuredPayload(payload: own payload, size: placed.size, alignment: placed.alignment, niche: own placed.niche)
   }
 }
 
@@ -485,22 +521,30 @@ fn LayoutEnvironment.of_sum(
   uses Panic, RunForever
 {
   var variants: List[Variant] = List.with_capacity(shapes.length())
+  var dataful: List[DatafulVariant] = []
+  var dataless: List[String] = []
+  var union_size: UInt64 = 0
+  var union_alignment: UInt64 = 1
   for index in 0..shapes.length() {
-    let payload = mut self.lay_out_payload(type_value, shapes[index])
-    mut variants.push(
-      Variant(name: shapes[index].name.copy(), index: index, payload: own payload),
-    )
+    let measured = mut self.lay_out_payload(type_value, shapes[index])
+    union_size = union_size.max(measured.size)
+    union_alignment = union_alignment.max(measured.alignment)
+    match measured.payload {
+      Some(payload) =>
+        mut dataful.push(
+          DatafulVariant(
+            name: shapes[index].name.copy(),
+            payload: payload.copy(),
+            size: measured.size,
+            alignment: measured.alignment,
+            niche: measured.niche.copy(),
+          ),
+        )
+      None => mut dataless.push(shapes[index].name.copy())
+    }
+    mut variants.push(Variant(name: shapes[index].name.copy(), index: index, payload: own measured.payload))
   }
   let count = variants.length()
-  var dataful: List[Variant] = []
-  var dataless: List[Variant] = []
-  for variant in variants {
-    if variant.payload.size > 0 {
-      mut dataful.push(variant.copy())
-    } else {
-      mut dataless.push(variant.copy())
-    }
-  }
   if dataful.is_empty() {
     if count <= 1 {
       return zero_size()
@@ -520,14 +564,14 @@ fn LayoutEnvironment.of_sum(
   }
   if dataful.length() == 1 {
     let only = dataful[0].copy()
-    let fits_niche = match only.payload.niche {
+    let fits_niche = match only.niche {
       Some(niche) => niche.count >= math.BigInteger.from(dataless.length())
       None => dataless.is_empty()
     }
     if fits_niche {
       var encoded: Option[Dataless] = None
       var remaining_niche: Option[Niche] = None
-      match only.payload.niche {
+      match only.niche {
         None => {}
         Some(niche) => {
           let used = math.BigInteger.from(dataless.length())
@@ -546,7 +590,7 @@ fn LayoutEnvironment.of_sum(
           for position in 0..dataless.length() {
             mut niche_values.push(
               NicheValue(
-                name: dataless[position].name.copy(),
+                name: dataless[position].copy(),
                 value: niche.start + math.BigInteger.from(position),
               ),
             )
@@ -556,24 +600,16 @@ fn LayoutEnvironment.of_sum(
           }
         }
       }
-      let size = only.payload.size
-      let alignment = only.payload.alignment
       return Layout(
-        size: size,
-        alignment: alignment,
-        form: Form.NicheEncoded(dataful: own only, dataless: own encoded),
+        size: only.size,
+        alignment: only.alignment,
+        form: Form.NicheEncoded(dataful: own only.name, payload: own only.payload, dataless: own encoded),
         niche: own remaining_niche,
       )
     }
   }
   let tag = choose_tag(count)
   let tag_size = compute_integer_size(tag)
-  var union_size: UInt64 = 0
-  var union_alignment: UInt64 = 1
-  for variant in variants {
-    union_size = union_size.max(variant.payload.size)
-    union_alignment = union_alignment.max(variant.payload.alignment)
-  }
   let payload_offset = round_up(tag_size, union_alignment)
   let alignment = tag_size.max(union_alignment)
   Layout(
@@ -615,70 +651,83 @@ public fn LayoutEnvironment.lay_out_block(
   }
 }
 
-fn read_tag_only_value(variants: List[String], name: String) -> math.BigInteger
+fn find_tag_only_index(variants: List[String], name: String) -> UInt64
   uses Panic
 {
   for index in 0..variants.length() {
     if variants[index] == name {
-      return math.BigInteger.from(index)
+      return index
     }
   }
   Panic.crash("Memory_layout: no variant ${name}")
 }
 
-fn read_tagged_value(variants: List[Variant], name: String) -> math.BigInteger
+fn find_tagged_variant(variants: List[Variant], name: String) -> Variant
   uses Panic
 {
   for variant in variants {
     if variant.name == name {
-      return math.BigInteger.from(variant.index)
+      return variant.copy()
     }
   }
   Panic.crash("Memory_layout: no variant ${name}")
+}
+
+fn find_niche_value(values: List[NicheValue], name: String) -> math.BigInteger
+  uses Panic
+{
+  for entry in values {
+    if entry.name == name {
+      return entry.value.copy()
+    }
+  }
+  Panic.crash("Memory_layout: no variant ${name}")
+}
+
+public fn place_variant(layout: Layout, name: String) -> Placement
+  uses Panic
+{
+  match layout.form {
+    ZeroSize => Placement.Only
+    TagOnly(tag, variants) =>
+      Placement.TagOnly(tag: Tag(at: [], integer: tag), index: find_tag_only_index(variants, name))
+    Tagged(tag, payload_offset: _, variants) => {
+      let variant = find_tagged_variant(variants, name)
+      Placement.Tagged(tag: Tag(at: [Step.Tag], integer: tag), index: variant.index, payload: own variant.payload)
+    }
+    NicheEncoded(dataful, payload, dataless) => {
+      if dataful == name {
+        Placement.Dataful(payload: payload.copy(), dataless: dataless.copy())
+      } else {
+        match dataless {
+          Some(dataless_info) => Placement.Dataless(
+            niche: dataless_info.niche.copy(),
+            value: find_niche_value(dataless_info.niche_values, name),
+          )
+          None => Panic.crash("Memory_layout: no variant ${name}")
+        }
+      }
+    }
+    Scalar(_) | Struct(_) | Array(..) =>
+      Panic.crash("Memory_layout: the variant ${name} of a type that is not a sum type")
+  }
 }
 
 public fn compute_discriminant(layout: Layout, name: String) -> Discriminant
   uses Panic
 {
-  match layout.form {
-    ZeroSize => Discriminant.Only
-    TagOnly(tag, variants) => Discriminant.TagValue(
-      tag: Tag(at: [], integer: tag),
-      value: read_tag_only_value(variants, name),
-    )
-    Tagged(tag, payload_offset: _, variants) => Discriminant.TagValue(
-      tag: Tag(at: [Step.Tag], integer: tag),
-      value: read_tagged_value(variants, name),
-    )
-    NicheEncoded(dataful, dataless) => match dataless {
-      None => {
-        if dataful.name == name {
-          Discriminant.Only
-        } else {
-          Panic.crash("Memory_layout: no variant ${name}")
-        }
-      }
-      Some(dataless_info) => {
-        if dataful.name == name {
-          Discriminant.NotNiche(
-            niche: dataless_info.niche.copy(),
-            stop: dataless_info.niche.start + math.BigInteger.from(dataless_info.niche_values.length()),
-          )
-        } else {
-          for entry in dataless_info.niche_values {
-            if entry.name == name {
-              return Discriminant.NicheValue(
-                niche: dataless_info.niche.copy(),
-                value: entry.value.copy(),
-              )
-            }
-          }
-          Panic.crash("Memory_layout: no variant ${name}")
-        }
-      }
+  match place_variant(layout, name) {
+    Only => Discriminant.Only
+    TagOnly(tag, index) | Tagged(tag, index, ..) =>
+      Discriminant.TagValue(tag: tag.copy(), value: math.BigInteger.from(index))
+    Dataful(payload: _, dataless) => match dataless {
+      None => Discriminant.Only
+      Some(dataless_info) => Discriminant.NotNiche(
+        niche: dataless_info.niche.copy(),
+        stop: dataless_info.niche.start + math.BigInteger.from(dataless_info.niche_values.length()),
+      )
     }
-    Scalar(_) | Struct(_) | Array(..) =>
-      Panic.crash("Memory_layout: a discriminant of a type that is not a sum type")
+    Dataless(niche, value) => Discriminant.NicheValue(niche: niche.copy(), value: value.copy())
   }
 }
 
@@ -689,7 +738,7 @@ public fn dispatch[Case](layout: Layout, cases: own List[NamedCase[Case]]) -> Di
     TagOnly(tag, variants) => {
       var switch_cases: List[SwitchCase[Case]] = List.with_capacity(cases.length())
       for named_case in own cases {
-        let value = read_tag_only_value(variants, named_case.name)
+        let value = math.BigInteger.from(find_tag_only_index(variants, named_case.name))
         mut switch_cases.push(SwitchCase(value: own value, case: own named_case.case))
       }
       Dispatch.Switch(tag: Tag(at: [], integer: tag), cases: own switch_cases)
@@ -697,7 +746,7 @@ public fn dispatch[Case](layout: Layout, cases: own List[NamedCase[Case]]) -> Di
     Tagged(tag, payload_offset: _, variants) => {
       var switch_cases: List[SwitchCase[Case]] = List.with_capacity(cases.length())
       for named_case in own cases {
-        let value = read_tagged_value(variants, named_case.name)
+        let value = math.BigInteger.from(find_tagged_variant(variants, named_case.name).index)
         mut switch_cases.push(SwitchCase(value: own value, case: own named_case.case))
       }
       Dispatch.Switch(tag: Tag(at: [Step.Tag], integer: tag), cases: own switch_cases)
@@ -710,16 +759,6 @@ public fn dispatch[Case](layout: Layout, cases: own List[NamedCase[Case]]) -> Di
       }
       Dispatch.Tests(cases: own test_cases)
     }
-  }
-}
-
-fn is_block_payload(payload: Layout) -> Bool {
-  match payload.form {
-    Scalar(scalar) => match scalar {
-      Pointer(pointee) => pointee is Block(..)
-      _ => false
-    }
-    _ => false
   }
 }
 
@@ -744,14 +783,13 @@ public fn LayoutEnvironment.is_indirect(mut self, type_value: ground.Type, varia
   match self.read_cached(type_value).form {
     Tagged(tag: _, payload_offset: _, variants) => {
       for candidate in variants {
-        if candidate.name == variant && is_block_payload(candidate.payload) {
+        if candidate.name == variant && candidate.payload is Some(Indirect) {
           return true
         }
       }
       false
     }
-    NicheEncoded(dataful, dataless: _) =>
-      dataful.name == variant && is_block_payload(dataful.payload)
+    NicheEncoded(dataful, payload, dataless: _) => dataful == variant && payload is Indirect
     ZeroSize | TagOnly(..) => false
     Scalar(_) | Struct(_) | Array(..) =>
       Panic.crash(
@@ -824,14 +862,14 @@ public fn to_string(layout: Layout) -> String {
       }
       "tagged(${show_integer(tag)}, payload@${payload_offset}: ${names.join(" ")})"
     }
-    NicheEncoded(dataful, dataless) => match dataless {
-      None => "niche-encoded(${dataful.name};  at nothing)"
+    NicheEncoded(dataful, payload: _, dataless) => match dataless {
+      None => "niche-encoded(${dataful};  at nothing)"
       Some(dataless_info) => {
         var entries: List[String] = List.with_capacity(dataless_info.niche_values.length())
         for entry in dataless_info.niche_values {
           mut entries.push("${entry.name}=${entry.value}")
         }
-        "niche-encoded(${dataful.name}; ${entries.join(" ")} at ${show_path(dataless_info.niche.path)})"
+        "niche-encoded(${dataful}; ${entries.join(" ")} at ${show_path(dataless_info.niche.path)})"
       }
     }
   }

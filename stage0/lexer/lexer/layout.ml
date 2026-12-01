@@ -191,7 +191,7 @@ let run ~source ~diagnostics ~mode read_next_input =
     Dynarray.to_array output
   in
   let rec loop () =
-    match read_next_input () with
+    match read_next_input ~has_open_curly:(open_count.(index_bracket Token.Curly) > 0) with
     | End { position; first_line_break; blank_line; ends_unterminated } ->
         finish ~position ~first_line_break ~blank_line ~ends_unterminated
     | Next { kind; span; first_line_break; blank_line } ->
@@ -231,7 +231,7 @@ let run ~source ~diagnostics ~mode read_next_input =
   (tokens, !open_at_end)
 
 let lex_file ~source ~diagnostics ~recovery read_next_input =
-  run ~source ~diagnostics ~mode:(File { recovery }) read_next_input
+  run ~source ~diagnostics ~mode:(File { recovery }) (fun ~has_open_curly:_ -> read_next_input ())
 
 let lex_interpolation ~source ~diagnostics read_next_input =
   fst (run ~source ~diagnostics ~mode:Interpolation read_next_input)

@@ -478,32 +478,42 @@ let with_directory directory work =
       Sys.chdir directory;
       work ())
 
+let show_database_progress : Database.progress option -> unit = function
+  | Some { stage; completed; total } ->
+      Output.show_progress (Database.Kind.show_activity stage) ~completed ~total
+  | None -> Output.clear_status ()
+
 let execute ~doing run =
   Output.set_json false;
-  with_directory (Sys.getcwd ()) (fun () ->
-      with_database_counts (fun () ->
-          match Compiler_bug.run_while_doing ~stage:"Command" doing run with
-          | outcome -> outcome
-          | exception Outcome.Stop status -> Outcome.Exit status
-          | exception Report.Errors report ->
-              if Output.json () then Json.print (Report.make_document report [])
-              else Report.print report;
-              Outcome.Exit 1
-          | exception (Outcome.Cannot_run message | Workspace.Unusable_cache message) ->
-              Output.eprint_line message;
-              Outcome.Exit 2
-          | exception Database.Cancelled -> raise Database.Cancelled
-          | exception Database.Unusable message ->
-              Output.eprint_line ("The code database cannot be used: " ^ message ^ ".");
-              Outcome.Exit 2
-          | exception Compiler_bug.Bug bug ->
-              Output.eprint_line
-                ("The compiler has a bug, and cannot continue. Please report it.\n  "
-               ^ Compiler_bug.to_string bug);
-              Outcome.Exit 2
-          | exception exception_ ->
-              Output.eprintf "The compiler failed: %s\n" (Printexc.to_string exception_);
-              Outcome.Exit 2))
+  let outcome =
+    with_directory (Sys.getcwd ()) (fun () ->
+        Database.with_progress show_database_progress (fun () ->
+            with_database_counts (fun () ->
+                match Compiler_bug.run_while_doing ~stage:"Command" doing run with
+                | outcome -> outcome
+                | exception Outcome.Stop status -> Outcome.Exit status
+                | exception Report.Errors report ->
+                    if Output.json () then Json.print (Report.make_document report [])
+                    else Report.print report;
+                    Outcome.Exit 1
+                | exception (Outcome.Cannot_run message | Workspace.Unusable_cache message) ->
+                    Output.eprint_line message;
+                    Outcome.Exit 2
+                | exception Database.Cancelled -> raise Database.Cancelled
+                | exception Database.Unusable message ->
+                    Output.eprint_line ("The code database cannot be used: " ^ message ^ ".");
+                    Outcome.Exit 2
+                | exception Compiler_bug.Bug bug ->
+                    Output.eprint_line
+                      ("The compiler has a bug, and cannot continue. Please report it.\n  "
+                     ^ Compiler_bug.to_string bug);
+                    Outcome.Exit 2
+                | exception exception_ ->
+                    Output.eprintf "The compiler failed: %s\n" (Printexc.to_string exception_);
+                    Outcome.Exit 2)))
+  in
+  Output.clear_status ();
+  outcome
 
 let forwarded =
   [
@@ -551,14 +561,8 @@ let respond ~report_progress request run =
   List.iter (fun (name, value) -> Unix.putenv name value) request.environment;
   let outcome =
     Output.with_
-      {
-        print_out = Buffer.add_string buffer;
-        print_err = report_progress;
-        is_terminal = request.is_terminal;
-        is_colored = request.is_colored;
-        columns = request.columns;
-        json = false;
-      }
+      (Output.create ~print_out:(Buffer.add_string buffer) ~print_err:report_progress
+         ~is_terminal:request.is_terminal ~is_colored:request.is_colored ~columns:request.columns)
       (fun () -> with_directory request.directory run)
   in
   { output = Buffer.contents buffer; outcome }
