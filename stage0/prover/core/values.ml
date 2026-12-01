@@ -34,7 +34,7 @@ let assume_extensional (symbolic_state : State.symbolic_state) (ty : Types.ty) l
       with
       | Some at_a, Some at_b ->
           let length = Models.make_sequence_length element in
-          Facts.add_theorem symbolic_state ~because:Lemma
+          Facts.assume symbolic_state
             Logic.(
               equal (length left) (length right)
               &&& forall
@@ -73,7 +73,7 @@ let assume_extensional (symbolic_state : State.symbolic_state) (ty : Types.ty) l
               | _ -> Logic.equal (has left) (has right)
             else Logic.equal (has left) (has right)
           in
-          Facts.add_theorem symbolic_state ~because:Lemma
+          Facts.assume symbolic_state
             Logic.(
               forall ([ (each, key_sort) ], Encoding.make_in_range key (Symbol each) ==> same)
               ==> equal left right)
