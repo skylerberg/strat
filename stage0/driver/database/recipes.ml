@@ -1493,20 +1493,17 @@ let drain_prove (database : Tracker.t) ?on_bug ~scope solver =
       let solver = Lazy.force solver in
       let outputs = Hashtbl.create 64 in
       let flush_batch batch =
-        if batch <> [] then begin
-          Tracker.check_cancelled ();
-          let batch = List.rev batch in
-          List.iter2
-            (fun ((row : Store.definition), translated) solved ->
-              if Store.unmark_stale database.store ~stage:(Kind.rank_stage Prove) ~id:row.id then
-                guard_units database ?on_bug Prove [ row.id ] (fun () ->
-                    record_proof database row translated solved))
-            batch
-            (solve_batch database solver outputs batch)
-        end
+        Tracker.check_cancelled ();
+        List.iter2
+          (fun ((row : Store.definition), translated) solved ->
+            if Store.unmark_stale database.store ~stage:(Kind.rank_stage Prove) ~id:row.id then
+              guard_units database ?on_bug Prove [ row.id ] (fun () ->
+                  record_proof database row translated solved))
+          batch
+          (solve_batch database solver outputs batch)
       in
-      let rec drain_rows batch definitions obligations = function
-        | [] -> flush_batch batch
+      let rec translate_batch batch ~definitions ~obligations = function
+        | [] -> (List.rev batch, [])
         | row :: rest ->
             Tracker.check_cancelled ();
             let translated = translate_row database row in
@@ -1518,13 +1515,21 @@ let drain_prove (database : Tracker.t) ?on_bug ~scope solver =
             let batch = (row, translated) :: batch in
             let definitions = definitions + 1 in
             let obligations = obligations + added_obligations in
-            if definitions >= prove_batch_definitions || obligations >= prove_batch_obligations then begin
-              flush_batch batch;
-              drain_rows [] 0 0 rest
-            end
-            else drain_rows batch definitions obligations rest
+            if definitions >= prove_batch_definitions || obligations >= prove_batch_obligations then
+              (List.rev batch, rest)
+            else translate_batch batch ~definitions ~obligations rest
       in
-      drain_rows [] 0 0 rows
+      let rec drain_rows = function
+        | [] -> ()
+        | rows ->
+            let batch, rest =
+              Tracker.memoize_reads database (fun () ->
+                  translate_batch [] ~definitions:0 ~obligations:0 rows)
+            in
+            flush_batch batch;
+            drain_rows rest
+      in
+      drain_rows rows
 
 let run_stale_units (database : Tracker.t) ?on_bug (stage : Kind.stage) stale =
   let rank = Kind.rank_stage stage in
