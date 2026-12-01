@@ -83,12 +83,12 @@ let make_data_fragment env (data : Lowered.data) =
 
 let make_global_fragment env ~item ~ty ~computed_by =
   let emission = Emission.create env ~item in
+  let ( ++ ) = C_text.( ++ ) in
   let definition =
-    C_text.(
-      C_types.render_value_type emission.types ty
-      ++ Text " "
-      ++ Emission.render_item emission item
-      ++ Text ";\n")
+    C_types.render_value_type emission.types ty
+    ++ C_text.Text " "
+    ++ Emission.render_item emission item
+    ++ C_text.Text ";\n"
   in
   Fragment.make emission ~kind:Static_data
     ~references:(computed_by :: Emission.list_references emission)
