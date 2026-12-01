@@ -601,7 +601,7 @@ let needs_run (database : t) item =
     | Some (Value (Ok (Compiled _ | Evaluate _) | Error _) | Failed | Blocked) | None -> true)
   &&
   match find_settled_item_outcome database Facts.evaluation item with
-  | Some (Value (Ran _)) -> false
+  | Some (Value (Ran _ | Computed_at_start)) -> false
   | Some (Value (Unfinished _ | Stopped _) | Failed | Blocked) | None -> true
 
 let list_evaluations (database : t) scope =

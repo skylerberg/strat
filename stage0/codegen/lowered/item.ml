@@ -7,6 +7,7 @@ type t =
   | Untyped_drop of Ground.ty
   | Encode of Ground.ty
   | Evaluator of t
+  | Initializer of t
   | Assertion of { definition : Path.t; condition : int }
   | Generated of generated
   | Table of table
@@ -61,6 +62,7 @@ let rec to_string = function
   | Encode ty -> "encode " ^ Ground.to_string ty
   | Untyped_drop ty -> "untyped drop " ^ Ground.to_string ty
   | Evaluator evaluated -> "evaluator " ^ to_string evaluated
+  | Initializer evaluated -> "initializer of " ^ to_string evaluated
   | Assertion { definition; condition } ->
       Printf.sprintf "assertion %d of %s" condition (Path.show definition)
   | Generated (Adapter { function_; instantiation; _ }) ->
@@ -100,6 +102,6 @@ let rec find_definition : t -> Path.t option = function
       | Test_main path )
   | Table (Impl_table { impl = path; _ } | Locked_table path) ->
       Some path
-  | Evaluator evaluated -> find_definition evaluated
+  | Evaluator evaluated | Initializer evaluated -> find_definition evaluated
   | Drop ty | Copy ty | Debug ty | Untyped_drop ty | Encode ty -> find_type_definition ty
   | Generated (Entry impl_method) -> Some (make_method_path impl_method)

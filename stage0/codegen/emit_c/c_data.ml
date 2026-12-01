@@ -20,8 +20,7 @@ let render_data (emission : Emission.t) (data : Lowered.data) =
   match C_values.render_initializer emission data.ty data.value with
   | None -> C_text.empty
   | Some value ->
-      Text "const "
-      ++ C_types.render_value_type emission.types data.ty
+      C_types.render_value_type emission.types data.ty
       ++ Text " "
       ++ Emission.render_item emission data.data_item
       ++ Text " = " ++ value ++ Text ";\n"

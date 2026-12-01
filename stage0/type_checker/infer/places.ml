@@ -44,17 +44,16 @@ let classify_keyword_operand resolved tables operand =
   | Some _ -> Temporary
   | None -> if is_place resolved tables operand then Place else Temporary
 
-let rec find_lent_mode resolved (tables : Tables.t) (value : Syntax.expression) :
-    Language.Mode.t option =
+let rec is_lent resolved (tables : Tables.t) (value : Syntax.expression) =
   match value.kind with
-  | Call _ ->
-      Option.bind (Tables.find_call tables value.id) (fun (call : Tables.call) -> call.lends)
-  | Member (base, _) | Parenthesized base -> find_lent_mode resolved tables base
+  | Call _ -> (
+      match Tables.find_call tables value.id with Some call -> call.is_lending | None -> false)
+  | Member (base, _) | Parenthesized base -> is_lent resolved tables base
   | Bracket (base, _) when resolved.Resolve.brackets.(value.id) <> Some Type_arguments ->
-      find_lent_mode resolved tables base
+      is_lent resolved tables base
   | Mode (_, inner) when Option.is_some (find_keyword_operation inner) ->
-      find_lent_mode resolved tables inner
-  | _ -> None
+      is_lent resolved tables inner
+  | _ -> false
 
 let rec is_plain_string_literal (value : Syntax.expression) =
   match value.kind with
@@ -69,8 +68,7 @@ let rec is_in_sequence (resolved : Resolve.resolved) (value : Syntax.expression)
   | _ -> false
 
 let is_borrowed resolved tables (value : Syntax.expression) =
-  is_place resolved tables value || is_plain_string_literal value
-  || Option.is_some (find_lent_mode resolved tables value)
+  is_place resolved tables value || is_plain_string_literal value || is_lent resolved tables value
   || is_in_sequence resolved value
 
 let classify_scrutinee_mode resolved tables (scrutinee : Syntax.expression) : Language.Mode.t =

@@ -127,6 +127,9 @@ let render_intrinsic (emission : Emission.t) (intrinsic : Lowered.intrinsic)
       render_runtime_call symbol []
   | Report_tests_to -> render_runtime_call "truss_runtime_report_tests_to" all
   | Live_blocks -> render_runtime_call "truss_runtime_live_blocks" []
+  | Seed_part ->
+      emission.reads_seed <- true;
+      render_runtime_call "truss_runtime_seed_part" all
   | Environment ->
       Emission.declare_prototype emission (Text "environ") (Text "extern char **environ;\n");
       Text "((void *)environ)"

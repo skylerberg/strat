@@ -225,6 +225,7 @@ let rec make_value : Lowered.static_value -> Prover.Obligation.value = function
       Constructed { variant = Some variant; fields = make_fields fields }
   | Static_array elements | Static_storage { elements; _ } ->
       Elements (List.map make_value elements)
+  | Static_pointer { value; _ } -> make_value value
 
 and make_fields fields = List.map (fun (name, value) -> (name, make_value value)) fields
 
@@ -240,7 +241,7 @@ let find_run (database : Tracker.t) (recorder : Tracker.recorder) interface eval
       Some (Evaluated (make_value (Lowering.Encoding.decode env ty encoded)))
   | _, Some (Value (Unfinished stop)) -> Some (Unfinished stop)
   | _, Some (Value (Stopped stop)) -> Some (Failed stop)
-  | _, (Some (Value (Ran _) | Failed | Blocked) | None) -> None
+  | _, (Some (Value (Ran _ | Computed_at_start) | Failed | Blocked) | None) -> None
 
 let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Lookups.t =
   let names = make_names database recorder in

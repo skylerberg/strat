@@ -91,6 +91,7 @@ let runtime_declarations =
       "void truss_runtime_run_test(uint32_t index);\n";
       "void truss_runtime_report_tests_to(int32_t descriptor);\n";
       "uint64_t truss_runtime_live_blocks(void);\n";
+      "uint64_t truss_runtime_seed_part(uint64_t part);\n";
     ]
 
 let render_helper_name = function

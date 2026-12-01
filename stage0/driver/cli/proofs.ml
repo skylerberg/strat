@@ -14,7 +14,8 @@ let evaluate database snapshot packages scope =
            (Workspace_backend.create snapshot
               (Workspace_backend.require_lowered_lookups database packages)
               Development)
-           evaluated)
+           evaluated);
+      Output.end_stage ()
 
 let check database snapshot packages scope =
   evaluate database snapshot packages scope;

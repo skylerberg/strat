@@ -534,7 +534,7 @@ positions. [Cursors](#cursors) cover both cases.
 | Rule | Reason |
 |---|---|
 | `for` loops dispatch through `Iterable`, `IterableMut`, and `IntoCursor`, never by method name. | Trait bounds let generic code loop over type parameters, inherit `map`/`filter`/`fold`, and rely on the trait contracts. |
-| Lending elements to read and to mutate are separate traits, `Iterable` and `IterableMut`. | A packed collection such as `BitSet` has no place to lend `mut`. |
+| Viewing elements and lending them `mut` are separate traits, `Iterable` and `IterableMut`. | A packed collection such as `BitSet` has no place to lend `mut`. |
 | Consuming a collection is a separate trait, `IntoCursor`, with `type Cursor: Cursor`. | Views such as `view List` or `Keys` are iterable without owning elements to yield, while `Heap` yields owned elements without positions. |
 
 ### Cursors

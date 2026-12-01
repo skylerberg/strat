@@ -274,7 +274,6 @@ type t =
   | Unlisted_modifying_capture of { at : Source.origin; name : string }
   | Copied_modifying_function of { at : Source.origin; copy : modifying_function_copy }
   | Read_only_mutation of { at : Source.origin; by : mutation; name : string }
-  | Lent_read_only_assigned of { at : Source.origin }
   | Mode_on_assignment_target of {
       at : Source.origin;
       inner : Source.origin;
@@ -284,7 +283,6 @@ type t =
   | Not_a_place of { at : Source.origin }
   | Mode_on_read_argument of { at : Source.origin; recipient : recipient }
   | Missing_mut_argument of { at : Source.origin; recipient : recipient }
-  | Lent_read_only_argument of { at : Source.origin; recipient : recipient }
   | Temporary_passed_mut of { at : Source.origin; recipient : recipient }
   | Redundant_own of { at : Source.origin; type_ : Types.ty }
   | Mut_for_own of { at : Source.origin; recipient : recipient }
