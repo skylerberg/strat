@@ -14,13 +14,10 @@ let provide (state : Lowering.state) (provided : Mir.provided list) ~can_use_tas
               Mir_places.lower_place state written
           | value -> Mir_places.lower_operand_place state value
         in
-        let pointer =
-          if Lowering.is_zero_size state (Lowering.ground state implementation.type_) then
-            Lowered.Constant Null
-          else Address { place; writable = true }
-        in
         ( implementation.mode,
-          Targets.lower_provided_evidence state ~implementation:pointer ~site
+          Targets.lower_provided_evidence state
+            ~implementation:(Address { place; writable = true })
+            ~site
             (List.map
                (fun (provided : Mir.provided_capability) ->
                  (provided.capability, provided.impl, provided.arguments))
@@ -587,13 +584,14 @@ and lend_part state ~(mode : Language.Mode.t) (part : Mir.yielded) =
     | None -> Definitions.raise_bug "a part lent outside a lending method"
   in
   let owns = Moves.owns frame.moves in
-  let outlives =
-    Mir_lends.outlives_call ~owns
-      ~is_view:(fun ty ->
-        (Interface.Impls.is_view state.context.lookups.interface
-           ~list_bounds:Interface.Impls.list_no_bounds)
-          (Types.substitute state.frame.code.substitution ty))
-      frame.body
+  let outlives place =
+    Mir.Lent_roots.outlives_call
+      (Mir.Lent_roots.list_roots ~owns
+         ~is_view:(fun ty ->
+           (Interface.Impls.is_view state.context.lookups.interface
+              ~list_bounds:Interface.Impls.list_no_bounds)
+             (Types.substitute state.frame.code.substitution ty))
+         frame.body place)
   in
   let find_lent_in_place (written : Mir.place) : Lowered.place option =
     let lowered = Mir_places.lower_place state written in

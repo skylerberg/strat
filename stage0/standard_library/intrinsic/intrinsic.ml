@@ -310,12 +310,13 @@ let has_contract = function
   | Buffer
       ( Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen
       | Storage_shorten | Storage_push | Storage_pop | Storage_insert | Storage_remove
-      | Storage_swap | Storage_range | Storage_from_array | Array_from_storage | Find_byte )
+      | Storage_swap | Storage_range | Storage_from_array | Array_from_storage | Compare_bytes
+      | Find_byte )
   | Runtime (Handle_from | Handle_descriptor) ->
       true
   | Buffer
-      ( Compare_bytes | Storage_length | Storage_capacity | Storage_as | Storage_address
-      | Storage_model | Array_model )
+      ( Storage_length | Storage_capacity | Storage_as | Storage_address | Storage_model
+      | Array_model )
   | Scalar _ | Lend _ | Runtime _ ->
       false
 
