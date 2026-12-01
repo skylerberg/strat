@@ -27,7 +27,6 @@ type stage =
   | Evaluate
   | Run_test
   | Render of Profile.t
-  | Decide
 
 let stages =
   [
@@ -60,7 +59,6 @@ let stages =
     Run_test;
     Render Development;
     Render Release;
-    Decide;
   ]
 
 let may_report = function
@@ -69,8 +67,7 @@ let may_report = function
   | Check_test | Check_unexported ->
       true
   | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
-  | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _
-  | Decide ->
+  | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _ ->
       false
 
 let make_ranker values =
@@ -258,7 +255,6 @@ let show_stage = function
   | Run_test -> "test run"
   | Render Development -> "development unit"
   | Render Release -> "release unit"
-  | Decide -> "verdicts"
 
 let show_activity = function
   | Parse -> "parsing"
@@ -286,7 +282,6 @@ let show_activity = function
   | Evaluate -> "evaluating"
   | Run_test -> "running tests"
   | Render _ -> "rendering C"
-  | Decide -> "deciding proofs"
 
 let show_fact = function
   | Resolved Interface -> "resolved names of the interface"

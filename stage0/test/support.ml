@@ -220,8 +220,6 @@ let solver =
         prerr_endline message;
         exit 1)
 
-let prove database file = Database.prove database (In_files [ file ])
-
 let c_compiler =
   lazy
     (match
@@ -252,16 +250,18 @@ let run_evaluations database (scope : Database.proof_scope) =
       in
       ignore (Backend.evaluate backend evaluated)
 
-let decide database (scope : Database.proof_scope) =
+let prove_scope database (scope : Database.proof_scope) =
   run_evaluations database scope;
-  Database.decide (Database.prove database scope) solver
+  Database.prove database scope solver
+
+let prove database file = prove_scope database (In_files [ file ])
 
 let list_proof_diagnostics database file =
-  decide database (In_files [ file ]);
+  ignore (prove database file);
   Database.list_proof_diagnostics database file
 
 let list_proof_states database file =
-  decide database (In_files [ file ]);
+  ignore (prove database file);
   Database.list_proof_states database file
 
 let read_proofs database file =

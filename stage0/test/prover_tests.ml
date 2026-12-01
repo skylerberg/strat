@@ -3975,7 +3975,7 @@ let () =
           (Support.setup [ ("app.main", Fixtures.Prover.addition_that_can_overflow) ])
       in
       let file = Support.parse_file "app.main" in
-      Database.decide (Support.prove database file) (Lazy.from_val solver);
+      ignore (Database.prove database (In_files [ file ]) (Lazy.from_val solver));
       match Database.list_proof_diagnostics database file with
       | [ diagnostic ] ->
           if
@@ -4021,7 +4021,7 @@ let () =
       in
       let decide () =
         let solver = find_solver () in
-        Database.decide (Support.prove database file) (Lazy.from_val solver);
+        ignore (Database.prove database (In_files [ file ]) (Lazy.from_val solver));
         Solver.For_testing.count_queries_run solver
       in
       let from_nothing = decide () in

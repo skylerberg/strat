@@ -555,11 +555,12 @@ let scope_proofs proofs : Store.scope =
   | In_packages packages -> Packages (List.map Path.show_package packages)
   | In_files files -> Files (List.map Ids.of_file files)
 
-let prove ?on_bug (database : t) scope =
+let prove ?on_bug (database : t) scope solver =
   let proofs = { database; scope } in
   let packages = list_scope_packages scope in
   drain_packages database ?on_bug ~through:last_checking_stage packages;
-  drain_stages database ?on_bug [ Prove ] ~scope:(scope_proofs proofs);
+  run_past_bugs database ?on_bug (fun ~on_bug ->
+      Recipes.drain_prove database ~on_bug ~scope:(scope_proofs proofs) solver);
   (match
      Store.find_unproven_definition database.store ~scope:(scope_proofs proofs)
        ~origin:Declarations.written_origin
@@ -612,10 +613,6 @@ let list_evaluations (database : t) scope =
   run_past_bugs database (fun ~on_bug ->
       Recipes.drain_evaluated_items database ~on_bug (Some build_packages));
   List.filter (needs_run database) (Recipes.list_evaluation_roots database ~packages:build_packages)
-
-let decide ?on_bug proofs solver =
-  run_past_bugs proofs.database ?on_bug (fun ~on_bug ->
-      Recipes.drain_decide proofs.database ~on_bug ~scope:(scope_proofs proofs) solver)
 
 type proof_site = { code : string; span : Source.span; shows : string }
 type proof_state = { site : proof_site; is_proven : bool; trusts_compiled_code : bool }
@@ -1199,15 +1196,15 @@ module For_testing = struct
 
   let make_proof_lookups = make_proof_lookups
 
-  let list_queries proofs =
-    let database = proofs.database in
+  let list_queries (database : t) scope =
+    drain_packages database ~through:last_checking_stage (list_scope_packages scope);
     let lookups = make_proof_lookups database in
     List.sort
       (fun (left, _) (right, _) -> compare (left.span, left.code) (right.span, right.code))
       (List.concat_map
          (fun (key : Names.key) ->
-           match find_proof database key with
-           | Some (Value proof) ->
+           match Prover.prove lookups key with
+           | proof ->
                List.map
                  (fun (site, input) ->
                    let shown =
@@ -1221,14 +1218,16 @@ module For_testing = struct
                        shows = shown.message;
                      },
                      input ))
-                 (Prover.For_testing.list_queries
-                    (Prover.pose
-                       ~runs:(Recipes.list_runs database Tracker.untracked lookups proof)
-                       proof))
-           | Some (Failed | Blocked) | None -> [])
-         (list_proof_keys proofs))
+                 (Prover.For_testing.list_queries proof)
+           | exception Tracker.Reads_failed_fact -> [])
+         (list_proof_keys { database; scope }))
 
-  let find_proof proofs key = find_proof proofs.database key
+  let find_proof proofs key : Prover.proof outcome option =
+    match find_proof proofs.database key with
+    | Some (Value ()) -> Some (Value (Prover.prove (make_proof_lookups proofs.database) key))
+    | Some Failed -> Some Failed
+    | Some Blocked -> Some Blocked
+    | None -> None
 
   let list_evaluation_roots (database : t) scope =
     let packages = list_scope_packages scope in
@@ -1240,9 +1239,11 @@ module For_testing = struct
 
   let lower_roots ?on_bug (database : t) = drain_live_items database ?on_bug None
 
-  let propagate ?on_bug (database : t) =
-    drain database ?on_bug ~through:Prove ~scope:Everything ();
-    lower_roots database ?on_bug
+  let propagate ?on_bug (database : t) solver =
+    drain database ?on_bug ~through:last_checking_stage ~scope:Everything ();
+    lower_roots database ?on_bug;
+    run_past_bugs database ?on_bug (fun ~on_bug ->
+        Recipes.drain_prove database ~on_bug ~scope:Everything solver)
 
   type computed = { stage : Kind.stage; id : int }
   type observed = { recomputed : computed list; collected : int list }

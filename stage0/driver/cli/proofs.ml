@@ -3,7 +3,7 @@ let make_solver () =
   | Ok solver -> solver
   | Error message -> Outcome.raise_cannot_run "%s" message
 
-type t = { database : Database.t; proofs : Database.proofs; decided : unit Lazy.t }
+type t = { database : Database.t; proofs : Database.proofs }
 
 let evaluate database snapshot packages scope =
   match Database.list_evaluations database scope with
@@ -18,25 +18,17 @@ let evaluate database snapshot packages scope =
 
 let check database snapshot packages scope =
   evaluate database snapshot packages scope;
-  let proofs = Database.prove database scope in
+  let solver = lazy (make_solver ()) in
   {
     database;
-    proofs;
-    decided =
-      lazy
-        (let solver = lazy (make_solver ()) in
-         Fun.protect
-           ~finally:(fun () -> if Lazy.is_val solver then Solver.stop (Lazy.force solver))
-           (fun () -> Database.decide proofs solver));
+    proofs =
+      Fun.protect
+        ~finally:(fun () -> if Lazy.is_val solver then Solver.stop (Lazy.force solver))
+        (fun () -> Database.prove database scope solver);
   }
 
-let list_diagnostics checked file =
-  Lazy.force checked.decided;
-  Database.list_proof_diagnostics checked.database file
-
-let list_states checked file =
-  Lazy.force checked.decided;
-  Database.list_proof_states checked.database file
+let list_diagnostics checked file = Database.list_proof_diagnostics checked.database file
+let list_states checked file = Database.list_proof_states checked.database file
 
 let list_holes snapshot checked ~reached =
   List.map

@@ -8,7 +8,7 @@ val list_linked : Tracker.t -> Profile.t -> roots:Lowered.Item.t list -> Store.l
 val list_definition_facts : unit -> Tracker.description list
 val list_stale_units : Tracker.t -> Kind.stage -> scope:Store.scope -> int list
 
-val drain_decide :
+val drain_prove :
   Tracker.t -> ?on_bug:(Compiler_bug.t -> unit) -> scope:Store.scope -> Solver.t Lazy.t -> unit
 
 val drain_stage :
@@ -28,10 +28,3 @@ val ensure_item : Tracker.t -> Lowered.Item.t -> unit
 val supply_lowered : Tracker.t -> Lowered.Item.t -> Lowering.lowered -> unit
 val record_evaluation : Tracker.t -> Lowered.Item.t -> Lowering.evaluation -> unit
 val record_test_run : Tracker.t -> Lowered.Item.t -> Lowering.test_pass option -> unit
-
-val list_runs :
-  Tracker.t ->
-  Tracker.recorder ->
-  Prover.Lookups.t ->
-  Prover.proof ->
-  (Prover.Obligation.evaluation * Prover.Obligation.run) list

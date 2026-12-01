@@ -8,7 +8,7 @@ let evaluate backend database =
 
 let decide backend database =
   evaluate backend database;
-  Database.decide (Database.prove database example_scope) solver
+  ignore (Database.prove database example_scope solver)
 
 let list_diagnostics backend database =
   decide backend database;
@@ -167,11 +167,10 @@ let () =
             (List.length trusting) (List.length ensured));
   Codegen_support.test "the query of a template states the result of running its check" (fun () ->
       let database, backend = load_shout_of_a_name_and_an_identity () in
-      let proofs = Database.prove database example_scope in
-      let without_runs = Database.For_testing.list_queries proofs in
+      let without_runs = Database.For_testing.list_queries database example_scope in
       evaluate backend database;
-      let with_runs = Database.For_testing.list_queries proofs in
-      Database.decide proofs solver;
+      let with_runs = Database.For_testing.list_queries database example_scope in
+      ignore (Database.prove database example_scope solver);
       let states = Database.list_proof_states database Codegen_support.example_file in
       if List.length with_runs <> List.length states then
         Codegen_support.fail "listed %d queries for %d obligations" (List.length with_runs)
