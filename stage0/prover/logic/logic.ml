@@ -1152,7 +1152,17 @@ let list_constructor_case_queries query =
     | Some (_ :: _ :: _ as constructors) -> Some (name, constructors)
     | _ -> None
   in
-  match List.find_map find_cases (list_free_constants query.goal) with
+  let has_more_cases (_, constructors) (_, most) = List.length constructors > List.length most in
+  let widest =
+    List.fold_left
+      (fun widest cases ->
+        match widest with
+        | Some most when not (has_more_cases cases most) -> widest
+        | _ -> Some cases)
+      None
+      (List.filter_map find_cases (list_free_constants query.goal))
+  in
+  match widest with
   | None -> []
   | Some (name, constructors) ->
       List.map
