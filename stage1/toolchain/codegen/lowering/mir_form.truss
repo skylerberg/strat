@@ -6,6 +6,7 @@ use codegen.ground
 use codegen.lowered
 use codegen.memory_layout
 use codegen.storage
+use mir.lent_roots
 use mir.mir
 use mir.moves
 use standard.math
@@ -66,12 +67,6 @@ fn provide_capabilities(
         other,
       )
     }
-    let impl_type = ground_in_state(context, state, implementation.provided_type)
-    let pointer = if mut layout_env.has_zero_size(impl_type) {
-      lowered.Operand.Constant(constant: lowered.Constant.Null)
-    } else {
-      lowered.Operand.Address(place: own place, is_writable: true)
-    }
     var entries: List[ProvidedCapabilityEntry] = List.with_capacity(implementation.provides.length())
     for cap in implementation.provides {
       mut entries.push(
@@ -86,7 +81,7 @@ fn provide_capabilities(
       context,
       state,
       mut builder,
-      implementation: pointer,
+      implementation: lowered.Operand.Address(place: own place, is_writable: true),
       site: site,
       provides: entries,
     )
@@ -390,12 +385,12 @@ fn lower_from(
   state.mir_frames[frame_id].current_block = block
   set_frame_move_state(mut state, frame_id, moves.copy_entry_state(move_analysis, block))
   if start_index == 0 {
-    let initialized = moves.list_initialized_on_entry(move_analysis, block)
+    let given_on_entry = moves.list_given_on_entry(move_analysis, block)
     let flags = match state.mir_frames.get(frame_id) {
       Some(frame) => frame.flags.copy()
       None => []
     }
-    initialize_entry_flags(mut builder, initialized, flags)
+    initialize_entry_flags(mut builder, given_on_entry, flags)
   }
   lower_block_statements(
     context,
@@ -481,7 +476,6 @@ fn lower_concurrent_block(
   region_id: UInt64,
   fork: UInt64,
   branches: List[mir.GraphBranch],
-  join: Option[UInt64],
 )
   uses Panic, RunForever
 {
@@ -533,25 +527,19 @@ fn lower_concurrent_block(
             scope_depth: task_depth,
           ),
         )
-        let inner_region = make_region(
-          mut inner_state,
-          Some(RegionEnding(fork_node: fork, end_block: end_block)),
-          Some(region_id),
-        )
-        run_region(
+        lower_branch(
           context,
           mut inner_state,
           mut inner_cache,
           mut inner_layout_env,
           mut outlined_builder,
           move_analysis,
-          region_id: inner_region,
-          entry_block: branch.entry,
-          entry_index: 0,
+          region_id,
+          fork,
+          branch,
+          end_block,
         )
         let _ = mut inner_state.tasks.pop()
-        mut outlined_builder.finish(lowered.Terminator.Goto(target: end_block))
-        mut outlined_builder.start(end_block)
         mut outlined_builder.finish(lowered.Terminator.Return(value: None))
       },
     )
@@ -579,9 +567,90 @@ fn lower_concurrent_block(
     )
   }
   close_task_group(mut state, mut builder, opened)
-  match join {
-    Some(join_block) => goto_mir_block(mut state, mut builder, region_id, target: join_block)
-    None => emit_unreachable_block(mut builder)
+}
+
+fn lower_branch(
+  context: LoweringContext,
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  region_id: UInt64,
+  fork: UInt64,
+  branch: mir.GraphBranch,
+  end_block: UInt64,
+)
+  uses Panic, RunForever
+{
+  let branch_region = make_region(
+    mut state,
+    Some(RegionEnding(fork_node: fork, end_block: end_block)),
+    Some(region_id),
+  )
+  run_region(
+    context,
+    mut state,
+    mut cache,
+    mut layout_env,
+    mut builder,
+    move_analysis,
+    region_id: branch_region,
+    entry_block: branch.entry,
+    entry_index: 0,
+  )
+  mut builder.finish(lowered.Terminator.Goto(target: end_block))
+  mut builder.start(end_block)
+}
+
+fn resume_after_group(
+  context: LoweringContext,
+  state: mut LoweringState,
+  builder: mut emit_c.IrBuilder,
+  region_id: UInt64,
+  next: Option[UInt64],
+  resumption: Option[mir.Resumption],
+)
+  uses Panic, RunForever
+{
+  match resumption {
+    None => match next {
+      Some(next_block) => goto_mir_block(mut state, mut builder, region_id, target: next_block)
+      None => emit_unreachable_block(mut builder)
+    }
+    Some(resumed) => {
+      var cases: List[lowered.SwitchCase] = List.with_capacity(resumed.exits.length())
+      for index in 0..resumed.exits.length() {
+        let target_block = resolve_jump(
+          mut state,
+          mut builder,
+          region_id,
+          target: resumed.exits[index].resume,
+        )
+        mut cases.push(
+          lowered.SwitchCase(value: math.BigInteger.from(index + 1), target: target_block),
+        )
+      }
+      let default_target = match next {
+        Some(next_block) => resolve_jump(mut state, mut builder, region_id, target: next_block)
+        None => mut builder.allocate_block()
+      }
+      let winner_place = lookup_local_place(context, mut state, mut builder, resumed.winner)
+      mut builder.finish(
+        lowered.Terminator.Switch(
+          value: lowered.Operand.Copy(place: own winner_place),
+          cases: own cases,
+          default_target: default_target,
+        ),
+      )
+      if next is None {
+        mut builder.start(default_target)
+        emit_unreachable_block(mut builder)
+      } else {
+        let next_lowered = mut builder.allocate_block()
+        mut builder.start(next_lowered)
+      }
+    }
   }
 }
 
@@ -1520,7 +1589,7 @@ fn lower_call_into(
         }
       } else {
         let entry = make_entry_signature(context, mut layout_env, method_slot.signature)
-        let evidence = lookup_evidence(context, state, mut layout_env, mut builder, capability_path)
+        let evidence = lookup_evidence(context, state, mut builder, capability_path)
         var passed: List[lowered.Operand] = []
         for arg in arguments {
           match pass_argument(
@@ -1836,21 +1905,23 @@ fn check_outlives_in_state(
   let interface_table = context.mir_context.interface_table
   let program = context.mir_context.program
   let substitution = state.frame.code.substitution
-  outlives_call(
-    move_analysis,
-    body,
-    is_view: fn(ty) {
-      match interface.is_view(
-        interface_table,
-        program,
-        bounds: interface.Bounds.none(),
-        type_value: types.substitute(substitution, type_value: ty),
-      ) {
-        Ok(result) => result
-        Err(_) => false
-      }
-    },
-    place: place,
+  lent_roots.outlives_call(
+    lent_roots.list_roots(
+      move_analysis,
+      body,
+      is_view: fn(ty) {
+        match interface.is_view(
+          interface_table,
+          program,
+          bounds: interface.Bounds.none(),
+          type_value: types.substitute(substitution, type_value: ty),
+        ) {
+          Ok(result) => result
+          Err(_) => false
+        }
+      },
+      place: place,
+    ),
   )
 }
 
@@ -2075,7 +2146,8 @@ fn lend_part(
             mut builder,
             written,
           )
-          if outlives_call(move_analysis, body, is_view, place: written)
+          let roots = lent_roots.list_roots(move_analysis, body, is_view, place: written)
+          if lent_roots.outlives_call(roots)
             && is_reached_through_pointer(builder, mut layout_env, lowered_place)
           {
             direct_place = Some(own lowered_place)
@@ -2180,23 +2252,7 @@ fn lend_part(
   }
 }
 
-fn locate_branch_region(state: LoweringState, region_id: UInt64, task: mir.Task) -> UInt64
-  uses Panic, RunForever
-{
-  if region_id >= state.regions.length() {
-    Panic.crash("Lower: region index out of bounds")
-  }
-  let region = state.regions[region_id]
-  match region.ending, task {
-    Some(ending), Branch(fork, ..) if ending.fork_node == fork => region_id
-    _, _ => match region.enclosing {
-      Some(parent_id) => locate_branch_region(state, parent_id, task)
-      None => Panic.crash("Lower: an early exit from a branch outside its block")
-    }
-  }
-}
-
-fn lower_non_concurrent_fork(
+fn lower_parallel_block(
   context: LoweringContext,
   state: mut LoweringState,
   cache: mut DropAndCopyCache,
@@ -2206,82 +2262,78 @@ fn lower_non_concurrent_fork(
   region_id: UInt64,
   fork: UInt64,
   branches: List[mir.GraphBranch],
-  join: Option[UInt64],
 )
   uses Panic, RunForever
 {
-  match branches.get(0) {
-    None => emit_unreachable_block(mut builder)
-    Some(first_branch) if !may_fork(state) => goto_mir_block(
-      mut state,
-      mut builder,
-      region_id,
-      target: first_branch.entry,
-    )
-    Some(_) => {
-      var forked: List[lowered.ForkBranch] = List.with_capacity(branches.length())
-      let layouts = mut layout_env.take_cache()
-      var nested_layout_env = memory_layout.LayoutEnvironment.from_cache(
-        layout_env.system(),
-        own layouts,
-        compute_shape: fn(shape_type) {
-          compute_lowering_shape(
-            context.mir_context.interface_table,
-            context.mir_context.program,
-            shape_type,
-          )
-        },
+  if !may_fork(state) || branches.length() <= 1 {
+    for branch in branches {
+      let end_block = mut builder.allocate_block()
+      lower_branch(
+        context,
+        mut state,
+        mut cache,
+        mut layout_env,
+        mut builder,
+        move_analysis,
+        region_id,
+        fork,
+        branch,
+        end_block,
       )
-      for branch in branches {
-        let nested_index = mut builder.allocate_nested_index()
-        let holder = mut builder.outline(
-          nested_index,
-          parts: [],
-          cache: mut cache,
-          layout_env: mut nested_layout_env,
-          body: fn(outlined_builder, inner_cache, inner_layout_env) {
-            var inner_state = state.copy()
-            inner_state.lend_record = None
-            let end_block = mut outlined_builder.allocate_block()
-            let inner_region = make_region(
-              mut inner_state,
-              Some(RegionEnding(fork_node: fork, end_block: end_block)),
-              Some(region_id),
-            )
-            run_region(
-              context,
-              mut inner_state,
-              mut inner_cache,
-              mut inner_layout_env,
-              mut outlined_builder,
-              move_analysis,
-              region_id: inner_region,
-              entry_block: branch.entry,
-              entry_index: 0,
-            )
-            mut outlined_builder.finish(lowered.Terminator.Goto(target: end_block))
-            mut outlined_builder.start(end_block)
-            mut outlined_builder.finish(lowered.Terminator.Return(value: None))
-          },
-        )
-        mut forked.push(
-          lowered.ForkBranch(
-            nested_index: nested_index,
-            environment: lowered.Operand.Address(
-              place: lowered.make_local_place(holder),
-              is_writable: false,
-            ),
-          ),
-        )
-      }
-      mut layout_env.restore_cache(own nested_layout_env.into_cache())
-      mut builder.emit(lowered.Statement.Fork(branches: own forked))
-      match join {
-        Some(join_block) => goto_mir_block(mut state, mut builder, region_id, target: join_block)
-        None => emit_unreachable_block(mut builder)
-      }
     }
+    return
   }
+  var forked: List[lowered.ForkBranch] = List.with_capacity(branches.length())
+  let layouts = mut layout_env.take_cache()
+  var nested_layout_env = memory_layout.LayoutEnvironment.from_cache(
+    layout_env.system(),
+    own layouts,
+    compute_shape: fn(shape_type) {
+      compute_lowering_shape(
+        context.mir_context.interface_table,
+        context.mir_context.program,
+        shape_type,
+      )
+    },
+  )
+  for branch in branches {
+    let nested_index = mut builder.allocate_nested_index()
+    let holder = mut builder.outline(
+      nested_index,
+      parts: [],
+      cache: mut cache,
+      layout_env: mut nested_layout_env,
+      body: fn(outlined_builder, inner_cache, inner_layout_env) {
+        var inner_state = state.copy()
+        inner_state.lend_record = None
+        let end_block = mut outlined_builder.allocate_block()
+        lower_branch(
+          context,
+          mut inner_state,
+          mut inner_cache,
+          mut inner_layout_env,
+          mut outlined_builder,
+          move_analysis,
+          region_id,
+          fork,
+          branch,
+          end_block,
+        )
+        mut outlined_builder.finish(lowered.Terminator.Return(value: None))
+      },
+    )
+    mut forked.push(
+      lowered.ForkBranch(
+        nested_index: nested_index,
+        environment: lowered.Operand.Address(
+          place: lowered.make_local_place(holder),
+          is_writable: false,
+        ),
+      ),
+    )
+  }
+  mut layout_env.restore_cache(own nested_layout_env.into_cache())
+  mut builder.emit(lowered.Statement.Fork(branches: own forked))
 }
 
 fn lower_terminator(
@@ -2358,24 +2410,7 @@ fn lower_terminator(
       return_from_frame(context, mut state, mut cache, mut layout_env, mut builder, move_analysis)
     }
     IterationEnd(_) => continue_loop(state, mut builder)
-    Cancel(task, task_end, winner, number, returned) => {
-      match task_end {
-        Some(target) => {
-          let branch_region = locate_branch_region(state, region_id, task)
-          let branch_start = match state.regions.get(branch_region) {
-            Some(reg) => reg.start.copy()
-            None => Panic.crash("Lower: branch region index out of bounds")
-          }
-          let _ = resolve_jump(
-            mut state,
-            mut builder,
-            region_id: branch_region,
-            target: target,
-            entry: Some(own branch_start),
-          )
-        }
-        None => {}
-      }
+    Cancel(task, winner, number, returned) => {
       let cancel_value: Option[CancelValue] = match returned {
         Some(cancel_ret) => {
           let ty = ground_in_state(
@@ -2412,30 +2447,6 @@ fn lower_terminator(
         cancel_value,
       )
     }
-    Resume(winner, exits, next) => {
-      var cases: List[lowered.SwitchCase] = List.with_capacity(exits.length())
-      for index in 0..exits.length() {
-        let exit_target = match exits.get(index) {
-          Some(entry) => entry.resume
-          None => continue
-        }
-        let target_block = resolve_jump(mut state, mut builder, region_id, exit_target)
-        mut cases.push(
-          lowered.SwitchCase(value: math.BigInteger.from(index + 1), target: target_block),
-        )
-      }
-      let default_target = resolve_jump(mut state, mut builder, region_id, target: next)
-      let winner_place = lookup_local_place(context, mut state, mut builder, winner)
-      mut builder.finish(
-        lowered.Terminator.Switch(
-          value: lowered.Operand.Copy(place: own winner_place),
-          cases: own cases,
-          default_target: default_target,
-        ),
-      )
-      let next_block = mut builder.allocate_block()
-      mut builder.start(next_block)
-    }
     Yield(mode, part, resume) => {
       let stmt_scope = open_scope(mut state, kind: ScopeKind.Statement)
       lend_part(
@@ -2466,33 +2477,44 @@ fn lower_terminator(
         head.body,
         head.loop_info,
       )
-      goto_mir_block(mut state, mut builder, region_id, target: head.after)
+      resume_after_group(
+        context,
+        mut state,
+        mut builder,
+        region_id,
+        next: Some(head.after),
+        resumption: head.resumption,
+      )
     }
-    Fork(fork, is_concurrent: true, branches, join) => lower_concurrent_block(
-      context,
-      mut state,
-      mut cache,
-      mut layout_env,
-      mut builder,
-      move_analysis,
-      region_id,
-      fork,
-      branches,
-      join,
-    )
-    Fork(fork, is_concurrent: false, branches, join) => lower_non_concurrent_fork(
-      context,
-      mut state,
-      mut cache,
-      mut layout_env,
-      mut builder,
-      move_analysis,
-      region_id,
-      fork,
-      branches,
-      join,
-    )
-    Join(fork, next) => {
+    Fork(fork, is_concurrent, branches, join, resumption) => {
+      if is_concurrent {
+        lower_concurrent_block(
+          context,
+          mut state,
+          mut cache,
+          mut layout_env,
+          mut builder,
+          move_analysis,
+          region_id,
+          fork,
+          branches,
+        )
+      } else {
+        lower_parallel_block(
+          context,
+          mut state,
+          mut cache,
+          mut layout_env,
+          mut builder,
+          move_analysis,
+          region_id,
+          fork,
+          branches,
+        )
+      }
+      resume_after_group(context, mut state, mut builder, region_id, join, resumption)
+    }
+    Join(fork) => {
       let region_ending: Option[RegionEnding] = match state.regions.get(region_id) {
         Some(reg) => reg.ending.copy()
         None => None
@@ -2503,7 +2525,7 @@ fn lower_terminator(
           let next_block = mut builder.allocate_block()
           mut builder.start(next_block)
         }
-        _ => goto_mir_block(mut state, mut builder, region_id, target: next)
+        _ => Panic.crash("Lower: the end of a branch outside its block")
       }
     }
   }

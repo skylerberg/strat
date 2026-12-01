@@ -75,6 +75,7 @@ type runtime =
   | Run_test
   | Report_tests_to
   | Live_blocks
+  | Seed_part
   | Environment_entry
   | Coroutine_start
   | Coroutine_resume

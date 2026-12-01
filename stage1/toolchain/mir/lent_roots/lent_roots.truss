@@ -1,0 +1,220 @@
+use mir.mir
+use mir.moves
+use support.language
+use type_checker.types
+
+public type Root =
+  | OutsideCall
+  | PartOfParameter(local: UInt64)
+  | EndsAtReturn(local: UInt64)
+
+public fn outlives_call(roots: List[Root]) -> Bool {
+  roots.all(fn(root) { !(root is EndsAtReturn(..)) })
+}
+
+type Source(place: mir.Place, holds_view: Bool)
+
+type Visited(local: UInt64, holds_view: Bool)
+  derives Equal
+
+fn find_operand_source(
+  operand: mir.Operand,
+  is_view: (fn(types.Type) -> Bool uses Panic, RunForever),
+) -> Option[Source]
+  uses Panic, RunForever
+{
+  match operand {
+    Borrow(place, operand_type, ..)
+    | Use(place, operand_type, ..)
+    | Take(place, operand_type, ..) =>
+      Some(Source(place: place.copy(), holds_view: is_view(operand_type)))
+    Immediate(..) => None
+  }
+}
+
+fn list_viewed_by(
+  call: mir.Call,
+  is_view: (fn(types.Type) -> Bool uses Panic, RunForever),
+) -> List[Source]
+  uses Panic, RunForever
+{
+  var sources: List[Source] = []
+  for argument in mir.list_parameter_arguments(call) {
+    match find_operand_source(argument.value, is_view) {
+      Some(source) if source.holds_view || argument.mode != language.Mode.Own =>
+        mut sources.push(own source)
+      _ => {}
+    }
+  }
+  sources
+}
+
+fn list_receiver_places(
+  call: mir.Call,
+  is_view: (fn(types.Type) -> Bool uses Panic, RunForever),
+) -> List[Source]
+  uses Panic, RunForever
+{
+  if call.arguments.is_empty() {
+    return []
+  }
+  let receiver = call.arguments[0]
+  match receiver.mode {
+    Read | Mut => match find_operand_source(receiver.value, is_view) {
+      Some(source) => [own source]
+      None => []
+    }
+    Own => []
+  }
+}
+
+fn is_whole_local(target: mir.Place, local: UInt64) -> Bool {
+  match target.root {
+    Local(root_local) => root_local == local && target.projections.is_empty()
+    Constant(..) | Literal(..) => false
+  }
+}
+
+fn find_sources(
+  body: mir.GraphBody,
+  is_view: (fn(types.Type) -> Bool uses Panic, RunForever),
+  holds_view: Bool,
+  local: UInt64,
+) -> Option[List[Source]]
+  uses Panic, RunForever
+{
+  var sources: List[Source] = []
+  for block in body.blocks {
+    for statement in block.statements {
+      match statement.kind {
+        Basic(Assign(target, value)) if is_whole_local(target, local) => match value {
+          Operand(Borrow(place, ..)) =>
+            mut sources.push(Source(place: place.copy(), holds_view: holds_view))
+          Operand(operand) if holds_view && operand is Use(..) | Take(..) => {
+            match find_operand_source(operand, is_view) {
+              Some(source) => mut sources.push(own source)
+              None => {}
+            }
+          }
+          Construct(fields, ..) if holds_view => {
+            for field in fields {
+              match field.value {
+                Borrow(place, ..) =>
+                  mut sources.push(Source(place: place.copy(), holds_view: false))
+                other => match find_operand_source(other, is_view) {
+                  Some(source) if source.holds_view => mut sources.push(own source)
+                  _ => {}
+                }
+              }
+            }
+          }
+          _ => return None
+        }
+        Basic(Lend(part, call)) if part == local => {
+          mut sources.append(list_receiver_places(call, is_view))
+          if holds_view {
+            mut sources.append(list_viewed_by(call, is_view))
+          }
+        }
+        Basic(Call(destination: Some(target), call)) if is_whole_local(target, local) => {
+          if holds_view {
+            mut sources.append(list_viewed_by(call, is_view))
+          } else {
+            return None
+          }
+        }
+        _ => {}
+      }
+    }
+    match block.terminator {
+      For(head) if head.part == local => match head.iteration {
+        Pull(cursor, ..) if holds_view =>
+          mut sources.push(Source(place: cursor.copy(), holds_view: true))
+        _ => return None
+      }
+      For(head) if returns_into(head.resumption, local) => return None
+      Fork(resumption, ..) if returns_into(resumption, local) => return None
+      Cancel(winner, returned, ..) => {
+        if winner == local {
+          return None
+        }
+        match returned {
+          Some(cancel_return) if cancel_return.local == local => return None
+          _ => {}
+        }
+      }
+      _ => {}
+    }
+  }
+  Some(own sources)
+}
+
+fn returns_into(resumption: Option[mir.Resumption], local: UInt64) -> Bool {
+  match resumption {
+    Some(resumed) => resumed.exits.any(fn(exit) { exit.returned == Some(local) })
+    None => false
+  }
+}
+
+fn list_place_roots(
+  move_analysis: moves.Analysis,
+  body: mir.GraphBody,
+  is_view: (fn(types.Type) -> Bool uses Panic, RunForever),
+  seen: List[Visited],
+  holds_view: Bool,
+  place: mir.Place,
+) -> List[Root]
+  uses Panic, RunForever
+{
+  match place.root {
+    Constant(..) | Literal(..) => [Root.OutsideCall]
+    Local(local) => {
+      let visited = Visited(local: local, holds_view: holds_view)
+      if seen.contains(visited) {
+        return []
+      }
+      if body.parameters.contains(local) {
+        return match body.locals.get(local) {
+          _ if holds_view => [Root.OutsideCall]
+          Some((kind: Source(mode: Read | Mut, ..), ..)) => [Root.PartOfParameter(local: local)]
+          _ => [Root.EndsAtReturn(local: local)]
+        }
+      }
+      if moves.owns(move_analysis, local) && !holds_view {
+        return [Root.EndsAtReturn(local: local)]
+      }
+      match find_sources(body, is_view, holds_view, local) {
+        Some(sources) => {
+          var next_seen = seen.copy()
+          mut next_seen.push(visited)
+          var roots: List[Root] = []
+          for source in sources {
+            mut roots.append(
+              list_place_roots(
+                move_analysis,
+                body,
+                is_view,
+                next_seen,
+                source.holds_view,
+                source.place,
+              ),
+            )
+          }
+          roots
+        }
+        None => [Root.EndsAtReturn(local: local)]
+      }
+    }
+  }
+}
+
+public fn list_roots(
+  move_analysis: moves.Analysis,
+  body: mir.GraphBody,
+  is_view: (fn(types.Type) -> Bool uses Panic, RunForever),
+  place: mir.Place,
+) -> List[Root]
+  uses Panic, RunForever
+{
+  list_place_roots(move_analysis, body, is_view, seen: [], holds_view: false, place: place)
+}

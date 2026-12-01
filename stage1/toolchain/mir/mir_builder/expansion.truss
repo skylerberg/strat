@@ -3,18 +3,17 @@ use support.language
 use type_checker.core
 use type_checker.types
 
-type TaskBlockEntry(task: mir.Task, block: UInt64)
-
 type TaskDepthEntry(task: mir.Task, provides: UInt64)
 
 type JumpTargets(
   break_target: Option[UInt64],
   continue_target: Option[mir.Terminator],
   loop_provides: UInt64,
-  task_ends: List[TaskBlockEntry],
   task_provides: List[TaskDepthEntry],
   provides: UInt64,
 )
+
+type ResumptionStatement(winner: UInt64, exits: List[mir.EarlyExit], origin: core.Origin)
 
 type OpenBlock(index: UInt64, emitted: List[mir.GraphStatement])
 
@@ -92,15 +91,6 @@ fn is_use_of(target: mir.Place, value: mir.Operand) -> Bool {
   }
 }
 
-fn find_task_block(entries: List[TaskBlockEntry], task: mir.Task) -> Option[UInt64] {
-  for block_entry in entries {
-    if block_entry.task == task {
-      return Some(block_entry.block)
-    }
-  }
-  None
-}
-
 fn find_task_provides(entries: List[TaskDepthEntry], task: mir.Task) -> Option[UInt64] {
   for depth_entry in entries {
     if depth_entry.task == task {
@@ -110,22 +100,33 @@ fn find_task_provides(entries: List[TaskDepthEntry], task: mir.Task) -> Option[U
   None
 }
 
-fn prepend_task_block(
-  entries: List[TaskBlockEntry],
-  entry: own TaskBlockEntry,
-) -> List[TaskBlockEntry] {
-  var result: List[TaskBlockEntry] = [own entry]
-  mut result.append_items(entries)
-  result
+fn enter_task(targets: JumpTargets, task: mir.Task) -> JumpTargets {
+  var task_provides = [TaskDepthEntry(task: task, provides: targets.provides)]
+  mut task_provides.append_items(targets.task_provides)
+  JumpTargets(
+    break_target: targets.break_target,
+    continue_target: targets.continue_target.copy(),
+    loop_provides: targets.loop_provides,
+    task_provides: own task_provides,
+    provides: targets.provides,
+  )
 }
 
-fn prepend_task_depth(
-  entries: List[TaskDepthEntry],
-  entry: own TaskDepthEntry,
-) -> List[TaskDepthEntry] {
-  var result: List[TaskDepthEntry] = [own entry]
-  mut result.append_items(entries)
-  result
+fn take_resumption(
+  statements: List[mir.Statement],
+  position: mut UInt64,
+) -> Option[ResumptionStatement] {
+  if position < statements.length() {
+    match statements[position].kind {
+      Resume(winner, exits) => {
+        let origin = statements[position].origin
+        position = position + 1
+        return Some(ResumptionStatement(winner: winner, exits: exits.copy(), origin: origin))
+      }
+      _ => {}
+    }
+  }
+  None
 }
 
 fn branch_on(
@@ -160,7 +161,10 @@ fn emit_graph_statements(
   uses Panic, RunForever
 {
   var current = own initial
-  for statement in statements {
+  var position: UInt64 = 0
+  while position < statements.length() {
+    let statement = statements[position]
+    position = position + 1
     let origin = statement.origin
     match statement.kind {
       Choose(target, choice: Connective(connective, left, right)) => {
@@ -334,7 +338,6 @@ fn emit_graph_statements(
           break_target: Some(after),
           continue_target: Some(mir.Terminator.Goto(target: header)),
           loop_provides: targets.provides,
-          task_ends: targets.task_ends.copy(),
           task_provides: targets.task_provides.copy(),
           provides: targets.provides,
         )
@@ -371,23 +374,16 @@ fn emit_graph_statements(
         let after = mut state.take_fresh_number()
         let inside = mut state.take_fresh_number()
         let first = state.blocks.length()
-        let task_provides = match loop_info.schedule {
-          Concurrent => prepend_task_depth(
-            targets.task_provides,
-            TaskDepthEntry(
-              task: mir.Task.Iteration(loop_node: loop_info.node),
-              provides: targets.provides,
-            ),
-          )
-          Sequential | Parallel => targets.task_provides.copy()
-        }
-        let in_loop = JumpTargets(
-          break_target: Some(after),
-          continue_target: Some(mir.Terminator.IterationEnd(loop_block: head_index)),
-          loop_provides: targets.provides,
-          task_ends: targets.task_ends.copy(),
-          task_provides: own task_provides,
-          provides: targets.provides,
+        let resumption = take_resumption(statements, mut position)
+        let in_loop = enter_task(
+          JumpTargets(
+            break_target: Some(after),
+            continue_target: Some(mir.Terminator.IterationEnd(loop_block: head_index)),
+            loop_provides: targets.provides,
+            task_provides: targets.task_provides.copy(),
+            provides: targets.provides,
+          ),
+          mir.Task.Iteration(loop_node: loop_info.node),
         )
         var loop_statements = bindings.statements.copy()
         mut loop_statements.append_items(body.statements)
@@ -431,6 +427,7 @@ fn emit_graph_statements(
         var loop_blocks: List[UInt64] = [inside]
         let added_blocks = state.list_blocks_since(first)
         mut loop_blocks.append_items(added_blocks)
+        let loop_resumption = expand_resumption(mut state, targets, resumption, next: after)
         let cleared_elements = match elements {
           Some(loop_elements) => Some(
             mir.Elements(
@@ -451,6 +448,7 @@ fn emit_graph_statements(
               body: inside,
               blocks: own loop_blocks,
               after: after,
+              resumption: own loop_resumption,
               loop_info: loop_info.copy(),
             ),
           ),
@@ -459,83 +457,27 @@ fn emit_graph_statements(
         current = OpenBlock(index: after, emitted: [])
       }
       Fork(fork, is_concurrent, branches) => {
+        let resumption = take_resumption(statements, mut position)
         let join = mut state.take_fresh_number()
-        var entries: List[UInt64] = []
-        for _ in 0..branches.length() {
-          mut entries.push(mut state.take_fresh_number())
-        }
-        if entries.length() != branches.length() {
-          Panic.crash("compiler bug in MIR: fork entry count does not match branch count")
-        }
         var graph_branches: List[mir.GraphBranch] = []
         for branch_index in 0..branches.length() {
-          let entry = entries[branch_index]
-          let next = if branch_index + 1 == entries.length() {
-            join
-          } else {
-            entries[branch_index + 1]
-          }
+          let entry = mut state.take_fresh_number()
           let first = state.blocks.length()
-          let branch_end = if is_concurrent { Some(mut state.take_fresh_number()) } else { None }
-          let in_branch = match branch_end {
-            Some(end_block) => JumpTargets(
-              break_target: targets.break_target,
-              continue_target: targets.continue_target.copy(),
-              loop_provides: targets.loop_provides,
-              task_ends: prepend_task_block(
-                targets.task_ends,
-                TaskBlockEntry(
-                  task: mir.Task.Branch(fork: fork, index: branch_index),
-                  block: end_block,
-                ),
-              ),
-              task_provides: prepend_task_depth(
-                targets.task_provides,
-                TaskDepthEntry(
-                  task: mir.Task.Branch(fork: fork, index: branch_index),
-                  provides: targets.provides,
-                ),
-              ),
-              provides: targets.provides,
-            )
-            None => targets.copy()
-          }
-          let ended = emit_graph_statements(
+          match emit_graph_statements(
             mut state,
-            targets: in_branch,
+            targets: enter_task(targets, mir.Task.Branch(fork: fork, index: branch_index)),
             initial: OpenBlock(index: entry, emitted: []),
             statements: branches[branch_index].statements,
-          )
-          match branch_end {
-            Some(end_block) => {
-              match own ended {
-                Some(open_block) => mut state.close(
-                  own open_block,
-                  mir.Terminator.Goto(target: end_block),
-                  origin,
-                )
-                None => {}
-              }
-              mut state.close(
-                OpenBlock(index: end_block, emitted: []),
-                mir.Terminator.Join(fork: fork, next: next),
-                origin,
-              )
-            }
-            None => match own ended {
-              Some(open_block) => mut state.close(
-                own open_block,
-                mir.Terminator.Join(fork: fork, next: next),
-                origin,
-              )
-              None => {}
-            }
+          ) {
+            Some(ended) => mut state.close(own ended, mir.Terminator.Join(fork: fork), origin)
+            None => {}
           }
           var branch_blocks: List[UInt64] = [entry]
           let added_blocks = state.list_blocks_since(first)
           mut branch_blocks.append_items(added_blocks)
           mut graph_branches.push(mir.GraphBranch(entry: entry, blocks: own branch_blocks))
         }
+        let fork_resumption = expand_resumption(mut state, targets, resumption, next: join)
         mut state.close(
           own current,
           mir.Terminator.Fork(
@@ -543,6 +485,7 @@ fn emit_graph_statements(
             is_concurrent: is_concurrent,
             branches: own graph_branches,
             join: Some(join),
+            resumption: own fork_resumption,
           ),
           origin,
         )
@@ -562,7 +505,6 @@ fn emit_graph_statements(
           break_target: targets.break_target,
           continue_target: targets.continue_target.copy(),
           loop_provides: targets.loop_provides,
-          task_ends: targets.task_ends.copy(),
           task_provides: targets.task_provides.copy(),
           provides: targets.provides + 1,
         )
@@ -586,30 +528,7 @@ fn emit_graph_statements(
             Panic.crash("compiler bug in MIR: a `provide` block whose value and whose end disagree")
         }
       }
-      Resume(winner, exits) => {
-        let next = mut state.take_fresh_number()
-        var graph_exits: List[mir.GraphEarlyExit] = []
-        for exit in exits {
-          let entry = mut state.take_fresh_number()
-          match emit_graph_statements(
-            mut state,
-            targets,
-            OpenBlock(index: entry, emitted: []),
-            exit.resumed.statements,
-          ) {
-            Some(ended) =>
-              mut state.close(own ended, mir.Terminator.Goto(target: next), origin)
-            None => {}
-          }
-          mut graph_exits.push(mir.GraphEarlyExit(resume: entry, returned: exit.returned))
-        }
-        mut state.close(
-          own current,
-          mir.Terminator.Resume(winner: winner, exits: own graph_exits, next: next),
-          origin,
-        )
-        current = OpenBlock(index: next, emitted: [])
-      }
+      Resume(..) => Panic.crash("compiler bug in MIR: a resumption that follows no task group")
       Yield(mode, part) => {
         let resume = mut state.take_fresh_number()
         mut state.close(
@@ -645,7 +564,6 @@ fn emit_graph_statements(
               left_provides = targets.provides - task_provides
               mir.Terminator.Cancel(
                 task: task,
-                task_end: find_task_block(targets.task_ends, task),
                 winner: winner,
                 number: number,
                 returned: returned.copy(),
@@ -673,6 +591,37 @@ fn emit_graph_statements(
     }
   }
   Some(own current)
+}
+
+fn expand_resumption(
+  state: mut ExpansionState,
+  targets: JumpTargets,
+  resumption: Option[ResumptionStatement],
+  next: UInt64,
+) -> Option[mir.Resumption]
+  uses Panic, RunForever
+{
+  match resumption {
+    Some(statement) => {
+      var exits: List[mir.GraphEarlyExit] = []
+      for exit in statement.exits {
+        let entry = mut state.take_fresh_number()
+        match emit_graph_statements(
+          mut state,
+          targets,
+          OpenBlock(index: entry, emitted: []),
+          exit.resumed.statements,
+        ) {
+          Some(ended) =>
+            mut state.close(own ended, mir.Terminator.Goto(target: next), statement.origin)
+          None => {}
+        }
+        mut exits.push(mir.GraphEarlyExit(resume: entry, returned: exit.returned))
+      }
+      Some(mir.Resumption(winner: statement.winner, exits: own exits))
+    }
+    None => None
+  }
 }
 
 fn expand_block(
@@ -817,7 +766,6 @@ fn expand_body(body: mir.Body) -> mir.GraphBody
     break_target: None,
     continue_target: None,
     loop_provides: 0,
-    task_ends: [],
     task_provides: [],
     provides: 0,
   )

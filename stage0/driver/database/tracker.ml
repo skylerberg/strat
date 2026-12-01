@@ -1,12 +1,27 @@
+type memoized = Memoized : 'read Type.Id.t * 'read -> memoized
+type memo = { mutable reads : (int * Store.schema * int, memoized) Hashtbl.t option }
+
 type t = {
   store : Store.t;
   records_reads : bool;
   bugs : (int * int, Compiler_bug.t) Hashtbl.t;
   broken : (int * int, unit) Hashtbl.t;
+  memo : memo;
 }
 
 let create store ~records_reads =
-  { store; records_reads; bugs = Hashtbl.create 8; broken = Hashtbl.create 8 }
+  {
+    store;
+    records_reads;
+    bugs = Hashtbl.create 8;
+    broken = Hashtbl.create 8;
+    memo = { reads = None };
+  }
+
+let memoize_reads tracker run =
+  let outer = tracker.memo.reads in
+  tracker.memo.reads <- Some (Hashtbl.create 4096);
+  Fun.protect ~finally:(fun () -> tracker.memo.reads <- outer) run
 
 exception Cancelled
 
@@ -38,6 +53,7 @@ let track_progress stage ~total run =
     !progress_reporter (Some started);
     Fun.protect
       ~finally:(fun () ->
+        !progress_reporter !current_progress;
         current_progress := outer;
         !progress_reporter outer)
       run
@@ -406,6 +422,7 @@ type 'value view = {
   is_keyed_by_path : bool;
   decode : Store.cell array -> 'value;
   guard : guard option;
+  identity : 'value outcome Store.current Type.Id.t;
 }
 
 and guard = { guard_stage : Kind.stage; guard_table : string }
@@ -439,6 +456,7 @@ let make_fact ~stage ~table ~id_column ~fixed ~groups ~encode ~decode =
           is_keyed_by_path = id_column = "path";
           decode;
           guard = None;
+          identity = Type.Id.make ();
         };
       groups = List.map (fun (target, columns) -> (target, List.length columns)) groups;
       encode;
@@ -458,6 +476,7 @@ let make_view ~stage ~table ~id_column ~fixed ~target ~columns ~decode =
     is_keyed_by_path = id_column = "path";
     decode;
     guard = None;
+    identity = Type.Id.make ();
   }
 
 let guard_view view ~stage ~table ~id_column ~targets =
@@ -466,6 +485,7 @@ let guard_view view ~stage ~table ~id_column ~targets =
     targets;
     stored = Store.guard_fact view.stored ~table ~id_column;
     guard = Some { guard_stage = stage; guard_table = table };
+    identity = Type.Id.make ();
   }
 
 let marshal value = Store.Blob (Marshal.to_string value [])
@@ -493,19 +513,6 @@ let encode fact : _ outcome -> Store.cell list = function
   | Failed -> Integer 1 :: List.init fact.whole.width (fun _ -> Store.Null)
   | Blocked -> Integer 2 :: List.init fact.whole.width (fun _ -> Store.Null)
 
-let find_row tracker recorder view package ~id =
-  List.iter (fun target -> recorder.note Reads (Fact target) id "") view.targets;
-  let stages =
-    view.stage :: List.map (fun guard -> guard.guard_stage) (Option.to_list view.guard)
-  in
-  let find_in schema =
-    Store.find_fact tracker.store schema view.stored ~id ~stages:(List.map Kind.rank_stage stages)
-  in
-  let schema = Store.locate_schema tracker.store package in
-  match find_in schema with
-  | Absent when view.is_keyed_by_path && schema <> Main -> find_in Main
-  | row -> row
-
 let decode_row view (cells : Store.cell array) =
   List.iter
     (fun guard ->
@@ -519,9 +526,44 @@ let decode_row view (cells : Store.cell array) =
     (Option.to_list view.guard);
   decode view cells
 
+let read_current tracker (view : _ view) (schema : Store.schema) ~id : _ Store.current =
+  let stages =
+    view.stage :: List.map (fun guard -> guard.guard_stage) (Option.to_list view.guard)
+  in
+  let find_in schema =
+    Store.find_fact tracker.store schema view.stored ~id ~stages:(List.map Kind.rank_stage stages)
+  in
+  let row =
+    match find_in schema with
+    | Absent when view.is_keyed_by_path && schema <> Main -> find_in Main
+    | row -> row
+  in
+  match row with
+  | Current cells -> Current (decode_row view cells)
+  | Absent -> Absent
+  | Stale -> Stale
+
+let find_current (type value) tracker recorder (view : value view) package ~id :
+    value outcome Store.current =
+  List.iter (fun target -> recorder.note Reads (Fact target) id "") view.targets;
+  let schema = Store.locate_schema tracker.store package in
+  match tracker.memo.reads with
+  | None -> read_current tracker view schema ~id
+  | Some reads -> (
+      let key = (Type.Id.uid view.identity, schema, id) in
+      match Hashtbl.find_opt reads key with
+      | Some (Memoized (identity, current)) -> (
+          match Type.Id.provably_equal identity view.identity with
+          | Some Equal -> current
+          | None -> Compiler_bug.raise_bug ~stage:"Database" "two views share a memoized read")
+      | None ->
+          let current = read_current tracker view schema ~id in
+          Hashtbl.replace reads key (Memoized (view.identity, current));
+          current)
+
 let find tracker recorder view package ~id =
-  match find_row tracker recorder view package ~id with
-  | Current cells -> Some (decode_row view cells)
+  match find_current tracker recorder view package ~id with
+  | Current outcome -> Some outcome
   | Absent -> None
   | Stale -> (
       match
@@ -535,8 +577,8 @@ let find tracker recorder view package ~id =
             view.table)
 
 let find_settled tracker recorder view package ~id =
-  match find_row tracker recorder view package ~id with
-  | Current cells -> Some (decode_row view cells)
+  match find_current tracker recorder view package ~id with
+  | Current outcome -> Some outcome
   | Absent | Stale -> None
 
 let read tracker recorder view package ~id =

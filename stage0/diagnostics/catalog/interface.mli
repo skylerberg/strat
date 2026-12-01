@@ -197,6 +197,7 @@ type t =
       field_type : Types.ty;
       failure : view_by_value_failure;
     }
+  | View_by_value_indirect_variant of { at : Source.origin; variant : string }
   | Field_lacks_impl of {
       at : Source.origin;
       type_ : Types.ty;
