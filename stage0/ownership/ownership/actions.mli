@@ -16,6 +16,7 @@ val modifies_through_captures : borrowed_argument -> bool
 
 type view_argument = { position : int; views : view list; origin : Source.origin }
 type dropped_owner = { owner : Place.root; origin : Source.origin }
+type escaping_root = Owned_by_method of Place.root | Other_parameter of Place.root
 
 type action =
   | Read of Place.t
@@ -25,7 +26,7 @@ type action =
   | Call_modifying_function of Place.t
   | Assign of Place.t
   | Bind of Mir.source_local list
-  | Yield_point of { views : view list; parts : Place.t list; forwarded : view list }
+  | Yield_point of { views : view list; escaping : escaping_root option }
   | Bind_views of { locals : Mir.source_local list; views : view list }
   | Store of { place : Place.t; views : view list; replaces_root : bool }
   | Return_view of view list

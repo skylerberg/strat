@@ -392,40 +392,18 @@ let check_body context (actions : Actions.t) moves =
                          view_type;
                        })
               | None, false, None -> ())
-      | Yield_point { views; parts; forwarded } -> (
-          let forwarded = resolve here.views forwarded in
+      | Yield_point { views; escaping } -> (
           let is_dangling =
-            report_dangling_view context at ~views:(resolve here.views views @ forwarded) ~act:Lends
+            report_dangling_view context at ~views:(resolve here.views views) ~act:Lends
           in
-          let owned =
-            List.find_opt
-              (fun (part : Place.t) ->
-                part.steps <> [] && Context.classify_binding_mode context part.root = Own)
-              parts
-          in
-          let receiver =
-            match List.rev context.parameters with first :: _ -> Some first | [] -> None
-          in
-          let other_parameter =
-            List.find_map
-              (fun (part : Place.t) ->
-                match part.root with
-                | Local local
-                  when (local = Self || List.mem local context.parameters)
-                       && Some local <> receiver
-                       && Context.classify_binding_mode context part.root <> Own ->
-                    Some part.root
-                | _ -> None)
-              (parts @ List.map Actions.extract_viewed_place forwarded)
-          in
-          match (owned, other_parameter) with
-          | Some part, _ when not is_dangling ->
-              Context.report context
-                (Lent_owned_part { at; part = Context.find_root context part.root })
-          | None, Some root when not is_dangling ->
+          match escaping with
+          | _ when is_dangling -> ()
+          | Some (Owned_by_method root) ->
+              Context.report context (Lent_owned_part { at; part = Context.find_root context root })
+          | Some (Other_parameter root) ->
               Context.report context
                 (Lent_other_parameter { at; root = Context.find_root context root })
-          | _ -> ())
+          | None -> ())
       | Bind _ | Bind_views _ | Start_loan _ | End_loans _ -> ());
   let list_effects positions =
     let mutations = ref [] and calls = ref [] and uses = ref [] in
