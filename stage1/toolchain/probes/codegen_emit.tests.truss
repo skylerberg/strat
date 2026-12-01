@@ -1,0 +1,1472 @@
+use codegen.builtin_records
+use codegen.c_compiler
+use codegen.convention
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.lowering
+use codegen.memory_layout
+use codegen.profile
+use codegen.startup
+use codegen.storage
+use pipeline
+use standard.files
+use standard.math
+use standard.processes
+use standard_library.intrinsic
+use support.language
+use support.testing
+use support.x86_64_level
+
+type IrLocal(lowered_type: lowered.Type, name: Option[String] = None)
+
+type IrBlock(statements: List[lowered.Statement], terminator: lowered.Terminator)
+
+type IrFunction(
+  locals: List[IrLocal],
+  blocks: List[IrBlock],
+  parameters: List[UInt64] = [],
+  result: Option[lowered.Type] = None,
+  environment: List[lowered.EnvironmentField] = [],
+)
+
+type IrDefinition(name: String, main: IrFunction, nested: List[IrFunction] = [])
+
+fn make_builtin_type(builtin: language.BuiltinType) -> ground.Type {
+  ground.make_builtin(builtin)
+}
+
+fn make_code_item(name: String) -> lowered.Item {
+  lowered.Item.Code(item_path: make_test_path(name), instantiation: ground.no_instantiation(), assumed: [])
+}
+
+fn make_value(type_value: ground.Type) -> lowered.Type {
+  lowered.Type.Value(type_value: type_value.copy())
+}
+
+fn make_local(lowered_type: lowered.Type, name: Option[String] = None) -> IrLocal {
+  IrLocal(lowered_type: lowered_type.copy(), name: name.copy())
+}
+
+fn at_local(local: UInt64, projections: List[lowered.Projection] = []) -> lowered.Place {
+  lowered.Place(root: lowered.Root.Local(local: local), projections: projections.copy())
+}
+
+fn copy_local(local: UInt64, projections: List[lowered.Projection] = []) -> lowered.Operand {
+  lowered.Operand.Copy(place: at_local(local, projections: projections))
+}
+
+fn make_integer(integer: memory_layout.IntegerType, value: Int64) -> lowered.Operand {
+  lowered.Operand.Constant(constant: lowered.Constant.Integer(integer: integer, value: math.BigInteger.from(value)))
+}
+
+fn make_int32(value: Int64) -> lowered.Operand {
+  make_integer(memory_layout.IntegerType.Int32, value: value)
+}
+
+fn make_int64(value: Int64) -> lowered.Operand {
+  make_integer(memory_layout.IntegerType.Int64, value: value)
+}
+
+fn write_ir_function(builder: mut emit_c.IrBuilder, function: IrFunction) -> emit_c.Prototype
+  uses Panic
+{
+  for local in function.locals {
+    let _ = mut builder.allocate_local(local.lowered_type.copy(), name: local.name)
+  }
+  for _ in function.blocks {
+    let _ = mut builder.allocate_block()
+  }
+  for index in 0..function.blocks.length() {
+    mut builder.start(index)
+    for statement in function.blocks[index].statements {
+      mut builder.emit(statement.copy())
+    }
+    mut builder.finish(function.blocks[index].terminator.copy())
+  }
+  emit_c.Prototype(parameters: function.parameters.copy(), result: function.result.copy(), returns: true)
+}
+
+fn define_ir_function(layout_env: mut memory_layout.LayoutEnvironment, definition: IrDefinition) -> emit_c.Fragment
+  uses Panic, RunForever
+{
+  var builder = emit_c.IrBuilder.create(make_code_item(definition.name))
+  var cache = Unit
+  for index in 0..definition.nested.length() {
+    let nested = definition.nested[index].copy()
+    mut builder.build_nested(
+      mut cache,
+      mut layout_env,
+      index,
+      environment: nested.environment.copy(),
+      body: fn(nested_builder: mut emit_c.IrBuilder, _: mut Unit, _: mut memory_layout.LayoutEnvironment) {
+        write_ir_function(mut nested_builder, function: nested)
+      },
+    )
+  }
+  let prototype = write_ir_function(mut builder, function: definition.main)
+  mut builder.build(mut layout_env, own prototype)
+}
+
+fn make_entry(locals: List[IrLocal], blocks: List[IrBlock], nested: List[IrFunction] = []) -> IrDefinition {
+  var all_locals = locals.copy()
+  let count = all_locals.length()
+  mut all_locals.push(make_local(make_value(make_builtin_type(language.BuiltinType.Int32))))
+  mut all_locals.push(make_local(lowered.Type.Raw(scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque))))
+  IrDefinition(
+    name: "entry",
+    main: IrFunction(
+      locals: own all_locals,
+      blocks: blocks.copy(),
+      parameters: [count, count + 1],
+      result: Some(make_value(make_builtin_type(language.BuiltinType.Int32))),
+    ),
+    nested: nested.copy(),
+  )
+}
+
+fn resolve_test_position(site: lowered.Site) -> emit_c.Position {
+  emit_c.Position(file: "test.truss", line: 1, column: site.offset + 1)
+}
+
+fn show_scratch_path(file_path: files.Path) -> String
+  uses Panic
+{
+  match file_path.text() {
+    Some(text) => text.copy()
+    None => Panic.crash("a path that is not text")
+  }
+}
+
+type ProgramRun(status: processes.ExitStatus, output: String, error_output: String)
+
+type IrPart(definition: IrDefinition, linkage: emit_c.Linkage)
+
+fn render_ir_text(layout_env: mut memory_layout.LayoutEnvironment, parts: List[IrPart], build_profile: profile.Profile) -> String
+  uses Panic, RunForever
+{
+  var fragments: List[emit_c.FragmentWithLinkage] = []
+  for part in parts {
+    mut fragments.push(emit_c.FragmentWithLinkage(fragment: define_ir_function(mut layout_env, definition: part.definition), linkage: part.linkage))
+  }
+  emit_c.render_file(mut layout_env, build_profile, resolve_position: resolve_test_position, fragments: fragments)
+}
+
+fn render_ir_file(parts: List[IrPart], extra: List[ExtraShape] = []) -> String
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let rendered = files.with_temporary_directory(fn(directory) {
+    let setup = match pipeline.prepare_backend_setup(directory, x86_64_level.default) {
+      Ok(prepared) => own prepared
+      Err(message) => Panic.crash(message)
+    }
+    var layout_env = memory_layout.LayoutEnvironment.create(
+      setup.compiler.system,
+      compute_shape: fn(type_value) { compute_test_shape(extra, type_value) },
+    )
+    render_ir_text(mut layout_env, parts: parts, build_profile: profile.Profile.Development)
+  })
+  match own rendered {
+    Ok(text) => own text
+    Err(error) => Panic.crash("no temporary directory: ${error}")
+  }
+}
+
+fn expect_c_contains(c_file: String, expected: String)
+  uses Panic
+{
+  if !c_file.contains(expected) {
+    Panic.crash("no ${expected} in:\n${c_file}")
+  }
+}
+
+fn make_int32_type() -> ground.Type {
+  make_builtin_type(language.BuiltinType.Int32)
+}
+
+fn make_build(type_value: ground.Type, variant: Option[String], fields: List[lowered.FieldOperand]) -> lowered.Rvalue {
+  lowered.Rvalue.Build(type_value: type_value.copy(), variant: variant.copy(), fields: fields.copy())
+}
+
+fn make_field_operand(name: String, operand: lowered.Operand) -> lowered.FieldOperand {
+  lowered.FieldOperand(name: name.copy(), operand: operand.copy())
+}
+
+fn assign(place: lowered.Place, rvalue: lowered.Rvalue) -> lowered.Statement {
+  lowered.Statement.Assign(place: place.copy(), rvalue: rvalue.copy())
+}
+
+fn make_return(operand: lowered.Operand) -> lowered.Terminator {
+  lowered.Terminator.Return(value: Some(operand.copy()))
+}
+
+fn make_call(name: String, arguments: List[lowered.Operand], place: Option[lowered.Place], parameters: List[lowered.Type] = [], call_result: Option[lowered.Type] = Some(make_value(make_int32_type()))) -> lowered.Statement {
+  lowered.Statement.Call(
+    target: lowered.Target.Direct(
+      function_ref: lowered.FunctionRef.Item(item: make_code_item(name)),
+      signature: lowered.Signature(parameters: parameters.copy(), result: call_result.copy(), returns: true),
+    ),
+    arguments: arguments.copy(),
+    result: match place {
+      Some(written) => lowered.Destination.Returned(place: written.copy())
+      None => lowered.Destination.Discarded
+    },
+  )
+}
+
+fn run_ir_program(
+  definitions: List[IrDefinition],
+  extra: List[ExtraShape] = [],
+  build_profile: profile.Profile = profile.Profile.Development,
+  input: Option[String] = None,
+) -> ProgramRun
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  run_program_fragments(
+    fn(layout_env: mut memory_layout.LayoutEnvironment) {
+      var fragments: List[emit_c.Fragment] = []
+      for definition in definitions {
+        mut fragments.push(define_ir_function(mut layout_env, definition: definition))
+      }
+      fragments
+    },
+    extra: extra,
+    build_profile: build_profile,
+    input: input,
+  )
+}
+
+fn run_built_entry(
+  build: (fn(mut emit_c.IrBuilder, mut memory_layout.LayoutEnvironment) -> UInt64 uses Panic, RunForever),
+  extra: List[ExtraShape] = [],
+) -> ProgramRun
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  run_program_fragments(
+    fn(layout_env: mut memory_layout.LayoutEnvironment) {
+      var builder = emit_c.IrBuilder.create(make_code_item("entry"))
+      let count = mut builder.allocate_local(make_value(make_int32_type()))
+      let arguments = mut builder.allocate_local(lowered.Type.Raw(scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque)))
+      let first = mut builder.allocate_block()
+      mut builder.start(first)
+      let result_local = build(mut builder, mut layout_env)
+      mut builder.finish(lowered.Terminator.Return(value: Some(lowered.Operand.Copy(place: lowered.make_local_place(result_local)))))
+      [mut builder.build(mut layout_env, emit_c.Prototype(parameters: [count, arguments], result: Some(make_value(make_int32_type())), returns: true))]
+    },
+    extra: extra,
+  )
+}
+
+fn run_program_fragments(
+  make_fragments: (fn(mut memory_layout.LayoutEnvironment) -> List[emit_c.Fragment] uses Panic, RunForever),
+  extra: List[ExtraShape] = [],
+  build_profile: profile.Profile = profile.Profile.Development,
+  input: Option[String] = None,
+) -> ProgramRun
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let ran = files.with_temporary_directory(fn(directory) {
+    let setup = match pipeline.prepare_backend_setup(directory, x86_64_level.default) {
+      Ok(prepared) => own prepared
+      Err(message) => Panic.crash(message)
+    }
+    var layout_env = memory_layout.LayoutEnvironment.create(
+      setup.compiler.system,
+      compute_shape: fn(type_value) { compute_test_shape(extra, type_value) },
+    )
+    var fragments: List[emit_c.FragmentWithLinkage] = []
+    var sites: List[lowered.Site] = []
+    for fragment in make_fragments(mut layout_env) {
+      mut sites.append(fragment.sites().copy())
+      mut fragments.push(emit_c.FragmentWithLinkage(fragment: fragment.copy(), linkage: emit_c.Linkage.External))
+    }
+    let program_text = emit_c.render_file(mut layout_env, build_profile, resolve_position: resolve_test_position, fragments: fragments)
+    let sources = [
+      c_compiler.Source(name: "runtime", text: startup.render_runtime(tests: false)),
+      c_compiler.Source(name: "program", text: program_text.copy()),
+      c_compiler.Source(name: "main", text: startup.render_program_start(emit_c.make_symbol(make_code_item("entry")), initializers: [])),
+      c_compiler.Source(name: "sites", text: emit_c.render_sites_file(sites, resolve_position: resolve_test_position)),
+    ]
+    var objects: List[files.Path] = []
+    for source in sources {
+      let object_path = directory.join("${source.name}.o")
+      if c_compiler.compile_source(setup.compiler, profile.Profile.Development, source: source, object_path: object_path.copy()) is Err(message) {
+        Panic.crash("${source.name} does not compile: ${message}\n${program_text}")
+      }
+      mut objects.push(own object_path)
+    }
+    let program = directory.join("program")
+    if c_compiler.link_objects(setup.compiler, profile.Profile.Development, objects: objects, output: program) is Err(message) {
+      Panic.crash("the program does not link: ${message}")
+    }
+    var command = match input {
+      Some(input_text) => {
+        let input_path = directory.join("input")
+        if FileWrite.write_text(input_path, input_text) is Err(error) {
+          Panic.crash("cannot write the input: ${error}")
+        }
+        processes.Command.new("/bin/sh").arguments(["-c", "exec \"$0\" < \"$1\"", show_scratch_path(program), show_scratch_path(input_path)])
+      }
+      None => processes.Command.new(show_scratch_path(program))
+    }
+    match Processes.run((own command).output(processes.Redirect.Capture).error_output(processes.Redirect.Capture)) {
+      Ok(output) => ProgramRun(status: output.status, output: String.from_utf8_lossy(output.output), error_output: String.from_utf8_lossy(output.error_output))
+      Err(error) => Panic.crash("the program did not run: ${error}")
+    }
+  })
+  match own ran {
+    Ok(run) => own run
+    Err(error) => Panic.crash("no temporary directory: ${error}")
+  }
+}
+
+fn expect_ir_status(definitions: List[IrDefinition], expected: UInt8, extra: List[ExtraShape] = [])
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let run = run_ir_program(definitions, extra: extra)
+  if run.status != processes.ExitStatus.Exited(code: expected) {
+    let shown = match run.status {
+      Exited(code) => "status ${code}"
+      Signaled(..) => "a signal".copy()
+    }
+    Panic.crash("expected status ${expected}, got ${shown} (${run.error_output})")
+  }
+}
+
+test "a function that returns a constant runs and exits with it" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_ir_status([make_entry([], blocks: [IrBlock(statements: [], terminator: lowered.Terminator.Return(value: Some(make_int32(7))))])], expected: 7)
+}
+
+test "a counted loop over blocks sums its range" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let int32 = make_builtin_type(language.BuiltinType.Int32)
+  expect_ir_status(
+    [
+      make_entry(
+        [make_local(make_value(int32), name: Some("total")), make_local(make_value(int32), name: Some("i"))],
+        blocks: [
+          IrBlock(
+            statements: [
+              lowered.Statement.Assign(place: at_local(0), rvalue: lowered.Rvalue.Use(operand: make_int32(0))),
+              lowered.Statement.Assign(place: at_local(1), rvalue: lowered.Rvalue.Use(operand: make_int32(1))),
+            ],
+            terminator: lowered.Terminator.Goto(target: 1),
+          ),
+          IrBlock(
+            statements: [],
+            terminator: lowered.Terminator.Branch(
+              condition: lowered.Test(comparison: lowered.Comparison.LessEqual, left: copy_local(1), right: make_int32(10)),
+              yes: 2,
+              no: 3,
+            ),
+          ),
+          IrBlock(
+            statements: [
+              lowered.Statement.Assign(place: at_local(0), rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: copy_local(0), right: copy_local(1))),
+              lowered.Statement.Assign(place: at_local(1), rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: copy_local(1), right: make_int32(1))),
+            ],
+            terminator: lowered.Terminator.Goto(target: 1),
+          ),
+          IrBlock(statements: [], terminator: lowered.Terminator.Return(value: Some(copy_local(0)))),
+        ],
+      ),
+    ],
+    expected: 55,
+  )
+}
+
+fn make_point_shape() -> ExtraShape {
+  ExtraShape(
+    name: "Point",
+    shape: memory_layout.Shape.Record(fields: [make_field("x", make_int32_type()), make_field("y", make_int32_type())]),
+  )
+}
+
+test "a record is built and its fields read" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let point = make_ground_named("Point")
+  expect_ir_status(
+    [
+      make_entry(
+        [make_local(make_value(point)), make_local(make_value(make_int32_type()))],
+        blocks: [
+          IrBlock(
+            statements: [
+              assign(at_local(0), rvalue: make_build(point, variant: None, fields: [make_field_operand("x", operand: make_int32(2)), make_field_operand("y", operand: make_int32(3))])),
+              assign(
+                at_local(1),
+                rvalue: lowered.Rvalue.Binary(
+                  operator: lowered.Binary.Add,
+                  left: copy_local(0, projections: [lowered.Projection.Field(name: "x")]),
+                  right: copy_local(0, projections: [lowered.Projection.Field(name: "y")]),
+                ),
+              ),
+            ],
+            terminator: make_return(copy_local(1)),
+          ),
+        ],
+      ),
+    ],
+    expected: 5,
+    extra: [make_point_shape()],
+  )
+}
+
+test "a tagged sum is built and switched on, and its variant's fields read" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let shape = make_ground_named("Shape")
+  let shape_shape = ExtraShape(
+    name: "Shape",
+    shape: memory_layout.Shape.Sum(variants: [
+      make_variant("Circle", fields: [make_field("radius", make_int32_type())]),
+      make_variant("Square", fields: [make_field("side", make_int32_type()), make_field("corner", make_int32_type())]),
+      make_variant("Empty", fields: []),
+    ]),
+  )
+  expect_ir_status(
+    [
+      make_entry(
+        [make_local(make_value(shape))],
+        blocks: [
+          IrBlock(
+            statements: [assign(at_local(0), rvalue: make_build(shape, variant: Some("Square"), fields: [make_field_operand("side", operand: make_int32(9)), make_field_operand("corner", operand: make_int32(1))]))],
+            terminator: lowered.Terminator.SwitchVariant(
+              place: at_local(0),
+              cases: [lowered.VariantCase(variant: "Circle", target: 1), lowered.VariantCase(variant: "Square", target: 2)],
+              default_target: Some(3),
+            ),
+          ),
+          IrBlock(statements: [], terminator: make_return(make_int32(1))),
+          IrBlock(statements: [], terminator: make_return(copy_local(0, projections: [lowered.Projection.VariantField(variant: "Square", field: "side")]))),
+          IrBlock(statements: [], terminator: make_return(make_int32(3))),
+        ],
+      ),
+    ],
+    expected: 9,
+    extra: [own shape_shape],
+  )
+}
+
+fn make_returning_bool(locals: List[IrLocal], statements: List[lowered.Statement]) -> IrDefinition {
+  var all_locals = locals.copy()
+  mut all_locals.push(make_local(make_value(make_int32_type())))
+  var all_statements = statements.copy()
+  mut all_statements.push(assign(at_local(locals.length()), rvalue: lowered.Rvalue.Convert(operand: copy_local(locals.length() - 1), scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.Int32))))
+  make_entry(all_locals, blocks: [IrBlock(statements: own all_statements, terminator: make_return(copy_local(locals.length())))])
+}
+
+test "a niche-encoded None is told apart from Some" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let maybe = make_ground_option(make_builtin_type(language.BuiltinType.Bool))
+  expect_ir_status(
+    [
+      make_returning_bool(
+        [make_local(make_value(maybe)), make_local(lowered.Type.Raw(scalar: memory_layout.Scalar.Bool))],
+        statements: [
+          assign(at_local(0), rvalue: make_build(maybe, variant: Some("None"), fields: [])),
+          assign(at_local(1), rvalue: lowered.Rvalue.IsVariant(place: at_local(0), variant: "None")),
+        ],
+      ),
+    ],
+    expected: 1,
+  )
+}
+
+test "a niche-encoded Some is not None" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let maybe = make_ground_option(make_builtin_type(language.BuiltinType.Bool))
+  expect_ir_status(
+    [
+      make_returning_bool(
+        [make_local(make_value(maybe)), make_local(lowered.Type.Raw(scalar: memory_layout.Scalar.Bool))],
+        statements: [
+          assign(at_local(0), rvalue: make_build(maybe, variant: Some("Some"), fields: [make_field_operand("value", operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: false)))])),
+          assign(at_local(1), rvalue: lowered.Rvalue.IsVariant(place: at_local(0), variant: "None")),
+        ],
+      ),
+    ],
+    expected: 0,
+  )
+}
+
+test "an indirect variant is built in its block and read through it" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let tree = make_ground_named("Tree")
+  let tree_shape = ExtraShape(
+    name: "Tree",
+    shape: memory_layout.Shape.Sum(variants: [
+      make_variant("Leaf", fields: []),
+      make_variant("Node", fields: [make_field("left", tree), make_field("value", make_int32_type()), make_field("right", tree)], is_indirect: true),
+    ]),
+  )
+  let leaf = make_build(tree, variant: Some("Leaf"), fields: [])
+  expect_ir_status(
+    [
+      make_entry(
+        [make_local(make_value(tree)), make_local(make_value(tree)), make_local(make_value(tree))],
+        blocks: [
+          IrBlock(
+            statements: [
+              assign(at_local(0), rvalue: leaf),
+              assign(at_local(1), rvalue: leaf),
+              assign(
+                at_local(2),
+                rvalue: make_build(tree, variant: Some("Node"), fields: [
+                  make_field_operand("left", operand: lowered.Operand.Move(place: at_local(0))),
+                  make_field_operand("value", operand: make_int32(42)),
+                  make_field_operand("right", operand: lowered.Operand.Move(place: at_local(1))),
+                ]),
+              ),
+            ],
+            terminator: lowered.Terminator.SwitchVariant(place: at_local(2), cases: [lowered.VariantCase(variant: "Node", target: 1)], default_target: Some(2)),
+          ),
+          IrBlock(statements: [], terminator: make_return(copy_local(2, projections: [lowered.Projection.VariantField(variant: "Node", field: "value")]))),
+          IrBlock(statements: [], terminator: make_return(make_int32(0))),
+        ],
+      ),
+    ],
+    expected: 42,
+    extra: [own tree_shape],
+  )
+}
+
+fn make_writable_int32_pointer() -> lowered.Type {
+  lowered.Type.Pointer(target: make_value(make_int32_type()), is_writable: true)
+}
+
+fn make_bump() -> IrDefinition {
+  IrDefinition(
+    name: "bump",
+    main: IrFunction(
+      locals: [make_local(make_writable_int32_pointer(), name: Some("count"))],
+      blocks: [
+        IrBlock(
+          statements: [
+            assign(
+              at_local(0, projections: [lowered.Projection.Deref]),
+              rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: copy_local(0, projections: [lowered.Projection.Deref]), right: make_int32(1)),
+            ),
+          ],
+          terminator: lowered.Terminator.Return(value: None),
+        ),
+      ],
+      parameters: [0],
+    ),
+  )
+}
+
+test "a mut parameter is a pointer the callee writes through" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_ir_status(
+    [
+      make_bump(),
+      make_entry(
+        [make_local(make_value(make_int32_type()))],
+        blocks: [
+          IrBlock(
+            statements: [
+              assign(at_local(0), rvalue: lowered.Rvalue.Use(operand: make_int32(3))),
+              make_call("bump", arguments: [lowered.Operand.Address(place: at_local(0), is_writable: true)], place: None, parameters: [make_writable_int32_pointer()], call_result: None),
+            ],
+            terminator: make_return(copy_local(0)),
+          ),
+        ],
+      ),
+    ],
+    expected: 4,
+  )
+}
+
+test "a mut parameter is a restrict pointer in C" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let c_file = render_ir_file([IrPart(definition: make_bump(), linkage: emit_c.Linkage.External)])
+  expect_c_contains(c_file, expected: "void truss_test__bump(int32_t *restrict l0_count)")
+}
+
+test "a lambda reads a local of its caller through its environment" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let int32 = make_int32_type()
+  let callback = ground.FunctionType(parameters: [ground.FunctionParameter(mode: language.Mode.Read, value: int32.copy())], result: int32.copy(), used_capabilities: [])
+  let lambda = IrFunction(
+    locals: [
+      make_local(lowered.Type.Raw(scalar: memory_layout.Scalar.NullablePointer(pointee: memory_layout.Pointee.Opaque)), name: Some("environment")),
+      make_local(make_value(int32), name: Some("argument")),
+      make_local(lowered.Type.Pointer(target: lowered.Type.Environment(nested_index: 0), is_writable: false)),
+      make_local(make_value(int32)),
+      make_local(convention.capabilities(), name: Some("capabilities")),
+    ],
+    blocks: [
+      IrBlock(
+        statements: [
+          assign(at_local(2), rvalue: lowered.Rvalue.Use(operand: copy_local(0))),
+          assign(
+            at_local(3),
+            rvalue: lowered.Rvalue.Binary(
+              operator: lowered.Binary.Add,
+              left: copy_local(1),
+              right: copy_local(2, projections: [lowered.Projection.Deref, lowered.Projection.Field(name: "offset"), lowered.Projection.Deref]),
+            ),
+          ),
+        ],
+        terminator: make_return(copy_local(3)),
+      ),
+    ],
+    parameters: [0, 1, 4],
+    result: Some(make_value(int32)),
+    environment: [lowered.EnvironmentField(name: "offset", field_type: lowered.Type.Pointer(target: make_value(int32), is_writable: false))],
+  )
+  let signature = lowered.Signature(
+    parameters: [
+      lowered.Type.Raw(scalar: memory_layout.Scalar.NullablePointer(pointee: memory_layout.Pointee.Opaque)),
+      make_value(int32),
+      convention.capabilities(),
+    ],
+    result: Some(make_value(int32)),
+    returns: true,
+  )
+  expect_ir_status(
+    [
+      make_entry(
+        [
+          make_local(make_value(int32), name: Some("offset")),
+          make_local(lowered.Type.Environment(nested_index: 0)),
+          make_local(make_value(ground.Type.Function(function_type: own callback))),
+          make_local(make_value(int32)),
+        ],
+        blocks: [
+          IrBlock(
+            statements: [
+              assign(at_local(0), rvalue: lowered.Rvalue.Use(operand: make_int32(5))),
+              assign(at_local(1, projections: [lowered.Projection.Field(name: "offset")]), rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Address(place: at_local(0), is_writable: false))),
+              assign(
+                at_local(2),
+                rvalue: lowered.Rvalue.FunctionValue(code: lowered.FunctionRef.Nested(nested_index: 0), environment: Some(lowered.Operand.Address(place: at_local(1), is_writable: false))),
+              ),
+              lowered.Statement.Call(
+                target: lowered.Target.Indirect(
+                  code: lowered.Operand.Copy(place: builtin_records.project_function_code(at_local(2))),
+                  environment: lowered.Operand.Copy(place: builtin_records.project_function_environment(at_local(2))),
+                  signature: own signature,
+                ),
+                arguments: [make_int32(1), lowered.Operand.Constant(constant: lowered.Constant.Null)],
+                result: lowered.Destination.Returned(place: at_local(3)),
+              ),
+            ],
+            terminator: make_return(copy_local(3)),
+          ),
+        ],
+        nested: [own lambda],
+      ),
+    ],
+    expected: 6,
+  )
+}
+
+test "an overflowing add reports the overflow" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_ir_status(
+    [
+      make_returning_bool(
+        [make_local(make_value(make_int32_type())), make_local(lowered.Type.Raw(scalar: memory_layout.Scalar.Bool))],
+        statements: [
+          lowered.Statement.Call(
+            target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.AddOverflow),
+            arguments: [make_int32(2147483647), make_int32(1), lowered.Operand.Address(place: at_local(0), is_writable: true)],
+            result: lowered.Destination.Returned(place: at_local(1)),
+          ),
+        ],
+      ),
+    ],
+    expected: 1,
+  )
+}
+
+fn make_bytes(text: String) -> lowered.Operand {
+  lowered.Operand.Constant(constant: lowered.Constant.Bytes(bytes: text.copy()))
+}
+
+fn make_uint64(value: UInt64) -> lowered.Operand {
+  lowered.Operand.Constant(constant: lowered.Constant.Integer(integer: memory_layout.IntegerType.UInt64, value: math.BigInteger.from(value)))
+}
+
+fn make_entry_site(offset: UInt64) -> lowered.Site {
+  lowered.Site(definition: make_test_path("entry"), offset: offset)
+}
+
+fn expect_run(run: ProgramRun, status: UInt8, error_output: String)
+  uses Panic
+{
+  if run.status != processes.ExitStatus.Exited(code: status) {
+    Panic.crash("expected status ${status}: ${run.error_output}")
+  }
+  testing.expect_strings("errors", expected: [error_output.copy()], actual: [run.error_output.copy()])
+}
+
+test "a panic writes its message and position and exits with 101" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let run = run_ir_program([
+    make_entry(
+      [],
+      blocks: [
+        IrBlock(
+          statements: [],
+          terminator: lowered.Terminator.Fail(
+            failure: lowered.Failure.Panic,
+            message: make_bytes("boom"),
+            length: make_uint64(4),
+            site: make_entry_site(4),
+            reported: None,
+            trace: None,
+          ),
+        ),
+      ],
+    ),
+  ])
+  expect_run(run, status: 101, error_output: "panic: boom\n  at test.truss:1:5\n")
+}
+
+test "a failing obligation check stops a development program and does nothing in a release program" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let message = "index out of bounds"
+  let definition = make_entry(
+    [make_local(make_value(make_int32_type()))],
+    blocks: [
+      IrBlock(
+        statements: [
+          assign(at_local(0), rvalue: lowered.Rvalue.Use(operand: make_int32(3))),
+          lowered.Statement.FailObligationWhen(
+            condition: lowered.Test(comparison: lowered.Comparison.Equal, left: copy_local(0), right: make_int32(3)),
+            message: make_bytes(message),
+            length: make_uint64(message.length()),
+            site: make_entry_site(4),
+            reported: None,
+            trace: None,
+          ),
+        ],
+        terminator: make_return(make_int32(7)),
+      ),
+    ],
+  )
+  expect_run(run_ir_program([definition.copy()]), status: 101, error_output: "panic: index out of bounds\n  at test.truss:1:5\n")
+  expect_run(run_ir_program([definition.copy()], build_profile: profile.Profile.Release), status: 7, error_output: "")
+}
+
+test "a copy of a callee is a static inline function, declared before its caller" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let int32 = make_int32_type()
+  let callee = IrDefinition(
+    name: "callee",
+    main: IrFunction(
+      locals: [make_local(make_value(int32))],
+      blocks: [IrBlock(statements: [], terminator: make_return(copy_local(0)))],
+      parameters: [0],
+      result: Some(make_value(int32)),
+    ),
+  )
+  let caller = make_entry(
+    [make_local(make_value(int32))],
+    blocks: [
+      IrBlock(
+        statements: [make_call("callee", arguments: [make_int32(7)], place: Some(at_local(0)), parameters: [make_value(int32)])],
+        terminator: make_return(copy_local(0)),
+      ),
+    ],
+  )
+  let c_file = render_ir_file([IrPart(definition: own caller, linkage: emit_c.Linkage.External), IrPart(definition: own callee, linkage: emit_c.Linkage.Internal)])
+  expect_c_contains(c_file, expected: "static inline int32_t truss_test__callee(int32_t l0) {")
+  if c_file.contains("\nint32_t truss_test__callee(int32_t);") {
+    Panic.crash("the callee is also declared as another file's:\n${c_file}")
+  }
+}
+
+test "the C checks each type's size and alignment against its layout" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let pair = make_ground_named("Pair")
+  let pair_shape = ExtraShape(
+    name: "Pair",
+    shape: memory_layout.Shape.Record(fields: [make_field("first", make_int32_type()), make_field("second", make_builtin_type(language.BuiltinType.Int64))]),
+  )
+  let holder = IrDefinition(
+    name: "holder",
+    main: IrFunction(
+      locals: [make_local(make_value(pair))],
+      blocks: [
+        IrBlock(
+          statements: [assign(at_local(0), rvalue: make_build(pair, variant: None, fields: [make_field_operand("first", operand: make_int32(1)), make_field_operand("second", operand: make_int64(2))]))],
+          terminator: lowered.Terminator.Return(value: None),
+        ),
+      ],
+    ),
+  )
+  let c_file = render_ir_file([IrPart(definition: own holder, linkage: emit_c.Linkage.External)], extra: [own pair_shape])
+  expect_c_contains(c_file, expected: "_Static_assert(sizeof(truss__Type_test__Pair) == 16 && _Alignof(truss__Type_test__Pair) == 8, \"layout\");")
+}
+
+test "emitting the same program twice gives the same C" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let parts = [IrPart(definition: make_bump(), linkage: emit_c.Linkage.External)]
+  testing.expect_strings("C", expected: [render_ir_file(parts)], actual: [render_ir_file(parts)])
+}
+
+fn make_uint8_type() -> ground.Type {
+  make_builtin_type(language.BuiltinType.UInt8)
+}
+
+fn make_uint64_type() -> ground.Type {
+  make_builtin_type(language.BuiltinType.UInt64)
+}
+
+fn operate(
+  builder: mut emit_c.IrBuilder,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  operation: intrinsic.Operation,
+  arguments: List[lowering.IntrinsicArgument],
+  destination: Option[lowered.Place] = None,
+  type_arguments: List[ground.Type] = [make_int32_type()],
+  value_arguments: List[math.BigInteger] = [],
+) -> Option[lowered.Place]
+  uses Panic, RunForever
+{
+  lowering.lower_intrinsic(
+    mut layout_env,
+    mut builder,
+    lowering.IntrinsicTypes(uint64: make_uint64_type(), string: make_ground_named("String")),
+    operation,
+    type_arguments: type_arguments,
+    value_arguments: value_arguments,
+    arguments: arguments,
+    destination: destination,
+    site: make_entry_site(0),
+  )
+}
+
+fn place_argument(local: UInt64) -> lowering.IntrinsicArgument {
+  lowering.IntrinsicArgument.Place(place: lowered.make_local_place(local))
+}
+
+fn value_argument(operand: lowered.Operand) -> lowering.IntrinsicArgument {
+  lowering.IntrinsicArgument.Value(operand: operand.copy())
+}
+
+fn index_argument(index: UInt64) -> lowering.IntrinsicArgument {
+  lowering.IntrinsicArgument.Value(operand: lowered.make_uint64_constant(index))
+}
+
+fn buffer_operation(buffer: intrinsic.Buffer) -> intrinsic.Operation {
+  intrinsic.Operation.Buffer(buffer: buffer)
+}
+
+fn add_into(builder: mut emit_c.IrBuilder, sum: UInt64, term: lowered.Operand)
+  uses Panic
+{
+  mut builder.emit(assign(lowered.make_local_place(sum), rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: lowered.Operand.Copy(place: lowered.make_local_place(sum)), right: term.copy())))
+}
+
+fn multiply_into(builder: mut emit_c.IrBuilder, target: UInt64, factor: Int64)
+  uses Panic
+{
+  mut builder.emit(assign(lowered.make_local_place(target), rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Multiply, left: lowered.Operand.Copy(place: lowered.make_local_place(target)), right: make_int32(factor))))
+}
+
+fn convert_into_int32(builder: mut emit_c.IrBuilder, target: UInt64, source: lowered.Place)
+  uses Panic
+{
+  mut builder.emit(assign(lowered.make_local_place(target), rvalue: lowered.Rvalue.Convert(operand: lowered.Operand.Copy(place: source.copy()), scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.Int32))))
+}
+
+fn expect_program_status(run: ProgramRun, expected: UInt8)
+  uses Panic
+{
+  if run.status != processes.ExitStatus.Exited(code: expected) {
+    Panic.crash("expected status ${expected}: ${run.error_output}")
+  }
+}
+
+type WeightedIndex(index: UInt64, weight: Int64)
+
+test "storage with room is pushed onto, and inserts, removes, swaps, and pops in place" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let run = run_built_entry(fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment) {
+    let stored = mut builder.allocate_local(make_value(storage.make_storage_type(make_int32_type())), name: Some("storage"))
+    let popped = mut builder.allocate_local(make_value(make_int32_type()))
+    let sum = mut builder.allocate_local(make_value(make_int32_type()))
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageEmpty), arguments: [], destination: Some(lowered.make_local_place(stored)))
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageSetCapacity), arguments: [place_argument(stored), index_argument(2)])
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageSetCapacity), arguments: [place_argument(stored), index_argument(8)])
+    for count in [1, 2, 3, 4, 5] {
+      let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StoragePush), arguments: [place_argument(stored), value_argument(make_int32(count))])
+    }
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageInsert), arguments: [place_argument(stored), index_argument(0), value_argument(make_int32(0))])
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageRemove), arguments: [place_argument(stored), index_argument(2)], destination: Some(lowered.make_local_place(popped)))
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageSwap), arguments: [place_argument(stored), index_argument(0), index_argument(4)])
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StoragePop), arguments: [place_argument(stored)], destination: Some(lowered.make_local_place(popped)))
+    mut builder.emit(assign(lowered.make_local_place(sum), rvalue: lowered.Rvalue.Use(operand: make_int32(0))))
+    for weighted in [WeightedIndex(index: 0, weight: 1), WeightedIndex(index: 1, weight: 3), WeightedIndex(index: 2, weight: 5), WeightedIndex(index: 3, weight: 7)] {
+      let element = match operate(mut builder, mut layout_env, intrinsic.Operation.Lend(lend: intrinsic.Lend.StorageAt), arguments: [place_argument(stored), index_argument(weighted.index)]) {
+        Some(lent) => own lent
+        None => Panic.crash("storage_at lent nothing")
+      }
+      let term = mut builder.allocate_local(make_value(make_int32_type()))
+      mut builder.emit(assign(lowered.make_local_place(term), rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Multiply, left: lowered.Operand.Copy(place: own element), right: make_int32(weighted.weight))))
+      add_into(mut builder, sum: sum, term: lowered.Operand.Copy(place: lowered.make_local_place(term)))
+    }
+    let length = mut builder.allocate_local(make_value(make_uint64_type()))
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageLength), arguments: [place_argument(stored)], destination: Some(lowered.make_local_place(length)))
+    let length32 = mut builder.allocate_local(make_value(make_int32_type()))
+    convert_into_int32(mut builder, target: length32, source: lowered.make_local_place(length))
+    multiply_into(mut builder, target: length32, factor: 30)
+    add_into(mut builder, sum: sum, term: lowered.Operand.Copy(place: lowered.make_local_place(length32)))
+    add_into(mut builder, sum: sum, term: lowered.Operand.Copy(place: lowered.make_local_place(popped)))
+    sum
+  })
+  expect_program_status(run, expected: 171)
+}
+
+fn make_int32_array_type(count: UInt64) -> ground.Type {
+  ground.make_builtin(language.BuiltinType.Array, arguments: [ground.Argument.Type(value: make_int32_type()), ground.Argument.Value(value: math.BigInteger.from(count))])
+}
+
+test "an array's elements are moved into new storage, in order" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let run = run_built_entry(fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment) {
+    let array = mut builder.allocate_local(make_value(make_int32_array_type(3)), name: Some("array"))
+    var element_value: Int64 = 4
+    for index in 0..3 {
+      mut builder.emit(assign(
+        lowered.project(lowered.make_local_place(array), projection: lowered.Projection.Index(operand: lowered.make_uint64_constant(index))),
+        rvalue: lowered.Rvalue.Use(operand: make_int32(element_value)),
+      ))
+      element_value += 1
+    }
+    let stored = mut builder.allocate_local(make_value(storage.make_storage_type(make_int32_type())), name: Some("storage"))
+    let _ = operate(
+      mut builder,
+      mut layout_env,
+      buffer_operation(intrinsic.Buffer.StorageFromArray),
+      arguments: [value_argument(lowered.Operand.Copy(place: lowered.make_local_place(array)))],
+      destination: Some(lowered.make_local_place(stored)),
+      value_arguments: [math.BigInteger.from(3)],
+    )
+    let last = mut builder.allocate_local(make_value(make_int32_type()))
+    let middle = mut builder.allocate_local(make_value(make_int32_type()))
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StoragePop), arguments: [place_argument(stored)], destination: Some(lowered.make_local_place(last)))
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StoragePop), arguments: [place_argument(stored)], destination: Some(lowered.make_local_place(middle)))
+    let length = mut builder.allocate_local(make_value(make_uint64_type()))
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageLength), arguments: [place_argument(stored)], destination: Some(lowered.make_local_place(length)))
+    let status = mut builder.allocate_local(make_value(make_int32_type()))
+    convert_into_int32(mut builder, target: status, source: lowered.make_local_place(length))
+    multiply_into(mut builder, target: status, factor: 100)
+    multiply_into(mut builder, target: last, factor: 10)
+    add_into(mut builder, sum: status, term: lowered.Operand.Copy(place: lowered.make_local_place(last)))
+    add_into(mut builder, sum: status, term: lowered.Operand.Copy(place: lowered.make_local_place(middle)))
+    status
+  })
+  expect_program_status(run, expected: 165)
+}
+
+fn run_array_from_storage(pushed: List[Int64]) -> ProgramRun
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  run_built_entry(fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment) {
+    let stored = mut builder.allocate_local(make_value(storage.make_storage_type(make_int32_type())))
+    let three = [math.BigInteger.from(3)]
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageWithCapacity), arguments: [index_argument(3)], destination: Some(lowered.make_local_place(stored)), value_arguments: three)
+    for count in pushed {
+      let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StoragePush), arguments: [place_argument(stored), value_argument(make_int32(count))], value_arguments: three)
+    }
+    let array = mut builder.allocate_local(make_value(make_int32_array_type(3)), name: Some("array"))
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.ArrayFromStorage), arguments: [place_argument(stored)], destination: Some(lowered.make_local_place(array)), value_arguments: three)
+    let status = mut builder.allocate_local(make_value(make_int32_type()))
+    mut builder.emit(assign(lowered.make_local_place(status), rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: lowered.project(lowered.make_local_place(array), projection: lowered.Projection.Index(operand: lowered.make_uint64_constant(0)))))))
+    add_into(mut builder, sum: status, term: lowered.Operand.Copy(place: lowered.project(lowered.make_local_place(array), projection: lowered.Projection.Index(operand: lowered.make_uint64_constant(2)))))
+    status
+  })
+}
+
+test "an array made of a storage has its elements, and the storage's buffer is freed" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_program_status(run_array_from_storage([40, 5, 6]), expected: 46)
+  expect_program_status(run_array_from_storage([40, 5]), expected: 101)
+}
+
+fn run_shortened(length: UInt64) -> ProgramRun
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  run_built_entry(fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment) {
+    let stored = mut builder.allocate_local(make_value(storage.make_storage_type(make_uint8_type())))
+    let bytes = [make_uint8_type()]
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageWithCapacity), arguments: [index_argument(8)], destination: Some(lowered.make_local_place(stored)), type_arguments: bytes)
+    for byte in "abcde".bytes() {
+      let _ = operate(
+        mut builder,
+        mut layout_env,
+        buffer_operation(intrinsic.Buffer.StoragePush),
+        arguments: [place_argument(stored), value_argument(make_integer(memory_layout.IntegerType.UInt8, value: Int64.from(byte)))],
+        type_arguments: bytes,
+      )
+    }
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageShorten), arguments: [place_argument(stored), index_argument(length)], type_arguments: bytes)
+    let status = mut builder.allocate_local(make_value(make_int32_type()))
+    mut builder.emit(assign(lowered.make_local_place(status), rvalue: lowered.Rvalue.Use(operand: make_int32(0))))
+    for part in [
+      storage.project_length(lowered.make_local_place(stored)),
+      storage.project_capacity(lowered.make_local_place(stored)),
+      storage.index_element(lowered.make_local_place(stored), index: lowered.make_uint64_constant(length - 1)),
+    ] {
+      let read = mut builder.allocate_local(make_value(make_int32_type()))
+      convert_into_int32(mut builder, target: read, source: part)
+      add_into(mut builder, sum: status, term: lowered.Operand.Copy(place: lowered.make_local_place(read)))
+    }
+    status
+  })
+}
+
+test "a storage is shortened in place and keeps its room" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_program_status(run_shortened(2), expected: 108)
+  expect_program_status(run_shortened(6), expected: 101)
+}
+
+type StorageLocals(stored: UInt64, viewing: UInt64)
+
+fn expect_storage_stop(
+  saying: String,
+  run_operation: (fn(mut emit_c.IrBuilder, mut memory_layout.LayoutEnvironment, StorageLocals) uses Panic, RunForever),
+)
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let run = run_built_entry(fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment) {
+    let bytes = [make_uint8_type()]
+    let storage_type = storage.make_storage_type(make_uint8_type())
+    let stored = mut builder.allocate_local(make_value(storage_type))
+    let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageWithCapacity), arguments: [index_argument(3)], destination: Some(lowered.make_local_place(stored)), type_arguments: bytes)
+    for _ in 0..3 {
+      let _ = operate(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StoragePush), arguments: [place_argument(stored), value_argument(make_integer(memory_layout.IntegerType.UInt8, value: 1))], type_arguments: bytes)
+    }
+    let viewing = mut builder.allocate_local(make_value(storage_type), name: Some("view"))
+    mut builder.emit(assign(lowered.make_local_place(viewing), rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: lowered.make_local_place(stored)))))
+    run_operation(mut builder, mut layout_env, StorageLocals(stored: stored, viewing: viewing))
+    let status = mut builder.allocate_local(make_value(make_int32_type()))
+    mut builder.emit(assign(lowered.make_local_place(status), rvalue: lowered.Rvalue.Use(operand: make_int32(0))))
+    status
+  })
+  if run.status != processes.ExitStatus.Exited(code: 101) || !run.error_output.contains(saying) {
+    Panic.crash("expected a panic saying ${saying}, got ${run.error_output}")
+  }
+}
+
+fn operate_on_bytes(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, operation: intrinsic.Operation, arguments: List[lowering.IntrinsicArgument], destination: Option[lowered.Place] = None)
+  uses Panic, RunForever
+{
+  let _ = operate(mut builder, mut layout_env, operation, arguments: arguments, destination: destination, type_arguments: [make_uint8_type()])
+}
+
+fn make_byte() -> lowering.IntrinsicArgument {
+  value_argument(make_integer(memory_layout.IntegerType.UInt8, value: 1))
+}
+
+test "a checked build stops a storage or view operation whose precondition does not hold" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let index_failure = "index out of bounds"
+  let range_failure = "range out of bounds"
+  expect_storage_stop("an element pushed to a storage that has no room", run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StoragePush), arguments: [place_argument(locals.stored), make_byte()])
+  })
+  expect_storage_stop("an element inserted into a storage that has no room", run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageInsert), arguments: [place_argument(locals.stored), index_argument(1), make_byte()])
+  })
+  expect_storage_stop(index_failure, run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageInsert), arguments: [place_argument(locals.stored), index_argument(9), make_byte()])
+  })
+  expect_storage_stop("a storage lengthened to more than its capacity", run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageLengthen), arguments: [place_argument(locals.stored), index_argument(1)])
+  })
+  expect_storage_stop("a storage's capacity set to less than its length", run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageSetCapacity), arguments: [place_argument(locals.stored), index_argument(2)])
+  })
+  expect_storage_stop(index_failure, run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    let removed = mut builder.allocate_local(make_value(make_uint8_type()))
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageRemove), arguments: [place_argument(locals.stored), index_argument(3)], destination: Some(lowered.make_local_place(removed)))
+  })
+  expect_storage_stop(index_failure, run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageSwap), arguments: [place_argument(locals.stored), index_argument(0), index_argument(3)])
+  })
+  expect_storage_stop(index_failure, run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    operate_on_bytes(mut builder, mut layout_env, intrinsic.Operation.Lend(lend: intrinsic.Lend.StorageAt), arguments: [place_argument(locals.stored), index_argument(3)])
+  })
+  expect_storage_stop(index_failure, run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    operate_on_bytes(mut builder, mut layout_env, intrinsic.Operation.Lend(lend: intrinsic.Lend.StorageAt), arguments: [place_argument(locals.viewing), index_argument(3)])
+  })
+  expect_storage_stop(index_failure, run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageSwap), arguments: [place_argument(locals.viewing), index_argument(3), index_argument(0)])
+  })
+  expect_storage_stop(range_failure, run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    let part = mut builder.allocate_local(make_value(storage.make_storage_type(make_uint8_type())))
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageRange), arguments: [place_argument(locals.viewing), index_argument(1), index_argument(4)], destination: Some(lowered.make_local_place(part)))
+  })
+  expect_storage_stop(range_failure, run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    let part = mut builder.allocate_local(make_value(storage.make_storage_type(make_uint8_type())))
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageRange), arguments: [place_argument(locals.viewing), index_argument(2), index_argument(1)], destination: Some(lowered.make_local_place(part)))
+  })
+  expect_storage_stop("an element popped from an empty storage", run_operation: fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment, locals: StorageLocals) {
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StorageShorten), arguments: [place_argument(locals.stored), index_argument(0)])
+    let popped = mut builder.allocate_local(make_value(make_uint8_type()))
+    operate_on_bytes(mut builder, mut layout_env, buffer_operation(intrinsic.Buffer.StoragePop), arguments: [place_argument(locals.stored)], destination: Some(lowered.make_local_place(popped)))
+  })
+}
+
+fn is_passed_by_value(layout_env: mut memory_layout.LayoutEnvironment, mode: language.Mode, type_value: ground.Type) -> Bool
+  uses Panic, RunForever
+{
+  match convention.classify_parameter(mut layout_env, mode, type_value) {
+    Some(Value(..)) => true
+    Some(_) => false
+    None => Panic.crash("a parameter with a size is not passed")
+  }
+}
+
+test "a small read-only value is passed by value unless it holds an array's elements" uses Panic, RunForever {
+  let pair = make_ground_named("Pair")
+  let extra = [ExtraShape(name: "Pair", shape: memory_layout.Shape.Record(fields: [make_field("cells", make_int32_array_type(2))]))]
+  var layout_env = memory_layout.LayoutEnvironment.create(layout_system, compute_shape: fn(shaped) { compute_test_shape(extra, shaped) })
+  if !is_passed_by_value(mut layout_env, language.Mode.Read, type_value: make_builtin_type(language.BuiltinType.Int64)) {
+    Panic.crash("a number is passed by address")
+  }
+  if is_passed_by_value(mut layout_env, language.Mode.Read, type_value: make_int32_array_type(4)) {
+    Panic.crash("a small array is passed by value")
+  }
+  if is_passed_by_value(mut layout_env, language.Mode.Read, type_value: pair) {
+    Panic.crash("a small record that holds an array is passed by value")
+  }
+  if !is_passed_by_value(mut layout_env, language.Mode.Own, type_value: make_int32_array_type(4)) {
+    Panic.crash("a small array that is given away is passed by address")
+  }
+}
+
+type ArithmeticCase(integer: memory_layout.IntegerType, rvalue: lowered.Rvalue, expected: String)
+
+fn make_decimal_constant(integer: memory_layout.IntegerType, text: String) -> lowered.Operand
+  uses Panic
+{
+  match math.BigInteger.parse_radix(text, radix: 10) {
+    Ok(value) => lowered.Operand.Constant(constant: lowered.Constant.Integer(integer: integer, value: own value))
+    Err(_) => Panic.crash("${text} is not a decimal integer")
+  }
+}
+
+fn make_binary_case(integer: memory_layout.IntegerType, operator: lowered.Binary, left: String, right: String, expected: String) -> ArithmeticCase
+  uses Panic
+{
+  ArithmeticCase(
+    integer: integer,
+    rvalue: lowered.Rvalue.Binary(operator: operator, left: make_decimal_constant(integer, text: left), right: make_decimal_constant(integer, text: right)),
+    expected: expected.copy(),
+  )
+}
+
+fn make_unary_case(integer: memory_layout.IntegerType, operator: lowered.Unary, operand: String, expected: String) -> ArithmeticCase
+  uses Panic
+{
+  ArithmeticCase(integer: integer, rvalue: lowered.Rvalue.Unary(operator: operator, operand: make_decimal_constant(integer, text: operand)), expected: expected.copy())
+}
+
+fn count_expected_results(cases: List[ArithmeticCase]) -> IrDefinition
+  uses Panic
+{
+  var locals = [make_local(make_value(make_int32_type()))]
+  var statements = [assign(at_local(0), rvalue: lowered.Rvalue.Use(operand: make_int32(0)))]
+  for index in 0..cases.length() {
+    let arithmetic = cases[index]
+    mut locals.push(make_local(lowered.Type.Raw(scalar: memory_layout.Scalar.Integer(integer: arithmetic.integer))))
+    mut locals.push(make_local(lowered.Type.Raw(scalar: memory_layout.Scalar.Bool)))
+    mut locals.push(make_local(make_value(make_int32_type())))
+    let result_local = 1 + 3 * index
+    mut statements.push(assign(at_local(result_local), rvalue: arithmetic.rvalue))
+    mut statements.push(assign(
+      at_local(result_local + 1),
+      rvalue: lowered.Rvalue.Compare(condition: lowered.Test(comparison: lowered.Comparison.Equal, left: copy_local(result_local), right: make_decimal_constant(arithmetic.integer, text: arithmetic.expected))),
+    ))
+    mut statements.push(assign(at_local(result_local + 2), rvalue: lowered.Rvalue.Convert(operand: copy_local(result_local + 1), scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.Int32))))
+    mut statements.push(assign(at_local(0), rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: copy_local(0), right: copy_local(result_local + 2))))
+  }
+  make_entry(locals, blocks: [IrBlock(statements: own statements, terminator: make_return(copy_local(0)))])
+}
+
+test "arithmetic that does not overflow gives the sum, the difference, the product, and the opposite" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let cases = [
+    make_binary_case(memory_layout.IntegerType.Int8, operator: lowered.Binary.AddWithoutOverflow, left: "100", right: "27", expected: "127"),
+    make_binary_case(memory_layout.IntegerType.Int8, operator: lowered.Binary.MultiplyWithoutOverflow, left: "-64", right: "2", expected: "-128"),
+    make_binary_case(memory_layout.IntegerType.UInt16, operator: lowered.Binary.MultiplyWithoutOverflow, left: "255", right: "257", expected: "65535"),
+    make_binary_case(memory_layout.IntegerType.Int32, operator: lowered.Binary.SubtractWithoutOverflow, left: "-2147483647", right: "1", expected: "-2147483648"),
+    make_binary_case(memory_layout.IntegerType.Int64, operator: lowered.Binary.AddWithoutOverflow, left: "9223372036854775806", right: "1", expected: "9223372036854775807"),
+    make_binary_case(memory_layout.IntegerType.Int64, operator: lowered.Binary.MultiplyWithoutOverflow, left: "-4611686018427387904", right: "2", expected: "-9223372036854775808"),
+    make_binary_case(memory_layout.IntegerType.UInt64, operator: lowered.Binary.SubtractWithoutOverflow, left: "18446744073709551615", right: "1", expected: "18446744073709551614"),
+    make_unary_case(memory_layout.IntegerType.Int8, operator: lowered.Unary.NegateWithoutOverflow, operand: "127", expected: "-127"),
+    make_unary_case(memory_layout.IntegerType.Int64, operator: lowered.Unary.NegateWithoutOverflow, operand: "-9223372036854775807", expected: "9223372036854775807"),
+  ]
+  expect_ir_status([count_expected_results(cases)], expected: 9)
+}
+
+fn expect_declarations(program: IrDefinition, declared: List[UInt64], undeclared: List[UInt64])
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let c_file = render_ir_file([IrPart(definition: program.copy(), linkage: emit_c.Linkage.External)])
+  for local in declared {
+    expect_c_contains(c_file, expected: "int32_t l${local};")
+  }
+  for local in undeclared {
+    if c_file.contains("int32_t l${local};") {
+      Panic.crash("int32_t l${local}; though its range follows another local's, in:\n${c_file}")
+    }
+  }
+}
+
+test "a local whose range begins after another's ends shares its declaration" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let int32 = make_value(make_int32_type())
+  let disjoint = make_entry(
+    [make_local(int32), make_local(int32), make_local(int32)],
+    blocks: [
+      IrBlock(
+        statements: [
+          assign(at_local(0), rvalue: lowered.Rvalue.Use(operand: make_int32(3))),
+          assign(at_local(2), rvalue: lowered.Rvalue.Use(operand: copy_local(0))),
+          assign(at_local(1), rvalue: lowered.Rvalue.Use(operand: make_int32(5))),
+          assign(at_local(2), rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: copy_local(2), right: copy_local(1))),
+        ],
+        terminator: make_return(copy_local(2)),
+      ),
+    ],
+  )
+  expect_declarations(disjoint, declared: [0, 2], undeclared: [1])
+  expect_ir_status([own disjoint], expected: 8)
+}
+
+test "a local that a pointer still points into keeps its declaration while the pointer is read" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let int32 = make_value(make_int32_type())
+  let pointed_into = make_entry(
+    [make_local(int32), make_local(int32), make_local(lowered.Type.Pointer(target: int32.copy(), is_writable: false)), make_local(int32)],
+    blocks: [
+      IrBlock(
+        statements: [
+          assign(at_local(0), rvalue: lowered.Rvalue.Use(operand: make_int32(3))),
+          assign(at_local(2), rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Address(place: at_local(0), is_writable: false))),
+          assign(at_local(1), rvalue: lowered.Rvalue.Use(operand: make_int32(5))),
+          assign(at_local(3), rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: copy_local(2, projections: [lowered.Projection.Deref]), right: copy_local(1))),
+        ],
+        terminator: make_return(copy_local(3)),
+      ),
+    ],
+  )
+  expect_declarations(pointed_into, declared: [0, 1], undeclared: [])
+  expect_ir_status([own pointed_into], expected: 8)
+}
+
+test "the C has the blocks the entry reaches and the locals their code names" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let int32 = make_value(make_int32_type())
+  let entry = make_entry(
+    [
+      make_local(int32, name: Some("unused")),
+      make_local(int32, name: Some("late")),
+      make_local(int32, name: Some("early")),
+      make_local(int32, name: Some("dead")),
+    ],
+    blocks: [
+      IrBlock(statements: [assign(at_local(2), rvalue: lowered.Rvalue.Use(operand: make_int32(1)))], terminator: lowered.Terminator.Goto(target: 2)),
+      IrBlock(statements: [], terminator: make_return(copy_local(1))),
+      IrBlock(statements: [assign(at_local(1), rvalue: lowered.Rvalue.Use(operand: copy_local(2)))], terminator: lowered.Terminator.Goto(target: 1)),
+      IrBlock(statements: [assign(at_local(3), rvalue: lowered.Rvalue.Use(operand: copy_local(2)))], terminator: lowered.Terminator.Goto(target: 1)),
+    ],
+  )
+  let c_file = render_ir_file([IrPart(definition: own entry, linkage: emit_c.Linkage.External)])
+  for name in ["l1_late", "l2_early"] {
+    expect_c_contains(c_file, expected: name)
+  }
+  for name in ["l0_unused", "l3_dead", "b3:"] {
+    if c_file.contains(name) {
+      Panic.crash("${name} in:\n${c_file}")
+    }
+  }
+}
+
+fn fill_storage(target: UInt64, buffer: UInt64, values: List[Int64]) -> List[lowered.Statement] {
+  let count = values.length()
+  var statements = [
+    lowered.Statement.Call(
+      target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.Allocate),
+      arguments: [make_uint64(4 * count), make_uint64(4)],
+      result: lowered.Destination.Returned(place: at_local(buffer)),
+    ),
+  ]
+  for index in 0..count {
+    mut statements.push(assign(at_local(buffer, projections: [lowered.Projection.Index(operand: make_uint64(index))]), rvalue: lowered.Rvalue.Use(operand: make_int32(values[index]))))
+  }
+  mut statements.push(assign(
+    at_local(target),
+    rvalue: storage.build_storage(storage.make_storage_type(make_int32_type()), buffer: copy_local(buffer), length: make_uint64(count), capacity: make_uint64(count)),
+  ))
+  statements
+}
+
+fn make_copy_call(layout_env: mut memory_layout.LayoutEnvironment, type_value: ground.Type, destination: UInt64, source: UInt64) -> lowered.Statement
+  uses Panic, RunForever
+{
+  lowered.Statement.Call(
+    target: lowered.Target.Direct(
+      function_ref: lowered.FunctionRef.Item(item: lowered.Item.Copy(type_value: type_value.copy())),
+      signature: lowering.copy_signature(mut layout_env, type_value),
+    ),
+    arguments: [lowered.Operand.Address(place: at_local(destination), is_writable: true), lowered.Operand.Address(place: at_local(source), is_writable: false)],
+    result: lowered.Destination.Discarded,
+  )
+}
+
+fn make_pointer_to(type_value: ground.Type) -> lowered.Type {
+  lowered.Type.Raw(scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Data(target: type_value.copy())))
+}
+
+fn make_drop_and_copy_environment() -> memory_layout.LayoutEnvironment {
+  memory_layout.LayoutEnvironment.create(layout_system, compute_shape: fn(shaped) { compute_test_shape([], shaped) })
+}
+
+fn render_fragment_function(fragment: emit_c.Fragment, item: lowered.Item, extra: List[ExtraShape] = []) -> String
+  uses Panic, RunForever
+{
+  var layout_env = memory_layout.LayoutEnvironment.create(layout_system, compute_shape: fn(shaped) { compute_test_shape(extra, shaped) })
+  let file = emit_c.render_file(
+    mut layout_env,
+    profile.Profile.Development,
+    resolve_position: resolve_test_position,
+    fragments: [emit_c.FragmentWithLinkage(fragment: fragment.copy(), linkage: emit_c.Linkage.External)],
+  )
+  let symbol = emit_c.make_symbol(item)
+  for piece in file.split("\nvoid ") {
+    if piece.starts_with("${symbol}(") {
+      return match piece.split_once("\n}\n") {
+        Some(parts) => parts.first.copy()
+        None => piece.copy()
+      }
+    }
+  }
+  Panic.crash("no function ${symbol} in:\n${file}")
+}
+
+test "plain data is trivial and storage is not" uses Panic, RunForever {
+  var cache = lowering.DropAndCopyCache.create()
+  let layout_env = make_drop_and_copy_environment()
+  if !lowering.is_trivial_type(mut cache, layout_env, type_value: make_ground_option(make_int32_type())) {
+    Panic.crash("Option[Int32] is not trivial")
+  }
+  if lowering.is_trivial_type(mut cache, layout_env, type_value: storage.make_storage_type(make_int32_type())) {
+    Panic.crash("Storage[Int32] is trivial")
+  }
+}
+
+test "a record's drop drops only the fields that own something" uses Panic, RunForever {
+  let extra = [
+    ExtraShape(
+      name: "Holder",
+      shape: memory_layout.Shape.Record(fields: [make_field("items", storage.make_storage_type(make_int32_type())), make_field("count", make_int32_type())]),
+    ),
+  ]
+  var cache = lowering.DropAndCopyCache.create()
+  var layout_env = memory_layout.LayoutEnvironment.create(layout_system, compute_shape: fn(shaped) { compute_test_shape(extra, shaped) })
+  let holder = make_ground_named("Holder")
+  let drop_function = render_fragment_function(lowering.build_drop(mut cache, mut layout_env, holder), item: lowered.Item.Drop(type_value: holder.copy()), extra: extra)
+  if !drop_function.contains("f_items") {
+    Panic.crash("the drop does not drop the items:\n${drop_function}")
+  }
+  if drop_function.contains("f_count") {
+    Panic.crash("the drop reads the count:\n${drop_function}")
+  }
+}
+
+test "a copy of storage of plain data is one allocation and one memory copy" uses Panic, RunForever {
+  var cache = lowering.DropAndCopyCache.create()
+  var layout_env = make_drop_and_copy_environment()
+  let storage_type = storage.make_storage_type(make_int32_type())
+  let copy_function = render_fragment_function(lowering.build_copy(mut cache, mut layout_env, storage_type), item: lowered.Item.Copy(type_value: storage_type.copy()))
+  if copy_function.split("truss_runtime_allocate(").length() != 2 || copy_function.split("__builtin_memcpy(").length() != 2 {
+    Panic.crash("the copy does not allocate and copy once:\n${copy_function}")
+  }
+}
+
+test "a copy of storage keeps its values when the original is mutated" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let storage_type = storage.make_storage_type(make_int32_type())
+  let run = run_program_fragments(fn(layout_env: mut memory_layout.LayoutEnvironment) {
+    var cache = lowering.DropAndCopyCache.create()
+    var statements = fill_storage(0, buffer: 1, values: [10, 20, 30])
+    mut statements.push(make_copy_call(mut layout_env, type_value: storage_type, destination: 2, source: 0))
+    mut statements.push(assign(at_local(1, projections: [lowered.Projection.Index(operand: make_uint64(1))]), rvalue: lowered.Rvalue.Use(operand: make_int32(99))))
+    mut statements.push(assign(at_local(3), rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: storage.project_buffer(at_local(2))))))
+    mut statements.push(lowered.Statement.Drop(place: at_local(0)))
+    let entry = make_entry(
+      [make_local(make_value(storage_type)), make_local(make_pointer_to(make_int32_type())), make_local(make_value(storage_type)), make_local(make_pointer_to(make_int32_type()))],
+      blocks: [IrBlock(statements: own statements, terminator: make_return(copy_local(3, projections: [lowered.Projection.Index(operand: make_uint64(1))])))],
+    )
+    [
+      lowering.build_copy(mut cache, mut layout_env, storage_type),
+      lowering.build_drop(mut cache, mut layout_env, storage_type),
+      define_ir_function(mut layout_env, definition: entry),
+    ]
+  })
+  expect_program_status(run, expected: 20)
+}
+
+test "dropping a storage with nothing allocated frees nothing" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let storage_type = storage.make_storage_type(make_uint8_type())
+  let run = run_program_fragments(fn(layout_env: mut memory_layout.LayoutEnvironment) {
+    var cache = lowering.DropAndCopyCache.create()
+    let entry = make_entry(
+      [make_local(make_value(storage_type))],
+      blocks: [
+        IrBlock(
+          statements: [assign(at_local(0), rvalue: storage.build_empty(storage_type)), lowered.Statement.Drop(place: at_local(0))],
+          terminator: make_return(make_int32(0)),
+        ),
+      ],
+    )
+    [lowering.build_drop(mut cache, mut layout_env, storage_type), define_ir_function(mut layout_env, definition: entry)]
+  })
+  expect_program_status(run, expected: 0)
+}
+
+test "a copy of storage of storage copies every element and both drop cleanly" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let inner = storage.make_storage_type(make_int32_type())
+  let outer = storage.make_storage_type(inner)
+  let run = run_program_fragments(fn(layout_env: mut memory_layout.LayoutEnvironment) {
+    var cache = lowering.DropAndCopyCache.create()
+    var statements = fill_storage(0, buffer: 1, values: [3])
+    mut statements.append(fill_storage(2, buffer: 3, values: [4]))
+    mut statements.push(lowered.Statement.Call(
+      target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.Allocate),
+      arguments: [make_uint64(48), make_uint64(8)],
+      result: lowered.Destination.Returned(place: at_local(4)),
+    ))
+    mut statements.push(assign(at_local(4, projections: [lowered.Projection.Index(operand: make_uint64(0))]), rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Move(place: at_local(0)))))
+    mut statements.push(assign(at_local(4, projections: [lowered.Projection.Index(operand: make_uint64(1))]), rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Move(place: at_local(2)))))
+    mut statements.push(assign(at_local(5), rvalue: storage.build_storage(outer, buffer: copy_local(4), length: make_uint64(2), capacity: make_uint64(2))))
+    mut statements.push(make_copy_call(mut layout_env, type_value: outer, destination: 6, source: 5))
+    mut statements.push(lowered.Statement.Drop(place: at_local(5)))
+    mut statements.push(assign(at_local(7), rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: storage.project_buffer(at_local(6))))))
+    mut statements.push(assign(at_local(8), rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: storage.project_buffer(at_local(7, projections: [lowered.Projection.Index(operand: make_uint64(1))]))))))
+    mut statements.push(assign(at_local(9), rvalue: lowered.Rvalue.Use(operand: copy_local(8, projections: [lowered.Projection.Index(operand: make_uint64(0))]))))
+    mut statements.push(lowered.Statement.Drop(place: at_local(6)))
+    let entry = make_entry(
+      [
+        make_local(make_value(inner)),
+        make_local(make_pointer_to(make_int32_type())),
+        make_local(make_value(inner)),
+        make_local(make_pointer_to(make_int32_type())),
+        make_local(make_pointer_to(inner)),
+        make_local(make_value(outer)),
+        make_local(make_value(outer)),
+        make_local(make_pointer_to(inner)),
+        make_local(make_pointer_to(make_int32_type())),
+        make_local(make_value(make_int32_type())),
+      ],
+      blocks: [IrBlock(statements: own statements, terminator: make_return(copy_local(9)))],
+    )
+    [
+      lowering.build_copy(mut cache, mut layout_env, outer),
+      lowering.build_copy(mut cache, mut layout_env, inner),
+      lowering.build_drop(mut cache, mut layout_env, outer),
+      lowering.build_drop(mut cache, mut layout_env, inner),
+      define_ir_function(mut layout_env, definition: entry),
+    ]
+  })
+  expect_program_status(run, expected: 4)
+}
+
+test "an item whose calls fit their targets passes" uses Panic, RunForever {
+  var layout_env = make_drop_and_copy_environment()
+  let caller = make_entry(
+    [make_local(make_value(make_int32_type()))],
+    blocks: [
+      IrBlock(
+        statements: [make_call("callee", arguments: [make_int32(1)], place: Some(at_local(0)), parameters: [make_value(make_int32_type())])],
+        terminator: make_return(copy_local(0)),
+      ),
+    ],
+  )
+  let _ = define_ir_function(mut layout_env, definition: caller)
+}

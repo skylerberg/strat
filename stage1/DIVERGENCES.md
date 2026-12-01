@@ -27,6 +27,14 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | stage0 test | Divergence | Verdict |
 |---|---|---|
 | "lends own" | stage0 accepts only `lends mut T` and reports `parser.lends_without_mut` at any other mode. stage1 still accepts read-only `lends T`, reports `parser.lends_own` at `lends own T`, and has no `lends_without_mut` code. A method that lends a read-only part lets the caller hold a view that stage0's ownership rules do not check, so stage1 accepts a program that stage0 rejects. | Regression |
+| "a definition records where its syntax errors are" | stage0 parses each definition apart and stores its tree with spans relative to the definition's base, so that a moved definition keeps an equal tree and the database reuses what was computed from it. stage1 parses a file whole, with spans from the start of the file, and records no positions per definition. Without an incremental database nothing reads the relative positions. | Neutral |
+| "a missing body's syntax error is where the body starts" | As above. | Neutral |
+| "spans are relative to the definition" | As above. | Neutral |
+| "moving a definition changes nothing in its tree" | As above. | Neutral |
+| "interpolations are parsed with the definition's base" | As above. | Neutral |
+| "a definition's diagnostics are placed in the file by its base" | As above. | Neutral |
+| "moving a broken definition changes nothing in its tree" | As above. | Neutral |
+| "an example's diagnostics include those of the methods declared inside it" | As above: stage1 has no parse of one definition apart from its file. | Neutral |
 
 ## Documents
 
@@ -225,6 +233,13 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "listing manifest problems reports unused dependencies across many packages" | As above. | Regression |
 | "exporting a package from a proven database strips proofs and matches a cold build" | As above. | Regression |
 | "TRUSS_TEST accepts a comma-separated list of substrings" | As above. | Regression |
+| "a passing test's pass is recorded, and only a changed test runs again" | stage1 records no test result, so every run builds and runs each test again, and no record is ever `cached`. | Regression |
+| "a stored run is read by its input hash, and Z3 is not run" | stage1 stores no solver run, so every check runs Z3 again for each query. `solve_all` reports each run and its input hash, but nothing reads a run back. | Regression |
+| "an unknown answer's reason is read back from its stored runs" | As above. | Regression |
+| "a falsifiable answer is read back from its stored runs" | As above. | Regression |
+| "deciding an edited body runs Z3 only for the queries that changed" | As above. | Regression |
+| "code that reads a dependency's computed constant knows its value, and trusts compiled code" | stage1 loads a dependency from its sources and builds no package database, so a dependency's constant is evaluated with the dependent's own program, not read from the dependency's stored evaluation. | Regression |
+| "a project evaluates no assertion by evaluation of a package that it loads" | `run_evaluation_pass` collects the evaluations of every definition in the program, so a check evaluates each `by evaluation` assertion and computed constant of every dependency, the standard library included, again. | Regression |
 
 ## Standard library loading
 
@@ -374,3 +389,19 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "a broken invariant the standard library finds is a bug of the stage that ran" | As above. | Regression |
 | "a failed assert is a bug of the stage that ran" | As above. | Regression |
 | "a bug reads as its stage, its message, and each step of its context" | As above. | Regression |
+
+## Tests of stage0's internal forms
+
+These stage0 tests read a form that only stage0 exposes to its tests. stage1
+keeps the behavior that the form records, but exposes no counterpart to a
+probe, so the test has nothing to read.
+
+| stage0 test | Divergence | Verdict |
+|---|---|---|
+| "the console a program is given is a value its start owns and drops" | The test reads the references of the lowered fragment of the program's start. stage1 lowers a fragment inside its backend and exposes no single fragment to a test. | Neutral |
+| "a call that passes fewer arguments than its target takes is a bug" | stage1's emitter makes the same check and reports it with `Panic.crash`, which ends the process. stage0 raises an exception that its test catches; a Truss test cannot observe a panic of the code it calls. | Neutral |
+| "a return of nothing from a function with a result is a bug" | As above. | Neutral |
+| "a value built with a field its type does not have is a bug" | As above. | Neutral |
+| "a call that writes its result to a place it is also given is a bug" | As above. | Neutral |
+| "a move out of a constant's static data is a bug" | As above. | Neutral |
+| "a compiler bug says which item was being lowered" | stage1's lowering reports a compiler bug with the message of the check alone. Nothing adds the item that was being lowered, so a report of a stage1 compiler bug does not name the definition that triggered it. | Regression |
