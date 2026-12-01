@@ -190,139 +190,70 @@ and parse_function_type cursor ~clauses:with_clauses : Syntax.function_type =
   let output =
     if Cursor.accept_punctuation cursor Arrow then Some (parse_type_expression cursor) else None
   in
-  let written_clauses = if with_clauses then parse_function_type_clauses cursor else [] in
+  let clauses = if with_clauses then parse_clauses cursor ~in_function_type:true else [] in
+  let reject id problem =
+    Cursor.report cursor (Cursor.read_file_span cursor id) problem;
+    raise Cursor.Failed
+  in
+  let select extract =
+    List.concat_map (fun (clause : Syntax.clause) -> extract clause clause.kind) clauses
+  in
+  let uses =
+    select (fun clause -> function
+      | Syntax.Uses uses ->
+          List.map
+            (fun (use : Syntax.capability_use) ->
+              if use.unless <> [] || use.unless_values <> [] then
+                reject clause.id Function_type_condition;
+              use.capability)
+            uses
+      | _ -> [])
+  in
+  let select_conditions extract =
+    select (fun clause kind ->
+        let conditions = extract kind in
+        if conditions <> [] && clause.condition <> [] then reject clause.id Function_type_condition;
+        conditions)
+  in
+  let requires = select_conditions (function Requires value -> [ value ] | _ -> []) in
+  let ensures = select_conditions (function Ensures value -> [ value ] | _ -> []) in
+  let modified = select (fun _ -> function Modifies parts -> parts | _ -> []) in
   let is_captures (target : Syntax.expression) =
     match target.kind with
     | Name { text; _ } -> Contextual_keyword.of_token (Lower text) = Some Captures
     | _ -> false
   in
-  let may_modify_captures =
-    List.exists
-      (fun (clause : Syntax.function_type_clause) ->
-        match clause.kind with
-        | Function_modifies targets -> List.exists is_captures targets
-        | Function_uses _ | Function_requires _ | Function_ensures _ | Function_cost _ -> false)
-      written_clauses
+  let modifies = List.filter (fun target -> not (is_captures target)) modified in
+  let read_literal (amount : Syntax.expression) =
+    match amount.kind with Integer value -> value | _ -> reject amount.id Function_type_cost_bound
   in
-  let clauses =
-    List.filter_map
-      (fun (clause : Syntax.function_type_clause) ->
-        match clause.kind with
-        | Function_modifies targets -> (
-            match List.filter (fun target -> not (is_captures target)) targets with
-            | [] -> None
-            | parts ->
-                Some
-                  ({ kind = Function_modifies parts; id = clause.id } : Syntax.function_type_clause)
-            )
-        | Function_uses _ | Function_requires _ | Function_ensures _ | Function_cost _ ->
-            Some clause)
-      written_clauses
+  let costs =
+    select (fun clause -> function
+      | Cost { amortized; resource; bound } ->
+          if clause.condition <> [] then reject clause.id Function_type_condition;
+          let bound : Z.t Syntax.bound =
+            match bound with
+            | Big_o amount -> Big_o (read_literal amount)
+            | At_most amount -> At_most (read_literal amount)
+            | Exactly amount -> Exactly (read_literal amount)
+          in
+          [ ({ amortized; resource; bound; id = clause.id } : Syntax.function_cost) ]
+      | _ -> [])
   in
-  let needs_named_inputs =
-    List.exists
-      (fun (clause : Syntax.function_type_clause) ->
-        match clause.kind with
-        | Function_requires _ | Function_ensures _ | Function_modifies _ -> true
-        | Function_uses _ | Function_cost _ -> false)
-      clauses
-  in
-  let named_inputs =
-    List.filter_map
-      (fun (name, input) -> Option.map (fun name -> (name, input)) name)
-      written_inputs
-  in
-  let is_every_input_named = List.compare_lengths named_inputs written_inputs = 0 in
+  let names = List.filter_map fst written_inputs and inputs = List.map snd written_inputs in
   let span = (Cursor.lookup_token cursor start).span in
-  let inputs : Syntax.function_inputs =
-    if not needs_named_inputs then begin
-      if named_inputs <> [] then Cursor.report cursor span Function_type_extra_names;
-      Unnamed_inputs (List.map snd written_inputs)
+  let contract : Syntax.callback_contract option =
+    if requires = [] && ensures = [] && modifies = [] then begin
+      if names <> [] then Cursor.report cursor span Function_type_extra_names;
+      None
     end
-    else if is_every_input_named then Named_inputs named_inputs
+    else if List.compare_lengths names inputs = 0 then Some { names; requires; ensures; modifies }
     else begin
       Cursor.report cursor span Function_type_needs_names;
       raise Cursor.Failed
     end
   in
-  { inputs; output; clauses; may_modify_captures }
-
-and parse_function_type_clauses cursor =
-  let rec gather clauses =
-    let start = Cursor.index cursor in
-    match Cursor.peek_kind cursor with
-    | Keyword Decreases -> Cursor.fail cursor (Function_type_clause Token.Decreases)
-    | kind when is_clause_keyword kind ->
-        let clause = parse_function_type_clause cursor in
-        let reject_repeated is_same problem =
-          if
-            List.exists
-              (fun (earlier : Syntax.function_type_clause) -> is_same earlier.kind)
-              clauses
-          then Cursor.report cursor (Cursor.lookup_token cursor start).span problem
-        in
-        (match clause.kind with
-        | Function_uses _ ->
-            reject_repeated (function Syntax.Function_uses _ -> true | _ -> false) Repeated_uses
-        | Function_modifies _ ->
-            reject_repeated
-              (function Syntax.Function_modifies _ -> true | _ -> false)
-              Repeated_modifies
-        | Function_requires _ | Function_ensures _ | Function_cost _ -> ());
-        gather (clause :: clauses)
-    | _ -> List.rev clauses
-  in
-  gather []
-
-and parse_function_type_clause cursor : Syntax.function_type_clause =
-  let start = Cursor.index cursor in
-  let keyword = Cursor.take cursor in
-  let has_condition () = parse_condition_after cursor When <> [] in
-  let (kind : Syntax.function_type_clause_kind), has_condition =
-    match keyword.kind with
-    | Keyword Uses ->
-        let uses = parse_capability_uses cursor in
-        if Cursor.is_keyword cursor When then Cursor.fail cursor Uses_separator;
-        ( Function_uses (List.map (fun (use : Syntax.capability_use) -> use.capability) uses),
-          List.exists
-            (fun (use : Syntax.capability_use) -> use.unless <> [] || use.unless_values <> [])
-            uses )
-    | Keyword Requires ->
-        let value = parse_expression cursor in
-        (Function_requires value, has_condition ())
-    | Keyword Ensures ->
-        let value = parse_expression cursor in
-        (Function_ensures value, has_condition ())
-    | Keyword Modifies ->
-        let parts = parse_expression_list cursor in
-        if Cursor.is_keyword cursor When then Cursor.fail cursor Modifies_separator;
-        (Function_modifies parts, false)
-    | Keyword Cost ->
-        let cost = parse_cost cursor in
-        let has_condition = has_condition () in
-        let read_literal (amount : Syntax.expression) =
-          match amount.kind with
-          | Integer value -> value
-          | _ ->
-              Cursor.report cursor (Cursor.read_file_span cursor amount.id) Function_type_cost_bound;
-              raise Cursor.Failed
-        in
-        let bound : Z.t Syntax.bound =
-          match cost.bound with
-          | Big_o amount -> Big_o (read_literal amount)
-          | At_most amount -> At_most (read_literal amount)
-          | Exactly amount -> Exactly (read_literal amount)
-        in
-        ( Function_cost { amortized = cost.amortized; resource = cost.resource; bound },
-          has_condition )
-    | _ -> Cursor.fail cursor Clause
-  in
-  let id = Cursor.allocate_id_from cursor start in
-  if has_condition then begin
-    Cursor.report cursor (Cursor.read_file_span cursor id) Function_type_condition;
-    raise Cursor.Failed
-  end;
-  { kind; id }
+  { inputs; output; uses; costs; contract; may_modify_captures = List.exists is_captures modified }
 
 and parse_parenthesized_function_type cursor =
   let start = Cursor.index cursor in
@@ -333,7 +264,11 @@ and parse_parenthesized_function_type cursor =
       Habits.report_tuple cursor ~opening:(Cursor.lookup_token cursor start);
     if not (Cursor.is_keyword cursor Fn) then Cursor.fail cursor Parenthesized_function_type;
     let function_type = parse_function_type cursor ~clauses:true in
-    if function_type.clauses = [] && not function_type.may_modify_captures then begin
+    if
+      function_type.uses = [] && function_type.costs = []
+      && Option.is_none function_type.contract
+      && not function_type.may_modify_captures
+    then begin
       Cursor.report cursor (Cursor.lookup_token cursor start).span Parenthesized_type;
       raise Cursor.Failed
     end;
@@ -478,32 +413,38 @@ and reject_repeated_clause cursor ~start clauses (clause : Syntax.clause) =
   | Modifies _ -> reject_repeated (function Modifies _ -> true | _ -> false) Repeated_modifies
   | Requires _ | Ensures _ | Cost _ | Clause_error -> ()
 
-and parse_signature_clauses cursor =
+and parse_clauses cursor ~in_function_type =
   let rec gather clauses =
     let start = Cursor.index cursor in
     match Cursor.peek_kind cursor with
+    | Keyword Decreases when in_function_type ->
+        Cursor.fail cursor (Function_type_clause Token.Decreases)
     | kind when is_clause_keyword kind ->
         let clause =
-          match parse_clause cursor with
-          | clause -> clause
-          | exception Cursor.Failed ->
-              let rec skip () =
-                match Cursor.peek_kind cursor with
-                | kind when is_clause_keyword kind -> ()
-                | Punctuation (Open Curly) | End_of_file -> ()
-                | Newline when Cursor.peek_ahead cursor 1 = Punctuation (Open Curly) -> ()
-                | _ ->
-                    Cursor.skip_one cursor;
-                    skip ()
-              in
-              skip ();
-              { kind = Clause_error; condition = []; id = Cursor.allocate_id_from cursor start }
+          if in_function_type then parse_clause cursor
+          else
+            match parse_clause cursor with
+            | clause -> clause
+            | exception Cursor.Failed ->
+                let rec skip () =
+                  match Cursor.peek_kind cursor with
+                  | kind when is_clause_keyword kind -> ()
+                  | Punctuation (Open Curly) | End_of_file -> ()
+                  | Newline when Cursor.peek_ahead cursor 1 = Punctuation (Open Curly) -> ()
+                  | _ ->
+                      Cursor.skip_one cursor;
+                      skip ()
+                in
+                skip ();
+                { kind = Clause_error; condition = []; id = Cursor.allocate_id_from cursor start }
         in
         reject_repeated_clause cursor ~start clauses clause;
         gather (clause :: clauses)
     | _ -> List.rev clauses
   in
   gather []
+
+and parse_signature_clauses cursor = parse_clauses cursor ~in_function_type:false
 
 and parse_clause cursor : Syntax.clause =
   let start = Cursor.index cursor in
@@ -528,7 +469,7 @@ and parse_clause cursor : Syntax.clause =
   in
   { kind; condition; id = Cursor.allocate_id_from cursor start }
 
-and parse_cost cursor : Syntax.expression Syntax.cost =
+and parse_cost cursor =
   let amortized_word =
     match (Contextual_keyword.of_token (Cursor.peek_kind cursor), Cursor.peek_ahead cursor 1) with
     | Some Amortized, Lower _ -> Some (Cursor.take cursor)

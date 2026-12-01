@@ -48,8 +48,7 @@ let check_resource state (resource : Syntax.resource) =
             (Counted_not_a_function { at = Written name.id; name = name.text; type_ = local_type })
       | _ -> State.report state (Counted_neither { at = Written name.id; name = name.text }))
 
-let check_cost_operand state (cost : Syntax.expression Syntax.cost)
-    (operand : Interface.Elaborator.cost_operand) =
+let check_cost_operand state (cost : Syntax.cost) (operand : Interface.Elaborator.cost_operand) =
   let at : Core.origin = Written operand.written.id in
   let described : Catalog.Inference.cost_operand =
     {
@@ -72,7 +71,7 @@ let check_cost_operand state (cost : Syntax.expression Syntax.cost)
   | Exactly _ -> State.report state (Upper_bound_in_exact_bound { at; operand = described })
   | Big_o _ | At_most _ -> ()
 
-let check_cost state env (cost : Syntax.expression Syntax.cost) =
+let check_cost state env (cost : Syntax.cost) =
   check_resource state cost.resource;
   match cost.bound with
   | Big_o bound | At_most bound | Exactly bound ->

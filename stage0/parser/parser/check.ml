@@ -85,18 +85,18 @@ and check_types ?(parameter = false) cursor context type_ =
 
 and check_placement cursor ~top (type_ : Syntax.type_expression) =
   match type_.kind with
-  | Function_type { inputs; output; clauses; _ } ->
-      if not top then
-        List.iter
-          (fun (clause : Syntax.function_type_clause) ->
-            match clause.kind with
-            | Function_requires _ -> report cursor clause.id Misplaced_callback_requires
-            | Function_ensures _ -> report cursor clause.id Misplaced_callback_ensures
-            | Function_uses _ | Function_modifies _ | Function_cost _ -> ())
-          clauses;
+  | Function_type { inputs; output; contract; _ } ->
+      let report_all problem =
+        List.iter (fun (value : Syntax.expression) -> report cursor value.id problem)
+      in
+      (match contract with
+      | Some { requires; ensures; _ } when not top ->
+          report_all Misplaced_callback_requires requires;
+          report_all Misplaced_callback_ensures ensures
+      | _ -> ());
       List.iter
         (fun (input : Syntax.function_input) -> check_placement cursor ~top:false input.type_)
-        (Syntax_walk.list_function_inputs inputs);
+        inputs;
       Option.iter (check_placement cursor ~top:false) output
   | Path_type path -> check_path_placement cursor path
   | View_type viewed -> check_placement cursor ~top:false viewed

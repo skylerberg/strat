@@ -287,26 +287,19 @@ let rec resolve_type_expression state scope (type_ : Syntax.type_expression) =
   | Self_type _ -> ()
   | Associated (base, member) ->
       resolve_associated_base state scope base member Catalog.Resolve.Associated_type
-  | Function_type { inputs; output; clauses; _ } ->
+  | Function_type { inputs; output; uses; costs; contract; _ } ->
       List.iter
         (fun (input : Syntax.function_input) -> resolve_type_expression state scope input.type_)
-        (Syntax_walk.list_function_inputs inputs);
+        inputs;
       Option.iter (resolve_type_expression state scope) output;
-      let has_callback_contract =
-        List.exists
-          (fun (clause : Syntax.function_type_clause) ->
-            match clause.kind with
-            | Function_requires _ | Function_ensures _ -> true
-            | Function_uses _ | Function_modifies _ | Function_cost _ -> false)
-          clauses
-      in
-      let names =
-        match inputs with Unnamed_inputs _ -> [] | Named_inputs inputs -> List.map fst inputs
+      List.iter (resolve_capability_reference state scope) uses;
+      let { Syntax.names; requires; ensures; modifies } =
+        Option.value contract ~default:{ names = []; requires = []; ensures = []; modifies = [] }
       in
       let named, _ =
         List.fold_left
           (fun (scope, own_inputs) (name : Syntax.name) ->
-            if has_callback_contract then (declare_parameter state scope name, own_inputs)
+            if requires <> [] || ensures <> [] then (declare_parameter state scope name, own_inputs)
             else begin
               (match String_map.find_opt name.text own_inputs with
               | Some existing ->
@@ -324,7 +317,13 @@ let rec resolve_type_expression state scope (type_ : Syntax.type_expression) =
             end)
           (scope, String_map.empty) names
       in
-      List.iter (resolve_function_type_clause state named) clauses
+      List.iter
+        (fun (cost : Syntax.function_cost) ->
+          resolve_resource state named ~clause_words:[] cost.resource)
+        costs;
+      List.iter (resolve_expression state (enter_specification named)) requires;
+      List.iter (resolve_ensures state named) ensures;
+      List.iter (resolve_expression state named) modifies
   | View_type viewed -> resolve_type_expression state scope viewed
   | Type_error -> ()
 
@@ -407,21 +406,13 @@ and resolve_ensures state scope value =
        :: (if scope.is_lending_method then [ ("final", Meaning Final) ] else [])))
     value
 
-and resolve_function_type_clause state scope (clause : Syntax.function_type_clause) =
-  match clause.kind with
-  | Function_uses capabilities -> List.iter (resolve_capability_reference state scope) capabilities
-  | Function_requires value -> resolve_expression state (enter_specification scope) value
-  | Function_ensures value -> resolve_ensures state scope value
-  | Function_modifies parts -> List.iter (resolve_expression state scope) parts
-  | Function_cost cost -> resolve_resource state scope ~clause_words:[] cost.resource
-
 and resolve_resource state scope ~clause_words : Syntax.resource -> unit = function
   | Calls (Call_parameter name) -> resolve_local_value state (bind_words scope clause_words) name
   | Calls (Call_capability path) -> resolve_path_type state scope path
   | Calls (Call_method (path, _)) -> resolve_path_type state scope path
   | Metric _ -> ()
 
-and resolve_cost state scope ~clause_words ~names_result (cost : Syntax.expression Syntax.cost) =
+and resolve_cost state scope ~clause_words ~names_result (cost : Syntax.cost) =
   resolve_resource state scope ~clause_words cost.resource;
   let bound =
     {
@@ -875,35 +866,27 @@ let rec list_generic_capabilities (type_ : Syntax.type_expression) : Syntax.name
               list_generic_capabilities argument
           | Count _ | Count_name _ -> [])
         path.arguments
-  | Function_type { inputs; output; clauses; _ } ->
+  | Function_type { inputs; output; uses; _ } ->
       List.concat_map
         (fun (input : Syntax.function_input) -> list_generic_capabilities input.type_)
-        (Syntax_walk.list_function_inputs inputs)
+        inputs
       @ Option.fold ~none:[] ~some:list_generic_capabilities output
-      @ List.concat_map
-          (fun (clause : Syntax.function_type_clause) ->
-            match clause.kind with
-            | Function_uses capabilities -> list_generic_capability_names capabilities
-            | Function_requires _ | Function_ensures _ | Function_modifies _ | Function_cost _ -> [])
-          clauses
+      @ List.filter_map
+          (fun (capability : Syntax.capability_reference) ->
+            match capability.kind with Generic_capability name -> Some name | _ -> None)
+          uses
   | View_type viewed -> list_generic_capabilities viewed
   | Self_type _ | Associated _ | Type_error -> []
-
-and list_generic_capability_names (capabilities : Syntax.capability_reference list) =
-  List.filter_map
-    (fun (capability : Syntax.capability_reference) ->
-      match capability.kind with
-      | Generic_capability name -> Some name
-      | Capability_path _ | Self_capabilities _ | Associated_capabilities _ -> None)
-    capabilities
 
 and list_used_generic_capabilities (clauses : Syntax.clause list) =
   List.concat_map
     (fun (clause : Syntax.clause) ->
       match clause.kind with
       | Uses uses ->
-          list_generic_capability_names
-            (List.map (fun (use : Syntax.capability_use) -> use.capability) uses)
+          List.filter_map
+            (fun (use : Syntax.capability_use) ->
+              match use.capability.kind with Generic_capability name -> Some name | _ -> None)
+            uses
       | Requires _ | Ensures _ | Decreases _ | Modifies _ | Cost _ | Clause_error -> [])
     clauses
 

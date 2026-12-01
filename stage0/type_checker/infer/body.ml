@@ -105,15 +105,11 @@ let check_callback_contracts state env (written : Syntax.parameter list)
       | Parameter_declaration
           {
             name;
-            type_ = { kind = Function_type { inputs = Named_inputs inputs; clauses; _ }; _ };
+            type_ =
+              { kind = Function_type { contract = Some { names; requires; ensures; _ }; _ }; _ };
             _;
           }
-        when List.exists
-               (fun (clause : Syntax.function_type_clause) ->
-                 match clause.kind with
-                 | Function_requires _ | Function_ensures _ -> true
-                 | Function_uses _ | Function_modifies _ | Function_cost _ -> false)
-               clauses -> (
+        when requires <> [] || ensures <> [] -> (
           match
             List.find_opt
               (fun (info : Types.parameter_info) -> info.name = name.text)
@@ -121,21 +117,17 @@ let check_callback_contracts state env (written : Syntax.parameter list)
           with
           | Some { type_ = Types.Function elaborated; _ } ->
               List.iter2
-                (fun (input_name, _) (mode, type_) ->
+                (fun input_name (mode, type_) ->
                   State.declare state input_name type_ ~binding:Let ~mode)
-                inputs elaborated.inputs;
+                names elaborated.inputs;
               let check_clause env (value : Syntax.expression) =
                 Solver.run_in_statement state env (Written value.id) (fun () ->
                     Expressions.check state env value Types.bool)
               in
+              List.iter (check_clause env) requires;
               List.iter
-                (fun (clause : Syntax.function_type_clause) ->
-                  match clause.kind with
-                  | Function_requires value -> check_clause env value
-                  | Function_ensures value ->
-                      check_clause { env with output = Some (Returns elaborated.output) } value
-                  | Function_uses _ | Function_modifies _ | Function_cost _ -> ())
-                clauses
+                (check_clause { env with output = Some (Returns elaborated.output) })
+                ensures
           | _ -> ())
       | _ -> ())
     written

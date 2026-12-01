@@ -530,7 +530,7 @@ let () =
         ~code:Repeated_clause ~at:"modifies state.b");
   Harness.test "ensures on a function type that is not a parameter's" (fun () ->
       Parse_support.expect_error "type T(visit: (fn(index: UInt64) ensures index < 3))"
-        ~code:Misplaced_callback_contract ~at:"ensures");
+        ~code:Misplaced_callback_contract ~at:"index < 3");
   Harness.test "ensures after a dot names the postcondition of a function passed" (fun () ->
       Parse_support.expect_definition
         "fn f(transform: fn(Int64) -> Int64)\n  ensures transform.ensures(1, 2)\n{}"
@@ -577,9 +577,9 @@ let () =
         ~code:Misplaced_condition ~at:"uses");
   Harness.test "requires on a function type that is not a parameter's" (fun () ->
       Parse_support.expect_error "type T(visit: (fn(index: UInt64) requires index < 3))"
-        ~code:Misplaced_callback_contract ~at:"requires";
+        ~code:Misplaced_callback_contract ~at:"index < 3";
       Parse_support.expect_error "fn f(visits: List[(fn(index: UInt64) requires index < 3)]) {}"
-        ~code:Misplaced_callback_contract ~at:"requires");
+        ~code:Misplaced_callback_contract ~at:"index < 3");
   Harness.test "generic parameters" (fun () ->
       Parse_support.expect_definition "fn f[Key: Hash + Ordered, count: UInt64]() {}"
         "(fn f[Key: Hash + Ordered, count: UInt64] () (block))");

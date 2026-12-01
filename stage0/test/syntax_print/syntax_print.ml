@@ -78,29 +78,34 @@ and show_type_argument = function
   | Count_name name -> name.text
   | Constraint (name, type_) -> name.text ^ " = " ^ show_type_expression type_
 
-and show_function_type { inputs; output; clauses; may_modify_captures } =
-  let show_input (input : Syntax.function_input) = show_moded input.mode input.type_ in
+and show_function_type { inputs; output; uses; costs; contract; may_modify_captures } =
+  let show_input index (input : Syntax.function_input) =
+    (match Option.map (fun (contract : Syntax.callback_contract) -> contract.names) contract with
+      | Some names -> (List.nth names index).text ^ ": "
+      | None -> "")
+    ^ show_moded input.mode input.type_
+  in
+  let show_all head show values =
+    match values with [] -> [] | _ -> [ make_form head (list show values) ]
+  in
+  let show_each head show values = List.map (fun value -> make_form head [ show value ]) values in
+  let requires, ensures, modifies =
+    match contract with
+    | Some { requires; ensures; modifies; _ } -> (requires, ensures, modifies)
+    | None -> ([], [], [])
+  in
   make_form "fn"
-    ([
-       make_form ""
-         (match inputs with
-         | Unnamed_inputs inputs -> List.map show_input inputs
-         | Named_inputs inputs ->
-             List.map
-               (fun ((name : Syntax.name), input) -> name.text ^ ": " ^ show_input input)
-               inputs);
-     ]
+    ([ make_form "" (List.mapi show_input inputs) ]
     @ [ show_optional (fun output -> "-> " ^ show_type_expression output) output ]
-    @ list show_function_type_clause clauses
+    @ show_all "uses" show_capability_reference uses
+    @ List.map
+        (fun ({ amortized; resource; bound; _ } : Syntax.function_cost) ->
+          show_cost_bound ~amortized resource Z.to_string bound)
+        costs
+    @ show_each "requires" show_expression requires
+    @ show_each "ensures" show_expression ensures
+    @ show_all "modifies" show_expression modifies
     @ if may_modify_captures then [ make_form "modifies" [ "captures" ] ] else [])
-
-and show_function_type_clause (clause : Syntax.function_type_clause) =
-  match clause.kind with
-  | Function_uses capabilities -> make_form "uses" (list show_capability_reference capabilities)
-  | Function_requires value -> make_form "requires" [ show_expression value ]
-  | Function_ensures value -> make_form "ensures" [ show_expression value ]
-  | Function_modifies parts -> make_form "modifies" (list show_expression parts)
-  | Function_cost cost_ -> show_cost Z.to_string cost_
 
 and show_moded written type_ =
   (match written with Some written -> show_mode written ^ " " | None -> "")
@@ -155,12 +160,17 @@ and show_clause (clause : Syntax.clause) =
     | Ensures value -> make_form "ensures" [ show_expression value ]
     | Decreases measures -> make_form "decreases" (list show_expression measures)
     | Modifies parts -> make_form "modifies" (list show_expression parts)
-    | Cost cost_ -> show_cost show_expression cost_
+    | Cost cost_ -> show_cost cost_
     | Clause_error -> "error")
     clause.condition
 
-and show_cost : 'amount. ('amount -> string) -> 'amount Syntax.cost -> string =
- fun show_amount { amortized; resource; bound } ->
+and show_cost { amortized; resource; bound } =
+  show_cost_bound ~amortized resource show_expression bound
+
+and show_cost_bound :
+    'amount.
+    amortized:bool -> Syntax.resource -> ('amount -> string) -> 'amount Syntax.bound -> string =
+ fun ~amortized resource show_amount bound ->
   let resource =
     match resource with
     | Metric metric -> Language.Metric.show metric
@@ -299,7 +309,7 @@ and show_loop_clause (clause : Syntax.loop_clause) =
     (match clause.kind with
     | Invariant value -> make_form "invariant" [ show_expression value ]
     | Loop_decreases measures -> make_form "decreases" (list show_expression measures)
-    | Loop_cost cost_ -> show_cost show_expression cost_)
+    | Loop_cost cost_ -> show_cost cost_)
     clause.condition
 
 and show_statement (statement : Syntax.statement) =
