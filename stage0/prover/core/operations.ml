@@ -129,6 +129,11 @@ let translate_arithmetic (symbolic_state : State.symbolic_state) (site : Invocat
         | Subtract when unsigned -> Logic.less_equal (Integer low) exact
         | _ -> Encoding.make_in_range ty exact)
   | None -> ());
+  if operation = Remainder then
+    Facts.assume symbolic_state
+      Logic.(
+        not_ (equal right (int 0))
+        ==> equal left (add (multiply right (truncated_divide left right)) exact));
   exact
 
 let make_float_fits source target value =

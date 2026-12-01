@@ -548,7 +548,9 @@ let truncated_divide left right =
        (negate (div (negate left) right))
        (div (negate left) (negate right)))
 
-let truncated_remainder left right = subtract left (multiply right (truncated_divide left right))
+let truncated_remainder left right =
+  let modulo dividend = Operation (Mod, [ dividend; right ]) in
+  ite (greater_equal left (Integer Z.zero)) (modulo left) (negate (modulo (negate left)))
 
 let integer_of_bits ~is_signed ~width bits =
   let unsigned = Operation (Bv2nat, [ bits ]) in
