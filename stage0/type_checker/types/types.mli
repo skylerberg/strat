@@ -48,7 +48,7 @@ and capability =
 and condition = bound_condition list
 and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = private capability list
-and cost = { amortized : bool; resource : resource; bound : cost_bound }
+and cost = { amortized : bool; expected : bool; resource : resource; bound : cost_bound }
 and modified = { position : int; field_path : string list; is_elements : bool }
 
 and resource =
@@ -211,6 +211,7 @@ type parameter_info = { name : string; mode : Language.Mode.t; type_ : ty; has_d
 
 val list_capture_free_parameters : parameter_info list -> string list
 val mentions_specification_only_type : parameter_info list -> result -> bool
+val never_allocates : function_type -> bool
 
 type signature = {
   generics : generic list;

@@ -9,6 +9,9 @@ type t =
   | After_concatenation
   | Concatenation_preserves_divergence
   | Encodings_diverge
+  | Seed
+  | Run_seed
+  | Seed_total
   | Copyable
   | Plain
   | Storable
@@ -194,6 +197,9 @@ let items =
     (After_concatenation, [ "core" ], "after_concatenation");
     (Concatenation_preserves_divergence, [ "core" ], "concatenation_preserves_divergence");
     (Encodings_diverge, [ "core" ], "encodings_diverge");
+    (Seed, [ "core" ], "Seed");
+    (Run_seed, [ "core" ], "seed");
+    (Seed_total, [ "core" ], "seed_total");
     (Copyable, [ "core" ], "Copyable");
     (Plain, [ "core" ], "Plain");
     (Storable, [ "core" ], "Storable");

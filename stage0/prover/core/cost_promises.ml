@@ -105,3 +105,76 @@ let check_promise ?cited (symbolic_state : State.symbolic_state) promise
             else Own_promise { counting; clause });
        })
     goal
+
+let seed_count =
+  let modulus = Z.of_string "2305843009213693951" in
+  Logic.Integer (Z.mul modulus (Z.mul modulus modulus))
+
+let is_seed_call = function
+  | Logic.Apply ((Logic.Symbol.Function { callee; _ } | Limited { callee; _ }), []) ->
+      Well_known.is Run_seed callee
+  | _ -> false
+
+let total_over_seeds (symbolic_state : State.symbolic_state) bound =
+  let total_path = Well_known.make_path Seed_total in
+  let measure_type =
+    match Contracts.read_signature symbolic_state.environment total_path with
+    | Some { parameters = [ { type_ = Types.Function measure_type; _ } ]; _ } -> measure_type
+    | Some _ | None -> Facts.raise_bug "`core.seed_total` takes no measure of a seed"
+  in
+  let seed_sort =
+    match measure_type.inputs with
+    | [ (_, seed_type) ] -> Encoding.sort_of seed_type
+    | _ -> Facts.raise_bug "a measure of a seed takes one seed"
+  in
+  let parameter = Query.make_variable "parameter" ~numbers:[ 0 ] in
+  let definition =
+    Logic.map_bottom_up
+      (fun term -> if is_seed_call term then Logic.Symbol parameter else term)
+      bound
+  in
+  let measure_sort = Encoding.sort_of (Types.Function measure_type) in
+  let measure =
+    Facts.declare_value_symbol symbolic_state
+      (Logic.Symbol.Lambda { sorts = [ seed_sort ]; definition })
+      measure_sort
+  in
+  Facts.add_theorem symbolic_state ~because:(Defines measure)
+    (Logic.forall
+       ( [ (parameter, seed_sort) ],
+         Logic.equal
+           (Callbacks.apply_function measure_type measure [ Logic.Symbol parameter ])
+           definition ));
+  let total =
+    Contract_axioms.declare_function symbolic_state.query ~path:total_path ~type_arguments:[]
+      ~sorts:[ measure_sort ] ~result_type:Types.Integer
+  in
+  Logic.Apply (total, [ measure ])
+
+let check_expected_promise (symbolic_state : State.symbolic_state) ~(at : State.symbolic_state)
+    ~location ~(written_in : State.source) ~(costs : Mir.cost list) (expected : Mir.cost) =
+  let clause = Facts.quote written_in expected.origin in
+  let plain =
+    List.find_map
+      (fun (cost : Mir.cost) ->
+        match cost.bound with
+        | Order_of amount
+          when cost.resource = expected.resource && cost.amortized = expected.amortized ->
+            Some (cost, amount)
+        | Order_of _ | At_most _ | Exactly _ -> None)
+      costs
+  in
+  match (plain, expected.bound) with
+  | Some (plain_cost, plain_amount), Order_of expected_amount ->
+      let reading = State.without_obligations at in
+      let _, plain_term = Validity.read_specification reading plain_amount in
+      let _, expected_term = Validity.read_specification reading expected_amount in
+      Obligations.oblige symbolic_state location ~holds_when:expected.holds_when
+        (Expected_cost_promise { clause; plain = Some (Facts.quote written_in plain_cost.origin) })
+        (Logic.less_equal
+           (total_over_seeds symbolic_state plain_term)
+           (Logic.multiply expected_term seed_count))
+  | _ ->
+      Obligations.oblige symbolic_state location ~holds_when:expected.holds_when
+        (Expected_cost_promise { clause; plain = None })
+        (Logic.Boolean false)

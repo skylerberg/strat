@@ -1263,7 +1263,7 @@ fn serve(listener: mut Listener)
 ### Cost clauses
 
 ```ebnf
-cost        = [ "amortized" ] resource bound ;
+cost        = [ "amortized" ] [ "expected" ] resource bound ;
 resource    = "time" | "allocations" | "allocated_bytes"
             | "calls" "(" call_target ")" ;
 call_target = LOWER_NAME | path_type [ "." LOWER_NAME ] ;
@@ -1390,6 +1390,36 @@ fn List[Element].push(mut self, item: own Element)
 - **Capability method `O(...)` bounds** (plain or amortized) include changes
   in the provider's potential, checked in the `impl`. A `provide` block's
   enclosing plain bound pays for the provider's initial potential on entry.
+
+#### Expected costs
+
+```truss
+fn probe() -> UInt64
+  cost time O(1 + core.seed().point % 2)
+  cost expected time O(2)
+{
+  proof {
+    core.seed_total_is_bounded(fn(each) { 1 + each.point % 2 }, bound: 2)
+  }
+  0
+}
+```
+
+- A program has one seed, `core.seed()`, of type `core.Seed`. The
+  runtime draws it uniformly from the values of `core.Seed` when the program
+  starts, and proofs know only that it is one of them.
+- A plain cost bound holds for every seed. `cost expected R O(f)` bounds the
+  average over every seed of the cost, for every input.
+- `expected` applies only to `O(...)` bounds on `time`, `allocations`, or
+  `allocated_bytes`, never to a loop's `cost`.
+- **An expected bound averages the function's plain bound** on the same
+  resource, with the same `amortized`: the function must state a plain
+  `cost R O(h)`, and the proof must show `core.seed_total(fn(s) { h' }) <=
+  f * core.seed_count()`, where `h'` is `h` with `core.seed()` replaced by
+  `s`. A theorem called in a `proof` block, such as
+  `core.seed_total_is_bounded`, gives this fact. Because the actual cost is
+  `O(h)` for every seed, its average is then `O(f)`.
+- Callers count a callee's plain bound, never its expected bound.
 
 ### Function types
 
@@ -3102,7 +3132,8 @@ A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
   A call through a trait bound or function value is treated as potentially
   allocating unless the trait method or function type declares
   `cost allocations == 0` (`Equal`, `Ordered`, `Hash`, and `Countable`
-  declare this). Specifications needing properties of allocating calls
+  declare this) or mentions a specification-only type, since a value of
+  such a type never runs. Specifications needing properties of allocating calls
   reference the call made in code or reason through `core.Model`.
 - Proof blocks, loop clauses, theorems, and functions mentioning
   specification-only types never run, so they never allocate and theorems

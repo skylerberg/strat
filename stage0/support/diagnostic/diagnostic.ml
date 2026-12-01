@@ -59,6 +59,7 @@ module Code = struct
     | Cost_word
     | Loop_cost_bound
     | Amortized_bound
+    | Expected_bound
     | Function_type_cost_bound
     | Function_type_names
     | Misplaced_callback_contract
@@ -353,6 +354,7 @@ module Code = struct
     | Cost_word -> "cost_word"
     | Loop_cost_bound -> "loop_cost_bound"
     | Amortized_bound -> "amortized_bound"
+    | Expected_bound -> "expected_bound"
     | Function_type_cost_bound -> "function_type_cost_bound"
     | Function_type_names -> "function_type_names"
     | Misplaced_callback_contract -> "misplaced_callback_contract"

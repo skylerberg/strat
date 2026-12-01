@@ -152,6 +152,7 @@ and bound = Order_of of formula | At_most of formula | Exactly of formula
 and cost = {
   origin : Source.origin;
   amortized : bool;
+  expected : bool;
   resource : Core.resource;
   bound : bound;
   holds_when : Types.condition;

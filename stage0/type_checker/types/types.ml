@@ -48,7 +48,7 @@ and capability =
 and condition = bound_condition list
 and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = capability list
-and cost = { amortized : bool; resource : resource; bound : cost_bound }
+and cost = { amortized : bool; expected : bool; resource : resource; bound : cost_bound }
 and modified = { position : int; field_path : string list; is_elements : bool }
 
 and resource =
@@ -828,6 +828,10 @@ let list_capture_free_parameters parameters =
       | Own, Function _ -> Some parameter.name
       | _ -> None)
     parameters
+
+let never_allocates (function_type : function_type) =
+  states_no_allocation function_type.costs
+  || Option.is_some (find_specification_only_type (Function function_type))
 
 let mentions_specification_only_type parameters output =
   List.exists

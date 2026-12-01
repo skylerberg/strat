@@ -722,7 +722,8 @@ and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib
             in
             Some
               (Result.map
-                 (fun resource -> { Types.amortized = cost.amortized; resource; bound })
+                 (fun resource ->
+                   { Types.amortized = cost.amortized; expected = cost.expected; resource; bound })
                  resource)
         | _ -> None)
       clauses
@@ -766,9 +767,9 @@ let list_constant_costs (clauses : Syntax.clause list) : Types.cost list =
   List.filter_map
     (fun (clause : Syntax.clause) ->
       match clause.kind with
-      | Cost { amortized; resource = Metric metric; bound } when clause.condition = [] ->
+      | Cost { amortized; expected; resource = Metric metric; bound } when clause.condition = [] ->
           Option.map
-            (fun bound -> { Types.amortized; resource = Metric metric; bound })
+            (fun bound -> { Types.amortized; expected; resource = Metric metric; bound })
             (find_literal_bound bound)
       | _ -> None)
     clauses
