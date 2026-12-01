@@ -12,6 +12,9 @@ differs and a verdict:
 
 A regression is fixed in stage1, and its test is ported with the fix.
 
+Some tests that were not ported are omitted here because we have deemed that we
+do not want to pot them.
+
 ## Lexer
 
 | stage0 test | Divergence | Verdict |
@@ -196,37 +199,6 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "--no-server before the command is read as an option of the command" | stage1 has no background process: every command runs in its own process, recomputes everything, and holds no database for another command to take, stop, or report. | Regression |
-| "a synchronization reports a file written in a watched directory and no skipped directory, or asks for a rescan where events can arrive late" | As above. | Regression |
-| "a watcher reports that its cookie directory was removed" | As above. | Regression |
-| "a second process reports that the project's database is open elsewhere" | As above. | Regression |
-| "a command takes the project's database from a background process of another build" | As above. | Regression |
-| "stop ends the background process of another build" | As above. | Regression |
-| "stop leaves the background processes of other projects running, and --all ends them" | As above. | Regression |
-| "status lists the package databases that the background processes hold" | As above. | Regression |
-| "stop outside any project asks for --all, and exits with 2" | As above. | Regression |
-| "a background process that stops leaves none of its files in the cache" | As above. | Regression |
-| "a command outside any project runs without a background process" | As above. | Regression |
-| "help and usage errors inside a project start no background process" | As above. | Regression |
-| "--no-server after -- is an argument of the program" | As above. | Regression |
-| "a background process whose project is deleted ends, and does not make the project again" | As above. | Regression |
-| "a background process that has answered a command removes the files of an ended one" | As above. | Regression |
-| "a background process does its periodic work while its project keeps changing" | As above. | Regression |
-| "a background process sees an edit to a path package, outside the directory it watches" | As above. | Regression |
-| "TRUSS_DATABASE_COUNTS=1 writes the database's work during the command, by stage" | As above. | Regression |
-| "a second release build of an unchanged package computes no body, proof obligations, or code" | As above. | Regression |
-| "a command line is parsed and run as the client would run it" | As above. | Regression |
-| "the help lists clean and lsp" | stage1 keeps no cache directory, so its driver has no `clean` command and no check of who can write the cache. | Regression |
-| "clean --help shows the cache directory and deletes nothing" | As above. | Regression |
-| "clean ends the background processes and deletes the cache directory" | As above. | Regression |
-| "a command refuses a cache that other users can write, and exits with 2" | As above. | Regression |
-| "lsp --help shows the command's help" | stage1 has no language server: its driver has no `lsp` command, reads no JSON-RPC, and checks no open file in place of the file on disk. | Regression |
-| "an open file of a path package is checked in place of the file on disk" | As above. | Regression |
-| "JSON with escapes and a surrogate pair is read" | As above. | Regression |
-| "a position counts UTF-16 code units, and an offset is its inverse" | As above. | Regression |
-| "an open file's text is checked in place of the file on disk" | As above. | Regression |
-| "the server answers initialize, an unsupported request, and shutdown" | As above. | Regression |
-| "an open file's check is published, and cleared once it is closed" | As above. | Regression |
 | "show finds a definition of a package with an owner by its full path" | stage1's driver has no `show` command, so nothing lists a definition, a type's methods and impls, or a module. | Regression |
 | "show lists the public definitions of a package with an owner" | As above. | Regression |
 | "show finds a public definition of another package where the directory has no valid package" | As above. | Regression |
