@@ -421,3 +421,172 @@ probe, so the test has nothing to read.
 | "a constant drawn from the seed is computed when the program starts" | The test sets `TRUSS_SEED` in the process that runs the tests. A Truss test cannot set a variable of its own process, and stage1's `Backend.run_tests` passes no variables to the tests it starts. | Neutral |
 | "a program reads the seed that TRUSS_SEED states" | As above. | Neutral |
 | "the test runner reports each test's outcome, message, and echo output, a leak, and a worker that ends without a word" | The test builds a test program from fragments it writes by hand, among them one that leaks a block and one that calls `exit`. stage1's backend builds a test program only from the tests it lowers itself, so a test cannot give it such fragments. | Neutral |
+
+## Command-line interface
+
+| stage0 test | Divergence | Verdict |
+|---|---|---|
+| "--no-server before the command is read as an option of the command" | stage1 has no background process: every command runs in its own process, recomputes everything, and holds no database for another command to take, stop, or report. | Regression |
+| "a synchronization reports a file written in a watched directory and no skipped directory, or asks for a rescan where events can arrive late" | As above. | Regression |
+| "a watcher reports that its cookie directory was removed" | As above. | Regression |
+| "a second process reports that the project's database is open elsewhere" | As above. | Regression |
+| "a command takes the project's database from a background process of another build" | As above. | Regression |
+| "stop ends the background process of another build" | As above. | Regression |
+| "stop leaves the background processes of other projects running, and --all ends them" | As above. | Regression |
+| "status lists the package databases that the background processes hold" | As above. | Regression |
+| "stop outside any project asks for --all, and exits with 2" | As above. | Regression |
+| "a background process that stops leaves none of its files in the cache" | As above. | Regression |
+| "a command outside any project runs without a background process" | As above. | Regression |
+| "help and usage errors inside a project start no background process" | As above. | Regression |
+| "--no-server after -- is an argument of the program" | As above. | Regression |
+| "a background process whose project is deleted ends, and does not make the project again" | As above. | Regression |
+| "a background process that has answered a command removes the files of an ended one" | As above. | Regression |
+| "a background process does its periodic work while its project keeps changing" | As above. | Regression |
+| "a background process sees an edit to a path package, outside the directory it watches" | As above. | Regression |
+| "TRUSS_DATABASE_COUNTS=1 writes the database's work during the command, by stage" | As above. | Regression |
+| "a second release build of an unchanged package computes no body, proof obligations, or code" | As above. | Regression |
+| "a command line is parsed and run as the client would run it" | As above. | Regression |
+| "the help lists clean and lsp" | stage1 keeps no cache directory, so its driver has no `clean` command and no check of who can write the cache. | Regression |
+| "clean --help shows the cache directory and deletes nothing" | As above. | Regression |
+| "clean ends the background processes and deletes the cache directory" | As above. | Regression |
+| "a command refuses a cache that other users can write, and exits with 2" | As above. | Regression |
+| "lsp --help shows the command's help" | stage1 has no language server: its driver has no `lsp` command, reads no JSON-RPC, and checks no open file in place of the file on disk. | Regression |
+| "an open file of a path package is checked in place of the file on disk" | As above. | Regression |
+| "JSON with escapes and a surrogate pair is read" | As above. | Regression |
+| "a position counts UTF-16 code units, and an offset is its inverse" | As above. | Regression |
+| "an open file's text is checked in place of the file on disk" | As above. | Regression |
+| "the server answers initialize, an unsupported request, and shutdown" | As above. | Regression |
+| "an open file's check is published, and cleared once it is closed" | As above. | Regression |
+| "show finds a definition of a package with an owner by its full path" | stage1's driver has no `show` command, so nothing lists a definition, a type's methods and impls, or a module. | Regression |
+| "show lists the public definitions of a package with an owner" | As above. | Regression |
+| "show finds a public definition of another package where the directory has no valid package" | As above. | Regression |
+| "a function's signature is its text without its body" | As above. | Regression |
+| "a type is shown with its methods" | As above. | Regression |
+| "a standard library type is shown with its file" | As above. | Regression |
+| "a type is shown with an impl that names it by its module's path" | As above. | Regression |
+| "a type is shown without the impls of another module's type of the same name" | As above. | Regression |
+| "a built-in type is shown by its name with its methods and its impls" | As above. | Regression |
+| "a dependency's type is shown with its impls of public traits only" | As above. | Regression |
+| "a dependency's opaque type is shown with its derives and without its representation" | As above. | Regression |
+| "a dependency's module is shown with its law proofs and without its tests" | As above. | Regression |
+| "a built-in type is shown with an impl that the project writes for it" | As above. | Regression |
+| "a prelude type and a prelude trait are shown by their names" | As above. | Regression |
+| "a method written in an impl is shown through the implementing type" | As above. | Regression |
+| "a method of `List` is shown through `List` and through `Array`" | As above. | Regression |
+| "methods are shown by their exact name" | As above. | Regression |
+| "a type is shown with its methods and its impls" | As above. | Regression |
+| "a module is shown without repeating the methods written in its traits and impls" | As above. | Regression |
+| "a trait's method is shown through a type that implements the trait" | As above. | Regression |
+| "a derived trait's method is shown through the type that derives it" | As above. | Regression |
+| "a missing member is reported with the type's listing" | As above. | Regression |
+| "a built-in type that no definition names is shown as having nothing to show" | As above. | Regression |
+| "renaming a function rewrites every reference in the package" | stage1's driver has no `rename` command. | Regression |
+| "a rename that would cause a diagnostic changes nothing" | As above. | Regression |
+| "renaming a module moves its files and rewrites its uses and full paths" | As above. | Regression |
+| "renaming a module reached through its parent's import rewrites the names after the import" | As above. | Regression |
+| "renaming a module writes the full path of a submodule reached through its import" | As above. | Regression |
+| "renaming in a package with an owner rewrites a full path into it" | As above. | Regression |
+| "renaming a module of a package with an owner rewrites its uses and full paths" | As above. | Regression |
+| "renaming a method rewrites its calls" | As above. | Regression |
+| "renaming a member constant rewrites its uses" | As above. | Regression |
+| "a method is renamed by a suffix of its path" | As above. | Regression |
+| "a new name with a full path is checked against the renamed definition's module" | As above. | Regression |
+| "a suffix that names two definitions renames neither" | As above. | Regression |
+| "a position's line and column count characters, as diagnostics do" | As above. | Regression |
+| "explaining a name gives its meaning and the signature it refers to" | stage1's driver has no `explain`, `dependents`, `dependencies`, or `hole` command, so nothing answers what a name means, what reads a definition, or what a hole must be. | Regression |
+| "explaining a definition's declared name gives the definition" | As above. | Regression |
+| "explaining a method call's callee gives the method" | As above. | Regression |
+| "explaining a variable where it is bound gives its type" | As above. | Regression |
+| "dependents say which definitions read a definition's interface, and which its contract" | As above. | Regression |
+| "dependencies list the parts of other definitions that a definition reads" | As above. | Regression |
+| "a mut self method's dependents are found by its name without the receiver" | As above. | Regression |
+| "a definition is found by its full path and by every suffix of its path" | As above. | Regression |
+| "a suffix that ends inside a name finds nothing" | As above. | Regression |
+| "a built-in type has no definition whose dependents could be listed" | As above. | Regression |
+| "a name that is not a path is refused" | As above. | Regression |
+| "a method of an impl is found through the implementing type" | As above. | Regression |
+| "a hole has the type it must have and the names in scope with theirs" | As above. | Regression |
+| "a hole whose type nothing fixes, such as one interpolated, is not decided yet" | As above. | Regression |
+| "adding a package writes its entry, and a line for it and for each package it brings" | stage1's driver has no `add`, `upgrade`, or `publish` command, and reads no registry, store, or lock file. | Regression |
+| "a package is added at the version it was published with, and nothing newer" | As above. | Regression |
+| "a package is added at the version written after @" | As above. | Regression |
+| "a package the registry does not hold is not added, and the manifest is left as it was" | As above. | Regression |
+| "a dependency with no line in the lock file is reported once, by the lock file" | As above. | Regression |
+| "registry packages that depend on each other in a cycle are a problem, and none is built" | As above. | Regression |
+| "a project's package and a registry package that depend on each other form a cycle" | As above. | Regression |
+| "a lock file that is not the one the manifests give is a problem" | As above. | Regression |
+| "a line that no package uses is a problem" | As above. | Regression |
+| "files in the registry that do not have the lock file's hash are not used" | As above. | Regression |
+| "a package that is not in the store cannot be had without a registry" | As above. | Regression |
+| "a project's package takes the place of the registry's package of its name" | As above. | Regression |
+| "a registry package that does not check with this toolchain is a problem that names it" | As above. | Regression |
+| "upgrading moves a package to its newest version and says so" | As above. | Regression |
+| "upgrading a package that is at its newest version changes nothing" | As above. | Regression |
+| "an upgrade says which signatures the project reads change, and which code breaks" | As above. | Regression |
+| "an upgrade says which packages would hold a capability they did not" | As above. | Regression |
+| "a package is published at the version it is given, and holds its files" | As above. | Regression |
+| "a version that is not three numbers is not published" | As above. | Regression |
+| "a version whose first number is not the one at the end of the name is not published" | As above. | Regression |
+| "the name suggested for the next major version replaces the number at the end of the name" | As above. | Regression |
+| "a release needs a version higher than the newest release's" | As above. | Regression |
+| "a package with no owner in its name is not published" | As above. | Regression |
+| "a package with an error is not published" | As above. | Regression |
+| "a package with a todo or an echo is not published, and each is listed" | As above. | Regression |
+| "a package whose test fails is not published" | As above. | Regression |
+| "a package whose tests pass is published" | As above. | Regression |
+| "a package is published with the versions of the packages its code uses" | As above. | Regression |
+| "a published package is used by another project, with its dependencies at publication" | As above. | Regression |
+| "a dependency that only a package's tests use is left out of its published lock file" | As above. | Regression |
+| "a package that depends on one of its project's that is not published is refused" | As above. | Regression |
+| "a name that is not a package's makes nothing" | stage1's driver has no `new` or `install` command. | Regression |
+| "a new package with an owner is made in a directory named without it" | As above. | Regression |
+| "a new package checks cleanly" | As above. | Regression |
+| "install builds the package's program into --root/bin and runs it" | As above. | Regression |
+| "a path is shown relative to the directory it is read from" | stage1 shows every file by its path from the project's root, so it has no path relative to the working directory to show. | Neutral |
+| "build refuses a program that can reach a hole in a proof" | stage1 refuses a release build only where `main`'s code reaches a `todo`, an `echo`, or a type defined as todo. A `todo` in a proof, a contract, a theorem, a law's proof, or the body of a function that a proof relies on leaves the proof unfinished, and stage1 builds the program anyway. | Regression |
+| "build refuses a program that can reach a hole in a contract" | As above. | Regression |
+| "build refuses a program whose proof relies on a theorem that relies on a hole" | As above. | Regression |
+| "build refuses a program whose proof relies on a function whose body is a todo" | As above. | Regression |
+| "build refuses a program that gives generic code an impl whose law proof is a hole" | As above. | Regression |
+| "build refuses a program that gives generic code an unfinished impl of a trait with a law" | As above. | Regression |
+| "a hole blocks the tests that can reach it, and only those" | stage1 lists no holes, so nothing says which tests and which `main` a hole blocks, and the type that a hole must have. | Regression |
+| "a hole in a capability's method blocks the tests and main that call the method" | As above. | Regression |
+| "a hole in a theorem that main's proofs rely on blocks main" | As above. | Regression |
+| "a hole blocks a test that also reaches a type defined as todo" | As above. | Regression |
+| "a hole blocks the tests that can reach it while other code has errors" | As above. | Regression |
+| "a type defined as todo is a hole" | As above. | Regression |
+| "a type defined as todo blocks main and the tests that reach it, and only those" | As above. | Regression |
+| "a file narrows the tests to those defined in it" | stage1's `test` command matches each path it is given against the file's path from the project's root, so a path written from elsewhere, such as an absolute path, selects no test. | Regression |
+| "the file-system root as a path keeps every test" | As above: `/` is no prefix of any path from the project's root, so it selects no test. | Regression |
+| "the status line is cut by characters, never inside one" | stage1's status line hands its text to the terminal whole and cuts nothing to the terminal's width, so a status longer than the terminal wraps, and erasing it with `\r` leaves its first rows on the screen. | Regression |
+
+## Commands of the driver
+
+These stage0 tests run a command of the compiler and read what it prints or
+the status it exits with. stage1's driver has the command, but the probes
+cannot run it: AGENTS.md keeps the stage1 driver from being built for
+routine testing, and the driver writes to the console, which a test cannot
+capture in its own process. The behavior is tested where it has a function
+of its own, as listed in the other suites; the command around it is not.
+
+| stage0 test | Divergence | Verdict |
+|---|---|---|
+| "a diagnostic and a failed test name a file the same way from any working directory" | The test runs the driver and reads its output or exit status. | Neutral |
+| "a dependency nothing uses is a warning" | As above. | Neutral |
+| "check proves, and reports each unproven obligation" | As above. | Neutral |
+| "check --skip-proofs skips proving" | As above. | Neutral |
+| "test --skip-proofs skips proving and runs tests" | As above. | Neutral |
+| "build --dev builds with the development profile without a dSYM bundle" | As above. | Neutral |
+| "build --dev --skip-proofs skips proving and builds" | As above. | Neutral |
+| "test runs no test while a proof fails" | As above. | Neutral |
+| "run runs no program while a proof fails" | As above. | Neutral |
+| "test runs the tests of a proof left todo, and stops one at the operation it covers" | As above. | Neutral |
+| "check does not prove code that has a type error" | As above. | Neutral |
+| "check proves code whose only diagnostics are warnings" | As above. | Neutral |
+| "printing erases the status line first, and a terminal alone shows one" | As above. | Neutral |
+| "a timed command leaves each stage's last status and duration when the next one begins" | As above. | Neutral |
+| "a timed command leaves no stage on a standard error that is no terminal, or with JSON" | As above. | Neutral |
+| "truss test shows the echo output of a passing test" | As above. | Neutral |
+| "truss test shows a failed test's output, and --json gives each test's output" | As above. | Neutral |
+| "check separates its diagnostics and its summary with blank lines, uncolored" | As above. | Neutral |
+| "check colors the severities and their counts when its output is colored" | As above. | Neutral |
