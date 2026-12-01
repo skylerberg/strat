@@ -382,7 +382,7 @@ let read_operand (symbolic_state : State.symbolic_state) run (operand : Mir.oper
       | Integer number -> Logic.Integer number
       | Float number -> (
           match Encoding.find_float_format ty with
-          | Some format -> Operations.make_float_literal format number
+          | Some format -> Logic.make_float_literal format number
           | None -> Facts.raise_unsupported Whole_definition Float_literal_without_type)
       | Boolean truth -> Logic.Boolean truth)
 
@@ -1274,15 +1274,11 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
   | Proof code ->
       Some (State.restrict symbolic_state (Logic.not_ (Values.run_ghost_code symbolic_state code)))
   | Evaluated_assert code ->
-      let symbol =
-        Logic.Symbol.Evaluated
-          (Assertion
-             {
-               definition = symbolic_state.source.key.path;
-               condition = Source.locate_origin statement.origin;
-             })
-      in
+      let definition = symbolic_state.source.key.path
+      and condition = Source.locate_origin statement.origin in
+      let symbol = Logic.Symbol.Evaluated_assertion { definition; condition } in
       Query.declare symbolic_state.query (Logic.Constant (symbol, Logic.Bool));
+      Values.note_run symbolic_state (Assertion { definition; condition }) symbol;
       let _, holds =
         State.run_as_specification ~is_ghost:true symbolic_state (fun specification ->
             Lambdas.run_code specification code ~type_:Types.bool)

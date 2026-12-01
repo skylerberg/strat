@@ -148,3 +148,4 @@ val map :
 val list_arguments_at : t -> Syntax.id -> Types.argument list
 val exists_type : (Types.ty -> bool) -> t -> bool
 val publish : t -> published
+val union_published : published -> published -> published

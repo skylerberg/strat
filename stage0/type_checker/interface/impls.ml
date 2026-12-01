@@ -19,10 +19,8 @@ let find_head = function Types.Named { path; _ } -> Some path | _ -> None
 let list_impls_for_type (lookups : Lookups.t) (type_ : Path.t) package =
   lookups.list_impls_of_type package type_
 
-let list_impls_of_trait_for_type lookups ~trait ~type_ package =
-  List.filter_map
-    (fun (indexed_trait, impl) -> if Path.equal indexed_trait trait then Some impl else None)
-    (list_impls_for_type lookups type_ package)
+let list_impls_of_trait_for_type (lookups : Lookups.t) ~trait ~type_ package =
+  lookups.list_impls_of_trait_for_type package ~trait ~type_
 
 let list_impls_of_trait (lookups : Lookups.t) ~trait package =
   List.sort_uniq Path.compare (lookups.list_impls_of_trait package trait)

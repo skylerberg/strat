@@ -2173,12 +2173,19 @@ let () =
       Support.expect_codes ~check
         Fixtures.Ownership.widened_capture_modifying_function_passed_in_two_branches
         [ "ownership.data_race"; "ownership.data_race" ]);
-  Harness.test "a call cannot take a function that may modify its captures twice" (fun () ->
-      expect_one_diagnostic ~says:"may modify its captures and is passed to"
-        Fixtures.Ownership.capture_modifying_function_passed_twice_to_one_call
-        "ownership.conflicting_loan";
-      expect_one_diagnostic ~says:"may modify its captures and is passed to"
-        Fixtures.Ownership.capture_modifying_function_passed_beside_a_lambda_that_calls_it
+  Harness.test "a call takes a function that may modify its captures through two arguments"
+    (fun () ->
+      expect_fine Fixtures.Ownership.capture_modifying_function_passed_twice_to_one_call;
+      expect_fine Fixtures.Ownership.capture_modifying_function_passed_beside_a_lambda_that_calls_it);
+  Harness.test "two branches cannot call two functions that may modify their captures" (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.two_capture_modifying_functions_called_in_two_branches
+        [ "ownership.data_race"; "ownership.data_race" ]);
+  Harness.test "two lambdas of one call modify the same variable" (fun () ->
+      expect_fine Fixtures.Ownership.lambdas_modifying_one_variable_in_one_call);
+  Harness.test "a lambda cannot read a variable that another lambda of the call modifies" (fun () ->
+      expect_one_diagnostic ~says:"is modified by a lambda passed to"
+        Fixtures.Ownership.lambda_reading_a_variable_another_lambda_modifies
         "ownership.conflicting_loan");
   Harness.test "a lambda cannot modify a variable that its other captures view" (fun () ->
       expect_one_diagnostic ~says:"is modified by a lambda passed to"

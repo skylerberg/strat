@@ -480,11 +480,12 @@ let check_irrefutable context (written : Core.pattern) : Catalog.Inference.t lis
       ]
   | None -> []
 
-let check_definition context (definition : Core.definition) =
+let check_with walk (lookups : Lookups.t) (key : Names.key) =
+  let context = { lookups; module_ = key.module_ } in
   let diagnostics = ref [] in
   let report site_diagnostics = diagnostics := List.rev_append site_diagnostics !diagnostics in
   let report_refutable written = report (check_irrefutable context written) in
-  Core_walk.walk_definition
+  walk
     {
       Core_walk.ignore_all with
       expression =
@@ -501,11 +502,11 @@ let check_definition context (definition : Core.definition) =
           | Evaluate _ | Assign _ | Compound_assign _ | While _ | Parallel _ | Concurrent _
           | Proof _ | Assert _ | Yield _ ->
               ());
-    }
-    definition;
-  List.rev !diagnostics
+    };
+  List.rev_map (fun diagnostic -> Catalog.Inference diagnostic) !diagnostics
 
-let check (lookups : Lookups.t) (key : Names.key) (form : Core.t) =
-  List.map
-    (fun diagnostic -> Catalog.Inference diagnostic)
-    (check_definition { lookups; module_ = key.module_ } form.definition)
+let check_contract lookups key (form : Core.t) =
+  check_with (fun visit -> Core_walk.walk_definition visit form.definition) lookups key
+
+let check_body lookups key (body : Core.block) =
+  check_with (fun visit -> Core_walk.walk_block visit body) lookups key

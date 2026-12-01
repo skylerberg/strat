@@ -213,7 +213,12 @@ let check_body context (actions : Actions.t) moves =
             (fun first_index (first : Actions.borrowed_argument) ->
               List.iteri
                 (fun second_index (second : Actions.borrowed_argument) ->
-                  if second_index > first_index then begin
+                  if
+                    second_index > first_index
+                    && not
+                         (Actions.modifies_through_captures first
+                         && Actions.modifies_through_captures second)
+                  then begin
                     let reported = ref false in
                     let check_pair (owner : Actions.borrowed_argument) exclusive also =
                       if not !reported then
@@ -455,7 +460,7 @@ let check_body context (actions : Actions.t) moves =
         | Drop _ | Bind_lent_part | Pass_owned_function _ | Start_loan _ | End_loans _ | Arguments _
           ->
             ());
-    { mutations = !mutations; calls = !calls; uses = !uses }
+    { mutations = !mutations; calls = List.rev !calls; uses = !uses }
   in
   List.iter
     (fun ({ schedule; branches } : Actions.fork_join_block) ->
@@ -484,7 +489,23 @@ let check_body context (actions : Actions.t) moves =
           check_races effects.mutations ~report:(fun at place ->
               Branch_data_race { at; schedule; place });
           check_races effects.calls ~report:(fun at function_ ->
-              Branch_call_race { at; schedule; function_ }))
+              Branch_call_race { at; schedule; function_ });
+          List.iteri
+            (fun other (other_effects : effects) ->
+              match (effects.calls, other_effects.calls) with
+              | (function_, at) :: _, (other_function, _) :: _
+                when other <> index && not (Hashtbl.mem reported_origins at) ->
+                  Hashtbl.replace reported_origins at ();
+                  Context.report context
+                    (Concurrent_modifying_calls
+                       {
+                         at;
+                         schedule;
+                         function_ = Context.find_place context function_;
+                         other = Context.find_place context other_function;
+                       })
+              | _ -> ())
+            branches)
         branches)
     actions.fork_join_blocks;
   List.iter

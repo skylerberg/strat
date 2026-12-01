@@ -27,7 +27,6 @@ type stage =
   | Evaluate
   | Run_test
   | Render of Profile.t
-  | Decide
 
 let stages =
   [
@@ -60,7 +59,6 @@ let stages =
     Run_test;
     Render Development;
     Render Release;
-    Decide;
   ]
 
 let may_report = function
@@ -69,8 +67,7 @@ let may_report = function
   | Check_test | Check_unexported ->
       true
   | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
-  | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _
-  | Decide ->
+  | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _ ->
       false
 
 let make_ranker values =
@@ -171,6 +168,7 @@ type lookup =
   | Traits_declaring
   | Impls_of_type
   | Impls_of_trait
+  | Impls_of_trait_for_type
   | Law_proofs
   | Tests
 
@@ -195,6 +193,7 @@ let lookups =
     Traits_declaring;
     Impls_of_type;
     Impls_of_trait;
+    Impls_of_trait_for_type;
     Law_proofs;
     Tests;
   ]
@@ -255,14 +254,13 @@ let show_stage = function
   | Check_instantiation -> "instantiation cycle check"
   | Check_test -> "test name check"
   | Check_unexported -> "unused definition check"
-  | Prove -> "proof obligations"
+  | Prove -> "proof"
   | Lower -> "lowered code"
   | Key_tests -> "test key"
   | Evaluate -> "evaluation"
   | Run_test -> "test run"
   | Render Development -> "development unit"
   | Render Release -> "release unit"
-  | Decide -> "verdicts"
 
 let show_activity = function
   | Parse -> "parsing"
@@ -287,13 +285,12 @@ let show_activity = function
   | Check_instantiation -> "checking instantiation cycles"
   | Check_test -> "checking test names"
   | Check_unexported -> "finding unused definitions"
-  | Prove -> "generating proof obligations"
+  | Prove -> "generating and solving proof obligations"
   | Lower -> "lowering"
   | Key_tests -> "hashing lowered code"
   | Evaluate -> "running evaluations"
   | Run_test -> "running tests"
   | Render _ -> "rendering C"
-  | Decide -> "solving proof obligations"
 
 let show_fact = function
   | Resolved Interface -> "resolved names of the interface"
@@ -317,7 +314,7 @@ let show_fact = function
   | Termination -> "termination of the recursion group"
   | Aborts_outside_group | May_abort -> "abort sites"
   | Ownership -> "ownership check"
-  | Proof -> "proof obligations"
+  | Proof -> "proof"
   | Lowered -> "lowered code"
   | Test_key -> "test key"
   | Evaluation -> "evaluation"
@@ -343,7 +340,7 @@ let show_lookup = function
   | File_declarations -> "declarations of a file"
   | Members -> "members"
   | Traits_declaring -> "traits that declare a member"
-  | Impls_of_type | Impls_of_trait -> "impls"
+  | Impls_of_type | Impls_of_trait | Impls_of_trait_for_type -> "impls"
   | Law_proofs -> "proofs of a law"
   | Tests -> "tests of a name"
 

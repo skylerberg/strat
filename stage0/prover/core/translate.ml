@@ -31,7 +31,7 @@ let make_outcome (query : Query.t) =
   {
     Obligation.obligations = Query.list_obligations query;
     holes = Query.list_holes query;
-    evaluated_constants = [];
+    failed_evaluations = [];
   }
 
 let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
@@ -41,8 +41,8 @@ let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
     holes =
       List.sort_uniq compare
         (List.concat_map (fun (outcome : Obligation.outcome) -> outcome.holes) outcomes);
-    evaluated_constants =
-      List.concat_map (fun (outcome : Obligation.outcome) -> outcome.evaluated_constants) outcomes;
+    failed_evaluations =
+      List.concat_map (fun (outcome : Obligation.outcome) -> outcome.failed_evaluations) outcomes;
   }
 
 let start_proof ?blocked_holders ?proven_laws (lookups : Lookups.t) (source : State.source) ~current
@@ -730,24 +730,30 @@ let translate_laws (lookups : Lookups.t) (source : State.source) ~impl ~trait ~f
          make_outcome start.query)
        laws)
 
-let is_generic_owner (lookups : Lookups.t) (owner : Path.t) =
-  match Interface.Definition.find_interface lookups.interface owner with
+let is_generic_owner (interface : Interface.Lookups.t) (owner : Path.t) =
+  match Interface.Definition.find_interface interface owner with
   | Some (Type_interface type_interface) -> type_interface.type_generics <> []
   | _ -> (
       (match owner with
         | Method { owner = container; _ } -> (
-            match Interface.Definition.find_interface lookups.interface container with
+            match Interface.Definition.find_interface interface container with
             | Some (Trait_interface _) -> true
             | _ -> false)
         | _ -> false)
       ||
-      match Interface.Impls.read_signature lookups.interface owner with
+      match Interface.Impls.read_signature interface owner with
       | Some signature -> signature.generics <> [] || signature.capability_parameters <> []
       | None -> true)
 
+let find_failed_evaluation (lookups : Lookups.t) path code =
+  if Cycles.is_computed_constant lookups.interface path code then
+    match lookups.find_run (Constant path) with
+    | Some (Failed stop) -> Some (Catalog.Prover.Unevaluated { path; stop })
+    | Some (Evaluated _ | Unfinished _) | None -> None
+  else None
+
 let prove_defaults (symbolic_state : State.symbolic_state) owner =
   let lookups = symbolic_state.environment.lookups in
-  let is_generic = is_generic_owner lookups owner in
   List.filter_map
     (fun (default : Mir.code Mir.default) ->
       let path = Path.Default { owner; variant = default.variant; name = default.name } in
@@ -756,11 +762,7 @@ let prove_defaults (symbolic_state : State.symbolic_state) owner =
            ~type_:
              (Encoding.substitute_type symbolic_state
                 (Interface.Definition.read_constant_type lookups.interface path)));
-      if
-        (not is_generic)
-        && Cycles.is_evaluated_constant symbolic_state.environment path default.value.tree
-      then Some path
-      else None)
+      find_failed_evaluation lookups path default.value.tree)
     (match Mir.read_defaults lookups.mir owner with
     | Some { form = defaults; _ } -> defaults
     | None -> [])
@@ -771,12 +773,12 @@ let translate_defaults (lookups : Lookups.t) (source : State.source) ~path =
     (fun ({ form = code; _ } : Mir.t Mir.sourced) ->
       Cycles.reject_constant_cycle start ~is_constant:false code)
     (Mir.read_code lookups.mir path);
-  let evaluated_constants = prove_defaults start path in
-  { (make_outcome start.query) with evaluated_constants }
+  let failed_evaluations = prove_defaults start path in
+  { (make_outcome start.query) with failed_evaluations }
 
 let translate_type (lookups : Lookups.t) (source : State.source) ~path =
   let start = start_proof lookups source ~current:path in
-  let evaluated_constants =
+  let failed_evaluations =
     match Mir.read_type_clauses lookups.mir path with
     | Some { form = { invariants; potential }; _ } ->
         let ty =
@@ -785,7 +787,7 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
               Types.Named { path; arguments = Types.list_generic_arguments interface.type_generics }
           | _ -> Facts.raise_bug "%s is not a type" (Path.show path)
         in
-        let evaluated_constants = prove_defaults start path in
+        let failed_evaluations = prove_defaults start path in
         (match Cycles.list_circular_clauses start ~type_:ty with
         | _ :: _ as circular -> List.iter (Cycles.reject_circular_proof start) circular
         | [] ->
@@ -805,10 +807,10 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
                   (Negative_potential { type_ = ty })
                   (Logic.less_equal (Logic.int 0) potential_term))
               potential);
-        evaluated_constants
+        failed_evaluations
     | None -> []
   in
-  { (make_outcome start.query) with evaluated_constants }
+  { (make_outcome start.query) with failed_evaluations }
 
 let translate_constant (lookups : Lookups.t) (source : State.source) ~path =
   let start = start_proof lookups source ~current:path in
@@ -821,7 +823,6 @@ let translate_constant (lookups : Lookups.t) (source : State.source) ~path =
            ~type_:(Interface.Definition.read_constant_type start.environment.lookups.interface path));
       {
         (make_outcome start.query) with
-        evaluated_constants =
-          (if Cycles.is_evaluated_constant start.environment path code then [ path ] else []);
+        failed_evaluations = Option.to_list (find_failed_evaluation lookups path code);
       }
   | None -> Facts.raise_bug "the constant `%s` has no MIR" (Path.show path)
