@@ -2255,7 +2255,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `text` | `String`, `Parse`, `FromTemplate`, `Template` |
 | `time` | `Instant`, `Duration`, dates, time zones, layouts, `FixedClock`, `ManualClock` |
 | `tls` | TLS client/server |
-| `toml` | TOML parse/encode/decode |
+| `toml` | TOML parse/encode/decode, each key's line and column (`parse_document`) |
 | `trace` | Distributed tracing context |
 | `unicode` | Categories, the identifier properties `XID_Start` and `XID_Continue`, `Bidi_Control`, normalization, case folding, display width |
 | `url` | URL parsing/building, `Url` template |
