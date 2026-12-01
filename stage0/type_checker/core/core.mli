@@ -115,7 +115,7 @@ and kind =
   | Specification_function of { function_ : specification_function; arguments : expression list }
   | Method_cost of { metric : Language.Metric.t; method_ : operand target }
 
-and capture = { local : local; type_ : Types.ty }
+and capture = { local : local; type_ : Types.ty; is_modified : bool }
 
 and specification_function =
   | Log

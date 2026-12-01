@@ -11,9 +11,9 @@ type CoveringLoan(loan: ActiveLoan, is_through_view: Bool)
 
 type MutationLoan(place: TrackedPlace, loan: ActiveLoan, is_through_view: Bool)
 
-type MutationEffect(place: TrackedPlace, origin: core.Origin)
+type PlaceEffect(place: TrackedPlace, origin: core.Origin)
 
-type BranchEffects(mutations: List[MutationEffect], reads: List[TrackedPlace])
+type BranchEffects(mutations: List[PlaceEffect], calls: List[PlaceEffect], reads: List[TrackedPlace])
 
 fn is_borrow_of_root(root: PlaceRoot, view_value: View) -> Bool {
   match view_value {
@@ -338,7 +338,7 @@ fn check_single_step(
   let located = locate_origin(origin)
   let loans = flatten_loans(state.loans)
   match step.action {
-    Read(place) => {
+    Read(place) | CallModifyingFunction(place) => {
       let _ = check_use_against_loans(mut context, state.views, loans, origin, place)
     }
     Mutate(place, modified) => {
@@ -405,6 +405,9 @@ fn check_single_step(
         let first = borrowed_arguments[first_index]
         for second_index in (first_index + 1)..borrowed_arguments.length() {
           let second = borrowed_arguments[second_index]
+          if modifies_through_captures(first) && modifies_through_captures(second) {
+            continue
+          }
           var reported_pair = false
           for exclusive in first.modified {
             if !reported_pair && check_disjoint_overlap(mut context, first: exclusive, second: second.place) {
@@ -414,6 +417,7 @@ fn check_single_step(
                 catalog.OwnershipDiagnostic.ArgumentsOverlap(
                   range: cover_with_mode_keyword(context, second.origin),
                   exclusive: find_place(context, exclusive),
+                  access: first.access,
                   also: find_place(context, second.place),
                   call: located,
                   is_yielded: is_yielded,
@@ -429,6 +433,7 @@ fn check_single_step(
                 catalog.OwnershipDiagnostic.ArgumentsOverlap(
                   range: cover_with_mode_keyword(context, second.origin),
                   exclusive: find_place(context, exclusive),
+                  access: second.access,
                   also: find_place(context, first.place),
                   call: located,
                   is_yielded: is_yielded,
@@ -454,6 +459,7 @@ fn check_single_step(
                     catalog.OwnershipDiagnostic.ViewArgumentOverlap(
                       range: cover_with_mode_keyword(context, argument.origin),
                       passed: find_place(context, modified),
+                      access: passed.access,
                       call: located,
                     ),
                   )
@@ -729,7 +735,8 @@ fn collect_effects(
 ) -> BranchEffects
   uses Panic, RunForever
 {
-  var mutations: List[MutationEffect] = []
+  var mutations: List[PlaceEffect] = []
+  var calls: List[PlaceEffect] = []
   var reads: List[TrackedPlace] = []
   for position in positions {
     if position.block < states.length() {
@@ -770,11 +777,15 @@ fn collect_effects(
                     ) {
                       mut reads.push(viewed.copy())
                     }
-                    mut mutations.push(MutationEffect(place: part.copy(), origin: step.origin))
+                    mut mutations.push(PlaceEffect(place: part.copy(), origin: step.origin))
                   }
                 }
+                CallModifyingFunction(place) => {
+                  mut reads.push(place.copy())
+                  mut calls.push(PlaceEffect(place: place.copy(), origin: step.origin))
+                }
                 Assign(place) =>
-                  mut mutations.push(MutationEffect(place: place.copy(), origin: step.origin))
+                  mut mutations.push(PlaceEffect(place: place.copy(), origin: step.origin))
                 Move(place, move_type, is_returned, is_captured) => {
                   mut reads.push(place.copy())
                   match
@@ -790,7 +801,7 @@ fn collect_effects(
                     )
                   {
                     Moves =>
-                      mut mutations.push(MutationEffect(place: place.copy(), origin: step.origin))
+                      mut mutations.push(PlaceEffect(place: place.copy(), origin: step.origin))
                     Reads | Refused(_) => {}
                   }
                 }
@@ -814,7 +825,7 @@ fn collect_effects(
       }
     }
   }
-  BranchEffects(mutations: own mutations, reads: own reads)
+  BranchEffects(mutations: own mutations, own calls, reads: own reads)
 }
 
 fn check_borrows_body(
@@ -899,6 +910,38 @@ fn check_borrows_body(
               }
             }
           }
+          for call in branch_effects[index].calls {
+            for used_place in used {
+              if !reported_origins.contains(call.origin)
+                && check_disjoint_overlap(mut context, first: call.place, second: used_place)
+              {
+                mut reported_origins.insert(call.origin)
+                report(
+                  mut context,
+                  catalog.OwnershipDiagnostic.BranchCallRace(
+                    origin: locate_origin(call.origin),
+                    schedule: fork_block.schedule,
+                    function_place: find_place(context, call.place),
+                  ),
+                )
+              }
+            }
+          }
+          if !branch_effects[index].calls.is_empty() && !branch_effects[other].calls.is_empty() {
+            let call = branch_effects[index].calls[0]
+            if !reported_origins.contains(call.origin) {
+              mut reported_origins.insert(call.origin)
+              report(
+                mut context,
+                catalog.OwnershipDiagnostic.ConcurrentModifyingCalls(
+                  origin: locate_origin(call.origin),
+                  schedule: fork_block.schedule,
+                  function_place: find_place(context, call.place),
+                  other: find_place(context, branch_effects[other].calls[0].place),
+                ),
+              )
+            }
+          }
         }
       }
     }
@@ -930,12 +973,7 @@ fn check_borrows_body(
       positions: fork_loop.body,
     )
     for mutation in effects.mutations {
-      let is_outside_iteration = match mutation.place.root {
-        Constant(_) | Environment | Local(SelfLocal) => true
-        Local(local) => !iteration_locals.contains(local)
-        Temporary(local) => !fork_loop.temporaries.contains(local)
-      }
-      if is_outside_iteration {
+      if is_outside_iteration(mutation.place, iteration_locals, fork_loop.temporaries) {
         report(
           mut context,
           catalog.OwnershipDiagnostic.IterationDataRace(
@@ -945,6 +983,26 @@ fn check_borrows_body(
         )
       }
     }
+    for call in effects.calls {
+      if is_outside_iteration(call.place, iteration_locals, fork_loop.temporaries) {
+        report(
+          mut context,
+          catalog.OwnershipDiagnostic.IterationCallRace(
+            origin: locate_origin(call.origin),
+            schedule: fork_loop.schedule,
+            function_place: find_place(context, call.place),
+          ),
+        )
+      }
+    }
+  }
+}
+
+fn is_outside_iteration(place: TrackedPlace, iteration_locals: List[core.Local], temporaries: List[UInt64]) -> Bool {
+  match place.root {
+    Constant(_) | Environment | Local(SelfLocal) => true
+    Local(local) => !iteration_locals.contains(local)
+    Temporary(local) => !temporaries.contains(local)
   }
 }
 

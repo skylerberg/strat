@@ -305,6 +305,11 @@ let () =
         ~says:"Encode.encoding_is_injective");
   Harness.test "a `hash` that writes other words than its encoding breaks its contract" (fun () ->
       expect_not_proven Fixtures.Prover.hash_writing_other_words_than_its_encoding "prover.ensures");
+  Harness.test
+    "the derived laws of a type that holds itself in a field are proven from that field's validity"
+    (fun () -> expect_proven Fixtures.Prover.derived_laws_over_a_field_whose_type_holds_itself);
+  Harness.test "a law proven by induction is proven once for each constructor of its first value"
+    (fun () -> expect_proven Fixtures.Prover.derived_ordering_of_paths_with_eight_variants);
   Harness.test "an induction on size proves no law that fails for the smallest values" (fun () ->
       expect_codes Fixtures.Prover.tree_equal_stating_an_order_of_values
         [ "prover.law"; "prover.law" ]);
@@ -431,9 +436,11 @@ let () =
 
 let list_evaluated_definitions text =
   let database = Support.make_database (Support.setup [ ("app.main", text) ]) in
-  List.map
-    (fun item -> Option.fold ~none:"" ~some:Path.show (Lowered.Item.find_definition item))
-    (Database.list_evaluations (Support.prove database (Support.parse_file "app.main")))
+  List.sort compare
+    (List.map
+       (fun item -> Option.fold ~none:"" ~some:Path.show (Lowered.Item.find_definition item))
+       (Database.For_testing.list_evaluation_roots database
+          (In_files [ Support.parse_file "app.main" ])))
 
 let expect_proven_trusting_compiled_code text ~code ~count =
   let database = Support.make_database (Support.setup [ ("app.main", text) ]) in
@@ -452,7 +459,7 @@ let expect_proven_trusting_compiled_code text ~code ~count =
 let unfinished_constant = "fn build() -> UInt64 {\n  todo\n}\n\nlet unfinished: UInt64 = build()\n"
 
 let () =
-  Harness.test "the proofs of a file ask for each constant whose value calls a function" (fun () ->
+  Harness.test "a file's evaluations are its constants whose values call a function" (fun () ->
       match list_evaluated_definitions Fixtures.Prover.computed_constants with
       | [ "app.main.corner"; "app.main.day_is_even"; "app.main.seconds_per_day"; "app.main.shape" ]
         ->
@@ -462,6 +469,68 @@ let () =
     (fun () ->
       expect_proven_trusting_compiled_code Fixtures.Prover.computed_constants ~code:"prover.ensures"
         ~count:6);
+  Harness.test
+    "code that reads a dependency's computed constant knows its value, and trusts compiled code"
+    (fun () ->
+      let standard = Workspace.For_testing.load_standard_package_database () in
+      let library = Filename.concat (Harness.make_scratch_directory "library") "library.sqlite" in
+      Database.build_package ~loaded:[ standard ]
+        (List.hd
+           (Support.setup
+              [
+                ( "lib.main",
+                  "fn twice(value: UInt64) -> UInt64 {\n\
+                  \  value.saturating_add(value)\n\
+                   }\n\n\
+                   public let four: UInt64 = twice(2)\n" );
+              ]))
+        ~into:library;
+      let database =
+        Database.create ~loaded:[ standard; library ]
+          (Support.setup
+             ~dependencies:[ ("app", "lib") ]
+             [
+               ( "app.main",
+                 "use lib.main\n\nfn f() -> UInt64\n  ensures result == 4\n{\n  main.four\n}\n" );
+             ])
+      in
+      match Support.list_proof_states database (Support.parse_file "app.main") with
+      | [ (state : Database.proof_state) ] ->
+          if not (state.is_proven && state.trusts_compiled_code) then
+            Harness.fail "the ensures is not proven by the evaluation of `lib.main.four`"
+      | states -> Harness.fail "%d states" (List.length states));
+  Harness.test "a project evaluates no assertion by evaluation of a package that it loads"
+    (fun () ->
+      let standard = Workspace.For_testing.load_standard_package_database () in
+      let library = Filename.concat (Harness.make_scratch_directory "library") "library.sqlite" in
+      Database.build_package ~loaded:[ standard ]
+        (List.hd
+           (Support.setup
+              [
+                ( "lib.main",
+                  "fn twice(value: UInt64) -> UInt64 {\n\
+                  \  value.saturating_add(value)\n\
+                   }\n\n\
+                   public theorem four_is_twice_two()\n\
+                  \  ensures twice(2) == 4\n\
+                   {\n\
+                  \  assert twice(2) == 4 by evaluation\n\
+                   }\n" );
+              ]))
+        ~into:library;
+      let database =
+        Database.create ~loaded:[ standard; library ]
+          (Support.setup
+             ~dependencies:[ ("app", "lib") ]
+             [ ("app.main", "fn f() -> UInt64 {\n  4\n}\n") ])
+      in
+      match
+        Database.For_testing.list_evaluation_roots database
+          (In_files [ Support.parse_file "app.main" ])
+      with
+      | [] -> ()
+      | roots ->
+          Harness.fail "evaluates %s" (String.concat ", " (List.map Lowered.Item.to_string roots)));
   Harness.test "a proof that needs the value of an unfinished constant says that it has none"
     (fun () ->
       Support.expect_one_diagnostic ~check
@@ -3983,7 +4052,7 @@ let () =
           (Support.setup [ ("app.main", Fixtures.Prover.addition_that_can_overflow) ])
       in
       let file = Support.parse_file "app.main" in
-      Database.decide (Support.prove database file) (Lazy.from_val solver);
+      ignore (Database.prove database (In_files [ file ]) (Lazy.from_val solver));
       match Database.list_proof_diagnostics database file with
       | [ diagnostic ] ->
           if
@@ -4029,7 +4098,7 @@ let () =
       in
       let decide () =
         let solver = find_solver () in
-        Database.decide (Support.prove database file) (Lazy.from_val solver);
+        ignore (Database.prove database (In_files [ file ]) (Lazy.from_val solver));
         Solver.For_testing.count_queries_run solver
       in
       let from_nothing = decide () in
@@ -5245,3 +5314,35 @@ let () =
         \  }\n\
         \  from_temporary.saturating_add(from_binding)\n\
          }\n")
+
+let () =
+  Harness.test "a variable that a lambda modifies is unknown after the call" (fun () ->
+      expect_not_proven Fixtures.Prover.variable_a_lambda_modifies_is_unknown_after_the_call
+        "prover.ensures");
+  Harness.test "a variable that a lambda modifies in a loop is unknown after the loop" (fun () ->
+      expect_not_proven
+        Fixtures.Prover.variable_a_lambda_modifies_in_a_loop_is_unknown_after_the_loop
+        "prover.ensures");
+  Harness.test "a variable that a lambda does not list keeps its value across the call" (fun () ->
+      expect_proven Fixtures.Prover.variable_a_lambda_does_not_list_keeps_its_value);
+  Harness.test "a lambda reads an unknown value of a variable that it modifies" (fun () ->
+      expect_not_proven Fixtures.Prover.lambda_reading_a_variable_it_modifies "prover.requires");
+  Harness.test "a callback that may modify its captures gives each call its own result" (fun () ->
+      expect_not_proven Fixtures.Prover.capture_modifying_callback_called_twice "prover.ensures";
+      expect_proven Fixtures.Prover.pure_callback_called_twice);
+  Harness.test "a lambda keeps the invariant of a variable that it modifies" (fun () ->
+      expect_not_proven Fixtures.Prover.lambda_breaking_the_invariant_of_a_variable_it_modifies
+        "prover.invariant");
+  Harness.test "a variable keeps its invariant when a lambda that modifies it is passed" (fun () ->
+      expect_not_proven
+        Fixtures.Prover.variable_breaking_its_invariant_when_a_lambda_that_modifies_it_is_passed
+        "prover.invariant");
+  Harness.test "a function that takes a callback that may modify its captures is not in the logic"
+    (fun () ->
+      expect_not_proven Fixtures.Prover.capture_modifying_callback_passed_twice_to_a_function
+        "prover.ensures");
+  Harness.test "a recursion on a variable that a lambda lengthens may not terminate" (fun () ->
+      expect_not_proven Fixtures.Prover.recursion_on_a_variable_that_a_lambda_lengthens
+        "prover.termination");
+  Harness.test "a lambda that calls a listed callback costs the callback's time" (fun () ->
+      expect_proven Fixtures.Prover.lambda_relaying_a_capture_modifying_callback)

@@ -28,6 +28,7 @@ val check_lambda :
   ?expected:Types.ty ->
   Syntax.expression ->
   Syntax.lambda_parameter list ->
+  Syntax.expression list ->
   Syntax.block ->
   Types.ty
 

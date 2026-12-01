@@ -194,7 +194,29 @@ and parse_function_type cursor ~clauses:with_clauses =
   let output =
     if Cursor.accept_punctuation cursor Arrow then Some (parse_type_expression cursor) else None
   in
-  let clauses = if with_clauses then parse_clauses cursor ~in_function_type:true else [] in
+  let written_clauses = if with_clauses then parse_clauses cursor ~in_function_type:true else [] in
+  let is_captures (target : Syntax.expression) =
+    match target.kind with
+    | Name { text; _ } -> Contextual_keyword.of_token (Lower text) = Some Captures
+    | _ -> false
+  in
+  let may_modify_captures =
+    List.exists
+      (fun (clause : Syntax.clause) ->
+        match clause.kind with Modifies targets -> List.exists is_captures targets | _ -> false)
+      written_clauses
+  in
+  let clauses =
+    List.filter_map
+      (fun (clause : Syntax.clause) ->
+        match clause.kind with
+        | Modifies targets -> (
+            match List.filter (fun target -> not (is_captures target)) targets with
+            | [] -> None
+            | parts -> Some { clause with kind = Modifies parts })
+        | _ -> Some clause)
+      written_clauses
+  in
   List.iter
     (fun (clause : Syntax.clause) ->
       let has_unless =
@@ -232,7 +254,7 @@ and parse_function_type cursor ~clauses:with_clauses =
       Cursor.report cursor span Function_type_needs_names
     end
   else if List.exists is_named inputs then Cursor.report cursor span Function_type_extra_names;
-  { inputs; output; clauses }
+  { inputs; output; clauses; may_modify_captures }
 
 and parse_parenthesized_function_type cursor =
   let start = Cursor.index cursor in
@@ -243,7 +265,7 @@ and parse_parenthesized_function_type cursor =
       Habits.report_tuple cursor ~opening:(Cursor.lookup_token cursor start);
     if not (Cursor.is_keyword cursor Fn) then Cursor.fail cursor Parenthesized_function_type;
     let function_type = parse_function_type cursor ~clauses:true in
-    if function_type.clauses = [] then begin
+    if function_type.clauses = [] && not function_type.may_modify_captures then begin
       Cursor.report cursor (Cursor.lookup_token cursor start).span Parenthesized_type;
       raise Cursor.Failed
     end;
@@ -1085,7 +1107,25 @@ and parse_lambda cursor =
     ignore (parse_type_expression cursor);
     Habits.report_lambda_result_type cursor ~from ~stop:(Cursor.compute_previous_stop cursor)
   end;
-  Atoms.make_expression_node cursor start (Lambda { parameters; body = parse_body cursor })
+  let modified_captures =
+    if Cursor.is_keyword cursor Modifies then begin
+      Cursor.advance cursor;
+      Cursor.parse_separated cursor ~separator:Comma parse_modified_capture
+    end
+    else []
+  in
+  Atoms.make_expression_node cursor start
+    (Lambda { parameters; modified_captures; body = parse_body cursor })
+
+and parse_modified_capture cursor =
+  let start = Cursor.index cursor in
+  match Cursor.peek_kind cursor with
+  | Keyword Self_value ->
+      Cursor.advance cursor;
+      Atoms.make_expression_node cursor start Self_value
+  | Lower _ ->
+      Atoms.make_expression_node cursor start (Name (Atoms.make_name cursor (Cursor.take cursor)))
+  | _ -> Cursor.fail cursor Modified_capture
 
 and parse_if_expression ?(chain_length = 0) cursor =
   let start = Cursor.index cursor in

@@ -74,6 +74,7 @@ let make_interface_with (database : Tracker.t) (recorder : Tracker.recorder) ~is
     find_container = names.find_container;
     list_impls_of_type = names.list_impls_of_type;
     list_impls_of_trait = names.list_impls_of_trait;
+    list_impls_of_trait_for_type = names.list_impls_of_trait_for_type;
     list_law_proofs = names.list_law_proofs;
   }
 
@@ -128,7 +129,6 @@ let make_infer database recorder : Infer.Lookups.t =
     read_resolved = elaboration.read_resolved;
     find_constant_value = elaboration.find_constant_value;
     read_elaborated_interface = elaboration.read_elaborated_interface;
-    read_contract = read_of_key database recorder Facts.contract_form;
     read_clause_text =
       (fun key origin ->
         Source.Definition_span.quote (source.read_text key)
@@ -196,10 +196,57 @@ let read_source (database : Tracker.t) (recorder : Tracker.recorder) (file : Pat
   | None ->
       Compiler_bug.raise_bug ~stage:"Database" "%s is not a file of the build" (Path.show_file file)
 
+let locate_items (database : Tracker.t) =
+  match Store.list_project database.store with
+  | package :: _ -> package
+  | [] -> Compiler_bug.raise_bug ~stage:"Database" "code is lowered in a database with no project"
+
+let read_host_system () =
+  match Libc.host with
+  | Ok system -> system
+  | Error _ ->
+      Compiler_bug.raise_bug ~stage:"Database"
+        "code is lowered on a host that Stage0 does not build for"
+
+let make_evaluation_item : Catalog.Codegen.evaluated -> Lowered.Item.t = function
+  | Constant path -> Lowered.Item.make_constant path
+  | Assertion { definition; condition } -> Assertion { definition; condition }
+
+let rec make_value : Lowered.static_value -> Prover.Obligation.value = function
+  | Static_scalar (Bool holds) -> Boolean holds
+  | Static_scalar (Integer (_, number)) -> Integer number
+  | Static_scalar (Character scalar) -> Integer (Z.of_int scalar)
+  | Static_scalar (Float32 bits) -> Float (Int32.float_of_bits bits)
+  | Static_scalar (Float64 bits) -> Float (Int64.float_of_bits bits)
+  | Static_scalar _ ->
+      Compiler_bug.raise_bug ~stage:"Database" "an evaluation gave a scalar that is no value"
+  | Static_record fields -> Constructed { variant = None; fields = make_fields fields }
+  | Static_variant (variant, fields) ->
+      Constructed { variant = Some variant; fields = make_fields fields }
+  | Static_array elements | Static_storage { elements; _ } ->
+      Elements (List.map make_value elements)
+
+and make_fields fields = List.map (fun (name, value) -> (name, make_value value)) fields
+
+let find_run (database : Tracker.t) (recorder : Tracker.recorder) interface evaluated :
+    Prover.Obligation.run option =
+  let id = Ids.of_item (make_evaluation_item evaluated) in
+  let find_settled view = Tracker.find_settled database recorder view (locate_items database) ~id in
+  recorder.note Reads (Fact Test_key) id "";
+  match (find_settled Facts.lowered.whole, find_settled Facts.evaluation.whole) with
+  | Some (Value (Ok (Folded (data, _)))), _ -> Some (Evaluated (make_value data.value))
+  | Some (Value (Ok (Evaluate (_, ty)))), Some (Value (Ran encoded)) ->
+      let env = Lowering.make_env (read_host_system ()) interface in
+      Some (Evaluated (make_value (Lowering.Encoding.decode env ty encoded)))
+  | _, Some (Value (Unfinished stop)) -> Some (Unfinished stop)
+  | _, Some (Value (Stopped stop)) -> Some (Failed stop)
+  | _, (Some (Value (Ran _) | Failed | Blocked) | None) -> None
+
 let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Lookups.t =
   let names = make_names database recorder in
+  let interface = make_interface_with database recorder ~is_checked:true names in
   {
-    interface = make_interface_with database recorder ~is_checked:true names;
+    interface;
     mir = make_mir database recorder;
     list_must_be_disjoint = read_of_key database recorder Facts.ownership.whole;
     list_recursion_group = list_recursion_group database recorder;
@@ -213,6 +260,7 @@ let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Loo
     may_abort = may_abort database recorder;
     list_contained = names.list_contained;
     read_visibility = (fun key -> (names.read_declaration key).visibility);
+    find_run = find_run database recorder interface;
   }
 
 let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
@@ -273,11 +321,6 @@ let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
           ~stage:(Kind.rank_stage Check_unexported)
           ~unit:(Ids.of_path path));
   }
-
-let locate_items (database : Tracker.t) =
-  match Store.list_project database.store with
-  | package :: _ -> package
-  | [] -> Compiler_bug.raise_bug ~stage:"Database" "code is lowered in a database with no project"
 
 let make_lowering database recorder : Lowering.Lookups.t =
   {

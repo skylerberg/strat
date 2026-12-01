@@ -229,10 +229,15 @@ let () =
       expect_fine
         (make_lending_source "numbered" "(self, index: UInt64) lends Numbered"
            "  Numbered(index: index, title: self.books[index].copy())\n"));
-  Harness.test "a local is a place that a lent constructor lends" (fun () ->
+  Harness.test "a lending method cannot lend a local it owns inside a constructor" (fun () ->
+      expect_one_diagnostic ~says:"a part of `tag`"
+        (make_lending_source "tagged" "(self) lends Tagged"
+           "  let tag = \"new\".copy()\n  Tagged(tag: tag, book: self.books[0])\n")
+        "ownership.view_escapes");
+  Harness.test "a lending method lends a local it owns that it moves into a constructor" (fun () ->
       expect_fine
         (make_lending_source "tagged" "(self) lends Tagged"
-           "  let tag = \"new\".copy()\n  Tagged(tag: tag, book: self.books[0])\n"));
+           "  let tag = \"new\".copy()\n  Tagged(tag: own tag, book: self.books[0])\n"));
   Harness.test "a lent constructor that lends a place owns a value that the method made" (fun () ->
       expect_fine
         (make_lending_source "tagged" "(self) lends Tagged"
@@ -340,13 +345,13 @@ let () =
             \    None\n\
             \  }\n"));
    Harness.test "a lending method cannot forward a part of a map it owns" (fun () ->
-       expect_one_diagnostic ~says:"a view of `copied`"
+       expect_one_diagnostic ~says:"a part of `copied`"
          (make_lending_source "title" "(self, key: String) lends String"
             "  let copied = self.titles.copy()\n  copied[key]\n")
          "ownership.view_escapes");
    Harness.test "a lending method cannot forward a part of a map it owns inside a constructor"
      (fun () ->
-       expect_one_diagnostic ~says:"a view of `copied`"
+       expect_one_diagnostic ~says:"a part of `copied`"
          (make_lending_source "find" "(self, key: String) lends Option[String]"
             "  let copied = self.titles.copy()\n  Some(copied[key])\n")
          "ownership.view_escapes");
@@ -374,7 +379,7 @@ let () =
          (make_lending_source "first" "(self, shelf: String) lends String"
             "  self.titles[shelf][0]\n"));
    Harness.test "a lending method cannot forward an element of a list in a map it owns" (fun () ->
-       expect_one_diagnostic ~says:"a view of `copied`"
+       expect_one_diagnostic ~says:"a part of `copied`"
          (make_lending_source "first" "(self, shelf: String) lends String"
             "  let copied = self.titles.copy()\n  copied[shelf][0]\n")
          "ownership.view_escapes");
@@ -383,6 +388,83 @@ let () =
          (make_lending_source "first_length" "(self, shelf: String) -> UInt64"
             "  let first = self.titles[shelf][0]\n  first.length()\n")
          "ownership.lent_part_escapes"));
+  (let pantry =
+     "type Entry(name: String, note: Option[String])\n\n\
+      type Pantry(label: String, first: Option[String], entries: List[Entry], counts: \
+      Option[UInt64])\n\n"
+   in
+   let make_lending_source ?(parameters = "") ?(lent = "String") ?(clauses = "") body =
+     pantry ^ "fn Pantry.lent(self" ^ parameters ^ ") lends " ^ lent ^ clauses ^ " {\n" ^ body
+     ^ "}\n"
+   in
+   let routes owner =
+     [
+       ( "a `match`",
+         "",
+         "  match " ^ owner ^ ".first {\n    Some(text) => text\n    None => self.label\n  }\n" );
+       ( "a nested pattern",
+         "",
+         "  match " ^ owner
+         ^ ".entries.get(0) {\n    Some((note: Some(note), ..)) => note\n    _ => self.label\n  }\n"
+       );
+       ( "a lent call",
+         "",
+         "  match " ^ owner
+         ^ ".entries.get(0) {\n    Some(entry) => entry.name\n    None => self.label\n  }\n" );
+       ( "an element",
+         "",
+         "  match " ^ owner
+         ^ ".entries[0] {\n    (note: Some(note), ..) => note\n    _ => self.label\n  }\n" );
+       ( "an `if ... is`",
+         "",
+         "  if " ^ owner ^ ".first is Some(text) {\n    text\n  } else {\n    self.label\n  }\n" );
+       ( "a `let ... else`",
+         "",
+         "  let Some(text) = " ^ owner ^ ".first else {\n    return self.label\n  }\n  text\n" );
+       ( "a `while ... is`",
+         "\n  uses RunForever\n",
+         "  while " ^ owner ^ ".first is Some(text) {\n    return text\n  }\n  self.label\n" );
+     ]
+   in
+   List.iter
+     (fun (route, clauses, body) ->
+       Harness.test
+         ("a lending method lends a part of its receiver that " ^ route ^ " binds")
+         (fun () -> expect_fine (make_lending_source ~clauses body)))
+     (routes "self");
+   List.iter
+     (fun (route, clauses, body) ->
+       Harness.test
+         ("a lending method cannot lend a part of a local it owns that " ^ route ^ " binds")
+         (fun () ->
+           expect_one_diagnostic ~says:"a part of `local`"
+             (make_lending_source ~clauses ("  let local = self.copy()\n" ^ body))
+             "ownership.view_escapes"))
+     (routes "local");
+   Harness.test "a lending method cannot lend a part of another parameter that a `match` binds"
+     (fun () ->
+       expect_one_diagnostic ~says:"a part of `other`"
+         (make_lending_source ~parameters:", other: Pantry"
+            "  match other.first {\n    Some(text) => text\n    None => self.label\n  }\n")
+         "ownership.lends_other_parameter");
+   Harness.test "a lending method lends a part that a `match` moves out of a call's result"
+     (fun () ->
+       expect_fine
+         (make_lending_source ~parameters:", pick: fn(Option[String]) -> Option[String]"
+            "  match pick(self.first.copy()) {\n\
+            \    Some(text) => text\n\
+            \    None => self.label\n\
+            \  }\n"));
+   Harness.test
+     "a lending method lends a copy of a `Plain` part of a local it owns that a `match` binds"
+     (fun () ->
+       expect_fine
+         (make_lending_source ~lent:"UInt64"
+            "  let local = self.copy()\n\
+            \  match local.counts {\n\
+            \    Some(count) => count\n\
+            \    None => 0\n\
+            \  }\n")));
   Harness.test "a lent constructor is not lent one place `mut` twice" (fun () ->
       expect_one_diagnostic
         (make_lending_source "both" "(mut self) lends mut Both"
@@ -405,6 +487,10 @@ let () =
     Fixtures.Ownership.capturing_lambda_assigned_to_a_mut_field "ownership.view_escapes";
   expect_rejected "a capturing lambda cannot be passed with a `mut` parameter that holds a function"
     Fixtures.Ownership.capturing_lambda_stored_into_mut_handlers "ownership.view_escapes";
+  expect_accepted
+    "a lambda that captures a loop variable can be passed with a `mut` parameter whose functions \
+     take another number of inputs"
+    Fixtures.Ownership.lambda_capturing_a_loop_variable_passed_beside_mut_handlers_of_another_arity;
 
   expect_accepted "a capturing lambda can be passed with a `mut` list parameter"
     Fixtures.Ownership.capturing_lambda_passed_beside_a_mut_list;
@@ -431,7 +517,16 @@ let () =
   expect_accepted "an owned local that a lambda captures can be moved once the lambda is dead"
     (keep ^ Fixtures.Ownership.captured_local_moved_after_the_call);
   expect_accepted "a capturing lambda can be passed to a call and stored in a local record"
-    Fixtures.Ownership.capturing_lambda_passed_and_stored_in_a_local
+    Fixtures.Ownership.capturing_lambda_passed_and_stored_in_a_local;
+  expect_rejected "a lambda that captures a loop variable cannot outlive the iteration"
+    ~says:"`name` goes out of scope"
+    Fixtures.Ownership.lambda_capturing_a_loop_variable_stored_outside_the_loop
+    "ownership.view_escapes";
+  expect_rejected "a lambda that captures a range bound in a block cannot outlive the block"
+    ~says:"`part` goes out of scope"
+    Fixtures.Ownership.lambda_capturing_a_range_stored_outside_its_block "ownership.view_escapes";
+  expect_accepted "lambdas that capture a view can be stored while the view is in scope"
+    Fixtures.Ownership.lambdas_capturing_a_variable_stored_in_its_scope
 
 let () =
   Harness.test
@@ -2202,3 +2297,60 @@ let () =
         \  bad(mut s)\n\
          }\n"
         "ownership.undeclared_change")
+
+let () =
+  Harness.test "a lambda cannot modify a variable that another argument of its call uses" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.lambda_modifying_a_variable_another_argument_uses
+        "ownership.conflicting_loan");
+  Harness.test "a variable that a lambda modifies is usable after the call" (fun () ->
+      expect_fine Fixtures.Ownership.lambda_modifying_a_variable_read_after_the_call);
+  Harness.test "a branch cannot read a variable that another branch modifies through a lambda"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.branch_reading_a_variable_another_branch_modifies_through_a_lambda
+        "ownership.data_race");
+  Harness.test "two branches cannot call a function that may modify its captures" (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.capture_modifying_function_called_in_two_branches
+        [ "ownership.data_race"; "ownership.data_race" ]);
+  Harness.test "a parallel for cannot call a function that may modify its captures" (fun () ->
+      expect_one_diagnostic ~says:"whose type says that it may modify its captures"
+        Fixtures.Ownership.capture_modifying_function_called_in_a_parallel_for "ownership.data_race";
+      expect_one_diagnostic ~says:"whose type says that it may modify its captures"
+        Fixtures.Ownership.capture_modifying_function_called_in_a_concurrent_for
+        "ownership.data_race");
+  Harness.test "a function that may modify its captures is called and passed on in sequence"
+    (fun () -> expect_fine Fixtures.Ownership.capture_modifying_function_used_in_sequence);
+  Harness.test "a method's modifies clause covers what its lambdas modify" (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.lambda_modifying_a_part_of_self_its_method_does_not_list
+        "ownership.undeclared_change");
+  Harness.test "a lambda reinitializes a variable that it modifies before it returns" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.lambda_moving_out_of_a_variable_it_modifies
+        "ownership.not_reinitialized";
+      expect_fine Fixtures.Ownership.lambda_reinitializing_a_variable_it_moves_out_of);
+  Harness.test "two branches cannot pass a widened function that may modify its captures" (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.widened_capture_modifying_function_passed_in_two_branches
+        [ "ownership.data_race"; "ownership.data_race" ]);
+  Harness.test "a call takes a function that may modify its captures through two arguments"
+    (fun () ->
+      expect_fine Fixtures.Ownership.capture_modifying_function_passed_twice_to_one_call;
+      expect_fine Fixtures.Ownership.capture_modifying_function_passed_beside_a_lambda_that_calls_it);
+  Harness.test "two branches cannot call two functions that may modify their captures" (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.two_capture_modifying_functions_called_in_two_branches
+        [ "ownership.data_race"; "ownership.data_race" ]);
+  Harness.test "two lambdas of one call modify the same variable" (fun () ->
+      expect_fine Fixtures.Ownership.lambdas_modifying_one_variable_in_one_call);
+  Harness.test "a lambda cannot read a variable that another lambda of the call modifies" (fun () ->
+      expect_one_diagnostic ~says:"is modified by a lambda passed to"
+        Fixtures.Ownership.lambda_reading_a_variable_another_lambda_modifies
+        "ownership.conflicting_loan");
+  Harness.test "a lambda cannot modify a variable that its other captures view" (fun () ->
+      expect_one_diagnostic ~says:"is modified by a lambda passed to"
+        Fixtures.Ownership.lambda_modifying_a_variable_that_a_captured_view_views
+        "ownership.conflicting_loan";
+      expect_one_diagnostic ~says:"is modified by a lambda passed to"
+        Fixtures.Ownership.lambda_modifying_a_variable_that_a_captured_lambda_reads
+        "ownership.conflicting_loan")
