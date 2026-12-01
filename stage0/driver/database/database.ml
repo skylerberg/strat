@@ -793,7 +793,8 @@ let list_linked (database : t) profile roots : Lowering.linked list =
         else Option.map (fun text_hash : string -> Marshal.from_string text_hash 0) row.text_hash
       in
       match (text_hash, row.sites) with
-      | Some text_hash, Some sites -> Unit { item; text_hash; sites = Marshal.from_string sites 0 }
+      | Some text_hash, Some sites when not row.is_unevaluated ->
+          Unit { item; text_hash; sites = Marshal.from_string sites 0 }
       | _ -> (
           match find_item_outcome database Facts.lowered item with
           | Some (Value (Ok (Evaluate (evaluator, _)))) -> Evaluated { item; evaluator }
