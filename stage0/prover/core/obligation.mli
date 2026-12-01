@@ -1,7 +1,3 @@
-type evaluation = Logic.evaluation =
-  | Constant_value of Path.t
-  | Assertion of { definition : Path.t; condition : int }
-
 type value =
   | Boolean of bool
   | Integer of Z.t
@@ -25,10 +21,12 @@ type t = {
   has_untriggered_written_fact : bool;
   withheld : Path.t list;
   refutation : Logic.term option;
+  has_run_result : bool;
+  failed_runs : Catalog.Prover.failed_run list;
 }
 
 type outcome = {
   obligations : t list;
   holes : (Names.key * location) list;
-  evaluated_constants : Path.t list;
+  failed_evaluations : Catalog.Prover.t list;
 }

@@ -115,7 +115,7 @@ let list_signatures snapshot ~database ~upgraded =
       (fun (change : Database.change) -> change.is_signature && not (is_in_project change.changed))
       (Database.list_changes database upgraded)
   in
-  ignore (Database.prove database (In_packages project_packages));
+  ignore (Proofs.check database snapshot project_packages (In_packages project_packages));
   let dependents = Path_table.create 16 in
   List.iter
     (fun ({ reader; read; read_kind; _ } : Database.read) ->

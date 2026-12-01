@@ -1813,7 +1813,8 @@ let () =
       in
       if not (List.exists writes_the_file (String.split_on_char '\n' output)) then
         fail "no row counts the statement that writes the file, run once: %s" output);
-  test "a second release build of an unchanged package computes no body, proof, or code" (fun () ->
+  test "a second release build of an unchanged package computes no body, proof obligations, or code"
+    (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.main_returning_success) ] in
       Unix.putenv "TRUSS_DATABASE_COUNTS" "1";
       let first_status, first = run_truss [ "build"; "-C"; root ] in

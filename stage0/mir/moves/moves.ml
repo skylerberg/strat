@@ -161,7 +161,7 @@ type t = {
   positions : int Place_table.t;
   of_local : (Mir.local, int list) Hashtbl.t;
   inside : int list array;
-  parameters : Mir.local list;
+  held_at_entry : Mir.local list;
   is_owner : Mir.local -> bool;
   is_lent : Mir.local -> bool;
   is_moving : Types.ty -> bool;
@@ -306,7 +306,7 @@ let list_held_at_entry analysis =
   List.filter_map
     (fun position ->
       let path = analysis.paths.(position) in
-      if List.mem path.local analysis.parameters then Some path else None)
+      if List.mem path.local analysis.held_at_entry then Some path else None)
     analysis.flagged
 
 let copy_entry_state analysis block = copy analysis.entries.(block)
@@ -357,7 +357,6 @@ let make_owner_test ?(find_passed = fun _ -> None) (body : Mir.Graph.body) =
   let is_lent_mut local =
     (not (owns local))
     && (not (List.mem local parts))
-    && (not (List.mem local body.captures))
     &&
     match (find_passed local, body.locals.(local).kind) with
     | Some mode, _ -> mode = Language.Mode.Mut
@@ -403,7 +402,7 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
     | _ -> ()
   in
   let consider_local local = consider { root = Local local; projections = [] } in
-  List.iter consider_local body.parameters;
+  List.iter consider_local (Mir.Graph.list_entry_locals body);
   Array.iter
     (fun (basic : Mir.Graph.basic_block) ->
       List.iter
@@ -452,14 +451,14 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
       moved_at = Array.make count [];
     }
   in
-  let parameters = List.filter tracks body.parameters in
+  let held_at_entry = List.filter tracks (Mir.Graph.list_entry_locals body) in
   let analysis =
     {
       paths;
       positions;
       of_local;
       inside;
-      parameters;
+      held_at_entry;
       is_owner = owns;
       is_lent = is_lent_mut;
       is_moving;
@@ -484,7 +483,7 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
     let start = analysis.entries.(0) in
     Array.iteri
       (fun position path ->
-        let holds = List.mem path.local parameters in
+        let holds = List.mem path.local held_at_entry in
         start.maybe_holds.(position) <- holds;
         start.maybe_empty.(position) <- not holds)
       paths
@@ -572,7 +571,7 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
           (fun (place, origin) -> set_empty ~origin state (list_affected analysis place))
           (list_basic_moves basic);
         match basic.terminator with
-        | Return _ -> List.iter drop_local parameters
+        | Return _ -> List.iter drop_local held_at_entry
         | Yield _ ->
             Array.iteri
               (fun position path ->
