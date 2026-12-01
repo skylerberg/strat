@@ -8,6 +8,7 @@ type t =
   | By
   | Bit_vector
   | Evaluation
+  | Captures
 
 let spellings =
   ("amortized", Amortized) :: ("expected", Expected)
@@ -19,6 +20,7 @@ let spellings =
       ("by", By);
       ("bit_vector", Bit_vector);
       ("evaluation", Evaluation);
+      ("captures", Captures);
     ]
 
 let spell word = fst (List.find (fun (_, candidate) -> candidate = word) spellings)

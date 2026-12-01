@@ -39,7 +39,7 @@ and form =
 and field = { name : string; member : member; layout : t; offset : int }
 and variant = { name : string; index : int; payload : t }
 and dataless = { niche : niche; niche_values : (string * Z.t) list }
-and niche = { path : step list; scalar : scalar; start : Z.t; count : Z.t }
+and niche = { path : step list; scalar : scalar; first : Z.t; last : Z.t }
 and step = Field of string | Tag
 
 type env
@@ -63,7 +63,7 @@ type discriminant =
   | Only
   | Tag_value of { tag : tag; value : Z.t }
   | Niche_value of { niche : niche; value : Z.t }
-  | Not_niche of { niche : niche; stop : Z.t }
+  | Not_niche of niche
 
 type 'case dispatch =
   | Switch of { tag : tag; cases : (Z.t * 'case) list }

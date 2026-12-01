@@ -566,3 +566,25 @@ let () =
                 Codegen_support.fail "the object keeps the comparison, so signed arithmetic wraps"
           | Ok _ -> failwith "one source made several objects"
           | Error message -> failwith message))
+
+let () =
+  Codegen_support.test "TRUSS_CFLAGS splits into arguments as a shell splits words" (fun () ->
+      let show = function
+        | Ok flags -> String.concat "|" (List.map (Printf.sprintf "[%s]") flags)
+        | Error message -> "error: " ^ message
+      in
+      List.iter
+        (fun (text, expected) ->
+          Codegen_support.expect_string ~expected (show (C_compiler.For_testing.split_flags text)))
+        [
+          ("", "");
+          (" \t\n ", "");
+          ("-O1  -g\t-Wall\n", "[-O1]|[-g]|[-Wall]");
+          ( "-isysroot '/Applications/Xcode 16.app/SDK'",
+            "[-isysroot]|[/Applications/Xcode 16.app/SDK]" );
+          ("-I\"a b\"/c -DNAME=\\\"x\\\"", "[-Ia b/c]|[-DNAME=\"x\"]");
+          ("'it''s' \"\\\\ \\$\" a\\ b", "[its]|[\\ \\$]|[a b]");
+          ("'' \"\"", "[]|[]");
+          ("-D'one", "error: TRUSS_CFLAGS has an unclosed ' quote");
+          ("-D\"one\\\"", "error: TRUSS_CFLAGS has an unclosed \" quote");
+        ])

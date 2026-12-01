@@ -203,6 +203,11 @@ let describe : Problem.t -> string = function
         "The package name `%s` is the owner in `%s`, so a path that starts with it could be read \
          two ways. Give one of them another name."
         name (show other)
+  | Not_a_module_name name ->
+      Printf.sprintf
+        "The directory is the module `%s`, and a module's name is lower_snake_case, such as \
+         `forecast` or `hourly_rain`. The directory's files are left out of the package."
+        name
   | Not_a_project_package name ->
       Printf.sprintf
         "`%s` is not a package of this project, and `[paths]` gives no directory for it."

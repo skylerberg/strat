@@ -9,6 +9,9 @@ let usage =
 let example : Path.module_ = { package = { owner = None; name = "example" }; modules = [] }
 let standard_package_database = lazy (Workspace.For_testing.load_standard_package_database ())
 
+let solver =
+  lazy (match Solver.find () with Ok solver -> solver | Error message -> failwith message)
+
 type file = { name : string; text : string }
 
 let path_of file : Path.file = { module_ = example; name = file.name }
@@ -25,7 +28,7 @@ let build files =
         };
       ]
   in
-  Database.For_testing.propagate database;
+  Database.For_testing.propagate database solver;
   database
 
 let split_lines text =
@@ -296,7 +299,7 @@ let () =
   let root = Filename.temp_dir "database-fuzz" "" in
   at_exit (fun () -> try File_system.remove root with Sys_error _ | Unix.Unix_error _ -> ());
   write_project root files;
-  Database.For_testing.propagate (open_database root);
+  Database.For_testing.propagate (open_database root) solver;
   let current = ref files in
   let failures = ref 0 and skipped = ref 0 in
   let report step (edit : edit) problem =
@@ -331,7 +334,7 @@ let () =
          let propagated =
            capture_outcome (fun () ->
                let hot = open_database root in
-               Database.For_testing.propagate hot;
+               Database.For_testing.propagate hot solver;
                hot)
          in
          match (propagated, capture_outcome (fun () -> build edit.files)) with

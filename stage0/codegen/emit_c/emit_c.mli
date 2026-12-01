@@ -59,4 +59,5 @@ val render_sites_file : resolve_position:(Lowered.site -> position) -> Lowered.s
 
 module For_testing : sig
   val render_c : fragment -> string
+  val render_name : item:Lowered.Item.t -> C_text.reference -> string
 end

@@ -206,11 +206,9 @@ let read_answer ~steps output =
 type run = { input_hash : string; output : string }
 type solved = { answer : answer; runs : run list }
 
-let solve solver ~find_output request =
-  let text = Logic.show_query request.query in
+let solve solver ~find_output request ~text ~input ~input_hash =
   let runs = ref [] and steps = count_steps request in
-  let check input =
-    let input_hash = hash_input input in
+  let check_hashed input_hash input =
     let output =
       match find_output input_hash with
       | Some output -> output
@@ -221,6 +219,7 @@ let solve solver ~find_output request =
     runs := { input_hash; output } :: !runs;
     read_answer ~steps output
   in
+  let check input = check_hashed (hash_input input) input in
   let check_query query = check (make_input ~steps (Logic.show_query query)) in
   let has_quantified_facts = List.exists Logic.has_quantifier request.query.facts in
   let is_proven_from_ground_facts () =
@@ -235,7 +234,7 @@ let solve solver ~find_output request =
     | conjuncts -> List.for_all (fun conjunct -> check_query conjunct = Proven) conjuncts
   in
   let answer =
-    match check (make_input ~steps text) with
+    match check_hashed input_hash input with
     | Unknown _ as undecided when request.is_refutation -> undecided
     | Unknown _ when is_proven_from_ground_facts () -> Proven
     | Unknown Out_of_steps when is_proven_by_e_matching () -> Proven
@@ -258,57 +257,33 @@ let run_workers count work =
   run_worker ();
   List.iter Domain.join domains
 
-let find_cached_solved ~find_output request input_hash =
-  match find_output input_hash with
-  | None -> None
-  | Some output -> (
-      match read_answer ~steps:(count_steps request) output with
-      | (Proven | Falsifiable) as answer -> Some { answer; runs = [ { input_hash; output } ] }
-      | Unknown _ as answer when request.is_refutation ->
-          Some { answer; runs = [ { input_hash; output } ] }
-      | Unknown _ -> None)
-
 let solve_all ?(find_output = fun _ -> None) solver requests =
-  let by_hash = Hashtbl.create 64 in
-  let pending = Dynarray.create () in
-  let hashes =
-    List.map
-      (fun request ->
-        let input_hash = hash_input (show_input request) in
-        if not (Hashtbl.mem by_hash input_hash) then
-          begin match find_cached_solved ~find_output request input_hash with
-          | Some solved -> Hashtbl.replace by_hash input_hash (Some solved)
-          | None ->
-              Hashtbl.replace by_hash input_hash None;
-              Dynarray.add_last pending (input_hash, ref (Some request))
-          end;
-        input_hash)
-      requests
-  in
-  let work_count = Dynarray.length pending in
-  if work_count > 0 then begin
-    let work_items = Dynarray.to_array pending in
-    let outcomes = Array.make work_count None in
-    run_workers work_count (fun index ->
-        let _, slot = work_items.(index) in
-        match !slot with
-        | Some request ->
-            slot := None;
-            outcomes.(index) <- Some (solve solver ~find_output request)
-        | None -> raise_bug "a distinct request was solved twice");
-    Array.iteri
-      (fun index (input_hash, _) ->
-        match outcomes.(index) with
-        | Some outcome -> Hashtbl.replace by_hash input_hash (Some outcome)
-        | None -> raise_bug "a distinct request was not solved")
-      work_items
-  end;
-  List.map
-    (fun input_hash ->
-      match Hashtbl.find by_hash input_hash with
-      | Some outcome -> outcome
-      | None -> raise_bug "a distinct request was not solved")
-    hashes
+  let requests = Array.of_list requests in
+  let input_hashes = Array.make (Array.length requests) "" in
+  let solved_by_hash = Hashtbl.create 64 and lock = Mutex.create () in
+  run_workers (Array.length requests) (fun index ->
+      let request = requests.(index) in
+      let text = Logic.show_query request.query in
+      let input = make_input ~steps:(count_steps request) text in
+      let input_hash = hash_input input in
+      input_hashes.(index) <- input_hash;
+      let is_claimed =
+        Mutex.protect lock (fun () ->
+            let is_claimed = Hashtbl.mem solved_by_hash input_hash in
+            if not is_claimed then Hashtbl.replace solved_by_hash input_hash None;
+            is_claimed)
+      in
+      if not is_claimed then begin
+        let solved = solve solver ~find_output request ~text ~input ~input_hash in
+        Mutex.protect lock (fun () -> Hashtbl.replace solved_by_hash input_hash (Some solved))
+      end);
+  Array.to_list
+    (Array.map
+       (fun input_hash ->
+         match Hashtbl.find solved_by_hash input_hash with
+         | Some solved -> solved
+         | None -> raise_bug "a distinct request was not solved")
+       input_hashes)
 
 module For_testing = struct
   let count_queries_run solver = Atomic.get solver.queries_run

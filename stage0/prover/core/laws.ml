@@ -89,8 +89,8 @@ let make_law_fact ?below (symbolic_state : State.symbolic_state) source ~substit
                             (fun symbol ty ->
                               Logic.( &&& )
                                 (Encoding.make_in_range ty (Logic.Symbol symbol))
-                                (Validity.make_validity inside ~assuming:true ty
-                                   (Logic.Symbol symbol)))
+                                (Validity.make_validity inside ~assuming:true
+                                   ~includes_part_predicates:true ty (Logic.Symbol symbol)))
                             symbols types)
                      in
                      let _, holds = Validity.read_specification inside law.states in

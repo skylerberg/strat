@@ -36,6 +36,7 @@ end
 
 type progress =
   | Compiling of { compiled : int; total : int }
+  | Evaluating of { evaluations : int }
   | Running of { tests : int }
   | Started of { test : int }
   | Ended of { test : int; record : Test_report.record }

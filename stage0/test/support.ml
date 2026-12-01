@@ -220,8 +220,6 @@ let solver =
         prerr_endline message;
         exit 1)
 
-let prove database file = Database.prove database (In_files [ file ])
-
 let c_compiler =
   lazy
     (match
@@ -234,10 +232,15 @@ let c_compiler =
         prerr_endline message;
         exit 1)
 
-let run_evaluations database packages proofs =
-  match Database.list_evaluations proofs with
+let run_evaluations database (scope : Database.proof_scope) =
+  match Database.list_evaluations database scope with
   | [] -> ()
   | evaluated ->
+      let packages =
+        match scope with
+        | In_packages packages -> packages
+        | In_files files -> List.map (fun (file : Path.file) -> file.module_.package) files
+      in
       let backend =
         Backend.create
           (match Database.find_lowered_lookups database packages with
@@ -247,21 +250,18 @@ let run_evaluations database packages proofs =
       in
       ignore (Backend.evaluate backend evaluated)
 
-let decide database (scope : Database.proof_scope) =
-  let proofs = Database.prove database scope in
-  run_evaluations database
-    (match scope with
-    | In_packages packages -> packages
-    | In_files files -> List.map (fun (file : Path.file) -> file.module_.package) files)
-    proofs;
-  Database.decide proofs solver
+let prove_scope database (scope : Database.proof_scope) =
+  run_evaluations database scope;
+  Database.prove database scope solver
+
+let prove database file = prove_scope database (In_files [ file ])
 
 let list_proof_diagnostics database file =
-  decide database (In_files [ file ]);
+  ignore (prove database file);
   Database.list_proof_diagnostics database file
 
 let list_proof_states database file =
-  decide database (In_files [ file ]);
+  ignore (prove database file);
   Database.list_proof_states database file
 
 let read_proofs database file =

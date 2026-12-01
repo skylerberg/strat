@@ -1,5 +1,6 @@
 type binding = Parameter | Var | Let
 type local = { name : string; type_ : Types.ty; binding : binding; mode : Language.Mode.t }
+type lambda = { id : Syntax.id; modified : Syntax.id list }
 
 type env = {
   output : Types.result option;
@@ -102,7 +103,7 @@ type state = {
   mutable mode_keywords : (Source.node_id * Source.node_id) list;
   yielded : (Syntax.id, Language.Mode.t) Hashtbl.t;
   lent_tails : (Syntax.id, unit) Hashtbl.t;
-  mutable lambdas : Syntax.id list;
+  mutable lambdas : lambda list;
   mutable unsolved : Catalog.reported option;
   mutable capability_constraints : subset_constraint list;
   mutable capability_solution : (int, Types.capability_set) Hashtbl.t option;
@@ -219,11 +220,20 @@ let make_fresh_type state origin =
   record_in_log state state.unifier.next (Origin origin);
   fresh
 
-let make_fresh_generic_arguments state generics (origin_of : Types.generic -> origin) =
+let make_fresh_generic_arguments state ~written ~declared_on generics =
   List.map
-    (fun generic ->
+    (fun (generic : Types.generic) ->
       let argument = Unify.make_fresh_argument state.unifier generic in
-      record_in_log state state.unifier.next (Origin (origin_of generic));
+      (match argument with
+      | Type type_ ->
+          check_when_final state (fun () ->
+              if Types.holds_modifying_function (zonk state type_) then
+                report state
+                  (Copied_modifying_function
+                     { at = Written written; copy = Type_argument_copy generic.generic.name }))
+      | Value _ -> ());
+      record_in_log state state.unifier.next
+        (Origin (Generic_argument { written; parameter = generic; declared_on }));
       argument)
     generics
 
@@ -397,6 +407,11 @@ let rec diverges ~is_never (written : Syntax.statement) =
 
 let declare state (name : Syntax.name) type_ ~binding ~mode =
   Hashtbl.replace state.locals name.id { name = name.text; type_; binding; mode };
+  if binding <> Parameter then
+    check_when_final state (fun () ->
+        if Types.may_modify_captures (zonk state type_) then
+          report state
+            (Copied_modifying_function { at = Written name.id; copy = Bound_copy name.text }));
   state.tables.local_types.(name.id) <- Some type_;
   let frame = read_current_frame state in
   frame.bindings <- name.id :: frame.bindings;

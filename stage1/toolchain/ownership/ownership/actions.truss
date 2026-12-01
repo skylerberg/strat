@@ -1,5 +1,6 @@
 use mir.mir
 use mir.moves
+use ownership.catalog
 use support.language
 use type_checker.core
 use type_checker.interface
@@ -23,10 +24,17 @@ type ActiveLoan(borrowed: TrackedPlace, mode: language.Mode, duration: mir.LoanD
 type BorrowedArgument(
   place: TrackedPlace,
   modified: List[TrackedPlace],
-  mode: language.Mode,
+  access: catalog.ArgumentAccess,
   origin: core.Origin,
   position: UInt64,
 )
+
+fn modifies_through_captures(argument: BorrowedArgument) -> Bool {
+  match argument.access {
+    ListedByLambda | ModifyingFunction => true
+    Passed(_) => false
+  }
+}
 
 type ViewArgument(position: UInt64, views: List[View], origin: core.Origin)
 
@@ -37,6 +45,7 @@ type Action =
   | Move(place: TrackedPlace, move_type: types.Type, is_returned: Bool, is_captured: Bool)
   | MoveOutOfLent
   | Mutate(place: TrackedPlace, modified: List[TrackedPlace])
+  | CallModifyingFunction(place: TrackedPlace)
   | Assign(place: TrackedPlace)
   | Bind(locals: List[core.Local])
   | YieldPoint(views: List[View], parts: List[TrackedPlace], forwarded: List[View])
@@ -106,6 +115,7 @@ type HeldRootMatch(local: UInt64, held: Held)
 type ActionsBuilder(
   body: mir.GraphBody,
   captured: List[core.Local],
+  modifying_functions: List[core.Local],
   held: Map[UInt64, Held],
   returned_temporaries: List[UInt64],
   loop_elements: List[UInt64],
@@ -124,7 +134,7 @@ fn mir_roots_equal(left: mir.Root, right: mir.Root) -> Bool {
       left_path == right_path
     Literal(value: left_value, literal_type: left_type),
     Literal(value: right_value, literal_type: right_type) =>
-      left_value == right_value && types.equal(left_type, right_type)
+      left_value == right_value && left_type == right_type
     _, _ => false
   }
 }
@@ -162,7 +172,7 @@ fn mir_operands_equal(left: mir.Operand, right: mir.Operand) -> Bool {
     Use(place: right_place, operand_type: right_type, origin: right_origin) =>
       left_origin == right_origin
         && mir_places_equal(left_place, right_place)
-        && types.equal(left_type, right_type)
+        && left_type == right_type
     Borrow(
       place: left_place,
       operand_type: left_type,
@@ -178,12 +188,12 @@ fn mir_operands_equal(left: mir.Operand, right: mir.Operand) -> Bool {
       left_origin == right_origin
         && left_mode == right_mode
         && mir_places_equal(left_place, right_place)
-        && types.equal(left_type, right_type)
+        && left_type == right_type
     Take(place: left_place, operand_type: left_type, origin: left_origin),
     Take(place: right_place, operand_type: right_type, origin: right_origin) =>
       left_origin == right_origin
         && mir_places_equal(left_place, right_place)
-        && types.equal(left_type, right_type)
+        && left_type == right_type
     _, _ => false
   }
 }
@@ -701,8 +711,9 @@ fn list_viewable_arguments(
   uses Panic, RunForever
 {
   var viewable: List[ViewableArgument] = []
-  for position in 0..call.arguments.length() {
-    match find_viewable_argument(mut context, interface_table, program, position, call.arguments[position]) {
+  let arguments = mir.list_parameter_arguments(call)
+  for position in 0..arguments.length() {
+    match find_viewable_argument(mut context, interface_table, program, position, arguments[position]) {
       Some(entry) => mut viewable.push(own entry)
       None => {}
     }
@@ -892,6 +903,71 @@ fn extract_modified_places(parts: own List[ModifiedPart]) -> List[TrackedPlace] 
   places
 }
 
+fn is_modifying_function(builder: ActionsBuilder, place: TrackedPlace) -> Bool {
+  place.steps.is_empty() && place.root is Local(local) && builder.modifying_functions.contains(local)
+}
+
+fn list_modifying_functions(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  program: names.Program,
+  builder: ActionsBuilder,
+  mode: language.Mode,
+  operand: mir.Operand,
+) -> List[TrackedPlace]
+  uses Panic, RunForever
+{
+  var functions: List[TrackedPlace] = []
+  if builder.modifying_functions.is_empty() {
+    return functions
+  }
+  for view_value in list_argument_views(mut context, interface_table, program, builder, mode, operand) {
+    let place = extract_viewed_place(view_value)
+    if is_modifying_function(builder, place) && !functions.contains(place) {
+      mut functions.push(own place)
+    }
+  }
+  functions
+}
+
+fn emit_calls_of_modifying_functions(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  program: names.Program,
+  builder: mut ActionsBuilder,
+  mode: language.Mode,
+  operand: mir.Operand,
+)
+  uses Panic, RunForever
+{
+  let Some(operand_origin) = find_operand_origin(operand) else {
+    return
+  }
+  for place in list_modifying_functions(mut context, interface_table, program, builder, mode, operand) {
+    emit_action(mut builder, Action.CallModifyingFunction(own place), operand_origin)
+  }
+}
+
+fn list_argument_modified_places(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  program: names.Program,
+  call: mir.Call,
+  position: UInt64,
+  argument: mir.Argument,
+  place: TrackedPlace,
+) -> List[TrackedPlace]
+  uses Panic, RunForever
+{
+  if argument.is_lent_capture {
+    return [place.copy()]
+  }
+  match find_modified_parts(mut context, interface_table, program, call.callee, position, operand: argument.value, place: place) {
+    Some(parts) => extract_modified_places(own parts)
+    None => [place.copy()]
+  }
+}
+
 fn emit_call(
   context: mut CheckContext,
   interface_table: interface.InterfaceTable,
@@ -902,17 +978,18 @@ fn emit_call(
 )
   uses Panic, RunForever
 {
+  if call.callee.target is Indirect(value: callee) {
+    emit_calls_of_modifying_functions(mut context, interface_table, program, mut builder, mode: language.Mode.Read, operand: callee)
+  }
   for position in 0..call.arguments.length() {
     let argument = call.arguments[position]
+    emit_calls_of_modifying_functions(mut context, interface_table, program, mut builder, argument.mode, operand: argument.value)
     if argument.mode == language.Mode.Mut {
       match find_operand_origin(argument.value) {
         Some(argument_origin) => {
           match find_reached_place(access_argument(mut context, interface_table, program, builder, mode: language.Mode.Mut, operand: argument.value)) {
             Some(place) => {
-              let modified = match find_modified_parts(mut context, interface_table, program, call.callee, position, operand: argument.value, place: place) {
-                Some(parts) => extract_modified_places(own parts)
-                None => [place.copy()]
-              }
+              let modified = list_argument_modified_places(mut context, interface_table, program, call, position, argument, place)
               emit_action(
                 mut builder,
                 Action.Mutate(place: own place, modified: own modified),
@@ -929,30 +1006,38 @@ fn emit_call(
   var borrowed_arguments: List[BorrowedArgument] = []
   for position in 0..call.arguments.length() {
     let argument = call.arguments[position]
-    match
-      find_lent_place(mut context, interface_table, program, builder, argument.mode, operand: argument.value),
-      find_operand_origin(argument.value)
-    {
-      Some(place), Some(argument_origin) => {
+    let Some(argument_origin) = find_operand_origin(argument.value) else {
+      continue
+    }
+    let modifying_functions = list_modifying_functions(mut context, interface_table, program, builder, argument.mode, operand: argument.value)
+    match find_lent_place(mut context, interface_table, program, builder, argument.mode, operand: argument.value) {
+      Some(place) if !modifying_functions.contains(place) => {
         let modified = if argument.mode == language.Mode.Mut {
-          match find_modified_parts(mut context, interface_table, program, call.callee, position, operand: argument.value, place: place) {
-            Some(parts) => extract_modified_places(own parts)
-            None => [place.copy()]
-          }
+          list_argument_modified_places(mut context, interface_table, program, call, position, argument, place)
         } else {
           []
         }
+        let access = if argument.is_lent_capture {
+          catalog.ArgumentAccess.ListedByLambda
+        } else {
+          catalog.ArgumentAccess.Passed(mode: argument.mode)
+        }
         mut borrowed_arguments.push(
-          BorrowedArgument(
-            place: own place,
-            modified: own modified,
-            mode: argument.mode,
-            origin: argument_origin,
-            position: position,
-          ),
+          BorrowedArgument(place: own place, own modified, access, origin: argument_origin, position: position),
         )
       }
-      _, _ => {}
+      _ => {}
+    }
+    for place in own modifying_functions {
+      mut borrowed_arguments.push(
+        BorrowedArgument(
+          place: place.copy(),
+          modified: [own place],
+          access: catalog.ArgumentAccess.ModifyingFunction,
+          origin: argument_origin,
+          position: position,
+        ),
+      )
     }
   }
   var view_arguments: List[ViewArgument] = []
@@ -967,7 +1052,7 @@ fn emit_call(
           Some(lent_place), BorrowOf(place) => place == lent_place
           _, _ => false
         }
-        if !matches_lent {
+        if !matches_lent && !is_modifying_function(builder, extract_viewed_place(view_value)) {
           mut filtered.push(own view_value)
         }
       }
@@ -991,8 +1076,9 @@ fn emit_call(
     )
   }
   let viewable_arguments = list_viewable_arguments(mut context, interface_table, program, call)
-  for position in 0..call.arguments.length() {
-    let argument = call.arguments[position]
+  let parameter_arguments = mir.list_parameter_arguments(call)
+  for position in 0..parameter_arguments.length() {
+    let argument = parameter_arguments[position]
     if argument.mode == language.Mode.Mut {
       match
         find_lent_place(mut context, interface_table, program, builder, mode: language.Mode.Mut, operand: argument.value),
@@ -1178,11 +1264,13 @@ fn compute_rvalue_held(
           View.BorrowOf(place: TrackedPlace(root: PlaceRoot.Environment, steps: [])),
         ]
         for capture in captures {
-          mut views.push(
-            View.BorrowOf(
-              place: TrackedPlace(root: PlaceRoot.Local(local: capture.local.copy()), steps: []),
-            ),
-          )
+          if !capture.is_modified {
+            mut views.push(
+              View.BorrowOf(
+                place: TrackedPlace(root: PlaceRoot.Local(local: capture.local.copy()), steps: []),
+              ),
+            )
+          }
         }
         make_value_held(own views)
       }
@@ -1803,7 +1891,7 @@ fn emit_terminator(
             BorrowedArgument(
               place: place.copy(),
               modified: [place.copy()],
-              mode: mode,
+              access: catalog.ArgumentAccess.Passed(mode: mode),
               origin: origin,
               position: position,
             ),
@@ -1933,9 +2021,15 @@ fn build_body_actions(
   for local in body.captures {
     if local < body.locals.length() {
       match body.locals[local].kind {
-        Source(local: core_local, ..) => mut captured.push(core_local.copy())
-        Temporary | Lent(_) => {}
+        Source(local: core_local, mode: Read | Own, ..) => mut captured.push(core_local.copy())
+        Source(mode: Mut, ..) | Temporary | Lent(_) => {}
       }
+    }
+  }
+  var modifying_functions: List[core.Local] = []
+  for info in body.locals {
+    if info.kind is Source(local: core_local, ..) && types.may_modify_captures(info.local_type) {
+      mut modifying_functions.push(core_local.copy())
     }
   }
   var loop_elements: List[UInt64] = []
@@ -1954,6 +2048,7 @@ fn build_body_actions(
   var builder = ActionsBuilder(
     body: body.copy(),
     captured: own captured,
+    modifying_functions: own modifying_functions,
     held: Map.with_capacity(32),
     returned_temporaries: list_returned_temporaries(body),
     loop_elements: own loop_elements,

@@ -29,7 +29,7 @@ type context = {
 
 val is_plain : context -> Types.ty -> bool
 val is_view : context -> Types.ty -> bool
-val holds_function : context -> Types.ty -> bool
+val holds_function_accepting : context -> Types.function_type -> Types.ty -> bool
 val lends_nothing : context -> Types.ty -> bool
 val stores_function : context -> Mir.callee -> int -> bool
 

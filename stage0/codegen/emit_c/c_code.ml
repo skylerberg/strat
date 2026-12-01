@@ -299,8 +299,7 @@ let render_statement (emission : Emission.t) fc (statement : Lowered.statement) 
           match C_values.render_rvalue emission fc target_ty rvalue with
           | None -> C_text.empty
           | Some (Expression text) -> render_assignment target text
-          | Some (Allocating { block; fill; value = render_value }) ->
-              let name = C_types.render_key emission.types block in
+          | Some (Allocating { block = name; fill; value = render_value }) ->
               render_line (Text "{")
               ++ render_line
                    (Text "  " ++ name ++ Text " *block = truss_runtime_allocate(sizeof(" ++ name

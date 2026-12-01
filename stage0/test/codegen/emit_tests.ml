@@ -517,8 +517,8 @@ let () =
           [ (holder, External) ]
       in
       let expected =
-        "_Static_assert(sizeof(truss_test__Pair) == 16 && _Alignof(truss_test__Pair) == 8, \
-         \"layout\");"
+        "_Static_assert(sizeof(truss__Type_test__Pair) == 16 && _Alignof(truss__Type_test__Pair) \
+         == 8, \"layout\");"
       in
       if not (String.includes ~affix:expected c_file) then
         Codegen_support.fail "no %S in:\n%s" expected c_file);
@@ -576,26 +576,104 @@ let () =
           }
       in
       Codegen_support.expect_string
-        ~expected:"truss_standard__list__List_each_Of_standard__intrinsic__Int64_End_"
+        ~expected:"truss_standard__list__List_Method_each_Of_standard__intrinsic__Int64_End_"
         (Emit_c.make_symbol item));
-  let render_function_symbol package modules =
+  let render_function_symbol ?(name = "length") package modules =
     Emit_c.make_symbol
       (Lowered.Item.Code
          {
-           path = Top { module_ = { package; modules }; name = "length" };
+           path = Top { module_ = { package; modules }; name };
            instantiation = Ground.no_instantiation;
            assumed = [];
          })
   in
+  let expect_distinct ~reason left right =
+    if left = right then Codegen_support.fail "%s give one symbol, %s" reason left
+  in
   Codegen_support.test "a symbol marks a package's owner apart from its modules" (fun () ->
       Codegen_support.expect_string ~expected:"truss_acme_Owns_geometry__vector__length"
         (render_function_symbol { owner = Some "acme"; name = "geometry" } [ "vector" ]);
+      expect_distinct ~reason:"a package with an owner and a module of the same names"
+        (render_function_symbol { owner = Some "acme"; name = "geometry" } [ "vector" ])
+        (render_function_symbol { owner = None; name = "acme" } [ "geometry"; "vector" ]));
+  let example_package : Path.package = { owner = None; name = "example" } in
+  Codegen_support.test "a symbol escapes a module name that is not a C identifier" (fun () ->
+      let symbol = render_function_symbol ~name:"twice" example_package [ "my-dir" ] in
+      Codegen_support.expect_string ~expected:"truss_example__my_X2ddir__twice" symbol;
       if
-        render_function_symbol { owner = Some "acme"; name = "geometry" } [ "vector" ]
-        = render_function_symbol { owner = None; name = "acme" } [ "geometry"; "vector" ]
-      then
-        Codegen_support.fail
-          "a package with an owner and a module of the same names have one symbol");
+        not
+          (String.for_all
+             (function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false)
+             symbol)
+      then Codegen_support.fail "%s is not a C identifier" symbol);
+  Codegen_support.test "a module named with two underscores is apart from two modules" (fun () ->
+      expect_distinct ~reason:"the modules `a.b` and `a__b`"
+        (render_function_symbol ~name:"value" example_package [ "a"; "b" ])
+        (render_function_symbol ~name:"value" example_package [ "a__b" ]));
+  Codegen_support.test "the parts of an item are apart from every function's symbol" (fun () ->
+      let greet = Codegen_support.code_item "greet" in
+      List.iter
+        (fun (part, function_name) ->
+          expect_distinct
+            ~reason:(Printf.sprintf "a part of `greet` and the function `%s`" function_name)
+            (Emit_c.For_testing.render_name ~item:greet part)
+            (Emit_c.make_symbol (Codegen_support.code_item function_name)))
+        [
+          (Byte_constant 0, "greet_bytes_0");
+          (Static 0, "greet_static_0");
+          (Nested_function 0, "greet_Nested_0");
+          (Nested_body 0, "greet_Nested_0_body");
+          (Type_name (Environment (greet, 0)), "greet_Environment_0");
+        ]);
+  Codegen_support.test "a type's name is apart from the symbol of a function of its path" (fun () ->
+      expect_distinct ~reason:"the type `greet` and the function `greet`"
+        (Emit_c.For_testing.render_name
+           ~item:(Codegen_support.code_item "entry")
+           (Type_name (Type (Codegen_support.named "greet"))))
+        (Emit_c.make_symbol (Codegen_support.code_item "greet")));
+  Codegen_support.test "a nested list of type arguments closes before the next argument" (fun () ->
+      let render_type ty =
+        Emit_c.For_testing.render_name
+          ~item:(Codegen_support.code_item "entry")
+          (Type_name (Type ty))
+      in
+      let first = Ground.Type Codegen_support.int32
+      and second = Ground.Type Codegen_support.int64 in
+      expect_distinct ~reason:"`List[Pair[Int32], Int64]` and `List[Pair[Int32, Int64]]`"
+        (render_type
+           (Codegen_support.named "List"
+              ~arguments:[ Type (Codegen_support.named "Pair" ~arguments:[ first ]); second ]))
+        (render_type
+           (Codegen_support.named "List"
+              ~arguments:[ Type (Codegen_support.named "Pair" ~arguments:[ first; second ]) ])));
+  Codegen_support.test "an associated type's name is apart from its argument" (fun () ->
+      let render_impl (name, package) =
+        let argument : Path.argument =
+          Named
+            {
+              path = Top { module_ = { package; modules = [] }; name = "c" };
+              arguments = [];
+              associated = [];
+            }
+        in
+        Emit_c.make_symbol
+          (Lowered.Item.make_code
+             (Impl
+                {
+                  module_ = Codegen_support.example;
+                  trait =
+                    {
+                      path = Codegen_support.definition "Shown";
+                      arguments = [];
+                      associated = [ (name, argument) ];
+                    };
+                  for_type = Codegen_support.definition "Box";
+                })
+             Ground.no_instantiation)
+      in
+      expect_distinct ~reason:"`a = b.c` and `ab = c` of an impl's trait"
+        (render_impl ("a", { owner = None; name = "b" }))
+        (render_impl ("ab", { owner = None; name = "" })));
   Codegen_support.test "a long symbol keeps its start and ends with a hash" (fun () ->
       let make_long_symbol name =
         Emit_c.make_symbol (Codegen_support.code_item (String.make 300 name))
@@ -1222,3 +1300,70 @@ let () =
               (Int8, Negate_without_overflow, "127", "-127");
               (Int64, Negate_without_overflow, "-9223372036854775807", "9223372036854775807");
             ]))
+
+let () =
+  let int32 = Codegen_support.value Codegen_support.int32 in
+  let expect_declarations program ~declared ~undeclared =
+    let c_file = render_c_file (Codegen_support.make_shape_env ()) [ (program, External) ] in
+    List.iter
+      (fun local ->
+        let declaration = Printf.sprintf "int32_t l%d;" local in
+        if not (String.includes ~affix:declaration c_file) then
+          Codegen_support.fail "no %S in:\n%s" declaration c_file)
+      declared;
+    List.iter
+      (fun local ->
+        let declaration = Printf.sprintf "int32_t l%d;" local in
+        if String.includes ~affix:declaration c_file then
+          Codegen_support.fail "%S, though its range follows another local's, in:\n%s" declaration
+            c_file)
+      undeclared
+  in
+  let disjoint =
+    Codegen_support.entry
+      [ Codegen_support.local int32; Codegen_support.local int32; Codegen_support.local int32 ]
+      [
+        Codegen_support.block
+          [
+            Assign (Codegen_support.at 0, Use (Codegen_support.constant_int32 3));
+            Assign (Codegen_support.at 2, Use (Codegen_support.copy 0));
+            Assign (Codegen_support.at 1, Use (Codegen_support.constant_int32 5));
+            Assign
+              (Codegen_support.at 2, Binary (Add, Codegen_support.copy 2, Codegen_support.copy 1));
+          ]
+          (Return (Some (Codegen_support.copy 2)));
+      ]
+  in
+  Codegen_support.test "a local whose range begins after another's ends shares its declaration"
+    (fun () ->
+      expect_declarations disjoint ~declared:[ 0; 2 ] ~undeclared:[ 1 ];
+      Codegen_support.expect_status 8 [ disjoint ]);
+  let pointed_into =
+    Codegen_support.entry
+      [
+        Codegen_support.local int32;
+        Codegen_support.local int32;
+        Codegen_support.local (Pointer { target = int32; writable = false });
+        Codegen_support.local int32;
+      ]
+      [
+        Codegen_support.block
+          [
+            Assign (Codegen_support.at 0, Use (Codegen_support.constant_int32 3));
+            Assign
+              ( Codegen_support.at 2,
+                Use (Address { place = Codegen_support.at 0; writable = false }) );
+            Assign (Codegen_support.at 1, Use (Codegen_support.constant_int32 5));
+            Assign
+              ( Codegen_support.at 3,
+                Binary (Add, Codegen_support.copy ~projections:[ Deref ] 2, Codegen_support.copy 1)
+              );
+          ]
+          (Return (Some (Codegen_support.copy 3)));
+      ]
+  in
+  Codegen_support.test
+    "a local that a pointer still points into keeps its declaration while the pointer is read"
+    (fun () ->
+      expect_declarations pointed_into ~declared:[ 0; 1 ] ~undeclared:[];
+      Codegen_support.expect_status 8 [ pointed_into ])
