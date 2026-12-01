@@ -109,16 +109,22 @@ let list_yielded_uses ~is_moving ~owns : Mir.operand -> use list = function
 
 let list_terminator_uses ~is_moving ~owns (basic : Mir.Graph.basic_block) =
   let origin = basic.terminator_origin in
+  let list_resumption_uses : Mir.Graph.resumption option -> use list = function
+    | Some { winner; _ } -> [ read ~origin { root = Local winner; projections = [] } ]
+    | None -> []
+  in
   match basic.terminator with
   | Branch { condition; _ } -> list_operand_uses ~is_moving ~by_value:false condition
-  | For { iteration = Range { start; stop; _ }; _ } ->
+  | For { iteration = Range { start; stop; _ }; resumption; _ } ->
       List.concat_map (list_operand_uses ~is_moving ~by_value:false) [ start; stop ]
-  | For { iteration = Pull { cursor; _ }; _ } -> [ read ~origin cursor ]
+      @ list_resumption_uses resumption
+  | For { iteration = Pull { cursor; _ }; resumption; _ } ->
+      read ~origin cursor :: list_resumption_uses resumption
+  | Fork { resumption; _ } -> list_resumption_uses resumption
   | Yield { part; _ } -> list_yielded_uses ~is_moving ~owns part
   | Return (Some operand) | Cancel { returned = Some (operand, _); _ } ->
       list_operand_uses ~is_moving ~by_value:true operand
-  | Resume { winner; _ } -> [ read ~origin { root = Local winner; projections = [] } ]
-  | Goto _ | Fork _ | Join _ | Iteration_end _
+  | Goto _ | Join _ | Iteration_end _
   | Return None
   | Cancel { returned = None; _ }
   | Unreachable | Written_unreachable | Todo ->
@@ -162,7 +168,7 @@ type t = {
   is_owner : Mir.local -> bool;
   is_lent : Mir.local -> bool;
   is_moving : Types.ty -> bool;
-  loop_parts : (Mir.Graph.block, Mir.local list) Hashtbl.t;
+  given_on_entry : (Mir.Graph.block, Mir.local) Hashtbl.t;
   entries : state array;
   mutable flagged : int list;
 }
@@ -315,24 +321,35 @@ let list_given_on_entry analysis block =
         (fun position ->
           if List.mem position analysis.flagged then Some analysis.paths.(position) else None)
         (list_affected_by_local analysis local))
-    (Option.value (Hashtbl.find_opt analysis.loop_parts block) ~default:[])
+    (Hashtbl.find_all analysis.given_on_entry block)
 
-let flow_into analysis state (terminator : Mir.Graph.terminator) successor =
-  match terminator with
-  | For { iteration = Pull _; part; body; _ } when successor = body ->
+let enter analysis state block =
+  match Hashtbl.find_all analysis.given_on_entry block with
+  | [] -> state
+  | given ->
       let state = copy state in
-      set_holds state (list_affected_by_local analysis part);
+      List.iter (fun local -> set_holds state (list_affected_by_local analysis local)) given;
       state
-  | Resume { exits; _ } -> (
-      match List.find_opt (fun (exit : Mir.Graph.early_exit) -> exit.resume = successor) exits with
-      | Some { returned = Some local; _ } ->
-          let state = copy state in
-          set_holds state (list_affected_by_local analysis local);
-          state
-      | Some { returned = None; _ } | None -> state)
-  | For _ | Goto _ | Branch _ | Fork _ | Join _ | Iteration_end _ | Yield _ | Return _ | Cancel _
-  | Unreachable | Written_unreachable | Todo ->
-      state
+
+let list_given_on_entry_by_terminator (body : Mir.Graph.body) =
+  let given = Hashtbl.create 4 in
+  let add_exits =
+    Option.iter (fun (resumption : Mir.Graph.resumption) ->
+        List.iter
+          (fun (exit : Mir.Graph.early_exit) ->
+            Option.iter (Hashtbl.add given exit.resume) exit.returned)
+          resumption.exits)
+  in
+  Array.iter
+    (fun (basic : Mir.Graph.basic_block) ->
+      match basic.terminator with
+      | For { iteration; part; body; resumption; _ } ->
+          (match iteration with Pull _ -> Hashtbl.add given body part | Range _ -> ());
+          add_exits resumption
+      | Fork { resumption; _ } -> add_exits resumption
+      | _ -> ())
+    body.blocks;
+  given
 
 let make_owner_test ?(find_passed = fun _ -> None) (body : Mir.Graph.body) =
   let parts =
@@ -400,6 +417,8 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
   in
   let consider_local local = consider { root = Local local; projections = [] } in
   List.iter consider_local (Mir.Graph.list_entry_locals body);
+  let given_on_entry = list_given_on_entry_by_terminator body in
+  Hashtbl.iter (fun _ local -> consider_local local) given_on_entry;
   Array.iter
     (fun (basic : Mir.Graph.basic_block) ->
       List.iter
@@ -408,17 +427,7 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
           List.iter consider (list_inits statement);
           List.iter consider_local (list_ended statement))
         basic.statements;
-      List.iter (fun (place, _) -> consider place) (list_basic_moves basic);
-      match basic.terminator with
-      | For { iteration = Pull _; part; _ } -> consider_local part
-      | Resume { exits; _ } ->
-          List.iter
-            (fun (exit : Mir.Graph.early_exit) -> Option.iter consider_local exit.returned)
-            exits
-      | For { iteration = Range _; _ }
-      | Goto _ | Branch _ | Fork _ | Join _ | Iteration_end _ | Yield _ | Return _ | Cancel _
-      | Unreachable | Written_unreachable | Todo ->
-          ())
+      List.iter (fun (place, _) -> consider place) (list_basic_moves basic))
     body.blocks;
   let paths =
     Array.of_list
@@ -459,19 +468,7 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
       is_owner = owns;
       is_lent = is_lent_mut;
       is_moving;
-      loop_parts =
-        (let parts = Hashtbl.create 4 in
-         Array.iter
-           (fun (basic : Mir.Graph.basic_block) ->
-             match basic.terminator with
-             | For { iteration = Pull _; part; body; _ } -> Hashtbl.add parts body part
-             | _ -> ())
-           body.blocks;
-         let gathered = Hashtbl.create 4 in
-         Hashtbl.iter
-           (fun block _ -> Hashtbl.replace gathered block (Hashtbl.find_all parts block))
-           parts;
-         gathered);
+      given_on_entry;
       entries = Array.init (Array.length body.blocks) (fun _ -> make_empty ());
       flagged = [];
     }
@@ -510,6 +507,7 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
     done;
     !changed
   in
+  let list_successors = Mir.Graph.list_block_successors body in
   let changed = ref true in
   while !changed do
     changed := false;
@@ -521,18 +519,14 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
           apply_effects analysis state ~moves:(list_basic_moves basic) ~inits:[] ~ends:[];
           List.iter
             (fun successor ->
-              let state =
-                match Mir.Graph.find_iteration_loop basic.terminator with
-                | Some loop -> flow_into analysis state body.blocks.(loop).terminator successor
-                | None -> flow_into analysis state basic.terminator successor
-              in
+              let state = enter analysis state successor in
               if not reached.(successor) then begin
                 reached.(successor) <- true;
                 analysis.entries.(successor) <- copy state;
                 changed := true
               end
               else if join analysis.entries.(successor) state then changed := true)
-            (Mir.Graph.list_block_successors body block)
+            (list_successors block)
         end)
       body.blocks
   done;
@@ -575,8 +569,8 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
                 if path.projections = [] && owns path.local then
                   mark_needed_flags analysis state position)
               analysis.paths
-        | Goto _ | Branch _ | For _ | Fork _ | Join _ | Iteration_end _ | Cancel _ | Resume _
-        | Unreachable | Written_unreachable | Todo ->
+        | Goto _ | Branch _ | For _ | Fork _ | Join _ | Iteration_end _ | Cancel _ | Unreachable
+        | Written_unreachable | Todo ->
             ()
       end)
     body.blocks;
@@ -655,6 +649,7 @@ let compute_live_after analysis (body : Mir.Graph.body) =
       body.blocks
   in
   let entry = Array.map (fun _ -> Array.make count false) body.blocks in
+  let list_successors = Mir.Graph.list_block_successors body in
   let changed = ref true in
   while !changed do
     changed := false;
@@ -667,7 +662,7 @@ let compute_live_after analysis (body : Mir.Graph.body) =
           Array.iteri
             (fun local is_live -> if is_live then current.(local) <- true)
             entry.(successor))
-        (Mir.Graph.list_block_successors body block);
+        (list_successors block);
       positions.(last + 1) <- Array.copy current;
       List.iter
         (fun local -> current.(local) <- true)

@@ -429,6 +429,10 @@ let () =
     Fixtures.Ownership.capturing_lambda_assigned_to_a_mut_field "ownership.view_escapes";
   expect_rejected "a capturing lambda cannot be passed with a `mut` parameter that holds a function"
     Fixtures.Ownership.capturing_lambda_stored_into_mut_handlers "ownership.view_escapes";
+  expect_accepted
+    "a lambda that captures a loop variable can be passed with a `mut` parameter whose functions \
+     take another number of inputs"
+    Fixtures.Ownership.lambda_capturing_a_loop_variable_passed_beside_mut_handlers_of_another_arity;
 
   expect_accepted "a capturing lambda can be passed with a `mut` list parameter"
     Fixtures.Ownership.capturing_lambda_passed_beside_a_mut_list;

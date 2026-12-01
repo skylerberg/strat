@@ -96,6 +96,7 @@ let forward context (actions : Actions.t) =
   let transfer_through steps state =
     List.fold_left (fun state step -> transfer context step state) state steps
   in
+  let list_successors = Mir.Graph.list_block_successors actions.body in
   while not (Queue.is_empty pending) do
     let block = Queue.pop pending in
     let after =
@@ -116,7 +117,7 @@ let forward context (actions : Actions.t) =
                 entries.(successor) <- Some merged;
                 Queue.add successor pending
             | None -> ()))
-      (Mir.Graph.list_block_successors actions.body block)
+      (list_successors block)
   done;
   Array.mapi
     (fun block entry ->

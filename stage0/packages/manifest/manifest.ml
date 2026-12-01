@@ -15,15 +15,9 @@ exception Malformed of { line : int; problem : Project_catalog.Problem.manifest 
 
 let raise_malformed line problem = raise (Malformed { line; problem })
 
-let is_lower_snake_case name =
-  name <> ""
-  && (match name.[0] with 'a' .. 'z' -> true | _ -> false)
-  && String.for_all (function 'a' .. 'z' | '0' .. '9' | '_' -> true | _ -> false) name
-  && List.for_all (( <> ) "") (String.split_on_char '_' name)
-
 let parse_name text =
   match Path.parse_package text with
-  | Some package when List.for_all is_lower_snake_case (Path.list_package_parts package) ->
+  | Some package when List.for_all Path.is_lower_snake_case (Path.list_package_parts package) ->
       Some package
   | _ -> None
 

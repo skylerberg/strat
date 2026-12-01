@@ -187,5 +187,6 @@ val classify_view_by_value : Lookups.t -> Path.t -> view_by_value option
 val is_view : Lookups.t -> list_bounds:bounds -> Types.ty -> bool
 val holds_function : Lookups.t -> list_bounds:bounds -> Types.ty -> bool
 val holds_array : Lookups.t -> Types.ty -> bool
+val holds_function_accepting : Lookups.t -> Types.function_type -> Types.ty -> bool
 val binding_may_alias : Lookups.t -> list_bounds:bounds -> Language.Mode.t -> Types.ty -> bool
 val collect_contents : Lookups.t -> list_bounds:bounds -> Types.ty -> Properties.contents

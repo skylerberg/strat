@@ -514,8 +514,8 @@ let emit_call builder (call : Mir.call) origin =
     emit builder (Arguments { borrowed_arguments; view_arguments }) origin;
   let can_store_in target (other : Mir.operand) =
     match find_operand_type other with
-    | Some (Types.Function { output; _ }) when not (Context.is_view builder.context output) ->
-        Context.holds_function builder.context target
+    | Some (Types.Function stored) when not (Context.is_view builder.context stored.output) ->
+        Context.holds_function_accepting builder.context stored target
     | _ -> true
   in
   List.iteri
@@ -935,7 +935,7 @@ let emit_terminator builder ~returns_to_caller (basic : Mir.Graph.basic_block) =
   | Cancel { returned; _ } -> return_value (Option.map fst returned)
   | Iteration_end { loop } ->
       pull builder (Mir.Graph.read_loop_head builder.body loop).iteration origin
-  | Join _ | Goto _ | Fork _ | Resume _ | Unreachable | Written_unreachable | Todo -> ()
+  | Join _ | Goto _ | Fork _ | Unreachable | Written_unreachable | Todo -> ()
 
 let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
   let builder =
