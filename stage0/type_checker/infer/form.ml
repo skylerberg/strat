@@ -877,7 +877,9 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
         List.filter_map
           (fun (id, (local : Core.local)) : Core.capture option ->
             match local with
-            | Self -> Some { local = Self; type_ = read_self_type env; is_modified = List.mem id modified }
+            | Self ->
+                Some
+                  { local = Self; type_ = read_self_type env; is_modified = List.mem id modified }
             | _ when was_hole form (fun tables -> tables.local_types) id -> None
             | _ ->
                 let type_ = read_local_type form id in
