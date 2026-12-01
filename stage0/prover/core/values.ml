@@ -324,6 +324,12 @@ let project_field (symbolic_state : State.symbolic_state) ty variant field field
 let find_constant_owner (path : Path.t) =
   match path with Default { owner; _ } -> owner | _ -> path
 
+let note_run (symbolic_state : State.symbolic_state) (evaluated : Catalog.Codegen.evaluated) symbol
+    =
+  Option.iter
+    (Query.note_run symbolic_state.query symbol evaluated)
+    (symbolic_state.environment.lookups.find_run evaluated)
+
 let evaluate_constant (symbolic_state : State.symbolic_state) path substitution =
   match
     ( Contracts.find_source symbolic_state.environment.lookups (find_constant_owner path),
@@ -332,11 +338,7 @@ let evaluate_constant (symbolic_state : State.symbolic_state) path substitution 
   | Some (constant_source, _, _), Some { form = code; _ } ->
       let substitution = Types.substitute_substitution symbolic_state.substitution substitution in
       let symbol : Logic.symbol =
-        if
-          Types.is_empty_substitution substitution
-          && Cycles.is_evaluated_constant symbolic_state.environment path code
-        then Evaluated (Constant_value path)
-        else Constant { path; type_arguments = List.map snd (Types.list_arguments substitution) }
+        Constant { path; type_arguments = List.map snd (Types.list_arguments substitution) }
       in
       Facts.run_once_at_top_level symbolic_state (Value_of symbol) (fun top_level ->
           let empty = State.make_clause_state top_level constant_source ~substitution in
@@ -344,9 +346,14 @@ let evaluate_constant (symbolic_state : State.symbolic_state) path substitution 
             Encoding.substitute_type empty
               (Interface.Definition.read_constant_type top_level.environment.lookups.interface path)
           in
-          Query.declare top_level.query (Logic.Constant (symbol, Encoding.sort_of ty));
+          let sort = Encoding.sort_of ty in
+          Query.declare top_level.query (Logic.Constant (symbol, sort));
           let _, defined_value = Lambdas.run_code empty code ~type_:ty in
-          Query.define top_level.query (Logic.Symbol symbol) defined_value);
+          Query.define top_level.query (Logic.Symbol symbol) defined_value;
+          if
+            Types.is_empty_substitution substitution
+            && Cycles.is_computed_constant top_level.environment.lookups.interface path code
+          then note_run top_level (Constant path) symbol);
       Logic.Symbol symbol
   | _ -> Facts.raise_bug "the constant %s has no initializer" (Path.show path)
 

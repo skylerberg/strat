@@ -107,11 +107,13 @@ static void truss_record(uint8_t kind) {
   truss_write_all(truss_report, truss_text, truss_text_length);
 }
 
-static _Noreturn void truss_end(uint8_t kind, const char *heading, int status) {
+static _Noreturn void truss_end(uint8_t kind) {
+  int status = kind == truss_failed ? 1 : 101;
   if (truss_report >= 0) {
     truss_record(kind);
     _exit(status);
   }
+  const char *heading = kind == truss_failed ? "assertion failed: " : kind == truss_panicked ? "panic: " : "";
   truss_write_all(2, heading, strlen(heading));
   truss_write_all(2, truss_text, truss_text_length);
   truss_write_all(2, "\n", 1);
@@ -132,17 +134,17 @@ _Noreturn void truss_runtime_panic(const uint8_t *message, uint64_t length, cons
     truss_text_string("\n  called at ");
     truss_text_position(link->site);
   }
-  truss_end(truss_panicked, "panic: ", 101);
+  truss_end(truss_panicked);
 }
 
 _Noreturn void truss_runtime_assertion_failed(const uint8_t *message, uint64_t length, const struct truss_site *site) {
   truss_describe(message, length, site);
-  truss_end(truss_failed, "assertion failed: ", 1);
+  truss_end(truss_failed);
 }
 
 _Noreturn void truss_runtime_todo(const uint8_t *message, uint64_t length, const struct truss_site *site) {
   truss_describe(message, length, site);
-  truss_end(truss_incomplete, "", 101);
+  truss_end(truss_incomplete);
 }
 
 void truss_runtime_echo(const uint8_t *text, uint64_t length, const struct truss_site *site) {
@@ -164,8 +166,8 @@ void truss_runtime_echo(const uint8_t *text, uint64_t length, const struct truss
 _Noreturn void truss_runtime_compiler_bug(void) {
   pthread_mutex_lock(&truss_text_lock);
   truss_text_length = 0;
-  truss_text_string("reached code the prover showed unreachable");
-  truss_end(truss_panicked, "compiler bug: ", 101);
+  truss_text_string("compiler bug: reached code the prover showed unreachable");
+  truss_end(truss_panicked);
 }
 
 void *truss_runtime_find_capability(const struct truss_capability *capabilities,
@@ -181,9 +183,7 @@ static _Noreturn void truss_out_of_memory(void) {
   pthread_mutex_lock(&truss_text_lock);
   truss_text_length = 0;
   truss_text_string("out of memory");
-  if (truss_report >= 0) truss_end(truss_panicked, "", 101);
-  truss_write_all(2, "out of memory\n", 14);
-  abort();
+  truss_end(truss_panicked);
 }
 
 static char truss_signal_stack[65536];
@@ -193,7 +193,7 @@ static void truss_stack_overflow(int signal) {
   (void)pthread_mutex_trylock(&truss_text_lock);
   truss_text_length = 0;
   truss_text_string("stack overflow");
-  truss_end(truss_panicked, "", 101);
+  truss_end(truss_panicked);
 }
 
 static void truss_install_signal_dispositions(void) {
@@ -2249,7 +2249,7 @@ static void truss_cpu_limit_reached(int signal) {
   truss_text_string("it used more than ");
   truss_text_number(truss_runtime_cpu_limit_milliseconds);
   truss_text_string(" ms of CPU time");
-  truss_end(truss_timed_out, "", 101);
+  truss_end(truss_timed_out);
 }
 
 static void truss_limit_cpu_time(uint64_t milliseconds) {

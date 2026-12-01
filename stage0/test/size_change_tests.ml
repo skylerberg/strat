@@ -31,6 +31,7 @@ let function_type inputs output : Types.ty =
       uses = Types.no_capabilities;
       costs = [];
       modifies = [];
+      may_modify_captures = false;
     }
 
 let show_occurrence : Size_change.occurrence -> string = function

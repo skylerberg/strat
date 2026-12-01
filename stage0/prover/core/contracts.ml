@@ -155,6 +155,29 @@ let find_callee (environment : State.environment) path =
 let read_signature (environment : State.environment) path =
   Lazy.force (find_callee environment path).known_signature
 
+let bind_generics (environment : State.environment) path (instantiation : Types.instantiation)
+    ~fixed =
+  let generics, capability_parameters =
+    match read_signature environment path with
+    | Some (signature : Types.signature) ->
+        ( List.map (fun (generic : Types.generic) -> generic.generic) signature.generics,
+          signature.capability_parameters )
+    | None -> ([], [])
+  in
+  let rec bind_remaining substitution parameters arguments =
+    match (parameters, arguments) with
+    | parameter :: parameters, argument :: arguments ->
+        bind_remaining (Types.bind_argument parameter argument substitution) parameters arguments
+    | _ -> substitution
+  in
+  Types.combine_substitutions
+    (bind_remaining fixed
+       (List.filter
+          (fun parameter -> Option.is_none (Types.find_argument parameter fixed))
+          generics)
+       instantiation.type_arguments)
+    (Types.make_capability_substitution capability_parameters instantiation.capability_arguments)
+
 let list_modified_parts (environment : State.environment) path position =
   Option.bind (read_signature environment path) (fun signature ->
       Types.list_modified_parts signature position)
@@ -178,7 +201,8 @@ let make_contract ?trait_clauses (environment : State.environment) path callee_c
                     Compiler_bug.raise_bug ~stage:"Prover" "a capability's base has a condition")
               (Facts.remove_panic signature.uses)))
         && List.for_all
-             (fun (info : Types.parameter_info) -> info.mode <> Language.Mode.Mut)
+             (fun (info : Types.parameter_info) ->
+               info.mode <> Language.Mode.Mut && not (Types.may_modify_captures info.type_))
              signature.parameters
         && match signature.receiver with Some (Mut, _) -> false | _ -> true)
     | None -> false

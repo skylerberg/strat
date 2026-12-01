@@ -200,6 +200,7 @@ type t =
   | Restated_decreases of { at : Source.origin; name : string; declared_by : Path.t }
   | Restated_modifies of { at : Source.origin; name : string; declared_by : Path.t }
   | Not_viewable_type of { at : Source.origin; type_ : Types.ty }
+  | Misplaced_captures_clause of { at : Source.origin }
   | Indexed_modified_part of { at : Source.origin }
   | Not_a_modified_part of { at : Source.origin }
   | Modified_non_parameter of { at : Source.origin; name : string }

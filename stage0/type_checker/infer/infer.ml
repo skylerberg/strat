@@ -26,24 +26,20 @@ type checked = Body.checked = {
   capability_uses : Types.capability_set;
 }
 
-let check lookups (key : Names.key) ~checks_body =
+type contract = Body.contract = { checked : checked; counts : Form.counts }
+
+let run_while_checking (key : Names.key) check =
   Compiler_bug.run_while_doing ~stage:"Infer"
     (fun () -> Names.show_key key)
     (fun () ->
-      try
-        Result.bind (Body.check lookups key ~checks_body) (fun (checked : checked) ->
-            let diagnostics = Patterns.check lookups key checked.form in
-            if List.exists Catalog.is_error diagnostics then Error diagnostics
-            else Ok (checked, diagnostics))
+      try check ()
       with Interface.Properties.Recursion_limit diagnostic ->
         Error [ Catalog.Inference (Interface diagnostic) ])
 
-let check_contract (lookups : Lookups.t) key =
-  check lookups key ~checks_body:(Names.is_constant (lookups.names.read_declaration key).kind)
+let check_contract lookups key = run_while_checking key (fun () -> Body.check_contract lookups key)
 
-let check_body (lookups : Lookups.t) key =
-  ignore (lookups.read_contract key);
-  check lookups key ~checks_body:true
+let check_body lookups key contract =
+  run_while_checking key (fun () -> Body.check_body lookups key contract)
 
 let show_resolution = Tables.show_resolution
 

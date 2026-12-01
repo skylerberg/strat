@@ -101,7 +101,7 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
     if returns_to_caller then
       check_reinitialized state ~locals:all_locals (fun ~moved place ->
           Not_reinitialized_at_return { at; moved; place })
-    else check_reinitialized state ~locals:body.parameters at_scope_end
+    else check_reinitialized state ~locals:(Mir.Graph.list_entry_locals body) at_scope_end
   in
   let concurrent_branches =
     Array.to_list body.blocks
@@ -156,8 +156,8 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
                     Moves.find_possibly_empty moves branch_entry moved = None)
                   (fun ~moved place -> Not_reinitialized_in_branch { moved; place }))
             concurrent_branches
-      | Goto _ | Branch _ | For _ | Fork _ | Yield _ | Cancel _ | Resume _ | Unreachable
-      | Written_unreachable | Todo ->
+      | Goto _ | Branch _ | For _ | Fork _ | Yield _ | Cancel _ | Unreachable | Written_unreachable
+      | Todo ->
           ())
     body.blocks
 

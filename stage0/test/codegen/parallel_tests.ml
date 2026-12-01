@@ -119,9 +119,9 @@ let () =
       let c = Emit_c.For_testing.render_c fragment in
       expect_c_includes c
         [
-          "_Nested_0_body(int32_t l0, int32_t *restrict l1_address)";
-          "_Nested_0_body(*(*l5).f_capture0, (*l5).f_capture1);";
-          "_Nested_1_body(int32_t l0, int32_t *restrict l2_address)";
+          "_NestedBody_0(int32_t l0, int32_t *restrict l1_address)";
+          "_NestedBody_0(*(*l5).f_capture0, (*l5).f_capture1);";
+          "_NestedBody_1(int32_t l0, int32_t *restrict l2_address)";
           "int32_t l6_own;";
         ];
       if String.includes ~affix:"f_capture2" c then
@@ -179,9 +179,9 @@ let () =
       expect_c_includes
         (Emit_c.For_testing.render_c fragment)
         [
-          "_Nested_0_body(int32_t *restrict l0_written_address, int32_t l1_read, int32_t *restrict \
+          "_NestedBody_0(int32_t *restrict l0_written_address, int32_t l1_read, int32_t *restrict \
            l3_pointer)";
-          "_Nested_1_body(int32_t *restrict l0_written_address, int32_t l1_read)";
+          "_NestedBody_1(int32_t *restrict l0_written_address, int32_t l1_read)";
         ];
       Codegen_support.expect_status 23 [ Codegen_support.make_program_fragment fragment ])
 

@@ -27,6 +27,14 @@ val list_law_holes :
 val select_precondition_clauses : State.contract -> State.clauses
 val list_clause_sets : State.contract -> State.clauses list
 val read_signature : State.environment -> Path.t -> Types.signature option
+
+val bind_generics :
+  State.environment ->
+  Path.t ->
+  Types.instantiation ->
+  fixed:Types.substitution ->
+  Types.substitution
+
 val find_callee_clauses : State.environment -> Path.t -> State.clauses option
 val list_modified_parts : State.environment -> Path.t -> int -> Types.modified list option
 

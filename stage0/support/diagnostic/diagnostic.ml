@@ -206,6 +206,12 @@ module Code = struct
     | Read_only_part
     | Repeated_part
     | Repeated_derive
+    | Unmodifiable_capture
+    | Modified_view_capture
+    | Misplaced_modifying_lambda
+    | Unlisted_capture
+    | Copied_modifying_function
+    | Misplaced_captures_clause
 
   type patterns = Not_covered | Unreachable_arm | Unreachable_alternative | Refutable
 
@@ -503,6 +509,12 @@ module Code = struct
     | Read_only_part -> "read_only_part"
     | Repeated_part -> "repeated_part"
     | Repeated_derive -> "repeated_derive"
+    | Unmodifiable_capture -> "unmodifiable_capture"
+    | Modified_view_capture -> "modified_view_capture"
+    | Misplaced_modifying_lambda -> "misplaced_modifying_lambda"
+    | Unlisted_capture -> "unlisted_capture"
+    | Copied_modifying_function -> "copied_modifying_function"
+    | Misplaced_captures_clause -> "misplaced_captures_clause"
 
   let name_patterns_code code =
     match code with
