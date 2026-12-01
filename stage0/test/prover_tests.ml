@@ -1813,6 +1813,8 @@ let () =
       expect_proven Fixtures.Prover.expected_cost_of_a_bound_on_the_seed);
   Harness.test "an expected bound averages only the factors that name the seed" (fun () ->
       expect_proven Fixtures.Prover.expected_cost_of_a_scaled_bound_on_the_seed);
+  Harness.test "an expected bound holds when only the average of the plain bound is known"
+    (fun () -> expect_proven Fixtures.Prover.expected_cost_known_only_on_average);
   Harness.test "a specification learns nothing from a function value that may abort" (fun () ->
       expect_codes Fixtures.Prover.specification_applying_a_function_value_that_aborts
         [ "prover.assertion"; "prover.assertion" ]);
