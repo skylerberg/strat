@@ -401,7 +401,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
   let output = Option.map (Encoding.substitute_type start) output in
   let start =
     match signature with
-    | Some { output = Lends (_, part); _ } ->
+    | Some { output = Lends part; _ } ->
         State.with_lent_part_type start (Encoding.substitute_type start part)
     | Some { output = Returns _; _ } | None -> start
   in

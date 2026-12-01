@@ -260,7 +260,7 @@ let build_program_main context (item : Lowered.Item.t) main_path : Emit_c.fragme
     | Named { arguments = [ Type string_ty ]; _ } -> string_ty
     | _ -> Definitions.raise_bug "main takes a list of %s" (Ground.to_string list_ty)
   in
-  let storage_field, _, _ = Targets.read_list_parts context.monomorphic list_ty in
+  let storage_field, _, _ = Targets.read_list_parts context.env list_ty in
   let list = Lowering.allocate_temporary state list_ty in
   let lower operation type_arguments arguments destination =
     ignore
@@ -329,9 +329,7 @@ let build_program_main context (item : Lowered.Item.t) main_path : Emit_c.fragme
     ~signature ~substitution:Types.no_substitution
     ~arguments:[ (Read, list_ty, list) ]
     ~destination:exit ~site:None ();
-  (match
-     (Monomorphic.compute_shape context.monomorphic exit_ty, Lowering.find_result_place state)
-   with
+  (match (Memory_layout.compute_shape context.env exit_ty, Lowering.find_result_place state) with
   | Record [ (field, _) ], Some status ->
       Emit_c.Ir_builder.emit builder
         (Assign (status, Convert (Copy (Lowered.project exit (Field field)), Integer Int32)))

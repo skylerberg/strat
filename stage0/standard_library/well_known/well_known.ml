@@ -7,6 +7,7 @@ type t =
   | Copyable
   | Plain
   | Storable
+  | View_by_value
   | Display
   | Default
   | From
@@ -187,6 +188,7 @@ let items =
     (Copyable, [ "core" ], "Copyable");
     (Plain, [ "core" ], "Plain");
     (Storable, [ "core" ], "Storable");
+    (View_by_value, [ "core" ], "ViewByValue");
     (Display, [ "core" ], "Display");
     (Default, [ "core" ], "Default");
     (From, [ "core" ], "From");

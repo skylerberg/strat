@@ -24,6 +24,7 @@ type shape =
   | Record of (string * member) list
   | Sum of variant_shape list
   | Array of Ground.ty * int
+  | View_pointer of Ground.ty
 
 and variant_shape = { name : string; indirect : bool; fields : (string * member) list }
 
@@ -52,7 +53,7 @@ exception Infinite_size of Ground.ty
 
 type env = {
   system : Libc.system;
-  compute_shape : Ground.ty -> shape;
+  compute_shape : env -> Ground.ty -> shape;
   layouts : t Type_table.t;
   in_progress : unit Type_table.t;
 }
@@ -61,7 +62,7 @@ let create system ~compute_shape =
   { system; compute_shape; layouts = Type_table.create 64; in_progress = Type_table.create 8 }
 
 let system env = env.system
-let compute_shape env ty = env.compute_shape ty
+let compute_shape env ty = env.compute_shape env ty
 
 let compute_integer_size = function
   | Int8 | UInt8 -> 1
@@ -158,7 +159,7 @@ let rec of_type env ty =
       let layout =
         Fun.protect
           ~finally:(fun () -> Type_table.remove env.in_progress ty)
-          (fun () -> lay_out env ty (env.compute_shape ty))
+          (fun () -> lay_out env ty (compute_shape env ty))
       in
       Type_table.replace env.layouts ty layout;
       layout
@@ -184,6 +185,7 @@ and lay_out env ty (shape : shape) =
           niche = None;
         }
   | Sum variants -> of_sum env ty variants
+  | View_pointer viewed -> of_scalar (Pointer (Data viewed))
 
 and lay_out_payload env ty (variant : variant_shape) =
   if variant.indirect then of_scalar (Pointer (Block (ty, variant.name)))
@@ -257,7 +259,7 @@ and of_sum env ty shapes =
       }
 
 let lay_out_block env ty name =
-  match env.compute_shape ty with
+  match compute_shape env ty with
   | Sum variants -> (
       match List.find_opt (fun (variant : variant_shape) -> variant.name = name) variants with
       | Some { indirect = true; fields = fields'; _ } -> (
@@ -395,3 +397,37 @@ let is_indirect env ty variant =
 module For_testing = struct
   let to_string = to_string
 end
+
+let by_value_limit = 16
+
+let rec holds_elements (layout : t) =
+  layout.size > 0
+  &&
+  match layout.form with
+  | Array _ -> true
+  | Struct fields -> List.exists (fun (field : field) -> holds_elements field.layout) fields
+  | Tagged { variants; _ } ->
+      List.exists (fun (variant : variant) -> holds_elements variant.payload) variants
+  | Niche_encoded { dataful; _ } -> holds_elements dataful.payload
+  | Zero_size | Scalar _ | Tag_only _ -> false
+
+let find_view_target env ty =
+  match compute_shape env ty with View_pointer viewed -> Some viewed | _ -> None
+
+let rec erase_copied_views env (ty : Ground.ty) : Ground.ty =
+  match Ground.find_viewed ty with
+  | Some viewed when Option.is_none (find_view_target env ty) -> erase_copied_views env viewed
+  | Some _ | None -> (
+      match ty with
+      | Named { path; arguments } ->
+          Named
+            {
+              path;
+              arguments =
+                List.map
+                  (function
+                    | Ground.Type argument -> Ground.Type (erase_copied_views env argument)
+                    | Value _ as value -> value)
+                  arguments;
+            }
+      | Function _ | Never -> ty)

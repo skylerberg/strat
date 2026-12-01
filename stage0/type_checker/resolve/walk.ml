@@ -959,7 +959,7 @@ let resolve_parameters state scope (parameters_ : Syntax.parameter list) =
     scope parameters_
 
 let resolve_result state scope = function
-  | Some (Syntax.Returns type_ | Lends (_, type_)) -> resolve_type_expression state scope type_
+  | Some (Syntax.Returns type_ | Lends type_) -> resolve_type_expression state scope type_
   | None -> ()
 
 let empty_scope =
@@ -997,7 +997,7 @@ let resolve_signature state scope ~owner ~(broken : bool) (signature_ : Syntax.s
           (list_parameter_types signature_.parameters
           @
           match signature_.result with
-          | Some (Returns type_ | Lends (_, type_)) -> [ type_ ]
+          | Some (Returns type_ | Lends type_) -> [ type_ ]
           | None -> [])
         signature_.clauses
     in

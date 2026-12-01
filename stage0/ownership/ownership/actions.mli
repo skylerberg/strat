@@ -34,7 +34,6 @@ type action =
   | Arguments of {
       borrowed_arguments : borrowed_argument list;
       view_arguments : view_argument list;
-      is_yielded : bool;
     }
 
 type position = { block : Mir.Graph.block; index : int }

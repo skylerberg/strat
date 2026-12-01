@@ -485,6 +485,32 @@ let describe : Interface.t -> Nodes.description = function
            "A type that declares a `cost potential` is not `Plain`: an implicit copy would \
             duplicate the potential, and a caller could spend it twice. Derive `Copyable`, whose \
             `copy()` pays for the potential of the copy.")
+  | View_by_value_field { at = origin; field; field_type; failure } ->
+      let shown = Types.show field_type in
+      make Cannot_derive (Build.at origin)
+        (say
+           (match failure with
+           | Held_by_opaque_type ->
+               Printf.sprintf
+                 "The field `%s` holds the type parameter `%s` directly, so a view of this type \
+                  views `%s` in place, and other packages cannot see the hidden field that says \
+                  so. An opaque type that derives `ViewByValue` holds its type parameters inside \
+                  other types, such as `List[%s]`."
+                 field shown shown shown
+           | Not_held_by_wrapper ->
+               Printf.sprintf
+                 "The field `%s` has the type `%s`. A type that holds a type parameter directly \
+                  derives `ViewByValue` only when every other field is a `Plain` type with no \
+                  `Array` and no type parameter, so that its view is the same type with a view of \
+                  each type argument."
+                 field shown
+           | Viewed_by_pointer ->
+               Printf.sprintf
+                 "The field `%s` has the type `%s`, whose view is a pointer rather than a copy, so \
+                  a view of this type would not be laid out like the type. Each field of a type \
+                  that derives `ViewByValue` is a `Plain` type with no `Array`, a type that \
+                  derives `ViewByValue`, or a type such as `Option` holding such types."
+                 field shown))
   | Field_lacks_impl { at = origin; type_; written } ->
       make Cannot_derive (Build.at origin)
         (say (Printf.sprintf "A field of type `%s` does not implement " (Types.show type_))
@@ -513,13 +539,6 @@ let describe : Interface.t -> Nodes.description = function
               "`%s` restates `%s.%s`, so it adds only `ensures` and `cost` clauses. The parts that \
                its implementations change are those that `%s.%s` names."
               name (Path.show declared_by) name (Path.show declared_by) name))
-  | Not_viewable_type { at = origin; type_ } ->
-      make Not_viewable (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`view` applies to a `String` and to a `List`, and this type is `%s`. A value of \
-               another type is viewed by a read-only parameter, a `let`, or a lending method."
-              (Types.show type_)))
   | Indexed_modified_part { at = origin } ->
       make Not_a_field_path (Build.at origin)
         (say

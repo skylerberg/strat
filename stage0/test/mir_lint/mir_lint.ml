@@ -113,16 +113,12 @@ let collect_graph_effects :
         [] )
   | Provide_end -> ([], [], [])
 
-let rec list_yielded_locals : Mir.yielded -> Mir.local list = function
-  | Part value -> list_operand_locals value
-  | Built { fields; _ } -> List.concat_map (fun (_, field) -> list_yielded_locals field) fields
-
 let list_terminator_reads : Mir.Graph.terminator -> Mir.local list = function
   | Branch { condition; _ } -> list_operand_locals condition
   | For { iteration = Range { start; stop; _ }; _ } ->
       list_operand_locals start @ list_operand_locals stop
   | For { iteration = Pull { cursor; _ }; _ } -> list_place_locals cursor
-  | Yield { part; _ } -> list_yielded_locals part
+  | Yield { part; _ } -> list_operand_locals part
   | Return (Some value) | Cancel { returned = Some (value, _); _ } -> list_operand_locals value
   | Resume { winner; _ } -> [ winner ]
   | Goto _ | Fork _ | Join _ | Iteration_end _

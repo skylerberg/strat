@@ -292,7 +292,7 @@ let () =
       Parse_support.expect_definition "fn yields(yield: Int64) -> Int64 { yield }"
         "(fn yields ((yield: Int64)) -> Int64 (block yield))");
   Harness.test "lends own" (fun () ->
-      Parse_support.expect_error "fn T.part(own self) lends own Part {}" ~code:Lends_own
+      Parse_support.expect_error "fn T.part(own self) lends own Part {}" ~code:Lends_without_mut
         ~at:"own Part");
   Harness.test "break outside a loop" (fun () ->
       Parse_support.expect_body_error "break" ~code:Misplaced_loop_exit ~at:"break");

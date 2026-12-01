@@ -490,54 +490,6 @@ let compute_target_type (symbolic_state : State.symbolic_state) run (target : Mi
   | { root = Local local; projections = [] } -> run.infos.(local).type_
   | _ -> compute_place_type symbolic_state run target
 
-let lends_places (part : Mir.yielded) =
-  match part with Built _ | Part (Borrow _) -> true | Part (Use _ | Take _ | Immediate _) -> false
-
-let rec read_yielded_value (symbolic_state : State.symbolic_state) run ~origin (part : Mir.yielded)
-    =
-  match part with
-  | Part operand -> (symbolic_state, read_operand symbolic_state run operand)
-  | Built { variant; fields; type_ } ->
-      let symbolic_state, values =
-        List.fold_left
-          (fun (symbolic_state, values) (name, field) ->
-            let symbolic_state, term = read_yielded_value symbolic_state run ~origin field in
-            (symbolic_state, values @ [ (name, term) ]))
-          (symbolic_state, []) fields
-      in
-      Values.apply_construct symbolic_state { origin; type_ } variant values
-
-let rec write_back_part (environment : State.environment) run ty (part : Mir.yielded) symbolic_state
-    after =
-  match part with
-  | Part (Borrow { place; _ }) -> write_place symbolic_state run place after
-  | Built { variant; fields; _ } -> (
-      match Encoding.find_constructors environment ty with
-      | Some shape ->
-          let shaped = Option.value (List.assoc_opt variant shape) ~default:[] in
-          List.fold_left
-            (fun symbolic_state (name, field) ->
-              match List.assoc_opt name shaped with
-              | Some field_type when lends_places field ->
-                  let field_type = Encoding.substitute_type symbolic_state field_type in
-                  let selected =
-                    Values.project_field symbolic_state ty variant name field_type after
-                  in
-                  let value =
-                    match variant with
-                    | None -> selected
-                    | Some _ ->
-                        Logic.ite
-                          (Logic.Is (Encoding.make_constructor_symbol ty variant, after))
-                          selected
-                          (Encoding.arrive symbolic_state "lent" field_type)
-                  in
-                  write_back_part environment run field_type field symbolic_state value
-              | _ -> symbolic_state)
-            symbolic_state fields
-      | None -> Facts.raise_unsupported Whole_definition (Fields_of ty))
-  | Part (Use _ | Take _ | Immediate _) -> symbolic_state
-
 let bind_parts (symbolic_state : State.symbolic_state) run =
   Locals.fold
     (fun key parts (symbolic_state : State.symbolic_state) ->
@@ -799,7 +751,7 @@ and read_statement (symbolic_state : State.symbolic_state) run (statement : Mir.
   | Provide { target; provided; body; _ } ->
       read_provide symbolic_state run statement.origin target provided body
   | Choose { target; choice } -> write_assignment run target (read_choice symbolic_state run choice)
-  | Yield { mode; part } -> read_yield symbolic_state run statement mode part
+  | Yield part -> read_yield symbolic_state run statement part
   | Jump jump -> read_jump symbolic_state run statement jump
   | Fork { fork; concurrent; branches } ->
       read_fork symbolic_state run statement.origin fork ~concurrent branches
@@ -878,21 +830,18 @@ and read_provide (symbolic_state : State.symbolic_state) run origin target provi
       let read = read_providing run ~refresh (fun () -> read_block inside_provide run body) in
       write_assignment run target (Option.map (fun (after, term) -> (refresh after, term)) read))
 
-and read_yield (symbolic_state : State.symbolic_state) run (statement : Mir.statement) mode part =
-  let origin = statement.origin in
-  let symbolic_state, handed = read_yielded_value symbolic_state run ~origin part in
-  let part_type =
-    match part with
-    | Part operand -> compute_operand_type symbolic_state operand
-    | Built { type_; _ } -> Encoding.substitute_type symbolic_state type_
-  in
-  let lent, after =
-    Lending.lend_part symbolic_state origin mode ~handed ~lends_places:(lends_places part)
-      ~write_back:(fun symbolic_state final ->
-        write_back_part symbolic_state.environment run part_type part symbolic_state final)
-  in
-  leave run (Lends lent);
-  Some after
+and read_yield (symbolic_state : State.symbolic_state) run (statement : Mir.statement)
+    (part : Mir.operand) =
+  match part with
+  | Borrow { place; _ } ->
+      let lent, after =
+        Lending.lend_part symbolic_state statement.origin
+          ~handed:(read_operand symbolic_state run part) ~write_back:(fun symbolic_state final ->
+            write_place symbolic_state run place final)
+      in
+      leave run (Lends lent);
+      Some after
+  | Use _ | Take _ | Immediate _ -> Facts.raise_bug "a lent part that is not a place"
 
 and read_jump (symbolic_state : State.symbolic_state) run (statement : Mir.statement)
     (jump : Mir.jump) =
@@ -1089,10 +1038,11 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
   let find_lent_mode (elements : Mir.elements) =
     match elements.element with
     | Sequence_element { mode; _ } -> mode
-    | Lent_by_call part -> (
+    | From_call part -> (
         match run.infos.(part).kind with
         | Lent mode -> mode
-        | Source _ | Temporary -> Facts.raise_bug "a loop's element that no call lends")
+        | Temporary -> Read
+        | Source _ -> Facts.raise_bug "a loop's element that no call gives")
   in
   let count_kept_by_iterations =
     Option.bind elements (fun (elements : Mir.elements) ->
@@ -1162,7 +1112,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
         Option.map
           (fun (elements : Mir.elements) ->
             match elements.element with
-            | Lent_by_call part -> run.infos.(part).type_
+            | From_call part -> run.infos.(part).type_
             | Sequence_element { place; _ } -> compute_place_type symbolic_state run place)
           elements;
       invariant_count = count_kept_by_iterations;
@@ -1180,11 +1130,11 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
                 Some
                   (fun at ->
                     read_place (State.without_obligations (State.stop_counting at)) run place)
-            | (Read | Own), Lent_by_call lent ->
+            | (Read | Own), From_call lent ->
                 Some
                   (fun at ->
-                    let rec lend symbolic_state = function
-                      | [] -> Facts.raise_bug "a loop over elements that no statement lends"
+                    let rec call symbolic_state = function
+                      | [] -> Facts.raise_bug "a loop over elements that no statement gives"
                       | (statement : Mir.statement) :: rest -> (
                           let symbolic_state =
                             Option.value
@@ -1192,11 +1142,16 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
                               ~default:symbolic_state
                           in
                           match statement.kind with
-                          | Basic (Lend { part; _ }) when part = lent -> symbolic_state
-                          | _ -> lend symbolic_state rest)
+                          | Basic (Lend { part; _ })
+                          | Basic
+                              (Call
+                                 { destination = Some { root = Local part; projections = [] }; _ })
+                            when part = lent ->
+                              symbolic_state
+                          | _ -> call symbolic_state rest)
                     in
                     read_place
-                      (lend (State.stop_counting at) after_bindings)
+                      (call (State.stop_counting at) after_bindings)
                       run
                       { root = Local lent; projections = [] }));
       bind_element;

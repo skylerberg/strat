@@ -1073,7 +1073,9 @@ let expand ~resolve_type ~written_impl_heads (key : Names.key)
               | None -> reject (Not_derivable { at; written = shown })
               | Some trait when List.exists (Path.equal trait) seen ->
                   reject (Repeated_derive { at; written = shown })
-              | Some trait when Well_known.is Copyable trait || Well_known.is Plain trait ->
+              | Some trait
+                when Well_known.is Copyable trait || Well_known.is Plain trait
+                     || Well_known.is View_by_value trait ->
                   (impls, rejections)
               | Some trait -> (
                   match find_kind trait with

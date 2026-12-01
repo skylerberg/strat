@@ -62,10 +62,6 @@ let visit_call visit (call : Tree.call) =
   visit_target visit call.callee.target;
   List.iter (fun (argument : Tree.argument) -> visit_operand visit argument.value) call.arguments
 
-let rec visit_yielded visit : Tree.yielded -> unit = function
-  | Part part -> visit_operand visit part
-  | Built { fields; _ } -> List.iter (fun (_, field) -> visit_yielded visit field) fields
-
 let visit_rvalue visit origin (rvalue : Tree.rvalue) =
   let visit_operand = visit_operand visit in
   match rvalue with
@@ -124,9 +120,9 @@ let visit_statement_places visit (statement : Tree.statement) =
           visit_place elements.collection;
           match elements.element with
           | Sequence_element { place; _ } -> visit_place place
-          | Lent_by_call _ -> ())
+          | From_call _ -> ())
         elements
-  | Yield { part; _ } -> visit_yielded visit part
+  | Yield part -> visit_operand part
   | Jump (Return returned) -> Option.iter visit_operand returned
   | Jump (Cancel { returned; _ }) -> Option.iter (fun (value, _) -> visit_operand value) returned
   | Jump (Break | Continue | Unreachable | Written_unreachable | Todo)
@@ -252,11 +248,6 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
         | { mode = Mut; value = Take _ | Immediate _; _ } | { mode = Read | Own; _ } -> ())
       call.arguments
   in
-  let rec note_lent origin : Tree.yielded -> unit = function
-    | Part (Borrow { place; _ }) -> note origin place
-    | Part _ -> ()
-    | Built { fields; _ } -> List.iter (fun (_, field) -> note_lent origin field) fields
-  in
   let note_local origin local = note origin { Tree.root = Local local; projections = [] } in
   let rec visit (block : Tree.block) =
     List.iter
@@ -276,7 +267,7 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
             note origin target;
             List.iter (note origin) (list_mut_provided_places provided)
         | For { iteration = Pull { cursor; next; _ }; _ } -> note_passed origin next 0 cursor
-        | Yield { mode = Language.Mode.Mut; part } -> note_lent origin part
+        | Yield (Borrow { place; _ }) -> note origin place
         | Jump (Cancel { winner; returned; _ }) ->
             note_local origin winner;
             Option.iter (fun (_, local) -> note_local origin local) returned
@@ -285,7 +276,7 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
             | Proof _ | Evaluated_assert _ )
         | Assert_by_bit_vector _ | While _ | Fork _ | Resume _
         | For { iteration = Range _; _ }
-        | Yield { mode = Read | Own; _ }
+        | Yield (Use _ | Take _ | Immediate _)
         | Jump (Return _ | Break | Continue | Unreachable | Written_unreachable | Todo) ->
             ());
         List.iter visit (list_nested_blocks statement))

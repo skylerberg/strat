@@ -145,7 +145,7 @@ type problem =
   | Self_outside_method
   | Self_not_first
   | Self_in_capability
-  | Lends_own
+  | Lends_without_mut
   | Repeated_uses
   | Repeated_decreases
   | Repeated_modifies

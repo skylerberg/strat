@@ -23,16 +23,20 @@ let rec check_expression (state : State.state) (env : State.env) ?expected
 and check_lent_part state env (value : Syntax.expression) : Types.ty =
   Hashtbl.remove state.lent_tails value.id;
   match env.output with
-  | Some (Lends (mode, part)) ->
+  | Some (Lends part) ->
       let inner =
         match value.kind with
         | Mode (_, inner) when Option.is_none (Places.find_keyword_operation inner) -> inner
         | _ -> value
       in
-      Hashtbl.replace state.yielded inner.id (match mode with Mut -> Mut | Read | Own -> Read);
+      Hashtbl.replace state.lent_parts inner.id ();
       let actual = check_expression state env ~expected:part inner in
       if inner != value then
-        Modes.check_keyword_operand state env ~keyword:value ~mutates:(mode = Mut) inner;
+        Modes.check_keyword_operand state env ~keyword:value ~mutates:true inner;
+      (if inner == value && Modes.is_temporary state inner then
+         match State.resolve state actual with
+         | Types.Never | Types.Error _ -> ()
+         | _ -> State.report state (Lent_value { at = Written inner.id }));
       Conversions.coerce state env inner ~actual ~expected:part;
       actual
   | _ -> check_expression_kind state env value
@@ -175,7 +179,7 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
       State.reject_in_formula state env (Written value.id) Return_expression;
       (match (inner, env.output) with
       | Some inner, Some (Returns output) -> check state env inner output
-      | Some inner, Some (Lends (_, part)) ->
+      | Some inner, Some (Lends part) ->
           State.mark_lent_tails state inner;
           check state env inner part
       | None, Some (Returns output) ->
@@ -238,7 +242,7 @@ and is_field state env (inner : Syntax.expression) (member : Syntax.name) =
     | Some type_ -> type_
     | None -> check_expression state env inner
   in
-  match Conversions.read_actual_head state inner base_type with
+  match Types.strip_view (Conversions.read_actual_head state inner base_type) with
   | Types.Named { path; arguments } -> (
       match Members.find_fields state.lookups path arguments with
       | Some fields ->

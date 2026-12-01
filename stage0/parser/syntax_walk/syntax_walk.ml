@@ -284,7 +284,7 @@ let walk_signature visit (signature : Syntax.signature) =
   List.iter (walk_generic_parameter visit) signature.generics;
   List.iter (walk_parameter visit) signature.parameters;
   (match signature.result with
-  | Some (Returns type_ | Lends (_, type_)) -> walk_type_expression visit type_
+  | Some (Returns type_ | Lends type_) -> walk_type_expression visit type_
   | None -> ());
   List.iter (walk_clause visit) signature.clauses
 

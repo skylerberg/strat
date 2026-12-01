@@ -26,7 +26,7 @@ type terminator =
   | Fork of { fork : Tree.node; concurrent : bool; branches : branch list; join : block option }
   | Join of { fork : Tree.node; next : block }
   | Iteration_end of { loop : block }
-  | Yield of { mode : Language.Mode.t; part : Tree.yielded; resume : block }
+  | Yield of { part : Tree.operand; resume : block }
   | Return of Tree.operand option
   | Cancel of {
       task : Tree.task;

@@ -32,4 +32,4 @@ val lower_intrinsic :
   Mir.argument list ->
   destination:Lowered.place option ->
   site:Lowered.site ->
-  Lowered.place option
+  unit

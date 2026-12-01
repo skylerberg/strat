@@ -42,7 +42,7 @@ type resolution =
 val show_resolution : resolution -> string
 
 type literal = Integer_value of Z.t | Float_value of float
-type element_access = Sequence_element | Lent_by_call of call
+type element_access = Sequence_element | From_call of call
 
 type loop =
   | Integer_range of { element : Types.ty; inclusive : bool }

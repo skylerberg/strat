@@ -90,18 +90,12 @@ let describe : Ownership.t -> Nodes.description = function
             "This part is lent, so it cannot be moved: the loan ends when the statement ends. Copy \
              it instead.";
         ]
-  | Arguments_overlap { at = range; exclusive; also; call; is_yielded } ->
+  | Arguments_overlap { at = range; exclusive; also; call } ->
       make Conflicting_loan (Build.over range)
-        (if is_yielded then
-           code_of (show_place exclusive)
-           @ Description.Text " is lent `mut` to the yielded value, so "
-             :: code_of (show_place also)
-           @ [ Text " cannot be lent to it too." ]
-         else
-           code_of (show_place exclusive)
-           @ (Description.Text " is passed `mut` to " :: Build.describe_call call)
-           @ (Description.Text ", so the call cannot also use " :: code_of (show_place also))
-           @ [ Text "." ])
+        (code_of (show_place exclusive)
+        @ (Description.Text " is passed `mut` to " :: Build.describe_call call)
+        @ (Description.Text ", so the call cannot also use " :: code_of (show_place also))
+        @ [ Text "." ])
   | View_argument_overlap { at = range; passed; call } ->
       make Conflicting_loan (Build.over range)
         (code_of (show_place passed)
@@ -222,8 +216,8 @@ let describe : Ownership.t -> Nodes.description = function
             (Description.Text "Take the stored part of " :: shown_parameter)
             @ [
                 Text
-                  " as a view, such as a `view List` or a `view String`, so that each caller keeps \
-                   its argument borrowed.";
+                  " as a view parameter of its own, so that each caller keeps its argument \
+                   borrowed.";
               ]
       in
       make View_escapes (Build.at origin)
@@ -304,16 +298,6 @@ let describe : Ownership.t -> Nodes.description = function
                 drop the value that it views, which would leave the task with a dangling view. Use \
                 a `for` loop, or pull owned values."
                (Types.show element));
-        ]
-  | Lent_mut_in_variant { at = range; variant } ->
-      make Lent_mut_in_variant (Build.over range)
-        [
-          Text
-            (Printf.sprintf
-               "This place is lent `mut` inside the variant `%s`. The caller could replace the \
-                variant, and the place would be left without a value. Lend the place itself, and \
-                give the caller another method that says whether the place is there."
-               variant);
         ]
   | Needs_lent_mut { at = origin; place } ->
       make Needs_lent_mut (Build.at origin)

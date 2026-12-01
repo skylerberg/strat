@@ -126,19 +126,6 @@ let render_intrinsic (emission : Emission.t) (intrinsic : Lowered.intrinsic)
         (Text (Printf.sprintf "void %s(void);\n" symbol));
       render_runtime_call symbol []
   | Report_tests_to -> render_runtime_call "truss_runtime_report_tests_to" all
-  | ( Lend_begin | Lend_called | Lend_release | Lend_transfer | Lend_allocate | Lend_defer_drop
-    | Lend_defer_write_back ) as lend ->
-      let name =
-        match lend with
-        | Lend_begin -> "_begin"
-        | Lend_called -> "_called"
-        | Lend_release -> "_release"
-        | Lend_transfer -> "_transfer"
-        | Lend_allocate -> "_allocate"
-        | Lend_defer_drop -> "_defer_drop"
-        | _ -> "_defer_write_back"
-      in
-      render_application (Emission.use_helper emission Lend ++ Text name) all
   | Live_blocks -> render_runtime_call "truss_runtime_live_blocks" []
   | Environment ->
       Emission.declare_prototype emission (Text "environ") (Text "extern char **environ;\n");
@@ -354,14 +341,6 @@ let render_statement (emission : Emission.t) fc (statement : Lowered.statement) 
           render_call_statement
             (render_runtime_call "truss_runtime_free"
                [ C_values.render_block_pointer emission text sum variant ])
-      | _ -> C_runtime.raise_bug "a block of a place that is not a sum type")
-  | Defer_free_block { lend; place; variant } -> (
-      match (C_values.render_operand emission fc lend, C_values.render_place emission fc place) with
-      | Some (lend, _), Some (text, Value sum) ->
-          render_call_statement
-            (render_application
-               (Emission.use_helper emission Lend ++ Text "_defer_free")
-               [ lend; C_values.render_block_pointer emission text sum variant ])
       | _ -> C_runtime.raise_bug "a block of a place that is not a sum type")
   | Fork { branches } ->
       let render_branch (nested, environment) =

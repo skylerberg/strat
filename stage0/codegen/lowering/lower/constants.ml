@@ -180,9 +180,7 @@ and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
           if List.exists (Lowered.Item.equal item) visiting then None
           else snd (fold_evaluated state.context ~visiting item)
       | Literal { value; type_ } ->
-          Some
-            (Targets.make_static_literal state.context.monomorphic (Lowering.ground state type_)
-               value)
+          Some (Targets.make_static_literal state.context.env (Lowering.ground state type_) value)
     in
     project_static_value whole place.projections
   in

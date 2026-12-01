@@ -99,7 +99,7 @@ type state = {
   mutable keyword_modes : (Syntax.id * Language.Mode.t) list;
   mutable places_without_keyword : (Syntax.id * Language.Mode.t) list;
   mutable mode_keywords : (Source.node_id * Source.node_id) list;
-  yielded : (Syntax.id, Language.Mode.t) Hashtbl.t;
+  lent_parts : (Syntax.id, unit) Hashtbl.t;
   lent_tails : (Syntax.id, unit) Hashtbl.t;
   mutable lambdas : Syntax.id list;
   mutable unsolved : Catalog.reported option;
@@ -171,7 +171,9 @@ val resolve_capabilities : state -> Types.capability_set -> Types.capability_set
 val finalize_type : state -> Types.ty -> Types.ty
 val finalize_capabilities : state -> Types.capability_set -> Types.capability_set
 val finalize_argument : state -> Types.argument -> Types.argument
-val unify : ?modulo_views:bool -> state -> Types.ty -> Types.ty -> bool
+val is_header : state -> Types.ty -> bool
+val find_owned_of_view : state -> Types.ty -> Types.ty
+val unify : ?modulo_views:bool -> ?ignores_views:bool -> state -> Types.ty -> Types.ty -> bool
 val unify_as_hint : state -> Types.ty -> Types.ty -> unit
 val normalize_trait : state -> Types.trait_reference -> Types.trait_reference
 

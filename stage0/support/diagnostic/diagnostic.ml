@@ -54,7 +54,7 @@ module Code = struct
     | Misplaced_tuple
     | Misplaced_visibility
     | Misplaced_self
-    | Lends_own
+    | Lends_without_mut
     | Repeated_clause
     | Cost_word
     | Loop_cost_bound
@@ -129,6 +129,7 @@ module Code = struct
     | Missing_mode
     | Redundant_mode
     | Wrong_mode
+    | Lent_value
     | Unknown_member
     | Ambiguous_method
     | Ambiguous_associated
@@ -198,7 +199,6 @@ module Code = struct
     | Implements_built_in_capability
     | Impl_uses
     | Impl_modifies
-    | Not_viewable
     | Unknown_associated_type
     | Unknown_associated_capability
     | Not_a_field_path
@@ -231,7 +231,6 @@ module Code = struct
     | Data_race
     | Lent_part_escapes
     | Lends_other_parameter
-    | Lent_mut_in_variant
     | Needs_lent_mut
     | Task_outlives_view
     | Undeclared_change
@@ -348,7 +347,7 @@ module Code = struct
     | Misplaced_tuple -> "misplaced_tuple"
     | Misplaced_visibility -> "misplaced_visibility"
     | Misplaced_self -> "misplaced_self"
-    | Lends_own -> "lends_own"
+    | Lends_without_mut -> "lends_without_mut"
     | Repeated_clause -> "repeated_clause"
     | Cost_word -> "cost_word"
     | Loop_cost_bound -> "loop_cost_bound"
@@ -425,6 +424,7 @@ module Code = struct
     | Missing_mode -> "missing_mode"
     | Redundant_mode -> "redundant_mode"
     | Wrong_mode -> "wrong_mode"
+    | Lent_value -> "lent_value"
     | Unknown_member -> "unknown_member"
     | Ambiguous_method -> "ambiguous_method"
     | Ambiguous_associated -> "ambiguous_associated"
@@ -494,7 +494,6 @@ module Code = struct
     | Implements_built_in_capability -> "implements_built_in_capability"
     | Impl_uses -> "impl_uses"
     | Impl_modifies -> "impl_modifies"
-    | Not_viewable -> "not_viewable"
     | Unknown_associated_type -> "unknown_associated_type"
     | Unknown_associated_capability -> "unknown_associated_capability"
     | Not_a_field_path -> "not_a_field_path"
@@ -534,7 +533,6 @@ module Code = struct
     | Data_race -> "data_race"
     | Lent_part_escapes -> "lent_part_escapes"
     | Lends_other_parameter -> "lends_other_parameter"
-    | Lent_mut_in_variant -> "lent_mut_in_variant"
     | Needs_lent_mut -> "needs_lent_mut"
     | Task_outlives_view -> "task_outlives_view"
     | Undeclared_change -> "undeclared_change"

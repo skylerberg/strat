@@ -159,7 +159,8 @@ let () =
             match statement.kind with Basic (Lend _) -> true | _ -> false)
           (list_statements body)
       then Harness.fail "the loop lends its element through a call");
-  Harness.test "a loop over another collection is lent each element by its `element`" (fun () ->
+  Harness.test "a loop over another collection reads each element from a call of its `element`"
+    (fun () ->
       let body = (lower_graph Fixtures.Mir.for_loop_over_an_iterable_row).body in
       match
         List.find_map
@@ -167,17 +168,21 @@ let () =
             match terminator with For { elements; _ } -> elements | _ -> None)
           (list_terminators body)
       with
-      | Some { element = Lent_by_call part; _ } ->
+      | Some { element = From_call part; _ } ->
           if
             not
               (List.exists
                  (fun (statement : Mir.Graph.statement) ->
                    match statement.kind with
-                   | Basic (Lend { part = lent; _ }) -> lent = part
+                   | Basic
+                       (Call
+                          { destination = Some { root = Local destination; projections = [] }; _ })
+                     ->
+                       destination = part
                    | _ -> false)
                  (list_statements body))
-          then Harness.fail "no call lends the loop's element"
-      | _ -> Harness.fail "the loop's element is not lent by a call");
+          then Harness.fail "no call writes the loop's element"
+      | _ -> Harness.fail "the loop's element is not read from a call");
   Harness.test "a loop over a collection runs its body for each element, and a break exits it"
     (fun () ->
       let mir = lower_graph Fixtures.Mir.for_loop_with_a_break in
@@ -1548,7 +1553,7 @@ let () =
          impl core.Iterable for MakingBox[Element: Default] {\n\
         \  type Element = Element\n\
         \  fn count(self) -> UInt64 { self.items.length() }\n\
-        \  fn element(self, position: UInt64) lends Element {\n\
+        \  fn element(self, position: UInt64) -> view Element {\n\
         \    self.items[position]\n\
         \  }\n\
          }\n\

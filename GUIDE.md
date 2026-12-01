@@ -400,9 +400,12 @@ test "parameter modes" {
 
 Read-only parameters, `let` bindings of places, `for` bindings, and slices are
 *views* of their owner. A view returned from a function or stored in a field or
-`var` writes `view T` (`view List[Int64]`, `view String`). Converting an owned
-`List` or `String` to a view is Truss's only implicit conversion. A record or
-list containing a `view` field is itself a view.
+`var` writes `view T` for any type `T` (`view List[Int64]`, `view String`,
+`view Cell`). Converting a place to a view is Truss's only implicit conversion.
+A record or list containing a `view` field is itself a view. A view of a
+`Plain` type without an `Array` is a copy, so `view Int64` is `Int64`, and a
+view of an `Option` holds a view, so `view Option[String]` is
+`Option[view String]`.
 
 Two rules prevent use-after-free and dangling views:
 
@@ -433,10 +436,13 @@ test "views and lending" {
 }
 ```
 
-A *lending* method writes `lends` in place of `->` (for example,
-`List.get(self, index: UInt64) lends Option[Element]`). The lent part is usable
-**only within the current statement** (`error[ownership.lent_part_escapes]` if
-bound to a non-`Plain` `let`). Indexing a place (`names[0]`) yields a place, so
+A method that gives read access to a part returns a view (for example,
+`List.get(self, index: UInt64) -> Option[view Element]`). The caller keeps the
+receiver borrowed while the view is live. A *lending* method writes
+`lends mut` in place of `->` to give `mut` access to a place of its first
+parameter (for example, `Map.get_or_insert`). The lent part is usable **only within
+the current statement** (`error[ownership.lent_part_escapes]` if bound to a
+non-`Plain` `let`). Indexing a place (`names[0]`) yields a place, so
 `let first = names[0]` binds a view. A `let` viewing a temporary
 (`let middle = make_list()[1..4]`) extends the temporary's lifetime to the end
 of the block; `var` does not.
@@ -1376,7 +1382,7 @@ fn last_of[count: UInt64](values: Array[Int64, count]) -> Int64
 type Pair[Value](first: Value, second: Value)
   derives Equal
 
-fn Pair[Value: Ordered].larger(self) lends Value {
+fn Pair[Value: Ordered].larger(self) -> view Value {
   if self.first >= self.second { self.first } else { self.second }
 }
 
@@ -2016,15 +2022,16 @@ test "cursors" {
 
 | Syntax | Trait | Key methods |
 |---|---|---|
-| `for x in xs` | `core.Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) lends Element` |
+| `for x in xs` | `core.Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) -> view Element` |
 | `for x in mut xs` | `core.IterableMut` | `element_mut(mut self, position: UInt64) lends mut Element` |
 | `for x in own xs` | `core.IntoCursor` | `cursor(own self)` |
-| `xs[k]` | `core.Index` / `core.IndexMut` | `contains_key(self, key)`, `at(self, key) lends Output`, `at_mut(mut self, key) lends mut Output` |
+| `xs[k]` | `core.Index` / `core.IndexMut` | `contains_key(self, key)`, `at(self, key) -> view Output`, `at_mut(mut self, key) lends mut Output` |
 | `xs[k] = v` | `core.IndexAssign` | Insert/update entry (as on `Map`) |
 
 `core.Iterable` automatically provides `map`, `filter`, and `fold`. Both
 `contains_key` and `count` need `ensures` so `at` and `element` can prove
-bounds.
+bounds. A `Bool` is `Plain`, so `at` and `element` return `Bool`, which is
+`view Bool`.
 
 ```truss
 use standard.core
@@ -2042,7 +2049,7 @@ impl core.Index for Board {
     key < self.cells.length()
   }
 
-  fn at(self, key: UInt64) lends Bool
+  fn at(self, key: UInt64) -> Bool
     requires key < self.cells.length()
   {
     self.cells[key]
@@ -2058,7 +2065,7 @@ impl core.Iterable for Board {
     self.cells.length()
   }
 
-  fn element(self, position: UInt64) lends Bool {
+  fn element(self, position: UInt64) -> Bool {
     self.cells[position]
   }
 }
@@ -2078,8 +2085,10 @@ test "custom Index and Iterable" {
 
 ### Custom lending methods
 
-Write `lends T` or `lends mut T` in place of `-> T`. No code runs after the
-lend expression. In `ensures`, clauses mentioning `result` (without
+Write `lends mut T` in place of `-> T`, and lend a place of the first
+parameter, which is `mut`. A lent part is a place, never a constructed value.
+For read access, return a view instead. No code runs after the lend
+expression. In `ensures`, clauses mentioning `result` (without
 `final(result)`) hold when lending begins; `final(result)` refers to the lent
 part when the caller finishes with it, and all other clauses hold when the lend
 ends. Lending methods cannot be passed as function values.

@@ -253,9 +253,9 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
             in
             close current (Resume { winner; exits; next }) origin;
             emit_rest next
-        | Yield { mode; part } ->
+        | Yield part ->
             let resume = take_fresh_number () in
-            close current (Yield { mode; part; resume }) origin;
+            close current (Yield { part; resume }) origin;
             emit_rest resume
         | Jump jump ->
             let terminator, left_provides =

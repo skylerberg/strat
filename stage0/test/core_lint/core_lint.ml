@@ -154,7 +154,7 @@ let check_call_types context (node : Core.expression) (call : Core.call) =
                 "argument %d of a call of `%s` has the type `%s`, and its parameter `%s`" position
                 callee (Types.show found) (Types.show expected))
           (List.combine parameters call.arguments);
-      let result = match output with Returns result | Lends (_, result) -> Some result in
+      let result = match output with Returns result | Lends result -> Some result in
       Option.iter
         (fun result ->
           if
@@ -216,7 +216,8 @@ let compare_types context (left : Core.expression) (right : Core.expression) =
       (Types.show left.type_)
 
 let construct_fields context (node : Core.expression) variant fields =
-  match node.type_ with
+  let is_view = Types.is_view node.type_ in
+  match Types.strip_view node.type_ with
   | Named { path; arguments } -> (
       let declared =
         match variant with
@@ -227,6 +228,14 @@ let construct_fields context (node : Core.expression) variant fields =
               (Option.bind
                  (find_declared_variants context.interface path arguments)
                  (List.find_opt (fun (declared : Types.variant) -> declared.variant_name = name)))
+      in
+      let declared =
+        if is_view then
+          Option.map
+            (List.map (fun (field : Types.field) ->
+                 { field with field_type = Types.make_view field.field_type }))
+            declared
+        else declared
       in
       let type_name = Types.show node.type_ in
       match declared with
@@ -599,17 +608,6 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
     | Lent { kind = Call { lends = Some Mut; _ }; _ } -> ()
     | Lent _ -> report "%s mutates a place that is lent read-only" subject
   in
-  let yielded = Hashtbl.create 8 in
-  let rec check_yielded_operand (mode : Language.Mode.t) (part : Core.operand) =
-    match part with
-    | Place core_place ->
-        if mode = Mut then check_mutable_place "a `Yield` with the mode `mut`" core_place
-        else check_place core_place
-    | Value ({ kind = Construct { fields; _ }; _ } as node) ->
-        Hashtbl.replace yielded node.id ();
-        List.iter (fun (_, field) -> check_yielded_operand mode field) fields
-    | Value _ -> ()
-  in
   Core_walk.walk_definition
     (track_location at
        {
@@ -617,7 +615,8 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
          statement =
            (fun (node : Core.statement) ->
              match node.kind with
-             | Yield { mode; part } -> check_yielded_operand mode part
+             | Yield (Place core_place) -> check_mutable_place "a `Yield`" core_place
+             | Yield (Value _) -> report "a `Yield` of a value, which is not a place"
              | _ -> ());
        })
     form.definition;
@@ -650,8 +649,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
                  List.iter
                    (fun (_, (field : Core.operand)) ->
                      match field with
-                     | Place _ when not (Hashtbl.mem yielded node.id) ->
-                         report "a construct that no `Yield` lends has a field that is a place"
+                     | Place _ -> report "a construct has a field that is a place"
                      | _ -> ())
                    fields
              | Matches { value; pattern } -> check_binds_own "an `is`" value pattern

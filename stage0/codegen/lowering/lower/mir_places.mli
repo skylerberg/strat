@@ -24,10 +24,23 @@ val make_body_frame :
   Mir.Graph.body ->
   Lowering.mir_frame
 
+val make_owned_locals : Lowering.state -> unit
 val make_field_projection : string option -> string -> Lowered.projection
 val compute_operand_type : Lowering.state -> Mir.operand -> Ground.ty
 val lower_operand : Lowering.state -> Mir.operand -> Lowered.operand
 val lower_operand_place : Lowering.state -> Mir.operand -> Lowered.place
+
+val copy_from_view :
+  Lowering.state -> source:Lowered.place -> destination:Lowered.place -> Ground.ty -> unit
+
+val write_view :
+  Lowering.state ->
+  source:Lowered.place ->
+  source_ty:Ground.ty ->
+  destination:Lowered.place ->
+  Ground.ty ->
+  unit
+
 val write_operand : Lowering.state -> Mir.operand -> Lowered.place -> unit
 val make_discard_place : Lowering.state -> Lowered.place
 val compute_target_type : Lowering.state -> Mir.place -> Mir.rvalue -> Ground.ty

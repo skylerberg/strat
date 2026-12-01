@@ -1081,7 +1081,7 @@ stage0's database.
   duplicate or derived.
 - **A stage keys its result for a definition by the definition's
   `DefinitionId`.** No stage copies a definition's syntax:
-  `Program.read_definition` lends it from its file's tree.
+  `Program.read_definition` returns a view of it in its file's tree.
 - **A node's location is its definition and its node id.** `Program.locate`
   gives the node's span in its file. A value that refers to a node of
   another definition, such as `catalog_front.Node.InDefinition` or the

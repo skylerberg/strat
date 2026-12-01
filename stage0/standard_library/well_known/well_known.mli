@@ -7,6 +7,7 @@ type t =
   | Copyable
   | Plain
   | Storable
+  | View_by_value
   | Display
   | Default
   | From

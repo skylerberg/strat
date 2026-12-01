@@ -161,7 +161,7 @@ and statement_kind =
   | Concurrent of statement list
   | Proof of block
   | Assert of { condition : condition; by : Language.Proof_method.t option }
-  | Yield of { mode : Language.Mode.t; part : operand }
+  | Yield of operand
 
 and iteration =
   | Integer_range of { start : expression; stop : expression; inclusive : bool }
