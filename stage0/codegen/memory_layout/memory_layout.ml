@@ -41,7 +41,7 @@ and form =
 and field = { name : string; member : member; layout : t; offset : int }
 and variant = { name : string; index : int; payload : t }
 and dataless = { niche : niche; niche_values : (string * Z.t) list }
-and niche = { path : step list; scalar : scalar; start : Z.t; count : Z.t }
+and niche = { path : step list; scalar : scalar; first : Z.t; last : Z.t }
 and step = Field of string | Tag
 
 module Type_table = Hashtbl.Make (Structural_key.Make (struct
@@ -86,14 +86,16 @@ let compute_scalar_size = function
 
 let zero_size = { size = 0; alignment = 1; form = Zero_size; niche = None }
 let round_up value alignment = (value + alignment - 1) / alignment * alignment
-let count_values bytes = Z.shift_left Z.one (8 * bytes)
+
+let make_niche path scalar ~first ~last =
+  if Z.gt first last then None else Some { path; scalar; first; last }
+
+let count_niche_values niche = Z.succ (Z.sub niche.last niche.first)
 
 let find_scalar_niche = function
-  | Bool -> Some { path = []; scalar = Bool; start = Z.of_int 2; count = Z.of_int 254 }
-  | Character ->
-      let start = Z.of_int 0x110000 in
-      Some { path = []; scalar = Character; start; count = Z.sub (count_values 4) start }
-  | Pointer _ as scalar -> Some { path = []; scalar; start = Z.zero; count = Z.one }
+  | Bool -> make_niche [] Bool ~first:(Z.of_int 2) ~last:(Z.of_int 0xFF)
+  | Character -> make_niche [] Character ~first:(Z.of_int 0x110000) ~last:(Z.of_int 0xFFFF_FFFF)
+  | Pointer _ as scalar -> make_niche [] scalar ~first:Z.zero ~last:Z.zero
   | Integer _ | Float32 | Float64 | Nullable_pointer _ -> None
 
 let of_scalar scalar =
@@ -103,13 +105,7 @@ let of_scalar scalar =
 let choose_tag count = if count <= 0x100 then UInt8 else if count <= 0x10000 then UInt16 else UInt32
 
 let make_tag_niche tag count path =
-  let start = Z.of_int count in
-  {
-    path;
-    scalar = Integer tag;
-    start;
-    count = Z.sub (count_values (compute_integer_size tag)) start;
-  }
+  make_niche path (Integer tag) ~first:(Z.of_int count) ~last:(snd (compute_integer_range tag))
 
 let nest_niche name niche = { niche with path = Field name :: niche.path }
 
@@ -120,7 +116,9 @@ let choose_best_niche (fields : field list) =
       | None, _ -> best
       | Some niche, None -> Some (nest_niche field.name niche)
       | Some niche, Some current ->
-          if Z.gt niche.count current.count then Some (nest_niche field.name niche) else best)
+          if Z.gt (count_niche_values niche) (count_niche_values current) then
+            Some (nest_niche field.name niche)
+          else best)
     None fields
 
 let place_fields (fields : (string * member * t) list) =
@@ -208,29 +206,26 @@ and of_sum env ty shapes =
         alignment = size;
         form =
           Tag_only { tag; variants = List.map (fun (variant : variant) -> variant.name) variants };
-        niche = Some (make_tag_niche tag count []);
+        niche = make_tag_niche tag count [];
       }
   | [ only ]
     when match only.payload.niche with
-         | Some niche -> Z.geq niche.count (Z.of_int (List.length dataless))
+         | Some niche -> Z.geq (count_niche_values niche) (Z.of_int (List.length dataless))
          | None -> dataless = [] ->
       let encoded, niche =
         match only.payload.niche with
         | None -> (None, None)
         | Some niche ->
-            let used = List.length dataless in
-            let remaining = Z.sub niche.count (Z.of_int used) in
-            let rest =
-              if Z.equal remaining Z.zero then None
-              else Some { niche with start = Z.add niche.start (Z.of_int used); count = remaining }
-            in
+            let unused = Z.add niche.first (Z.of_int (List.length dataless)) in
             let niche_values =
               List.mapi
                 (fun position (variant : variant) ->
-                  (variant.name, Z.add niche.start (Z.of_int position)))
+                  (variant.name, Z.add niche.first (Z.of_int position)))
                 dataless
             in
-            ((if niche_values = [] then None else Some { niche; niche_values }), rest)
+            ( (if niche_values = [] then None
+               else Some { niche = { niche with last = Z.pred unused }; niche_values }),
+              make_niche niche.path niche.scalar ~first:unused ~last:niche.last )
       in
       {
         size = only.payload.size;
@@ -253,7 +248,7 @@ and of_sum env ty shapes =
         size = round_up (payload_offset + union_size) alignment;
         alignment;
         form = Tagged { tag; payload_offset; variants };
-        niche = Some (make_tag_niche tag count [ Tag ]);
+        niche = make_tag_niche tag count [ Tag ];
       }
 
 let lay_out_block env ty name =
@@ -274,7 +269,7 @@ type discriminant =
   | Only
   | Tag_value of { tag : tag; value : Z.t }
   | Niche_value of { niche : niche; value : Z.t }
-  | Not_niche of { niche : niche; stop : Z.t }
+  | Not_niche of niche
 
 type 'case dispatch =
   | Switch of { tag : tag; cases : (Z.t * 'case) list }
@@ -301,8 +296,7 @@ let compute_discriminant layout name =
   | Niche_encoded { dataful; dataless = None } ->
       if dataful.name = name then Only else raise_bug "no variant %s" name
   | Niche_encoded { dataful; dataless = Some { niche; niche_values } } -> (
-      if dataful.name = name then
-        Not_niche { niche; stop = Z.add niche.start (Z.of_int (List.length niche_values)) }
+      if dataful.name = name then Not_niche niche
       else
         match List.assoc_opt name niche_values with
         | Some value -> Niche_value { niche; value }
@@ -343,8 +337,8 @@ let show_path = function
   | path -> String.concat "." (List.map (function Field name -> name | Tag -> "tag") path)
 
 let show_niche niche =
-  Printf.sprintf "niche %s %s+%s" (show_path niche.path) (Z.to_string niche.start)
-    (Z.to_string niche.count)
+  Printf.sprintf "niche %s %s..%s" (show_path niche.path) (Z.to_string niche.first)
+    (Z.to_string niche.last)
 
 let rec to_string layout =
   let form =

@@ -6,10 +6,39 @@ let make_output_parameter env =
   | Some parameter -> parameter
   | None -> raise_bug "storage of no size"
 
-let make_value_parameter ty = Lowered.Pointer { target = Value ty; writable = false }
+let find_value_parameter env ty =
+  if Memory_layout.has_zero_size env ty then None
+  else Some (Lowered.Pointer { target = Value ty; writable = false })
 
-let make_signature env parameters : Lowered.signature =
-  { parameters = parameters @ [ make_output_parameter env ]; result = None; returns = true }
+let make_writer_signature env ty : Lowered.signature =
+  {
+    parameters = Option.to_list (find_value_parameter env ty) @ [ make_output_parameter env ];
+    result = None;
+    returns = true;
+  }
+
+let list_writer_arguments env ty (place : Lowered.place) ~output =
+  Option.fold ~none:[]
+    ~some:(fun _ -> [ Lowered.Address { place; writable = false } ])
+    (find_value_parameter env ty)
+  @ [ output ]
+
+type writer = { value : Lowered.place; output : Lowered.operand; parameters : Lowered.local list }
+
+let start_writer env builder ty =
+  let value, value_parameters =
+    match find_value_parameter env ty with
+    | Some parameter ->
+        let pointer = Emit_c.Ir_builder.allocate_local builder parameter in
+        (Lowered.make_deref_place pointer, [ pointer ])
+    | None -> (Lowered.make_local_place (Emit_c.Ir_builder.allocate_local builder (Value ty)), [])
+  in
+  let output_pointer = Emit_c.Ir_builder.allocate_local builder (make_output_parameter env) in
+  {
+    value;
+    output = Copy (Lowered.make_local_place output_pointer);
+    parameters = value_parameters @ [ output_pointer ];
+  }
 
 let emit_write_call env builder ~output (writer : Well_known.t) ty (place : Lowered.place) =
   let parameter, argument =
