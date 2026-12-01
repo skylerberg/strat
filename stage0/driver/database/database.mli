@@ -5,6 +5,10 @@ exception Unusable of string
 exception Cancelled
 
 val with_cancellation : (unit -> bool) -> (unit -> 'result) -> 'result
+
+type progress = { stage : Kind.stage; completed : int; total : int }
+
+val with_progress : (progress option -> unit) -> (unit -> 'result) -> 'result
 val create : ?on_bug:(Compiler_bug.t -> unit) -> ?loaded:string list -> Project.package list -> t
 
 val build_package :
@@ -36,9 +40,8 @@ val read_source : t -> Path.file -> Source.t
 type proofs
 type proof_scope = In_packages of Path.package list | In_files of Path.file list
 
-val prove : ?on_bug:(Compiler_bug.t -> unit) -> t -> proof_scope -> proofs
-val list_evaluations : proofs -> Lowered.Item.t list
-val decide : ?on_bug:(Compiler_bug.t -> unit) -> proofs -> Solver.t Lazy.t -> unit
+val prove : ?on_bug:(Compiler_bug.t -> unit) -> t -> proof_scope -> Solver.t Lazy.t -> proofs
+val list_evaluations : t -> proof_scope -> Lowered.Item.t list
 
 type proof_site = { code : string; span : Source.span; shows : string }
 type proof_state = { site : proof_site; is_proven : bool; trusts_compiled_code : bool }
@@ -117,10 +120,11 @@ module For_testing : sig
   val list_unread : t -> string list
   val make_proof_lookups : t -> Prover.Lookups.t
   val find_proof : proofs -> Names.key -> Prover.proof outcome option
+  val list_evaluation_roots : t -> proof_scope -> Lowered.Item.t list
   val block_proof : t -> Names.key -> unit
-  val list_queries : proofs -> (proof_site * string) list
+  val list_queries : t -> proof_scope -> (proof_site * string) list
   val lower_roots : ?on_bug:(Compiler_bug.t -> unit) -> t -> unit
-  val propagate : ?on_bug:(Compiler_bug.t -> unit) -> t -> unit
+  val propagate : ?on_bug:(Compiler_bug.t -> unit) -> t -> Solver.t Lazy.t -> unit
 
   type computed = { stage : Kind.stage; id : int }
   type observed = { recomputed : computed list; collected : int list }
@@ -128,6 +132,7 @@ module For_testing : sig
   val observe : (unit -> 'result) -> 'result * observed
   val identify_key : Names.key -> int
   val identify_path : Path.t -> int
+  val identify_trait_for_type : trait:Path.t -> type_:Path.t -> int
   val identify_file : Path.file -> int
   val identify_module : Path.module_ -> int
   val identify_package : Path.package -> int

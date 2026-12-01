@@ -1,30 +1,37 @@
-val note_unfinished : State.frame -> unit
-val run_ghost_code : State.frame -> Mir.t -> Logic.term
-val assume_extensional : State.frame -> Types.ty -> Logic.term -> Logic.term -> unit
+val note_unfinished : State.symbolic_state -> unit
+val run_ghost_code : State.symbolic_state -> Mir.t -> Logic.term
+val assume_extensional : State.symbolic_state -> Types.ty -> Logic.term -> Logic.term -> unit
 
 val apply_list_literal :
-  State.frame -> Invocation.site -> Logic.term list -> State.frame * Logic.term
+  State.symbolic_state -> Invocation.site -> Logic.term list -> State.symbolic_state * Logic.term
 
 val apply_map_literal :
-  State.frame ->
+  State.symbolic_state ->
   ty:Types.ty ->
   location:Obligation.location ->
   (Source.origin option * Logic.term * Logic.term) list ->
-  State.frame * Logic.term
+  State.symbolic_state * Logic.term
 
-val make_literal_value : State.frame -> Types.ty -> Language.Literal.t -> Logic.term
+val make_literal_value : State.symbolic_state -> Types.ty -> Language.Literal.t -> Logic.term
 
 val project_field :
-  State.frame -> Types.ty -> string option -> string -> Types.ty -> Logic.term -> Logic.term
+  State.symbolic_state ->
+  Types.ty ->
+  string option ->
+  string ->
+  Types.ty ->
+  Logic.term ->
+  Logic.term
 
-val evaluate_constant : State.frame -> Path.t -> Types.substitution -> Logic.term
+val note_run : State.symbolic_state -> Catalog.Codegen.evaluated -> Logic.symbol -> unit
+val evaluate_constant : State.symbolic_state -> Path.t -> Types.substitution -> Logic.term
 
 val apply_construct :
-  State.frame ->
+  State.symbolic_state ->
   Invocation.site ->
   string option ->
   (string * Logic.term) list ->
-  State.frame * Logic.term
+  State.symbolic_state * Logic.term
 
 val make_text_match :
   State.environment ->
@@ -36,10 +43,10 @@ val make_text_match :
   Logic.term
 
 val apply_specification_function :
-  State.frame ->
+  State.symbolic_state ->
   location:Obligation.location ->
   Mir.specification_function ->
   Logic.term list ->
   unconverted:Types.ty list ->
   types:Types.ty list ->
-  State.frame * Logic.term
+  State.symbolic_state * Logic.term

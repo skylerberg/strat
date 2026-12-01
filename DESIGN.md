@@ -338,7 +338,7 @@ signatures it calls (*local reasoning*).
 | Pass an argument by reference | [Parameter modes](#parameter-modes) and [views](#views) |
 | Return a reference to a part of a value | [Lending methods](#lending-methods) |
 | Iterate with an iterator that borrows its collection | [Loops](#loops) by position, and [cursors](#cursors) |
-| Capture a variable in a closure | Capture by view ([Lambdas](#lambdas)) |
+| Capture a variable in a closure | Capture by view, or lent `mut` for one call through the lambda's `modifies` ([Lambdas](#lambdas)) |
 | Share mutable state between threads | A capability implementation ([Concurrency](#concurrency)) |
 
 ### Parameter modes
@@ -519,12 +519,15 @@ be stored, passed, and returned.
 Rules: [Lambdas](SPECIFICATION.md#lambdas),
 [Function types](SPECIFICATION.md#function-types).
 
-A lambda captures local variables by view and cannot mutate them. Read-only
-capture makes every lambda safe to call in `parallel` blocks and lets Truss
-use a single function type instead of Rust's `Fn`, `FnMut`, and `FnOnce`.
-The cost is that closures cannot accumulate mutable state: stateful
-iteration uses `for` or `fold`, and stateful callbacks use a record
-implementing a trait.
+A lambda captures local variables by view. It mutates a captured variable
+only if its `modifies` clause lists the variable, as in
+`fn(item) modifies total { total += item }`, and such a lambda is passed only
+to a parameter whose function type says `modifies captures`. Every other
+lambda reads its captures only, so a callee may call it from `parallel`
+branches and a proof may treat it as a function of its inputs. One function
+type covers what Rust splits into `Fn` and `FnMut`: the `modifies captures`
+clause marks the second, and an `own` parameter marks a function that can be
+stored.
 
 A lambda has no `requires` or `ensures` clauses of its own. Its
 preconditions come from the callee's parameter type: for example,
@@ -536,6 +539,15 @@ the callee's contract can reference as `make.ensures(index, element)`
 | Rule | Reason |
 |---|---|
 | Only a lambda that captures nothing can be stored; function parameters are non-escaping unless `own`. | A capturing lambda is a view, and a view cannot escape. |
+| A lambda views each variable it captures, even a variable that is itself a view, and cannot outlive the variable's scope. | A lambda's environment holds the address of each captured variable, so evaluating a lambda copies nothing and allocates nothing. One environment per lambda in each call of the enclosing function then serves every evaluation: the closures alive at once all see the same scopes of their variables. |
+| A lambda lists in `modifies` the captured variables that it mutates. | *Local reasoning.* The call names every variable that it may change, as `mut x` does for an argument. Without the clause, a callback that threads state takes it as a `mut` parameter, and every helper that passes the callback on repeats that parameter and its type. |
+| Only a parameter whose type says `modifies captures` accepts a lambda with `modifies`. | The clause is the callee's promise to call the function sequentially. A callee may call a parameter without it from `parallel` branches, which would race on the lambda's variables. |
+| A callee never calls two `modifies captures` functions at once, and one call may pass several lambdas that modify the same variables. | A visitor with several callbacks, such as one for entering a node and one for leaving it, keeps one state. The cost falls on the rarer callee that would run two callbacks concurrently. A lambda that only reads a variable another one modifies stays rejected, since a proof of it assumes that its captures do not change. |
+| `modifies captures` is a clause of the function type, not a `mut` mode on the parameter. | The callee never mutates the function value, and `mut visit` would read as if it did. The clause names the modified variables: the argument's captures. |
+| A lambda with `modifies` is written as an argument and lends its variables for that call alone. | `mut` access is never stored. Each listed variable is a `mut` argument of the call that the callee does not see, so the checks of `mut` arguments cover it: aliasing among arguments, invariants at the call, races between branches, and the facts a proof keeps across the call. No lifetimes are needed. |
+| A lambda cannot list a variable whose type holds a view or a function. | The lambda could store in the variable a view of a value that ends first. Rejecting the listing is simpler than tracking what each call of the lambda stores. |
+| A function that may modify its captures is called and passed only by its name, and no type argument holds it. | Every call is then a use of one place, so the race check sees two branches that call it. An alias would hide the second call, and generic code cannot tell that a value of a type parameter may modify its captures. |
+| The prover forgets the value of each variable that a lambda modifies, across the call and at each call of the lambda. | Each call may see values that earlier calls left. A `for` loop with an `invariant` is the tool when a proof needs the accumulated value. |
 | Lambda parameter types are decided before the body is checked. | *Local reasoning.* Checking the body first, as in Rust, produces distant "type annotations needed" errors. |
 | A lambda parameter may annotate its mode and type. | Because inference stops at the statement ([Functions](#functions)), annotations avoid restating full types on stored lambdas or generic callees. |
 | Parameter annotations write modes as signatures do; unannotated parameters write none. | Modes match signatures uniformly, and a bare mode keyword on a new binding would add no clarity. |
@@ -1295,7 +1307,7 @@ assumptions.
 | A conditional `impl` of a restating subtrait adds its clauses under the `impl`'s bounds. | `Skip`'s `next` proves decreasing `remaining()` under `Source: FiniteCursor`, matching a `when` clause. |
 | A restated method adds only `ensures` and `cost`, and has no body. | Callers through the supertrait keep their obligations, and a body would give one method two implementations. |
 | A trait can require other traits. | Laws can then span traits: `Ordered` requires `Equal` so `agrees_with_equal` relates `compare` to `==`. |
-| `Hash.hash` returns the updated `Hasher` instead of mutating it. | Specifications cannot call functions with `mut` parameters, so returning `Hasher` lets `agrees_with_equal` state that equal values hash alike. |
+| `Hash.hash` returns the updated `Hasher` instead of mutating it. | Specifications cannot call functions with `mut` parameters, so returning `Hasher` lets the contract of `hash` state that it writes exactly the words of `encoding`. |
 | A type has one `impl` of each trait. | Two traits that both require `Equal` share that `impl`, preventing the diamond problem. |
 
 ### Implementations
@@ -1659,6 +1671,9 @@ integers and calls `tiebreak` only where two full hashes are equal.
 | Rule | Reason |
 |---|---|
 | `Hash` declares `tiebreak`, a total order that agrees with `Equal`. | With only `==` and a hash, n keys that share one hash value take n comparisons to search, so no deterministic map proves a worst case below O(n). An order breaks the tie. In the standard library only `Map` hashes values, so the order belongs to `Hash`, and `derives Hash` writes both methods. |
+| `Hash` requires `Encode`, whose `encoding` gives the words that `hash` writes, and whose laws require that the encoding of one key is never a prefix of the encoding of an unequal key. | A hash function, seeded or not, can separate two keys only if they write different words. Before this law, `String` wrote its length after its bytes and `List` before its elements, so the records `("\0", [])` and `("", [0])` of a `String` and a `List[UInt64]` wrote the same words, and a hand-written `hash` could skip a field: such keys collide under every hash function. Distinct encodings alone do not survive concatenation, but prefix-free ones do, so a derived record's encoding is prefix-free when its fields' encodings are. |
+| The laws of `Encode` state that `encoding` agrees with `==` and is injective, and that two encodings that are not identical diverge. They do not state that unequal values diverge. | The prover instantiates a law on each term that matches its trigger. A law whose premise is `!(first == second)` triggers on every `==` between keys, and a proof about a `Map` holds many: each instance unfolds `encodings_diverge` and `starts_with` over two encodings, and simple proofs about the map's index reached the solver's step limit. A law on identical encodings triggers only where a proof compares encodings. The two laws together still give the divergence of unequal values. Each states its condition in its body, not in a `requires`, because a proof of a law assumes its `requires` in every assertion: a disequality of two encodings there made the solver compare the encodings of every pair of variants of a large sum. |
+| `encoding` and its laws belong to `Encode`, a trait of their own. | A recursive type's `encoding` calls `encoding` on its parts, which assumes the laws of their impl. If those laws were `Hash`'s, they would depend on the contract of `hash`, and the contract of `hash` reads `encoding`: a circular proof. `Ordered` and `Equal` are separate traits for the same reason. |
 | `tiebreak` is not `Ordered.compare`. | `Ordered` gives a type `<` and `sort`, an order that callers observe. A key needs only some order, so a type does not gain `<` to be a key. |
 | `Map` stores keys and values in separate lists. | Lending a value `mut` (such as from `get_or_insert`) leaves the key list untouched, preserving the hash index invariant automatically. |
 | `retain` on `Map` and `SortedMap` passes key and value as two parameters. | `Map` has no `Entry` struct to lend, avoiding copies and sharing one callback shape across both map types. |
@@ -1749,7 +1764,7 @@ ARM64 program targets ARMv8.0 on Linux and Apple silicon on macOS.
 | A garbage collector, lifetimes, stored references, and mutable global state | [Values and ownership](#values-and-ownership) |
 | Destructors | [Handles](#handles) |
 | Generators and coroutines | [Lending methods](#lending-methods) and [Loops](#loops) |
-| Closures that mutate captured variables, trailing lambdas, short lambda forms, and implicit lambda parameters | [Lambdas](#lambdas) |
+| Stored closures that mutate captured variables, trailing lambdas, short lambda forms, and implicit lambda parameters | [Lambdas](#lambdas) |
 | Overloading (by parameter type or receiver mode) | [No overloading](#no-overloading) |
 | `into()` | Rust infers the target of `into()` from context, which is a common source of inference failures. A conversion names its target, as in `Int64.from_integer(count)`. |
 | `++`, `--`, and chained comparisons | [Operators](#operators) |

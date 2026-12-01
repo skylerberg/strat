@@ -20,6 +20,12 @@ let is_name text =
        (function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false)
        text
 
+let is_lower_snake_case name =
+  name <> ""
+  && (match name.[0] with 'a' .. 'z' -> true | _ -> false)
+  && String.for_all (function 'a' .. 'z' | '0' .. '9' | '_' -> true | _ -> false) name
+  && List.for_all (( <> ) "") (String.split_on_char '_' name)
+
 let parse_names text =
   let names = String.split_on_char '.' text in
   if List.for_all is_name names then Some names else None

@@ -4,18 +4,18 @@ type quantified_range =
 
 let run_under_binder :
     'read.
-    State.frame ->
+    State.symbolic_state ->
     Logic.symbol ->
     Logic.sort ->
     Logic.term ->
-    (State.frame -> 'read) ->
-    State.frame * 'read * (Logic.term -> Logic.term) =
- fun frame bound_symbol sort premise read ->
-  let body_frame = State.under_binder frame bound_symbol sort premise in
+    (State.symbolic_state -> 'read) ->
+    State.symbolic_state * 'read * (Logic.term -> Logic.term) =
+ fun symbolic_state bound_symbol sort premise read ->
+  let body_state = State.under_binder symbolic_state bound_symbol sort premise in
   let body, with_facts =
-    Query.run_under_binder frame.query bound_symbol (fun () -> read body_frame)
+    Query.run_under_binder symbolic_state.query bound_symbol (fun () -> read body_state)
   in
-  (body_frame, body, with_facts)
+  (body_state, body, with_facts)
 
 let make_sequence_length element term =
   let symbol =
@@ -163,7 +163,7 @@ let model_functions : (Logic.term -> Logic.term) option Model_table.t Private_st
 
 let find_model_function (environment : State.environment) (query : Query.t) (ty : Types.ty)
     ~(model : Types.ty) =
-  let model_functions = Query.read_state query model_functions in
+  let model_functions = Query.read_private_state query model_functions in
   let key = (ty, model) in
   match Model_table.find_opt model_functions key with
   | Some model_fn -> model_fn
@@ -177,31 +177,33 @@ let find_model (environment : State.environment) (query : Query.t) (ty : Types.t
     (fun model_of -> model_of term)
     (find_model_function environment query ty ~model:(Encoding.make_sequence_type element))
 
-let quantify_over (frame : State.frame) (quantifier : Language.Quantifier.t)
+let quantify_over (symbolic_state : State.symbolic_state) (quantifier : Language.Quantifier.t)
     (range : quantified_range) ~bind ~read =
-  let make ?count bound_symbol sort premise body_frame bound_value =
-    let mark = Query.mark frame.query in
-    let body_frame, (after, body_value), with_facts =
-      run_under_binder body_frame bound_symbol sort premise (fun body_frame ->
-          read body_frame bound_value)
+  let make ?count bound_symbol sort premise body_state bound_value =
+    let mark = Query.mark symbolic_state.query in
+    let body_state, (after, body_value), with_facts =
+      run_under_binder body_state bound_symbol sort premise (fun body_state ->
+          read body_state bound_value)
     in
     let bound = [ (bound_symbol, sort) ] in
-    let frame =
+    let symbolic_state =
       match count with
-      | Some count when frame.makes_obligations ->
-          Counters.spend_quantifier frame ~count ~mark ~bound:bound_symbol ~before:body_frame ~after
-      | _ -> frame
+      | Some count when symbolic_state.makes_obligations ->
+          Counters.spend_quantifier symbolic_state ~count ~mark ~bound:bound_symbol
+            ~before:body_state ~after
+      | _ -> symbolic_state
     in
     let term =
       match quantifier with
       | Forall -> Logic.forall (bound, Logic.( ==> ) premise body_value)
       | Exists -> Logic.Exists (bound, Logic.( &&& ) premise body_value)
     in
-    if Facts.is_in_home_package frame then Query.note_written_quantifier frame.query term;
-    (frame, with_facts term)
+    if Facts.is_in_home_package symbolic_state then
+      Query.note_written_quantifier symbolic_state.query term;
+    (symbolic_state, with_facts term)
   in
-  let symbol = Query.make_fresh_name frame.query "bound" in
-  let inner = State.with_bound frame [ symbol ] in
+  let symbol = Query.make_fresh_name symbolic_state.query "bound" in
+  let inner = State.with_bound symbolic_state [ symbol ] in
   let each = Logic.Symbol symbol in
   match range with
   | Range_of_type ty ->
@@ -217,22 +219,24 @@ let quantify_over (frame : State.frame) (quantifier : Language.Quantifier.t)
         (Encoding.make_in_values type_ each ~low ~high ~inclusive)
         inner each
 
-let rec make_value_term (frame : State.frame) (value : Types.value) =
+let rec make_value_term (symbolic_state : State.symbolic_state) (value : Types.value) =
   match value with
   | Value_parameter parameter -> (
-      match Types.find_argument parameter frame.substitution with
+      match Types.find_argument parameter symbolic_state.substitution with
       | Some (Types.Value argument) when argument <> Value_parameter parameter ->
-          make_value_term frame argument
+          make_value_term symbolic_state argument
       | _ -> substitute_value_term value)
   | Known _ | Value_variable _ | Value_error _ -> substitute_value_term value
 
-let make_array_model (frame : State.frame) (ty : Types.ty) term =
+let make_array_model (symbolic_state : State.symbolic_state) (ty : Types.ty) term =
   match ty with
   | Types.Named { arguments = [ Types.Type element; Types.Value count ]; _ } -> (
-      match find_model frame.environment frame.query ty term ~element with
+      match find_model symbolic_state.environment symbolic_state.query ty term ~element with
       | Some sequence ->
-          Facts.assume frame
-            (Logic.equal (make_sequence_length element sequence) (make_value_term frame count));
+          Facts.assume symbolic_state
+            (Logic.equal
+               (make_sequence_length element sequence)
+               (make_value_term symbolic_state count));
           sequence
       | None -> Facts.raise_unsupported Whole_definition (Elements_of ty))
   | _ -> Facts.raise_unsupported Whole_definition (Elements_of ty)

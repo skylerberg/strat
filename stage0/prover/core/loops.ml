@@ -4,11 +4,12 @@ type while_loop = {
   while_at : Source.origin;
   while_clauses : Mir.loop_clause list;
   changed : State.changed_part list;
-  bind_parts : State.frame -> State.frame;
-  test : State.frame -> (State.frame * Logic.term) option;
-  run_body : State.frame -> State.frame list * State.frame list;
-  on_failure : State.frame -> State.frame option;
-  measure_operands : (Language.Comparison.t * (State.frame -> Logic.term * Logic.term)) option;
+  bind_parts : State.symbolic_state -> State.symbolic_state;
+  test : State.symbolic_state -> (State.symbolic_state * Logic.term) option;
+  run_body : State.symbolic_state -> State.symbolic_state list * State.symbolic_state list;
+  on_failure : State.symbolic_state -> State.symbolic_state option;
+  measure_operands :
+    (Language.Comparison.t * (State.symbolic_state -> Logic.term * Logic.term)) option;
 }
 
 type iterable =
@@ -26,14 +27,15 @@ type for_loop = {
   iterable : iterable;
   element_type : Types.ty;
   lent_element : Types.ty option;
-  invariant_count : (State.frame -> Logic.term) option;
-  collection : (State.frame -> Types.ty * Logic.term) option;
-  element_call : (State.frame -> Logic.term) option;
-  bind_element : State.frame -> Logic.term -> State.frame;
-  compute_changed_in : State.frame -> State.changed_part list;
-  compute_changed_by_body : State.frame -> State.changed_part list;
-  run_body : State.frame -> Logic.term -> State.frame list * State.frame list;
-  bind_parts : State.frame -> State.frame;
+  invariant_count : (State.symbolic_state -> Logic.term) option;
+  collection : (State.symbolic_state -> Types.ty * Logic.term) option;
+  element_call : (State.symbolic_state -> Logic.term) option;
+  bind_element : State.symbolic_state -> Logic.term -> State.symbolic_state;
+  compute_changed_in : State.symbolic_state -> State.changed_part list;
+  compute_changed_by_body : State.symbolic_state -> State.changed_part list;
+  run_body :
+    State.symbolic_state -> Logic.term -> State.symbolic_state list * State.symbolic_state list;
+  bind_parts : State.symbolic_state -> State.symbolic_state;
 }
 
 let is_valid_index index bound = Logic.(less_equal (int 0) index &&& less index bound)
@@ -50,83 +52,87 @@ let keep_holding_clauses (environment : State.environment) (query : Query.t)
     (fun clause -> Conditions.holds_here environment query (find_clause_condition clause))
     clauses
 
-let check_loop_clauses (frame : State.frame) clauses ~moment =
+let check_loop_clauses (symbolic_state : State.symbolic_state) clauses ~moment =
   List.iter
     (fun (clause : Mir.loop_clause) ->
       match clause with
       | Invariant invariant ->
           let _, term =
-            Validity.read_specification ~holds_when:invariant.holds_when frame invariant
+            Validity.read_specification ~holds_when:invariant.holds_when symbolic_state invariant
           in
-          Obligations.oblige ~holds_when:invariant.holds_when frame
-            (Facts.locate frame invariant.origin)
-            (Loop_invariant { clause = Facts.quote frame.source invariant.origin; moment })
+          Obligations.oblige ~holds_when:invariant.holds_when symbolic_state
+            (Facts.locate symbolic_state invariant.origin)
+            (Loop_invariant { clause = Facts.quote symbolic_state.source invariant.origin; moment })
             term
       | Decreases measures ->
           List.iter
             (fun (measure : Mir.formula) ->
-              Validity.check_defined frame ~holds_when:measure.holds_when measure)
+              Validity.check_defined symbolic_state ~holds_when:measure.holds_when measure)
             measures
       | Cost _ -> ())
     clauses
 
-let assume_invariants (frame : State.frame) clauses =
+let assume_invariants (symbolic_state : State.symbolic_state) clauses =
   List.iter
     (fun (invariant : Mir.formula) ->
-      let _, term = Validity.read_specification (State.without_obligations frame) invariant in
-      Facts.assume frame term)
+      let _, term =
+        Validity.read_specification (State.without_obligations symbolic_state) invariant
+      in
+      Facts.assume symbolic_state term)
     (Validity.list_invariants clauses)
 
-let start_loop ?holds (frame : State.frame) ~entry clauses ~changed ~bind_parts ~prepare_head =
+let start_loop ?holds (symbolic_state : State.symbolic_state) ~entry clauses ~changed ~bind_parts
+    ~prepare_head =
   check_loop_clauses entry clauses ~moment:On_entry;
   let holds = Option.value holds ~default:changed in
-  let costs = Loop_costs.enter frame ~entry clauses ~holds ~changed in
-  let havocked, preserved = Kernel.havoc frame changed in
-  let head, iterations, head_state = prepare_head (bind_parts havocked) costs in
+  let costs = Loop_costs.enter symbolic_state ~entry clauses ~holds ~changed in
+  let havocked, preserved = Kernel.havoc symbolic_state changed in
+  let head, iterations, prepared = prepare_head (bind_parts havocked) costs in
   let head = Loop_costs.enter_head head costs ~iterations in
   assume_invariants head clauses;
-  ({ costs; preserved }, head, iterations, head_state)
+  ({ costs; preserved }, head, iterations, prepared)
 
 let finish_loop ?(with_through = Fun.id) ?(check_end = ignore) ?(finish_normal = Option.some)
-    ?counted ?(restore_for_scope = false) (frame : State.frame) ~at clauses measure
-    (start : loop_start) ~head ~(inside : State.frame) ~iterations ~iteration_bounds ~most ~ends
-    ~breaks ~make_normal_exit =
-  let location = Facts.locate frame at in
+    ?counted ?(restore_for_scope = false) (symbolic_state : State.symbolic_state) ~at clauses
+    measure (start : loop_start) ~head ~(inside : State.symbolic_state) ~iterations
+    ~iteration_bounds ~most ~ends ~breaks ~make_normal_exit =
+  let location = Facts.locate symbolic_state at in
   Loop_costs.check_iterations at head start.costs ~iterations ~iteration_bounds ~inside
     ~ends:(List.map with_through ends) ~breaks:(List.map with_through breaks);
   List.iter
-    (fun (end_ : State.frame) ->
+    (fun (end_ : State.symbolic_state) ->
       let through = with_through end_ in
       check_loop_clauses through clauses ~moment:After_iteration;
       Kernel.check_preserved_validity end_ location start.preserved;
       Termination.check_loop_measure through location measure;
       check_end end_)
     ends;
-  let leave ~clause_at exit_frame ~iterations ~count =
+  let leave ~clause_at exit_state ~iterations ~count =
     match count with
     | Some (since, count) ->
-        Loop_costs.leave_counted frame.query ~clause_at exit_frame start.costs ~iterations ~most
-          ~count ~since
-    | None -> Loop_costs.leave ~clause_at exit_frame start.costs ~iterations ~most
+        Loop_costs.leave_counted symbolic_state.query ~clause_at exit_state start.costs ~iterations
+          ~most ~count ~since
+    | None -> Loop_costs.leave ~clause_at exit_state start.costs ~iterations ~most
   in
   let normal_count = Option.map (fun (since, count, _) -> (since, count)) counted
   and break_count = Option.map (fun (since, _, count) -> (since, count)) counted in
   let normal =
-    Option.bind (make_normal_exit ()) (fun exit_frame ->
-        finish_normal (leave ~clause_at:head exit_frame ~iterations ~count:normal_count))
+    Option.bind (make_normal_exit ()) (fun exit_state ->
+        finish_normal (leave ~clause_at:head exit_state ~iterations ~count:normal_count))
   in
   let next_iterations = Option.map (fun count -> Logic.add count (Logic.int 1)) iterations in
   let left =
     List.map
-      (fun exit_frame ->
-        let left_at = with_through exit_frame in
+      (fun exit_state ->
+        let left_at = with_through exit_state in
         leave ~clause_at:left_at left_at ~iterations:next_iterations ~count:break_count)
       breaks
   in
   let exits = Option.to_list normal @ left in
-  if restore_for_scope then Kernel.leave_loop_scope ~outer:frame exits else Kernel.join_frames exits
+  if restore_for_scope then Kernel.leave_loop_scope ~outer:symbolic_state exits
+  else Kernel.join_states exits
 
-let assume_measure_progress (head : State.frame) ~iterations ~on_entry ~at_head =
+let assume_measure_progress (head : State.symbolic_state) ~iterations ~on_entry ~at_head =
   let last = Facts.declare_fresh head "last" Logic.Int in
   Facts.assume head
     Logic.(
@@ -137,15 +143,17 @@ let assume_measure_progress (head : State.frame) ~iterations ~on_entry ~at_head 
               &&& less_equal (add (subtract iterations (int 1)) last) on_entry
               &&& less at_head last)))
 
-let declare_visited (frame : State.frame) element =
+let declare_visited (symbolic_state : State.symbolic_state) element =
   let visited =
-    Facts.declare_fresh frame "parts" (Encoding.sort_of (Encoding.make_sequence_type element))
+    Facts.declare_fresh symbolic_state "parts"
+      (Encoding.sort_of (Encoding.make_sequence_type element))
   in
-  Facts.assume frame Logic.(greater_equal (Models.make_sequence_length element visited) (int 0));
+  Facts.assume symbolic_state
+    Logic.(greater_equal (Models.make_sequence_length element visited) (int 0));
   visited
 
-let declare_elements_so_far (head : State.frame) ~element ~collection ~count visited find_element_at
-    =
+let declare_elements_so_far (head : State.symbolic_state) ~element ~collection ~count visited
+    find_element_at =
   let symbol = Query.make_fresh_name head.query "position" in
   let position = Logic.Symbol symbol in
   let premise = is_valid_index position count in
@@ -180,7 +188,7 @@ let names_visited (clauses : Mir.loop_clause list) =
           Contracts.mentions_visited bound)
     clauses
 
-let assume_visited_is_a_prefix (head : State.frame) ~element ~visited ~entry_model ~model =
+let assume_visited_is_a_prefix (head : State.symbolic_state) ~element ~visited ~entry_model ~model =
   let length = Models.make_sequence_length element in
   let position = Query.make_fresh_name head.query "position" in
   let index = Logic.Symbol position in
@@ -204,8 +212,8 @@ let assume_visited_is_a_prefix (head : State.frame) ~element ~visited ~entry_mod
       Values.assume_extensional head (Encoding.make_sequence_type element) visited entry_model
   | _ -> ()
 
-let oblige_next_gives_the_model (after : State.frame) location ~element ~has_another ~pulled ~model
-    ~model_after =
+let oblige_next_gives_the_model (after : State.symbolic_state) location ~element ~has_another
+    ~pulled ~model ~model_after =
   let length = Models.make_sequence_length element in
   let position = Query.make_fresh_name after.query "position" in
   let index = Logic.Symbol position in
@@ -229,20 +237,20 @@ let oblige_next_gives_the_model (after : State.frame) location ~element ~has_ano
           &&& (not_ has_another ==> equal (length model) (int 0)))
   | _ -> ()
 
-let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
+let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_state)
     (cursor_access : State.passed_place) (next : Callee.t) ~cursor_type ~next_origin =
-  let location = Facts.locate frame for_loop.for_at in
+  let location = Facts.locate symbolic_state for_loop.for_at in
   let clauses = for_loop.for_clauses in
-  ignore (cursor_access.read frame);
-  let element_type = Encoding.substitute_type frame for_loop.element_type in
-  let find_model (at : State.frame) =
+  ignore (cursor_access.read symbolic_state);
+  let element_type = Encoding.substitute_type symbolic_state for_loop.element_type in
+  let find_model (at : State.symbolic_state) =
     if names_visited clauses then
-      Models.find_model frame.environment frame.query
-        (Encoding.substitute_type frame cursor_type)
+      Models.find_model symbolic_state.environment symbolic_state.query
+        (Encoding.substitute_type symbolic_state cursor_type)
         (cursor_access.read at) ~element:element_type
     else None
   in
-  let entry_model = find_model frame in
+  let entry_model = find_model symbolic_state in
   let contract =
     match next.target with
     | Definition { trait_method = Some _; contract = Some contract; _ } -> contract
@@ -256,10 +264,15 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
   in
   let pulling : Invocation.site = { origin = next_origin; type_ = option_type } in
   let measures = Termination.find_written_measures clauses in
-  Termination.require_measure frame location ~loop:"a loop over a cursor"
+  Termination.require_measure symbolic_state location ~loop:"a loop over a cursor"
     ~is_measured:(Option.is_some measures);
-  let entry = State.with_visited frame (Some (Intrinsics.make_empty_sequence frame element_type)) in
-  let find_measured (at : State.frame) = Option.map (Termination.read_measures at) measures in
+  let entry =
+    State.with_visited symbolic_state
+      (Some (Intrinsics.make_empty_sequence symbolic_state element_type))
+  in
+  let find_measured (at : State.symbolic_state) =
+    Option.map (Termination.read_measures at) measures
+  in
   let entry_measure =
     match find_measured entry with Some [ measured ] -> Some measured | _ -> None
   in
@@ -285,12 +298,13 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
       next_costs
   in
   let holds =
-    if states_only_amortized_cost then for_loop.compute_changed_in frame
-    else for_loop.compute_changed_by_body frame
+    if states_only_amortized_cost then for_loop.compute_changed_in symbolic_state
+    else for_loop.compute_changed_by_body symbolic_state
   in
   let start, head, iterations, (before, count) =
-    start_loop ~holds frame ~entry clauses ~changed:(for_loop.compute_changed_in frame)
-      ~bind_parts:for_loop.bind_parts ~prepare_head:(fun head _ ->
+    start_loop ~holds symbolic_state ~entry clauses
+      ~changed:(for_loop.compute_changed_in symbolic_state) ~bind_parts:for_loop.bind_parts
+      ~prepare_head:(fun head _ ->
         let before = declare_visited head element_type in
         let count = Models.make_sequence_length element_type before in
         let with_visited_head = State.with_visited head (Some before) in
@@ -305,7 +319,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
         | _ -> ());
         (with_visited_head, Some count, (before, count)))
   in
-  let ended_mark = Query.mark frame.query in
+  let ended_mark = Query.mark symbolic_state.query in
   let cursor = cursor_access.read head in
   let after, pulled =
     match
@@ -319,6 +333,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
             type_ = cursor_type;
             declared_type = cursor_type;
             term = cursor;
+            is_lent_capture = false;
           };
         ]
     with
@@ -340,7 +355,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
   | _ -> ());
   Validity.assume_valid inside element_type element;
   let through = Intrinsics.append_element inside element_type before element in
-  let advance (target : State.frame) =
+  let advance (target : State.symbolic_state) =
     let now = cursor_access.read after in
     let advanced, end_write = cursor_access.write target now in
     end_write advanced;
@@ -349,28 +364,29 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
   let inside =
     State.with_visited
       (Loop_costs.spend_step (advance (State.restrict head has_another)))
-      frame.visited
+      symbolic_state.visited
   in
   let ends, breaks = for_loop.run_body inside element in
-  finish_loop frame ~at:for_loop.for_at clauses
+  finish_loop symbolic_state ~at:for_loop.for_at clauses
     (Termination.read_loop_measure clauses ~head)
     start ~head ~inside ~iterations ~iteration_bounds:most ~most ~ends ~breaks
-    ~with_through:(fun exit_frame -> State.with_visited exit_frame (Some through))
+    ~with_through:(fun exit_state -> State.with_visited exit_state (Some through))
     ~counted:(ended_mark, count, Models.make_sequence_length element_type through)
     ~restore_for_scope:true
     ~make_normal_exit:(fun () ->
       Some
         (State.with_visited (advance (State.restrict head (Logic.not_ has_another))) (Some before)))
 
-let prove_range_loop (frame : State.frame) (for_loop : for_loop) ~low ~high ~inclusive =
+let prove_range_loop (symbolic_state : State.symbolic_state) (for_loop : for_loop) ~low ~high
+    ~inclusive =
   let clauses = for_loop.for_clauses in
   let element =
-    Encoding.substitute_type frame
+    Encoding.substitute_type symbolic_state
       (Option.value for_loop.lent_element ~default:for_loop.element_type)
   in
   let over_positions = Option.is_some for_loop.lent_element in
   let ranged = if over_positions then Types.Integer else element in
-  let find_element_at (at : State.frame) position =
+  let find_element_at (at : State.symbolic_state) position =
     Option.map
       (fun element_of -> element_of (for_loop.bind_element at position))
       for_loop.element_call
@@ -378,11 +394,12 @@ let prove_range_loop (frame : State.frame) (for_loop : for_loop) ~low ~high ~inc
   let count = Logic.normalize_linear (Encoding.count_values ranged ~low ~high ~inclusive) in
   let entry =
     for_loop.bind_element
-      (State.with_visited frame (Some (Intrinsics.make_empty_sequence frame element)))
+      (State.with_visited symbolic_state
+         (Some (Intrinsics.make_empty_sequence symbolic_state element)))
       low
   in
   let start, head, iterations, (before, step_count, index) =
-    start_loop frame ~entry clauses ~changed:(for_loop.compute_changed_in frame)
+    start_loop symbolic_state ~entry clauses ~changed:(for_loop.compute_changed_in symbolic_state)
       ~bind_parts:for_loop.bind_parts ~prepare_head:(fun head _ ->
         let step_count = Facts.declare_fresh head "iterations" Logic.Int in
         Facts.assume head
@@ -390,7 +407,7 @@ let prove_range_loop (frame : State.frame) (for_loop : for_loop) ~low ~high ~inc
         let before = declare_visited head element in
         Facts.assume head (Logic.equal (Models.make_sequence_length element before) step_count);
         (if not over_positions then
-           let position = Query.make_fresh_name frame.query "index" in
+           let position = Query.make_fresh_name symbolic_state.query "index" in
            Option.iter
              (fun visited_index ->
                Facts.assume head
@@ -400,7 +417,7 @@ let prove_range_loop (frame : State.frame) (for_loop : for_loop) ~low ~high ~inc
                         is_valid_index (Symbol position) step_count
                         ==> equal visited_index
                               (Encoding.offset_value ranged ~low (Symbol position))) )))
-             (Models.index_sequence frame.environment frame.query element before
+             (Models.index_sequence symbolic_state.environment symbolic_state.query element before
                 (Logic.Symbol position)));
         Option.iter
           (fun _ ->
@@ -412,7 +429,7 @@ let prove_range_loop (frame : State.frame) (for_loop : for_loop) ~low ~high ~inc
           Some step_count,
           (before, step_count, index) ))
   in
-  let make_element_count_invariant (at : State.frame) =
+  let make_element_count_invariant (at : State.symbolic_state) =
     Option.map (fun count_of -> Logic.equal (count_of at) high) for_loop.invariant_count
   in
   Option.iter (Facts.assume head) (make_element_count_invariant (State.without_obligations head));
@@ -425,35 +442,39 @@ let prove_range_loop (frame : State.frame) (for_loop : for_loop) ~low ~high ~inc
          | None -> Encoding.arrive inside "element" element
        else index)
   in
-  let inside = Loop_costs.spend_step (State.with_visited inside frame.visited) in
+  let inside = Loop_costs.spend_step (State.with_visited inside symbolic_state.visited) in
   let ends, breaks = for_loop.run_body inside index in
-  finish_loop frame ~at:for_loop.for_at clauses
+  finish_loop symbolic_state ~at:for_loop.for_at clauses
     (Termination.read_loop_measure clauses ~head)
     start ~head ~inside ~iterations ~iteration_bounds:[ count ]
     ~most:[ Logic.at_least_zero count ]
     ~ends ~breaks
-    ~with_through:(fun exit_frame ->
+    ~with_through:(fun exit_state ->
       for_loop.bind_element
-        (State.with_visited exit_frame (Some through))
+        (State.with_visited exit_state (Some through))
         (Encoding.offset_value ranged ~low (Logic.add step_count (Logic.int 1))))
     ~check_end:(fun end_ ->
       Option.iter
-        (Obligations.oblige end_ (Facts.locate frame for_loop.for_at) Element_count_changes)
+        (Obligations.oblige end_
+           (Facts.locate symbolic_state for_loop.for_at)
+           Element_count_changes)
         (make_element_count_invariant end_))
     ~restore_for_scope:true
     ~make_normal_exit:(fun () -> Some (State.restrict head (Logic.greater_equal step_count count)))
 
-let run_for_loop (frame : State.frame) (for_loop : for_loop) =
+let run_for_loop (symbolic_state : State.symbolic_state) (for_loop : for_loop) =
   match for_loop.iterable with
-  | Over_range { low; high; inclusive } -> prove_range_loop frame for_loop ~low ~high ~inclusive
+  | Over_range { low; high; inclusive } ->
+      prove_range_loop symbolic_state for_loop ~low ~high ~inclusive
   | Over_cursor { cursor; cursor_type; next; next_origin } ->
-      prove_cursor_loop ~for_loop frame cursor next ~cursor_type ~next_origin
+      prove_cursor_loop ~for_loop symbolic_state cursor next ~cursor_type ~next_origin
 
-let run_while_loop (frame : State.frame) (loop : while_loop) =
+let run_while_loop (symbolic_state : State.symbolic_state) (loop : while_loop) =
   let clauses = loop.while_clauses in
   let start, head, iterations, () =
-    start_loop frame ~entry:frame clauses ~changed:loop.changed ~bind_parts:loop.bind_parts
-      ~prepare_head:(fun head costs -> (head, Loop_costs.declare_iterations head costs, ()))
+    start_loop symbolic_state ~entry:symbolic_state clauses ~changed:loop.changed
+      ~bind_parts:loop.bind_parts ~prepare_head:(fun head costs ->
+        (head, Loop_costs.declare_iterations head costs, ()))
   in
   let tested = loop.test head in
   let entered =
@@ -475,7 +496,8 @@ let run_while_loop (frame : State.frame) (loop : while_loop) =
   let iteration_bounds =
     match
       ( Option.map
-          (fun (measure : Termination.loop_measure) -> (measure.at_head, measure.read frame))
+          (fun (measure : Termination.loop_measure) ->
+            (measure.at_head, measure.read symbolic_state))
           measure,
         iterations )
     with
@@ -484,7 +506,7 @@ let run_while_loop (frame : State.frame) (loop : while_loop) =
         [ Logic.add on_entry (Logic.int 1) ]
     | _ -> []
   in
-  finish_loop frame ~at:loop.while_at clauses measure start ~head ~inside ~iterations
+  finish_loop symbolic_state ~at:loop.while_at clauses measure start ~head ~inside ~iterations
     ~iteration_bounds ~most:(List.map Logic.at_least_zero iteration_bounds)
     ~ends ~breaks ~finish_normal:loop.on_failure ~make_normal_exit:(fun () ->
       Option.map

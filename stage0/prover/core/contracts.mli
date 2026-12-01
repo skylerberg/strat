@@ -26,6 +26,14 @@ val list_law_holes :
 val select_precondition_clauses : State.contract -> State.clauses
 val list_clause_sets : State.contract -> State.clauses list
 val read_signature : State.environment -> Path.t -> Types.signature option
+
+val bind_generics :
+  State.environment ->
+  Path.t ->
+  Types.instantiation ->
+  fixed:Types.substitution ->
+  Types.substitution
+
 val find_callee_clauses : State.environment -> Path.t -> State.clauses option
 val list_modified_parts : State.environment -> Path.t -> int -> Types.modified list option
 
@@ -54,18 +62,18 @@ val mentions_visited : Mir.formula -> bool
 val mentions_final_result : Mir.formula -> bool
 val find_promiser : State.source -> Path.t
 
-val make_entry_frame :
-  State.frame ->
+val make_entry_state :
+  State.symbolic_state ->
   State.clauses ->
   arguments:(int * Logic.term) list ->
   substitution:Types.substitution ->
-  State.frame
+  State.symbolic_state
 
-val make_exit_frame :
-  State.frame ->
+val make_exit_state :
+  State.symbolic_state ->
   State.clauses ->
   entries:(int * Logic.term) list ->
   exits:(int * Logic.term) list ->
   result:Logic.term option ->
   substitution:Types.substitution ->
-  State.frame
+  State.symbolic_state

@@ -10,6 +10,13 @@ type 'value ran = 'value Lowering.ran =
   | Unfinished of Catalog.Codegen.stop
   | Stopped of Catalog.Codegen.stop
 
+type progress =
+  | Compiling of { compiled : int; total : int }
+  | Evaluating of { evaluations : int }
+  | Running of { tests : int }
+  | Started of { test : int }
+  | Ended of { test : int; record : Test_report.record }
+
 type t = {
   lookups : lowered_lookups;
   positions : Lowering.Positions.t;
@@ -20,6 +27,7 @@ type t = {
   programs : string;
   lowered : Lowering.lowered Item_table.t;
   attempted : unit Item_table.t;
+  report_progress : progress -> unit;
 }
 
 let make_positions (lookups : lowered_lookups) =
@@ -212,7 +220,7 @@ let make_batch_source backend ~lock ~make_worker_env index items : C_compiler.so
               fragments);
       }
 
-let rec build ?report_progress ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
+let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
   let linked = list_linked backend roots in
   let sorted_units =
     List.sort
@@ -240,8 +248,10 @@ let rec build ?report_progress ?(tests = false) ?dsym_bundle backend ~roots ~sta
       ]
   in
   match
-    C_compiler.build_executable ?report_progress ?dsym_bundle backend.c_compiler backend.profile
-      ~sources ~output
+    C_compiler.build_executable
+      ~report_progress:(fun compiled total ->
+        backend.report_progress (Compiling { compiled; total }))
+      ?dsym_bundle backend.c_compiler backend.profile ~sources ~output
   with
   | Ok () -> ()
   | Error message -> raise_cannot_build (C_compiler_failed message)
@@ -272,9 +282,8 @@ and list_linked backend roots =
           | Unbuildable unbuildable -> raise_unbuildable backend unbuildable)
         linked
 
-and build_test_program ?report_progress ?(cpu_time_limit_ms = 0) backend ~time_limit_ms ~roots
-    ~output =
-  build ?report_progress backend ~tests:true ~roots:(Lowering.test_runner :: roots)
+and build_test_program ?(cpu_time_limit_ms = 0) backend ~time_limit_ms ~roots ~output =
+  build backend ~tests:true ~roots:(Lowering.test_runner :: roots)
     ~startup:
       (Startup.render_tests_start ~time_limit_ms ~cpu_time_limit_ms
          ~runner:(Emit_c.make_symbol Lowering.test_runner)
@@ -331,6 +340,7 @@ and run_evaluators backend evaluators =
       build_test_program backend ~cpu_time_limit_ms
         ~time_limit_ms:(wall_clock_factor * cpu_time_limit_ms)
         ~roots:(Array.to_list runnable) ~output:program;
+      backend.report_progress (Evaluating { evaluations = Array.length runnable });
       run_test_program program ~count:(Array.length runnable) (fun number record ->
           record_run backend runnable.(number) (make_run record))
     end
@@ -374,13 +384,6 @@ let make_cached_record (pass : Lowering.test_pass) =
     cached = true;
   }
 
-type progress =
-  | Lowering
-  | Compiling of { compiled : int; total : int }
-  | Running of { tests : int }
-  | Started of { test : int }
-  | Ended of { test : int; record : Test_report.record }
-
 let make_incomplete_record backend failure =
   {
     Test_report.outcome = Incomplete;
@@ -408,11 +411,11 @@ let find_unfinished backend evaluators =
       | Some (Ran _ | Stopped _) | None -> None)
     evaluators
 
-let run_tests ?(rerun = false) ?(report_progress = ignore) backend ~time_limit_ms tests =
+let run_tests ?(rerun = false) backend ~time_limit_ms tests =
   capture_failure @@ fun () ->
+  let report_progress = backend.report_progress in
   let compiler_fingerprint = C_compiler.make_fingerprint backend.c_compiler backend.profile in
   let roots = List.map Lowering.make_root tests in
-  report_progress Lowering;
   let find_pass root =
     match backend.lookups.find_test_pass root with
     | Some pass when pass.compiler_fingerprint = compiler_fingerprint -> Some pass
@@ -469,8 +472,7 @@ let run_tests ?(rerun = false) ?(report_progress = ignore) backend ~time_limit_m
     let program = make_program_path backend in
     build_test_program backend ~time_limit_ms
       ~roots:(Array.to_list (Array.map (fun (_, root, _, _) -> root) runnable))
-      ~output:program
-      ~report_progress:(fun compiled total -> report_progress (Compiling { compiled; total }));
+      ~output:program;
     report_progress (Running { tests = Array.length runnable });
     let read_test_index number =
       let index, _, _, _ = runnable.(number) in
@@ -613,7 +615,8 @@ let evaluate backend evaluated =
     evaluated lowered
 
 let create ?(show_file = Path.show_file) ?(evaluation_cpu_time_limit_ms = 10_000)
-    ?(programs = Filename.get_temp_dir_name ()) lookups c_compiler profile =
+    ?(programs = Filename.get_temp_dir_name ()) ?(report_progress = ignore) lookups c_compiler
+    profile =
   {
     lookups;
     positions = make_positions lookups;
@@ -624,6 +627,7 @@ let create ?(show_file = Path.show_file) ?(evaluation_cpu_time_limit_ms = 10_000
     programs;
     lowered = Item_table.create 64;
     attempted = Item_table.create 8;
+    report_progress;
   }
 
 module For_testing = struct

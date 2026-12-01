@@ -20,7 +20,7 @@ let rec walk_type_expression visit (type_ : Syntax.type_expression) =
   | Associated (base, key) ->
       visit.name base;
       visit.name key
-  | Function_type { inputs; output; clauses } ->
+  | Function_type { inputs; output; clauses; _ } ->
       List.iter
         (fun (input : Syntax.function_input) ->
           Option.iter visit.name input.name;
@@ -159,7 +159,7 @@ let walk_expression_children visit (value : Syntax.expression) =
           visit.expression key;
           visit.expression value)
         entries
-  | Lambda { parameters; body } ->
+  | Lambda { parameters; modified_captures; body } ->
       List.iter
         (fun (parameter : Syntax.lambda_parameter) ->
           visit.pattern parameter.pattern;
@@ -168,6 +168,7 @@ let walk_expression_children visit (value : Syntax.expression) =
               walk_type_expression visit annotation.type_)
             parameter.annotation)
         parameters;
+      List.iter visit.expression modified_captures;
       walk_block visit body
   | If { condition; then_; else_ } -> (
       visit.expression condition;

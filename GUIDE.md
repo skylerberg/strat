@@ -1444,7 +1444,8 @@ test "traits and conditional impl" {
 |---|---|---|
 | `Equal` | `==`, `!=` | `derives` or manual |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | `derives` (requires `Equal`) or manual |
-| `Hash` | `Map` key / `Set` element: `hash`, and `tiebreak`, a total order that agrees with `==` | `derives` (requires `Equal`) or manual |
+| `Encode` | `encoding`, the words that `hash` writes, where no unequal value's words start with another's | `derives Hash` writes it, or manual |
+| `Hash` | `Map` key / `Set` element: `hash`, which writes the words of `encoding`, and `tiebreak`, a total order that agrees with `==` | `derives` (requires `Equal`; writes `Encode` too) or manual |
 | `Default` | `Type.default()` | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
@@ -1558,8 +1559,11 @@ sum type via `match`.
   annotate parameters (`let halve = fn(x: Int64) { x / 2 }`). Return types are
   inferred from the body.
 - Lambdas capture variables from their enclosing scope **read-only**
-  (`error[types.not_assignable]` on mutating a capture); a lambda parameter may
-  be `mut` when the expected function type allows it.
+  (`error[types.not_assignable]` on mutating a capture) unless the lambda
+  lists them in `modifies`: `fn(item) modifies total { total += item }`. Such
+  a lambda is passed only to a parameter whose type says `modifies captures`,
+  which the callee calls sequentially. A lambda parameter may be `mut`
+  when the expected function type allows it.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.
@@ -1573,6 +1577,7 @@ sum type via `match`.
 | `(fn(String) uses Console)` | Function using `Console` |
 | `(fn(String) uses RunForever)` | Potentially diverging function |
 | `(fn(Item) uses generic Granted)` | Callback with polymorphic capabilities |
+| `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
 
@@ -2204,7 +2209,12 @@ From tightest to loosest binding:
 - Every command accepts `-C DIRECTORY` and `--json`. Exit codes: `0` (ok), `1`
   (code error), `2` (invocation/tool error). `NO_COLOR` disables ANSI colors.
 - `--no-server` (`TRUSS_NO_SERVER=1`) bypasses the background server.
-  `TRUSS_CC` and `TRUSS_Z3` override the C compiler and Z3 paths. Release
+  `TRUSS_CC` and `TRUSS_Z3` override the C compiler and Z3 paths.
+  `TRUSS_CFLAGS` adds arguments to every compile and link of C. It splits
+  into arguments as a POSIX shell splits words, without expansion: blanks
+  separate arguments, single quotes keep every character, double quotes keep
+  every character but read `\"` and `\\` as `"` and `\`, and a backslash
+  outside quotes keeps the next character. Release
   builds include debug line tables and frame pointers; x86-64 CPU level is set
   under `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
 - Useful `truss show` queries: `truss show List`, `truss show String.split`,
@@ -2255,7 +2265,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `text` | `String`, `Parse`, `FromTemplate`, `Template` |
 | `time` | `Instant`, `Duration`, dates, time zones, layouts, `FixedClock`, `ManualClock` |
 | `tls` | TLS client/server |
-| `toml` | TOML parse/encode/decode |
+| `toml` | TOML parse/encode/decode, each key's line and column (`parse_document`) |
 | `trace` | Distributed tracing context |
 | `unicode` | Categories, the identifier properties `XID_Start` and `XID_Continue`, `Bidi_Control`, normalization, case folding, display width |
 | `url` | URL parsing/building, `Url` template |

@@ -1,31 +1,41 @@
 type place_value = One of Logic.term | Run of Logic.term * Logic.term
 
-val note_place : State.frame -> node:Mir.node -> origin:Source.origin -> place_value -> unit
+val note_place :
+  State.symbolic_state -> node:Mir.node -> origin:Source.origin -> place_value -> unit
 
 val read_specification :
-  ?holds_when:Types.condition -> State.frame -> Mir.formula -> State.frame * Logic.term
+  ?holds_when:Types.condition ->
+  State.symbolic_state ->
+  Mir.formula ->
+  State.symbolic_state * Logic.term
 
-val check_defined : State.frame -> holds_when:Types.condition -> Mir.formula -> unit
-val make_type_frame : State.frame -> State.source -> Types.ty -> Logic.term -> State.frame
+val check_defined : State.symbolic_state -> holds_when:Types.condition -> Mir.formula -> unit
+
+val make_type_state :
+  State.symbolic_state -> State.source -> Types.ty -> Logic.term -> State.symbolic_state
+
 val find_type_clauses : State.environment -> Types.ty -> (State.source * Mir.type_clauses) option
 val list_invariants : Mir.loop_clause list -> Mir.formula list
 val has_invariants : State.environment -> Types.ty -> bool
 val find_invariants : State.environment -> Types.ty -> (State.source * Mir.formula list) option
 
 val make_validity :
-  State.frame ->
+  State.symbolic_state ->
   assuming:bool ->
   ?deep:bool ->
   ?includes_ranges:bool ->
+  ?includes_part_predicates:bool ->
   Types.ty ->
   Logic.term ->
   Logic.term
 
-val assume_valid : State.frame -> Types.ty -> Logic.term -> unit
-val assume_parts_valid : State.frame -> Types.ty -> Logic.term -> unit
+val assume_valid :
+  ?includes_part_predicates:bool -> State.symbolic_state -> Types.ty -> Logic.term -> unit
+
+val assume_parts_valid : State.symbolic_state -> Types.ty -> Logic.term -> unit
 
 val check_valid :
-  State.frame ->
+  State.symbolic_state ->
   Obligation.location ->
   Types.ty ->
   Logic.term ->

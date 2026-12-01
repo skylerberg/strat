@@ -31,6 +31,7 @@ and function_type = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
+  may_modify_captures : bool;
 }
 
 and result = Returns of ty | Lends of Language.Mode.t * ty
@@ -86,6 +87,8 @@ val find_builtin : ty -> Language.Builtin_type.t option
 val is_well_known : Well_known.t -> ty -> bool
 val find_viewed : ty -> ty option
 val strip_view : ty -> ty
+val may_modify_captures : ty -> bool
+val holds_modifying_function : ty -> bool
 val is_view : ty -> bool
 val make_view : ty -> ty
 val is_viewable : ty -> bool
@@ -211,6 +214,7 @@ type parameter_info = { name : string; mode : Language.Mode.t; type_ : ty; has_d
 
 val list_capture_free_parameters : parameter_info list -> string list
 val mentions_specification_only_type : parameter_info list -> result -> bool
+val never_allocates : function_type -> bool
 
 type signature = {
   generics : generic list;

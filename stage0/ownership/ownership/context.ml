@@ -56,6 +56,11 @@ let holds_array context type_ = Lazy.force (decide context type_).holds_array
 let is_plain context type_ = Lazy.force (decide context type_).plain
 let is_view context type_ = Lazy.force (decide context type_).view
 let holds_function context type_ = Lazy.force (decide context type_).holds_function
+
+let holds_function_accepting context stored type_ =
+  holds_function context type_
+  && Interface.Impls.holds_function_accepting context.lookups.interface stored type_
+
 let lends_nothing context type_ = is_plain context type_ && not (holds_array context type_)
 
 let find_callee_signature context (callee : Mir.callee) : Types.signature option =

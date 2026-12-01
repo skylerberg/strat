@@ -35,7 +35,6 @@ type part =
   | Abort_sites of Path.t
   | Type_check of Names.key
   | Proof of Names.key
-  | Verdicts of Names.key
   | Lowered of Lowered.Item.t
   | Test_key of Lowered.Item.t
   | Unit of Profile.t * Lowered.Item.t
@@ -46,6 +45,7 @@ type name =
   | Text of Names.key
   | Place of Names.key
   | Impls_of_type of Path.package * Path.t
+  | Impls_of_trait_for_type of { package : Path.package; trait : Path.t; type_ : Path.t }
   | Dependencies of Path.package
 
 type read = Stored of part | Name of name
@@ -76,7 +76,6 @@ let locate (part : part) : Database.For_testing.computed =
   | Abort_sites path -> of_path Find_aborts path
   | Type_check key -> of_key Check_type key
   | Proof key -> of_key Prove key
-  | Verdicts key -> of_key Decide key
   | Lowered item -> of_item Lower item
   | Test_key item -> of_item Key_tests item
   | Unit (profile, item) -> of_item (Render profile) item
@@ -89,6 +88,12 @@ let list_targets : read -> (Database.Kind.target * int * string) list = function
   | Name (Impls_of_type (package, type_)) ->
       [
         (Lookup Impls_of_type, Database.For_testing.identify_path type_, Path.show_package package);
+      ]
+  | Name (Impls_of_trait_for_type { package; trait; type_ }) ->
+      [
+        ( Lookup Impls_of_trait_for_type,
+          Database.For_testing.identify_trait_for_type ~trait ~type_,
+          Path.show_package package );
       ]
   | Name (Dependencies package) ->
       [ (Lookup Dependencies, Database.For_testing.identify_package package, "") ]
@@ -112,7 +117,7 @@ let list_targets : read -> (Database.Kind.target * int * string) list = function
       | Lowered _ -> of_facts [ Lowered ]
       | Test_key _ -> of_facts [ Test_key ]
       | Unit (profile, _) -> of_facts [ Unit profile ]
-      | Parsed _ | Declared _ | Import_check _ | Type_check _ | Verdicts _ -> [])
+      | Parsed _ | Declared _ | Import_check _ | Type_check _ -> [])
 
 let show_computed ({ stage; id } : Database.For_testing.computed) =
   Printf.sprintf "%s of %d" (Database.Kind.show_stage stage) id
@@ -178,7 +183,7 @@ let show_differences differences =
 let build ?(roots = []) files =
   let database = Support.make_database (Support.setup files) in
   List.iter (fun name -> Database.For_testing.add_root database (make_code_item name)) roots;
-  Database.For_testing.propagate database;
+  Database.For_testing.propagate database Support.solver;
   database
 
 let list_changes ~before ~after =
@@ -197,7 +202,7 @@ let propagate ?roots hot ~before ~after =
   let (), observed =
     Database.For_testing.observe (fun () ->
         Database.update hot (list_changes ~before ~after);
-        Database.For_testing.propagate hot)
+        Database.For_testing.propagate hot Support.solver)
   in
   (match Database.For_testing.list_differences hot (build ?roots after) with
   | [] -> ()
@@ -229,7 +234,7 @@ let list_rendered_after_edit ~roots ~before ~after profile =
   let (), observed =
     Database.For_testing.observe (fun () ->
         Database.update hot (list_changes ~before ~after);
-        Database.For_testing.propagate hot;
+        Database.For_testing.propagate hot Support.solver;
         render_units hot roots)
   in
   let cold = build ~roots after in
@@ -278,7 +283,7 @@ let standard = lazy (Workspace.For_testing.load_standard_package_database ())
 
 let settle loaded packages =
   let database = Database.create ~loaded:(Lazy.force standard :: loaded) packages in
-  Database.For_testing.propagate database;
+  Database.For_testing.propagate database Support.solver;
   database
 
 let lay_out_again ?(loaded = ([], [])) ~before ~after () =
@@ -286,7 +291,7 @@ let lay_out_again ?(loaded = ([], [])) ~before ~after () =
   let (), observed =
     Database.For_testing.observe (fun () ->
         Database.relayout hot ~loaded:(Lazy.force standard :: snd loaded) after;
-        Database.For_testing.propagate hot)
+        Database.For_testing.propagate hot Support.solver)
   in
   (match Database.For_testing.list_differences hot (settle (snd loaded) after) with
   | [] -> ()
@@ -308,7 +313,7 @@ let make_database_path () =
 let open_saved ?(compiler = compiler) ?(roots = []) path packages =
   let database = Database.open_file path ~compiler ~loaded:[ Lazy.force standard ] packages in
   List.iter (fun name -> Database.For_testing.add_root database (make_code_item name)) roots;
-  Database.For_testing.propagate database;
+  Database.For_testing.propagate database Support.solver;
   database
 
 let build_saved ?roots path files = open_saved ?roots path (Support.setup files)
@@ -472,14 +477,14 @@ let raised_of_shelf = make_shelf_method "raised"
 let propagate_with_lib ~before ~after =
   let settle files =
     let database = Support.make_database (Support.setup ~dependencies:[ ("app", "lib") ] files) in
-    Database.For_testing.propagate database;
+    Database.For_testing.propagate database Support.solver;
     database
   in
   let hot = settle before in
   let (), observed =
     Database.For_testing.observe (fun () ->
         Database.update hot (list_changes ~before ~after);
-        Database.For_testing.propagate hot)
+        Database.For_testing.propagate hot Support.solver)
   in
   (match Database.For_testing.list_differences hot (settle after) with
   | [] -> ()
@@ -647,6 +652,37 @@ let () =
             Harness.fail "answered %s" (String.concat "; " (List.map (String.concat ", ") answers))))
 
 let () =
+  Harness.test "a drain reports each stage from zero units to its total, and nothing at its end"
+    (fun () ->
+      let reports = ref [] in
+      Database.with_progress
+        (fun progress -> reports := progress :: !reports)
+        (fun () -> ignore (settle [] (Support.setup [ ("app.main", callee_and_caller) ])));
+      let reports = List.rev !reports in
+      let show = function
+        | Some ({ stage; completed; total } : Database.progress) ->
+            Printf.sprintf "%s %d/%d" (Database.Kind.show_activity stage) completed total
+        | None -> "nothing"
+      in
+      let shown = String.concat "; " (List.map show reports) in
+      (match List.rev reports with
+      | None :: _ -> ()
+      | _ -> Harness.fail "did not end with nothing: %s" shown);
+      List.iter
+        (function
+          | Some ({ completed; total; _ } : Database.progress) when completed > total ->
+              Harness.fail "reported more units than the total: %s" shown
+          | Some _ | None -> ())
+        reports;
+      List.iter
+        (fun completed ->
+          if
+            not
+              (List.mem
+                 (Some ({ stage = Check_body; completed; total = 2 } : Database.progress))
+                 reports)
+          then Harness.fail "did not report %d of the 2 checked bodies: %s" completed shown)
+        [ 0; 2 ]);
   Harness.test "a caller's checked body reads the callee's interface and not its body" (fun () ->
       expect_reads
         (check_text
@@ -723,7 +759,7 @@ let () =
           ]);
   Harness.test "a caller's checked body and proof read no place or text of the callee" (fun () ->
       let database = check_text callee_and_caller in
-      ignore (Database.prove database (In_files [ Support.parse_file "app.main" ]));
+      ignore (Database.prove database (In_files [ Support.parse_file "app.main" ]) Support.solver);
       List.iter
         (fun part ->
           expect_reads database part ~includes:[]
@@ -772,7 +808,7 @@ let () =
         Database.For_testing.observe (fun () ->
             Database.update database
               (list_changes ~before:[ ("app.main", before) ] ~after:[ ("app.main", after) ]);
-            Database.For_testing.propagate database)
+            Database.For_testing.propagate database Support.solver)
       in
       expect_recomputed observed.recomputed
         ~exactly:
@@ -914,14 +950,40 @@ let () =
       in
       if not (List.mem (locate (Type_facts (make_main_path "Outer"))) recomputed) then
         Harness.fail "recomputed only %s" (show_parts recomputed));
-  Harness.test "a body that compares a type reads the impls of the type" (fun () ->
+  Harness.test "a body that compares a type reads the impls of the trait for the type" (fun () ->
       expect_reads
         (check_text
            "type Box(value: Int64) derives Equal\n\
             fn same(left: Box, right: Box) -> Bool { left == right }\n")
         (Checked_body (make_main_key "same"))
-        ~includes:[ Name (Impls_of_type (app, make_main_path "Box")) ]
-        ~excludes:[]);
+        ~includes:
+          [
+            Name
+              (Impls_of_trait_for_type
+                 { package = app; trait = Well_known.make_path Equal; type_ = make_main_path "Box" });
+          ]
+        ~excludes:[ Name (Impls_of_type (app, make_main_path "Box")) ]);
+  Harness.test "an impl of another trait for a type leaves the bodies that compare the type"
+    (fun () ->
+      let boxes_compared =
+        "trait Marker {}\n\n\
+         type Box(value: Int64) derives Equal\n\n\
+         fn same(left: Box, right: Box) -> Bool { left == right }\n\n"
+      in
+      expect_untouched
+        (list_propagated
+           ~before:[ ("app.main", boxes_compared) ]
+           ~after:[ ("app.main", boxes_compared ^ "impl Marker for Box {}\n") ])
+        ~is_excluded:(fun computed -> computed = locate (Checked_body (make_main_key "same"))));
+  Harness.test "a checked body reads its contract and not the interfaces that its contract calls"
+    (fun () ->
+      expect_reads
+        (check_text
+           "public fn positive(x: Int64) -> Bool { x > 0 }\n\
+            public fn f(x: Int64) -> Int64 requires positive(x) { x }\n")
+        (Checked_body (make_main_key "f"))
+        ~includes:[ Stored (Contract (make_main_key "f")) ]
+        ~excludes:[ Stored (Interface (make_main_key "positive")) ]);
   Harness.test
     "a call that closes a cycle recomputes the proofs of the cycle's members and no other"
     (fun () ->
@@ -1383,7 +1445,7 @@ let () =
       let hot = build ~roots:[ "caller" ] callee_caller_and_other in
       Database.For_testing.add_root hot
         (make_code_item_of (Support.make_top_path "app.other" "other"));
-      Database.For_testing.propagate hot;
+      Database.For_testing.propagate hot Support.solver;
       let list_release () =
         ignore
           (list_linked hot Release
@@ -1396,7 +1458,7 @@ let () =
       let (), observed =
         Database.For_testing.observe (fun () ->
             Database.update hot (list_changes ~before:callee_caller_and_other ~after:edited_callee);
-            Database.For_testing.propagate hot;
+            Database.For_testing.propagate hot Support.solver;
             list_release ())
       in
       let rendered =
@@ -1486,6 +1548,18 @@ let () =
         ]
       in
       ignore (list_propagated ~before:(make_program "rest") ~after:(make_program "chain")));
+  Harness.test "removing a computed constant collects the item of its evaluation" (fun () ->
+      let make_program constant =
+        [
+          ( "app.main",
+            "fn double(value: UInt64) -> UInt64 {\n  value.saturating_add(value)\n}\n" ^ constant );
+        ]
+      in
+      let before = make_program "\nlet four: UInt64 = double(2)\n" in
+      let observed = propagate (build before) ~before ~after:(make_program "") in
+      let evaluated = Lowered.Item.make_constant (make_main_path "four") in
+      if not (List.mem (Database.For_testing.identify_item evaluated) observed.collected) then
+        Harness.fail "%s is not collected" (Lowered.Item.to_string evaluated));
   Harness.test "removing a test collects the items that only it reached" (fun () ->
       let make_program tests =
         [
@@ -1647,7 +1721,7 @@ let () =
           Support.make_database
             (Support.setup ~dependencies:[ ("app", "lib"); ("far", "lib") ] files)
         in
-        Database.For_testing.propagate database;
+        Database.For_testing.propagate database Support.solver;
         database
       in
       let before = make_packages ~shared:"1" ~far:"0"
@@ -1661,7 +1735,7 @@ let () =
       let helper package = make_code_item_of (Support.make_top_path (package ^ ".main") "helper") in
       expect_included observed.recomputed ~parts:[ Test_key (helper "app") ];
       expect_untouched observed.recomputed ~is_excluded:(( = ) (locate (Test_key (helper "far"))));
-      Database.For_testing.propagate hot;
+      Database.For_testing.propagate hot Support.solver;
       match Database.For_testing.list_differences hot (build_packages after) with
       | [] -> ()
       | differences ->
@@ -1806,7 +1880,8 @@ let () =
       let hot = build_saved path before in
       Database.update hot (list_changes ~before ~after);
       let (), propagated =
-        Database.For_testing.observe (fun () -> Database.For_testing.propagate (Database.copy hot))
+        Database.For_testing.observe (fun () ->
+            Database.For_testing.propagate (Database.copy hot) Support.solver)
       in
       Database.close hot;
       expect_same_units (observe_reopen path after).recomputed ~as_:propagated.recomputed);
@@ -1826,7 +1901,7 @@ let () =
       let path = make_database_path () in
       let hot = open_saved path with_lib in
       Database.relayout hot ~loaded:[ Lazy.force standard ] (Support.setup alone);
-      Database.For_testing.propagate hot;
+      Database.For_testing.propagate hot Support.solver;
       Database.close hot;
       expect_recomputed (observe_reopen path alone).recomputed ~exactly:[]);
   Harness.test
@@ -1873,11 +1948,11 @@ let settle_on_disk root =
     Database.For_testing.observe (fun () ->
         let snapshot = open_workspace root in
         let database = Workspace.open_database snapshot in
-        Database.For_testing.propagate database;
+        Database.For_testing.propagate database Support.solver;
         (snapshot, database))
   in
   let cold = Workspace.For_testing.build_cold_database snapshot in
-  Database.For_testing.propagate cold;
+  Database.For_testing.propagate cold Support.solver;
   (match Database.For_testing.list_differences database cold with
   | [] -> ()
   | differences ->
@@ -1914,7 +1989,7 @@ let () =
 
 let expect_cold_snapshot database snapshot =
   let cold = Workspace.For_testing.build_cold_database snapshot in
-  Database.For_testing.propagate cold;
+  Database.For_testing.propagate cold Support.solver;
   match Database.For_testing.list_differences database cold with
   | [] -> ()
   | differences ->
@@ -1926,19 +2001,19 @@ let () =
         let root = project [ ("main/main", callee_and_caller) ] in
         let snapshot = open_workspace root in
         let worktree = Workspace.open_database snapshot in
-        Database.For_testing.propagate worktree;
+        Database.For_testing.propagate worktree Support.solver;
         let overlay = Workspace.make_overlay snapshot changes in
         let database, observed =
           Database.For_testing.observe (fun () ->
               let database = Workspace.open_database overlay in
-              Database.For_testing.propagate database;
+              Database.For_testing.propagate database Support.solver;
               database)
         in
         if database != worktree then Harness.fail "the overlay has a database of its own";
         check_overlay observed.Database.For_testing.recomputed;
         expect_cold_snapshot database overlay;
         let saved = Workspace.open_database snapshot in
-        Database.For_testing.propagate saved;
+        Database.For_testing.propagate saved Support.solver;
         expect_cold_snapshot saved snapshot;
         Workspace.flush ())
   in
@@ -1963,7 +2038,8 @@ let () =
                   (Database.prove
                      (Workspace.open_database
                         (Workspace.make_overlay snapshot [ ("main/main.truss", Some text) ]))
-                     (In_files [ Support.parse_file "app.main" ])))))
+                     (In_files [ Support.parse_file "app.main" ])
+                     Support.solver))))
           .recomputed
       in
       expect_included (prove edited_body) ~parts:[ Proof (make_main_key "caller") ];
@@ -1977,7 +2053,7 @@ let () =
       Workspace.flush ();
       let snapshot = open_workspace root in
       let overlay = Workspace.make_overlay snapshot [ ("main/main.truss", Some edited_body) ] in
-      Database.For_testing.propagate (Workspace.open_database overlay);
+      Database.For_testing.propagate (Workspace.open_database overlay) Support.solver;
       Workspace.flush ();
       expect_recomputed (settle_on_disk root) ~exactly:[];
       Workspace.flush ());
@@ -1988,7 +2064,7 @@ let () =
       let overlay =
         Workspace.make_overlay snapshot [ ("main/main.truss", Some callee_and_caller) ]
       in
-      Database.For_testing.propagate (Workspace.open_database overlay);
+      Database.For_testing.propagate (Workspace.open_database overlay) Support.solver;
       Workspace.flush ();
       expect_recomputed (settle_on_disk root) ~exactly:[];
       Workspace.flush ())
@@ -2006,17 +2082,19 @@ let count_propagation hot ~before ~after =
   snd
     (Database.count (fun () ->
          Database.update hot (list_changes ~before ~after);
-         Database.For_testing.propagate hot))
+         Database.For_testing.propagate hot Support.solver))
 
 let count_cold_build files =
   snd
     (Database.count (fun () ->
-         Database.For_testing.propagate (Support.make_database (Support.setup files))))
+         Database.For_testing.propagate (Support.make_database (Support.setup files)) Support.solver))
 
 let () =
   Harness.test "a propagation with no stale part counts no work" (fun () ->
       let database = build [ ("app.main", callee_and_caller) ] in
-      match snd (Database.count (fun () -> Database.For_testing.propagate database)) with
+      match
+        snd (Database.count (fun () -> Database.For_testing.propagate database Support.solver))
+      with
       | [] -> ()
       | counts -> Harness.fail "counted %s" (String.concat "; " (List.map show_counts counts)));
   Harness.test
@@ -2071,7 +2149,7 @@ let () =
         Database.count (fun () ->
             let trial = Database.copy hot in
             Database.update trial (list_changes ~before ~after);
-            Database.For_testing.propagate trial)
+            Database.For_testing.propagate trial Support.solver)
       in
       let checked_bodies = extract_counts counts "checked body" in
       if checked_bodies.computed <> 1 then Harness.fail "counted %s" (show_counts checked_bodies))
@@ -2196,7 +2274,7 @@ let () =
       | () -> Harness.fail "the exception did not escape the update"
       | exception Exit -> ());
       Database.update database [];
-      Database.For_testing.propagate database;
+      Database.For_testing.propagate database Support.solver;
       match Database.For_testing.list_differences database (build after) with
       | [] -> ()
       | differences ->
@@ -2291,7 +2369,7 @@ let () =
         for_forty);
   expect_the_same_work_at_two_sizes "an edit to one body" (fun database ->
       Database.update database [ (first_part, Some (snd (make_part 0 "1 + 1"))) ];
-      Database.For_testing.propagate database);
+      Database.For_testing.propagate database Support.solver);
   let make_helped_part index body =
     ( Printf.sprintf "app.part%d" index,
       Printf.sprintf
@@ -2387,7 +2465,7 @@ let () =
             (Support.setup (List.init modules (fun index -> make_part index "1")))
         in
         List.iter (Database.For_testing.add_root database) roots;
-        Database.For_testing.propagate database;
+        Database.For_testing.propagate database Support.solver;
         let list_linked () =
           match Database.find_lowered_lookups database [ app ] with
           | Ok lookups -> lookups.list_linked Development roots
@@ -2396,7 +2474,7 @@ let () =
         if List.length (list_linked ()) <> 2 * modules then
           Harness.fail "the program of %d modules does not link two items of each" modules;
         Database.update database [ (first_part, Some (snd (make_part 0 "1 + 1"))) ];
-        Database.For_testing.propagate database;
+        Database.For_testing.propagate database Support.solver;
         let (_, observed), statements =
           Database.count_statements (fun () -> Database.For_testing.observe list_linked)
         in
@@ -2454,7 +2532,7 @@ let () =
   expect_the_same_work_at_two_sizes "proving and deciding one file again without a change"
     ~prepare:(fun database -> ignore (Support.list_proof_states database first_part))
     (fun database -> ignore (Support.list_proof_states database first_part));
-  let decide_package database = Support.decide database (In_packages [ app ]) in
+  let decide_package database = ignore (Support.prove_scope database (In_packages [ app ])) in
   expect_the_same_work_at_two_sizes "deciding a package again, after every proof is decided,"
     ~prepare:decide_package decide_package;
   Harness.test "listing a file's diagnostics reads no part" (fun () ->
@@ -2659,7 +2737,7 @@ let () =
         let database =
           Support.make_database (Support.setup ~dependencies:[ ("app", "lib") ] files)
         in
-        Database.For_testing.propagate database;
+        Database.For_testing.propagate database Support.solver;
         database
       in
       let lib = List.nth tool_user 1 in
@@ -2669,7 +2747,7 @@ let () =
         (List.fold_left
            (fun before (after, is_reported) ->
              Database.update hot (list_changes ~before ~after);
-             Database.For_testing.propagate hot;
+             Database.For_testing.propagate hot Support.solver;
              (match Database.For_testing.list_differences hot (settle after) with
              | [] -> ()
              | differences ->
@@ -2725,7 +2803,7 @@ let () =
         { module_ = main.module_; path = Support.make_top_path "app.main" "one"; ordinal = 0 };
       List.iter
         (fun (scope : Database.proof_scope) ->
-          match Database.prove database scope with
+          match Database.prove database scope Support.solver with
           | _ -> Harness.fail "no bug is raised"
           | exception Compiler_bug.Bug bug when String.includes ~affix:"is blocked" bug.message ->
               ()
@@ -2735,7 +2813,9 @@ let () =
       let packages =
         Support.setup [ ("app.main", Fixtures.Capabilities.package_of_every_kind_of_definition) ]
       in
-      let proofs = Database.prove (Support.make_database packages) (In_packages [ app ]) in
+      let proofs =
+        Database.prove (Support.make_database packages) (In_packages [ app ]) Support.solver
+      in
       let declarations = Support.list_declarations packages (Support.parse_module "app.main") in
       List.iter
         (fun (declaration : Names.declaration) ->
@@ -2987,7 +3067,7 @@ let () =
     in
     ( states,
       List.filter
-        (fun (computed : Database.For_testing.computed) -> computed.stage = Decide)
+        (fun (computed : Database.For_testing.computed) -> computed.stage = Prove)
         observed.recomputed )
   in
   let list_overflows states =
@@ -3024,7 +3104,7 @@ let () =
         ];
       expect_same_units
         (snd (observe_deciding database))
-        ~as_:[ locate (Verdicts (make_main_key "unbounded")) ]);
+        ~as_:[ locate (Proof (make_main_key "unbounded")) ]);
   Harness.test "a database decided again after an edit equals one decided from nothing" (fun () ->
       let edited =
         "\n" ^ bounded_and_unbounded ^ "\nfn added(count: UInt8) -> UInt8 { count + 3 }\n"
@@ -3310,9 +3390,7 @@ let () =
           let solver =
             match Solver.find () with Ok solver -> solver | Error message -> failwith message
           in
-          Database.decide
-            (Database.prove working (In_packages [ library.name ]))
-            (Lazy.from_val solver);
+          ignore (Database.prove working (In_packages [ library.name ]) (Lazy.from_val solver));
           Database.commit working;
           Database.export_package working ~into:exported_path);
       Database.build_package ~loaded:[ standard ] library ~into:cold_path;

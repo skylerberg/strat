@@ -7,15 +7,6 @@ type 'value ran = 'value Lowering.ran =
   | Unfinished of Catalog.Codegen.stop
   | Stopped of Catalog.Codegen.stop
 
-val create :
-  ?show_file:(Path.file -> string) ->
-  ?evaluation_cpu_time_limit_ms:int ->
-  ?programs:string ->
-  lowered_lookups ->
-  C_compiler.t ->
-  profile ->
-  t
-
 module Test_report : sig
   type outcome = Test_report.outcome =
     | Passed
@@ -43,15 +34,24 @@ module Test_report : sig
 end
 
 type progress =
-  | Lowering
   | Compiling of { compiled : int; total : int }
+  | Evaluating of { evaluations : int }
   | Running of { tests : int }
   | Started of { test : int }
   | Ended of { test : int; record : Test_report.record }
 
+val create :
+  ?show_file:(Path.file -> string) ->
+  ?evaluation_cpu_time_limit_ms:int ->
+  ?programs:string ->
+  ?report_progress:(progress -> unit) ->
+  lowered_lookups ->
+  C_compiler.t ->
+  profile ->
+  t
+
 val run_tests :
   ?rerun:bool ->
-  ?report_progress:(progress -> unit) ->
   t ->
   time_limit_ms:int ->
   Path.t list ->

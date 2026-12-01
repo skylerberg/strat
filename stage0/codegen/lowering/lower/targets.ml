@@ -132,13 +132,8 @@ let lookup_evidence (state : Lowering.state) capability =
         when Path.equal (Definitions.read_impl_interface state.context impl).implements.trait
                capability ->
           let interface = Definitions.read_impl_interface state.context impl in
-          let self_ty =
-            Monomorphic.ground state.context.monomorphic state.frame.code.substitution
-              interface.for_type
-          in
           let implementation =
             match state.frame.self_place with
-            | _ when Memory_layout.has_zero_size state.context.env self_ty -> Lowered.Constant Null
             | Some self -> Lowered.Address { place = self; writable = true }
             | None -> raise_missing ()
           in
@@ -182,8 +177,10 @@ let pass_capabilities (state : Lowering.state) ~site capabilities =
            });
       Lowered.Address { place = Lowered.make_local_place table; writable = false }
 
+type capture = { place : Lowered.place; type_ : Ground.ty; is_writable : bool }
+
 let lower_nested_function (state : Lowering.state) ~(function_type : Ground.function_type)
-    ~(output : Types.result option) ~(captures : (Lowered.place * Ground.ty) list)
+    ~(output : Types.result option) ~(captures : capture list)
     ~(body :
        Lowering.state ->
        captures:Lowered.place list ->
@@ -192,13 +189,12 @@ let lower_nested_function (state : Lowering.state) ~(function_type : Ground.func
   let index = !(state.nested) in
   incr state.nested;
   let captured =
-    List.mapi
-      (fun position (place, ty) -> (Printf.sprintf "capture%d" position, place, ty))
-      captures
+    List.mapi (fun position capture -> (Printf.sprintf "capture%d" position, capture)) captures
   in
   let environment =
     List.map
-      (fun (name, _, ty) -> (name, Lowered.Pointer { target = Value ty; writable = false }))
+      (fun (name, { type_; is_writable; _ }) ->
+        (name, Lowered.Pointer { target = Value type_; writable = is_writable }))
       captured
   in
   Emit_c.Ir_builder.build_nested state.builder ~index ~environment (fun builder ->
@@ -207,11 +203,11 @@ let lower_nested_function (state : Lowering.state) ~(function_type : Ground.func
           (Emit_c.Ir_builder.allocate_local state.builder (Environment index))
       in
       List.iter
-        (fun (name, place, _) ->
+        (fun (name, { place; is_writable; _ }) ->
           Emit_c.Ir_builder.emit state.builder
             (Assign
                ( Lowered.project environment_local (Field name),
-                 Use (Address { place; writable = false }) )))
+                 Use (Address { place; writable = is_writable }) )))
         captured;
       Emit_c.Ir_builder.emit state.builder
         (Assign
@@ -259,7 +255,7 @@ let lower_nested_function (state : Lowering.state) ~(function_type : Ground.func
       body inner
         ~captures:
           (List.map
-             (fun (name, _, _) ->
+             (fun (name, _) ->
                {
                  Lowered.root = Local environment_pointer;
                  projections = [ Deref; Field name; Deref ];

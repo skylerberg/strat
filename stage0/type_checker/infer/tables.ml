@@ -111,7 +111,7 @@ type elaboration =
   | Specification_call of specification_call
   | Converted_literal of { elements : literal_elements; call : call }
   | Record_update of { paths : (Syntax.id * string list) list }
-  | Lambda of { captures : (Syntax.id * Core.local) list }
+  | Lambda of { captures : (Syntax.id * Core.local) list; modified : Syntax.id list }
   | Loop of loop
   | Discarded
 
@@ -379,4 +379,15 @@ let publish (tables : t) : published =
       Array.map
         (function Some (Call { callee = Function { path; _ }; _ }) -> Some path | _ -> None)
         tables.elaborations;
+  }
+
+let union_published (first : published) (second : published) =
+  let union first second =
+    Array.map2 (fun first second -> if Option.is_some first then first else second) first second
+  in
+  {
+    types = union first.types second.types;
+    local_types = union first.local_types second.local_types;
+    resolutions = union first.resolutions second.resolutions;
+    callees = union first.callees second.callees;
   }
