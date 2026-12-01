@@ -13,7 +13,66 @@ let expect_size_limit_bug query =
       if bug.stage <> "Prover" || not (String.includes ~affix:"2097152" bug.message) then
         Harness.fail "unexpected bug: %s" (Compiler_bug.to_string bug)
 
+let make_datatype ty variants =
+  Logic.Datatype
+    ( ty,
+      List.map
+        (fun variant -> (Logic.Symbol.Constructor { type_ = ty; variant = Some variant }, []))
+        variants )
+
 let () =
+  Harness.test "a goal is split by the constructors of its constant with the most of them"
+    (fun () ->
+      let ordering = Types.make_builtin Language.Builtin_type.Int8
+      and path = Types.make_builtin Language.Builtin_type.UInt8 in
+      let order = variable "order" and first = variable "first" and second = variable "second" in
+      let query : Logic.query =
+        {
+          declarations =
+            [
+              make_datatype ordering [ "Less"; "Equal"; "Greater" ];
+              make_datatype path [ "Top"; "Method"; "Impl"; "Test" ];
+              Logic.Constant (order, Logic.Type_sort ordering);
+              Logic.Constant (first, Logic.Type_sort path);
+              Logic.Constant (second, Logic.Type_sort path);
+            ];
+          facts = [];
+          goal =
+            Logic.equal
+              (Logic.equal (Logic.Symbol order) (Logic.Symbol order))
+              (Logic.equal (Logic.Symbol first) (Logic.Symbol second));
+        }
+      in
+      let cases = Logic.list_constructor_case_queries query in
+      let splits_first (case : Logic.query) =
+        match case.goal with
+        | Logic.Operation (Implies, [ Logic.Is (_, Logic.Symbol name); _ ]) -> name = first
+        | _ -> false
+      in
+      if List.length cases <> 4 || not (List.for_all splits_first cases) then
+        Harness.fail "expected four cases on `first`, got %d" (List.length cases));
+  Harness.test "a goal is split by a constant that only a fact names" (fun () ->
+      let ordering = Types.make_builtin Language.Builtin_type.Int8
+      and path = Types.make_builtin Language.Builtin_type.UInt8 in
+      let order = variable "order" and first = variable "first" and compare = variable "compare" in
+      let query : Logic.query =
+        {
+          declarations =
+            [
+              make_datatype ordering [ "Less"; "Equal"; "Greater" ];
+              make_datatype path [ "Top"; "Method"; "Impl"; "Test" ];
+              Logic.Constant (order, Logic.Type_sort ordering);
+              Logic.Constant (first, Logic.Type_sort path);
+              Logic.Function (compare, [ Logic.Type_sort path ], Logic.Type_sort ordering);
+            ];
+          facts =
+            [ Logic.equal (Logic.Symbol order) (Logic.Apply (compare, [ Logic.Symbol first ])) ];
+          goal = Logic.equal (Logic.Symbol order) (Logic.Symbol order);
+        }
+      in
+      let cases = Logic.list_constructor_case_queries query in
+      if List.length cases <> 4 then
+        Harness.fail "expected four cases on `first`, got %d" (List.length cases));
   Harness.test "normal queries render cleanly" (fun () ->
       let x = variable "x" in
       let query : Logic.query =

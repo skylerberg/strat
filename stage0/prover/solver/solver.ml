@@ -234,12 +234,18 @@ let solve solver ~find_output request =
     | [] -> false
     | conjuncts -> List.for_all (fun conjunct -> check_query conjunct = Proven) conjuncts
   in
+  let is_proven_one_constructor_at_a_time () =
+    match Logic.list_constructor_case_queries request.query with
+    | [] -> false
+    | cases -> List.for_all (fun case -> check_query case = Proven) cases
+  in
   let answer =
     match check (make_input ~steps text) with
     | Unknown _ as undecided when request.is_refutation -> undecided
     | Unknown _ when is_proven_from_ground_facts () -> Proven
     | Unknown Out_of_steps when is_proven_by_e_matching () -> Proven
     | Unknown Out_of_steps when is_proven_one_conjunct_at_a_time () -> Proven
+    | Unknown Out_of_steps when is_proven_one_constructor_at_a_time () -> Proven
     | answer -> answer
   in
   { answer; runs = List.rev !runs }
