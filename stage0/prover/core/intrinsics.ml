@@ -1,57 +1,9 @@
-let make_sequence_range (environment : State.environment) query element sequence ~start ~stop =
-  let sequence_sort = Encoding.sort_of (Encoding.make_sequence_type element) in
-  let symbol = Logic.Symbol.Sequence_range element in
-  let range_of whole low high = Logic.Apply (symbol, [ whole; low; high ]) in
-  Query.run_once query (Range_elements element) (fun () ->
-      let variable label = Logic.Symbol.Variable { label; numbers = [] } in
-      let whole = variable "range.whole"
-      and low = variable "range.start"
-      and high = variable "range.stop"
-      and position = variable "range.position" in
-      let bound = [ (whole, sequence_sort); (low, Logic.Int); (high, Logic.Int) ] in
-      let whole_term = Logic.Symbol whole
-      and low_term = Logic.Symbol low
-      and high_term = Logic.Symbol high
-      and position_term = Logic.Symbol position in
-      let range = range_of whole_term low_term high_term in
-      let length = Models.make_sequence_length element in
-      let count = Logic.subtract high_term low_term in
-      let is_within =
-        Logic.(
-          less_equal (int 0) low_term
-          &&& less_equal low_term high_term
-          &&& less_equal high_term (length whole_term))
-      in
-      Query.add_theorem query ~because:Lemma
-        (Logic.forall ~trigger:[ range ] (bound, Logic.(is_within ==> equal (length range) count)));
-      (match
-         ( Models.index_sequence environment query element range position_term,
-           Models.index_sequence environment query element whole_term
-             (Logic.add low_term position_term) )
-       with
-      | Some inside, Some outside ->
-          Query.add_theorem query ~because:Lemma
-            (Logic.forall ~trigger:[ inside ]
-               ( bound @ [ (position, Logic.Int) ],
-                 Logic.(
-                   is_within
-                   &&& less_equal (int 0) position_term
-                   &&& less position_term count ==> equal inside outside) ))
-      | _ -> ());
-      match
-        ( Models.index_sequence environment query element whole_term position_term,
-          Models.index_sequence environment query element range
-            (Logic.subtract position_term low_term) )
-      with
-      | Some outside, Some inside ->
-          Query.add_theorem query ~because:Lemma
-            (Logic.forall ~trigger:[ range; outside ]
-               ( bound @ [ (position, Logic.Int) ],
-                 Logic.(
-                   is_within &&& less_equal low_term position_term &&& less position_term high_term
-                   ==> equal outside inside) ))
-      | _ -> ());
-  range_of sequence start stop
+let make_sequence_range (symbolic_state : State.symbolic_state) element sequence ~start ~stop =
+  Contract_axioms.apply_function symbolic_state
+    ~path:(Well_known.make_method_path Sequence_range)
+    ~type_arguments:[ Types.Type element ]
+    ~result_type:(Encoding.make_sequence_type element)
+    [ sequence; start; stop ]
 
 let apply_range (symbolic_state : State.symbolic_state) ~node (site : Invocation.site)
     ~(base_type : Types.ty) ~collection ~low ~high =
@@ -94,9 +46,7 @@ let apply_range (symbolic_state : State.symbolic_state) ~node (site : Invocation
       Logic.(less_equal (int 0) low &&& less_equal low high &&& less_equal high length);
   let range =
     if is_whole then model
-    else
-      make_sequence_range symbolic_state.environment symbolic_state.query element model ~start:low
-        ~stop:high
+    else make_sequence_range symbolic_state element model ~start:low ~stop:high
   in
   if is_sequence then (symbolic_state, range, low, high)
   else begin
@@ -600,14 +550,8 @@ let write_sequence_range (symbolic_state : State.symbolic_state) (sequence : Typ
   write_sequence symbolic_state sequence before ~write_model:(fun ~before ~after ->
       assume_unchanged_outside symbolic_state element ~before ~after ~start ~stop;
       Facts.assume symbolic_state
-        (Logic.equal
-           (make_sequence_range symbolic_state.environment symbolic_state.query element after ~start
-              ~stop)
-           range_model);
-      let replaced =
-        make_sequence_range symbolic_state.environment symbolic_state.query element before ~start
-          ~stop
-      in
+        (Logic.equal (make_sequence_range symbolic_state element after ~start ~stop) range_model);
+      let replaced = make_sequence_range symbolic_state element before ~start ~stop in
       Facts.assume symbolic_state
         (make_each_sum symbolic_state.query element (fun sum _ ->
              Logic.equal

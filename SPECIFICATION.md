@@ -2303,7 +2303,9 @@ let pending: Stack[Int64] = [1, 2, 3]
   `mut names[1..]` passes the range `mut` ([Views](#views)). Strings are
   sliced with `part` and `substring`, not `[]`.
 - A `Sequence` slice in a specification is a value, not a place, with
-  `Integer` bounds.
+  `Integer` bounds. `items[start..stop]` is `items.range(start, stop)`,
+  whose contract in `standard.specification` states the slice's length and
+  elements.
 - Indices and slice bounds evaluate before accessing the target (so
   `items[grow(mut items)]` checks against the post-`grow` length) and are
   checked even if the result is discarded (`let _ = items[2]`).
