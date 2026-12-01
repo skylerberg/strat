@@ -122,7 +122,11 @@ and expression_kind =
   | Parenthesized of expression
   | List of expression list
   | Map of (expression * expression) list
-  | Lambda of { parameters : lambda_parameter list; modifies : expression list; body : block }
+  | Lambda of {
+      parameters : lambda_parameter list;
+      modified_captures : expression list;
+      body : block;
+    }
   | If of { condition : expression; then_ : block; else_ : else_branch option }
   | Match of { scrutinees : expression list; arms : arm list }
   | Provide of { implementations : expression list; body : block }

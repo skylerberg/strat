@@ -346,7 +346,7 @@ and check_modified_capture (state : State.state) env (target : Syntax.expression
     State.report state (Unmodifiable_capture { at; name; is_captured });
     declaration
   in
-  let lend declaration name type_ =
+  let accept_lent_capture declaration name type_ =
     State.check_when_final state (fun () ->
         match State.decide_property state Interface.Properties.View type_ with
         | Fails -> ()
@@ -367,22 +367,22 @@ and check_modified_capture (state : State.state) env (target : Syntax.expression
           match Modes.find_immutable_name state name with
           | Some (Captured _) -> refuse (Some id) name.text ~is_captured:true
           | _ when Types.may_modify_captures type_ -> Some id
-          | None -> lend (Some id) name.text type_
+          | None -> accept_lent_capture (Some id) name.text type_
           | Some _ -> refuse (Some id) name.text ~is_captured:false)
       | _ -> refuse None name.text ~is_captured:false)
   | Self_value -> (
       let self = Some state.definition.id in
       match (Modes.find_immutable state env target, env.self) with
-      | None, Some self_type -> lend self "self" self_type
+      | None, Some self_type -> accept_lent_capture self "self" self_type
       | None, None -> self
       | Some (Captured _), _ -> refuse self "self" ~is_captured:true
       | Some _, _ -> refuse self "self" ~is_captured:false)
   | _ -> State.raise_bug "a lambda lists a modified capture that is neither a name nor `self`"
 
 and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
-    (parameters : Syntax.lambda_parameter list) (modifies : Syntax.expression list) body =
+    (parameters : Syntax.lambda_parameter list) (modified_captures : Syntax.expression list) body =
   let modified =
-    List.sort_uniq compare (List.filter_map (check_modified_capture state env) modifies)
+    List.sort_uniq compare (List.filter_map (check_modified_capture state env) modified_captures)
   in
   let locals_read_before = state.locals_read in
   state.lambdas <- { id = value.id; modified } :: state.lambdas;

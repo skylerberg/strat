@@ -139,7 +139,7 @@ val zonk : state -> Types.ty -> Types.ty
 val make_fresh_type : state -> origin -> Types.ty
 
 val make_fresh_generic_arguments :
-  state -> Types.generic list -> (Types.generic -> origin) -> Types.argument list
+  state -> written:Syntax.id -> declared_on:Path.t -> Types.generic list -> Types.argument list
 
 val list_class_log : state -> int -> logged list
 val find_class_origin : state -> int -> (int * origin) option

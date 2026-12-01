@@ -250,8 +250,14 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
     List.iteri
       (fun position (argument : Tree.argument) ->
         match argument with
-        | { mode = Language.Mode.Mut; value = Borrow { place; _ } | Use { place; _ }; _ } ->
-            note_passed origin call.callee position place
+        | {
+         mode = Language.Mode.Mut;
+         value = Borrow { place; _ } | Use { place; _ };
+         is_lent_capture;
+         _;
+        } ->
+            if is_lent_capture then note origin place
+            else note_passed origin call.callee position place
         | { mode = Mut; value = Take _ | Immediate _; _ } | { mode = Read | Own; _ } -> ())
       call.arguments
   in

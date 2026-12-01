@@ -267,12 +267,6 @@ let list_modified_parts entries =
   List.map (fun (entry : Environment.modifies_entry) -> entry.part) entries
 
 let rec elaborate_type context (written : Syntax.type_expression) : Types.ty =
-  elaborate_type_in context written ~is_parameter_type:false
-
-and elaborate_parameter_type context (written : Syntax.type_expression) : Types.ty =
-  elaborate_type_in context written ~is_parameter_type:true
-
-and elaborate_type_in context (written : Syntax.type_expression) ~is_parameter_type : Types.ty =
   match written.kind with
   | Path_type path -> elaborate_path_type context path
   | Self_type None -> (
@@ -285,18 +279,12 @@ and elaborate_type_in context (written : Syntax.type_expression) ~is_parameter_t
       | Ok parameter -> elaborate_associated context (Types.Parameter parameter) parameter key
       | Error report -> Types.Error report)
   | Function_type function_type -> (
-      let is_misplaced = function_type.may_modify_captures && not is_parameter_type in
-      if is_misplaced then
+      if function_type.may_modify_captures then
         ignore
           (record_diagnostic context.diagnostics
              (Misplaced_captures_clause { at = Written written.id }));
       match elaborate_function_type context function_type with
-      | Ok elaborated ->
-          Types.Function
-            {
-              elaborated with
-              may_modify_captures = elaborated.may_modify_captures && not is_misplaced;
-            }
+      | Ok elaborated -> Types.Function elaborated
       | Error report -> Types.Error report)
   | View_type viewed -> (
       match elaborate_type context viewed with
@@ -620,6 +608,14 @@ and elaborate_common_clauses context ~parameters clauses =
   let modifies_entries = elaborate_modifies context ~parameters clauses in
   (uses, modifies_entries)
 
+and elaborate_parameter_type context (written : Syntax.type_expression) : Types.ty =
+  match written.kind with
+  | Function_type ({ may_modify_captures = true; _ } as function_type) -> (
+      match elaborate_function_type context function_type with
+      | Ok elaborated -> Types.Function { elaborated with may_modify_captures = true }
+      | Error report -> Types.Error report)
+  | _ -> elaborate_type context written
+
 and elaborate_function_type context (written : Syntax.function_type) :
     (Types.function_type, Catalog.reported) Stdlib.result =
   let inputs =
@@ -648,7 +644,7 @@ and elaborate_function_type context (written : Syntax.function_type) :
           uses;
           costs = List.sort_uniq compare costs;
           modifies = List.sort_uniq compare (list_modified_parts modifies_entries);
-          may_modify_captures = written.may_modify_captures;
+          may_modify_captures = false;
         }
   | Error report -> Error report
 

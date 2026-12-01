@@ -373,13 +373,19 @@ let is_modifying_function builder (place : Place.t) =
   | _ -> false
 
 let list_modifying_functions builder mode operand =
-  List.filter (is_modifying_function builder)
-    (List.map extract_viewed_place (list_argument_views builder mode operand))
+  match builder.modifying_functions with
+  | [] -> []
+  | _ :: _ ->
+      List.sort_uniq compare
+        (List.filter (is_modifying_function builder)
+           (List.map extract_viewed_place (list_argument_views builder mode operand)))
 
-let list_modified builder (call : Mir.call) position operand place =
-  match find_modified_parts builder call.callee position operand place with
-  | Some parts -> List.map fst parts
-  | None -> [ place ]
+let list_argument_modified builder (call : Mir.call) position (argument : Mir.argument) place =
+  if argument.is_lent_capture then [ place ]
+  else
+    match find_modified_parts builder call.callee position argument.value place with
+    | Some parts -> List.map fst parts
+    | None -> [ place ]
 
 let emit_call builder (call : Mir.call) origin =
   let emit_calls_of mode operand =
@@ -394,7 +400,7 @@ let emit_call builder (call : Mir.call) origin =
   | Indirect callee -> emit_calls_of Read callee
   | Function _ | Trait_method _ | Capability_method _ | Intrinsic _ -> ());
   List.iteri
-    (fun position ({ mode; value; _ } : Mir.argument) ->
+    (fun position ({ mode; value; _ } as argument : Mir.argument) ->
       emit_calls_of mode value;
       if mode = Mut then
         Option.iter
@@ -402,7 +408,11 @@ let emit_call builder (call : Mir.call) origin =
             Option.iter
               (fun place ->
                 emit builder
-                  (Mutate { place; modified = list_modified builder call position value place })
+                  (Mutate
+                     {
+                       place;
+                       modified = list_argument_modified builder call position argument place;
+                     })
                   argument_origin)
               (find_reached_place (access_argument builder Mut value)))
           (find_operand_origin value))
@@ -410,7 +420,7 @@ let emit_call builder (call : Mir.call) origin =
   let borrowed_arguments =
     List.concat
       (List.mapi
-         (fun position ({ mode; value; is_lent_capture; _ } : Mir.argument) ->
+         (fun position ({ mode; value; is_lent_capture; _ } as argument : Mir.argument) ->
            match find_operand_origin value with
            | None -> []
            | Some origin ->
@@ -419,7 +429,9 @@ let emit_call builder (call : Mir.call) origin =
                  match find_lent_place builder mode value with
                  | Some place when not (List.mem place modifying_functions) ->
                      let modified =
-                       if mode = Mut then list_modified builder call position value place else []
+                       if mode = Mut then
+                         list_argument_modified builder call position argument place
+                       else []
                      and access : Catalog.Ownership.argument_access =
                        if is_lent_capture then Listed_by_lambda else Passed mode
                      in

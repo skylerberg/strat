@@ -819,7 +819,8 @@ let describe : Inference.t -> Nodes.description = function
         (say
            (Printf.sprintf
               "`%s` cannot be modified here. A lambda's `modifies` names a `var`, a `mut` \
-               parameter, `mut self`, or a parameter whose type says `modifies captures`."
+               parameter or loop variable, `mut self`, or a parameter whose type says `modifies \
+               captures`."
               name))
   | Modified_view_capture { at = origin; name; type_ } ->
       make Modified_view_capture (Build.at origin)
@@ -839,8 +840,8 @@ let describe : Inference.t -> Nodes.description = function
       make Unlisted_capture (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` may modify what it captured, so calling or passing it changes state outside \
-               this lambda. List `%s` in the lambda's `modifies`."
+              "`%s` may modify its captures, so calling or passing it changes state outside this \
+               lambda. List `%s` in the lambda's `modifies`."
               name name))
   | Copied_modifying_function { at = origin; copy = Bound_copy name } ->
       make Copied_modifying_function (Build.at origin)
@@ -853,9 +854,10 @@ let describe : Inference.t -> Nodes.description = function
   | Copied_modifying_function { at = origin; copy = Computed_copy } ->
       make Copied_modifying_function (Build.at origin)
         (say
-           "This expression gives an alias of a function that may modify its captures. The alias \
-            and the parameter that holds the function could call it concurrently, a data race. \
-            Call or pass the function through that parameter.")
+           "This expression gives a function that may modify its captures. Write such a function \
+            as a lambda in the call's parentheses, or pass it by the name of the parameter that \
+            holds it: another expression could give an alias, and the alias and the parameter \
+            could call the function concurrently, a data race.")
   | Copied_modifying_function { at = origin; copy = Type_argument_copy parameter } ->
       make Copied_modifying_function (Build.at origin)
         (say

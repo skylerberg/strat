@@ -35,7 +35,8 @@ let havoc_mut (symbolic_state : State.symbolic_state) (values : State.passed lis
       match (passed.mode, passed.passed_place) with
       | Language.Mode.Mut, Some place ->
           let changed =
-            Option.bind (list_modified passed.position)
+            Option.bind
+              (if passed.is_lent_capture then None else list_modified passed.position)
               (Intrinsics.havoc_modified_parts symbolic_state passed.type_ passed.term)
           in
           let term =

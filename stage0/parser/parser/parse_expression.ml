@@ -1097,7 +1097,7 @@ and parse_lambda cursor =
     ignore (parse_type_expression cursor);
     Habits.report_lambda_result_type cursor ~from ~stop:(Cursor.compute_previous_stop cursor)
   end;
-  let modifies =
+  let modified_captures =
     if Cursor.is_keyword cursor Modifies then begin
       Cursor.advance cursor;
       Cursor.parse_separated cursor ~separator:Comma parse_modified_capture
@@ -1105,7 +1105,7 @@ and parse_lambda cursor =
     else []
   in
   Atoms.make_expression_node cursor start
-    (Lambda { parameters; modifies; body = parse_body cursor })
+    (Lambda { parameters; modified_captures; body = parse_body cursor })
 
 and parse_modified_capture cursor =
   let start = Cursor.index cursor in

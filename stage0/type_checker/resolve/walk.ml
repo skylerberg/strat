@@ -601,8 +601,8 @@ and resolve_expression state scope (value : Syntax.expression) =
           resolve_expression state scope key;
           resolve_expression state scope item)
         entries
-  | Lambda { parameters; modifies; body } ->
-      List.iter (resolve_expression state scope) modifies;
+  | Lambda { parameters; modified_captures; body } ->
+      List.iter (resolve_expression state scope) modified_captures;
       let inner =
         List.fold_left
           (fun inner ({ pattern; annotation } : Syntax.lambda_parameter) ->

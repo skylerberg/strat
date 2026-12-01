@@ -229,13 +229,13 @@ and show_expression (value : Syntax.expression) =
         (list
            (fun (key, value) -> make_form "" [ show_expression key; show_expression value ])
            entries)
-  | Lambda { parameters; modifies = []; body } ->
+  | Lambda { parameters; modified_captures = []; body } ->
       make_form "fn" [ make_form "" (list show_lambda_parameter parameters); show_block body ]
-  | Lambda { parameters; modifies; body } ->
+  | Lambda { parameters; modified_captures; body } ->
       make_form "fn"
         [
           make_form "" (list show_lambda_parameter parameters);
-          make_form "modifies" (list show_expression modifies);
+          make_form "modifies" (list show_expression modified_captures);
           show_block body;
         ]
   | If { condition; then_; else_ } ->

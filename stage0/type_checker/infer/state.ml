@@ -220,11 +220,20 @@ let make_fresh_type state origin =
   record_in_log state state.unifier.next (Origin origin);
   fresh
 
-let make_fresh_generic_arguments state generics (origin_of : Types.generic -> origin) =
+let make_fresh_generic_arguments state ~written ~declared_on generics =
   List.map
-    (fun generic ->
+    (fun (generic : Types.generic) ->
       let argument = Unify.make_fresh_argument state.unifier generic in
-      record_in_log state state.unifier.next (Origin (origin_of generic));
+      (match argument with
+      | Type type_ ->
+          check_when_final state (fun () ->
+              if Types.holds_modifying_function (zonk state type_) then
+                report state
+                  (Copied_modifying_function
+                     { at = Written written; copy = Type_argument_copy generic.generic.name }))
+      | Value _ -> ());
+      record_in_log state state.unifier.next
+        (Origin (Generic_argument { written; parameter = generic; declared_on }));
       argument)
     generics
 

@@ -394,8 +394,7 @@ and lower_call_into state (call : Mir.call) destination ~origin =
       | Lends _ -> Definitions.raise_bug "a lending call that lends no part")
   | Intrinsic { operation; type_arguments } -> (
       match
-        Mir_calls.lower_intrinsic state operation ~type_arguments
-          (Mir.list_parameter_arguments call)
+        Mir_calls.lower_intrinsic state operation ~type_arguments call.arguments
           ~destination:(Some destination)
           ~site:(Mir_places.locate_site state origin)
       with
@@ -466,8 +465,7 @@ and lend ?(forwards = 0) state part (call : Mir.call) ~origin =
       Hashtbl.replace (Mir_places.require_mir_frame state).placed_parts part ();
       Lowering.run_in_statement state (fun () ->
           match
-            Mir_calls.lower_intrinsic state operation ~type_arguments
-              (Mir.list_parameter_arguments call)
+            Mir_calls.lower_intrinsic state operation ~type_arguments call.arguments
               ~destination:None
               ?reported:(Mir_places.find_reported_site state)
               ~site:(Mir_places.locate_site state origin)
