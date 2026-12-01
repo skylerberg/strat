@@ -442,3 +442,26 @@ let () =
         \  assert count(holder) == 4\n\
          }\n"
         "test 0 passed\n")
+
+let () =
+  Codegen_support.test
+    "a lambda that reads an element passed as a view of a wrapper reads the viewed fields"
+    (fun () ->
+      Codegen_support.expect_output
+        "type Value = Number(value: Int64) | Text(value: String)\n\n\
+         fn are_numbers(table: Map[String, Value]) -> Bool {\n\
+        \  table.all(fn(entry) { entry.value is Number(..) && entry.key.length() == 1 })\n\
+         }\n\n\
+         test \"every entry is a number\" {\n\
+        \  var table: Map[String, Value] = Map.with_capacity(2)\n\
+        \  mut table.insert(\"a\", Value.Number(value: 1))\n\
+        \  mut table.insert(\"b\", Value.Number(value: 2))\n\
+        \  assert are_numbers(table)\n\
+         }\n\n\
+         test \"a text entry is not a number\" {\n\
+        \  var table: Map[String, Value] = Map.with_capacity(2)\n\
+        \  mut table.insert(\"a\", Value.Number(value: 1))\n\
+        \  mut table.insert(\"b\", Value.Text(value: \"x\"))\n\
+        \  assert !are_numbers(table)\n\
+         }\n"
+        "test 0 passed\ntest 1 passed\n")

@@ -14,15 +14,15 @@ val lower_call_with_places :
   site:Lowered.site option ->
   unit
 
+val lower_argument_as :
+  Lowering.state -> Language.Mode.t -> Ground.ty -> Mir.operand -> Lowered.place
+
 val evaluate_arguments :
   Lowering.state ->
   Types.signature ->
   Types.substitution ->
   Mir.call ->
   (Language.Mode.t * Ground.ty * Lowered.place) list
-
-val lower_argument_place :
-  Lowering.state -> Mir.argument -> Language.Mode.t * Ground.ty * Lowered.place
 
 val lower_intrinsic :
   Lowering.state ->
