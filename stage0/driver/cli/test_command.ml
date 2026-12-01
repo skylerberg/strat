@@ -138,7 +138,6 @@ let encode_timings timings =
     ]
 
 type progress = {
-  status_line : Status_line.t;
   tests : test array;
   mutable ended : int;
   mutable not_passed : int;
@@ -174,14 +173,11 @@ let draw (progress : progress) =
         ]
     | None -> []
   in
-  Status_line.show progress.status_line (String.concat " · " parts)
+  Output.show_status (String.concat " · " parts)
 
 let handle_progress progress ~build_ended (event : Backend.progress) =
   match event with
-  | Lowering -> Status_line.show progress.status_line "building · lowering"
-  | Compiling { compiled; total } ->
-      Status_line.show progress.status_line
-        (Printf.sprintf "building · compiling %d/%d C files" compiled total)
+  | Compiling _ -> Workspace_backend.show_progress event
   | Running _ ->
       let now = read_microseconds () in
       build_ended := Some now;
@@ -200,12 +196,12 @@ let run_tests ?rerun ?report_progress database snapshot packages tests =
   if tests = [] then []
   else
     let backend =
-      Workspace_backend.create snapshot
+      Workspace_backend.create ?report_progress snapshot
         (Workspace_backend.require_lowered_lookups database packages)
         Development
     in
     match
-      Backend.run_tests ?rerun ?report_progress backend
+      Backend.run_tests ?rerun backend
         ~time_limit_ms:(Workspace.time_limit_ms snapshot)
         (List.map (fun test -> test.path) tests)
     with
@@ -223,7 +219,6 @@ let run ~paths ~match_ ~timings:show_timings ~rerun ~skip_proofs =
   let checked = read_microseconds () in
   let progress =
     {
-      status_line = Status_line.create ~enabled:(not json);
       tests = Array.of_list tests;
       ended = 0;
       not_passed = 0;
@@ -233,12 +228,9 @@ let run ~paths ~match_ ~timings:show_timings ~rerun ~skip_proofs =
   in
   let build_ended = ref None in
   let records =
-    Fun.protect
-      ~finally:(fun () -> Status_line.clear progress.status_line)
-      (fun () ->
-        run_tests ~rerun
-          ~report_progress:(handle_progress progress ~build_ended)
-          database snapshot packages tests)
+    run_tests ~rerun
+      ~report_progress:(handle_progress progress ~build_ended)
+      database snapshot packages tests
   in
   let ended = read_microseconds () in
   let build_end = Option.value !build_ended ~default:ended in

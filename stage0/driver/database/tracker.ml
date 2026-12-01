@@ -18,6 +18,51 @@ let with_cancellation is_cancelled run =
   Fun.protect ~finally:(fun () -> cancellation_check := previous) run
 
 let check_cancelled () = if !cancellation_check () then raise Cancelled
+
+type progress = { stage : Kind.stage; completed : int; total : int }
+
+let progress_reporter : (progress option -> unit) ref = ref ignore
+let current_progress : progress option ref = ref None
+
+let with_progress report run =
+  let previous = !progress_reporter in
+  progress_reporter := report;
+  Fun.protect ~finally:(fun () -> progress_reporter := previous) run
+
+let track_progress stage ~total run =
+  if total = 0 then run ()
+  else begin
+    let outer = !current_progress in
+    let started = { stage; completed = 0; total } in
+    current_progress := Some started;
+    !progress_reporter (Some started);
+    Fun.protect
+      ~finally:(fun () ->
+        current_progress := outer;
+        !progress_reporter outer)
+      run
+  end
+
+let measure_percent { completed; total; _ } = if total = 0 then 100 else completed * 100 / total
+
+let replace_progress current revised =
+  current_progress := Some revised;
+  if measure_percent revised <> measure_percent current then !progress_reporter (Some revised)
+
+let advance_progress stage count =
+  match !current_progress with
+  | Some current when current.stage = stage ->
+      let completed = current.completed + count in
+      replace_progress current { current with completed; total = max current.total completed }
+  | Some _ | None -> ()
+
+let resize_progress change =
+  Option.iter
+    (fun current ->
+      replace_progress current
+        { current with total = max current.completed (current.total + change) })
+    !current_progress
+
 let failing_unit : (Kind.stage * int * exn option) option ref = ref None
 
 let with_failing_unit ?raising stage id run =
@@ -256,6 +301,7 @@ let capture tracker stage ~should_note compute =
   }
 
 let observe_computed stage ids (captured : _ captured) =
+  advance_progress stage (List.length ids);
   !observer
     (Computed { stage; ids; reads = captured.reads; distinct_reads = captured.distinct_reads })
 
@@ -545,7 +591,10 @@ let write_observed tracker fact ~id outcome =
     changed <> [] )
 
 let write tracker fact ~id outcome = fst (write_observed tracker fact ~id outcome)
-let report_computed stage ids = !observer (Computed { stage; ids; reads = 0; distinct_reads = 0 })
+
+let report_computed stage ids =
+  advance_progress stage (List.length ids);
+  !observer (Computed { stage; ids; reads = 0; distinct_reads = 0 })
 
 let forget tracker stage id =
   List.iter (fun (Any fact) -> ignore (write tracker fact ~id None)) (list_facts stage);
