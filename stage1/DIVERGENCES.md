@@ -166,29 +166,6 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "show finds a definition of a package with an owner by its full path" | stage1's driver has no `show` command, so nothing lists a definition, a type's methods and impls, or a module. | Regression |
-| "show lists the public definitions of a package with an owner" | As above. | Regression |
-| "show finds a public definition of another package where the directory has no valid package" | As above. | Regression |
-| "a function's signature is its text without its body" | As above. | Regression |
-| "a type is shown with its methods" | As above. | Regression |
-| "a standard library type is shown with its file" | As above. | Regression |
-| "a type is shown with an impl that names it by its module's path" | As above. | Regression |
-| "a type is shown without the impls of another module's type of the same name" | As above. | Regression |
-| "a built-in type is shown by its name with its methods and its impls" | As above. | Regression |
-| "a dependency's type is shown with its impls of public traits only" | As above. | Regression |
-| "a dependency's opaque type is shown with its derives and without its representation" | As above. | Regression |
-| "a dependency's module is shown with its law proofs and without its tests" | As above. | Regression |
-| "a built-in type is shown with an impl that the project writes for it" | As above. | Regression |
-| "a prelude type and a prelude trait are shown by their names" | As above. | Regression |
-| "a method written in an impl is shown through the implementing type" | As above. | Regression |
-| "a method of `List` is shown through `List` and through `Array`" | As above. | Regression |
-| "methods are shown by their exact name" | As above. | Regression |
-| "a type is shown with its methods and its impls" | As above. | Regression |
-| "a module is shown without repeating the methods written in its traits and impls" | As above. | Regression |
-| "a trait's method is shown through a type that implements the trait" | As above. | Regression |
-| "a derived trait's method is shown through the type that derives it" | As above. | Regression |
-| "a missing member is reported with the type's listing" | As above. | Regression |
-| "a built-in type that no definition names is shown as having nothing to show" | As above. | Regression |
 | "renaming a function rewrites every reference in the package" | stage1's driver has no `rename` command. | Regression |
 | "a rename that would cause a diagnostic changes nothing" | As above. | Regression |
 | "renaming a module moves its files and rewrites its uses and full paths" | As above. | Regression |
@@ -247,10 +224,9 @@ probe, so the test has nothing to read.
 | "a published package is used by another project, with its dependencies at publication" | As above. | Regression |
 | "a dependency that only a package's tests use is left out of its published lock file" | As above. | Regression |
 | "a package that depends on one of its project's that is not published is refused" | As above. | Regression |
-| "a name that is not a package's makes nothing" | stage1's driver has no `new` or `install` command. | Regression |
+| "a name that is not a package's makes nothing" | stage1's driver has no `new` command. | Regression |
 | "a new package with an owner is made in a directory named without it" | As above. | Regression |
 | "a new package checks cleanly" | As above. | Regression |
-| "install builds the package's program into --root/bin and runs it" | As above. | Regression |
 | "a path is shown relative to the directory it is read from" | stage1 shows every file by its path from the project's root, so it has no path relative to the working directory to show. | Neutral |
 | "build refuses a program that can reach a hole in a proof" | stage1 refuses a release build only where `main`'s code reaches a `todo`, an `echo`, or a type defined as todo. A `todo` in a proof, a contract, a theorem, a law's proof, or the body of a function that a proof relies on leaves the proof unfinished, and stage1 builds the program anyway. | Regression |
 | "build refuses a program that can reach a hole in a contract" | As above. | Regression |
