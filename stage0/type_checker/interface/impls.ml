@@ -393,17 +393,9 @@ let holds_array lookups type_ =
         Hashtbl.replace visited type_ ();
         match Definition.find_type_interface lookups path with
         | Some interface ->
-            let visit_fields fields =
-              List.exists
-                (fun (field : Types.field) -> visit ~enclosing:(path :: enclosing) field.field_type)
-                fields
-            in
-            Option.fold ~none:false ~some:visit_fields
-              (Types.instantiate_fields interface arguments)
-            || List.exists
-                 (fun (variant : Types.variant) ->
-                   Option.fold ~none:false ~some:visit_fields variant.fields)
-                 (Option.value ~default:[] (Types.instantiate_variants interface arguments))
+            List.exists
+              (visit ~enclosing:(path :: enclosing))
+              (Types.list_instance_field_types interface arguments)
         | None -> false)
     | Parameter _ | Projection _ -> true
     | Function _ | Never | Integer | Variable _ | Hole | Error _ -> false
@@ -1172,29 +1164,22 @@ let is_plain = has_property Plain
 let is_view = has_property View
 let holds_function = has_property Holds_function
 
-let rec holds_function_accepting ?(containing = []) lookups (stored : Types.function_type)
+let rec holds_function_accepting ?(enclosing = []) lookups (stored : Types.function_type)
     (type_ : Types.ty) =
-  let holds_in = holds_function_accepting ~containing:(type_ :: containing) lookups stored in
   match type_ with
   | Function held -> List.map fst held.inputs = List.map fst stored.inputs
-  | Named _ when List.exists (Types.equal type_) containing -> false
-  | Named _ when List.length containing > Properties.recursion_limit -> true
+  | Named _ when List.exists (Types.equal type_) enclosing -> false
+  | Named _ when List.length enclosing > Properties.recursion_limit -> true
   | Named { path; arguments } -> (
-      let holds_in_fields fields =
-        List.exists (fun (field : Types.field) -> holds_in field.field_type) fields
+      let holds_accepting =
+        holds_function_accepting ~enclosing:(type_ :: enclosing) lookups stored
       in
       match Definition.find_type_interface lookups path with
-      | Some ({ shape = Record _; _ } as interface) ->
-          Option.fold ~none:false ~some:holds_in_fields
-            (Types.instantiate_fields interface arguments)
-      | Some ({ shape = Sum _; _ } as interface) ->
-          List.exists
-            (fun (variant : Types.variant) ->
-              Option.fold ~none:false ~some:holds_in_fields variant.fields)
-            (Option.value ~default:[] (Types.instantiate_variants interface arguments))
+      | Some ({ shape = Record _ | Sum _; _ } as interface) ->
+          List.exists holds_accepting (Types.list_instance_field_types interface arguments)
       | Some { shape = Builtin_type _; _ } ->
           List.exists
-            (function Types.Type argument -> holds_in argument | Types.Value _ -> false)
+            (function Types.Type argument -> holds_accepting argument | Types.Value _ -> false)
             arguments
       | Some { shape = Todo_type; _ } -> true
       | None -> false)
