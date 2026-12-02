@@ -488,8 +488,13 @@ let with_directory directory work =
       Sys.chdir directory;
       work ())
 
+let describe_building package =
+  if Path.compare_package package Path.standard_package = 0 then "checking the standard library"
+  else "checking package " ^ Path.show_package package
+
 let show_database_progress : Database.progress option -> unit = function
-  | Some { stage; completed; total } ->
+  | Some { stage; completed; total; building } ->
+      Output.begin_section (Option.map describe_building building);
       Output.show_progress (Database.Kind.show_activity stage) ~completed ~total
   | None -> Output.end_stage ()
 
@@ -523,7 +528,7 @@ let execute ~doing run =
                     Output.eprintf "The compiler failed: %s\n" (Printexc.to_string exception_);
                     Outcome.Exit 2)))
   in
-  Output.end_stage ();
+  Output.end_table ();
   outcome
 
 let forwarded =

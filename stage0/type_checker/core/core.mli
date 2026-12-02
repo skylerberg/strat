@@ -84,7 +84,7 @@ and kind =
       body : block;
       result : Types.ty;
     }
-  | Construct of { variant : string option; fields : (string * operand) list }
+  | Construct of { variant : string option; fields : (string * expression) list }
   | Collection_literal of { elements : expression list; construction : construction }
   | Map_literal of { entries : (expression * expression) list }
   | Record_update of { base : expression; updates : (string list * expression) list }
@@ -161,7 +161,7 @@ and statement_kind =
   | Concurrent of statement list
   | Proof of block
   | Assert of { condition : condition; by : Language.Proof_method.t option }
-  | Yield of operand
+  | Yield of place
 
 and iteration =
   | Integer_range of { start : expression; stop : expression; inclusive : bool }

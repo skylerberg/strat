@@ -6,12 +6,14 @@ let build (mode : Language.Mode.t) (node : Core.expression) : Core.operand =
 
 let build_argument mode node : Core.argument = { mode; value = build mode node }
 
+let copy_default ~make (default : Core.place) : Core.expression =
+  make (Core_walk.compute_place_type default) (Core.Copy (Place default))
+
 let build_default ~make (mode : Language.Mode.t) (default : Core.place) : Core.operand =
-  let copy () = make (Core_walk.compute_place_type default) (Core.Copy (Place default)) in
   match mode with
   | Read -> Place default
-  | Own -> Value (copy ())
-  | Mut -> Place (Temporary (copy ()))
+  | Own -> Value (copy_default ~make default)
+  | Mut -> Place (Temporary (copy_default ~make default))
 
 let make_field_default lookups ~origin ~(type_ : Path.t) ~type_arguments ~variant
     (field : Types.field) : Core.place =

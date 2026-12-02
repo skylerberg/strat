@@ -34,10 +34,16 @@ let with_cancellation is_cancelled run =
 
 let check_cancelled () = if !cancellation_check () then raise Cancelled
 
-type progress = { stage : Kind.stage; completed : int; total : int }
+type progress = { stage : Kind.stage; completed : int; total : int; building : Path.package option }
 
 let progress_reporter : (progress option -> unit) ref = ref ignore
 let current_progress : progress option ref = ref None
+let building_package : Path.package option ref = ref None
+
+let with_building package run =
+  let outer = !building_package in
+  building_package := Some package;
+  Fun.protect ~finally:(fun () -> building_package := outer) run
 
 let with_progress report run =
   let previous = !progress_reporter in
@@ -48,7 +54,7 @@ let track_progress stage ~total run =
   if total = 0 then run ()
   else begin
     let outer = !current_progress in
-    let started = { stage; completed = 0; total } in
+    let started = { stage; completed = 0; total; building = !building_package } in
     current_progress := Some started;
     !progress_reporter (Some started);
     Fun.protect

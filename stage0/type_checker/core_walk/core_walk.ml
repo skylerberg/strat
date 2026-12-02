@@ -71,8 +71,7 @@ let walk_expression_children visit (node : Core.expression) =
   | Lambda { parameters; body; _ } ->
       List.iter visit.pattern parameters;
       walk_block_children visit body
-  | Construct { fields; _ } ->
-      List.iter (fun (_, value) -> walk_operand_children visit value) fields
+  | Construct { fields; _ } -> List.iter (fun (_, value) -> visit.expression value) fields
   | Collection_literal { elements; _ } -> List.iter visit.expression elements
   | Map_literal { entries } ->
       List.iter
@@ -173,7 +172,7 @@ let walk_statement_children visit (node : Core.statement) =
   | Parallel branches | Concurrent branches -> List.iter visit.statement branches
   | Proof body -> walk_block_children visit body
   | Assert { condition = { value; _ }; _ } -> visit.expression value
-  | Yield part -> walk_operand_children visit part
+  | Yield part -> walk_place visit part
 
 let walk_pattern_children visit (node : Core.pattern) =
   match node.kind with
