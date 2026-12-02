@@ -171,16 +171,42 @@ type at once.
 
 ## The interface: `prover.cost_bounds`
 
-| File | Defines |
+The module is a module of the prover package, not a package of its own:
+its coefficients are `logic.Term`, and the prover's other modules are its
+only users. Prover core reaches it only through its `internal`
+definitions. Everything else is private to the module, so core never
+names a domination constant or a monomial.
+
+| File | `internal` | Private |
+|---|---|---|
+| `cost_expression.truss` | `CostExpression` with `zero`, `of_exact`, `plus`, `minus`, `times`, `from_term`, `coefficients`, `with_coefficients`; `CostTermValue` | `DominationConstant`, `Monomial`, and the rest of the algebra: `coefficient`, `exact`, `constant_monomials`, `is_exact`, `of_monomial`, `of_constant`, `times_monomial`, `sum`, `choose`, `positive_part`, `constant_units`, `least` |
+| `bounds.truss` | `Resource` (with `Calls`), `CallTarget`, `BoundKind`, `BoundShape`, `Bound`, `BoundOwner`, `BoundReference`, `is_exact`, `may_hold_potential`, `domination_constant` | `budget`, `charge_for`, the witnesses `2^17` and `2^16` |
+| `calls.truss` | `CallSite`, `CalleeBound`, `CallSummary`, `CallCharge` | Charge selection: `has_bound`, `charged_kind`, `is_candidate`, `candidate_charges`, `least_charge`, `charges_parameter_potential`, `charge_call` |
+| `ownership.truss` | `PotentialOwners` with `for_program` and `visibility`; `PotentialVisibility` | `owner`, `has_public_fields`, `has_published_bound`, `can_read_fields` |
+| `plan.truss` | `BoundPlan`, `plan_bound`, `charge_of` | None |
+| `path_cost.truss` | `PathCost` with `zero`, `charge_steps`, `charge_call`, `record_step_potential_change`, `join`, `since`, `repeated` | None |
+| `domination.truss` | `ParameterPotential`, `DominationGoal`, `BoundError`, `domination_for` | `Domination`, `Comparison`, `potential_term`, `spendable_entry_potentials`, `total_charge` |
+
+The module uses the compiler's own types:
+
+| Concept | Type |
 |---|---|
-| `external.truss` | Stand-ins for the prover's `Term` and `Formula`, for `names.DefinitionId` (`Definition`), and for bound conditions, with the term constructors the contracts use |
-| `cost_expression.truss` | `DominationConstant`, `Monomial`, `CostExpression` and its algebra: `plus`, `minus`, `times`, `times_monomial`, `sum`, `choose`, `positive_part`, `constant_units`, `least` |
-| `bounds.truss` | `Resource` (with `Calls`), `BoundKind`, `BoundShape`, `Bound`, `BoundReference` for named functions and function values, `budget`, `charge_for`, `domination_constant` |
-| `calls.truss` | `CallSummary`, `CallCharge`, `charged_kind`, `charge_call` |
-| `ownership.truss` | `PotentialOwners`, `can_read_fields`, `PotentialVisibility` |
-| `plan.truss` | `BoundPlan` and `plan_bound`, made once per clause before symbolic execution |
-| `path_cost.truss` | `PathCost`: `charge_steps`, `charge_call`, `record_step_potential_change`, `join`, `since` and `repeated` for loops |
-| `domination.truss` | `potential_term`, `Comparison`, `Domination`, `DominationGoal`, `domination_for` |
+| A term or a formula | `logic.Term` |
+| A function or a type | `names.DefinitionId` |
+| A bound's condition | `List[types.BoundCondition]` |
+| A package | `path.Package` |
+| A call's place in the source | `core.Origin`, inside `CallSite` |
+
+`CallSite` is the module's own identity, the call's index in the plan.
+It holds the origin only to quote the call, so the design does not
+depend on an origin naming exactly one call.
+
+`CostExpression.from_term` turns a term in which callee cost terms appear
+as atoms, such as an evaluated potential clause or a callee's growth,
+into a cost expression. It returns `None` when the term is not a
+polynomial in those atoms, for example when an atom appears in a
+condition. `coefficients` and `with_coefficients` let loop inference
+bound each coefficient on its own without naming a monomial.
 
 ## Changes to the stage1 prover
 
