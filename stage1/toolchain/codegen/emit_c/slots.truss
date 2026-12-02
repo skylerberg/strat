@@ -1,8 +1,14 @@
 use codegen.lowered
+use codegen.memory_layout
 
 type Step(mentioned: List[UInt64], written: Option[UInt64])
 
-type Flow(addressed: List[UInt64], read: List[UInt64], targets: List[UInt64])
+type Flow(addressed: List[UInt64], read: List[UInt64], receivers: List[UInt64], written_through: List[UInt64])
+
+type Reach =
+  | Unreached
+  | Into
+  | Through
 
 type Interval(local: UInt64, start: UInt64, end: UInt64)
 
@@ -96,35 +102,170 @@ fn list_destination_roots(place: lowered.Place) -> List[UInt64] {
   }
 }
 
-fn describe_statement(statement: lowered.Statement, steps: mut List[Step], flows: mut List[Flow]) {
+fn find_reach(layout_env: mut memory_layout.LayoutEnvironment, lowered_type: lowered.Type, is_writable: Bool) -> Reach
+  uses Panic, RunForever
+{
+  match lowered_type {
+    Value(type_value) =>
+      if is_writable && mut layout_env.is_view(type_value) {
+        Reach.Into
+      } else {
+        Reach.Unreached
+      }
+    Pointer(target, is_writable: is_target_writable) =>
+      if is_writable {
+        Reach.Into
+      } else {
+        match find_reach(mut layout_env, target, is_writable: is_target_writable) {
+          Unreached => Reach.Unreached
+          Into | Through => Reach.Through
+        }
+      }
+    Raw(_) | Environment(_) | Evidence(_) | Capabilities(_) | Trace => Reach.Unreached
+  }
+}
+
+fn may_hold_pointer(layout_env: mut memory_layout.LayoutEnvironment, lowered_type: lowered.Type) -> Bool
+  uses Panic, RunForever
+{
+  match lowered_type {
+    Value(type_value) => mut layout_env.is_view(type_value)
+    Pointer(..) | Raw(_) | Environment(_) | Evidence(_) | Capabilities(_) | Trace => true
+  }
+}
+
+fn find_place_type(locals: List[LocalInfo], place: lowered.Place) -> Option[lowered.Type]
+  uses Panic
+{
+  let Local(local) = place.root else {
+    return None
+  }
+  var place_type = get_local_info(locals, local).lowered_type.copy()
+  for projection in place.projections {
+    if projection is Deref && place_type is Pointer(target, ..) {
+      let pointed = target.copy()
+      place_type = own pointed
+    }
+  }
+  Some(own place_type)
+}
+
+fn find_place_reach(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[LocalInfo],
+  place: lowered.Place,
+  is_writable: Bool,
+) -> Reach
+  uses Panic, RunForever
+{
+  let Some(place_type) = find_place_type(locals, place) else {
+    return Reach.Unreached
+  }
+  match find_reach(mut layout_env, place_type, is_writable: is_writable) {
+    Into => if has_deref_from(place.projections, start: 0) {
+      Reach.Through
+    } else {
+      Reach.Into
+    }
+    Unreached => Reach.Unreached
+    Through => Reach.Through
+  }
+}
+
+fn find_result_reach(layout_env: mut memory_layout.LayoutEnvironment, locals: List[LocalInfo], place: lowered.Place) -> Reach
+  uses Panic, RunForever
+{
+  let Some(place_type) = find_place_type(locals, place) else {
+    return Reach.Unreached
+  }
+  if !may_hold_pointer(mut layout_env, place_type) {
+    Reach.Unreached
+  } else if has_deref_from(place.projections, start: 0) {
+    Reach.Through
+  } else {
+    Reach.Into
+  }
+}
+
+fn add_reached_roots(reach: Reach, place: lowered.Place, receivers: mut List[UInt64], written_through: mut List[UInt64]) {
+  match reach {
+    Unreached => {}
+    Into => mut receivers.append_items(list_destination_roots(place))
+    Through => mut written_through.append_items(list_destination_roots(place))
+  }
+}
+
+fn add_passed_roots(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[LocalInfo],
+  operand: lowered.Operand,
+  receivers: mut List[UInt64],
+  written_through: mut List[UInt64],
+)
+  uses Panic, RunForever
+{
+  match operand {
+    Address(place, is_writable) =>
+      add_reached_roots(find_place_reach(mut layout_env, locals, place, is_writable: is_writable), place, mut receivers, mut written_through)
+    Copy(place) | Move(place) | MovedAddress(place) =>
+      add_reached_roots(find_place_reach(mut layout_env, locals, place, is_writable: false), place, mut receivers, mut written_through)
+    Constant(_) => {}
+  }
+}
+
+fn describe_statement(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[LocalInfo],
+  statement: lowered.Statement,
+  steps: mut List[Step],
+  flows: mut List[Flow],
+)
+  uses Panic, RunForever
+{
   var read: List[UInt64] = []
   var addressed: List[UInt64] = []
   var written: Option[UInt64] = None
-  var targets: List[UInt64] = []
+  var receivers: List[UInt64] = []
+  var written_through: List[UInt64] = []
   match statement {
     Assign(place, rvalue) => {
       collect_rvalue(rvalue, mut read, mut addressed)
-      targets = list_destination_roots(place)
+      receivers = list_destination_roots(place)
       written = collect_destination(place, mut read, mut addressed)
     }
     Call(target, arguments, result) => {
+      let is_runtime_call = target is Intrinsic(_) || target is Foreign(_)
       match target {
         Direct(..) | Intrinsic(_) | Foreign(_) => {}
         Indirect(code, environment, ..) => {
           collect_operand(code, mut read, mut addressed)
           collect_operand(environment, mut read, mut addressed)
+          add_passed_roots(mut layout_env, locals, code, mut receivers, mut written_through)
+          add_passed_roots(mut layout_env, locals, environment, mut receivers, mut written_through)
         }
-        EvidenceCall(evidence, ..) => collect_operand(evidence, mut read, mut addressed)
+        EvidenceCall(evidence, ..) => {
+          collect_operand(evidence, mut read, mut addressed)
+          add_passed_roots(mut layout_env, locals, evidence, mut receivers, mut written_through)
+        }
       }
       for argument in arguments {
         collect_operand(argument, mut read, mut addressed)
+        if !is_runtime_call {
+          add_passed_roots(mut layout_env, locals, argument, mut receivers, mut written_through)
+        }
       }
-      targets = read.copy()
-      mut targets.append_items(addressed)
+      if is_runtime_call {
+        receivers = read.copy()
+        mut receivers.append_items(addressed)
+      }
       match result {
         Discarded => {}
         Returned(place) | Written(place) => {
-          mut targets.append_items(list_destination_roots(place))
+          if is_runtime_call {
+            mut receivers.append_items(list_destination_roots(place))
+          } else {
+            add_reached_roots(find_result_reach(mut layout_env, locals, place), place, mut receivers, mut written_through)
+          }
           written = collect_destination(place, mut read, mut addressed)
         }
       }
@@ -152,8 +293,8 @@ fn describe_statement(statement: lowered.Statement, steps: mut List[Step], flows
   }
   var mentioned = addressed.copy()
   mut mentioned.append_items(read)
-  if !targets.is_empty() {
-    mut flows.push(Flow(addressed: addressed.copy(), read: read.copy(), targets: own targets))
+  if !receivers.is_empty() || !written_through.is_empty() {
+    mut flows.push(Flow(addressed: addressed.copy(), read: read.copy(), receivers: own receivers, written_through: own written_through))
   }
   mut steps.push(Step(mentioned: own mentioned, written: written))
 }
@@ -210,7 +351,7 @@ fn find_pointees(flows: List[Flow], candidates: Set[UInt64]) -> Option[Map[UInt6
   uses RunForever
 {
   var read_by: Map[UInt64, List[UInt64]] = Map.with_capacity(flows.length())
-  var received_by: Map[UInt64, List[UInt64]] = Map.with_capacity(flows.length())
+  var stored_by: Map[UInt64, List[UInt64]] = Map.with_capacity(flows.length())
   var reached_by_flow: Map[UInt64, Set[UInt64]] = Map.with_capacity(flows.length())
   var targets_by_flow: Map[UInt64, Set[UInt64]] = Map.with_capacity(flows.length())
   for flow_index in 0..flows.length() {
@@ -225,10 +366,13 @@ fn find_pointees(flows: List[Flow], candidates: Set[UInt64]) -> Option[Map[UInt6
     for local in flow.read {
       mut read_by.get_or_insert(local, default: []).push(flow_index)
     }
-    var targets: Set[UInt64] = Set.with_capacity(flow.targets.length())
-    for local in flow.targets {
+    var targets: Set[UInt64] = Set.with_capacity(flow.receivers.length())
+    for local in flow.receivers {
       mut targets.insert(local)
-      mut received_by.get_or_insert(local, default: []).push(flow_index)
+      mut stored_by.get_or_insert(local, default: []).push(flow_index)
+    }
+    for local in flow.written_through {
+      mut stored_by.get_or_insert(local, default: []).push(flow_index)
     }
     mut reached_by_flow.insert(flow_index, own reached)
     mut targets_by_flow.insert(flow_index, own targets)
@@ -264,7 +408,7 @@ fn find_pointees(flows: List[Flow], candidates: Set[UInt64]) -> Option[Map[UInt6
         }
       }
     }
-    if received_by.get(addition.local) is Some(flow_indices) {
+    if stored_by.get(addition.local) is Some(flow_indices) {
       for flow_index in flow_indices {
         var fresh: Set[UInt64] = Set.with_capacity(0)
         for local in addition.added {
@@ -318,6 +462,8 @@ fn widen(intervals: mut Map[UInt64, Interval], locals: Set[UInt64], position: UI
 }
 
 fn list_intervals(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[LocalInfo],
   bodies: List[BlockBody],
   blocks: List[UInt64],
   all_candidates: Set[UInt64],
@@ -330,7 +476,7 @@ fn list_intervals(
     var steps: List[Step] = []
     if block < bodies.length() {
       for located in bodies[block].statements {
-        describe_statement(located.statement, mut steps, mut flows)
+        describe_statement(mut layout_env, locals, located.statement, mut steps, mut flows)
       }
       if bodies[block].terminator is Some(located) {
         describe_terminator(located.terminator, mut steps)
@@ -455,6 +601,7 @@ fn list_intervals(
 }
 
 fn assign_slots(
+  layout_env: mut memory_layout.LayoutEnvironment,
   locals: List[LocalInfo],
   bodies: List[BlockBody],
   blocks: List[UInt64],
@@ -465,7 +612,7 @@ fn assign_slots(
   var slots: Map[UInt64, UInt64] = Map.with_capacity(candidates.length())
   var free: Map[lowered.Type, List[UInt64]] = Map.with_capacity(8)
   var occupants: List[Occupant] = []
-  for interval in list_intervals(bodies, blocks, candidates) {
+  for interval in list_intervals(mut layout_env, locals, bodies, blocks, candidates) {
     var still_occupied: List[Occupant] = []
     for occupant in own occupants {
       if occupant.end < interval.start {

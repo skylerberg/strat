@@ -1367,4 +1367,151 @@ let () =
     "a local that a pointer still points into keeps its declaration while the pointer is read"
     (fun () ->
       expect_declarations pointed_into ~declared:[ 0; 1 ] ~undeclared:[];
-      Codegen_support.expect_status 8 [ pointed_into ])
+      Codegen_support.expect_status 8 [ pointed_into ]);
+  let view_of_int32 = Lowered.Pointer { target = int32; writable = false } in
+  let consume =
+    Codegen_support.define_function "consume"
+      (Codegen_support.function_ ~parameters:[ 0; 1 ]
+         [
+           Codegen_support.local (Pointer { target = int32; writable = true });
+           Codegen_support.local view_of_int32;
+         ]
+         [
+           Codegen_support.block
+             [
+               Assign
+                 ( Codegen_support.at ~projections:[ Deref ] 0,
+                   Binary
+                     ( Add,
+                       Codegen_support.copy ~projections:[ Deref ] 0,
+                       Codegen_support.copy ~projections:[ Deref ] 1 ) );
+             ]
+             (Return None);
+         ])
+  in
+  let pass_to_consume viewed =
+    Codegen_support.call "consume" ~result:None
+      ~parameters:[ Pointer { target = int32; writable = true }; view_of_int32 ]
+      [
+        Address { place = Codegen_support.at 0; writable = true };
+        Address { place = Codegen_support.at viewed; writable = false };
+      ]
+      None
+  in
+  let beside_mut_argument =
+    Codegen_support.entry
+      [ Codegen_support.local int32; Codegen_support.local int32; Codegen_support.local int32 ]
+      [
+        Codegen_support.block
+          [
+            Assign (Codegen_support.at 0, Use (Codegen_support.constant_int32 0));
+            Assign (Codegen_support.at 1, Use (Codegen_support.constant_int32 3));
+            pass_to_consume 1;
+            Assign (Codegen_support.at 2, Use (Codegen_support.constant_int32 4));
+            pass_to_consume 2;
+          ]
+          (Return (Some (Codegen_support.copy 0)));
+      ]
+  in
+  Codegen_support.test
+    "locals passed beside a mut argument that cannot hold a view share a declaration" (fun () ->
+      expect_declarations beside_mut_argument ~declared:[ 0; 1 ] ~undeclared:[ 2 ];
+      Codegen_support.expect_status 7 [ consume; beside_mut_argument ]);
+  let keep =
+    Codegen_support.define_function "keep"
+      (Codegen_support.function_ ~parameters:[ 0; 1 ]
+         [
+           Codegen_support.local (Pointer { target = view_of_int32; writable = true });
+           Codegen_support.local view_of_int32;
+         ]
+         [
+           Codegen_support.block
+             [ Assign (Codegen_support.at ~projections:[ Deref ] 0, Use (Codegen_support.copy 1)) ]
+             (Return None);
+         ])
+  in
+  let view_then_sum call =
+    Codegen_support.entry
+      [
+        Codegen_support.local view_of_int32;
+        Codegen_support.local int32;
+        Codegen_support.local int32;
+        Codegen_support.local int32;
+      ]
+      [
+        Codegen_support.block
+          [
+            Assign (Codegen_support.at 1, Use (Codegen_support.constant_int32 3));
+            call;
+            Assign (Codegen_support.at 2, Use (Codegen_support.constant_int32 4));
+            Assign
+              ( Codegen_support.at 3,
+                Binary (Add, Codegen_support.copy ~projections:[ Deref ] 0, Codegen_support.copy 2)
+              );
+          ]
+          (Return (Some (Codegen_support.copy 3)));
+      ]
+  in
+  let stored_in_mut_view =
+    view_then_sum
+      (Codegen_support.call "keep" ~result:None
+         ~parameters:[ Pointer { target = view_of_int32; writable = true }; view_of_int32 ]
+         [
+           Address { place = Codegen_support.at 0; writable = true };
+           Address { place = Codegen_support.at 1; writable = false };
+         ]
+         None)
+  in
+  Codegen_support.test
+    "a local that a call may store in a mut view keeps its declaration while the view is read"
+    (fun () ->
+      expect_declarations stored_in_mut_view ~declared:[ 1; 2 ] ~undeclared:[];
+      Codegen_support.expect_status 7 [ keep; stored_in_mut_view ]);
+  let identity =
+    Codegen_support.define_function "identity"
+      (Codegen_support.function_ ~parameters:[ 0 ] ~result:view_of_int32
+         [ Codegen_support.local view_of_int32 ]
+         [ Codegen_support.block [] (Return (Some (Codegen_support.copy 0))) ])
+  in
+  let returned_as_view =
+    view_then_sum
+      (Codegen_support.call "identity" ~result:(Some view_of_int32) ~parameters:[ view_of_int32 ]
+         [ Address { place = Codegen_support.at 1; writable = false } ]
+         (Some (Codegen_support.at 0)))
+  in
+  Codegen_support.test
+    "a local that a call may return as a view keeps its declaration while the view is read"
+    (fun () ->
+      expect_declarations returned_as_view ~declared:[ 1; 2 ] ~undeclared:[];
+      Codegen_support.expect_status 7 [ identity; returned_as_view ]);
+  let callback =
+    ({ parameters = [ (Read, Codegen_support.int32) ]; result = Codegen_support.int32; uses = [] }
+      : Ground.function_type)
+  in
+  let pass_beside_lambda viewed =
+    Codegen_support.call "apply" ~result:None
+      ~parameters:[ view_of_int32; Codegen_support.value (Function callback) ]
+      [ Address { place = Codegen_support.at viewed; writable = false }; Codegen_support.copy 3 ]
+      None
+  in
+  let beside_lambda =
+    Codegen_support.entry
+      [
+        Codegen_support.local int32;
+        Codegen_support.local int32;
+        Codegen_support.local int32;
+        Codegen_support.local (Codegen_support.value (Function callback));
+      ]
+      [
+        Codegen_support.block
+          [
+            Assign (Codegen_support.at 1, Use (Codegen_support.constant_int32 3));
+            pass_beside_lambda 1;
+            Assign (Codegen_support.at 2, Use (Codegen_support.constant_int32 4));
+            pass_beside_lambda 2;
+          ]
+          (Return (Some (Codegen_support.copy 2)));
+      ]
+  in
+  Codegen_support.test "locals passed beside a lambda share a declaration" (fun () ->
+      expect_declarations beside_lambda ~declared:[ 1 ] ~undeclared:[ 2 ])

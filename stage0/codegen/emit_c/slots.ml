@@ -55,40 +55,128 @@ let collect_destination (place : Lowered.place) ~reads ~addresses =
       collect_place ~is_addressed:false place ~reads ~addresses;
       None
 
-let describe_statement (statement : Lowered.statement) =
+type flow = {
+  addressed : Lowered.local list;
+  reads : Lowered.local list;
+  receivers : Lowered.local list;
+  written_through : Lowered.local list;
+}
+
+type reach = Unreached | Into | Through
+
+let rec find_reach env ~is_writable : Lowered.ty -> reach = function
+  | Value ty -> if is_writable && Memory_layout.is_view env ty then Into else Unreached
+  | Pointer { target; writable } -> (
+      if is_writable then Into
+      else
+        match find_reach env ~is_writable:writable target with
+        | Unreached -> Unreached
+        | Into | Through -> Through)
+  | Raw _ | Environment _ | Evidence _ | Capabilities _ | Trace -> Unreached
+
+let may_hold_pointer env : Lowered.ty -> bool = function
+  | Value ty -> Memory_layout.is_view env ty
+  | Pointer _ | Raw _ | Environment _ | Evidence _ | Capabilities _ | Trace -> true
+
+let find_place_type ~local_type (place : Lowered.place) =
+  match place.root with
+  | Static _ -> None
+  | Local local ->
+      Some
+        (List.fold_left
+           (fun (ty : Lowered.ty) (projection : Lowered.projection) ->
+             match (projection, ty) with
+             | Deref, Pointer { target; _ } -> target
+             | (Field _ | Variant_field _ | Index _ | Deref), _ -> ty)
+           (local_type local) place.projections)
+
+let find_place_reach env ~local_type ~is_writable place =
+  match Option.map (find_reach env ~is_writable) (find_place_type ~local_type place) with
+  | Some Into when has_deref place -> Through
+  | Some reach -> reach
+  | None -> Unreached
+
+let find_passed_reach env ~local_type (operand : Lowered.operand) =
+  match operand with
+  | Address { place; writable } -> find_place_reach env ~local_type ~is_writable:writable place
+  | Copy place | Move place | Moved_address place ->
+      find_place_reach env ~local_type ~is_writable:false place
+  | Constant _ -> Unreached
+
+let find_result_reach env ~local_type place =
+  match find_place_type ~local_type place with
+  | Some ty when may_hold_pointer env ty -> if has_deref place then Through else Into
+  | Some _ | None -> Unreached
+
+let list_operand_roots : Lowered.operand -> Lowered.local list = function
+  | Address { place; _ } | Copy place | Move place | Moved_address place -> list_roots place
+  | Constant _ -> []
+
+let sort_by_reach reached =
+  List.fold_right
+    (fun (reach, roots) (receivers, written_through) ->
+      match reach with
+      | Unreached -> (receivers, written_through)
+      | Into -> (roots @ receivers, written_through)
+      | Through -> (receivers, roots @ written_through))
+    reached ([], [])
+
+let list_call_stores env ~local_type operands (result : Lowered.destination) =
+  sort_by_reach
+    ((match result with
+       | Discarded -> []
+       | Returned place | Written place ->
+           [ (find_result_reach env ~local_type place, list_roots place) ])
+    @ List.map
+        (fun operand -> (find_passed_reach env ~local_type operand, list_operand_roots operand))
+        operands)
+
+let describe_statement env ~local_type (statement : Lowered.statement) =
   let reads = ref [] and addresses = ref [] in
-  let written, receivers =
+  let written, (receivers, written_through) =
     match statement with
     | Assign (place, rvalue) ->
         collect_rvalue rvalue ~reads ~addresses;
-        (collect_destination place ~reads ~addresses, list_roots place)
+        (collect_destination place ~reads ~addresses, (list_roots place, []))
     | Call { target; arguments; result } -> (
-        collect_operands (list_target_operands target @ arguments) ~reads ~addresses;
-        let passed = !reads @ !addresses in
+        let operands = list_target_operands target @ arguments in
+        collect_operands operands ~reads ~addresses;
+        let stores =
+          match target with
+          | Intrinsic _ | Foreign _ ->
+              let results =
+                match result with
+                | Discarded -> []
+                | Returned place | Written place -> list_roots place
+              in
+              (results @ !reads @ !addresses, [])
+          | Direct _ | Indirect _ | Evidence_call _ ->
+              list_call_stores env ~local_type operands result
+        in
         match result with
-        | Discarded -> (None, passed)
-        | Returned place | Written place ->
-            (collect_destination place ~reads ~addresses, list_roots place @ passed))
+        | Discarded -> (None, stores)
+        | Returned place | Written place -> (collect_destination place ~reads ~addresses, stores))
     | Drop place | Free_block { place; _ } ->
         collect_place ~is_addressed:false place ~reads ~addresses;
-        (None, [])
+        (None, ([], []))
     | Echo { text; length; _ } ->
         collect_operands [ text; length ] ~reads ~addresses;
-        (None, [])
+        (None, ([], []))
     | Fail_obligation_when { test = _, left, right; message; length; reported; trace; _ } ->
         collect_operands
           (left :: right :: list_failure_operands ~message ~length ~reported ~trace)
           ~reads ~addresses;
-        (None, [])
+        (None, ([], []))
     | Fork { branches } ->
         collect_operands (List.map snd branches) ~reads ~addresses;
-        (None, [])
+        (None, ([], []))
     | Fork_range { environment; first; last; _ } ->
         collect_operands [ environment; first; last ] ~reads ~addresses;
-        (None, [])
+        (None, ([], []))
   in
   ( { mentioned = !addresses @ !reads; written },
-    if receivers = [] then None else Some (!addresses, !reads, receivers) )
+    if receivers = [] && written_through = [] then None
+    else Some { addressed = !addresses; reads = !reads; receivers; written_through } )
 
 let describe_terminator (terminator : Lowered.terminator) =
   let reads = ref [] and addresses = ref [] in
@@ -102,11 +190,11 @@ let describe_terminator (terminator : Lowered.terminator) =
       collect_operands (list_failure_operands ~message ~length ~reported ~trace) ~reads ~addresses);
   { mentioned = !reads @ !addresses; written = None }
 
-type flow = {
+type propagation = {
   mutable reached : Locals.t;
   mutable targets : Locals.t;
   sources : Lowered.local list;
-  receivers : Lowered.local list;
+  stores : Lowered.local list;
 }
 
 let pointee_work_limit = 4_000_000
@@ -115,12 +203,12 @@ let find_pointees flows ~candidates =
   let flows =
     Array.of_list
       (List.map
-         (fun (addressed, reads, receivers) ->
+         (fun (flow : flow) ->
            {
-             reached = Locals.inter (Locals.of_list addressed) candidates;
-             targets = Locals.of_list receivers;
-             sources = addressed @ reads;
-             receivers;
+             reached = Locals.inter (Locals.of_list flow.addressed) candidates;
+             targets = Locals.of_list flow.receivers;
+             sources = flow.addressed @ flow.reads;
+             stores = flow.receivers @ flow.written_through;
            })
          flows)
   in
@@ -137,7 +225,7 @@ let find_pointees flows ~candidates =
     fun local -> Option.value (Hashtbl.find_opt indexed local) ~default:[]
   in
   let read_by = index_flows (fun flow -> flow.sources)
-  and received_by = index_flows (fun flow -> flow.receivers) in
+  and stored_by = index_flows (fun flow -> flow.stores) in
   let pointees = Hashtbl.create 64 in
   let read local = Option.value (Hashtbl.find_opt pointees local) ~default:Locals.empty in
   let additions = Queue.create () in
@@ -174,13 +262,13 @@ let find_pointees flows ~candidates =
             flow.targets <- Locals.union flow.targets targets;
             Locals.iter (fun target -> add_pointees target flow.reached) targets
           end)
-        (received_by local)
+        (stored_by local)
     done
   with
   | () -> Some read
   | exception Exit -> None
 
-let list_intervals ~blocks ~candidates =
+let list_intervals env ~local_type ~blocks ~candidates =
   let flows = ref [] in
   let described =
     List.map
@@ -188,7 +276,7 @@ let list_intervals ~blocks ~candidates =
         let steps =
           List.map
             (fun statement ->
-              let step, flow = describe_statement statement in
+              let step, flow = describe_statement env ~local_type statement in
               Option.iter (fun flow -> flows := flow :: !flows) flow;
               step)
             statements
@@ -203,8 +291,7 @@ let list_intervals ~blocks ~candidates =
     | None ->
         let addressed =
           List.fold_left
-            (fun addressed (flow_addressed, _, _) ->
-              Locals.union addressed (Locals.of_list flow_addressed))
+            (fun addressed (flow : flow) -> Locals.union addressed (Locals.of_list flow.addressed))
             Locals.empty !flows
         in
         ((fun _ -> Locals.empty), Locals.diff candidates addressed)
@@ -297,7 +384,7 @@ let list_intervals ~blocks ~candidates =
        (fun local (start, finish) listed -> (local, start, finish) :: listed)
        intervals [])
 
-let assign ~local_type ~blocks ~candidates =
+let assign env ~local_type ~blocks ~candidates =
   let slots = Hashtbl.create 64 and free = Hashtbl.create 8 and occupants = ref [] in
   List.iter
     (fun (local, start, finish) ->
@@ -316,5 +403,5 @@ let assign ~local_type ~blocks ~candidates =
       in
       Hashtbl.replace slots local slot;
       occupants := (finish, slot, ty) :: occupied)
-    (list_intervals ~blocks ~candidates:(Locals.of_list candidates));
+    (list_intervals env ~local_type ~blocks ~candidates:(Locals.of_list candidates));
   slots
