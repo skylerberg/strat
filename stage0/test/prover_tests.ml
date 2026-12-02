@@ -5528,3 +5528,17 @@ let () =
       let codes = list_codes Fixtures.Prover.bound_naming_the_time_of_its_own_function in
       if codes = [] || List.mem "prover.unsupported" codes then
         Harness.fail "codes: %s" (String.concat ", " codes))
+
+let () =
+  Harness.test
+    "a plain caller of a lambda that calls an amortized-only capability method cannot read the \
+     provider's potential" (fun () ->
+      expect_a_message_saying ~says:"this function cannot read that potential"
+        (list_diagnostics
+           (sink ^ Fixtures.Prover.amortized_only_capability_method_called_through_a_lambda)));
+  Harness.test
+    "an exact caller of a callee with an O bound and a looser at-most bound is charged the at-most \
+     bound" (fun () -> expect_proven Fixtures.Prover.exact_caller_of_a_callee_with_two_bounds);
+  Harness.test
+    "a loop clause beside a bound that names a callee's time charges the callee's own bound"
+    (fun () -> expect_proven Fixtures.Prover.loop_clause_beside_an_own_bound_callee_cost_term)
