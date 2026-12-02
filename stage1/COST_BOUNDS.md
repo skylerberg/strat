@@ -14,7 +14,7 @@ contracts, and `todo` bodies.
 | Paper | What stage1 takes from it |
 |---|---|
 | Guéneau, Charguéraud, Pottier, *A Fistful of Dollars* (ESOP 2018) | A function's cost is a concrete cost function that callers see only through its domination by the stated bound. A recursive function is checked by the substitution method against a guessed shape. Domination composes under sum and product. |
-| Charguéraud, Pottier, *Verifying the Correctness and Amortized Complexity of a Union-Find Implementation in Separation Logic with Time Credits* (JAR 2017) | Potential is credits stored in a value, hidden behind the type's abstract predicate. Every operation keeps `potential + advertised cost ≥ new potential + actual cost`. |
+| Charguéraud, Pottier, *Verifying the Correctness and Amortized Complexity of a Union-Find Implementation in Separation Logic with Time Credits* (JAR 2017) | Potential is credits stored in a value, hidden behind the type's abstract predicate. Every operation keeps `potential + advertised cost ≥ new potential + actual cost`. A worst-case bound cannot draw on saved credits (§8). |
 | Mével, Jourdan, Pottier, *Time Credits and Time Receipts in Iris* (ESOP 2019) | Credits are conserved: they are split and joined, never duplicated. |
 | Hofmann, Jost (POPL 2003); Hoffmann, Aehlig, Hofmann (TOPLAS 2012); Hoffmann, Das, Weng (POPL 2017) | A call costs its caller exactly what the callee's annotation states, in the same unit as potential. |
 
@@ -109,6 +109,23 @@ its potential.
 | No, and the type publishes a bound | The published bound, read at entry |
 | No, and the type publishes no bound | None: the bound cannot be proven (`BoundError.UnreadablePotential`) |
 
+### Capabilities
+
+A capability that a function uses is an implicit parameter, and its
+provider is a value like any other: it holds its potential as
+Union-Find's abstract predicate holds its credits. A call of a
+capability method lends the provider, and the method's bound means what
+any bound means, checked in the `impl` with the provider as `self`. An
+`impl` that spends credits it saved needs an amortized bound in the
+capability, as Union-Find's `find` advertises an amortized cost.
+
+The provider's potential is paid when the provider is constructed, so
+a `provide` block charges nothing. A plain caller of an amortized-only
+capability method counts the provider's entry potential, as for any
+lent parameter (`Parameter.Provider`). A function that is generic over
+the capability cannot read that potential, so it states an amortized
+bound instead.
+
 ### The domination check
 
 Let `A` be the sum of the positive coefficients of the monomials of
@@ -182,6 +199,7 @@ type at once.
 | A plain `O(n)` function that pushes `n` items onto a list it creates | Accepted | The list's potential was paid by the calls that made it |
 | A plain bound that pushes onto a parameter of an opaque type from another package with no published bound | Rejected: `UnreadablePotential` | The entry potential cannot be counted |
 | A `<= n` or `== n` bound that calls an `O(1)` callee | Rejected: `NoConstantCharges` | An exact bound cannot hold a domination constant |
+| A plain bound that calls an amortized-only method of a capability that the function uses | Rejected: `UnreadablePotential` | The provider is an implicit parameter whose potential the function cannot read |
 
 ## Language in stage1
 
@@ -196,6 +214,8 @@ type at once.
 | Plain caller of an amortized-only callee | Counts the bound plus the entry potential of each lent or transferred parameter | Counts the bound plus the potential spent, offset by potential saved |
 | Crediting a potential decrease | An amortized bound credits it in every coefficient; a plain bound never does | Unless a blocked holder |
 | A repeated `cost potential` clause | Rejected with `RepeatedClause` | The second clause is ignored |
+| A capability method's bound | Means what any bound means, checked with the provider as `self` | Covers the change in the provider's potential, whether plain or amortized |
+| `provide` | Charges nothing: the provider's potential was paid when it was constructed | The enclosing plain bound pays the provider's initial potential |
 | A `for` loop over a cursor | `next` is called as any callee, and its contract is not read for costs | `next`'s cost clauses are read, and a loop whose `next` has none that it can read is rejected as `UnreadableCursor` |
 
 ## The interface: `prover.cost_bounds`
@@ -210,7 +230,7 @@ names a domination constant or a monomial.
 |---|---|---|
 | `cost_expression.truss` | `CostExpression` with `zero`, `of_exact`, `plus`, `minus`, `times`, `from_term`, `coefficient_count`, `coefficients`, `with_coefficients`; `CostTermValue` | `DominationConstant`, `Monomial`, and the rest of the algebra: `coefficient`, `exact`, `constant_monomials`, `is_exact`, `of_monomial`, `of_constant`, `times_monomial`, `sum`, `choose`, `positive_part`, `constant_units`, `least` |
 | `bounds.truss` | `Resource` (with `Calls`), `CallTarget`, `BoundKind`, `BoundShape`, `Bound`, `BoundOwner`, `BoundReference`, `is_exact`, `may_hold_potential`, `domination_constant` | `budget`, `charge_for`, `CallTarget.covers`, the witnesses `2^17` and `2^16` |
-| `calls.truss` | `CallSite`, `CalleeBound`, `CallReach`, `TargetReach`, `CallSummary`, `CallCharge` | Charge selection: `counts`, `has_bound`, `charged_kind`, `is_candidate`, `candidate_charges`, `least_charge`, `find_reach`, `charge_receiving_targets`, `select_charge`, `charges_parameter_potential`, `charge_call` |
+| `calls.truss` | `CallSite`, `CalleeBound`, `Parameter`, `CallReach`, `TargetReach`, `CallSummary`, `CallCharge` | Charge selection: `counts`, `has_bound`, `charged_kind`, `is_candidate`, `candidate_charges`, `least_charge`, `find_reach`, `charge_receiving_targets`, `select_charge`, `charges_parameter_potential`, `charge_call` |
 | `ownership.truss` | `PotentialOwners` with `for_program` and `visibility`; `PotentialVisibility` | `owner`, `has_public_fields`, `has_published_bound`, `can_read_fields` |
 | `plan.truss` | `BoundPlan`, `plan_bound`, `charge_of` | None |
 | `path_cost.truss` | `PathCost` with `zero`, `charge_steps`, `charge_call`, `record_step_potential_change`, `join`, `since`, `repeated` | None |
@@ -298,8 +318,9 @@ The old accounting is removed. Each place where the module plugs in is a
 | `check_loop_iterations` | `core/loop_costs.truss` | `domination_for` on `PathCost.since` of an iteration |
 | `leave_loop_costs`, three holes | `core/loop_costs.truss` | the plan's budget and `PathCost.since` |
 | `write_through_place` | `core/reader.truss` | `record_step_potential_change` for a field or element write |
-| `read_provide` | `core/reader.truss` | `record_step_potential_change` for each provided value |
 | `apply_construct` | `core/values.truss` | `record_step_potential_change` for the constructed value |
+
+`read_provide` has no hole: a `provide` block charges nothing.
 
 A loop needs no measure of gained potential. An iteration's `PathCost`
 holds its potential change, so `domination_for` counts an amortized
@@ -390,6 +411,8 @@ with `truss test -C stage1/toolchain/prover`:
   does not.
 - A plain caller is charged the callee's plain bound when the callee
   also states an amortized one.
+- A plain bound cannot spend the potential of a provider that it
+  cannot read.
 - A callee's `calls` bound counts only the target it names; the bounds
   of two receiving parameters add up; an unreached call is charged zero;
   a bound on a capability covers its methods; an untracked call is
@@ -426,3 +449,4 @@ changes are done. What remains:
 | Whether an exact bound, `<=` or `==`, counts potential | Yes, as any plain bound does: it covers the potential increase, in the exact part. Potential written in a callee's constants makes an exact bound unprovable, through `NoConstantCharges`, as it should: an exact bound cannot depend on a hidden constant. |
 | What `time(g)` in a function's own bound means | An atom that stands for `g`'s charge, which is constant because `g`'s bound mentions no parameter. The function's check charges each call to `g` the atom, in the kind of `g`'s bound, so the budget stays exact and `plan_bound` applies. A caller replaces the atom with `g`'s charge through `from_term`: Fistful's composition of dominated functions. |
 | A callee cost term that names a member of the recursion cycle being checked | Rejected by the prover. That member's constants are determined by the check that would use them, so the induction in "Why the goals suffice" cannot close. |
+| How a capability's provider holds potential | As any value does, in Union-Find's way: a capability method's bound means what any bound means, `provide` charges nothing, and a plain caller of an amortized-only capability method counts the provider's entry potential. The rules of SPECIFICATION.md that a plain `impl` bound covers the provider's potential and that `provide` pays it are dropped: they let a plain bound hold for a call that spends saved credits, so the bound was not a bound on the actual cost. |
