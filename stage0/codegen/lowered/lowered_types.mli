@@ -159,16 +159,15 @@ type destination = Discarded | Returned of place | Written of place
 type statement =
   | Assign of place * rvalue
   | Call of { target : target; arguments : operand list; result : destination }
-  | Drop of place
-  | Echo of { text : operand; length : operand; site : site }
-  | Fail_obligation_when of {
-      test : test;
-      message : operand;
-      length : operand;
+  | Check_obligation of {
+      violation : test;
+      message : string;
       site : site;
       reported : operand option;
       trace : operand option;
     }
+  | Drop of place
+  | Echo of { text : operand; length : operand; site : site }
   | Free_block of { place : place; variant : string }
   | Fork of { branches : (int * operand) list }
   | Fork_range of { body : int; environment : operand; first : operand; last : operand }

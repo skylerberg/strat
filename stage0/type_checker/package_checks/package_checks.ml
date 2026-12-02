@@ -571,7 +571,7 @@ let check_type lookups ~list_contained (declaration : Names.declaration) =
   check_recursion lookups ~list_contained declaration (read_definition lookups declaration)
 
 let must_be_used (lookups : Lookups.t) (declaration : Names.declaration) =
-  (match declaration.visibility with Private | Internal -> true | Public | Public_opaque -> false)
+  (not (Names.is_public declaration.visibility))
   && declaration.key.ordinal = 0
   && Option.is_none (lookups.names.find_container declaration.key)
   && Option.is_none (Well_known.of_path declaration.key.path)
@@ -620,6 +620,120 @@ let list_uses (form : Core.t) =
     form.definition;
   !used
 
+let list_function_values (form : Core.t) =
+  let values = ref [] in
+  Core_walk.walk_definition
+    {
+      Core_walk.ignore_all with
+      expression =
+        (fun (node : Core.expression) ->
+          match node.kind with Function_value { path; _ } -> values := path :: !values | _ -> ());
+    }
+    form.definition;
+  !values
+
+let has_fixed_parameters (lookups : Lookups.t) (key : Names.key) =
+  Option.is_some (lookups.names.find_container key)
+  || Path.is_entry_point key.path
+  || Option.is_some (Well_known.of_path key.path)
+  || Option.is_some (Well_known.find_method key.path)
+  || Option.is_some (Intrinsic.find_contract_operation key.path)
+  || lookups.is_function_value key.path
+
+let find_local_read : Core.operand -> (Core.local * Core.origin) option = function
+  | Place (Local { local; origin; _ }) | Value { kind = Use (Local { local; origin; _ }); _ } ->
+      Some (local, origin)
+  | Place _ | Value _ -> None
+
+let list_forwarded_reads (key : Names.key) (form : Core.t) =
+  match form.definition with
+  | Function { parameters; _ } ->
+      let forwarded = ref [] in
+      let forward position (argument : Core.argument) =
+        match (find_local_read argument.value, List.nth_opt parameters position) with
+        | Some (local, Written read), Some (parameter : Core.parameter) when local = parameter.local
+          ->
+            forwarded := read :: !forwarded
+        | _ -> ()
+      in
+      Core_walk.walk_definition
+        {
+          Core_walk.ignore_all with
+          expression =
+            (fun (node : Core.expression) ->
+              match node.kind with
+              | Call { callee = { target = Function { path; _ }; _ }; arguments; _ }
+                when Path.equal path key.path ->
+                  List.iteri forward arguments
+              | _ -> ());
+        }
+        form.definition;
+      !forwarded
+  | _ -> []
+
+let list_forwarded_names (definition : Syntax.definition) forwarded_reads =
+  let names = ref [] in
+  Syntax_walk.walk_definition
+    {
+      Syntax_walk.ignore_all with
+      expression =
+        (fun (value : Syntax.expression) ->
+          match value.kind with
+          | Name name when List.mem value.id forwarded_reads -> names := name.id :: !names
+          | _ -> ());
+    }
+    definition;
+  !names
+
+let is_read_in (resolved : Resolve.resolved) ~forwarded_names =
+  let is_read = Array.make (Array.length resolved.names) false in
+  Array.iteri
+    (fun index target ->
+      match target with
+      | Some (Resolve.Local binding)
+        when binding < Array.length is_read && not (List.mem index forwarded_names) ->
+          is_read.(binding) <- true
+      | _ -> ())
+    resolved.names;
+  fun binding -> binding >= Array.length is_read || is_read.(binding)
+
+let check_parameters (lookups : Lookups.t) (declaration : Names.declaration) =
+  let key = declaration.key in
+  let definition = read_definition lookups declaration in
+  match definition.kind with
+  | Function { signature; _ } when not (has_fixed_parameters lookups key) -> (
+      let resolved =
+        Resolve.merge (List.map (fun section -> lookups.read_resolved section key) Resolve.sections)
+      in
+      match resolved.holes with
+      | _ :: _ -> []
+      | [] ->
+          let is_read =
+            is_read_in resolved
+              ~forwarded_names:
+                (list_forwarded_names definition
+                   (list_forwarded_reads key (lookups.read_body_form key)))
+          in
+          List.filter_map
+            (fun (parameter : Syntax.parameter) ->
+              match parameter.kind with
+              | Named_parameter { name; _ } when not (is_read name.id) ->
+                  Some
+                    {
+                      key;
+                      diagnostic =
+                        Catalog.Package_usage
+                          (Unused_parameter
+                             {
+                               parameter = Written name.id;
+                               name = name.text;
+                               definition = key.path;
+                             });
+                    }
+              | Named_parameter _ | Self_parameter _ | Parameter_error -> None)
+            signature.parameters)
+  | _ -> []
+
 let find_name (definition : Syntax.definition) : Core.origin =
   match definition.kind with
   | Function { signature; _ } | Method_declaration signature ->
@@ -630,13 +744,13 @@ let find_name (definition : Syntax.definition) : Core.origin =
   | _ -> raise_bug "an unused definition that is neither a function nor a constant"
 
 let report_unused (lookups : Lookups.t) (declaration : Names.declaration) ~is_named =
-  let kind : Catalog.Unexported.definition_kind =
+  let kind : Catalog.Package_usage.definition_kind =
     match declaration.kind with Constant | Member_constant -> Constant | _ -> Function
   in
   {
     key = declaration.key;
     diagnostic =
-      Catalog.Unexported
+      Catalog.Package_usage
         (Unused_definition
            {
              name = find_name (read_definition lookups declaration);
@@ -752,7 +866,7 @@ let classify_uses (lookups : Lookups.t) (stale : Names.declaration list) =
          else classified)
        decided [])
 
-let check_unexported (lookups : Lookups.t) use (declaration : Names.declaration) =
+let check_definition_use (lookups : Lookups.t) use (declaration : Names.declaration) =
   if must_be_used lookups declaration then
     match use with
     | Unused { is_named } -> [ report_unused lookups declaration ~is_named ]
@@ -765,7 +879,8 @@ type check =
   | Type of Names.key
   | Instantiation of Names.key
   | Test of Names.key
-  | Unexported of Names.key * use
+  | Parameters of Names.key
+  | Definition_use of Names.key * use
 
 let check_definition (lookups : Lookups.t) key check_declaration =
   let names = lookups.names in
@@ -781,4 +896,5 @@ let run (lookups : Lookups.t) check =
   | Type key -> check_definition lookups key (check_type lookups ~list_contained)
   | Instantiation key -> check_definition lookups key (report_growing_cycle lookups)
   | Test key -> check_definition lookups key (check_test lookups)
-  | Unexported (key, use) -> check_definition lookups key (check_unexported lookups use)
+  | Parameters key -> check_definition lookups key (check_parameters lookups)
+  | Definition_use (key, use) -> check_definition lookups key (check_definition_use lookups use)

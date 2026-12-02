@@ -37,7 +37,7 @@ let lower (context : Context.t) (function_ : Libc.function_) =
   let builder = context.builder in
   let env = context.env in
   let emit_uint64 = Context.emit_uint64 context in
-  let fail_obligation_when = Context.fail_obligation_when context in
+  let check_obligation = Context.check_obligation context in
   if not (Libc.is_available (Memory_layout.system env) function_) then begin
     Context.panic context
       (Printf.sprintf "this system's C library has no %s" (Libc.show_function function_));
@@ -140,23 +140,24 @@ let lower (context : Context.t) (function_ : Libc.function_) =
         | Some (Room (_, extent)) ->
             Option.iter
               (fun count ->
-                fail_obligation_when
-                  (Test (Greater, count, Context.compute_room context (read_place index)))
+                check_obligation
+                  ~violation:
+                    (Test (Greater, count, Context.compute_room context (read_place index)))
                   "a call of the C library with less room than it writes")
               (find_count extent)
         | Some (Elements_to_change (_, extent)) ->
             Option.iter
               (fun count ->
-                fail_obligation_when
-                  (Test (Greater, count, Context.copy_length (read_place index)))
+                check_obligation
+                  ~violation:(Test (Greater, count, Context.copy_length (read_place index)))
                   "a call of the C library with fewer elements than it mutates")
               (find_count extent)
         | Some (Elements (element, extent)) -> (
             let view = read_place index in
             match find_count extent with
             | Some count ->
-                fail_obligation_when
-                  (Test (Greater, count, Context.copy_length view))
+                check_obligation
+                  ~violation:(Test (Greater, count, Context.copy_length view))
                   "a call of the C library with fewer elements than it reads"
             | None ->
                 let message = "a call of the C library with text that does not end with a zero" in
@@ -166,15 +167,16 @@ let lower (context : Context.t) (function_ : Libc.function_) =
                   | _ ->
                       Context.raise_bug "a C library row reads up to a zero that is not an integer"
                 in
-                fail_obligation_when
-                  (Test (Equal, Context.copy_length view, Lowered.make_uint64_constant 0))
+                check_obligation
+                  ~violation:
+                    (Test (Equal, Context.copy_length view, Lowered.make_uint64_constant 0))
                   message;
                 let last =
                   emit_uint64
                     (Binary (Subtract, Context.copy_length view, Lowered.make_uint64_constant 1))
                 in
-                fail_obligation_when
-                  (Test (Not_equal, Copy (Storage.index_element view last), zero))
+                check_obligation
+                  ~violation:(Test (Not_equal, Copy (Storage.index_element view last), zero))
                   message)
         | Some (Value _ | Written _ | Always _ | Fixed _) | None -> ())
       passed;

@@ -217,6 +217,7 @@ module Code : sig
 
   type usage =
     | Unused_variable
+    | Unused_parameter
     | Unused_function
     | Unused_constant
     | Unused_capability

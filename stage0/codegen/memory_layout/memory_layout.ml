@@ -56,10 +56,17 @@ type env = {
   compute_shape : env -> Ground.ty -> shape;
   layouts : t Type_table.t;
   in_progress : unit Type_table.t;
+  decided_views : bool Type_table.t;
 }
 
 let create system ~compute_shape =
-  { system; compute_shape; layouts = Type_table.create 64; in_progress = Type_table.create 8 }
+  {
+    system;
+    compute_shape;
+    layouts = Type_table.create 64;
+    in_progress = Type_table.create 8;
+    decided_views = Type_table.create 64;
+  }
 
 let system env = env.system
 let compute_shape env ty = env.compute_shape env ty
@@ -373,6 +380,51 @@ let rec to_string layout =
     (match layout.niche with None -> "" | Some niche -> " " ^ show_niche niche)
 
 let has_zero_size env ty = (of_type env ty).size = 0
+
+let list_scalar_types = function
+  | Pointer (Data ty | Block (ty, _)) | Nullable_pointer (Data ty | Block (ty, _)) -> [ ty ]
+  | Pointer (Code _ | Opaque)
+  | Nullable_pointer (Code _ | Opaque)
+  | Integer _ | Float32 | Float64 | Bool | Character ->
+      []
+
+let list_member_types = function Typed ty -> [ ty ] | Raw scalar -> list_scalar_types scalar
+let list_field_types fields = List.concat_map (fun (_, member) -> list_member_types member) fields
+
+let list_shape_types : shape -> Ground.ty list = function
+  | Scalar scalar -> list_scalar_types scalar
+  | Record fields -> list_field_types fields
+  | Sum variants ->
+      List.concat_map (fun (variant : variant_shape) -> list_field_types variant.fields) variants
+  | Array (element, _) | View_pointer element -> [ element ]
+
+let list_contained_types env (ty : Ground.ty) =
+  match ty with
+  | Function _ | Never -> []
+  | Named { arguments; _ } ->
+      List.filter_map (function Ground.Type argument -> Some argument | Value _ -> None) arguments
+      @ list_shape_types (compute_shape env ty)
+
+let is_view env ty =
+  match Type_table.find_opt env.decided_views ty with
+  | Some decided -> decided
+  | None ->
+      let visited = Type_table.create 16 in
+      let rec reaches_view (ty : Ground.ty) =
+        (not (Type_table.mem visited ty))
+        && begin
+          Type_table.replace visited ty ();
+          match (ty, Type_table.find_opt env.decided_views ty) with
+          | Function _, _ -> true
+          | _, Some decided -> decided
+          | (Named _ | Never), None ->
+              Option.is_some (Ground.find_viewed ty)
+              || List.exists reaches_view (list_contained_types env ty)
+        end
+      in
+      let decided = reaches_view ty in
+      Type_table.replace env.decided_views ty decided;
+      decided
 
 let is_indirect env ty variant =
   let is_block (payload : t) =

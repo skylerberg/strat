@@ -127,16 +127,10 @@ let make_lowered name = Lowered (make_code_item name)
 let make_test_key name = Test_key (make_code_item name)
 let make_unit profile name = Unit (profile, make_code_item name)
 
-let rec locate_module : Path.t -> Path.module_ = function
-  | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } | Law_proof { module_; _ } ->
-      module_
-  | Method { owner; _ } | Member_constant { owner; _ } | Default { owner; _ } -> locate_module owner
-  | Unresolved { file; _ } -> file.module_
-
 let list_units_of definitions : Database.For_testing.computed list =
   List.concat_map
     (fun path ->
-      let key : Names.key = { module_ = locate_module path; path; ordinal = 0 } in
+      let key : Names.key = { module_ = Path.locate_module path; path; ordinal = 0 } in
       List.concat_map
         (fun stage : Database.For_testing.computed list ->
           [
@@ -2450,10 +2444,10 @@ let () =
   expect_the_same_work_at_two_sizes "adding a function that nothing uses" (fun database ->
       Database.update database
         [ (first_part, Some (snd (make_part 0 "1") ^ "fn spare() -> Int64 { 4 }\n")) ]);
-  expect_the_same_work_at_two_sizes "an edit that adds a use of an unexported function"
+  expect_the_same_work_at_two_sizes "an edit that adds a use of a private function"
     ~make_part:make_helped_part
     (edit_first_part make_helped_part "helper0()");
-  expect_the_same_work_at_two_sizes "an edit that removes the last use of an unexported function"
+  expect_the_same_work_at_two_sizes "an edit that removes the last use of a private function"
     ~make_part:make_helped_part (fun database ->
       Database.update database
         [
@@ -2669,6 +2663,18 @@ let () =
       ([ make_body "" ], [ ("app.main", 0) ]);
       ([ make_body "  let unread = 2\n" ], [ ("app.main", 1) ]);
     ];
+  let make_caller body =
+    ("app.main", "fn zero(count: Int64) -> Int64 { 0 }\npublic fn top() -> Int64 {\n" ^ body ^ "}\n")
+  in
+  let names_zero_as_a_value = make_caller "  let read = zero\n  read(1)\n" in
+  expect_reports_after_edits
+    "an unused parameter is reported while no other body names its function as a value"
+    ~code:"usage.unused_parameter"
+    [
+      ([ names_zero_as_a_value ], [ ("app.main", 0) ]);
+      ([ make_caller "  zero(1)\n" ], [ ("app.main", 1) ]);
+      ([ names_zero_as_a_value ], [ ("app.main", 0) ]);
+    ];
   let expect_unused_after_edits name texts =
     expect_reports_after_edits name ~code:"usage.unused_function"
       (List.map (fun (text, count) -> ([ ("app.main", text) ], [ ("app.main", count) ])) texts)
@@ -2677,7 +2683,7 @@ let () =
   let helper_and_user = helper ^ "public fn top() -> Int64 { helper() }\n" in
   let helper_alone = helper ^ "public fn top() -> Int64 { 2 }\n" in
   expect_unused_after_edits
-    "an unexported function is reported while no body uses it, and at no other time"
+    "an internal function is reported while no body uses it, and at no other time"
     [ (helper_and_user, 0); (helper_alone, 1); (helper_and_user, 0) ];
   let make_chain top =
     "internal fn leaf() -> Int64 { 1 }\ninternal fn middle() -> Int64 { leaf() }\n" ^ top
@@ -2701,7 +2707,7 @@ let () =
       (make_cycle "public fn top() -> Int64 { pong(1) }\n", 0);
     ];
   expect_unused_after_edits
-    "a function that becomes unexported and unused is reported with the functions that only it uses"
+    "a function that becomes internal and unused is reported with the functions that only it uses"
     [
       (helper_and_user, 0);
       (helper ^ "internal fn top() -> Int64 { helper() }\n", 2);
@@ -2716,7 +2722,7 @@ let () =
       (make_dead_chain "public fn top() -> Int64 { 2 }\n", 3);
     ];
   expect_unused_after_edits
-    "no unexported function is reported while a body of its package fails to check"
+    "no internal function is reported while a body of its package fails to check"
     [
       (helper_and_user, 0);
       (helper ^ "public fn top() -> Int64 { \"one\" }\n", 0);
@@ -2725,7 +2731,7 @@ let () =
       (helper_and_user, 0);
     ];
   expect_unused_after_edits
-    "an unexported function whose definition has a syntax error after its name is not reported"
+    "an internal function whose definition has a syntax error after its name is not reported"
     [
       ("public fn top() -> Int64 { 2 }\ninternal fn helper( -> Int64 { 1 }\n", 0); (helper_alone, 1);
     ];

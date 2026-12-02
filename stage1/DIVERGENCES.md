@@ -39,7 +39,6 @@ do not want to pot them.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a test declares Panic or RunForever, which leaves it deterministic" | stage1 does not tell a deterministic test from an external one, so its `truss test` cannot cache a test's result. | Regression |
 | "a trait whose header did not parse satisfies every bound that names it" | stage1 reports `types.unsatisfied_bound` at a bound that names a trait whose header did not parse. | Regression |
 
 ## Core forms
@@ -55,10 +54,6 @@ do not want to pot them.
 |---|---|---|
 | "a capability's name alone grants only one of the prelude" | stage1 reports the call as `capabilities.not_granted`, as stage0 does, but reports no problem with the grant itself: a grant of `Ledger` names no capability of the prelude, and stage0 reports it as `Not_a_capability`. | Regression |
 | "a call that a `for` loop makes is named by the loop" | stage1 names the loop's call as "this call" and does not say that the `for` loop makes it. | Regression |
-| "a capability's implementation cannot take only the callbacks that terminate" | stage1 reports `types.signature_mismatch` at the impl and also the errors that follow from the wrong signature in its body. | Regression |
-| "an impl cannot swap the capability parameters of its trait's callbacks" | As above. | Regression |
-| "an impl cannot take only the callbacks that terminate where its trait takes any" | As above. | Regression |
-| "an impl cannot take only the callbacks that use no capability" | As above. | Regression |
 | "providing a dependency's type checks the grants for the capabilities of its impls" | stage1 reports `capabilities.not_an_implementation` and `capabilities.not_available` where stage0 reports `capabilities.not_granted`. | Regression |
 
 ## Logic
@@ -104,12 +99,6 @@ probe, so the test has nothing to read.
 | "a program reads the seed that TRUSS_SEED states" | As above. | Neutral |
 | "the test runner reports each test's outcome, message, and echo output, a leak, and a worker that ends without a word" | The test builds a test program from fragments it writes by hand, among them one that leaks a block and one that calls `exit`. stage1's backend builds a test program only from the tests it lowers itself, so a test cannot give it such fragments. | Neutral |
 
-## Command-line interface
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "the status line is cut by characters, never inside one" | stage1's status line hands its text to the terminal whole and cuts nothing to the terminal's width, so a status longer than the terminal wraps, and erasing it with `\r` leaves its first rows on the screen. | Regression |
-
 ## Type inference
 
 | stage0 test | Divergence | Verdict |
@@ -140,8 +129,6 @@ probe, so the test has nothing to read.
 | "a capability parameter takes no written type argument" | As above. | Regression |
 | "a variant that its type does not have is one error" | As above. | Regression |
 | "explicit type arguments give exactly the function's own" | As above. | Regression |
-| "a call to a function whose signature fails a check reports nothing" | stage1 checks a call of a function whose signature has an error, and reports a mismatch at the call besides the error in the signature. | Regression |
-| "the body of an impl's method whose signature is not its trait's is not checked" | As above: stage1 checks the method's body against its wrong signature and reports errors there. | Regression |
 | "a constant of another type is not a type argument in an expression" | stage1 reports `types.cannot_infer` besides the mismatch of the constant. | Regression |
 | "a constant whose value calls a function is one error as a type argument" | stage1 also reports `types.cannot_infer` at the type argument. | Regression |
 | "a goal whose output cannot be inferred reports no later failure" | stage1 reports `types.unknown_member` before `types.cannot_infer`, in the other order. | Neutral |

@@ -34,7 +34,7 @@ type diagnostic =
   | Usage of Usage.t
   | Ownership of Ownership.t
   | Package of Package.t
-  | Unexported of Unexported.t
+  | Package_usage of Package_usage.t
   | Prover of Prover.t
 
 let describe : diagnostic -> description = function
@@ -45,7 +45,7 @@ let describe : diagnostic -> description = function
   | Usage diagnostic -> Usage_description.describe diagnostic
   | Ownership diagnostic -> Ownership_description.describe diagnostic
   | Package diagnostic -> Package_description.describe diagnostic
-  | Unexported diagnostic -> Unexported_description.describe diagnostic
+  | Package_usage diagnostic -> Package_usage_description.describe diagnostic
   | Prover diagnostic -> Prover_description.describe diagnostic
 
 let is_error diagnostic = (describe diagnostic).severity = Error
@@ -67,6 +67,6 @@ module Usage = Usage
 module Ownership = Ownership
 module Ownership_description = Ownership_description
 module Package = Package
-module Unexported = Unexported
+module Package_usage = Package_usage
 module Prover = Prover
 module Prover_description = Prover_description

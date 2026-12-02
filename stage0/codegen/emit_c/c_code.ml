@@ -312,6 +312,13 @@ let render_statement (emission : Emission.t) fc (statement : Lowered.statement) 
           | Some (place, _) -> render_assignment place call
           | None -> render_call_statement call)
       | Discarded | Written _ -> render_call_statement call)
+  | Check_obligation { violation; message; site; reported; trace } ->
+      render_call_statement
+        (render_runtime_call "TRUSS_CHECK_OBLIGATION"
+           (C_values.render_comparison emission fc violation
+           :: render_panic_arguments emission fc ~message:(Constant (Bytes message))
+                ~length:(Lowered.make_uint64_constant (String.length message))
+                ~site ~reported ~trace))
   | Drop place -> (
       match C_values.render_place emission fc place with
       | None -> C_text.empty
@@ -332,11 +339,6 @@ let render_statement (emission : Emission.t) fc (statement : Lowered.statement) 
              render_required length ~description:"an echo";
              Emission.render_site emission site;
            ])
-  | Fail_obligation_when { test; message; length; site; reported; trace } ->
-      render_call_statement
-        (render_runtime_call "TRUSS_FAIL_OBLIGATION_WHEN"
-           (C_values.render_comparison emission fc test
-           :: render_panic_arguments emission fc ~message ~length ~site ~reported ~trace))
   | Free_block { place; variant } -> (
       match C_values.render_place emission fc place with
       | Some (text, Value sum) ->
