@@ -85,7 +85,7 @@ let check_body context (actions : Actions.t) moves =
     (fun local (info : Mir.local_info) ->
       match info.kind with
       | Source { local = core; _ } -> Context.Local_table.replace mir_local core local
-      | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> ())
+      | Temporary | Lent _ -> ())
     actions.body.locals;
   let is_live_after ({ block; index } : Actions.position) core =
     match Context.Local_table.find_opt mir_local core with

@@ -9,8 +9,6 @@ type local_kind =
   | Source of { local : source_local; mode : Language.Mode.t; is_var : bool; is_binding : bool }
   | Temporary
   | Lent of Language.Mode.t
-  | Ghost of int
-  | Ghost_parameter of int
 
 type local_info = {
   kind : local_kind;
@@ -137,6 +135,7 @@ and specification =
       body : block;
     }
   | Ghost_call of { function_ : int; arguments : operand list }
+  | Ghost of int
 
 and case = { tests : block; guard : block option; value : block }
 
@@ -273,8 +272,15 @@ and ghost_function = {
   definition : ghost_definition;
 }
 
+and ghost_declaration = { ghost_type : Types.ty; initial : formula }
 and nested_tree = { body : body; lambdas : body array }
-and t = { body : body; lambdas : body array; ghost_functions : ghost_function array }
+
+and t = {
+  body : body;
+  lambdas : body array;
+  ghosts : ghost_declaration array;
+  ghost_functions : ghost_function array;
+}
 
 type 'code default = { variant : string option; name : string; value : 'code }
 type requirement = { clause : formula; is_executable : bool }

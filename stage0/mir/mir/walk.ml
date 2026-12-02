@@ -28,7 +28,7 @@ let list_nested_blocks (statement : Tree.statement) : Tree.block list =
               | Convert _ | Copy _ | Function_value _ | Lambda _ | Value_parameter _
               | Specification
                   ( Result | Entry _ | Visited | Final_result | Identical _ | Applied _
-                  | Method_cost _ | Map _ | Ghost_call _ ) );
+                  | Method_cost _ | Map _ | Ghost_call _ | Ghost _ ) );
             _;
           }
       | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _
@@ -87,7 +87,8 @@ let visit_rvalue visit origin (rvalue : Tree.rvalue) =
       visit_operand start;
       visit_operand stop
   | Function_value _ | Value_parameter _
-  | Specification (Result | Entry _ | Visited | Final_result | Quantified { range = Over_type _; _ })
+  | Specification
+      (Result | Entry _ | Visited | Final_result | Ghost _ | Quantified { range = Over_type _; _ })
     ->
       ()
 
@@ -187,6 +188,10 @@ and visit_nested ~on_locals ~on_value visit (nested : Tree.nested_tree) =
 and visit_code ~on_locals ~on_value visit (code : Tree.t) =
   visit_body ~on_locals ~on_value visit code.body;
   Array.iter (visit_body ~on_locals ~on_value visit) code.lambdas;
+  Array.iter
+    (fun (declaration : Tree.ghost_declaration) ->
+      visit_formula ~on_locals ~on_value visit declaration.initial)
+    code.ghosts;
   Array.iter (visit_ghost_function ~on_locals ~on_value visit) code.ghost_functions
 
 let iter_code visit code = visit_code ~on_locals:ignore ~on_value:ignore visit code
@@ -214,6 +219,17 @@ let iter_run_bodies visit (body : Tree.body) lambdas =
   Array.iter (fun (lambda : Tree.body) -> iter_run_block visit lambda.code) lambdas
 
 let iter_run_code visit (code : Tree.t) = iter_run_bodies visit code.body code.lambdas
+
+let list_assigned_ghosts (blocks : Tree.block list) =
+  let assigned = ref [] in
+  List.iter
+    (iter_run_block (fun (statement : Tree.statement) ->
+         match statement.kind with
+         | Basic (Ghost_assign { ghost; _ } | Ghost_choose { ghost; _ }) ->
+             assigned := ghost :: !assigned
+         | _ -> ()))
+    blocks;
+  List.sort_uniq compare !assigned
 
 let iter_run_nested visit (nested : Tree.nested_tree) =
   iter_run_bodies visit nested.body nested.lambdas
@@ -316,10 +332,9 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
         | Jump (Cancel { winner; returned; _ }) ->
             note_local origin winner;
             Option.iter (fun (_, local) -> note_local origin local) returned
-        | Basic (Ghost_assign { ghost; _ } | Ghost_choose { ghost; _ }) -> note_local origin ghost
         | Basic
             ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
-            | Proof _ | Evaluated_assert _ )
+            | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
         | Assert_by_bit_vector _ | While _ | Fork _ | Resume _
         | For { iteration = Range _; _ }
         | Yield (Use _ | Take _ | Immediate _)

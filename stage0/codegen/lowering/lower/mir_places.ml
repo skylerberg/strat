@@ -31,7 +31,7 @@ let lookup_local_info state local = (require_mir_frame state).body.locals.(local
 let find_core_local state local =
   match (lookup_local_info state local).kind with
   | Source { local; _ } -> Some local
-  | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None
+  | Temporary | Lent _ -> None
 
 let find_local_name state local = Option.bind (find_core_local state local) Mir.find_local_name
 
@@ -52,11 +52,7 @@ let rec locate_local state local : Lowered.place =
   | _ -> allocate_place state local
 
 and allocate_place state local : Lowered.place =
-  let info = lookup_local_info state local in
-  (match info.kind with
-  | Ghost _ | Ghost_parameter _ -> Definitions.raise_bug "code that runs names a ghost local"
-  | Source _ | Temporary | Lent _ -> ());
-  let ty = Lowering.ground state info.type_ in
+  let ty = Lowering.ground state (lookup_local_info state local).type_ in
   let place = Lowering.allocate_local state ?name:(find_local_name state local) (Value ty) in
   bind_local state local place;
   place

@@ -908,7 +908,7 @@ and walk_nested_code walk state (code : Mir.nested_tree) =
            (fun local ->
              match walk.scope.(local).kind with
              | Source { local = candidate; _ } -> candidate = source
-             | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> false)
+             | Temporary | Lent _ -> false)
            (List.init (Array.length walk.scope) Fun.id))
     with
     | first :: rest -> List.fold_left join_bounds first rest
@@ -919,7 +919,7 @@ and walk_nested_code walk state (code : Mir.nested_tree) =
       (fun start local ->
         match code.body.locals.(local).kind with
         | Source { local = source; _ } -> assign start local (relate_source source)
-        | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> start)
+        | Temporary | Lent _ -> start)
       empty_state code.body.parameters
   in
   ignore (walk_block nested start code.body.code)

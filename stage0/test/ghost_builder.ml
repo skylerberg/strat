@@ -1,7 +1,5 @@
-type ghost = { local : Mir.local; number : int }
-
 type term =
-  | Ghost of ghost
+  | Ghost of int
   | Source of string
   | Parameter of int
   | Integer of int
@@ -33,18 +31,13 @@ let prepend statements (code : Mir.t) =
       };
   }
 
-let declare_ghost ?number (code : Mir.t) =
-  let local = Array.length code.body.locals in
-  let number = Option.value number ~default:local in
-  let info = make_local_info (Ghost number) Types.Integer (find_first_origin code) in
-  ( { code with body = { code.body with locals = Array.append code.body.locals [| info |] } },
-    { local; number } )
+type parameter_key = Read_local of Mir.local_kind | Position of int
 
 type builder = {
   body : Mir.body;
   origin : Source.origin;
   mutable locals : Mir.local_info list;
-  mutable parameters : (Mir.local_kind * Mir.local) list;
+  mutable parameters : (parameter_key * Mir.local) list;
 }
 
 let add_local builder kind type_ =
@@ -52,12 +45,12 @@ let add_local builder kind type_ =
   builder.locals <- builder.locals @ [ make_local_info kind type_ builder.origin ];
   local
 
-let intern_parameter builder kind type_ =
-  match List.assoc_opt kind builder.parameters with
+let intern_parameter builder key kind type_ =
+  match List.assoc_opt key builder.parameters with
   | Some local -> local
   | None ->
       let local = add_local builder kind type_ in
-      builder.parameters <- builder.parameters @ [ (kind, local) ];
+      builder.parameters <- builder.parameters @ [ (key, local) ];
       local
 
 let find_source_local (body : Mir.body) name =
@@ -66,7 +59,7 @@ let find_source_local (body : Mir.body) name =
       (fun (info : Mir.local_info) ->
         match info.kind with
         | Source { local; _ } -> Mir.find_local_name local = Some name
-        | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> false)
+        | Temporary | Lent _ -> false)
       (Array.to_list body.locals)
   with
   | Some local -> local
@@ -116,12 +109,12 @@ let rec compile builder emit term : Mir.operand =
     use local Types.bool
   in
   match term with
-  | Ghost ghost -> use (intern_parameter builder (Ghost ghost.number) Types.Integer) Types.Integer
+  | Ghost ghost -> compute Types.Integer (Specification (Ghost ghost))
   | Source name ->
       let info = builder.body.locals.(find_source_local builder.body name) in
-      use (intern_parameter builder info.kind info.type_) info.type_
+      use (intern_parameter builder (Read_local info.kind) info.kind info.type_) info.type_
   | Parameter position ->
-      use (intern_parameter builder (Ghost_parameter position) Types.Integer) Types.Integer
+      use (intern_parameter builder (Position position) Temporary Types.Integer) Types.Integer
   | Integer value -> Immediate { value = Integer (Z.of_int value); type_ = Types.Integer }
   | Result -> compute Types.Integer (Specification Result)
   | Add (left, right) -> compute_integer Add left right
@@ -143,11 +136,17 @@ and compile_block builder term : Mir.block =
   let value = compile builder (fun statement -> statements := statement :: !statements) term in
   { statements = List.rev !statements; value = Some value }
 
-let formula body ~origin term : Mir.formula =
+let formula ?(arity = 0) body ~origin term : Mir.formula =
   let builder = { body; origin; locals = []; parameters = [] } in
+  List.iter
+    (fun position -> ignore (intern_parameter builder (Position position) Temporary Types.Integer))
+    (List.init arity Fun.id);
   let value = compile_block builder term in
+  let positions, reads =
+    List.partition (function Position _, _ -> true | Read_local _, _ -> false) builder.parameters
+  in
   {
-    parameters = List.map snd builder.parameters;
+    parameters = List.map snd (List.sort compare positions @ reads);
     locals = Array.of_list builder.locals;
     value;
     type_ = Mir.extract_operand_type (Option.get value.value);
@@ -158,14 +157,20 @@ let formula body ~origin term : Mir.formula =
 
 let generated origin = Mir.Generated { origin; check = Assertion }
 
+let declare_ghost ?(initial = 0) (code : Mir.t) =
+  let declaration : Mir.ghost_declaration =
+    {
+      ghost_type = Types.Integer;
+      initial = formula code.body ~origin:(find_first_origin code) (Integer initial);
+    }
+  in
+  ({ code with ghosts = Array.append code.ghosts [| declaration |] }, Array.length code.ghosts)
+
 let assign ghost (value : Mir.formula) : Mir.statement =
-  { kind = Basic (Ghost_assign { ghost = ghost.local; value }); origin = value.origin }
+  { kind = Basic (Ghost_assign { ghost; value }); origin = value.origin }
 
 let choose ghost ~(condition : Mir.formula) ~witness reason : Mir.statement =
-  {
-    kind = Basic (Ghost_choose { ghost = ghost.local; condition; witness; reason });
-    origin = condition.origin;
-  }
+  { kind = Basic (Ghost_choose { ghost; condition; witness; reason }); origin = condition.origin }
 
 let assert_ (condition : Mir.formula) reason : Mir.statement =
   {
@@ -195,35 +200,23 @@ let find_measure (statement : Mir.statement) =
   | _ -> failwith "the statement is no loop"
 
 let lift_formula (formula : Mir.formula) ~parameters =
-  let position_of (info : Mir.local_info) =
-    match info.kind with
-    | Source { local; _ } ->
-        Option.bind (Mir.find_local_name local) (fun name ->
-            List.find_index (String.equal name) parameters)
-    | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None
+  let find name =
+    match
+      List.find_opt
+        (fun local ->
+          match formula.locals.(local).kind with
+          | Source { local = source; _ } -> Mir.find_local_name source = Some name
+          | Temporary | Lent _ -> false)
+        formula.parameters
+    with
+    | Some local -> local
+    | None -> failwith ("the formula reads no " ^ name)
   in
-  let locals =
-    Array.map
-      (fun (info : Mir.local_info) ->
-        match position_of info with
-        | Some position -> { info with kind = Ghost_parameter position }
-        | None -> info)
-      formula.locals
-  in
-  let parameter_types =
-    List.map
-      (fun name ->
-        match
-          List.find_opt
-            (fun local ->
-              position_of formula.locals.(local) = List.find_index (String.equal name) parameters)
-            formula.parameters
-        with
-        | Some local -> formula.locals.(local).type_
-        | None -> failwith ("the formula reads no " ^ name))
-      parameters
-  in
-  ({ formula with locals }, parameter_types)
+  let ordered = List.map find parameters in
+  if List.length ordered <> List.length formula.parameters then
+    failwith "the formula reads a local that is no parameter of the function";
+  ( { formula with parameters = ordered },
+    List.map (fun local -> formula.locals.(local).type_) ordered )
 
 let is_conditional (statement : Mir.statement) =
   match statement.kind with Choose { choice = Conditional _; _ } -> true | _ -> false
@@ -291,24 +284,6 @@ let add_loop_clause clause (statement : Mir.statement) =
             };
       }
   | _ -> failwith "the statement is no while loop"
-
-let append_to_branch index statements (statement : Mir.statement) =
-  match statement.kind with
-  | Fork fork ->
-      {
-        statement with
-        kind =
-          Fork
-            {
-              fork with
-              branches =
-                List.mapi
-                  (fun position branch ->
-                    if position = index then append branch statements else branch)
-                  fork.branches;
-            };
-      }
-  | _ -> failwith "the statement is no fork"
 
 let append_to_branches statements (statement : Mir.statement) =
   match statement.kind with

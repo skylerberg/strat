@@ -24,7 +24,7 @@ let run_ghost_code symbolic_state (nested : Mir.nested_tree) =
 
 let run_proof_definition symbolic_state (code : Mir.t) =
   run_ghost_body
-    (Ghost_functions.enter ~obliges_witnesses:true symbolic_state code)
+    (Ghost_state.enter ~obliges_witnesses:true symbolic_state code)
     ~lambdas:code.lambdas code.body
 
 let assume_extensional (symbolic_state : State.symbolic_state) (ty : Types.ty) left right =

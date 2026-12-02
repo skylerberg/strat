@@ -1,7 +1,5 @@
-type ghost = { local : Mir.local; number : int }
-
 type term =
-  | Ghost of ghost
+  | Ghost of int
   | Source of string
   | Parameter of int
   | Integer of int
@@ -17,13 +15,13 @@ type term =
 
 val find_first_origin : Mir.t -> Source.origin
 val prepend : Mir.statement list -> Mir.t -> Mir.t
-val declare_ghost : ?number:int -> Mir.t -> Mir.t * ghost
-val formula : Mir.body -> origin:Source.origin -> term -> Mir.formula
+val declare_ghost : ?initial:int -> Mir.t -> Mir.t * int
+val formula : ?arity:int -> Mir.body -> origin:Source.origin -> term -> Mir.formula
 val generated : Source.origin -> Mir.ghost_reason
-val assign : ghost -> Mir.formula -> Mir.statement
+val assign : int -> Mir.formula -> Mir.statement
 
 val choose :
-  ghost -> condition:Mir.formula -> witness:Mir.formula -> Mir.ghost_reason -> Mir.statement
+  int -> condition:Mir.formula -> witness:Mir.formula -> Mir.ghost_reason -> Mir.statement
 
 val assert_ : Mir.formula -> Mir.ghost_reason -> Mir.statement
 
@@ -50,5 +48,4 @@ val rewrite_first :
 val append_to_then : Mir.statement list -> Mir.statement -> Mir.statement
 val append_to_loop_body : Mir.statement list -> Mir.statement -> Mir.statement
 val add_loop_clause : Mir.loop_clause -> Mir.statement -> Mir.statement
-val append_to_branch : int -> Mir.statement list -> Mir.statement -> Mir.statement
 val append_to_branches : Mir.statement list -> Mir.statement -> Mir.statement

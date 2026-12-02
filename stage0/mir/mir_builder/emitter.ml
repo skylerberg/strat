@@ -338,8 +338,7 @@ let run_in_guarded_block builder scope origin build =
       let name =
         match (Hashtbl.find builder.infos alias).kind with
         | Source { local; _ } -> local
-        | Temporary | Lent _ | Ghost _ | Ghost_parameter _ ->
-            raise_bug "a name that may alias a lent part and is no source local"
+        | Temporary | Lent _ -> raise_bug "a name that may alias a lent part and is no source local"
       in
       run_in_block_scope builder { scope with loans = []; temporaries = lent_parts } origin
         (fun () ->

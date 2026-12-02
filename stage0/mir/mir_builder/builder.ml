@@ -1844,7 +1844,7 @@ and of_nested_expression (written : Core.expression) =
 
 and of_expression (written : Core.expression) : Mir.t =
   let nested = of_nested_expression written in
-  { body = nested.body; lambdas = nested.lambdas; ghost_functions = [||] }
+  { body = nested.body; lambdas = nested.lambdas; ghosts = [||]; ghost_functions = [||] }
 
 let compute_parameter_origin ~(enclosing : Core.origin) (parameter : Core.parameter) : Core.origin =
   match parameter.local with
@@ -1899,6 +1899,7 @@ let of_definition ~is_specification ~origin (definition : Core.definition) =
       {
         Mir.body = Emitter.finish builder ~parameters:locals;
         lambdas = Emitter.lambdas builder;
+        ghosts = [||];
         ghost_functions = [||];
       })
     code

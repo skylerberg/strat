@@ -433,7 +433,7 @@ let is_static ~has_own_generics (amount : Mir.formula) =
     (not !reads_a_parameter)
     && not
          (Contracts.mentions_specification amount (function
-           | Result | Entry _ | Visited | Final_result -> true
+           | Result | Entry _ | Visited | Final_result | Ghost _ -> true
            | Identical _ | Applied _ | Method_cost _ | Map _ | Quantified _ | Ghost_call _ -> false))
 
 let find_static_bound (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)
@@ -519,8 +519,7 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
                   | _ -> parameter_symbols
                 in
                 (inside, parameter_symbols)
-            | { kind = Temporary | Lent _ | Ghost _ | Ghost_parameter _; _ } ->
-                (inside, parameter_symbols))
+            | { kind = Temporary | Lent _; _ } -> (inside, parameter_symbols))
           (base, []) code.body.parameters
       in
       let start =
@@ -530,7 +529,7 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
       let find_spent () =
         match
           Lambdas.run_lambda_body
-            (Ghost_functions.enter ~obliges_witnesses:false start code)
+            (Ghost_state.enter ~obliges_witnesses:false start code)
             ~lambdas:code.lambdas code.body ~type_:result_type
         with
         | Some (finished, result) ->

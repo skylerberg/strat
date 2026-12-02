@@ -367,7 +367,7 @@ let make_owner_test ?(find_passed = fun _ -> None) (body : Mir.Graph.body) =
     match (find_passed local, body.locals.(local).kind) with
     | Some mode, _ -> mode = Language.Mode.Own
     | None, (Temporary | Source { mode = Own; _ }) -> true
-    | None, (Source { mode = Read | Mut; _ } | Lent _ | Ghost _ | Ghost_parameter _) -> false
+    | None, (Source { mode = Read | Mut; _ } | Lent _) -> false
   in
   let is_lent_mut local =
     (not (owns local))
@@ -376,11 +376,7 @@ let make_owner_test ?(find_passed = fun _ -> None) (body : Mir.Graph.body) =
     match (find_passed local, body.locals.(local).kind) with
     | Some mode, _ -> mode = Language.Mode.Mut
     | None, (Source { mode = Mut; _ } | Lent Mut) -> true
-    | ( None,
-        ( Source { mode = Read | Own; _ }
-        | Lent (Read | Own)
-        | Temporary | Ghost _ | Ghost_parameter _ ) ) ->
-        false
+    | None, (Source { mode = Read | Own; _ } | Lent (Read | Own) | Temporary) -> false
   in
   (owns, is_lent_mut)
 

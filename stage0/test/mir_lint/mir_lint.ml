@@ -33,7 +33,7 @@ let rec list_rvalue_locals : Mir.rvalue -> Mir.local list = function
   | Lambda { captures; _ } ->
       List.concat_map (fun (capture : Mir.capture) -> list_place_locals capture.place) captures
   | Function_value _ | Value_parameter _ -> []
-  | Specification (Result | Visited | Final_result) -> []
+  | Specification (Result | Visited | Final_result | Ghost _) -> []
   | Specification (Entry local) -> [ local ]
   | Specification (Identical (first, second)) ->
       list_operand_locals first @ list_operand_locals second
@@ -152,8 +152,6 @@ let check definition (body : Mir.Graph.body) =
       | Source { local; _ } -> "source " ^ Option.value (Mir.find_local_name local) ~default:"?"
       | Temporary -> "temporary"
       | Lent _ -> "lent"
-      | Ghost _ -> "ghost"
-      | Ghost_parameter _ -> "ghost parameter"
     in
     let origin =
       Array.fold_left
@@ -225,7 +223,7 @@ let check definition (body : Mir.Graph.body) =
               bindings.(bound) <- bindings.(bound) + 1;
               match body.locals.(bound).kind with
               | Lent _ | Source { mode = Read | Mut; _ } -> ()
-              | Temporary | Source { mode = Own; _ } | Ghost _ | Ghost_parameter _ ->
+              | Temporary | Source { mode = Own; _ } ->
                   raise_problem "_%d (%s) is bound to a place, and is declared to own its value"
                     bound (describe bound))
           | _ -> ())
@@ -448,326 +446,6 @@ let check_graph definition (mir : Mir.Graph.t) =
   check definition mir.body;
   Array.iter (check definition) mir.lambdas
 
-type ghost_problem =
-  | Ghost_writes_real_local of { local : Mir.local }
-  | Real_code_names_ghost of { local : Mir.local }
-  | Reads_unassigned_ghost of { ghost : int }
-  | Ghost_data_race of { ghost : int }
-  | Duplicate_ghost_number of { ghost : int }
-  | Recursive_ghost_function of { function_ : int }
-
-let show_ghost_problem = function
-  | Ghost_writes_real_local { local } ->
-      Printf.sprintf "ghost code writes _%d, which is no ghost" local
-  | Real_code_names_ghost { local } -> Printf.sprintf "code that runs names the ghost _%d" local
-  | Reads_unassigned_ghost { ghost } ->
-      Printf.sprintf "a formula reads ghost %d on a path that does not assign it" ghost
-  | Ghost_data_race { ghost } ->
-      Printf.sprintf "two branches of a fork access ghost %d, and one of them assigns it" ghost
-  | Duplicate_ghost_number { ghost } ->
-      Printf.sprintf "more than one local of the tree declares ghost %d" ghost
-  | Recursive_ghost_function { function_ } ->
-      Printf.sprintf "ghost function %d calls itself" function_
-
-let is_ghost_statement : Mir.basic -> bool = function
-  | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ -> true
-  | Assign _ | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ ->
-      false
-
-let list_target_locals (target : Mir.operand Mir.target) =
-  match target with
-  | Indirect callee -> list_operand_locals callee
-  | Function _ | Trait_method _ | Capability_method _ | Intrinsic _ -> []
-
-let list_real_locals (statement : Mir.statement) =
-  match statement.kind with
-  | Basic basic when is_ghost_statement basic -> []
-  | Basic basic ->
-      let read, given, ends = collect_effects basic in
-      read @ given @ ends
-  | Choose { target; _ } -> list_place_locals target
-  | Assert_by_bit_vector { condition; names; _ } -> list_operand_locals condition @ names
-  | While { compared; _ } ->
-      Option.fold ~none:[]
-        ~some:(fun (compared : Mir.compared) ->
-          list_operand_locals compared.left @ list_operand_locals compared.right)
-        compared
-  | For { iteration; part; elements; _ } ->
-      part
-      ::
-      (match iteration with
-      | Range { start; stop; _ } -> list_operand_locals start @ list_operand_locals stop
-      | Pull { cursor; next; _ } -> list_place_locals cursor @ list_target_locals next.target)
-      @ Option.fold ~none:[]
-          ~some:(fun (elements : Mir.elements) ->
-            list_place_locals elements.collection
-            @
-            match elements.element with
-            | Sequence_element { place; _ } -> list_place_locals place
-            | From_call local -> [ local ])
-          elements
-  | Provide { target; provided; _ } ->
-      list_place_locals target
-      @ List.concat_map
-          (fun (provided : Mir.provided) -> list_operand_locals provided.value)
-          provided
-  | Resume { winner; exits } ->
-      winner :: List.filter_map (fun (exit : Mir.early_exit) -> exit.returned) exits
-  | Yield value | Jump (Return (Some value)) -> list_operand_locals value
-  | Jump (Cancel { winner; returned; _ }) ->
-      winner
-      :: Option.fold ~none:[]
-           ~some:(fun (value, local) -> local :: list_operand_locals value)
-           returned
-  | Fork _ | Jump (Return None | Break | Continue | Unreachable | Written_unreachable | Todo) -> []
-
-let list_ghost_reads ~iter =
-  let reads = ref [] in
-  iter (fun (info : Mir.local_info) ->
-      match info.kind with
-      | Ghost ghost -> reads := ghost :: !reads
-      | Source _ | Temporary | Lent _ | Ghost_parameter _ -> ());
-  List.sort_uniq compare !reads
-
-let list_formula_ghost_reads formula =
-  list_ghost_reads ~iter:(fun visit -> Mir.iter_formula_locals visit formula)
-
-let list_loop_formulas (loop : Mir.loop) =
-  List.concat_map
-    (function
-      | Mir.Invariant { clause; _ } -> [ clause ]
-      | Decreases measures -> measures
-      | Cost { bound = Order_of amount | At_most amount | Exactly amount; _ } -> [ amount ])
-    loop.clauses
-
-let list_assigned_ghosts (block : Mir.block) =
-  let assigned = ref [] in
-  Mir.iter_run_block
-    (fun (statement : Mir.statement) ->
-      match statement.kind with
-      | Basic (Ghost_assign { ghost; _ } | Ghost_choose { ghost; _ }) ->
-          assigned := ghost :: !assigned
-      | _ -> ())
-    block;
-  List.sort_uniq compare !assigned
-
-let list_nested_ghost_reads (nested : Mir.nested_tree) =
-  let code : Mir.t = { body = nested.body; lambdas = nested.lambdas; ghost_functions = [||] } in
-  list_ghost_reads ~iter:(fun visit -> Mir.iter_locals visit code)
-
-let list_block_ghost_reads (block : Mir.block) =
-  let reads = ref [] in
-  Mir.iter_run_block
-    (fun (statement : Mir.statement) ->
-      let formulas =
-        match statement.kind with
-        | Basic (Ghost_assert { condition = formula; _ } | Ghost_assign { value = formula; _ }) ->
-            [ formula ]
-        | Basic (Ghost_choose { condition; witness; _ }) -> [ condition; witness ]
-        | While { loop; _ } | For { loop; _ } -> list_loop_formulas loop
-        | _ -> []
-      in
-      List.iter (fun formula -> reads := list_formula_ghost_reads formula @ !reads) formulas;
-      match statement.kind with
-      | Basic (Proof nested | Evaluated_assert nested) ->
-          reads := list_nested_ghost_reads nested @ !reads
-      | _ -> ())
-    block;
-  List.sort_uniq compare !reads
-
-type assigned = Unreachable | Assigned of int list
-
-let join_assigned left right =
-  match (left, right) with
-  | Unreachable, other | other, Unreachable -> other
-  | Assigned left, Assigned right -> Assigned (List.filter (fun ghost -> List.mem ghost right) left)
-
-let check_ghost_body (body : Mir.body) =
-  let problems = ref [] in
-  let report problem = problems := problem :: !problems in
-  let find_ghost local =
-    match body.locals.(local).kind with
-    | Ghost ghost -> Some ghost
-    | Source _ | Temporary | Lent _ | Ghost_parameter _ -> None
-  in
-  let check_reads assigned reads =
-    match assigned with
-    | Unreachable -> ()
-    | Assigned assigned ->
-        List.iter
-          (fun ghost ->
-            if not (List.mem ghost assigned) then report (Reads_unassigned_ghost { ghost }))
-          reads
-  in
-  let assign assigned local =
-    match (assigned, find_ghost local) with
-    | Assigned ghosts, Some ghost -> Assigned (ghost :: ghosts)
-    | Assigned _, None ->
-        report (Ghost_writes_real_local { local });
-        assigned
-    | Unreachable, _ -> Unreachable
-  in
-  let check_real_value = function
-    | Some value ->
-        List.iter
-          (fun local ->
-            if Option.is_some (find_ghost local) then report (Real_code_names_ghost { local }))
-          (list_operand_locals value)
-    | None -> ()
-  in
-  let rec walk_block assigned (block : Mir.block) =
-    let after = List.fold_left walk_statement assigned block.statements in
-    check_real_value block.value;
-    after
-  and walk_discarded assigned block = ignore (walk_block assigned block)
-  and walk_statement assigned (statement : Mir.statement) =
-    List.iter
-      (fun local ->
-        if Option.is_some (find_ghost local) then report (Real_code_names_ghost { local }))
-      (list_real_locals statement);
-    match statement.kind with
-    | Basic (Ghost_assert { condition; _ }) ->
-        check_reads assigned (list_formula_ghost_reads condition);
-        assigned
-    | Basic (Ghost_assign { ghost; value }) ->
-        check_reads assigned (list_formula_ghost_reads value);
-        assign assigned ghost
-    | Basic (Ghost_choose { ghost; condition; witness; _ }) ->
-        check_reads assigned (list_formula_ghost_reads witness);
-        let chosen = assign assigned ghost in
-        check_reads chosen (list_formula_ghost_reads condition);
-        chosen
-    | Basic (Proof nested | Evaluated_assert nested) ->
-        check_reads assigned (list_nested_ghost_reads nested);
-        assigned
-    | Basic
-        ( Assign _ | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _
-        | Loan_end _ )
-    | Yield _ ->
-        assigned
-    | Choose { choice = Conditional { condition; then_; else_ }; _ } ->
-        let tested = walk_block assigned condition in
-        join_assigned (walk_block tested then_) (walk_block tested else_)
-    | Choose { choice = Cases cases; _ } ->
-        snd
-          (List.fold_left
-             (fun (reaching, joined) (case : Mir.case) ->
-               let tested = walk_block reaching case.tests in
-               let guarded = Option.fold ~none:tested ~some:(walk_block tested) case.guard in
-               (tested, join_assigned joined (walk_block guarded case.value)))
-             (assigned, Unreachable) cases)
-    | Choose { choice = Connective { left; right; _ }; _ } ->
-        let after_left = walk_block assigned left in
-        walk_discarded after_left right;
-        after_left
-    | While { loop; condition; body; failed; compared } ->
-        List.iter
-          (fun formula -> check_reads assigned (list_formula_ghost_reads formula))
-          (list_loop_formulas loop);
-        let tested = walk_block assigned condition in
-        walk_discarded tested body;
-        walk_discarded tested { statements = failed; value = None };
-        Option.iter
-          (fun (compared : Mir.compared) ->
-            walk_discarded tested { statements = compared.statements; value = None })
-          compared;
-        tested
-    | For { loop; elements; bindings; body; _ } ->
-        List.iter
-          (fun formula -> check_reads assigned (list_formula_ghost_reads formula))
-          (list_loop_formulas loop);
-        let counted =
-          Option.fold ~none:assigned
-            ~some:(fun (elements : Mir.elements) -> walk_block assigned elements.count)
-            elements
-        in
-        walk_discarded (walk_block counted bindings) body;
-        counted
-    | Fork { branches; _ } ->
-        List.iter (walk_discarded assigned) branches;
-        let accesses =
-          List.map
-            (fun branch ->
-              ( List.filter_map find_ghost (list_assigned_ghosts branch),
-                list_block_ghost_reads branch ))
-            branches
-        in
-        List.iteri
-          (fun index (assigned_here, read_here) ->
-            List.iteri
-              (fun other (assigned_there, read_there) ->
-                if index < other then
-                  List.iter
-                    (fun ghost -> report (Ghost_data_race { ghost }))
-                    (List.sort_uniq compare
-                       (List.filter
-                          (fun ghost -> List.mem ghost assigned_there || List.mem ghost read_there)
-                          assigned_here
-                       @ List.filter (fun ghost -> List.mem ghost read_here) assigned_there)))
-              accesses)
-          accesses;
-        assigned
-    | Provide { body; _ } -> walk_block assigned body
-    | Resume { exits; _ } ->
-        List.iter (fun (exit : Mir.early_exit) -> walk_discarded assigned exit.resumed) exits;
-        assigned
-    | Assert_by_bit_vector { code; _ } ->
-        walk_discarded assigned code;
-        assigned
-    | Jump _ -> Unreachable
-  in
-  walk_discarded (Assigned []) body.code;
-  List.rev !problems
-
-let list_recursive_ghost_functions (ghost_functions : Mir.ghost_function array) =
-  let reaches_itself start =
-    let visited = Hashtbl.create 4 in
-    let rec reaches index =
-      List.exists
-        (fun callee ->
-          callee = start
-          || (not (Hashtbl.mem visited callee))
-             && begin
-               Hashtbl.replace visited callee ();
-               reaches callee
-             end)
-        (Mir.list_ghost_calls ghost_functions.(index))
-    in
-    reaches start
-  in
-  List.filter_map
-    (fun index ->
-      if reaches_itself index then Some (Recursive_ghost_function { function_ = index }) else None)
-    (List.init (Array.length ghost_functions) Fun.id)
-
-let list_duplicate_ghost_numbers (code : Mir.t) =
-  let declared =
-    List.concat_map
-      (fun (body : Mir.body) ->
-        List.filter_map
-          (fun (info : Mir.local_info) ->
-            match info.kind with
-            | Ghost ghost -> Some ghost
-            | Source _ | Temporary | Lent _ | Ghost_parameter _ -> None)
-          (Array.to_list body.locals))
-      (code.body :: Array.to_list code.lambdas)
-  in
-  List.map
-    (fun ghost -> Duplicate_ghost_number { ghost })
-    (List.sort_uniq compare
-       (List.filter (fun ghost -> List.length (List.filter (( = ) ghost) declared) > 1) declared))
-
-let list_ghost_problems (code : Mir.t) =
-  List.concat_map check_ghost_body (code.body :: Array.to_list code.lambdas)
-  @ list_duplicate_ghost_numbers code
-  @ list_recursive_ghost_functions code.ghost_functions
-
-let check_tree definition (code : Mir.t) =
-  match list_ghost_problems code with
-  | [] -> ()
-  | problems ->
-      Harness.fail "%s: %s" definition (String.concat "; " (List.map show_ghost_problem problems))
-
 let check_file database (file : Path.file) =
   let parts = Database.For_testing.make_mir_lookups database in
   List.iter
@@ -779,7 +457,6 @@ let check_file database (file : Path.file) =
         with Compiler_bug.Bug bug -> Harness.fail "%s: %s" definition bug.message
       with
       | Body code ->
-          check_tree definition code.tree;
           check_graph definition code.graph;
           List.iter (fun (_, asserted) -> check_graph definition asserted) code.evaluated_asserts
       | Initializer _ | No_code -> ())

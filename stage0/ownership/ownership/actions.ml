@@ -98,7 +98,7 @@ let lookup_local_info (builder : builder) local = builder.body.locals.(local)
 let find_core_local builder (local : Mir.local) =
   match (lookup_local_info builder local).kind with
   | Source { local; _ } -> Some local
-  | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None
+  | Temporary | Lent _ -> None
 
 let union known added = known @ List.filter (fun item -> not (List.mem item known)) added
 
@@ -751,7 +751,7 @@ let emit_statement builder (statement : Mir.Graph.statement) =
                 | Temporary -> Some { root = Place.Temporary local; origin = info.origin }
                 | Source { local = core; _ } ->
                     Some { root = Place.Local core; origin = info.origin }
-                | Lent _ | Ghost _ | Ghost_parameter _ -> None)
+                | Lent _ -> None)
               locals
           in
           if ended <> [] then emit builder (End_scopes ended) origin;
@@ -766,7 +766,7 @@ let emit_statement builder (statement : Mir.Graph.statement) =
              match (lookup_local_info builder local).kind with
              | Temporary -> true
              | Lent _ -> not (Hashtbl.mem builder.held local)
-             | Source _ | Ghost _ | Ghost_parameter _ -> false -> (
+             | Source _ -> false -> (
           builder.unassigned_locals <-
             List.filter (fun unassigned -> unassigned <> local) builder.unassigned_locals;
           match (lookup_local_info builder local).kind with
@@ -793,9 +793,7 @@ let emit_statement builder (statement : Mir.Graph.statement) =
           | Source { local = core; _ } ->
               read_uses builder uses;
               emit_bound_value builder local core value origin
-                ~is_var:(List.mem core builder.context.mutable_locals)
-          | Ghost _ | Ghost_parameter _ ->
-              raise_bug "an assignment to a ghost local, which comes after the ownership check")
+                ~is_var:(List.mem core builder.context.mutable_locals))
       | Assign { target; value; _ } -> (
           read_uses builder uses;
           let target = resolve_alias builder target in
@@ -950,14 +948,14 @@ let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
           (fun local ->
             match body.locals.(local).kind with
             | Source { local = core; mode = Read | Own; _ } -> Some core
-            | Source { mode = Mut; _ } | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None)
+            | Source { mode = Mut; _ } | Temporary | Lent _ -> None)
           body.captures;
       modifying_functions =
         List.filter_map
           (fun (info : Mir.local_info) ->
             match info.kind with
             | Source { local; _ } when Types.may_modify_captures info.type_ -> Some local
-            | Source _ | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None)
+            | Source _ | Temporary | Lent _ -> None)
           (Array.to_list body.locals);
       held = Hashtbl.create 32;
       returned_temporaries = list_returned_temporaries body;

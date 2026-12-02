@@ -134,7 +134,7 @@ let name_lambda_parameter (body : Mir.body) position =
       match body.locals.(local).kind with
       | Source { local; _ } ->
           Option.value (Mir.find_local_name local) ~default:(Printf.sprintf "input%d" position)
-      | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> Printf.sprintf "input%d" position)
+      | Temporary | Lent _ -> Printf.sprintf "input%d" position)
   | None -> Printf.sprintf "input%d" position
 
 let check (context : Context.context) (key : Path.key) (tree : Mir.t) =

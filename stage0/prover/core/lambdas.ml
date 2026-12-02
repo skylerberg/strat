@@ -179,7 +179,7 @@ let run_nested_tree symbolic_state (nested : Mir.nested_tree) ~type_ =
 let run_code ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir.t) ~type_ =
   let returned, term =
     run_tree_body
-      (Ghost_functions.enter ~obliges_witnesses symbolic_state code)
+      (Ghost_state.enter ~obliges_witnesses symbolic_state code)
       ~lambdas:code.lambdas code.body ~type_
   in
   (State.with_ghost_functions returned symbolic_state.ghost_functions, term)
@@ -189,7 +189,7 @@ let list_captured_locals (written : State.lambda_code) =
     (fun capture ->
       match written.code.locals.(capture).kind with
       | Source { local; _ } -> Some local
-      | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None)
+      | Temporary | Lent _ -> None)
     written.code.captures
 
 let canonicalize_definition parameter_renaming term =
@@ -379,7 +379,7 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
                 Some
                   ( local,
                     Encoding.substitute_type symbolic_state written.code.locals.(capture).type_ )
-            | Source _ | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None)
+            | Source _ | Temporary | Lent _ -> None)
           written.code.captures
       in
       let inside =

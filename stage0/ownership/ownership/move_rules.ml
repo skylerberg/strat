@@ -54,7 +54,7 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
                         "a moved path through an element or a range")
                 path.projections;
           }
-    | Source { is_binding = false; _ } | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None
+    | Source { is_binding = false; _ } | Temporary | Lent _ -> None
   in
   let find_first_move state (path : Moves.path) =
     match List.sort compare (Moves.list_moved_at moves state path) with

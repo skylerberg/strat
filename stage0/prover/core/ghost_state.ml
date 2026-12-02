@@ -1,30 +1,20 @@
-let order_callees_first (ghost_functions : Mir.ghost_function array) =
-  let visited = Array.make (Array.length ghost_functions) `Unvisited and ordered = ref [] in
-  let rec visit index =
-    match visited.(index) with
-    | `Ordered -> ()
-    | `Visiting -> Facts.raise_bug "a ghost function calls itself"
-    | `Unvisited ->
-        visited.(index) <- `Visiting;
-        List.iter visit (Mir.list_ghost_calls ghost_functions.(index));
-        visited.(index) <- `Ordered;
-        ordered := index :: !ordered
-  in
-  Array.iteri (fun index _ -> visit index) ghost_functions;
-  List.rev !ordered
+let check_calls_earlier (symbolic_state : State.symbolic_state) index ghost_function =
+  List.iter
+    (fun callee ->
+      if callee >= index then
+        Facts.raise_bug
+          "`%s`: ghost function %d calls ghost function %d, which is not declared before it"
+          (Names.show_key symbolic_state.source.key)
+          index callee)
+    (Mir.list_ghost_calls ghost_function)
 
 let read_with_arguments (symbolic_state : State.symbolic_state) (formula : Mir.formula) arguments =
-  let positioned =
-    List.map
-      (fun parameter ->
-        match formula.locals.(parameter).kind with
-        | Ghost_parameter position -> List.nth arguments position
-        | Source _ | Temporary | Lent _ | Ghost _ ->
-            Facts.raise_bug "a ghost function's formula takes a local that is no parameter of it")
-      formula.parameters
-  in
+  if List.length formula.parameters <> List.length arguments then
+    Facts.raise_bug "`%s`: a ghost function's formula takes %d parameters, and the call gives %d"
+      (Names.show_key symbolic_state.source.key)
+      (List.length formula.parameters) (List.length arguments);
   State.run_as_specification symbolic_state (fun specification ->
-      symbolic_state.environment.read_formula specification formula ~arguments:positioned)
+      symbolic_state.environment.read_formula specification formula ~arguments)
 
 let read_each_ensured (symbolic_state : State.symbolic_state) ensures arguments ~result =
   let inside = State.with_result symbolic_state (Some result) in
@@ -101,6 +91,18 @@ let assume_ensures (symbolic_state : State.symbolic_state) symbol ~types ~sorts 
            (Logic.conjunction (are_valid :: facts))
            (Logic.conjunction (List.map snd ensured)) ))
 
+let bind_ghosts (symbolic_state : State.symbolic_state) (code : Mir.t) =
+  let bound = ref symbolic_state in
+  Array.iteri
+    (fun ghost (declaration : Mir.ghost_declaration) ->
+      let after, initial = Validity.read_specification !bound declaration.initial in
+      bound :=
+        State.bind after (Ghost ghost)
+          (Encoding.substitute_type after declaration.ghost_type)
+          initial)
+    code.ghosts;
+  !bound
+
 let enter ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir.t) =
   let symbols =
     Array.map
@@ -108,9 +110,10 @@ let enter ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir
       code.ghost_functions
   in
   let inside = State.with_ghost_functions symbolic_state symbols in
-  List.iter
-    (fun index ->
-      let ghost_function = code.ghost_functions.(index) and symbol = symbols.(index) in
+  Array.iteri
+    (fun index (ghost_function : Mir.ghost_function) ->
+      check_calls_earlier inside index ghost_function;
+      let symbol = symbols.(index) in
       let types = List.map (Encoding.substitute_type inside) ghost_function.parameter_types in
       let sorts = List.map Encoding.sort_of types
       and result_sort =
@@ -121,5 +124,5 @@ let enter ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir
       | Abstract { ensures; witness; reason } ->
           if obliges_witnesses then oblige_witness inside ~types ~ensures ~witness ~reason;
           assume_ensures inside symbol ~types ~sorts ~result_sort ~ensures)
-    (order_callees_first code.ghost_functions);
-  inside
+    code.ghost_functions;
+  bind_ghosts inside code
