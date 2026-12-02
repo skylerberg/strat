@@ -223,17 +223,16 @@ type at once.
 The module is a module of the prover package, not a package of its own:
 its coefficients are `logic.Term`, and the prover's other modules are its
 only users. Prover core reaches it only through its `internal`
-definitions. Everything else is private to the module, so core never
-names a domination constant or a monomial.
+definitions, so core never names a domination constant or a monomial.
 
 | File | `internal` | Private |
 |---|---|---|
-| `cost_expression.truss` | `CostExpression` with `zero`, `of_exact`, `plus`, `minus`, `times`, `from_term`, `coefficient_count`, `coefficients`, `with_coefficients`; `CostTermValue` | `DominationConstant`, `Monomial`, and the rest of the algebra: `coefficient`, `exact`, `constant_monomials`, `is_exact`, `of_monomial`, `of_constant`, `times_monomial`, `sum`, `choose`, `positive_part`, `constant_units`, `least` |
+| `cost_expression.truss` | `CostExpression`, which derives `Equal`, with `zero`, `of_exact`, `exact`, `plus`, `minus`, `times`, `most`, `positive_part`, `from_term`, `coefficient_count`, `coefficients`, `aligned_coefficients`, `with_coefficients`; `CostTermValue` | `DominationConstant`, `Monomial`, and the rest of the algebra: `coefficient`, `constant_monomials`, `is_exact`, `of_monomial`, `of_constant`, `times_monomial`, `sum`, `choose`, `constant_units`, `least` |
 | `bounds.truss` | `Resource` (with `Calls`), `CallTarget`, `BoundKind`, `BoundShape`, `Bound`, `BoundOwner`, `BoundReference`, `is_exact`, `may_hold_potential`, `domination_constant` | `budget`, `charge_for`, `CallTarget.covers`, the witnesses `2^17` and `2^16` |
-| `calls.truss` | `CallSite`, `CalleeBound`, `Parameter`, `CallReach`, `TargetReach`, `CallSummary`, `CallCharge` | Charge selection: `counts`, `has_bound`, `charged_kind`, `is_candidate`, `candidate_charges`, `least_charge`, `find_reach`, `charge_receiving_targets`, `select_charge`, `charges_parameter_potential`, `charge_call` |
+| `calls.truss` | `CalleeBound`, `Parameter`, `CallReach`, `TargetReach`, `CallSummary`, `CallCharge`, `charge_call` | Charge selection: `counts`, `has_bound`, `charged_kind`, `is_candidate`, `candidate_charges`, `least_charge`, `find_reach`, `charge_receiving_targets`, `select_charge`, `charges_parameter_potential` |
 | `ownership.truss` | `PotentialOwners` with `for_program` and `visibility`; `PotentialVisibility` | `owner`, `has_public_fields`, `has_published_bound`, `can_read_fields` |
-| `plan.truss` | `BoundPlan`, `plan_bound`, `charge_of` | None |
-| `path_cost.truss` | `PathCost` with `zero`, `charge_steps`, `charge_call`, `record_step_potential_change`, `join`, `since`, `repeated` | None |
+| `plan.truss` | `BoundPlan`, `plan_bound` | None |
+| `path_cost.truss` | `PathCost` with `zero`, `charge_steps`, `charge_call`, `append`, `most`, `record_step_potential_change`, `join`, `since`, `repeated` | `difference` |
 | `domination.truss` | `ParameterPotential`, `DominationGoal`, `BoundError`, `domination_for` | `Domination`, `Comparison`, `potential_term`, `spendable_entry_potentials`, `total_charge` |
 | `potential.truss` | `PotentialGoal`, `nonnegative_potential_goals`, `published_bound_goals` | None |
 
@@ -245,11 +244,17 @@ The module uses the compiler's own types:
 | A function or a type | `names.DefinitionId` |
 | A bound's condition | `List[types.BoundCondition]` |
 | A package | `path.Package` |
-| A call's place in the source | `core.Origin`, inside `CallSite` |
 
-`CallSite` is the module's own identity, the call's index in the plan.
-It holds the origin only to quote the call, so the design does not
-depend on an origin naming exactly one call.
+`BoundOwner` names whose constants a charge is in: a named function, a
+function value, or a loop clause, `LoopClause`, identified by its
+function and the clause's node.
+
+Coefficients are compared as terms, with `identical`. Monomials are
+compared by value, with `==`, which `BoundOwner` and `BoundReference`
+derive: two equal monomials need not be identical values. The algebra's
+contracts state the exact part and the coefficient of each monomial
+that the result lists, and a result lists the monomials that its
+operands list.
 
 A `calls` bound names its target in the terms of the function that
 states it: a parameter of that function, a capability, or a method of a
@@ -259,107 +264,72 @@ capability. For each target that the caller counts, a call states its
 | Reach | Meaning | Charge |
 |---|---|---|
 | `Tracked(is_call_of_target, receiving_targets)` | Whether the call is itself a call of the target, and which of the callee's own targets receive it, such as the callee's parameter that the caller's function argument is passed to | One for a call of the target, plus, for each receiving target, the least of the callee's bounds that cover it |
-| `Untracked` | The call may reach the target in a way that no bound states, such as through a lambda that captures it | None: the call is unbounded |
+| `Untracked` | The call may reach the target in a way that no bound states, such as through a lambda that captures it | None |
 
 A bound on a capability covers each method of the capability, and
-every other target covers only itself. A call with no receiving
-target and no call of the target is charged zero. Bounds of one
-receiving target are alternatives, so the least is charged; the bounds
-of different receiving targets add up.
+every other target covers only itself. Bounds of one receiving target
+are alternatives, so the least is charged; the bounds of different
+receiving targets add up.
 
-Coefficients are compared as terms, with `identical`. Monomials are
-compared by value, with `==`, which `BoundOwner` and `BoundReference`
-derive: two equal monomials need not be identical values. The algebra's
-contracts state the exact part and the coefficient of each monomial
-that the result lists, and a result lists the monomials that its
-operands list.
+`charge_call` charges one call at the point where the call is made, from
+the callee's bounds evaluated with the call's arguments. It answers
+`None` when no bound counts the resource, and core then charges an
+unknown amount, so that a condition under which the call is never made
+still proves.
+
+A path's spendable parameters, `Parameter`, are explicit parameters and
+the providers of the capabilities that the function uses. A
+`ParameterPotential` lists the entry potential of a spendable parameter
+that the function can read; `domination_for` reports any other as
+`BoundError.UnreadablePotential`.
 
 `CostExpression.from_term` turns a term in which callee cost terms appear
 as atoms, such as an evaluated potential clause or a callee's growth,
 into a cost expression. It returns `None` when the term is not a
 polynomial in those atoms, for example when an atom appears in a
-condition. `coefficients` and `with_coefficients` let loop inference
-bound each coefficient on its own without naming a monomial.
+condition. Where an atom is listed twice, the first value counts.
+`coefficients`, `aligned_coefficients`, and `with_coefficients` let core
+bound, name, or replace each coefficient without naming a monomial.
 
-## Changes to the stage1 prover
+## How the prover uses the module
 
-The old accounting is removed. Each place where the module plugs in is a
-`todo` hole, and the prover type-checks with the holes.
-
-### Removed
-
-| Definition | Where |
+| Part of a check | Accounting |
 |---|---|
-| `PotentialHolder`; `ProverAbort`, whose one remaining variant became `UnsupportedError`; `ProofEnvironment.blocked_holders`; `CostCounted`; `CostCharge` | `core/types.truss` |
-| The retry loop of `translate_run`, `translate_run_once`, every `blocked_holders` parameter, `is_capability_implementation` | `core/translate.truss` |
-| `Query.credited_holders`, `Query.newly_blocked_holders`, `Query.holds_elements_potential`, `CallAmount.counts_potential` | `core/query.truss` |
-| `make_potential_credit` with `cost.credit`, `cost.is_credited`, and `cost.saved`; `list_blocked_holders`, `count_held_potential`, `count_declared_potential`, `count_whole_potential`, `collect_reached_types`, `block_saved_potential`; the matrix of `spend_operation_core`, which became `spend_charges` | `core/counters.truss` |
-| `make_counted_charge`, `cost_bound`, `cost_units`, `cost_since`, `credit_symbol`; `join_spent` and its alignment of shared potential | `core/costs.truss` |
-| `compute_promised_amount`; the potential exclusion in `find_method_cost_bound`, which made `time(...)` undefined for a method that mutates or returns a type with potential; `counts_provider_potential`, which treated a capability implementation's plain bound as amortized; the potential parameters of `spend_contract_call`, `spend_indirect_call`, and `spend_intrinsic` | `core/amounts.truss`, `core/cost_promises.truss` |
-| `compute_arguments_potential_change`, `compute_call_potential_change`, `assume_element_potential_change`, `spend_declared_potential`, `spend_enclosing_change`, `spend_forgotten`, `spend_provided`, and the potential of a collection's elements | `core/potentials.truss` |
-| `PotentialGain`, its rules, and `measure_gained` | `core/loop_costs.truss` |
-| The cursor loop's read of `next`'s contract, and `UnreadableCursor` | `core/reader.truss` |
-| The declared types of arguments and results, which were carried only to compute their potential at a call | `core/types.truss`, `core/kernel.truss`, `core/calls.truss` |
-| `Unbounded.UncountedPotential`, `Construct.UnreadableCursor` | `catalog` |
-| Each `Result` that only forwarded the blocking abort. `find_static_bound`, `find_readable_clause`, and the law facts return an `Option`, a `List`, or `Unit`. | `core` |
+| A counter's spending | `SpentEntry.path_cost`, a `PathCost`. Own steps are charged exactly with `charge_steps`. |
+| A call | `charge_matching_costs` evaluates each of the callee's matching clauses with the callee's parameters bound to the call's arguments, as a `CalleeBound` owned by the callee, and charges the call with `charge_call`. |
+| A call with no bound on the counter | An unknown amount, bounded below by the least cost of the resource |
+| A `<=` callee under an `==` or `<=` counter | An unknown amount between zero and the limit, so an exact bound never counts a limit as exact |
+| A function value | Its type's `O(1)` bound in the constants of `BoundOwner.FunctionValue`; an inferred lambda bound, a cost expression; or an atom |
+| A callee cost term, `time(f)` | An atom: `Symbol.CalleeCost` for a named function, `Symbol.MethodCost` for a trait method. Its value, recorded in the query, is `domination_constant` of `f`'s first unconditional `O` clause; a trait method on a type parameter has none. `from_term` replaces an atom by its value in a callee's growth and in a potential. |
+| `time(g)` in the function's own bound | The atom, as Decisions describes: each call to `g` is charged the atom |
+| A promise | `plan_bound` on the clause, `domination_for` on the exit's path cost and the readable entry potentials, and one obligation for each goal, which names the goal |
+| A lambda | Its stated bound is checked as a promise. An inferred bound bounds each coefficient of the most that any exit spends, with deferred obligations at each exit. |
+| A quantifier | The cost of one evaluation, `repeated` for each element, plus one step per element |
+| A join | `PathCost.join`, folded over the paths, with each joined coefficient named by a fresh symbol |
+| A fork left early | The exact part is a fresh amount that equals the spending of one outcome; the monomials are the most of any outcome |
+| A loop | See below |
+| Construction, a field write, an element write | `record_step_potential_change` for each metric counter |
+| Changes forgotten after a fork or a lend | Nothing more: the code that made them was charged for them |
+| A type's potential | `compute_potential`: the held exact potential, plus the monomials of the type's own clause |
+| A type with a potential | `nonnegative_potential_goals`, and `published_bound_goals` when it publishes a bound |
+| A callee cost term that names a member of the recursion cycle being checked | Rejected as `Construct.CalleeCostInRecursionCycle` |
 
-### Holes
+A loop keeps the invariant reasoning on the exact part of each counter.
+At the head, the exact part of the charged cost is a fresh amount,
+bounded by the loop's clause, or by the iterations times an inferred
+amount per iteration. The monomials of an iteration are bounded each on
+its own over the exits, the For rule of Fistful, and the loop's exit
+charges them times the iterations plus one. An `O` loop clause is
+charged at the exit in the constants of its `LoopClause`.
 
-| Function | File | Filled by |
-|---|---|---|
-| `compute_matching_cost_charge` | `core/amounts.truss` | `BoundPlan.charge_of` and `PathCost.charge_call` |
-| `check_cost_promise` | `core/cost_promises.truss` | the goals of `domination_for` |
-| `check_lambda_exits` | `core/counters.truss` | the goals of `domination_for` |
-| `spend_quantifier` | `core/counters.truss` | `PathCost.since` and `PathCost.repeated` |
-| `describe_fork_state` | `core/forks.truss` | `PathCost.since` |
-| `merge_paths` | `core/kernel.truss` | `PathCost.join`, with each coefficient named by a fresh symbol, as the old join named the merged amount, so that terms do not grow with each join |
-| `forget_changes` | `core/kernel.truss` | `record_step_potential_change` for each dropped value |
-| `make_clause_bound` | `core/loop_costs.truss` | the plan's budget |
-| `check_loop_iterations` | `core/loop_costs.truss` | `domination_for` on `PathCost.since` of an iteration |
-| `leave_loop_costs`, three holes | `core/loop_costs.truss` | the plan's budget and `PathCost.since` |
-| `write_through_place` | `core/reader.truss` | `record_step_potential_change` for a field or element write |
-| `apply_construct` | `core/values.truss` | `record_step_potential_change` for the constructed value |
-
-`read_provide` has no hole: a `provide` block charges nothing.
-
-A loop needs no measure of gained potential. An iteration's `PathCost`
-holds its potential change, so `domination_for` counts an amortized
-clause's net change in each iteration, and the sum over iterations
-telescopes.
-
-### Changed
-
-| Definition | Change |
-|---|---|
-| `SpentEntry.amount` | A `PathCost`, one for each counter. |
-| `compute_callee_amount` | Charges through `charge_call`. Several bounds of one kind are combined by `CostExpression.least`, never by `logic.smaller`. |
-| `compute_fallback_metric_charge`, `make_method_cost`, `find_method_cost_bound` | A trait method's callee cost term resolves to the `impl`'s charge, a cost expression in the `impl`'s constants. `Symbol.MethodCost` stays only for a bound that the `impl` does not state. |
-| The reader of `mir.Specification.CalleeCost` | In a potential clause, a callee cost term evaluates to `domination_constant` of the callee's clause, through `CostExpression.from_term`. In a function's own bound, it is an atom, as the Decisions describe. A named callee reaches `MetricOfNonTraitMethod` until then. |
-| `compute_function_value_amount` | A function value's bound charges the constants of `BoundOwner.FunctionValue`. |
-| `spend_copy` | Charges `Copyable.copy`'s bound, which covers the potential of the copy. |
-| `compute_potential`, `state_potential_type` | Return a cost expression. `Symbol.Potential` splits into an exact part and one function for each monomial that the clause mentions. A type whose potential the package cannot read has a nonnegative potential and nothing more. |
-| `find_body_cost` | Stops adding the result's potential to an inferred cost. Construction records it as a step potential change, so adding it again would count it twice. |
-| `find_cost_bound`, `list_unbounded_parts` | Bound each coefficient of a cost expression on its own, through `coefficients` and `with_coefficients`. |
-| `check_expected_promise` | Unchanged: it reads the function's own bound, not its charges. |
-| `translate_type` | Obliges `nonnegative_potential_goals` of the potential in place of `0 <= potential`, and `published_bound_goals` when the type publishes a bound. |
-
-### Added
-
-- A pass that builds the `CallSummary` of each call before symbolic
-  execution: its bounds, whether the callee is in the recursion cycle
-  (`list_recursion_group`), the parameters lent or transferred to it,
-  and its reach for each target that a `calls` bound counts. The
-  summary lists only the callee bounds whose `when` condition holds in
-  the run being checked. A callee's growth is written over the callee's
-  parameters, so at the call, core substitutes the call's arguments in
-  each coefficient of the charge, through `coefficients` and
-  `with_coefficients`.
-- A rejection of a callee cost term that names a member of the
-  recursion cycle being checked, the function itself included.
-- The description of each `DominationGoal` and `BoundError` in the
-  catalog. A failed `ConstantChargesFit` explains that a credit in coins
-  cannot pay for a call charged by its `O` bound, and names the call and
-  the `time(f)` that the potential could be written in.
+A plain bound counts the entry potential of each parameter that it lends
+or transfers to a callee with only an amortized bound. The parameter is
+a root of a passed place that has an entry value, numbered in the
+query's `spendable_roots`. Its entry potential is readable when the
+package reads its type's fields; otherwise the type's published bound
+stands for it, and with neither it is unreadable. A capability method
+lends its provider, whose potential a function generic over the
+capability cannot read.
 
 ## Changes to the stage1 type checker
 
@@ -427,18 +397,16 @@ run on the development machine.
 
 ## Order of work
 
-The module, the removal of the old accounting, and the type checker's
-changes are done. What remains:
+The module, the removal of blocking, the type checker's changes, and the
+prover's use of the module are done in stage1. What remains:
 
-1. Make `SpentEntry` hold a `PathCost`, add the pass that builds each
-   `CallSummary`, and fill the holes.
-2. Make the changes in the prover's Changed table.
-3. Split `Symbol.Potential`, and evaluate callee cost terms in potential
-   clauses.
-4. Add the rejection of a callee cost term that names a member of the
-   recursion cycle, the catalog descriptions, and the probes.
-5. Record the divergences of stage0's cost tests in `DIVERGENCES.md`,
-   and the scope in AGENTS.md.
+1. Port the whole change to stage0, so that both compilers check the
+   same standard library.
+2. Rewrite the potentials of `Deque`, `Map`, and `ByteQueue` in their
+   callees' currency, and publish bounds for the library's opaque types
+   whose potential other packages spend.
+3. Count the monomials of potentials that nested fields hold.
+4. Record the divergences of stage0's cost tests in `DIVERGENCES.md`.
 
 ## Decisions
 
@@ -450,3 +418,8 @@ changes are done. What remains:
 | What `time(g)` in a function's own bound means | An atom that stands for `g`'s charge, which is constant because `g`'s bound mentions no parameter. The function's check charges each call to `g` the atom, in the kind of `g`'s bound, so the budget stays exact and `plan_bound` applies. A caller replaces the atom with `g`'s charge through `from_term`: Fistful's composition of dominated functions. |
 | A callee cost term that names a member of the recursion cycle being checked | Rejected by the prover. That member's constants are determined by the check that would use them, so the induction in "Why the goals suffice" cannot close. |
 | How a capability's provider holds potential | As any value does, in Union-Find's way: a capability method's bound means what any bound means, `provide` charges nothing, and a plain caller of an amortized-only capability method counts the provider's entry potential. The rules of SPECIFICATION.md that a plain `impl` bound covers the provider's potential and that `provide` pays it are dropped: they let a plain bound hold for a call that spends saved credits, so the bound was not a bound on the actual cost. |
+| Where a call's charge is computed | At the call, from the callee's clauses evaluated with the call's arguments. A summary of every call before symbolic execution could not know a growth that depends on the arguments. |
+| How a call with no bound is charged | As an unknown amount, as before, so that a call made only under a condition that the solver refutes costs nothing |
+| What a loop clause bounds | The exact part of the loop's spending, as before. The monomials of an iteration are bounded per iteration and multiplied by the iterations. |
+| Whether forgetting changes after a fork or a lend records a potential change | No. The calls and steps that made the changes recorded them, and recording them again would count them twice. |
+| The monomials of a nested field's potential | Not counted yet: `compute_potential` takes monomials only from the value's own type's clause. A plain bound that spends, through an amortized-only callee, credits that a nested field holds in callee constants is therefore not sound yet. |
