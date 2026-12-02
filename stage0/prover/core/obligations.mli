@@ -1,5 +1,15 @@
 val is_available : State.symbolic_state -> Types.capability -> bool
 val find_ruled_out : State.symbolic_state -> State.ruled_out option
+
+val oblige_ghost_check :
+  ?holds_when:Types.condition ->
+  State.symbolic_state ->
+  Mir.ghost_reason ->
+  moment:Catalog.Prover.moment option ->
+  written:Source.origin * Catalog.Prover.obligation ->
+  Logic.term ->
+  unit
+
 val check_ruled_out_uses : State.symbolic_state -> Source.origin -> Types.capability_set -> unit
 
 val oblige :

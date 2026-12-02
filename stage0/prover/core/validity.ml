@@ -200,7 +200,9 @@ let find_type_clauses (environment : State.environment) ty =
       Option.map (fun clauses -> (source, clauses)) (Lazy.force clauses))
 
 let list_invariants (clauses : Mir.loop_clause list) =
-  List.filter_map (function Mir.Invariant value -> Some value | _ -> None) clauses
+  List.filter_map
+    (function Mir.Invariant { clause; _ } -> Some clause | Decreases _ | Cost _ -> None)
+    clauses
 
 let find_invariants (environment : State.environment) (ty : Types.ty) =
   match find_type_clauses environment ty with

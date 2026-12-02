@@ -54,7 +54,8 @@ let list_roots ~(owns : Tree.local -> bool) ~(is_view : Types.ty -> bool) (body 
           if holds_view then list_viewed_by call else raise Computed
       | Basic
           ( Assign _ | Lend _ | Call _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _
-          | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _ )
+          | Loan_end _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _
+          | Evaluated_assert _ )
       | Provide_start _ | Provide_end ->
           []
     in

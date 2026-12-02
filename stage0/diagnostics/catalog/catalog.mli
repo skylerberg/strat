@@ -58,5 +58,6 @@ module Ownership = Ownership
 module Ownership_description = Ownership_description
 module Package = Package
 module Package_usage = Package_usage
+module Ghost = Ghost
 module Prover = Prover
 module Prover_description = Prover_description

@@ -365,6 +365,25 @@ let describe_root (symbolic_state : State.symbolic_state) (info : Mir.local_info
   | Source { local = Synthetic _; _ } -> Quoted (Facts.quote symbolic_state.source info.origin)
   | Temporary | Lent _ -> Temporary
 
+let find_ghost_type (symbolic_state : State.symbolic_state) ghost =
+  match Locals.find_opt (Ghost ghost) symbolic_state.types with
+  | Some type_ -> type_
+  | None ->
+      Facts.raise_bug "`%s` names ghost %d, which its tree does not declare"
+        (Names.show_key symbolic_state.source.key)
+        ghost
+
+let read_ghost (symbolic_state : State.symbolic_state) ghost =
+  match Locals.find_opt (Ghost ghost) symbolic_state.locals with
+  | Some term -> term
+  | None ->
+      Facts.raise_bug "`%s` reads ghost %d, which its tree does not declare"
+        (Names.show_key symbolic_state.source.key)
+        ghost
+
+let bind_ghost (symbolic_state : State.symbolic_state) ghost term =
+  State.bind symbolic_state (Ghost ghost) (find_ghost_type symbolic_state ghost) term
+
 let compute_changes ?(also = []) (environment : State.environment) run
     (symbolic_state : State.symbolic_state) (blocks : Mir.block list) =
   let list_parts (place : Mir.place) =
@@ -394,7 +413,11 @@ let compute_changes ?(also = []) (environment : State.environment) run
                  ~read_signature:(Contracts.read_signature environment)
                  environment.lookups.interface symbolic_state.substitution)
             blocks)
-      @ List.concat_map list_parts also)
+      @ List.concat_map list_parts also
+      @ List.map
+          (fun ghost : State.changed_part ->
+            { root = Ghost ghost; root_description = Compiler_local; fields = [] })
+          (Mir.list_assigned_ghosts blocks))
   in
   List.filter
     (fun (part : State.changed_part) ->
@@ -709,6 +732,15 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
               }
       in
       translate_quantifier_value symbolic_state run quantifier range ~parameter ~matches ~body
+  | Specification (Ghost_call { function_; arguments }) ->
+      if function_ >= Array.length symbolic_state.ghost_functions then
+        Facts.raise_bug "`%s` calls ghost function %d, which its tree does not define"
+          (Names.show_key symbolic_state.source.key)
+          function_;
+      ( symbolic_state,
+        Logic.Apply
+          (symbolic_state.ghost_functions.(function_), List.map translate_operand arguments) )
+  | Specification (Ghost ghost) -> (symbolic_state, read_ghost symbolic_state ghost)
 
 and translate_quantifier_value (symbolic_state : State.symbolic_state) run quantifier range
     ~parameter ~(matches : Mir.block) ~(body : Mir.block) =
@@ -1293,7 +1325,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
       Assertions.check_assertion symbolic_state ~origin:statement.origin ~bit_vector:None
         (read_operand symbolic_state run condition);
       Some symbolic_state
-  | Ghost_assert { condition; by_bit_vector } ->
+  | Ghost_assert { condition; by_bit_vector; reason } ->
       let symbolic_state, term = Validity.read_specification symbolic_state condition in
       let list_named () =
         List.map
@@ -1301,10 +1333,15 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
             match condition.locals.(parameter) with
             | { kind = Source { local; _ }; type_; _ } -> (local, type_)
             | { kind = Temporary | Lent _; _ } ->
-                Facts.raise_bug "an assertion's formula that takes no local")
+                Facts.raise_bug "a bit-vector assertion's formula that takes no source local")
           condition.parameters
       in
-      Assertions.check_assertion symbolic_state ~origin:condition.origin
+      let origin, check =
+        match reason with
+        | Written -> (condition.origin, None)
+        | Generated { origin; check } -> (origin, Some check)
+      in
+      Assertions.check_assertion ?check symbolic_state ~origin
         ~bit_vector:
           (if by_bit_vector then
              Some
@@ -1314,6 +1351,26 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
            else None)
         term;
       Some symbolic_state
+  | Ghost_assign { ghost; value } ->
+      let symbolic_state, term = Validity.read_specification symbolic_state value in
+      Some (bind_ghost symbolic_state ghost term)
+  | Ghost_choose { ghost; condition; witness; reason } ->
+      let symbolic_state, witnessed = Validity.read_specification symbolic_state witness in
+      let _, holds_of_witness =
+        Validity.read_specification (bind_ghost symbolic_state ghost witnessed) condition
+      in
+      Obligations.oblige_ghost_check symbolic_state reason ~moment:None
+        ~written:
+          ( condition.origin,
+            Assertion_may_fail { clause = Facts.quote symbolic_state.source condition.origin } )
+        holds_of_witness;
+      let chosen =
+        bind_ghost symbolic_state ghost
+          (Encoding.arrive symbolic_state "chosen" (find_ghost_type symbolic_state ghost))
+      in
+      let after, holds = Validity.read_specification chosen condition in
+      Facts.assume after holds;
+      Some after
   | Proof code ->
       Some (State.restrict symbolic_state (Logic.not_ (Values.run_ghost_code symbolic_state code)))
   | Evaluated_assert code ->
@@ -1324,7 +1381,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
       Values.note_run symbolic_state (Assertion { definition; condition }) symbol;
       let _, holds =
         State.run_as_specification ~is_ghost:true symbolic_state (fun specification ->
-            Lambdas.run_code specification code ~type_:Types.bool)
+            Lambdas.run_nested_tree specification code ~type_:Types.bool)
       in
       Facts.assume symbolic_state (Logic.equal (Logic.Symbol symbol) holds);
       let location = Facts.locate symbolic_state statement.origin in

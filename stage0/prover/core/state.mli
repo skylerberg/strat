@@ -90,6 +90,7 @@ and symbolic_state = private {
   terminates : bool;
   lent_part_type : Types.ty option;
   definition_entry : definition_entry option;
+  ghost_functions : Logic.symbol array;
 }
 
 and definition_entry = {
@@ -245,6 +246,7 @@ val guard_instantiation : symbolic_state -> Path.t -> int -> symbolic_state
 val guard_requires : symbolic_state -> Path.t -> symbolic_state
 val with_definition_entry : symbolic_state -> definition_entry -> symbolic_state
 val with_lent_part_type : symbolic_state -> Types.ty -> symbolic_state
+val with_ghost_functions : symbolic_state -> Logic.symbol array -> symbolic_state
 
 val join_state :
   symbolic_state ->

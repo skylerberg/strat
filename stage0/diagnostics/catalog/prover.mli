@@ -155,6 +155,7 @@ type obligation =
   | Function_requirement of { function_ : function_value; use : function_use; clause : quoted }
   | Callback_promise of { promise : quoted; unpromised : unpromised }
   | Duplicate_key of { key : quoted option }
+  | Generated_check_may_fail of { check : Ghost.generated_check; moment : moment option }
 
 type construct =
   | Potential_of_elements
@@ -182,6 +183,7 @@ type construct =
   | Unreadable_function_value
   | String_pattern_on of Types.ty
   | Specification_function
+  | Ghost_function_definition
 
 type failed_run =
   | Constant_run of { path : Path.t; stop : Codegen.stop }

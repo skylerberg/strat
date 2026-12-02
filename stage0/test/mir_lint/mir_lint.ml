@@ -33,11 +33,12 @@ let rec list_rvalue_locals : Mir.rvalue -> Mir.local list = function
   | Lambda { captures; _ } ->
       List.concat_map (fun (capture : Mir.capture) -> list_place_locals capture.place) captures
   | Function_value _ | Value_parameter _ -> []
-  | Specification (Result | Visited | Final_result) -> []
+  | Specification (Result | Visited | Final_result | Ghost _) -> []
   | Specification (Entry local) -> [ local ]
   | Specification (Identical (first, second)) ->
       list_operand_locals first @ list_operand_locals second
-  | Specification (Applied { arguments; _ }) -> List.concat_map list_operand_locals arguments
+  | Specification (Applied { arguments; _ } | Ghost_call { arguments; _ }) ->
+      List.concat_map list_operand_locals arguments
   | Specification (Callee_cost { callee; _ }) -> (
       match callee with Indirect function_value -> list_operand_locals function_value | _ -> [])
   | Specification (Map entries) ->
@@ -100,7 +101,8 @@ and collect_effects : Mir.basic -> Mir.local list * Mir.local list * Mir.local l
   | Dead locals -> ([], [], locals)
   | Assert value | Echo value -> (list_operand_locals value, [], [])
   | Loan_start { borrowed; _ } -> (list_operand_locals borrowed, [], [])
-  | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _ -> ([], [], [])
+  | Loan_end _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ ->
+      ([], [], [])
 
 let collect_graph_effects :
     Mir.Graph.statement_kind -> Mir.local list * Mir.local list * Mir.local list = function

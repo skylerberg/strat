@@ -1450,7 +1450,7 @@ and lower_statement builder (node : Core.statement) =
             (Basic (Proof (of_proof ~entry_locals:(Emitter.entry_locals builder) ~origin proof)))
             origin
       | Assert { condition = { value; _ }; by = Some Evaluation } ->
-          Emitter.emit builder (Basic (Evaluated_assert (of_expression value))) value.origin
+          Emitter.emit builder (Basic (Evaluated_assert (of_nested_expression value))) value.origin
       | Assert { condition = { value; executable = true }; by = None } -> (
           match lower_expression builder value with
           | Some condition -> Emitter.emit builder (Basic (Assert condition)) value.origin
@@ -1474,6 +1474,7 @@ and lower_statement builder (node : Core.statement) =
                   {
                     condition = lower_attached_formula builder value;
                     by_bit_vector = Option.is_some by;
+                    reason = Written;
                   }))
             origin
       | Yield written -> (
@@ -1792,7 +1793,7 @@ and of_proof ~entry_locals ~origin (written : Core.block) =
   let origin = compute_end_origin ~enclosing:origin written in
   Emitter.run_in_scope builder origin (fun () -> lower_body builder written ~returns:true ~origin);
   let body = Emitter.finish builder ~parameters:(Emitter.free_locals builder) in
-  { body; lambdas = Emitter.lambdas builder }
+  ({ body; lambdas = Emitter.lambdas builder } : Mir.nested_tree)
 
 and lower_free_formula ~entry_locals ~origin ~type_ (build : Emitter.t -> Mir.operand option) =
   let builder = Emitter.create ~is_specification:true ~entry_locals ~takes_free_locals:true () in
@@ -1822,7 +1823,8 @@ and lower_loop_clauses builder (clauses : Core.loop_clause Core.conditional list
     (fun ({ holds_when; clause } : Core.loop_clause Core.conditional) ->
       let lower_formula written = { (lower_attached_formula builder written) with holds_when } in
       match clause with
-      | Core.Invariant invariant -> Mir.Invariant (lower_formula invariant)
+      | Core.Invariant invariant ->
+          Mir.Invariant { clause = lower_formula invariant; reason = Written }
       | Decreases measures -> Decreases (List.map lower_formula measures)
       | Cost { origin; amortized; expected; resource; bound = written } ->
           Cost { origin; amortized; expected; resource; bound = lower_bound written; holds_when })
@@ -1834,11 +1836,15 @@ and build_expression_body (written : Core.expression) ~return =
       Emitter.run_in_statement builder written.origin (fun () ->
           Option.iter (return builder) (lower_expression builder written)));
   let body = Emitter.finish builder ~parameters:[] in
-  { Mir.body; lambdas = Emitter.lambdas builder }
+  ({ body; lambdas = Emitter.lambdas builder } : Mir.nested_tree)
 
-and of_expression (written : Core.expression) =
+and of_nested_expression (written : Core.expression) =
   build_expression_body written ~return:(fun builder value ->
       Emitter.return_ builder (Some value) written.origin)
+
+and of_expression (written : Core.expression) : Mir.t =
+  let nested = of_nested_expression written in
+  { body = nested.body; lambdas = nested.lambdas; ghosts = [||]; ghost_functions = [||] }
 
 let compute_parameter_origin ~(enclosing : Core.origin) (parameter : Core.parameter) : Core.origin =
   match parameter.local with
@@ -1890,5 +1896,10 @@ let of_definition ~is_specification ~origin (definition : Core.definition) =
       in
       let origin = compute_end_origin ~enclosing:origin body in
       Emitter.run_in_scope builder origin (fun () -> lower_body builder body ~returns ~origin);
-      { Mir.body = Emitter.finish builder ~parameters:locals; lambdas = Emitter.lambdas builder })
+      {
+        Mir.body = Emitter.finish builder ~parameters:locals;
+        lambdas = Emitter.lambdas builder;
+        ghosts = [||];
+        ghost_functions = [||];
+      })
     code

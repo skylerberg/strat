@@ -569,7 +569,11 @@ let translate_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (sou
     ~path =
   let query = Query.create () in
   let entered = enter_function ~substitution ~condition ?ruled_out lookups source ~path query in
-  let exits = Reader.read_body entered.start ~lambdas:entered.code.lambdas entered.code.body in
+  let exits =
+    Reader.read_body
+      (Ghost_state.enter ~obliges_witnesses:true entered.start entered.code)
+      ~lambdas:entered.code.lambdas entered.code.body
+  in
   Termination.reject_unreached_calls_without_decrease entered.start;
   List.iter (check_lent_part entered) (List.rev exits.lends);
   List.iter
@@ -703,7 +707,7 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
           in
           State.restrict start
             (Logic.not_
-               (Values.run_ghost_code
+               (Values.run_proof_definition
                   (State.make_clause_state start proof_source ~locals ~types ~substitution:renaming)
                   proof)))
         start
@@ -764,7 +768,7 @@ let prove_defaults (symbolic_state : State.symbolic_state) owner =
     (fun (default : Mir.code Mir.default) ->
       let path = Path.Default { owner; variant = default.variant; name = default.name } in
       ignore
-        (Lambdas.run_code symbolic_state default.value.tree
+        (Lambdas.run_code ~obliges_witnesses:true symbolic_state default.value.tree
            ~type_:
              (Encoding.substitute_type symbolic_state
                 (Interface.Definition.read_constant_type lookups.interface path)));
@@ -843,7 +847,7 @@ let translate_constant (lookups : Lookups.t) (source : State.source) ~path =
       let symbolic_state = start in
       Cycles.reject_constant_cycle symbolic_state ~is_constant:true code;
       ignore
-        (Lambdas.run_code symbolic_state code
+        (Lambdas.run_code ~obliges_witnesses:true symbolic_state code
            ~type_:(Interface.Definition.read_constant_type start.environment.lookups.interface path));
       {
         (make_outcome start.query) with

@@ -240,6 +240,12 @@ let describe_promise = function
         Text (Printf.sprintf "` %s before it returns here." verb);
       ]
 
+let find_generated_check_code : Ghost.generated_check -> Diagnostic.Code.prover = function
+  | Assertion -> Assertion
+
+let describe_generated_check : Ghost.generated_check -> string = function
+  | Assertion -> "This generated assertion may not hold."
+
 let describe_obligation = function
   | Prover.Assertion_may_fail { clause } -> tick clause @ [ Text " may not hold." ]
   | Bit_vector_assertion_may_fail { clause } ->
@@ -656,6 +662,13 @@ let describe_obligation = function
         (match key with Some key -> quote_in key | None -> Text "this key");
         Text "` may equal an earlier key of this map.";
       ]
+  | Generated_check_may_fail { check; moment } -> (
+      say (describe_generated_check check)
+      @
+      match moment with
+      | Some moment ->
+          say (Printf.sprintf " It is a loop invariant, which must hold %s." (show_moment moment))
+      | None -> [])
 
 let find_code : Prover.obligation -> Diagnostic.Code.prover = function
   | Assertion_may_fail _ | Bit_vector_assertion_may_fail _ | Desugared_assertion_may_fail _ ->
@@ -690,6 +703,7 @@ let find_code : Prover.obligation -> Diagnostic.Code.prover = function
   | Unreachable_reached -> Unreachable
   | Law_may_fail _ -> Law
   | May_alias _ | Duplicate_key _ -> Disjoint
+  | Generated_check_may_fail { check; _ } -> find_generated_check_code check
 
 let locate : Prover.location -> _ = function
   | Node origin -> Build.at origin
@@ -799,6 +813,8 @@ let show_construct = function
   | Unreadable_function_value -> "a function the prover cannot read, used as a value"
   | String_pattern_on type_ -> Printf.sprintf "a string pattern on `%s`" (Types.show type_)
   | Specification_function -> "this specification function"
+  | Ghost_function_definition ->
+      "a ghost function whose definition makes a value that its parameters do not determine"
 
 let describe_instance ({ builtins; condition } : Prover.instance) =
   match
