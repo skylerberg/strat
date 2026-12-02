@@ -128,6 +128,16 @@ let oblige ?cited ?(is_proven_by_evaluation = false) ?holds_when ?under
           Facts.assume ~under:condition symbolic_state goal
       | None -> ()
 
+let oblige_ghost_check ?holds_when (symbolic_state : State.symbolic_state)
+    (reason : Mir.ghost_reason) ~moment ~written goal =
+  let origin, obligation =
+    match reason with
+    | Written -> written
+    | Generated { origin; check } ->
+        (origin, Catalog.Prover.Generated_check_may_fail { check; moment })
+  in
+  oblige ?holds_when symbolic_state (Facts.locate symbolic_state origin) obligation goal
+
 let check_ruled_out_uses (symbolic_state : State.symbolic_state) origin uses =
   match find_ruled_out symbolic_state with
   | Some { capability; condition }

@@ -129,6 +129,8 @@ let describe_local : Mir.local_kind -> string = function
       | None -> "a local that the compiler introduces")
   | Temporary -> "a temporary"
   | Lent _ -> "a lent part"
+  | Ghost _ -> "a ghost local"
+  | Ghost_parameter _ -> "a ghost function's parameter"
 
 let read_root (symbolic_state : State.symbolic_state) run (root : Mir.root) =
   match root with
@@ -330,6 +332,7 @@ let describe_root (symbolic_state : State.symbolic_state) (info : Mir.local_info
   | Source { local = Declared { name; _ } | Trait_parameter { name; _ }; _ } -> Named name
   | Source { local = Synthetic _; _ } -> Quoted (Facts.quote symbolic_state.source info.origin)
   | Temporary | Lent _ -> Temporary
+  | Ghost _ | Ghost_parameter _ -> Compiler_local
 
 let compute_changes ?(also = []) (environment : State.environment) run
     (symbolic_state : State.symbolic_state) (blocks : Mir.block list) =
@@ -651,6 +654,14 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
               }
       in
       translate_quantifier_value symbolic_state run quantifier range ~parameter ~matches ~body
+  | Specification (Ghost_call { function_; arguments }) ->
+      if function_ >= Array.length symbolic_state.ghost_functions then
+        Facts.raise_bug "`%s` calls ghost function %d, which its tree does not define"
+          (Names.show_key symbolic_state.source.key)
+          function_;
+      ( symbolic_state,
+        Logic.Apply
+          (symbolic_state.ghost_functions.(function_), List.map translate_operand arguments) )
 
 and translate_quantifier_value (symbolic_state : State.symbolic_state) run quantifier range
     ~parameter ~(matches : Mir.block) ~(body : Mir.block) =
@@ -781,7 +792,8 @@ and read_bit_vector_assertion (symbolic_state : State.symbolic_state) run
       (fun local ->
         match run.infos.(local) with
         | { kind = Source { local; _ }; type_; _ } -> (local, type_)
-        | { kind = Temporary | Lent _; _ } -> Facts.raise_bug "an assertion that names a temporary")
+        | { kind = Temporary | Lent _ | Ghost _ | Ghost_parameter _; _ } ->
+            Facts.raise_bug "an assertion that names a temporary")
       names
   in
   let symbolic_state, term = read_value symbolic_state run code in
@@ -1044,7 +1056,8 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
         match run.infos.(part).kind with
         | Lent mode -> mode
         | Temporary -> Read
-        | Source _ -> Facts.raise_bug "a loop's element that no call gives")
+        | Source _ | Ghost _ | Ghost_parameter _ ->
+            Facts.raise_bug "a loop's element that no call gives")
   in
   let count_kept_by_iterations =
     Option.bind elements (fun (elements : Mir.elements) ->
@@ -1196,7 +1209,9 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
       in
       match (target, value) with
       | { root = Local held; projections = [] }, (Operand _ | Convert { conversion = Widen; _ })
-        when match run.infos.(held).kind with Temporary | Lent _ -> true | Source _ -> false ->
+        when match run.infos.(held).kind with
+             | Temporary | Lent _ -> true
+             | Source _ | Ghost _ | Ghost_parameter _ -> false ->
           write_assignment run target (Some (State.run_reading_callback symbolic_state read))
       | _ -> write_assignment run target (Some (read symbolic_state)))
   | Call { destination; call } -> read_call_statement symbolic_state run ~destination call
@@ -1215,7 +1230,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
                        (match Mir.find_local_name local with
                        | Some name -> Named name
                        | None -> Compiler_local))
-              | Source { is_var = false; _ } | Lent _ -> None
+              | Source { is_var = false; _ } | Lent _ | Ghost _ | Ghost_parameter _ -> None
             in
             match
               (moment, Locals.find_opt (Locals.make_key run.infos local) symbolic_state.locals)
@@ -1251,18 +1266,23 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
       Assertions.check_assertion symbolic_state ~origin:statement.origin ~bit_vector:None
         (read_operand symbolic_state run condition);
       Some symbolic_state
-  | Ghost_assert { condition; by_bit_vector } ->
+  | Ghost_assert { condition; by_bit_vector; reason } ->
       let symbolic_state, term = Validity.read_specification symbolic_state condition in
       let list_named () =
         List.map
           (fun parameter ->
             match condition.locals.(parameter) with
             | { kind = Source { local; _ }; type_; _ } -> (local, type_)
-            | { kind = Temporary | Lent _; _ } ->
-                Facts.raise_bug "an assertion's formula that takes no local")
+            | { kind = Temporary | Lent _ | Ghost _ | Ghost_parameter _; _ } ->
+                Facts.raise_bug "a bit-vector assertion's formula that takes no source local")
           condition.parameters
       in
-      Assertions.check_assertion symbolic_state ~origin:condition.origin
+      let origin, check =
+        match reason with
+        | Written -> (condition.origin, None)
+        | Generated { origin; check } -> (origin, Some check)
+      in
+      Assertions.check_assertion ?check symbolic_state ~origin
         ~bit_vector:
           (if by_bit_vector then
              Some
@@ -1272,6 +1292,27 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
            else None)
         term;
       Some symbolic_state
+  | Ghost_assign { ghost; value } ->
+      let symbolic_state, term = Validity.read_specification symbolic_state value in
+      Some (bind_ghost symbolic_state run ghost term)
+  | Ghost_choose { ghost; condition; witness; reason } ->
+      let symbolic_state, witnessed = Validity.read_specification symbolic_state witness in
+      let _, holds_of_witness =
+        Validity.read_specification (bind_ghost symbolic_state run ghost witnessed) condition
+      in
+      Obligations.oblige_ghost_check symbolic_state reason ~moment:None
+        ~written:
+          ( condition.origin,
+            Assertion_may_fail { clause = Facts.quote symbolic_state.source condition.origin } )
+        holds_of_witness;
+      let chosen =
+        bind_ghost symbolic_state run ghost
+          (Encoding.arrive symbolic_state "chosen"
+             (Encoding.substitute_type symbolic_state run.infos.(ghost).type_))
+      in
+      let after, holds = Validity.read_specification chosen condition in
+      Facts.assume after holds;
+      Some after
   | Proof code ->
       Some (State.restrict symbolic_state (Logic.not_ (Values.run_ghost_code symbolic_state code)))
   | Evaluated_assert code ->
@@ -1324,6 +1365,11 @@ and read_call_statement (symbolic_state : State.symbolic_state) run ~destination
       | Some destination -> Some (write_place after run destination term)
       | None -> Some after)
   | None -> None
+
+and bind_ghost (symbolic_state : State.symbolic_state) run ghost term =
+  State.bind symbolic_state (Locals.make_key run.infos ghost)
+    (Encoding.substitute_type symbolic_state run.infos.(ghost).type_)
+    term
 
 and write_assignment run (target : Mir.place) read =
   let* symbolic_state, term = read in

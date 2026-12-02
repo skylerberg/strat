@@ -28,11 +28,11 @@ let list_nested_blocks (statement : Tree.statement) : Tree.block list =
               | Convert _ | Copy _ | Function_value _ | Lambda _ | Value_parameter _
               | Specification
                   ( Result | Entry _ | Visited | Final_result | Identical _ | Applied _
-                  | Method_cost _ | Map _ ) );
+                  | Method_cost _ | Map _ | Ghost_call _ ) );
             _;
           }
       | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _
-      | Ghost_assert _ | Proof _ | Evaluated_assert _ )
+      | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
   | Yield _
   | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) ->
       []
@@ -74,7 +74,8 @@ let visit_rvalue visit origin (rvalue : Tree.rvalue) =
   | Is_variant { place; _ } -> visit_place visit origin place
   | Lambda { captures; _ } ->
       List.iter (fun (capture : Tree.capture) -> visit_place visit origin capture.place) captures
-  | Specification (Applied { arguments; _ }) -> List.iter visit_operand arguments
+  | Specification (Applied { arguments; _ } | Ghost_call { arguments; _ }) ->
+      List.iter visit_operand arguments
   | Specification (Method_cost { method_; _ }) -> visit_target visit method_
   | Specification (Map entries) ->
       List.iter
@@ -126,7 +127,9 @@ let visit_statement_places visit (statement : Tree.statement) =
   | Jump (Return returned) -> Option.iter visit_operand returned
   | Jump (Cancel { returned; _ }) -> Option.iter (fun (value, _) -> visit_operand value) returned
   | Jump (Break | Continue | Unreachable | Written_unreachable | Todo)
-  | Basic (Live _ | Dead _ | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _)
+  | Basic
+      ( Live _ | Dead _ | Loan_end _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _
+      | Evaluated_assert _ )
   | While _ | Fork _ | Resume _ ->
       ()
 
@@ -135,7 +138,11 @@ let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
     (fun (statement : Tree.statement) ->
       visit statement;
       (match statement.kind with
-      | Basic (Ghost_assert { condition; _ }) -> visit_formula ~on_locals ~on_value visit condition
+      | Basic (Ghost_assert { condition = formula; _ } | Ghost_assign { value = formula; _ }) ->
+          visit_formula ~on_locals ~on_value visit formula
+      | Basic (Ghost_choose { condition; witness; _ }) ->
+          visit_formula ~on_locals ~on_value visit condition;
+          visit_formula ~on_locals ~on_value visit witness
       | Basic (Proof code | Evaluated_assert code) -> visit_code ~on_locals ~on_value visit code
       | While { loop; _ } | For { loop; _ } -> visit_loop ~on_locals ~on_value visit loop
       | Basic
@@ -155,7 +162,8 @@ and visit_formula ~on_locals ~on_value visit (formula : Tree.formula) =
 and visit_loop ~on_locals ~on_value visit (loop : Tree.loop) =
   List.iter
     (function
-      | Tree.Invariant clause -> visit_formula ~on_locals ~on_value visit clause
+      | Tree.Invariant clause | Ghost_invariant { clause; _ } ->
+          visit_formula ~on_locals ~on_value visit clause
       | Decreases measures -> List.iter (visit_formula ~on_locals ~on_value visit) measures
       | Cost { bound = Order_of amount | At_most amount | Exactly amount; _ } ->
           visit_formula ~on_locals ~on_value visit amount)
@@ -165,11 +173,30 @@ and visit_body ~on_locals ~on_value visit (body : Tree.body) =
   on_locals body.locals;
   visit_block ~on_locals ~on_value visit body.code
 
+and visit_ghost_function ~on_locals ~on_value visit (ghost_function : Tree.ghost_function) =
+  match ghost_function.definition with
+  | Defined body -> visit_formula ~on_locals ~on_value visit body
+  | Abstract { ensures; witness; _ } ->
+      List.iter (visit_formula ~on_locals ~on_value visit) ensures;
+      visit_formula ~on_locals ~on_value visit witness
+
 and visit_code ~on_locals ~on_value visit (code : Tree.t) =
   visit_body ~on_locals ~on_value visit code.body;
-  Array.iter (visit_body ~on_locals ~on_value visit) code.lambdas
+  Array.iter (visit_body ~on_locals ~on_value visit) code.lambdas;
+  Array.iter (visit_ghost_function ~on_locals ~on_value visit) code.ghost_functions
 
 let iter_code visit code = visit_code ~on_locals:ignore ~on_value:ignore visit code
+
+let list_ghost_calls ghost_function =
+  let callees = ref [] in
+  visit_ghost_function ~on_locals:ignore ~on_value:ignore
+    (fun (statement : Tree.statement) ->
+      match statement.kind with
+      | Basic (Assign { value = Specification (Ghost_call { function_; _ }); _ }) ->
+          callees := function_ :: !callees
+      | _ -> ())
+    ghost_function;
+  List.rev !callees
 
 let rec iter_run_block visit (block : Tree.block) =
   List.iter
@@ -280,6 +307,7 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
         | Jump (Cancel { winner; returned; _ }) ->
             note_local origin winner;
             Option.iter (fun (_, local) -> note_local origin local) returned
+        | Basic (Ghost_assign { ghost; _ } | Ghost_choose { ghost; _ }) -> note_local origin ghost
         | Basic
             ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
             | Proof _ | Evaluated_assert _ )
@@ -300,7 +328,7 @@ let find_callee (statement : Tree.statement) : Tree.callee option =
   | For { iteration = Pull { next; _ }; _ } -> Some next
   | Basic
       ( Assign _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
-      | Proof _ | Evaluated_assert _ )
+      | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
   | For { iteration = Range _; _ }
   | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _
     ->

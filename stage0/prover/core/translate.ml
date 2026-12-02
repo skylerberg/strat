@@ -594,7 +594,11 @@ let translate_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (sou
   let entered =
     enter_function ~substitution ~condition ?ruled_out ?blocked_holders lookups source ~path query
   in
-  let exits = Reader.read_body entered.start ~lambdas:entered.code.lambdas entered.code.body in
+  let exits =
+    Reader.read_body
+      (Ghost_functions.enter entered.start entered.code)
+      ~lambdas:entered.code.lambdas entered.code.body
+  in
   Termination.reject_unreached_calls_without_decrease entered.start;
   List.iter (check_lent_part entered) (List.rev exits.lends);
   List.iter
@@ -713,7 +717,7 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
               (fun parameter ->
                 match proof.body.locals.(parameter) with
                 | { kind = Source { local; _ }; type_; _ } -> (local, type_)
-                | { kind = Temporary | Lent _; _ } ->
+                | { kind = Temporary | Lent _ | Ghost _ | Ghost_parameter _; _ } ->
                     Facts.raise_bug "a parameter of the proof `%s` is a temporary"
                       (Names.show_key proof_source.key))
               proof.body.parameters

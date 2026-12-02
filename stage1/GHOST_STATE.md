@@ -232,6 +232,25 @@ In stage1, the lint and the walks are tested in the MIR package with MIR
 built in the test, and the prover's handling as probes, which are
 type-checked here and not run.
 
+## Decided while building stage0
+
+| Question | Decision |
+|---|---|
+| What `GhostAssign` and `GhostChoose` name | The body's MIR local, as `Lend.part` and `Dead` do. The local's kind, `Ghost(ghost)`, carries the number that a formula's parameter of the same kind reads. |
+| When an abstract function's witness is obliged | When the prover enters the tree, before any use: in the function's own proof, a lambda's body, a proof block, a law proof, and a body whose cost is read |
+| A ghost function whose definition or `ensures` reads a value that its parameters do not determine | Unsupported, as the construct `GhostFunctionDefinition`, since it cannot be one symbol for the tree |
+| What a failed generated invariant says | The check's message, plus the moment, as a written invariant's message has: "It is a loop invariant, which must hold on entry to the loop." |
+| What a failed written choice or abstract witness says | `AssertionMayFail`, quoting the condition or the witness. No source produces either yet. |
+| A generated check in a `test` | Assumed, as a written assertion in a test is |
+| A written invariant | Checked by the same code as a ghost invariant, with the reason `Written` |
+| Where the lint lives in stage0 | `test/mir_lint`, since only tests run it there and a module of `mir` exported only for tests is forbidden. In stage1 it stays in `mir/mir`. |
+| A second test hook | `Database.For_testing.render_rewritten`, for the test that ghost code generates the same C |
+
+Open, for a later change:
+- **Which races the lint rejects.** It rejects two `concurrent` branches that assign one ghost local. It does not yet decide whether a `parallel` fork, a branch that reads a ghost that another branch assigns, or a ghost assigned in a `parallel for` or `concurrent for` body is a race.
+- **Definite assignment.** The lint's check is conservative: an assignment inside a loop's body, a fork's branch, or the right side of a short-circuit operator does not count after it.
+- **Assumptions about chosen values.** A chosen value is assumed in its type's range only, and an abstract function's result is not assumed valid. Each is a missing assumption, which can fail a proof but never proves something false.
+
 ## Order of work
 
 Build it in stage0 first, then port it to stage1 from this document, not

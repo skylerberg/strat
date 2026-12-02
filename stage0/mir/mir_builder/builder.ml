@@ -1474,6 +1474,7 @@ and lower_statement builder (node : Core.statement) =
                   {
                     condition = lower_attached_formula builder value;
                     by_bit_vector = Option.is_some by;
+                    reason = Written;
                   }))
             origin
       | Yield written -> (
@@ -1792,7 +1793,7 @@ and of_proof ~entry_locals ~origin (written : Core.block) =
   let origin = compute_end_origin ~enclosing:origin written in
   Emitter.run_in_scope builder origin (fun () -> lower_body builder written ~returns:true ~origin);
   let body = Emitter.finish builder ~parameters:(Emitter.free_locals builder) in
-  { body; lambdas = Emitter.lambdas builder }
+  { body; lambdas = Emitter.lambdas builder; ghost_functions = [||] }
 
 and lower_free_formula ~entry_locals ~origin ~type_ (build : Emitter.t -> Mir.operand option) =
   let builder = Emitter.create ~is_specification:true ~entry_locals ~takes_free_locals:true () in
@@ -1834,7 +1835,7 @@ and build_expression_body (written : Core.expression) ~return =
       Emitter.run_in_statement builder written.origin (fun () ->
           Option.iter (return builder) (lower_expression builder written)));
   let body = Emitter.finish builder ~parameters:[] in
-  { Mir.body; lambdas = Emitter.lambdas builder }
+  { Mir.body; lambdas = Emitter.lambdas builder; ghost_functions = [||] }
 
 and of_expression (written : Core.expression) =
   build_expression_body written ~return:(fun builder value ->
@@ -1890,5 +1891,9 @@ let of_definition ~is_specification ~origin (definition : Core.definition) =
       in
       let origin = compute_end_origin ~enclosing:origin body in
       Emitter.run_in_scope builder origin (fun () -> lower_body builder body ~returns ~origin);
-      { Mir.body = Emitter.finish builder ~parameters:locals; lambdas = Emitter.lambdas builder })
+      {
+        Mir.body = Emitter.finish builder ~parameters:locals;
+        lambdas = Emitter.lambdas builder;
+        ghost_functions = [||];
+      })
     code

@@ -149,8 +149,8 @@ let list_written_places (statement : Mir.statement) : Mir.place list =
       | Immediate _ -> [])
   | For { iteration = Pull { cursor; _ }; _ } -> [ cursor ]
   | Basic
-      ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _
-      | Evaluated_assert _ )
+      ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
+      | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
   | For _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Yield _ | Jump _ ->
       []
 
@@ -908,7 +908,7 @@ and walk_nested_code walk state (code : Mir.t) =
            (fun local ->
              match walk.scope.(local).kind with
              | Source { local = candidate; _ } -> candidate = source
-             | Temporary | Lent _ -> false)
+             | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> false)
            (List.init (Array.length walk.scope) Fun.id))
     with
     | first :: rest -> List.fold_left join_bounds first rest
@@ -919,7 +919,7 @@ and walk_nested_code walk state (code : Mir.t) =
       (fun start local ->
         match code.body.locals.(local).kind with
         | Source { local = source; _ } -> assign start local (relate_source source)
-        | Temporary | Lent _ -> start)
+        | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> start)
       empty_state code.body.parameters
   in
   ignore (walk_block nested start code.body.code)
@@ -1039,7 +1039,7 @@ and walk_statement walk state (statement : Mir.statement) =
   | Basic (Proof code | Evaluated_assert code) ->
       walk_nested_code walk state code;
       Some state
-  | Basic (Ghost_assert _) -> Some state
+  | Basic (Ghost_assert _ | Ghost_assign _ | Ghost_choose _) -> Some state
   | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_end _ | Loan_start _) ->
       Some (forget_written state)
   | Yield _ -> Some state

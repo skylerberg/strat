@@ -192,7 +192,7 @@ let note_owned_scrutinee context (body : Mir.Graph.body) ~bound ~(viewed : Mir.p
                   viewed.projections ->
           Local_table.replace context.owned_scrutinees binding
             { scrutinee; is_part = viewed.projections <> [] }
-      | Source _ | Temporary | Lent _ -> ())
+      | Source _ | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> ())
   | _ -> ()
 
 let find_owned_scrutinee context (root : Place.root) : Catalog.Ownership.scrutinee option =
@@ -215,14 +215,14 @@ let collect context (mir : Mir.Graph.t) ~mode_keywords =
         | Source { local = core; _ } ->
             Local_table.replace context.origins core info.origin;
             Option.iter (Local_table.replace context.names core) (Mir.find_local_name core)
-        | Temporary | Lent _ -> ());
+        | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> ());
         match info.kind with
         | Source { local = core; mode; is_var; is_binding = true }
           when not (List.mem local body.captures) ->
             Local_table.replace context.binding_modes core mode;
             Local_table.replace context.types core info.type_;
             if is_var then context.mutable_locals <- core :: context.mutable_locals
-        | Source _ | Temporary | Lent _ -> ())
+        | Source _ | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> ())
       body.locals;
     Array.iter
       (fun (basic : Mir.Graph.basic_block) ->
@@ -238,7 +238,9 @@ let collect context (mir : Mir.Graph.t) ~mode_keywords =
                 match body.locals.(local).kind with
                 | Source { local = core; is_binding = true; _ } ->
                     Local_table.replace context.literal_views core ()
-                | Source { is_binding = false; _ } | Temporary | Lent _ -> ())
+                | Source { is_binding = false; _ }
+                | Temporary | Lent _ | Ghost _ | Ghost_parameter _ ->
+                    ())
             | Basic
                 (Assign
                    {
@@ -258,7 +260,7 @@ let collect context (mir : Mir.Graph.t) ~mode_keywords =
          (fun local ->
            match mir.body.locals.(local).kind with
            | Source { local = core; _ } -> Some core
-           | Temporary | Lent _ -> None)
+           | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None)
          mir.body.parameters)
 
 let cover_with_mode_keyword context (place : Source.origin) : Source.origin Catalog.range =

@@ -1229,6 +1229,57 @@ module For_testing = struct
            | exception Tracker.Reads_failed_fact -> [])
          (list_proof_keys { database; scope }))
 
+  let rewrite_body_part (mir : Mir.lookups) (key : Names.key) ~rewrite : Mir.lookups =
+    {
+      mir with
+      read_body_part =
+        (fun requested ->
+          match mir.read_body_part requested with
+          | Body code when requested = key ->
+              Body (Mir_builder.For_testing.make_code (rewrite code.tree))
+          | part -> part);
+    }
+
+  let prove_rewritten (database : t) (key : Names.key) ~rewrite solver =
+    drain_packages database ~through:last_checking_stage [ key.module_.package ];
+    let lookups = make_proof_lookups database in
+    let proof =
+      Prover.prove { lookups with mir = rewrite_body_part lookups.mir key ~rewrite } key
+    in
+    let solve requests =
+      List.map
+        (fun (solved : Solver.solved) -> solved.answer)
+        (Solver.solve_all (Lazy.force solver) requests)
+    in
+    let answers = solve (Prover.list_requests proof) in
+    let refutations = solve (Prover.list_refutation_requests proof answers) in
+    let render_lookups = make_render_lookups database (Hashtbl.create 1) in
+    List.filter_map
+      (fun (state : Prover.proof_state) ->
+        Option.map
+          (fun failure -> Renderer.render render_lookups key (Prover failure))
+          state.failure)
+      (Prover.list_proof_states proof ~answers ~refutations)
+
+  let render_rewritten (database : t) (key : Names.key) ~rewrite =
+    drain_packages database ~through:last_checking_stage [ key.module_.package ];
+    let lookups = Lookups.make_lowering database Tracker.untracked
+    and system = Lookups.read_host_system () in
+    match
+      Lowering.lower system
+        { lookups with mir = rewrite_body_part lookups.mir key ~rewrite }
+        (Lowered.Item.make_code key.path Ground.no_instantiation)
+    with
+    | Ok (Compiled fragment) ->
+        Lowering.render_unit system lookups.interface ~source:lookups.source Release
+          ~read_source:(Lookups.read_source database Tracker.untracked)
+          ~is_worked_on:(Lookups.is_worked_on database)
+          ~find_lowered:(fun _ -> None)
+          fragment
+    | Ok (Folded _ | Evaluate _) | Error _ ->
+        Compiler_bug.raise_bug ~stage:"Database" "`%s` lowers to no code of its own"
+          (Names.show_key key)
+
   let find_proof proofs key : Prover.proof outcome option =
     match find_proof proofs.database key with
     | Some (Value ()) -> Some (Value (Prover.prove (make_proof_lookups proofs.database) key))

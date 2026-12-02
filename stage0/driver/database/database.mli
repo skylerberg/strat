@@ -121,6 +121,11 @@ module For_testing : sig
   val list_unread : t -> string list
   val make_proof_lookups : t -> Prover.Lookups.t
   val find_proof : proofs -> Names.key -> Prover.proof outcome option
+
+  val prove_rewritten :
+    t -> Names.key -> rewrite:(Mir.t -> Mir.t) -> Solver.t Lazy.t -> Diagnostic.t list
+
+  val render_rewritten : t -> Names.key -> rewrite:(Mir.t -> Mir.t) -> string
   val list_evaluation_roots : t -> proof_scope -> Lowered.Item.t list
   val block_proof : t -> Names.key -> unit
   val list_queries : t -> proof_scope -> (proof_site * string) list

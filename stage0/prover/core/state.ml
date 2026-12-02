@@ -91,6 +91,7 @@ and symbolic_state = {
   terminates : bool;
   lent_part_type : Types.ty option;
   definition_entry : definition_entry option;
+  ghost_functions : Logic.symbol array;
 }
 
 and definition_entry = {
@@ -146,7 +147,7 @@ type call_argument =
 
 let remove_temporary_locals locals =
   Locals.filter
-    (fun key _ -> match key with Locals.Core_local _ -> true | Mir_local _ -> false)
+    (fun key _ -> match key with Locals.Core_local _ | Ghost _ -> true | Mir_local _ -> false)
     locals
 
 let make_empty_state ?(substitution = Types.no_substitution) ?(is_ghost = false)
@@ -180,6 +181,7 @@ let make_empty_state ?(substitution = Types.no_substitution) ?(is_ghost = false)
     terminates = environment.terminates;
     lent_part_type = None;
     definition_entry = None;
+    ghost_functions = [||];
     visited = None;
     final_result = None;
   }
@@ -416,6 +418,9 @@ let with_definition_entry (symbolic_state : symbolic_state) entry =
 
 let with_lent_part_type (symbolic_state : symbolic_state) ty =
   { symbolic_state with lent_part_type = Some ty }
+
+let with_ghost_functions (symbolic_state : symbolic_state) ghost_functions =
+  { symbolic_state with ghost_functions }
 
 let join_state (first : symbolic_state) ~condition ~locals ~types ~aliases ~lends ~spent ~result
     ~final_result =

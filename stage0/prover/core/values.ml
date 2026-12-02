@@ -17,8 +17,9 @@ let run_ghost_code (symbolic_state : State.symbolic_state) (code : Mir.t) =
     ~finally:(fun () -> private_state.unfinished <- unfinished)
     (fun () ->
       ignore
-        (Lambdas.run_lambda_body ~is_ghost:true symbolic_state ~lambdas:code.lambdas code.body
-           ~type_:Types.unit);
+        (Lambdas.run_lambda_body ~is_ghost:true
+           (Ghost_functions.enter symbolic_state code)
+           ~lambdas:code.lambdas code.body ~type_:Types.unit);
       Logic.disjunction private_state.unfinished)
 
 let assume_extensional (symbolic_state : State.symbolic_state) (ty : Types.ty) left right =

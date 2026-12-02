@@ -106,7 +106,7 @@ let list_loop_counters (environment : State.environment) (query : Query.t) local
                         condition )
                       :: !counters
                 | None -> Facts.raise_unsupported Whole_definition Calls_target))
-        | Invariant _ | Decreases _ -> ())
+        | Invariant _ | Ghost_invariant _ | Decreases _ -> ())
       loop.clauses
   in
   let rec visit (block : Mir.block) =

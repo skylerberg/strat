@@ -96,7 +96,8 @@ let list_uses ~is_moving (statement : Mir.Graph.statement) =
           list_operand_uses ~is_moving ~by_value:false provided.value)
         provided
   | Basic
-      (Live _ | Dead _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _)
+      ( Live _ | Dead _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Ghost_assign _
+      | Ghost_choose _ | Proof _ | Evaluated_assert _ )
   | Provide_end ->
       []
 
@@ -146,8 +147,8 @@ let list_inits (statement : Mir.Graph.statement) : Mir.place list =
   | Basic (Call { destination; _ }) -> Option.to_list destination
   | Basic (Lend { part; _ }) -> [ { root = Local part; projections = [] } ]
   | Basic
-      ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _
-      | Evaluated_assert _ )
+      ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
+      | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
   | Provide_start _ | Provide_end ->
       []
 
@@ -366,7 +367,7 @@ let make_owner_test ?(find_passed = fun _ -> None) (body : Mir.Graph.body) =
     match (find_passed local, body.locals.(local).kind) with
     | Some mode, _ -> mode = Language.Mode.Own
     | None, (Temporary | Source { mode = Own; _ }) -> true
-    | None, (Source { mode = Read | Mut; _ } | Lent _) -> false
+    | None, (Source { mode = Read | Mut; _ } | Lent _ | Ghost _ | Ghost_parameter _) -> false
   in
   let is_lent_mut local =
     (not (owns local))
@@ -375,7 +376,11 @@ let make_owner_test ?(find_passed = fun _ -> None) (body : Mir.Graph.body) =
     match (find_passed local, body.locals.(local).kind) with
     | Some mode, _ -> mode = Language.Mode.Mut
     | None, (Source { mode = Mut; _ } | Lent Mut) -> true
-    | None, (Source { mode = Read | Own; _ } | Lent (Read | Own) | Temporary) -> false
+    | ( None,
+        ( Source { mode = Read | Own; _ }
+        | Lent (Read | Own)
+        | Temporary | Ghost _ | Ghost_parameter _ ) ) ->
+        false
   in
   (owns, is_lent_mut)
 

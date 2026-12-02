@@ -15,6 +15,7 @@ let lower_tree_and_graph text =
   | Some key -> (
       match (make_mir_parts packages).read_body_part key with
       | Body { tree; graph; _ } ->
+          Mir_lint.check_tree "g" tree;
           Mir_lint.check_graph "g" graph;
           (tree, graph)
       | Initializer _ | No_code -> failwith "g has no MIR")
@@ -668,7 +669,7 @@ let () =
           (fun parameter ->
             match clause.locals.(parameter).kind with
             | Source { local; _ } -> Mir.find_local_name local
-            | Temporary | Lent _ -> None)
+            | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None)
           clause.parameters
       in
       let list_specifications (clause : Mir.formula) =
