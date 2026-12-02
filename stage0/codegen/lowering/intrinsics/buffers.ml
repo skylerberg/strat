@@ -6,7 +6,7 @@ let lower (context : Context.t) (buffer : Intrinsic.buffer) =
   let read_operand = Context.read_operand context in
   let call = Context.call context in
   let emit_uint64 = Context.emit_uint64 context in
-  let fail_obligation_when = Context.fail_obligation_when context in
+  let check_obligation = Context.check_obligation context in
   let check_index = Context.check_index context in
   let read_array_length () = Context.read_array_length context in
   let read_element_type () = Context.read_type_argument context 0 in
@@ -134,8 +134,8 @@ let lower (context : Context.t) (buffer : Intrinsic.buffer) =
   | Storage_capacity -> set (Use (Copy (Storage.project_capacity (read_place 0))))
   | Storage_set_capacity ->
       let storage = read_place 0 in
-      fail_obligation_when
-        (Test (Less, read_operand 1, Context.copy_length storage))
+      check_obligation
+        ~violation:(Test (Less, read_operand 1, Context.copy_length storage))
         "a storage's capacity set to less than its length";
       Emit_c.Ir_builder.emit_if builder
         (Test (Greater, read_operand 1, Lowered.make_uint64_constant 0))
@@ -146,28 +146,29 @@ let lower (context : Context.t) (buffer : Intrinsic.buffer) =
             (Assign (storage, Storage.build_empty (Storage.make_storage_type (read_element_type ())))))
   | Storage_lengthen ->
       let storage = read_place 0 in
-      fail_obligation_when
-        (Test (Greater, read_operand 1, Context.compute_room context storage))
+      check_obligation
+        ~violation:(Test (Greater, read_operand 1, Context.compute_room context storage))
         "a storage lengthened to more than its capacity";
       add_to_length storage (read_operand 1)
   | Storage_shorten ->
       let storage = read_place 0 in
-      fail_obligation_when
-        (Test (Greater, read_operand 1, Context.copy_length storage))
+      check_obligation
+        ~violation:(Test (Greater, read_operand 1, Context.copy_length storage))
         "a storage shortened to more than its length";
       Emit_c.Ir_builder.emit builder (Assign (Storage.project_length storage, Use (read_operand 1)))
   | Storage_push ->
       let storage = read_place 0 in
-      fail_obligation_when
-        (Test (Greater_equal, Context.copy_length storage, Copy (Storage.project_capacity storage)))
+      check_obligation
+        ~violation:
+          (Test (Greater_equal, Context.copy_length storage, Copy (Storage.project_capacity storage)))
         "an element pushed to a storage that has no room";
       Emit_c.Ir_builder.emit builder
         (Assign (Storage.index_element storage (Context.copy_length storage), Use (read_operand 1)));
       add_to_length storage (Lowered.make_uint64_constant 1)
   | Storage_pop ->
       let storage = read_place 0 in
-      fail_obligation_when
-        (Test (Equal, Context.copy_length storage, Lowered.make_uint64_constant 0))
+      check_obligation
+        ~violation:(Test (Equal, Context.copy_length storage, Lowered.make_uint64_constant 0))
         "an element popped from an empty storage";
       Emit_c.Ir_builder.emit builder
         (Assign
@@ -177,11 +178,12 @@ let lower (context : Context.t) (buffer : Intrinsic.buffer) =
   | Storage_insert ->
       let storage = read_place 0 in
       let index = read_operand 1 in
-      fail_obligation_when
-        (Test (Greater, index, Context.copy_length storage))
+      check_obligation
+        ~violation:(Test (Greater, index, Context.copy_length storage))
         "index out of bounds";
-      fail_obligation_when
-        (Test (Greater_equal, Context.copy_length storage, Copy (Storage.project_capacity storage)))
+      check_obligation
+        ~violation:
+          (Test (Greater_equal, Context.copy_length storage, Copy (Storage.project_capacity storage)))
         "an element inserted into a storage that has no room";
       let after = emit_uint64 (Binary (Add, index, Lowered.make_uint64_constant 1)) in
       move_elements storage ~into:after ~from:index
@@ -236,8 +238,9 @@ let lower (context : Context.t) (buffer : Intrinsic.buffer) =
              (Value (Storage.make_storage_type (read_element_type ()))))
       in
       Emit_c.Ir_builder.emit builder (Assign (moved_storage, Use (Move (read_place 0))));
-      fail_obligation_when
-        (Test (Not_equal, Context.copy_length moved_storage, Constant (Integer (UInt64, count))))
+      check_obligation
+        ~violation:
+          (Test (Not_equal, Context.copy_length moved_storage, Constant (Integer (UInt64, count))))
         "a storage made into an array of another length";
       if Z.sign count > 0 && (Memory_layout.of_type env array_ty).size > 0 then begin
         let untyped = Emit_c.Ir_builder.allocate_local builder (Raw (Pointer Opaque)) in
@@ -276,9 +279,11 @@ let lower (context : Context.t) (buffer : Intrinsic.buffer) =
       | _ -> Context.raise_bug "%s is no record over one storage" (Ground.to_string wrapper))
   | Storage_range ->
       let storage = read_place 0 in
-      fail_obligation_when (Test (Greater, read_operand 1, read_operand 2)) "range out of bounds";
-      fail_obligation_when
-        (Test (Greater, read_operand 2, Context.copy_length storage))
+      check_obligation
+        ~violation:(Test (Greater, read_operand 1, read_operand 2))
+        "range out of bounds";
+      check_obligation
+        ~violation:(Test (Greater, read_operand 2, Context.copy_length storage))
         "range out of bounds";
       let count = emit_uint64 (Binary (Subtract, read_operand 2, read_operand 1)) in
       let first_element : Lowered.operand =

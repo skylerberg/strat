@@ -123,7 +123,7 @@ let fold_constants (rvalue : Lowered.rvalue) : Lowered.rvalue =
 let find_folded_statement (statement : Lowered.statement) : Lowered.statement option =
   match statement with
   | Assign (place, rvalue) -> Some (Assign (place, fold_constants rvalue))
-  | Fail_obligation_when { test; _ } when find_constant_truth test = Some false -> None
+  | Check_obligation { violation; _ } when find_constant_truth violation = Some false -> None
   | _ -> Some statement
 
 let emit builder statement =
@@ -380,11 +380,10 @@ let list_statement_written_or_addressed : Lowered.statement -> Lowered.local lis
   | Call { target; arguments; result } ->
       list_operands_addressed (list_target_operands target @ arguments)
       @ list_destination_written_or_addressed result
+  | Check_obligation { violation = _, left, right; reported; trace; _ } ->
+      list_operands_addressed (left :: right :: (Option.to_list reported @ Option.to_list trace))
   | Drop place | Free_block { place; _ } -> list_place_written_or_addressed place
   | Echo { text; length; _ } -> list_operands_addressed [ text; length ]
-  | Fail_obligation_when { test = _, left, right; message; length; reported; trace; _ } ->
-      list_operands_addressed
-        (left :: right :: list_failure_operands ~message ~length ~reported ~trace)
   | Fork { branches } -> list_operands_addressed (List.map snd branches)
   | Fork_range { environment; first; last; _ } ->
       list_operands_addressed [ environment; first; last ]

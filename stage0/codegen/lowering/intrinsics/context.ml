@@ -92,13 +92,12 @@ let panic_when context condition message =
   panic context message;
   Emit_c.Ir_builder.start context.builder after
 
-let fail_obligation_when context condition message =
+let check_obligation context ~violation message =
   Emit_c.Ir_builder.emit context.builder
-    (Fail_obligation_when
+    (Check_obligation
        {
-         test = Emit_c.Ir_builder.evaluate_test context.builder condition;
-         message = Constant (Bytes message);
-         length = Lowered.make_uint64_constant (String.length message);
+         violation = Emit_c.Ir_builder.evaluate_test context.builder violation;
+         message;
          site = context.site;
          reported = context.reported;
          trace = context.trace;
@@ -107,10 +106,10 @@ let fail_obligation_when context condition message =
 let fail_operation_when context condition message =
   match context.trace with
   | Some _ -> panic_when context condition message
-  | None -> fail_obligation_when context condition message
+  | None -> check_obligation context ~violation:condition message
 
 let check_index context index count =
-  fail_obligation_when context (Test (Greater_equal, index, count)) "index out of bounds"
+  check_obligation context ~violation:(Test (Greater_equal, index, count)) "index out of bounds"
 
 let compute_room context storage =
   emit_uint64 context

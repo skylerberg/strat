@@ -427,11 +427,10 @@ let () =
                 Codegen_support.block
                   [
                     Assign (Codegen_support.at 0, Use (Codegen_support.constant_int32 3));
-                    Fail_obligation_when
+                    Check_obligation
                       {
-                        test = (Equal, Codegen_support.copy 0, Codegen_support.constant_int32 3);
-                        message = Constant (Bytes message);
-                        length = Constant (Integer (UInt64, Z.of_int (String.length message)));
+                        violation = (Equal, Codegen_support.copy 0, Codegen_support.constant_int32 3);
+                        message;
                         site = { definition = Codegen_support.definition "entry"; offset = 4 };
                         reported = None;
                         trace = None;

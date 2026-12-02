@@ -78,13 +78,12 @@ let split_arguments state type_arguments =
   ( List.filter_map (function Ground.Type ty -> Some ty | _ -> None) ground_arguments,
     List.filter_map (function Ground.Value value -> Some value | _ -> None) ground_arguments )
 
-let fail_out_of_bounds state ~origin condition message =
+let check_bounds state ~origin ~violation message =
   Emit_c.Ir_builder.emit state.Lowering.builder
-    (Fail_obligation_when
+    (Check_obligation
        {
-         test = Emit_c.Ir_builder.evaluate_test state.builder condition;
-         message = Constant (Bytes message);
-         length = Lowered.make_uint64_constant (String.length message);
+         violation = Emit_c.Ir_builder.evaluate_test state.builder violation;
+         message;
          site = locate_site state origin;
          reported = find_reported_site state;
          trace = None;
@@ -110,13 +109,13 @@ let find_sequence state (place : Lowered.place) (sequence : Types.ty) =
 let lower_element state place index ~sequence ~origin =
   match find_sequence state place sequence with
   | Buffer { buffer; _ } ->
-      fail_out_of_bounds state ~origin
-        (Test (Greater_equal, index, Copy (Storage.project_length buffer)))
+      check_bounds state ~origin
+        ~violation:(Test (Greater_equal, index, Copy (Storage.project_length buffer)))
         "index out of bounds";
       Storage.index_element buffer index
   | Inline_array { array; count; _ } ->
-      fail_out_of_bounds state ~origin
-        (Test (Greater_equal, index, Lowered.make_uint64_constant (Z.to_int count)))
+      check_bounds state ~origin
+        ~violation:(Test (Greater_equal, index, Lowered.make_uint64_constant (Z.to_int count)))
         "index out of bounds";
       Lowered.project array (Index index)
 
@@ -130,10 +129,10 @@ let lower_range state place start stop ~sequence ~origin =
   in
   Option.iter
     (fun stop ->
-      fail_out_of_bounds state ~origin (Test (Greater, stop, length)) "range out of bounds")
+      check_bounds state ~origin ~violation:(Test (Greater, stop, length)) "range out of bounds")
     stop;
   let stop = Option.value stop ~default:length in
-  fail_out_of_bounds state ~origin (Test (Greater, start, stop)) "range out of bounds";
+  check_bounds state ~origin ~violation:(Test (Greater, start, stop)) "range out of bounds";
   let count = Lowering.allocate_temporary state (Ground.make_builtin UInt64) in
   Emit_c.Ir_builder.emit state.builder (Assign (count, Binary (Subtract, stop, start)));
   let range_type : Ground.ty =

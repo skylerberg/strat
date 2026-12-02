@@ -5,7 +5,7 @@ let lower (context : Context.t) (scalar : Intrinsic.scalar) =
   let read_operand = Context.read_operand context in
   let read_type_argument = Context.read_type_argument context in
   let call = Context.call context in
-  let fail_obligation_when = Context.fail_obligation_when context in
+  let check_obligation = Context.check_obligation context in
   let fail_operation_when = Context.fail_operation_when context in
   let set_binary op = set (Binary (op, read_operand 0, read_operand 1)) in
   let set_comparison comparison = set (Compare (comparison, read_operand 0, read_operand 1)) in
@@ -198,7 +198,7 @@ let lower (context : Context.t) (scalar : Intrinsic.scalar) =
            Context.classify_scalar env (read_type_argument 1) )
        with
       | (Float32 | Float64), Integer _ ->
-          fail_obligation_when (Negation (make_fits_test ())) "conversion out of range"
+          check_obligation ~violation:(Negation (make_fits_test ())) "conversion out of range"
       | _ -> ());
       set (Convert (read_operand 0, Context.classify_scalar env (read_type_argument 1)))
   | Square_root -> call_into Square_root
