@@ -1,4 +1,4 @@
-let describe : Unexported.t -> Nodes.description = function
+let describe : Package_usage.t -> Nodes.description = function
   | Unused_definition { name; definition; kind; is_used_by_unused } ->
       let code, noun =
         match kind with
@@ -19,6 +19,21 @@ let describe : Unexported.t -> Nodes.description = function
                  Printf.sprintf "Nothing in `%s` uses the %s `%s`. Delete it."
                    (Path.show_package (Path.locate_package definition))
                    noun (Path.show definition));
+          ];
+        notes = [];
+      }
+  | Unused_parameter { parameter; name; definition } ->
+      {
+        code = Usage Unused_parameter;
+        severity = Warning;
+        location = Build.at parameter;
+        message =
+          [
+            Text
+              (Printf.sprintf
+                 "Nothing in `%s` uses the parameter `%s`. Remove it from the signature and from \
+                  every call."
+                 (Path.show definition) name);
           ];
         notes = [];
       }

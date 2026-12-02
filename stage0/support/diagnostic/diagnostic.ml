@@ -217,6 +217,7 @@ module Code = struct
 
   type usage =
     | Unused_variable
+    | Unused_parameter
     | Unused_function
     | Unused_constant
     | Unused_capability
@@ -525,6 +526,7 @@ module Code = struct
   let name_usage_code code =
     match code with
     | Unused_variable -> "unused_variable"
+    | Unused_parameter -> "unused_parameter"
     | Unused_function -> "unused_function"
     | Unused_constant -> "unused_constant"
     | Unused_capability -> "unused_capability"

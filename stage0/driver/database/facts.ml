@@ -169,6 +169,9 @@ let checked_body : Infer.checked Tracker.view =
     [ "form"; "tables"; "places_without_keyword"; "mode_keywords" ]
     (decode_checked_body 0)
 
+let body_form : Core.t Tracker.view =
+  make_body_view Body_form [ "form" ] (fun cells -> Tracker.unmarshal cells.(0))
+
 let body_mir : Mir.body_part Tracker.view =
   make_body_view Body_mir [ "mir" ] (fun cells -> Tracker.unmarshal cells.(0))
 

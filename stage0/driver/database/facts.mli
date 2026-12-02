@@ -20,6 +20,7 @@ type checked_body = { checked : Infer.checked; mir : Mir.body_part }
 
 val body : checked_body Tracker.fact
 val checked_body : Infer.checked Tracker.view
+val body_form : Core.t Tracker.view
 val body_mir : Mir.body_part Tracker.view
 
 val ownership_modes :

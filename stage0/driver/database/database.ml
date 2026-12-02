@@ -89,7 +89,7 @@ let scope_packages (database : t) packages : Store.scope =
 let drain_packages (database : t) ?on_bug ~through packages =
   drain database ?on_bug ~through ~scope:(scope_packages database packages) ()
 
-let last_checking_stage : Kind.stage = Check_unexported
+let last_checking_stage : Kind.stage = Check_package_usage
 let loaded_meta = "loaded"
 let compiler_meta = "compiler"
 
@@ -313,7 +313,7 @@ type checker =
   | Usage
   | Ownership
   | Package_checks
-  | Unexported
+  | Package_usage
 
 let find_checker : Catalog.diagnostic -> checker = function
   | Catalog.Resolve _ -> Resolve
@@ -323,7 +323,7 @@ let find_checker : Catalog.diagnostic -> checker = function
   | Catalog.Usage _ -> Usage
   | Catalog.Ownership _ -> Ownership
   | Catalog.Package _ -> Package_checks
-  | Catalog.Unexported _ -> Unexported
+  | Catalog.Package_usage _ -> Package_usage
   | Catalog.Prover _ ->
       Compiler_bug.raise_bug ~stage:"Database"
         "a row of the diagnostic table holds a proof's diagnostic, which only a verdict holds"
@@ -390,7 +390,7 @@ let decode_rows rows find_placed =
 let list_located (database : t) (file : Path.file) ~is_selected : Diagnostic.t list =
   let hides_unused = lazy (has_unchecked_body database file.module_.package) in
   let is_shown checker located =
-    (checker <> Unexported || not (Lazy.force hides_unused)) && is_selected checker located
+    (checker <> Package_usage || not (Lazy.force hides_unused)) && is_selected checker located
   in
   let rows, placed_by_key =
     decode_rows
@@ -429,7 +429,7 @@ let list_blocking_diagnostics database file =
          | Parse -> true
          | Resolve | Derive | Interface | Infer | Usage | Ownership ->
              Option.is_some located.definition && not located.is_in_test
-         | Package_checks | Unexported -> false))
+         | Package_checks | Package_usage -> false))
 
 let read_source (database : t) = Lookups.read_source database Tracker.untracked
 
@@ -1150,7 +1150,7 @@ module For_testing = struct
     | Usage
     | Ownership
     | Package_checks
-    | Unexported
+    | Package_usage
 
   let list_diagnostics = list_diagnostics
 

@@ -9,9 +9,11 @@ type check =
   | Type of Names.key
   | Instantiation of Names.key
   | Test of Names.key
-  | Unexported of Names.key * use
+  | Parameters of Names.key
+  | Definition_use of Names.key * use
 
 val list_uses : Core.t -> Path.t list
+val list_function_values : Core.t -> Path.t list
 val list_instantiations : Names.key -> Core.t -> (Path.t * bool) list
 val find_growing_cycles : Lookups.t -> Names.declaration list -> (Names.key * bool) list
 val classify_uses : Lookups.t -> Names.declaration list -> (Names.declaration * use) list
