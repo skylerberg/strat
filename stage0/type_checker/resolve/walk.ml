@@ -40,16 +40,18 @@ type capability_parameter = Declared of Path.parameter | Shadowing
 type scope = {
   values : (value * Catalog.Resolve.binding) String_map.t;
   words : word String_map.t;
-  cost_bound_functions : specification_function String_map.t;
+  cost_functions : specification_function String_map.t;
   types : target String_map.t;
   capability_parameters : capability_parameter String_map.t;
   is_lending_method : bool;
 }
 
-let cost_bound_functions =
+let potential_functions =
   String_map.of_list
-    ([ ("log", Log); ("power", Power); ("calls", Calls) ]
+    ([ ("log", Log); ("power", Power) ]
     @ List.map (fun metric -> (Language.Metric.show metric, Call_cost metric)) Language.Metric.all)
+
+let cost_bound_functions = String_map.add "calls" Calls potential_functions
 
 let bind_words scope words =
   {
@@ -68,7 +70,7 @@ let specification_words =
     ]
 
 let enter_specification scope =
-  { scope with words = specification_words; cost_bound_functions = String_map.empty }
+  { scope with words = specification_words; cost_functions = String_map.empty }
 
 type section = Interface | Contract | Body
 
@@ -414,7 +416,7 @@ and resolve_cost state scope ~clause_words ~names_result (cost : Syntax.cost) =
       (bind_words (enter_specification scope)
          (clause_words @ if names_result then [ ("result", Meaning Result_value) ] else []))
       with
-      cost_bound_functions;
+      cost_functions = cost_bound_functions;
     }
   in
   match cost.bound with
@@ -555,7 +557,7 @@ and resolve_expression state scope (value : Syntax.expression) =
   | Call (callee, arguments) ->
       (match callee.kind with
       | Name last -> (
-          match String_map.find_opt last.text scope.cost_bound_functions with
+          match String_map.find_opt last.text scope.cost_functions with
           | Some function_ -> set_target state last (Specification_function function_)
           | None -> resolve_expression state scope callee)
       | _ -> resolve_expression state scope callee);
@@ -967,7 +969,7 @@ let empty_scope =
   {
     values = String_map.empty;
     words = String_map.empty;
-    cost_bound_functions = String_map.empty;
+    cost_functions = String_map.empty;
     types = String_map.empty;
     capability_parameters = String_map.empty;
     is_lending_method = false;
@@ -1119,12 +1121,16 @@ let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.def
                 scope.values record_fields;
           }
         in
+        let potential_scope = { clause_scope with cost_functions = potential_functions } in
         List.iter
           (fun (clause : Syntax.type_clause) ->
             match clause.kind with
-            | Type_invariant value | Potential value ->
+            | Type_invariant value ->
                 run_in_section state Contract (fun () ->
                     resolve_expression state clause_scope value)
+            | Potential value | Potential_bound value ->
+                run_in_section state Contract (fun () ->
+                    resolve_expression state potential_scope value)
             | Derives traits -> List.iter (resolve_path_type state scope) traits)
           clauses
       end

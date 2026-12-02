@@ -121,7 +121,7 @@ and specification =
       arguments : operand list;
       unconverted : Types.ty list;
     }
-  | Method_cost of { metric : Language.Metric.t; method_ : operand target }
+  | Callee_cost of { metric : Language.Metric.t; callee : operand target }
   | Map of (operand * operand) list
   | Quantified of {
       quantifier : Language.Quantifier.t;
@@ -268,7 +268,11 @@ type contract = {
   callbacks : (int * callback) list;
 }
 
-type type_clauses = { invariants : requirement list; potential : formula option }
+type type_clauses = {
+  invariants : requirement list;
+  potential : formula option;
+  potential_bound : formula option;
+}
 
 type law = {
   name : string;

@@ -272,6 +272,7 @@ type type_interface = {
   is_tuple : bool;
   derives : Path.t list;
   declares_potential : bool;
+  publishes_potential_bound : bool;
 }
 
 val show_field_boundary : field_boundary -> string

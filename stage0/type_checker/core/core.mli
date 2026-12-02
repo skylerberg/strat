@@ -113,7 +113,7 @@ and kind =
   | Final_result
   | Identical of expression * expression
   | Specification_function of { function_ : specification_function; arguments : expression list }
-  | Method_cost of { metric : Language.Metric.t; method_ : operand target }
+  | Callee_cost of { metric : Language.Metric.t; callee : operand target }
 
 and capture = { local : local; type_ : Types.ty; is_modified : bool }
 
@@ -240,6 +240,7 @@ type definition =
       defaults : (string option * string * expression) list;
       invariants : condition list;
       potential : expression option;
+      potential_bound : expression option;
     }
   | Trait of law list
   | Constant of expression option

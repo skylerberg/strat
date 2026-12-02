@@ -85,12 +85,7 @@ type specification_call =
   | Identical
   | Final
   | Specification_function of Core.specification_function
-  | Method_cost of {
-      metric : Language.Metric.t;
-      trait : Types.trait_reference;
-      name : string;
-      self_type : Types.ty;
-    }
+  | Callee_cost of { metric : Language.Metric.t; callee : callee }
 
 type literal_elements =
   | List_element of Types.ty

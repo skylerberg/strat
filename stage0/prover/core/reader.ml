@@ -627,10 +627,10 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
       Values.apply_specification_function symbolic_state ~location function_ values
         ~unconverted:(List.map (Encoding.substitute_type symbolic_state) unconverted)
         ~types:(List.map (compute_operand_type symbolic_state) arguments)
-  | Specification (Method_cost { metric; method_ }) ->
+  | Specification (Callee_cost { metric; callee }) ->
       ( symbolic_state,
         Amounts.compute_method_cost symbolic_state metric
-          (Callee.resolve symbolic_state method_ ~is_lending:false ~uses:Types.no_capabilities) )
+          (Callee.resolve symbolic_state callee ~is_lending:false ~uses:Types.no_capabilities) )
   | Specification (Map entries) ->
       Values.apply_map_literal symbolic_state ~ty ~location
         (List.map

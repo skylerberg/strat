@@ -655,7 +655,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
              | Function_value { instantiation; _ } ->
                  check_instantiation "a function value" instantiation
              | Value_parameter named -> check_parameter "a value" named
-             | Method_cost { method_; _ } -> check_target method_
+             | Callee_cost { callee; _ } -> check_target callee
              | Lambda { result; captures; _ } ->
                  check_type "a lambda's result" result;
                  List.iter

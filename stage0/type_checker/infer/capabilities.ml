@@ -707,10 +707,11 @@ let check_contract (state : State.state) (form : Core.t) =
           match cost.clause.bound with
           | Order_of value | At_most value | Exactly value -> check_specification value)
         contract.costs
-  | Type { defaults; invariants; potential } ->
+  | Type { defaults; invariants; potential; potential_bound } ->
       List.iter (fun (_, _, default) -> check_constant default) defaults;
       List.iter (fun (invariant : Core.condition) -> check_specification invariant.value) invariants;
-      Option.iter check_specification potential
+      Option.iter check_specification potential;
+      Option.iter check_specification potential_bound
   | Trait laws ->
       List.iter
         (fun (law : Core.law) ->

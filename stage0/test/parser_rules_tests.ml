@@ -33,6 +33,22 @@ let () =
   Harness.test "cost potential belongs to a type" (fun () ->
       Parse_support.expect_error "fn f() cost potential x {}" ~code:Misplaced_potential
         ~at:"potential");
+  Harness.test "a type publishes an upper bound on its potential" (fun () ->
+      Parse_support.expect_definition Fixtures.Parser_rules.type_publishing_a_potential_bound
+        "(public (opaque type Queue ((inbox: List[Int64])) (cost potential (* (call (. inbox \
+         length)) (call time (. List push)))) (cost potential <= (* (call (. self length)) (call \
+         time (. List push))))))");
+  Harness.test "a published potential bound needs a potential to bound" (fun () ->
+      Parse_support.expect_error "type Counter(count: UInt64) cost potential <= 4"
+        ~code:Potential_bound_without_potential ~at:"cost potential <=");
+  Harness.test "a type states at most one potential" (fun () ->
+      Parse_support.expect_error
+        "type Counter(count: UInt64) cost potential count cost potential 2 * count"
+        ~code:Repeated_clause ~at:"cost potential 2");
+  Harness.test "a type publishes at most one bound on its potential" (fun () ->
+      Parse_support.expect_error
+        "type Counter(count: UInt64) cost potential count cost potential <= 4 cost potential <= 8"
+        ~code:Repeated_clause ~at:"cost potential <= 8");
   Harness.test "uses appears at most once" (fun () ->
       Parse_support.expect_error "fn f() uses Clock uses Random {}" ~code:Repeated_clause
         ~at:"uses Random");

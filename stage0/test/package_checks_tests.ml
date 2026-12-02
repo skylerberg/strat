@@ -437,6 +437,8 @@ let () =
       expect_used Fixtures.Package_checks.internal_function_returned_as_a_value);
   Harness.test "an internal function named only in an `ensures` is used" (fun () ->
       expect_used Fixtures.Package_checks.internal_function_named_only_in_an_ensures);
+  Harness.test "a function that only a potential names by its time is used" (fun () ->
+      expect_used Fixtures.Package_checks.function_named_only_by_the_time_in_a_potential);
   Harness.test "an internal constant named only in a pattern is used" (fun () ->
       expect_used Fixtures.Package_checks.internal_constant_named_only_in_a_pattern
         ~others:[ ("app.limits", Fixtures.Package_checks.internal_limit) ]);

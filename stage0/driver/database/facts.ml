@@ -47,13 +47,17 @@ let header : Interface.Environment.header Tracker.fact =
 let elaborated : Interface.Environment.elaborated_interface Tracker.fact =
   Tracker.make_fact ~stage:Elaborate ~table:"interface" ~id_column:"definition" ~fixed:[]
     ~groups:
-      [ (Interface, [ "value" ]); (Elaboration, [ "applications"; "scope"; "modifies_entries" ]) ]
+      [
+        (Interface, [ "value" ]);
+        (Elaboration, [ "applications"; "scope"; "modifies_entries"; "metric_bounds" ]);
+      ]
     ~encode:(fun (elaborated : Interface.Environment.elaborated_interface) ->
       [
         Tracker.marshal elaborated.interface;
         Tracker.marshal elaborated.applications;
         Tracker.marshal elaborated.scope;
         Tracker.marshal elaborated.modifies_entries;
+        Tracker.marshal elaborated.metric_bounds;
       ])
     ~decode:(fun cells ->
       {
@@ -62,6 +66,7 @@ let elaborated : Interface.Environment.elaborated_interface Tracker.fact =
         applications = Tracker.unmarshal cells.(1);
         scope = Tracker.unmarshal cells.(2);
         modifies_entries = Tracker.unmarshal cells.(3);
+        metric_bounds = Tracker.unmarshal cells.(4);
       })
 
 let interface : Interface.Environment.interface Tracker.view =

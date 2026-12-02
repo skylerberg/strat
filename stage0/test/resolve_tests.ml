@@ -430,6 +430,18 @@ let () =
   Harness.test "a cost function's name in a cost bound is a local where it is not called" (fun () ->
       expect_binding_reference Fixtures.Resolve.cost_bound_reading_a_parameter_named_time
         ~use:("time", 3) ~binding:("time", 1));
+  Harness.test "time in a type's potential is the specification function" (fun () ->
+      expect_reference Fixtures.Resolve.potential_naming_the_time_of_a_function ~name:("time", 1)
+        "specification function");
+  Harness.test "a function named in a potential's callee cost term is the function" (fun () ->
+      expect_reference Fixtures.Resolve.potential_naming_the_time_of_a_function ~name:("step", 2)
+        "app.main.step");
+  Harness.test "time in a published potential bound is the specification function" (fun () ->
+      expect_reference Fixtures.Resolve.potential_bound_naming_the_time_of_a_function
+        ~name:("time", 2) "specification function");
+  Harness.test "a published potential bound names the type's fields" (fun () ->
+      expect_reference Fixtures.Resolve.potential_bound_reading_a_field ~name:("entries", 3)
+        "field entries");
   Harness.test "a local named log takes precedence over log in a specification" (fun () ->
       expect_binding_reference Fixtures.Resolve.requires_calling_a_parameter_named_log
         ~use:("log", 2) ~binding:("log", 1));

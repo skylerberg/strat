@@ -151,6 +151,8 @@ type problem =
   | Repeated_decreases
   | Repeated_modifies
   | Repeated_loop_decreases
+  | Repeated_potential
+  | Repeated_potential_bound
   | Missing_body
   | One_field_tuple
   | Interpolated_test_name
@@ -166,6 +168,7 @@ type problem =
   | Empty_generic_parameters
   | Value_condition_in_when
   | Misplaced_potential
+  | Potential_bound_without_potential
   | Inclusive_range_without_end
   | Open_range_outside_brackets of range_part
   | Open_range_comma

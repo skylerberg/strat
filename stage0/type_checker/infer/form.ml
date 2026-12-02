@@ -218,6 +218,18 @@ let convert_callee form (callee : Tables.callee) : Core.operand Core.target =
   | Intrinsic { operation; type_arguments } -> Intrinsic { operation; type_arguments }
   | Constructor _ | Indirect -> raise_bug "this callee has no core callee"
 
+let convert_cost_callee form (callee : Tables.callee) : Core.operand Core.target =
+  match callee with
+  | Trait_method { trait; name; self_type; instantiation } ->
+      let evidence : Types.evidence =
+        match find_evidence form self_type trait with
+        | Some (Evidence evidence) -> evidence
+        | Some (Built_in | Accepted _) | None -> Bound
+      in
+      Trait_method { trait; name; self_type; instantiation; evidence }
+  | Function _ | Capability_method _ | Constructor _ | Indirect | Intrinsic _ ->
+      convert_callee form callee
+
 let arithmetic_methods : (Well_known.method_ * Intrinsic.scalar) list =
   [
     (Add_add, Add);
@@ -536,7 +548,7 @@ let is_executable form (condition : Core.expression) =
           match node.kind with
           | Quantified { binder = Over_type _; _ }
           | Result | Old _ | Visited | Final_result | Identical _ | Specification_function _
-          | Method_cost _
+          | Callee_cost _
           | Convert { conversion = To_integer | From_integer; _ } ->
               executable := false
           | _ -> ());
@@ -1031,14 +1043,8 @@ and build_specification_call form env (value : Syntax.expression) (arguments : S
                 (fun (argument : Syntax.argument) -> build_expression form env argument.value)
                 arguments;
         }
-  | Method_cost { metric; trait; name; self_type } ->
-      Method_cost
-        {
-          metric;
-          method_ =
-            Trait_method
-              { trait; name; self_type; instantiation = Types.no_instantiation; evidence = Bound };
-        }
+  | Callee_cost { metric; callee } ->
+      Callee_cost { metric; callee = convert_cost_callee form callee }
   | Old -> (
       match arguments with
       | [ argument ] -> Old (build_expression form env argument.value)
@@ -2062,6 +2068,9 @@ let build_type form ~self (type_body : Syntax.type_body) (clauses : Syntax.type_
   let collect_clause choose =
     List.filter_map (fun (clause : Syntax.type_clause) -> choose clause.kind) clauses
   in
+  let find_clause choose =
+    List.find_map (fun (clause : Syntax.type_clause) -> choose clause.kind) clauses
+  in
   Type
     {
       defaults;
@@ -2072,13 +2081,13 @@ let build_type form ~self (type_body : Syntax.type_body) (clauses : Syntax.type_
               Some { Core.value; executable = is_executable form value }
           | _ -> None);
       potential =
-        (match
-           collect_clause (function
-             | Potential value -> Some (build_expression form env value)
-             | _ -> None)
-         with
-        | first :: _ -> Some first
-        | [] -> None);
+        find_clause (function
+          | Potential value -> Some (build_expression form env value)
+          | _ -> None);
+      potential_bound =
+        find_clause (function
+          | Potential_bound value -> Some (build_expression form env value)
+          | _ -> None);
     }
 
 let build_trait form ~self ~is_broken (members : Syntax.trait_member Syntax.node list) :

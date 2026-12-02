@@ -271,7 +271,7 @@ let check_definition cursor (definition : Syntax.definition) =
       List.iter
         (fun (clause : Syntax.type_clause) ->
           match clause.kind with
-          | Type_invariant value | Potential value ->
+          | Type_invariant value | Potential value | Potential_bound value ->
               check_expression cursor (enter_specification plain) value
           | Derives _ -> ())
         clauses

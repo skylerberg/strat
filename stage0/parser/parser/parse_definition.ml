@@ -252,10 +252,34 @@ let parse_variants cursor =
   in
   Cursor.parse_separated cursor ~separator:Bar parse_variant
 
+let parse_potential_clause cursor : Syntax.type_clause_kind =
+  ignore
+    (Contextual_keyword.expect cursor ~accepted:[ Potential ] ~category:Potential_cost_word
+       ~expected:Potential_word);
+  if Cursor.accept_punctuation cursor Less_equal then
+    Potential_bound (Parse_expression.parse_expression cursor)
+  else Potential (Parse_expression.parse_expression cursor)
+
+let reject_repeated_potential cursor ~start (clauses : Syntax.type_clause list)
+    (kind : Syntax.type_clause_kind) =
+  let reject_repeated is_same problem =
+    if List.exists (fun (earlier : Syntax.type_clause) -> is_same earlier.kind) clauses then
+      Cursor.report cursor (Cursor.lookup_token cursor start).span problem
+  in
+  match kind with
+  | Potential _ ->
+      reject_repeated (function Syntax.Potential _ -> true | _ -> false) Repeated_potential
+  | Potential_bound _ ->
+      reject_repeated
+        (function Syntax.Potential_bound _ -> true | _ -> false)
+        Repeated_potential_bound
+  | Type_invariant _ | Derives _ -> ()
+
 let parse_type_clauses cursor =
   let rec gather clauses =
     let start = Cursor.index cursor in
     let parse_clause kind =
+      reject_repeated_potential cursor ~start clauses kind;
       gather (({ kind; id = Cursor.allocate_id_from cursor start } : Syntax.type_clause) :: clauses)
     in
     match Cursor.peek_kind cursor with
@@ -267,13 +291,21 @@ let parse_type_clauses cursor =
         parse_clause (Derives (Parse_expression.parse_path_type_list cursor))
     | Keyword Cost ->
         Cursor.advance cursor;
-        ignore
-          (Contextual_keyword.expect cursor ~accepted:[ Potential ] ~category:Potential_cost_word
-             ~expected:Potential_word);
-        parse_clause (Potential (Parse_expression.parse_expression cursor))
+        parse_clause (parse_potential_clause cursor)
     | _ -> List.rev clauses
   in
-  gather []
+  let clauses = gather [] in
+  let find_clause is_kind =
+    List.find_opt (fun (clause : Syntax.type_clause) -> is_kind clause.kind) clauses
+  in
+  (match
+     ( find_clause (function Syntax.Potential_bound _ -> true | _ -> false),
+       find_clause (function Syntax.Potential _ -> true | _ -> false) )
+   with
+  | Some bound, None ->
+      Cursor.report cursor (Cursor.read_file_span cursor bound.id) Potential_bound_without_potential
+  | Some _, Some _ | None, _ -> ());
+  clauses
 
 let parse_type_definition cursor ~name ~is_opaque ~(tuple : Source.span option) =
   let generics = Parse_expression.parse_generics cursor in

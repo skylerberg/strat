@@ -318,7 +318,7 @@ let walk_definition_children visit (definition : Syntax.definition) =
       List.iter
         (fun (clause : Syntax.type_clause) ->
           match clause.kind with
-          | Type_invariant value | Potential value -> visit.expression value
+          | Type_invariant value | Potential value | Potential_bound value -> visit.expression value
           | Derives traits -> List.iter (walk_path_type visit) traits)
         clauses
   | Trait { name; generics; requires; members } ->

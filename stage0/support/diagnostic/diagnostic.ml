@@ -68,6 +68,7 @@ module Code = struct
     | Misplaced_associated_type
     | Misplaced_constraint
     | Misplaced_potential
+    | Potential_bound_without_potential
     | Increment
     | Double_negation
     | Match_arm_comma
@@ -148,6 +149,8 @@ module Code = struct
     | Unbounded_time
     | Upper_bound_in_exact_bound
     | Cost_of_other_resource
+    | Undefined_callee_cost
+    | Field_in_potential_bound
     | Not_assignable
     | Not_a_place
     | Wrong_try
@@ -369,6 +372,7 @@ module Code = struct
     | Misplaced_associated_type -> "misplaced_associated_type"
     | Misplaced_constraint -> "misplaced_constraint"
     | Misplaced_potential -> "misplaced_potential"
+    | Potential_bound_without_potential -> "potential_bound_without_potential"
     | Increment -> "increment"
     | Double_negation -> "double_negation"
     | Match_arm_comma -> "match_arm_comma"
@@ -451,6 +455,8 @@ module Code = struct
     | Unbounded_time -> "unbounded_time"
     | Upper_bound_in_exact_bound -> "upper_bound_in_exact_bound"
     | Cost_of_other_resource -> "cost_of_other_resource"
+    | Undefined_callee_cost -> "undefined_callee_cost"
+    | Field_in_potential_bound -> "field_in_potential_bound"
     | Not_assignable -> "not_assignable"
     | Not_a_place -> "not_a_place"
     | Wrong_try -> "wrong_try"

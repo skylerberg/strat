@@ -68,6 +68,7 @@ module Code : sig
     | Misplaced_associated_type
     | Misplaced_constraint
     | Misplaced_potential
+    | Potential_bound_without_potential
     | Increment
     | Double_negation
     | Match_arm_comma
@@ -148,6 +149,8 @@ module Code : sig
     | Unbounded_time
     | Upper_bound_in_exact_bound
     | Cost_of_other_resource
+    | Undefined_callee_cost
+    | Field_in_potential_bound
     | Not_assignable
     | Not_a_place
     | Wrong_try

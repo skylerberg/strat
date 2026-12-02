@@ -263,6 +263,7 @@ and type_clause_kind =
   | Type_invariant of expression
   | Derives of path_type list
   | Potential of expression
+  | Potential_bound of expression
 
 type law = { name : name; parameters : parameter list; requires : expression list; body : block }
 

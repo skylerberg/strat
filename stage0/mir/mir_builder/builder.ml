@@ -491,9 +491,9 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
         let unconverted = List.map compute_unconverted_type arguments in
         let* arguments = lower_operands builder arguments in
         hold (Specification (Applied { function_; arguments; unconverted }))
-    | Method_cost { metric; method_ } ->
-        let* method_ = lower_target builder method_ in
-        hold (Specification (Method_cost { metric; method_ }))
+    | Callee_cost { metric; callee } ->
+        let* callee = lower_target builder callee in
+        hold (Specification (Callee_cost { metric; callee }))
     | Quantified _ -> raise_bug "a quantifier over a type or a collection in code that runs"
 
 and plan_expression builder (node : Core.expression) =

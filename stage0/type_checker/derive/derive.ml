@@ -1403,7 +1403,7 @@ let list_entries ~resolve_type ~parameters (clauses : Syntax.type_clause list) =
               | { modules = []; last; _ } when List.mem last.text parameters -> Some (written, None)
               | _ -> Option.map (fun trait -> (written, Some trait)) (resolve_type written.path))
             traits
-      | Type_invariant _ | Potential _ -> [])
+      | Type_invariant _ | Potential _ | Potential_bound _ -> [])
     clauses
 
 let expand ~resolve_type ~written_impl_heads (key : Names.key)
@@ -1432,7 +1432,9 @@ let expand ~resolve_type ~written_impl_heads (key : Names.key)
       let has_invariants =
         List.exists
           (fun (clause : Syntax.type_clause) ->
-            match clause.kind with Type_invariant _ -> true | Derives _ | Potential _ -> false)
+            match clause.kind with
+            | Type_invariant _ -> true
+            | Derives _ | Potential _ | Potential_bound _ -> false)
           clauses
       in
       let shape = extract_shape ~is_tuple body in

@@ -220,6 +220,7 @@ type_clause:
   | INVARIANT expression { () }
   | DERIVES separated_nonempty_list(COMMA, path_type) { () }
   | COST LOWER expression { () }
+  | COST LOWER LE expression { () }
 
 type_expression:
   | path_type { () }

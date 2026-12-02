@@ -53,6 +53,38 @@ let list_terminators (body : Mir.Graph.body) =
     (fun index (basic : Mir.Graph.basic_block) -> (index, basic.terminator))
     (Array.to_list body.blocks)
 
+let read_type_clauses text name =
+  let packages = Support.setup [ ("app.main", text) ] in
+  match Mir.read_type_clauses (make_mir_parts packages) (Support.make_top_path "app.main" name) with
+  | Some { form; _ } -> form
+  | None -> failwith (name ^ " has no type clauses")
+
+let () =
+  Harness.test "a type's published potential bound is lowered beside its potential" (fun () ->
+      match read_type_clauses Fixtures.Mir.type_publishing_a_potential_bound "Ledger" with
+      | { potential = Some _; potential_bound = Some _; _ } -> ()
+      | _ -> Harness.fail "the potential and its published bound are not both lowered");
+  Harness.test "a callee cost term in a potential is lowered with its callee" (fun () ->
+      match read_type_clauses Fixtures.Mir.potential_naming_the_time_of_a_function "Ledger" with
+      | { potential = Some potential; _ } ->
+          let callee_costs = ref [] in
+          Mir.iter_formula
+            (fun (statement : Mir.statement) ->
+              match statement.kind with
+              | Basic
+                  (Assign
+                     {
+                       value = Specification (Callee_cost { metric; callee = Function { path; _ } });
+                       _;
+                     }) ->
+                  callee_costs :=
+                    Printf.sprintf "%s(%s)" (Language.Metric.show metric) (Path.show path)
+                    :: !callee_costs
+              | _ -> ())
+            potential;
+          Harness.expect_strings ~expected:[ "time(app.main.step)" ] (List.rev !callee_costs)
+      | { potential = None; _ } -> Harness.fail "`Ledger` has no lowered potential")
+
 let () =
   Harness.test "an assignment evaluates its value, then its target" (fun () ->
       let mir = lower_graph Fixtures.Mir.indexed_assignments_with_calls_on_both_sides in

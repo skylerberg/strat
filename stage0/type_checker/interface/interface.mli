@@ -28,8 +28,8 @@ module Elaborator : sig
   val list_bound_methods : t -> Types.ty -> string -> bound_method list
 
   type operand_callee = Elaborator.operand_callee =
-    | Function_parameter of Syntax.name
-    | Bound_method of { type_ : Syntax.expression; method_ : Syntax.name }
+    | Named of Syntax.name
+    | Method of { type_ : Syntax.expression; method_ : Syntax.name }
     | Not_a_callee
 
   type cost_operand = Elaborator.cost_operand = {

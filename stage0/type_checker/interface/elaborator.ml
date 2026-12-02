@@ -787,8 +787,8 @@ let list_constant_costs (clauses : Syntax.clause list) : Types.cost list =
     clauses
 
 type operand_callee =
-  | Function_parameter of Syntax.name
-  | Bound_method of { type_ : Syntax.expression; method_ : Syntax.name }
+  | Named of Syntax.name
+  | Method of { type_ : Syntax.expression; method_ : Syntax.name }
   | Not_a_callee
 
 type cost_operand = {
@@ -798,7 +798,7 @@ type cost_operand = {
   callee : operand_callee;
 }
 
-let list_cost_operands context (bound : Syntax.expression) =
+let list_cost_operands context (value : Syntax.expression) =
   let operands = ref [] in
   Syntax_walk.walk_expression
     {
@@ -811,16 +811,16 @@ let list_cost_operands context (bound : Syntax.expression) =
               | Some (Specification_function (Call_cost metric)) ->
                   let callee =
                     match arguments with
-                    | [ { value = { kind = Name last; _ }; _ } ] -> Function_parameter last
+                    | [ { value = { kind = Name last; _ }; _ } ] -> Named last
                     | [ { value = { kind = Member (type_, method_); _ }; _ } ] ->
-                        Bound_method { type_; method_ }
+                        Method { type_; method_ }
                     | _ -> Not_a_callee
                   in
                   operands := { written = value; cost_function; metric; callee } :: !operands
               | _ -> ())
           | _ -> ());
     }
-    bound;
+    value;
   List.rev !operands
 
 let find_trait_parts (lookups : Lookups.elaboration) trait =
@@ -949,7 +949,7 @@ let report_time_of_parameters_that_run_forever context ~(parameters : Types.para
     (clauses : Syntax.clause list) =
   let report_operand (operand : cost_operand) =
     match (operand.metric, operand.callee) with
-    | Time, Function_parameter name -> (
+    | Time, Named name -> (
         match
           List.find_opt
             (fun (parameter : Types.parameter_info) -> parameter.name = name.text)
@@ -960,7 +960,7 @@ let report_time_of_parameters_that_run_forever context ~(parameters : Types.para
               (record_diagnostic context.diagnostics
                  (Time_of_unbounded_parameter { at = Written operand.written.id; name = name.text }))
         | Some _ | None -> ())
-    | Time, (Bound_method _ | Not_a_callee) | (Allocations | Allocated_bytes), _ -> ()
+    | Time, (Method _ | Not_a_callee) | (Allocations | Allocated_bytes), _ -> ()
   in
   List.iter
     (fun (clause : Syntax.clause) ->
@@ -970,8 +970,50 @@ let report_time_of_parameters_that_run_forever context ~(parameters : Types.para
       | _ -> ())
     clauses
 
+let mentions_parameter context (value : Syntax.expression) =
+  let mentions = ref false in
+  Syntax_walk.walk_expression
+    {
+      Syntax_walk.ignore_all with
+      expression =
+        (fun (written : Syntax.expression) ->
+          match written.kind with Self_value -> mentions := true | _ -> ());
+      name =
+        (fun name ->
+          match find_target context name with
+          | Some (Local _ | Result_value | Old | Final) -> mentions := true
+          | _ -> ());
+    }
+    value;
+  !mentions
+
+let list_metric_bounds context (clauses : Syntax.clause list) : Environment.metric_bound list =
+  List.filter_map
+    (fun (clause : Syntax.clause) ->
+      match clause.kind with
+      | Cost { expected = false; resource = Metric metric; bound; _ } when clause.condition = [] ->
+          let is_asymptotic, value =
+            match bound with
+            | Big_o value -> (true, value)
+            | At_most value | Exactly value -> (false, value)
+          in
+          Some
+            {
+              Environment.metric;
+              is_asymptotic;
+              mentions_parameter = mentions_parameter context value;
+            }
+      | _ -> None)
+    clauses
+
+type signature_elaboration = {
+  signature : Types.signature;
+  modifies_entries : Environment.modifies_entry list;
+  metric_bounds : Environment.metric_bound list;
+}
+
 let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signature) :
-    Types.signature * Environment.modifies_entry list =
+    signature_elaboration =
   let own = elaborate_generics context owner written.generics in
   let generics_ = head @ own in
   let receiver =
@@ -1013,30 +1055,34 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
     elaborate_common_clauses context ~parameters:clause_parameters written.clauses
   in
   report_time_of_parameters_that_run_forever context ~parameters written.clauses;
-  ( {
-      generics = generics_;
-      capability_parameters =
-        Array.fold_left
-          (fun listed -> function
-            | Some (Resolve.Capability_parameter (parameter : Types.parameter))
-              when Path.equal parameter.owner owner && not (List.mem parameter listed) ->
-                listed @ [ parameter ]
-            | _ -> listed)
-          [] context.resolved.names;
-      receiver;
-      parameters;
-      output;
-      uses;
-      costs = list_constant_costs written.clauses;
-      modifies = list_modified_parts modifies_entries;
-      specification_only =
-        Well_known.is Model owner
-        || Types.mentions_specification_only_type parameters output
-        || Option.is_some
-             (Option.bind receiver (fun (_, self) -> Types.find_specification_only_type self));
-      capture_free_parameters = Types.list_capture_free_parameters parameters;
-    },
-    modifies_entries )
+  {
+    signature =
+      {
+        generics = generics_;
+        capability_parameters =
+          Array.fold_left
+            (fun listed -> function
+              | Some (Resolve.Capability_parameter (parameter : Types.parameter))
+                when Path.equal parameter.owner owner && not (List.mem parameter listed) ->
+                  listed @ [ parameter ]
+              | _ -> listed)
+            [] context.resolved.names;
+        receiver;
+        parameters;
+        output;
+        uses;
+        costs = list_constant_costs written.clauses;
+        modifies = list_modified_parts modifies_entries;
+        specification_only =
+          Well_known.is Model owner
+          || Types.mentions_specification_only_type parameters output
+          || Option.is_some
+               (Option.bind receiver (fun (_, self) -> Types.find_specification_only_type self));
+        capture_free_parameters = Types.list_capture_free_parameters parameters;
+      };
+    modifies_entries;
+    metric_bounds = list_metric_bounds context written.clauses;
+  }
 
 let elaborate_type_head context owner (head : Syntax.type_head) =
   let generics = elaborate_generics context owner head.generics in
@@ -1340,7 +1386,7 @@ let elaborate_header (lookups : Lookups.elaboration) (key : Names.key) =
             container_applications = List.rev !(context.applications);
           }
 
-let make_elaborated_interface ?(modifies_entries = []) context interface :
+let make_elaborated_interface ?(modifies_entries = []) ?(metric_bounds = []) context interface :
     Environment.elaborated_interface =
   {
     interface;
@@ -1348,7 +1394,12 @@ let make_elaborated_interface ?(modifies_entries = []) context interface :
     applications = List.rev !(context.applications);
     scope = close_scope context.lookups (make_scope context);
     modifies_entries;
+    metric_bounds;
   }
+
+let make_function_interface context (elaborated : signature_elaboration) =
+  make_elaborated_interface ~modifies_entries:elaborated.modifies_entries
+    ~metric_bounds:elaborated.metric_bounds context (Function_interface elaborated.signature)
 
 let list_methods (lookups : Lookups.elaboration) key =
   List.filter_map
@@ -1460,6 +1511,7 @@ let make_container_interface lookups (key : Names.key) (header : Environment.hea
     applications = header.container_applications;
     scope = close_scope lookups header.container_scope;
     modifies_entries = [];
+    metric_bounds = [];
   }
 
 let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition : Syntax.definition)
@@ -1472,12 +1524,10 @@ let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition 
         | Capability_parts -> true
         | Trait_parts _ | Impl_parts _ -> false
       in
-      let signature, modifies_entries =
-        elaborate_signature
-          { context with self_capabilities = []; is_in_capability }
-          ~owner:path ~head:[] ~self_type:header.container_scope.self_type signature
-      in
-      make_elaborated_interface ~modifies_entries context (Function_interface signature)
+      make_function_interface context
+        (elaborate_signature
+           { context with self_capabilities = []; is_in_capability }
+           ~owner:path ~head:[] ~self_type:header.container_scope.self_type signature)
   | _ -> make_elaborated_interface context (Error_interface Catalog.reported_elsewhere)
 
 let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
@@ -1514,10 +1564,8 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                     (generics, Some self)
               in
               let context = { context with self_type } in
-              let elaborated, modifies_entries =
-                elaborate_signature context ~owner:path ~head ~self_type signature
-              in
-              make_elaborated_interface ~modifies_entries context (Function_interface elaborated)
+              make_function_interface context
+                (elaborate_signature context ~owner:path ~head ~self_type signature)
           | Type_definition { is_opaque; is_tuple; generics; body; clauses; _ } ->
               let type_generics = elaborate_generics context path generics in
               let self =
@@ -1561,9 +1609,12 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                      declares_potential =
                        List.exists
                          (fun (clause : Syntax.type_clause) ->
-                           match clause.kind with
-                           | Potential _ -> true
-                           | Type_invariant _ | Derives _ -> false)
+                           match clause.kind with Potential _ -> true | _ -> false)
+                         clauses;
+                     publishes_potential_bound =
+                       List.exists
+                         (fun (clause : Syntax.type_clause) ->
+                           match clause.kind with Potential_bound _ -> true | _ -> false)
                          clauses;
                    })
           | Constant { name; type_; _ } ->
@@ -1595,11 +1646,11 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
               let signature : Syntax.signature =
                 { name = Plain_name name; generics; parameters; result = None; clauses }
               in
-              let elaborated, _ =
+              let elaborated =
                 elaborate_signature context ~owner:path ~head:[] ~self_type:None signature
               in
               make_elaborated_interface context
-                (Theorem_interface { elaborated with specification_only = true })
+                (Theorem_interface { elaborated.signature with specification_only = true })
           | Law_proof { trait_; law; type_; _ } -> (
               let generics, for_type = elaborate_type_head context path type_ in
               match elaborate_trait_reference context trait_ with

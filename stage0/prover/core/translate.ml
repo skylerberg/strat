@@ -811,7 +811,7 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
   let start = start_proof lookups source ~current:path in
   let failed_evaluations =
     match Mir.read_type_clauses lookups.mir path with
-    | Some { form = { invariants; potential }; _ } ->
+    | Some { form = { invariants; potential; _ }; _ } ->
         let ty =
           match Interface.Definition.find_interface lookups.interface path with
           | Some (Interface.Environment.Type_interface interface) ->

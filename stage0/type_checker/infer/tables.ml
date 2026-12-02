@@ -93,12 +93,7 @@ type specification_call =
   | Identical
   | Final
   | Specification_function of Core.specification_function
-  | Method_cost of {
-      metric : Language.Metric.t;
-      trait : Types.trait_reference;
-      name : string;
-      self_type : Types.ty;
-    }
+  | Callee_cost of { metric : Language.Metric.t; callee : callee }
 
 type literal_elements =
   | List_element of Types.ty
@@ -187,23 +182,19 @@ let map ~map_type ~map_argument ~map_capabilities (tables : t) : t =
       instantiation = map_instantiation method_.instantiation;
     }
   in
+  let map_callee = function
+    | Function { path; instantiation } ->
+        Function { path; instantiation = map_instantiation instantiation }
+    | Trait_method method_ -> Trait_method (map_trait_method method_)
+    | Constructor constructor ->
+        Constructor
+          { constructor with type_arguments = List.map map_argument constructor.type_arguments }
+    | Intrinsic intrinsic ->
+        Intrinsic { intrinsic with type_arguments = List.map map_argument intrinsic.type_arguments }
+    | (Capability_method _ | Indirect) as callee -> callee
+  in
   let map_call (call : call) : call =
-    {
-      call with
-      callee =
-        (match call.callee with
-        | Function { path; instantiation } ->
-            Function { path; instantiation = map_instantiation instantiation }
-        | Trait_method method_ -> Trait_method (map_trait_method method_)
-        | Constructor constructor ->
-            Constructor
-              { constructor with type_arguments = List.map map_argument constructor.type_arguments }
-        | Intrinsic intrinsic ->
-            Intrinsic
-              { intrinsic with type_arguments = List.map map_argument intrinsic.type_arguments }
-        | (Capability_method _ | Indirect) as callee -> callee);
-      callee_result = map_type call.callee_result;
-    }
+    { call with callee = map_callee call.callee; callee_result = map_type call.callee_result }
   in
   let map_loop = function
     | Integer_range { element; inclusive } ->
@@ -251,10 +242,8 @@ let map ~map_type ~map_argument ~map_capabilities (tables : t) : t =
                interpolation_type = map_type interpolation_type;
                conversions = List.map (Option.map map_call) conversions;
              })
-    | Specification_call (Method_cost cost) ->
-        Specification_call
-          (Method_cost
-             { cost with trait = map_trait cost.trait; self_type = map_type cost.self_type })
+    | Specification_call (Callee_cost cost) ->
+        Specification_call (Callee_cost { cost with callee = map_callee cost.callee })
     | Loop loop -> Loop (map_loop loop)
     | ( Literal _ | Record_update _ | Lambda _ | Discarded
       | Specification_call (Old | Identical | Final | Specification_function _) ) as elaboration ->
@@ -307,15 +296,13 @@ let list_arguments_at (tables : t) id =
   let list_trait_method ({ trait; self_type; instantiation; _ } : trait_method) =
     (Types.Type self_type :: list_trait trait) @ instantiation.type_arguments
   in
-  let list_call (call : call) =
-    Types.Type call.callee_result
-    ::
-    (match call.callee with
+  let list_callee = function
     | Function { instantiation; _ } -> instantiation.type_arguments
     | Trait_method method_ -> list_trait_method method_
     | Constructor { type_arguments; _ } | Intrinsic { type_arguments; _ } -> type_arguments
-    | Capability_method _ | Indirect -> [])
+    | Capability_method _ | Indirect -> []
   in
+  let list_call (call : call) = Types.Type call.callee_result :: list_callee call.callee in
   let list_condition (condition : Types.condition) =
     List.concat_map
       (fun (bound : Types.bound_condition) -> Types.Type bound.subject :: list_trait bound.bound)
@@ -355,8 +342,7 @@ let list_arguments_at (tables : t) id =
   | Some (Template (Tagged { from_template; interpolation_type; conversions })) ->
       (Types.Type interpolation_type :: list_call from_template)
       @ List.concat_map (Option.fold ~none:[] ~some:list_call) conversions
-  | Some (Specification_call (Method_cost { trait; self_type; _ })) ->
-      Types.Type self_type :: list_trait trait
+  | Some (Specification_call (Callee_cost { callee; _ })) -> list_callee callee
   | Some (Loop loop) -> list_loop loop
   | Some
       ( Literal _ | Record_update _ | Lambda _ | Discarded

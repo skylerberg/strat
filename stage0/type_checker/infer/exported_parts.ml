@@ -21,6 +21,34 @@ let rec is_visible_to_other_packages (lookups : Lookups.t) (path : Path.t) =
 let is_called_from_other_packages (state : State.state) =
   Names.is_public (state.lookups.names.read_declaration state.key).visibility
 
+let find_named_callee (state : State.state) id =
+  match state.tables.elaborations.(id) with
+  | Some
+      ( Call { callee = Function { path; _ }; _ }
+      | Specification_call (Callee_cost { callee = Function { path; _ }; _ }) ) ->
+      Some path
+  | _ -> None
+
+let find_named_reference (state : State.state) id =
+  match state.tables.resolutions.(id) with Some (Global { path; _ }) -> Some path | _ -> None
+
+let find_field_read (state : State.state) id =
+  match (state.resolved.names.(id), state.tables.resolutions.(id)) with
+  | Some (Field field), _ | _, Some (Field_access { field; _ }) -> Some field
+  | _ -> None
+
+let list_nodes_within (state : State.state) ~clauses =
+  List.filter
+    (fun id -> List.exists (fun clause -> State.contains state ~outer:clause ~inner:id) clauses)
+    (List.init (Array.length state.tables.elaborations) Fun.id)
+
+let list_hidden_names (state : State.state) id =
+  List.filter_map
+    (function
+      | Some path when not (is_visible_to_other_packages state.lookups path) -> Some path
+      | Some _ | None -> None)
+    [ find_named_callee state id; find_named_reference state id ]
+
 let check_clauses (state : State.state) (name : Syntax.name) clauses =
   let requires_and_costs =
     List.filter_map
@@ -30,30 +58,37 @@ let check_clauses (state : State.state) (name : Syntax.name) clauses =
         | Ensures _ | Uses _ | Decreases _ | Modifies _ | Clause_error -> None)
       clauses
   in
-  if is_called_from_other_packages state && requires_and_costs <> [] then begin
-    let record_name id (path : Path.t) =
-      if
-        List.exists (fun clause -> State.contains state ~outer:clause ~inner:id) requires_and_costs
-        && not (is_visible_to_other_packages state.lookups path)
-      then
-        State.report state
-          (Hidden_in_public_clause { at = Written id; name = name.text; hidden = path })
-    in
-    Array.iteri
-      (fun id (elaboration : Tables.elaboration option) ->
-        match elaboration with
-        | Some (Call { callee = Function { path; _ }; _ }) -> record_name id path
-        | _ -> ())
-      state.tables.elaborations;
-    Array.iteri
-      (fun id (resolution : Tables.resolution option) ->
-        match resolution with Some (Global { path; _ }) -> record_name id path | _ -> ())
-      state.tables.resolutions
-  end
+  if is_called_from_other_packages state && requires_and_costs <> [] then
+    List.iter
+      (fun id ->
+        List.iter
+          (fun hidden ->
+            State.report state
+              (Hidden_in_public_clause { at = Written id; name = name.text; hidden }))
+          (list_hidden_names state id))
+      (list_nodes_within state ~clauses:requires_and_costs)
+
+let check_potential_bound (state : State.state) (clause : Syntax.type_clause) =
+  List.iter
+    (fun id ->
+      Option.iter
+        (fun field -> State.report state (Field_in_potential_bound { at = Written id; field }))
+        (find_field_read state id);
+      List.iter
+        (fun hidden -> State.report state (Hidden_in_potential_bound { at = Written id; hidden }))
+        (list_hidden_names state id))
+    (list_nodes_within state ~clauses:[ clause.id ])
 
 let check (state : State.state) =
   match state.definition.kind with
   | Syntax.Function { signature; _ } | Method_declaration signature ->
       check_clauses state (Names.extract_signature_name signature) signature.clauses
   | Theorem { name; clauses; _ } -> check_clauses state name clauses
+  | Type_definition { clauses; _ } ->
+      List.iter
+        (fun (clause : Syntax.type_clause) ->
+          match clause.kind with
+          | Potential_bound _ -> check_potential_bound state clause
+          | Type_invariant _ | Derives _ | Potential _ -> ())
+        clauses
   | _ -> ()

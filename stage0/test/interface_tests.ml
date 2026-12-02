@@ -31,6 +31,35 @@ let () =
           if limit.mode <> Own || not limit.has_default then Harness.fail "limit";
           if not (Types.is_builtin UInt64 output) then Harness.fail "output %s" (Types.show output)
       | _ -> Harness.fail "no signature");
+  Harness.test "an elaborated function lists whether each cost bound mentions a parameter"
+    (fun () ->
+      let packages =
+        Support.setup [ ("app.main", Fixtures.Interface.cost_bounds_with_and_without_parameters) ]
+      in
+      match
+        Option.bind
+          ((Support.make_names packages).find_key (app "count"))
+          (Database.For_testing.find_elaborated_interface (Support.make_database packages))
+      with
+      | Some elaborated ->
+          Harness.expect_strings
+            ~expected:[ "time O mentions a parameter"; "allocations exact mentions none" ]
+            (List.map
+               (fun (bound : Interface.Environment.metric_bound) ->
+                 Printf.sprintf "%s %s %s"
+                   (Language.Metric.show bound.metric)
+                   (if bound.is_asymptotic then "O" else "exact")
+                   (if bound.mentions_parameter then "mentions a parameter" else "mentions none"))
+               elaborated.metric_bounds)
+      | None -> Harness.fail "`count` has no elaborated interface");
+  Harness.test "a type's interface records its published potential bound" (fun () ->
+      let packages =
+        Support.setup [ ("app.main", Fixtures.Interface.type_publishing_a_potential_bound) ]
+      in
+      match Interface.Definition.find_type_interface (make_interface packages) (app "Ledger") with
+      | Some { declares_potential = true; publishes_potential_bound = true; _ } -> ()
+      | Some _ -> Harness.fail "the interface of `Ledger` does not record its published bound"
+      | None -> Harness.fail "no type interface for `Ledger`");
   Harness.test "a method's receiver has its type's generic parameters" (fun () ->
       let packages = Support.setup [ ("app.main", Fixtures.Interface.method_head_with_generics) ] in
       let path : Path.t = Method { owner = app "Box"; name = "get" } in

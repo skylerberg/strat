@@ -1017,6 +1017,7 @@ type type_interface = {
   is_tuple : bool;
   derives : Path.t list;
   declares_potential : bool;
+  publishes_potential_bound : bool;
 }
 
 let show_field_boundary = function Package -> "package" | Module -> "module"

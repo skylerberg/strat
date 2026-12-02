@@ -325,32 +325,63 @@ let () =
     Fixtures.Core.ensures_with_log_and_power list_applied [ "log"; "power" ];
   expect "a function of the file named `power` is called in a specification"
     Fixtures.Core.function_named_power list_applied [ "call app.main.power" ];
-  let list_method_costs form =
+  let list_callee_costs form =
     List.filter_map
       (fun (node : Core.expression) ->
         match node.kind with
-        | Method_cost { metric; method_ = Trait_method { self_type; evidence; _ } as method_ } ->
+        | Callee_cost { metric; callee = Trait_method { self_type; evidence; _ } as callee } ->
             Some
               (Printf.sprintf "%s(%s) for %s by %s" (Language.Metric.show metric)
-                 (Core_lint.show_target method_) (Types.show self_type)
+                 (Core_lint.show_target callee) (Types.show self_type)
                  (match evidence with
                  | Bound -> "a bound"
                  | Impl _ | Derived_for_view _ -> "an impl"))
-        | Method_cost { metric; method_ } ->
+        | Callee_cost { metric; callee } ->
             Some
-              (Printf.sprintf "%s(%s)" (Language.Metric.show metric) (Core_lint.show_target method_))
+              (Printf.sprintf "%s(%s)" (Language.Metric.show metric) (Core_lint.show_target callee))
         | _ -> None)
       (list_expressions form)
   in
   expect "the time of a method of a type parameter's bound names the trait method"
-    Fixtures.Core.cost_naming_time_of_a_bounds_method list_method_costs
+    Fixtures.Core.cost_naming_time_of_a_bounds_method list_callee_costs
     [ "time(standard.core.Equal.equal) for Element by a bound" ];
   expect "the allocations of a method of a bound name the trait method and the resource"
-    Fixtures.Core.cost_naming_allocations_of_a_callback_and_a_bounds_method list_method_costs
+    Fixtures.Core.cost_naming_allocations_of_a_callback_and_a_bounds_method list_callee_costs
     [
       "allocations(standard.core.Equal.equal) for Element by a bound";
       "allocated_bytes(standard.core.Equal.equal) for Element by a bound";
     ];
+  expect "the time of a built-in trait's method through a bound names the method by the bound"
+    Fixtures.Core.cost_naming_time_of_a_copy_through_a_bound list_callee_costs
+    [ "time(standard.core.Copyable.copy) for Element by a bound" ];
+  expect "the time of a named function names the function"
+    Fixtures.Core.cost_naming_time_of_a_function list_callee_costs [ "time(app.main.step)" ];
+  expect "the time of a method of a type names the method"
+    Fixtures.Core.cost_naming_time_of_a_method_of_a_type list_callee_costs
+    [ "time(app.main.Counter.bump)" ];
+  expect "the time of a trait method of a named type names the trait method by its impl"
+    Fixtures.Core.cost_naming_time_of_a_trait_method_of_a_type list_callee_costs
+    [ "time(app.main.Ticker.tick) for Metronome by an impl" ];
+  expect "a potential names the time of a method of a type"
+    ~definition:(Support.make_top_path "app.main" "Counter")
+    Fixtures.Core.potential_naming_time_of_a_method list_callee_costs
+    [ "time(app.main.Counter.bump)" ];
+  expect "a type's published potential bound is in its core form"
+    ~definition:(Support.make_top_path "app.main" "Counter")
+    Fixtures.Core.type_publishing_a_potential_bound
+    (fun form ->
+      match form.definition with
+      | Type { potential_bound = Some bound; _ } ->
+          let callees = ref [] in
+          Core_walk.walk_expression
+            {
+              Core_walk.ignore_all with
+              callee = (fun callee -> callees := Core_lint.show_target callee.target :: !callees);
+            }
+            bound;
+          List.rev !callees
+      | _ -> [ "no published potential bound" ])
+    [ "app.main.Counter.size" ];
   expect "the allocations of a callback are a specification function of the resource"
     Fixtures.Core.cost_naming_allocations_of_a_callback_and_a_bounds_method list_applied
     [ "call standard.list.List.length"; "allocations"; "allocated_bytes" ];

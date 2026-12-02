@@ -36,7 +36,7 @@ let list_representation text (spans : Source.Definition_span.t array)
            (fun (clause : Syntax.type_clause) ->
              match clause.kind with
              | Derives _ -> None
-             | Type_invariant _ | Potential _ -> Some spans.(clause.id))
+             | Type_invariant _ | Potential _ | Potential_bound _ -> Some spans.(clause.id))
            clauses
   | Function _ | Method_declaration _ | Theorem _ | Test _ | Law_proof _ | Trait _ | Impl _
   | Capability _ | Constant _ | Definition_error _ ->

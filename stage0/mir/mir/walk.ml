@@ -28,7 +28,7 @@ let list_nested_blocks (statement : Tree.statement) : Tree.block list =
               | Convert _ | Copy _ | Function_value _ | Lambda _ | Value_parameter _
               | Specification
                   ( Result | Entry _ | Visited | Final_result | Identical _ | Applied _
-                  | Method_cost _ | Map _ ) );
+                  | Callee_cost _ | Map _ ) );
             _;
           }
       | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _
@@ -75,7 +75,7 @@ let visit_rvalue visit origin (rvalue : Tree.rvalue) =
   | Lambda { captures; _ } ->
       List.iter (fun (capture : Tree.capture) -> visit_place visit origin capture.place) captures
   | Specification (Applied { arguments; _ }) -> List.iter visit_operand arguments
-  | Specification (Method_cost { method_; _ }) -> visit_target visit method_
+  | Specification (Callee_cost { callee; _ }) -> visit_target visit callee
   | Specification (Map entries) ->
       List.iter
         (fun (key, value) ->

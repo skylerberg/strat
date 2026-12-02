@@ -680,7 +680,8 @@ let list_inherited_contract_dependencies (lookups : lookups) path =
 
 let list_potential_clauses (lookups : lookups) type_ =
   match Mir.read_type_clauses lookups.mir type_ with
-  | Some { form = clauses; _ } -> Option.to_list clauses.potential
+  | Some { form = clauses; _ } ->
+      Option.to_list clauses.potential @ Option.to_list clauses.potential_bound
   | None -> []
 
 let list_invariant_dependencies lookups type_ =

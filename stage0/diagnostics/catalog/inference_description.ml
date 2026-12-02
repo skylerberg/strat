@@ -39,13 +39,12 @@ let write_impl_need = function
       Printf.sprintf " Its impl needs `%s: %s`." (Types.show needing) (Types.show_trait condition)
   | None -> ""
 
-let show_cost_callee = function
-  | Inference.Function_parameter name -> name
-  | Bound_method { self_type; method_ } -> Printf.sprintf "%s.%s" (Types.show self_type) method_
-  | Unknown_callee -> "..."
+let quote_cost_callee = function
+  | Inference.Written_callee written -> [ Build.quote_over written ]
+  | Unknown_callee -> say "..."
 
-let show_cost_operand { Inference.cost_function; callee } =
-  Printf.sprintf "%s(%s)" (Language.Metric.show cost_function) (show_cost_callee callee)
+let quote_cost_operand { Inference.cost_function; callee } =
+  say (Language.Metric.show cost_function ^ "(") @ quote_cost_callee callee @ say ")"
 
 let describe_associated (type_ : Types.ty) =
   match type_ with
@@ -172,6 +171,7 @@ let show_construct = function
 
 let show_integer_subject = function
   | Inference.Potential -> "A `potential`"
+  | Potential_bound -> "A `cost potential <=` bound"
   | Decreases_measure -> "A `decreases` measure"
   | Cost_bound -> "A cost bound"
   | Log_argument -> "An argument of `log`"
@@ -513,27 +513,50 @@ let describe : Inference.t -> Nodes.description = function
   | Cost_of_other_metric { at = origin; operand; bounded } ->
       let bounded = Language.Metric.show bounded in
       make Cost_of_other_resource (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`%s` bounds the `%s` of one call, not its `%s`, which this clause bounds. Write \
-               `%s(%s)`."
-              (show_cost_operand operand)
-              (Language.Metric.show operand.cost_function)
-              bounded bounded (show_cost_callee operand.callee)))
+        (say "`" @ quote_cost_operand operand
+        @ say
+            (Printf.sprintf
+               "` bounds the `%s` of one call, not its `%s`, which this clause bounds. Write `%s("
+               (Language.Metric.show operand.cost_function)
+               bounded bounded)
+        @ quote_cost_callee operand.callee @ say ")`.")
   | Cost_of_calls { at = origin; operand } ->
       make Cost_of_other_resource (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`%s` bounds the `%s` of one call, not the calls it makes, which this clause counts."
-              (show_cost_operand operand)
-              (Language.Metric.show operand.cost_function)))
+        (say "`" @ quote_cost_operand operand
+        @ say
+            (Printf.sprintf
+               "` bounds the `%s` of one call, not the calls it makes, which this clause counts."
+               (Language.Metric.show operand.cost_function)))
   | Upper_bound_in_exact_bound { at = origin; operand } ->
       make Upper_bound_in_exact_bound (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`%s` is an upper bound on one call, and a call may spend less, so an exact amount \
-               that names it would be false for that call. State this bound with `<=` or `O(...)`."
-              (show_cost_operand operand)))
+        (say "`" @ quote_cost_operand operand
+        @ say
+            "` is an upper bound on one call, and a call may spend less, so an exact amount that \
+             names it would be false for that call. State this bound with `<=` or `O(...)`.")
+  | Undefined_callee_cost { at = origin; operand; clause } ->
+      let metric = Language.Metric.show operand.cost_function in
+      let callee = quote_cost_callee operand.callee in
+      let reason =
+        match clause with
+        | In_cost_bound ->
+            say "` stands for one amount that bounds every call of `"
+            @ callee @ say "`, and `" @ callee
+            @ say
+                (Printf.sprintf
+                   "` states no `%s` bound free of its parameters, so the amount of a call depends \
+                    on its arguments or is unknown. Give `"
+                   metric)
+            @ callee
+            @ say (Printf.sprintf "` a `%s` bound that mentions none of its parameters." metric)
+        | In_potential ->
+            say
+              "` in a potential is the domination constant of an `O(...)` bound, the credit that \
+               pays for one unit of its growth, and `"
+            @ callee
+            @ say (Printf.sprintf "` states no `%s` bound with `O(...)`. Give `" metric)
+            @ callee @ say "` one."
+      in
+      make Undefined_callee_cost (Build.at origin) (say "`" @ quote_cost_operand operand @ reason)
   | Unbounded_time { clause; condition } ->
       let shown = Types.show_condition condition in
       make Unbounded_time (Build.at clause)
@@ -590,6 +613,22 @@ let describe : Inference.t -> Nodes.description = function
                and those packages cannot see `%s`. Make `%s` public, or state the clause with \
                functions and constants that are public."
               name hidden hidden))
+  | Hidden_in_potential_bound { at = origin; hidden } ->
+      let hidden = Path.show hidden in
+      make Private_in_public (Build.at origin)
+        (say
+           (Printf.sprintf
+              "A `cost potential <=` bound states the potential to packages that cannot read the \
+               type's fields, and those packages cannot see `%s`. Make `%s` public, or state the \
+               bound with public methods and constants."
+              hidden hidden))
+  | Field_in_potential_bound { at = origin; field } ->
+      make Field_in_potential_bound (Build.at origin)
+        (say
+           (Printf.sprintf
+              "A `cost potential <=` bound states the potential to packages that cannot read the \
+               type's fields, so it cannot read `%s`. Read it through a public method."
+              field))
   | Float_too_large { at = origin; target } ->
       make Literal_out_of_range (Build.at origin)
         (say
@@ -719,14 +758,14 @@ let describe : Inference.t -> Nodes.description = function
       make Not_callable (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` takes a function parameter, as in `%s(visit)`, or a method of a bound, as in \
-               `%s(Element.equal)`, and %s."
-              cost_function cost_function cost_function
+              "`%s` takes a callee: a function parameter, as in `%s(visit)`, a function, as in \
+               `%s(helper)`, or a method, as in `%s(List.push)` or `%s(Element.equal)`, and %s."
+              cost_function cost_function cost_function cost_function cost_function
               (match operand with
-              | Operand_is_neither -> "its operand is neither"
+              | Operand_is_neither -> "its operand is none of these"
               | Local_of_type { name; type_ } ->
                   Printf.sprintf "`%s` is a `%s`" name (Types.show type_)
-              | Name_is_neither name -> Printf.sprintf "`%s` is neither" name)))
+              | Name_is_neither name -> Printf.sprintf "`%s` is none of these" name)))
   | No_bound_method { at = origin; type_; name } ->
       make Unknown_member (Build.at origin)
         (say

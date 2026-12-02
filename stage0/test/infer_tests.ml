@@ -2884,20 +2884,17 @@ let () =
   Harness.test "the allocations of a parameter that is not a function are an error" (fun () ->
       expect_rejected "cost allocations <= allocations(count)" "types.not_callable"
         ~says:
-          "`allocations` takes a function parameter, as in `allocations(visit)`, or a method of a \
-           bound, as in `allocations(Element.equal)`, and `count` is a `UInt64`.");
-  Harness.test "the allocated bytes of a named function are an error" (fun () ->
-      expect_rejected "cost allocated_bytes <= allocated_bytes(each)" "types.not_callable"
-        ~says:"and `each` is neither.");
+          "`allocations` takes a callee: a function parameter, as in `allocations(visit)`, a \
+           function, as in `allocations(helper)`, or a method, as in `allocations(List.push)` or \
+           `allocations(Element.equal)`, and `count` is a `UInt64`.");
   Harness.test "the allocations of an expression are an error" (fun () ->
       expect_rejected "cost allocations <= allocations(count + 1)" "types.not_callable"
-        ~says:"and its operand is neither.");
-  Harness.test "the allocations of a method of a type that no bound names are an error" (fun () ->
-      expect_rejected "cost allocations <= allocations(Int64.equal)" "types.not_callable"
-        ~says:"and its operand is neither.");
+        ~says:"and its operand is none of these.");
   Harness.test "the time of a parameter that is not a function is an error" (fun () ->
       expect_rejected "cost time O(time(count))" "types.not_callable"
-        ~says:"`time` takes a function parameter, as in `time(visit)`");
+        ~says:"`time` takes a callee: a function parameter, as in `time(visit)`");
+  Harness.test "a cost bound names the allocations of a trait method of a named type" (fun () ->
+      expect_fine (make_each_source "cost allocations <= items.length() * allocations(Int64.equal)"));
   Harness.test "the allocations of a method that no bound of the type declares are an error"
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.cost_naming_allocations_of_an_undeclared_method
@@ -2908,6 +2905,43 @@ let () =
         "types.ambiguous_method" ~says:"so `allocations` cannot tell which one is meant.");
   Harness.test "the time of a method that a bound restates names the one method" (fun () ->
       expect_fine Fixtures.Infer.cost_naming_time_of_a_restated_method)
+
+let () =
+  let expect_undefined_callee_cost ?says text ~at =
+    expect_one_diagnostic text "types.undefined_callee_cost" ?says ~at:(at, 1)
+  in
+  Harness.test "a cost bound names the time of a function whose bound mentions no parameter"
+    (fun () -> expect_fine Fixtures.Infer.cost_naming_time_of_a_function);
+  Harness.test "a cost bound names the time of a method of a type" (fun () ->
+      expect_fine Fixtures.Infer.cost_naming_time_of_a_method_of_a_type);
+  Harness.test
+    "a cost bound does not name the time of a function whose bound mentions its parameters"
+    (fun () ->
+      expect_undefined_callee_cost
+        Fixtures.Infer.cost_naming_time_of_a_function_whose_bound_mentions_its_parameters
+        ~at:"time(sum)" ~says:"`sum` states no `time` bound free of its parameters");
+  Harness.test "a cost bound does not name the time of a function that states no time bound"
+    (fun () ->
+      expect_undefined_callee_cost
+        Fixtures.Infer.cost_naming_time_of_a_function_without_a_time_bound ~at:"time(step)");
+  Harness.test "a potential names the time of a method with an `O` bound" (fun () ->
+      expect_fine Fixtures.Infer.potential_naming_time_of_methods_with_o_bounds);
+  Harness.test "a potential does not name the time of a callee with no `O` bound" (fun () ->
+      expect_undefined_callee_cost
+        Fixtures.Infer.potential_naming_time_of_a_callee_without_an_o_bound ~at:"time(step)"
+        ~says:"`step` states no `time` bound with `O(...)`");
+  Harness.test "a published potential bound reads public methods" (fun () ->
+      expect_fine Fixtures.Infer.potential_bound_reading_public_methods);
+  Harness.test "a published potential bound does not read a field" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.potential_bound_reading_a_field
+        "types.field_in_potential_bound" ~at:("entries\n", 2));
+  Harness.test "a published potential bound does not call a private function" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.potential_bound_calling_a_private_function
+        "types.private_in_public" ~at:("count(self)", 1)
+        ~says:"those packages cannot see `app.main.count`");
+  Harness.test "a public cost bound does not name the time of a private function" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.public_cost_naming_time_of_a_private_function
+        "types.private_in_public" ~at:("time(step)", 1))
 
 let () =
   Harness.test "the body of an impl's method whose signature is not its trait's is not checked"

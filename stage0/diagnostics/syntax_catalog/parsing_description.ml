@@ -22,7 +22,9 @@ let show_expected = function
   | Capability_member -> "`fn` to start a method of the capability"
   | Trait_member -> "`fn`, `type`, `capability`, or `law` to start a member of the trait"
   | Impl_member -> "`fn`, `type`, or `capability` to start a member of the `impl`"
-  | Potential_word -> "`potential`; a type's only cost clause is `cost potential expression`"
+  | Potential_word ->
+      "`potential`; a type's cost clauses are `cost potential expression` and `cost potential <= \
+       expression`"
   | Function_type_clause keyword ->
       Printf.sprintf
         "`uses`, `cost`, `modifies`, `requires`, or `ensures`; a function type has no `%s`"
@@ -152,7 +154,8 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Misplaced_visibility _ -> Misplaced_visibility
   | Self_outside_method | Self_not_first | Self_in_capability -> Misplaced_self
   | Lends_without_mut -> Lends_without_mut
-  | Repeated_uses | Repeated_decreases | Repeated_modifies | Repeated_loop_decreases ->
+  | Repeated_uses | Repeated_decreases | Repeated_modifies | Repeated_loop_decreases
+  | Repeated_potential | Repeated_potential_bound ->
       Repeated_clause
   | Missing_body -> Missing_body
   | One_field_tuple | Misplaced_tuple_word _ -> Misplaced_tuple
@@ -166,6 +169,7 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Function_type_cost_bound -> Function_type_cost_bound
   | Function_type_needs_names | Function_type_extra_names -> Function_type_names
   | Misplaced_potential -> Misplaced_potential
+  | Potential_bound_without_potential -> Potential_bound_without_potential
   | Inclusive_range_without_end | Open_range_outside_brackets _ | Open_range_comma
   | Open_range_with_items ->
       Open_range
@@ -428,6 +432,14 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "A loop has at most one `decreases` clause; list several measures in one, separated by \
          commas."
+  | Repeated_potential ->
+      say
+        "A type has at most one `cost potential` clause, which states all the potential its values \
+         hold."
+  | Repeated_potential_bound ->
+      say
+        "A type has at most one `cost potential <=` clause, which states one upper bound on its \
+         potential."
   | Missing_body -> say "A function needs a body; write `{ todo }` for one that is not written yet."
   | One_field_tuple ->
       say
@@ -468,6 +480,10 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
          condition does is written with `==>`, as in `ensures P ==> Q`."
   | Misplaced_potential ->
       say "`cost potential` belongs to a type, and states the potential its values hold."
+  | Potential_bound_without_potential ->
+      say
+        "`cost potential <=` bounds the potential that a type's `cost potential` clause states, \
+         and this type has none, so its values hold no potential to bound."
   | Inclusive_range_without_end ->
       say "A range that includes its end needs the end, as in `items[2..=4]`."
   | Open_range_outside_brackets part ->

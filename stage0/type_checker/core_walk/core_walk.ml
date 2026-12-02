@@ -63,7 +63,7 @@ let walk_loop_clause_children visit (written : Core.loop_clause Core.conditional
 let walk_expression_children visit (node : Core.expression) =
   match node.kind with
   | Integer _ | Float _ | Boolean _ | Literal _ | Function_value _ | Value_parameter _ | Break
-  | Continue | Todo | Unreachable | Result | Current_target | Visited | Final_result | Method_cost _
+  | Continue | Todo | Unreachable | Result | Current_target | Visited | Final_result | Callee_cost _
     ->
       ()
   | Use core_place -> walk_place visit core_place
@@ -232,10 +232,11 @@ let walk_definition_children visit : Core.definition -> unit = function
         (fun (cost : Core.cost Core.conditional) -> walk_cost visit cost.clause)
         contract.costs;
       Option.iter (walk_block_children visit) body
-  | Type { defaults; invariants; potential } ->
+  | Type { defaults; invariants; potential; potential_bound } ->
       List.iter (fun (_, _, value) -> visit.expression value) defaults;
       List.iter (fun (invariant : Core.condition) -> visit.expression invariant.value) invariants;
-      Option.iter visit.expression potential
+      Option.iter visit.expression potential;
+      Option.iter visit.expression potential_bound
   | Trait laws ->
       List.iter
         (fun (law : Core.law) ->

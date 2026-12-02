@@ -27,6 +27,7 @@ type 'bounds scope = {
 }
 
 type modifies_entry = { origin : Source.origin; part : Types.modified }
+type metric_bound = { metric : Language.Metric.t; is_asymptotic : bool; mentions_parameter : bool }
 
 type elaborated_interface = {
   interface : interface;
@@ -34,6 +35,7 @@ type elaborated_interface = {
   applications : (Syntax.id * Types.application) list;
   scope : known_bounds scope;
   modifies_entries : modifies_entry list;
+  metric_bounds : metric_bound list;
 }
 
 type container =

@@ -31,7 +31,14 @@ type mismatch =
       impl_need : impl_need option;
     }
 
-type integer_subject = Potential | Decreases_measure | Cost_bound | Log_argument | Power_argument
+type integer_subject =
+  | Potential
+  | Potential_bound
+  | Decreases_measure
+  | Cost_bound
+  | Log_argument
+  | Power_argument
+
 type range_owner = Range_of_loop | Range_of_quantifier
 
 type formula_construct =
@@ -59,12 +66,9 @@ type method_owner =
   | Named_owner of string
   | Path_owner of Path.t
 
-type cost_callee =
-  | Function_parameter of string
-  | Bound_method of { self_type : Types.ty; method_ : string }
-  | Unknown_callee
-
+type cost_callee = Written_callee of Source.origin Description.range | Unknown_callee
 type cost_operand = { cost_function : Language.Metric.t; callee : cost_callee }
+type callee_cost_clause = In_cost_bound | In_potential
 
 type not_callee =
   | Operand_is_neither
@@ -186,6 +190,11 @@ type t =
     }
   | Cost_of_calls of { at : Source.origin; operand : cost_operand }
   | Upper_bound_in_exact_bound of { at : Source.origin; operand : cost_operand }
+  | Undefined_callee_cost of {
+      at : Source.origin;
+      operand : cost_operand;
+      clause : callee_cost_clause;
+    }
   | Unbounded_time of { clause : Source.origin; condition : Types.condition }
   | Clause_never_holds of { at : Source.origin }
   | Constant_out_of_range of {
@@ -200,6 +209,8 @@ type t =
   | Condition_names_parameter of { at : Source.origin }
   | Constant_not_data of { at : Source.origin; part : not_data }
   | Hidden_in_public_clause of { at : Source.origin; name : string; hidden : Path.t }
+  | Hidden_in_potential_bound of { at : Source.origin; hidden : Path.t }
+  | Field_in_potential_bound of { at : Source.origin; field : string }
   | Float_too_large of { at : Source.origin; target : shown }
   | Runs_in_formula of { at : Source.origin; construct : formula_construct }
   | Self_outside_method of { at : Source.origin }

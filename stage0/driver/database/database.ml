@@ -1174,6 +1174,8 @@ module For_testing = struct
                 (fun (checked : Infer.checked) -> checked.form)
                 (read_checked_body database key)))
 
+  let find_elaborated_interface database key = find_value database Facts.elaborated.whole key
+
   let read_ownership (database : t) (key : Names.key) =
     Tracker.read database Tracker.untracked Facts.ownership.whole key.module_.package
       ~id:(Ids.of_key key)

@@ -161,32 +161,95 @@ and check_callee_cost state env (value : Syntax.expression) (metric : Language.M
     State.make_error_type state (Cost_operand_not_callee { at = Written value.id; metric; operand })
   in
   match arguments with
-  | [ { value = { kind = Member (base, member); _ }; _ } ] -> (
-      match Interface.Elaborator.find_bounded_type (State.read_context state) base with
-      | Some type_ -> check_method_cost state value metric type_ member
-      | None -> report_not_a_callee Operand_is_neither)
-  | [ { value = { kind = Name last; _ } as operand; _ } ] -> (
-      match
-        ( State.find_target state last,
-          Option.map (Conversions.read_actual_head state operand) (State.find_local_type state last)
-        )
-      with
-      | ( Some (Local _),
-          (Some (Types.Function _ | Types.Variable _ | Types.Hole | Types.Error _) | None) ) ->
-          check_specification_function state env value (Callback_cost metric) arguments
-      | Some (Local _), Some other ->
-          report_not_a_callee
-            (Local_of_type { name = last.text; type_ = State.normalize_known state other })
-      | _ -> report_not_a_callee (Name_is_neither last.text))
+  | [ { value = operand; _ } ] -> (
+      match (operand.kind, State.find_head state operand) with
+      | (Name _ | Member _), Some { target = Definition (Function, path); _ } ->
+          record_callee_cost state value metric
+            (Tables.Function { path; instantiation = Types.no_instantiation })
+      | Member (base, member), _ -> (
+          match Interface.Elaborator.find_bounded_type (State.read_context state) base with
+          | Some type_ -> check_method_cost state value metric type_ member
+          | None -> check_named_method_cost state value metric base member)
+      | Name last, _ -> (
+          match
+            ( State.find_target state last,
+              Option.map
+                (Conversions.read_actual_head state operand)
+                (State.find_local_type state last) )
+          with
+          | ( Some (Local _),
+              (Some (Types.Function _ | Types.Variable _ | Types.Hole | Types.Error _) | None) ) ->
+              check_specification_function state env value (Callback_cost metric) arguments
+          | Some (Local _), Some other ->
+              report_not_a_callee
+                (Local_of_type { name = last.text; type_ = State.normalize_known state other })
+          | _ -> report_not_a_callee (Name_is_neither last.text))
+      | _ -> report_not_a_callee Operand_is_neither)
   | _ -> report_not_a_callee Operand_is_neither
+
+and record_callee_cost state (value : Syntax.expression) metric (callee : Tables.callee) =
+  State.elaborate state value.id (Specification_call (Callee_cost { metric; callee }));
+  Types.Integer
+
+and check_named_method_cost state (value : Syntax.expression) (metric : Language.Metric.t)
+    (base : Syntax.expression) (member : Syntax.name) =
+  let record_function path =
+    record_callee_cost state value metric
+      (Tables.Function { path; instantiation = Types.no_instantiation })
+  in
+  let type_method : Path.t Names.lookup =
+    match State.find_head state base with
+    | Some { target = Definition (Type, type_path); _ } ->
+        Members.lookup_method state type_path member.text
+    | _ -> Absent
+  in
+  match type_method with
+  | Visible path -> record_function path
+  | Hidden hidden -> Members.make_hidden_error state (Written member.id) hidden
+  | Absent -> (
+      match Instantiation.find_static state base with
+      | Some (Static_type type_) -> (
+          match Name_lookup.resolve_method state type_ member.text with
+          | Ok (Visible (Type_method path)) -> record_function path
+          | Ok (Visible (Trait_method (trait, method_))) ->
+              Solver.require state (Method_call (Written member.id)) type_ trait;
+              record_callee_cost state value metric
+                (Trait_method
+                   {
+                     trait;
+                     name = method_.method_name;
+                     self_type = type_;
+                     instantiation = Types.no_instantiation;
+                   })
+          | Ok (Hidden hidden) -> Members.make_hidden_error state (Written member.id) hidden
+          | Ok (Visible (List_method _) | Absent) ->
+              State.make_error_type state
+                (No_method
+                   {
+                     at = Written member.id;
+                     owner = Name_lookup.make_method_owner state type_;
+                     name = member.text;
+                   })
+          | Error traits ->
+              State.make_error_type state
+                (Ambiguous_static_method
+                   {
+                     at = Written member.id;
+                     type_ = State.normalize_known state type_;
+                     name = member.text;
+                     traits;
+                   }))
+      | Some (Static_trait _ | Static_capability _) | None ->
+          State.make_error_type state
+            (Cost_operand_not_callee { at = Written value.id; metric; operand = Operand_is_neither })
+      )
 
 and check_method_cost state (value : Syntax.expression) (metric : Language.Metric.t)
     (type_ : Types.ty) (member : Syntax.name) =
   match Interface.Elaborator.list_bound_methods (State.read_context state) type_ member.text with
   | [ { self_type; trait; name } ] ->
-      State.elaborate state value.id
-        (Specification_call (Method_cost { metric; trait; name; self_type }));
-      Types.Integer
+      record_callee_cost state value metric
+        (Trait_method { trait; name; self_type; instantiation = Types.no_instantiation })
   | [] ->
       State.make_error_type state
         (No_bound_method

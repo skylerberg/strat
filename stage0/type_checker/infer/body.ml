@@ -231,7 +231,9 @@ let check_contract_parts (state : State.state)
           | Type_invariant value ->
               Solver.run_in_statement state env (Written value.id) (fun () ->
                   Expressions.check state env value Types.bool)
-          | Potential value -> Clauses.check_integer state env value ~subject:Potential
+          | Potential value -> Clauses.check_potential state env value ~subject:Potential
+          | Potential_bound value ->
+              Clauses.check_potential state env value ~subject:Potential_bound
           | Derives _ -> ())
         clauses;
       let check_defaults (fields : Syntax.field list) (lowered_fields : Types.field list) =

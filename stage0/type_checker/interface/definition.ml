@@ -22,6 +22,7 @@ let make_builtin_shape (builtin : Language.Builtin_type.t) : Types.type_interfac
     is_tuple = false;
     derives = [];
     declares_potential = false;
+    publishes_potential_bound = false;
   }
 
 let find_type_interface lookups (path : Path.t) =
@@ -209,5 +210,5 @@ let list_derives_entries (resolved : Resolve.resolved) (clauses : Syntax.type_cl
               | Some (Resolve.Definition (_, trait)) -> Some (clause, written, trait)
               | _ -> None)
             traits
-      | Type_invariant _ | Potential _ -> [])
+      | Type_invariant _ | Potential _ | Potential_bound _ -> [])
     clauses

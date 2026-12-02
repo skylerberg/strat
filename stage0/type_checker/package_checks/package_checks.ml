@@ -603,7 +603,10 @@ let list_uses (form : Core.t) =
       callee = use_callee;
       expression =
         (fun (node : Core.expression) ->
-          match node.kind with Function_value { path; _ } -> use path | _ -> ());
+          match node.kind with
+          | Function_value { path; _ } | Callee_cost { callee = Function { path; _ }; _ } ->
+              use path
+          | _ -> ());
       place =
         (function
         | Constant { path; _ } -> use path

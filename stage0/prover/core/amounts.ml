@@ -434,7 +434,7 @@ let is_static ~has_own_generics (amount : Mir.formula) =
     && not
          (Contracts.mentions_specification amount (function
            | Result | Entry _ | Visited | Final_result -> true
-           | Identical _ | Applied _ | Method_cost _ | Map _ | Quantified _ -> false))
+           | Identical _ | Applied _ | Callee_cost _ | Map _ | Quantified _ -> false))
 
 let find_static_bound (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)
     (clauses : State.clauses) ~has_own_generics ~substitution =

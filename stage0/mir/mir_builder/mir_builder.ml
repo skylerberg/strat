@@ -161,7 +161,7 @@ let list_laws (definition : Core.definition) : Mir.law list =
 let find_type_clauses ~type_interface path (definition : Core.definition) : Mir.type_clauses option
     =
   match definition with
-  | Type { invariants; potential; _ } ->
+  | Type { invariants; potential; potential_bound; _ } ->
       Option.map
         (fun (interface : Types.type_interface) ->
           let self : Core.parameter =
@@ -187,6 +187,7 @@ let find_type_clauses ~type_interface path (definition : Core.definition) : Mir.
                   })
                 invariants;
             potential = Option.map (Builder.of_specification ~entry_locals:[]) potential;
+            potential_bound = Option.map (Builder.of_specification ~entry_locals:[]) potential_bound;
           })
         type_interface
   | Function _ | Trait _ | Constant _ | Test _ | Law_proof _ | Empty -> None

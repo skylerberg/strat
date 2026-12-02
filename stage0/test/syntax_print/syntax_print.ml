@@ -469,7 +469,8 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
               match clause.kind with
               | Type_invariant value -> make_form "invariant" [ show_expression value ]
               | Derives traits -> make_form "derives" (list show_path_type traits)
-              | Potential value -> make_form "cost potential" [ show_expression value ])
+              | Potential value -> make_form "cost potential" [ show_expression value ]
+              | Potential_bound value -> make_form "cost potential <=" [ show_expression value ])
             clauses
         in
         make_form

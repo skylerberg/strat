@@ -131,7 +131,7 @@ says, and is an ordinary name elsewhere:
 | Words | Meaning |
 |---|---|
 | `amortized`, `expected`, `time`, `allocations`, `allocated_bytes`, `calls`, `O`, `potential` | The fixed words of a `cost` clause |
-| `time(...)`, `allocations(...)`, `allocated_bytes(...)`, `calls(...)` | The cost functions, inside a `cost` bound |
+| `time(...)`, `allocations(...)`, `allocated_bytes(...)`, `calls(...)` | The cost functions, inside a `cost` bound; all but `calls(...)` inside a type's `cost potential` clauses too |
 | `log(...)`, `power(...)` | Functions on exact integers, inside a specification |
 | `result` | The return value, inside `ensures` and `cost` |
 | `old(e)` | The value of `e` when the function was called, inside a specification |
@@ -386,7 +386,7 @@ variants        = [ "|" ] variant { "|" variant } ;
 variant         = [ "indirect" ] UPPER_NAME [ fields ] ;
 type_clause     = "invariant" expression
                 | "derives" path_type { "," path_type }
-                | "cost" "potential" expression ;
+                | "cost" "potential" [ "<=" ] expression ;
 ```
 
 ```truss
@@ -534,10 +534,11 @@ public type Interval =
 - `self` names the value, and a record's fields can be named directly.
 - Multiple `invariant` clauses all hold, and each may rely on the clauses
   before it.
-- An invariant (or `cost potential`) cannot call a function whose proof
-  depends on its type (see [Circular proofs](#circular-proofs)), whether it
-  takes `self` (`invariant self.value() <= 10`) or constructs the type
-  indirectly (`invariant through(count) >= 0`). It states its condition over
+- An invariant, a `cost potential`, or a `cost potential <=` bound cannot
+  call a function whose proof depends on its type (see
+  [Circular proofs](#circular-proofs)), whether it takes `self`
+  (`invariant self.value() <= 10`) or constructs the type indirectly
+  (`invariant through(count) >= 0`). It states its condition over
   the fields of `self` and may call functions on field types, as in
   `invariant used <= span.width()`.
 - Invariants are proven at compile time, never checked at run time. An
@@ -1356,7 +1357,8 @@ public fn load_configs(paths: List[files.Path]) -> Result[List[Config], ConfigEr
   count if it does. A capability method whose declaration uses another
   capability may call that other capability any number of times.
 - `O(f)` means the cost is at most `c * f + d` for every input, for some
-  constants `c` and `d`.
+  constants `c` and `d`. Their sum, `c + d`, is the bound's *domination
+  constant*.
 - `time` counts abstract steps: each primitive operation and each call
   counts as 1.
 - Omitted defaults count as constant reads: read-only defaults cost nothing,
@@ -1372,8 +1374,9 @@ fields, pure methods, `result`, `+`, `*`, non-negative `/` and `-`, and:
 | `power(base, exponent)` | `base` raised to `exponent` |
 | `time(visit)`, `allocations(visit)`, `allocated_bytes(visit)` | Upper bound on that resource for any single call of function parameter `visit` |
 | `time(Element.equal)`, `allocations(Element.equal)`, `allocated_bytes(Element.equal)` | Upper bound on that resource for a trait method on a type parameter, `Self`, or an associated type (e.g., `time(Source.Element.equal)`) |
+| `time(step)`, `time(List.push)`, `time(Int64.equal)`, and likewise `allocations(...)` and `allocated_bytes(...)` | Upper bound on that resource for any single call of a named function, a method of a type, or a trait method of a type |
 
-The last two rows are *callee cost terms*: each represents a single
+The last three rows are *callee cost terms*: each represents a single
 argument-independent upper bound.
 
 | Context for a callee cost term | Rule |
@@ -1381,7 +1384,10 @@ argument-independent upper bound.
 | `O(...)` or `<=` bound on the matching resource | Allowed |
 | `==` bound | Rejected (the term is only an upper bound) |
 | Clause for a different resource | Rejected (`time(...)` bounds only `time`, etc.) |
-| Operand other than a function parameter or bound method | Rejected |
+| Operand other than a function parameter, a function, or a method | Rejected (`types.not_callable`) |
+| A bound naming a function, a method of a type, or a trait method of a type, unless the callee states a bound on the resource that has no `when` condition, is not `expected`, and mentions none of its parameters | Rejected (`types.undefined_callee_cost`) |
+| A `cost potential` clause naming a callee, unless the callee states an `O(...)` bound on the resource that has no `when` condition and is not `expected` | Rejected (`types.undefined_callee_cost`) |
+| A public function's `requires` or `cost` naming a function that other packages cannot see | Rejected (`types.private_in_public`) |
 
 - `time(visit)` is a constant for `(fn(Item) cost time O(1))`, an unknown
   finite constant for any other terminating callback, and undefined for a
@@ -1405,6 +1411,10 @@ argument-independent upper bound.
 - A bound depending on parameters (such as `List`'s
   `O(self.length() * time(Element.compare))`) gives the callee cost term no
   value, making any enclosing bound that mentions it unbounded.
+- `time(step)` in a bound stands for one amount that bounds every call of
+  `step`, so `step` must state a bound on `time` that mentions none of its
+  parameters, such as `cost time O(1)`. A named callee's term takes no type
+  arguments: it names the callee's own clause.
 - A trait method with its own generic or capability parameters supplies a
   callee cost term only when its bound is an integer literal.
 - `time(...)` is undefined for a method that mutates or returns a type with
@@ -1463,6 +1473,24 @@ fn List[Element].push(mut self, item: own Element)
 - **Capability method `O(...)` bounds** (plain or amortized) include changes
   in the provider's potential, checked in the `impl`. A `provide` block's
   enclosing plain bound pays for the provider's initial potential on entry.
+- A potential may name the cost of a callee, as in
+  `cost potential inbox.length() * time(List.push)`. There `time(f)` is the
+  domination constant of `f`'s `O(...)` bound: the credit that pays for one
+  unit of its growth.
+- `cost potential <= expression` publishes an upper bound on the potential
+  to packages that cannot read the type's fields. It reads no field
+  (`types.field_in_potential_bound`) and names nothing that other packages
+  cannot see (`types.private_in_public`). It needs a `cost potential` to
+  bound (`parser.potential_bound_without_potential`), and a type states at
+  most one `cost potential` and one `cost potential <=`
+  (`parser.repeated_clause`).
+
+```truss
+public opaque type Gauge(level: UInt64)
+  invariant level <= 64
+  cost potential level
+  cost potential <= 64
+```
 
 #### Expected costs
 
@@ -3229,7 +3257,7 @@ it uses, and the laws of `impl`s whose methods it calls.
   | Trait contract on an `impl` method | Functions called by the trait's contract (resolved for the `impl`) |
   | Local-package type value (parameter, result, local, or field) | That type |
   | Generic type instantiation | Functions called by its invariant or `potential` at those type arguments, and recursively those of its field types |
-  | Type `invariant` or `cost potential` | Functions called and constants read by the clause |
+  | Type `invariant`, `cost potential`, or `cost potential <=` | Functions called and constants read by the clause |
   | Trait method call resolved to an `impl` | That `impl` and its supertrait `impl`s (for their laws) |
   | `impl` laws | Its law proofs and the functions its laws call at its type |
 
