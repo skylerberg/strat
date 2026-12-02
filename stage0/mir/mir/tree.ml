@@ -168,8 +168,7 @@ and cost = {
 }
 
 and loop_clause =
-  | Invariant of formula
-  | Ghost_invariant of { clause : formula; reason : ghost_reason }
+  | Invariant of { clause : formula; reason : ghost_reason }
   | Decreases of formula list
   | Cost of cost
 
@@ -217,8 +216,8 @@ and basic =
   | Ghost_assert of { condition : formula; by_bit_vector : bool; reason : ghost_reason }
   | Ghost_assign of { ghost : local; value : formula }
   | Ghost_choose of { ghost : local; condition : formula; witness : formula; reason : ghost_reason }
-  | Proof of t
-  | Evaluated_assert of t
+  | Proof of nested_tree
+  | Evaluated_assert of nested_tree
 
 and statement_kind =
   | Basic of basic
@@ -274,6 +273,7 @@ and ghost_function = {
   definition : ghost_definition;
 }
 
+and nested_tree = { body : body; lambdas : body array }
 and t = { body : body; lambdas : body array; ghost_functions : ghost_function array }
 
 type 'code default = { variant : string option; name : string; value : 'code }

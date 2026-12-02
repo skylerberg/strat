@@ -4,7 +4,9 @@ let find_key packages name =
   match
     List.find_opt
       (fun (declaration : Names.declaration) ->
-        match declaration.key.path with Top { name = declared; _ } -> declared = name | _ -> false)
+        match declaration.key.path with
+        | Top { name = declared; _ } | Test { name = declared; _ } -> declared = name
+        | _ -> false)
       (Support.list_declarations packages (Support.parse_module "app.main"))
   with
   | Some declaration -> declaration.key
@@ -66,8 +68,7 @@ let count_iterations ~invariant code =
         statement
         |> append_to_loop_body [ assign counter (formula (Add (Ghost counter, Integer 1))) ]
         |> add_loop_clause
-             (Ghost_invariant
-                { clause = formula (invariant (Ghost counter)); reason = generated origin });
+             (Invariant { clause = formula (invariant (Ghost counter)); reason = generated origin });
       ])
     code
 
@@ -298,8 +299,79 @@ let () =
                     statement;
                 ])
               code,
-            [ Mir_lint.Ghost_data_race { local = ghost.local } ] ))
+            [ Mir_lint.Ghost_data_race { ghost = ghost.number } ] ))
         Fixtures.Ghost.concurrent_lets);
+  Harness.test "the ghost lint rejects two parallel branches that assign one ghost local" (fun () ->
+      expect_lint_problems ~name:"halves"
+        (fun code ->
+          let code, ghost = declare_ghost code in
+          let origin = find_returned_origin code in
+          ( rewrite_first is_fork
+              (fun statement ->
+                [
+                  append_to_branches
+                    [ assign ghost (formula code.body ~origin (Integer 1)) ]
+                    statement;
+                ])
+              code,
+            [ Mir_lint.Ghost_data_race { ghost = ghost.number } ] ))
+        Fixtures.Ghost.parallel_lets);
+  Harness.test
+    "the ghost lint rejects a branch that reads a ghost local that another branch assigns"
+    (fun () ->
+      expect_lint_problems ~name:"halves"
+        (fun code ->
+          let code, ghost = declare_ghost code in
+          let origin = find_returned_origin code in
+          let formula = formula code.body ~origin in
+          ( rewrite_first is_fork
+              (fun statement ->
+                [
+                  assign ghost (formula (Integer 0));
+                  statement
+                  |> append_to_branch 0 [ assign ghost (formula (Integer 1)) ]
+                  |> append_to_branch 1
+                       [ assert_ (formula (is_at_least_zero (Ghost ghost))) (generated origin) ];
+                ])
+              code,
+            [ Mir_lint.Ghost_data_race { ghost = ghost.number } ] ))
+        Fixtures.Ghost.parallel_lets);
+  Harness.test "the ghost lint rejects two locals that declare one ghost number" (fun () ->
+      expect_lint_problems ~name:"identity"
+        (fun code ->
+          let code, first = declare_ghost code in
+          let code, _ = declare_ghost ~number:first.number code in
+          (code, [ Mir_lint.Duplicate_ghost_number { ghost = first.number } ]))
+        Fixtures.Ghost.identity);
+  Harness.test
+    "a generated assertion in a test is obliged, since running the test does not check it"
+    (fun () ->
+      expect_one_failure ~name:"adds two numbers"
+        (fun code ->
+          let origin = find_first_origin code in
+          prepend
+            [
+              assert_
+                (formula code.body ~origin (Compare (Equal, Integer 1, Integer 2)))
+                (generated origin);
+            ]
+            code)
+        Fixtures.Ghost.adding_test);
+  Harness.test "a defined ghost function whose body calls a method is its definition" (fun () ->
+      expect_proven ~name:"drain"
+        (fun code ->
+          let measure, parameter_types =
+            lift_formula
+              (find_measure (find_statement is_while code))
+              ~parameters:[ "items"; "index" ]
+          in
+          let code, measured =
+            define_ghost_function ~parameter_types ~result_type:measure.type_ code (Defined measure)
+          in
+          assert_before_return
+            (Compare (Greater, Call (measured, [ Source "items"; Integer 0 ]), Integer 2))
+            code)
+        Fixtures.Ghost.measured_loop);
   Harness.test "the ghost lint rejects a ghost function that calls itself" (fun () ->
       expect_lint_problems ~name:"identity"
         (fun code ->

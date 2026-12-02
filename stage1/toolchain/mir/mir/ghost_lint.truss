@@ -2,7 +2,8 @@ public type GhostProblem =
   | GhostWritesRealLocal(local: UInt64)
   | RealCodeNamesGhost(local: UInt64)
   | ReadsUnassignedGhost(ghost: UInt64)
-  | GhostDataRace(local: UInt64)
+  | GhostDataRace(ghost: UInt64)
+  | DuplicateGhostNumber(ghost: UInt64)
   | RecursiveGhostFunction(function: UInt64)
   derives Equal
 
@@ -52,9 +53,9 @@ fn list_formula_ghost_reads(formula: Formula) -> List[UInt64] {
   ghosts
 }
 
-fn list_tree_ghost_reads(tree: Tree) -> List[UInt64] {
+fn list_nested_ghost_reads(code: NestedTree) -> List[UInt64] {
   var ghosts: List[UInt64] = []
-  iter_locals(tree, fn(info) modifies ghosts { collect_ghost_numbers(mut ghosts, info) })
+  iter_nested_locals(code, fn(info) modifies ghosts { collect_ghost_numbers(mut ghosts, info) })
   ghosts
 }
 
@@ -62,7 +63,7 @@ fn list_loop_formulas(loop_info: Loop) -> List[Formula] {
   var formulas: List[Formula] = []
   for loop_clause in loop_info.clauses {
     match loop_clause {
-      Invariant(clause) | GhostInvariant(clause, ..) => mut formulas.push(clause.copy())
+      Invariant(clause, ..) => mut formulas.push(clause.copy())
       Decreases(measures) => mut formulas.append_items(measures)
       Cost(clause) => match clause.bound {
         OrderOf(amount) | AtMost(amount) | Exactly(amount) => mut formulas.push(amount.copy())
@@ -219,25 +220,67 @@ fn GhostLint.check_loop_reads(mut self, assignment: DefiniteAssignment, loop_inf
   }
 }
 
-fn GhostLint.check_concurrent_branches(mut self, branches: List[Block]) {
-  var assigned_by_branch: List[List[UInt64]] = []
-  for branch in branches {
-    var assigned: List[UInt64] = []
-    iter_run_block(
-      branch,
-      fn(statement) modifies assigned {
-        if statement.kind is Basic(GhostAssign(ghost, ..) | GhostChoose(ghost, ..)) && !assigned.contains(ghost) {
-          mut assigned.push(ghost)
+fn list_block_ghost_reads(block: Block) -> List[UInt64] {
+  var reads: List[UInt64] = []
+  iter_run_block(
+    block,
+    fn(statement) modifies reads {
+      var formulas: List[Formula] = []
+      match statement.kind {
+        Basic(GhostAssert(condition, ..)) => mut formulas.push(condition.copy())
+        Basic(GhostAssign(value, ..)) => mut formulas.push(value.copy())
+        Basic(GhostChoose(condition, witness, ..)) => {
+          mut formulas.push(condition.copy())
+          mut formulas.push(witness.copy())
         }
-      },
-    )
-    mut assigned_by_branch.push(own assigned)
+        Basic(Proof(code) | EvaluatedAssert(code)) => {
+          for ghost in list_nested_ghost_reads(code) {
+            mut reads.push(ghost)
+          }
+        }
+        While(loop_info, ..) | For(loop_info, ..) => mut formulas.append(list_loop_formulas(loop_info))
+        _ => {}
+      }
+      for formula in formulas {
+        for ghost in list_formula_ghost_reads(formula) {
+          mut reads.push(ghost)
+        }
+      }
+    },
+  )
+  reads
+}
+
+fn GhostLint.list_assigned_ghosts(self, block: Block) -> List[UInt64] {
+  var assigned: List[UInt64] = []
+  iter_run_block(
+    block,
+    fn(statement) modifies assigned {
+      if statement.kind is Basic(GhostAssign(ghost: local, ..) | GhostChoose(ghost: local, ..))
+        && find_ghost_number(self.locals, local) is Some(ghost)
+        && !assigned.contains(ghost)
+      {
+        mut assigned.push(ghost)
+      }
+    },
+  )
+  assigned
+}
+
+type BranchAccess(assigned: List[UInt64], read: List[UInt64])
+
+fn GhostLint.check_fork_branches(mut self, branches: List[Block]) {
+  var accesses: List[BranchAccess] = []
+  for branch in branches {
+    mut accesses.push(BranchAccess(assigned: self.list_assigned_ghosts(branch), read: list_block_ghost_reads(branch)))
   }
-  for index in 0..assigned_by_branch.length() {
-    for local in assigned_by_branch[index] {
-      for later in assigned_by_branch[index + 1..] {
-        if later.contains(local) {
-          mut self.report(GhostProblem.GhostDataRace(local: local))
+  for index in 0..accesses.length() {
+    for other in 0..accesses.length() {
+      if index != other {
+        for ghost in accesses[index].assigned {
+          if accesses[other].assigned.contains(ghost) || accesses[other].read.contains(ghost) {
+            mut self.report(GhostProblem.GhostDataRace(ghost: ghost))
+          }
         }
       }
     }
@@ -264,7 +307,7 @@ fn GhostLint.walk_statement(mut self, assignment: DefiniteAssignment, statement:
       chosen
     }
     Basic(Proof(code) | EvaluatedAssert(code)) => {
-      mut self.check_reads(assignment, list_tree_ghost_reads(code))
+      mut self.check_reads(assignment, list_nested_ghost_reads(code))
       assignment.copy()
     }
     Basic(
@@ -315,13 +358,11 @@ fn GhostLint.walk_statement(mut self, assignment: DefiniteAssignment, statement:
       let _ = mut self.walk_block(bound, body)
       counted
     }
-    Fork(is_concurrent, branches, ..) => {
+    Fork(branches, ..) => {
       for branch in branches {
         let _ = mut self.walk_block(assignment, branch)
       }
-      if is_concurrent {
-        mut self.check_concurrent_branches(branches)
-      }
+      mut self.check_fork_branches(branches)
       assignment.copy()
     }
     Provide(body, ..) => mut self.walk_block(assignment, body)
@@ -370,11 +411,34 @@ fn reaches_itself(ghost_functions: List[GhostFunction], start: UInt64) -> Bool {
   reached.contains(start)
 }
 
+fn list_duplicate_ghost_numbers(tree: Tree) -> List[GhostProblem] {
+  var declared: List[UInt64] = []
+  var duplicated: List[GhostProblem] = []
+  var bodies = [tree.body.copy()]
+  mut bodies.append(tree.lambdas.copy())
+  for body in bodies {
+    for info in body.locals {
+      if info.kind is Ghost(ghost) {
+        if declared.contains(ghost) {
+          let problem = GhostProblem.DuplicateGhostNumber(ghost: ghost)
+          if !duplicated.contains(problem) {
+            mut duplicated.push(problem)
+          }
+        } else {
+          mut declared.push(ghost)
+        }
+      }
+    }
+  }
+  duplicated
+}
+
 public fn list_ghost_problems(tree: Tree) -> List[GhostProblem] {
   var problems = list_body_problems(tree.body)
   for lambda in tree.lambdas {
     mut problems.append(list_body_problems(lambda))
   }
+  mut problems.append(list_duplicate_ghost_numbers(tree))
   for index in 0..tree.ghost_functions.length() {
     if reaches_itself(tree.ghost_functions, start: index) {
       mut problems.push(GhostProblem.RecursiveGhostFunction(function: index))
@@ -388,7 +452,8 @@ public fn show_ghost_problem(problem: GhostProblem) -> String {
     GhostWritesRealLocal(local) => "ghost code writes _${local}, which is no ghost"
     RealCodeNamesGhost(local) => "code that runs names the ghost _${local}"
     ReadsUnassignedGhost(ghost) => "a formula reads ghost ${ghost} on a path that does not assign it"
-    GhostDataRace(local) => "two concurrent branches assign the ghost _${local}"
+    GhostDataRace(ghost) => "two branches of a fork access ghost ${ghost}, and one of them assigns it"
+    DuplicateGhostNumber(ghost) => "more than one local of the tree declares ghost ${ghost}"
     RecursiveGhostFunction(function) => "ghost function ${function} calls itself"
   }
 }

@@ -530,7 +530,7 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
       let find_spent () =
         match
           Lambdas.run_lambda_body
-            (Ghost_functions.enter start code)
+            (Ghost_functions.enter ~obliges_witnesses:false start code)
             ~lambdas:code.lambdas code.body ~type_:result_type
         with
         | Some (finished, result) ->

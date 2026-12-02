@@ -7,7 +7,8 @@ type ghost_problem =
   | Ghost_writes_real_local of { local : Mir.local }
   | Real_code_names_ghost of { local : Mir.local }
   | Reads_unassigned_ghost of { ghost : int }
-  | Ghost_data_race of { local : Mir.local }
+  | Ghost_data_race of { ghost : int }
+  | Duplicate_ghost_number of { ghost : int }
   | Recursive_ghost_function of { function_ : int }
 
 val show_ghost_problem : ghost_problem -> string

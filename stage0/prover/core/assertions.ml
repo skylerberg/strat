@@ -124,11 +124,12 @@ let assert_bit_vector ?check (symbolic_state : State.symbolic_state) ~named ~ori
       (isolated, read isolated))
 
 let check_assertion ?check (symbolic_state : State.symbolic_state) ~origin ~bit_vector term =
+  let is_checked_by_running = is_test symbolic_state.environment && Option.is_none check in
   (match bit_vector with
-  | Some (named, read) when not (is_test symbolic_state.environment) ->
+  | Some (named, read) when not is_checked_by_running ->
       assert_bit_vector ?check symbolic_state ~named ~origin ~read
   | _ -> ());
-  if is_test symbolic_state.environment || bit_vector <> None then Facts.assume symbolic_state term
+  if is_checked_by_running || bit_vector <> None then Facts.assume symbolic_state term
   else
     let symbolic_state =
       if Obligations.is_in_law_proof symbolic_state then State.with_obligations symbolic_state

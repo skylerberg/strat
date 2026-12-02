@@ -15,7 +15,7 @@ let make_code tree : Mir.code =
     graph = Expansion.expand tree;
     evaluated_asserts =
       List.map
-        (fun (node, asserted) -> (node, Expansion.expand asserted))
+        (fun (node, asserted) -> (node, Expansion.expand_nested asserted))
         (list_evaluated_asserts tree);
   }
 

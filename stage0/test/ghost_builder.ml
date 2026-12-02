@@ -23,11 +23,22 @@ let find_first_origin (code : Mir.t) =
   | first :: _ -> first.origin
   | [] -> failwith "a body with no statement"
 
-let declare_ghost (code : Mir.t) =
+let prepend statements (code : Mir.t) =
+  {
+    code with
+    body =
+      {
+        code.body with
+        code = { code.body.code with statements = statements @ code.body.code.statements };
+      };
+  }
+
+let declare_ghost ?number (code : Mir.t) =
   let local = Array.length code.body.locals in
-  let info = make_local_info (Ghost local) Types.Integer (find_first_origin code) in
+  let number = Option.value number ~default:local in
+  let info = make_local_info (Ghost number) Types.Integer (find_first_origin code) in
   ( { code with body = { code.body with locals = Array.append code.body.locals [| info |] } },
-    { local; number = local } )
+    { local; number } )
 
 type builder = {
   body : Mir.body;
@@ -162,14 +173,57 @@ let assert_ (condition : Mir.formula) reason : Mir.statement =
     origin = condition.origin;
   }
 
-let define_ghost_function (code : Mir.t) definition =
+let define_ghost_function ?(parameter_types = [ Types.Integer ]) ?(result_type = Types.Integer)
+    (code : Mir.t) definition =
   ( {
       code with
       ghost_functions =
-        Array.append code.ghost_functions
-          [| { parameter_types = [ Types.Integer ]; result_type = Types.Integer; definition } |];
+        Array.append code.ghost_functions [| { parameter_types; result_type; definition } |];
     },
     Array.length code.ghost_functions )
+
+let find_measure (statement : Mir.statement) =
+  match statement.kind with
+  | While { loop; _ } | For { loop; _ } -> (
+      match
+        List.find_map
+          (function Mir.Decreases (measure :: _) -> Some measure | _ -> None)
+          loop.clauses
+      with
+      | Some measure -> measure
+      | None -> failwith "the loop has no measure")
+  | _ -> failwith "the statement is no loop"
+
+let lift_formula (formula : Mir.formula) ~parameters =
+  let position_of (info : Mir.local_info) =
+    match info.kind with
+    | Source { local; _ } ->
+        Option.bind (Mir.find_local_name local) (fun name ->
+            List.find_index (String.equal name) parameters)
+    | Temporary | Lent _ | Ghost _ | Ghost_parameter _ -> None
+  in
+  let locals =
+    Array.map
+      (fun (info : Mir.local_info) ->
+        match position_of info with
+        | Some position -> { info with kind = Ghost_parameter position }
+        | None -> info)
+      formula.locals
+  in
+  let parameter_types =
+    List.map
+      (fun name ->
+        match
+          List.find_opt
+            (fun local ->
+              position_of formula.locals.(local) = List.find_index (String.equal name) parameters)
+            formula.parameters
+        with
+        | Some local -> formula.locals.(local).type_
+        | None -> failwith ("the formula reads no " ^ name))
+      parameters
+  in
+  ({ formula with locals }, parameter_types)
 
 let is_conditional (statement : Mir.statement) =
   match statement.kind with Choose { choice = Conditional _; _ } -> true | _ -> false
@@ -237,6 +291,24 @@ let add_loop_clause clause (statement : Mir.statement) =
             };
       }
   | _ -> failwith "the statement is no while loop"
+
+let append_to_branch index statements (statement : Mir.statement) =
+  match statement.kind with
+  | Fork fork ->
+      {
+        statement with
+        kind =
+          Fork
+            {
+              fork with
+              branches =
+                List.mapi
+                  (fun position branch ->
+                    if position = index then append branch statements else branch)
+                  fork.branches;
+            };
+      }
+  | _ -> failwith "the statement is no fork"
 
 let append_to_branches statements (statement : Mir.statement) =
   match statement.kind with

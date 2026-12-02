@@ -41,7 +41,7 @@ type for_loop = {
 let is_valid_index index bound = Logic.(less_equal (int 0) index &&& less index bound)
 
 let find_clause_condition : Mir.loop_clause -> Types.condition = function
-  | Invariant invariant | Ghost_invariant { clause = invariant; _ } -> invariant.holds_when
+  | Invariant { clause = invariant; _ } -> invariant.holds_when
   | Decreases (measure :: _) -> measure.holds_when
   | Decreases [] -> []
   | Cost cost -> cost.holds_when
@@ -68,8 +68,7 @@ let check_loop_clauses (symbolic_state : State.symbolic_state) clauses ~moment =
   List.iter
     (fun (clause : Mir.loop_clause) ->
       match clause with
-      | Invariant invariant -> check_invariant symbolic_state invariant Written ~moment
-      | Ghost_invariant { clause = invariant; reason } ->
+      | Invariant { clause = invariant; reason } ->
           check_invariant symbolic_state invariant reason ~moment
       | Decreases measures ->
           List.iter
@@ -189,8 +188,7 @@ let declare_elements_so_far (head : State.symbolic_state) ~element ~collection ~
 let names_visited (clauses : Mir.loop_clause list) =
   List.exists
     (function
-      | Mir.Invariant invariant | Ghost_invariant { clause = invariant; _ } ->
-          Contracts.mentions_visited invariant
+      | Mir.Invariant { clause = invariant; _ } -> Contracts.mentions_visited invariant
       | Decreases measures -> List.exists Contracts.mentions_visited measures
       | Cost { bound = Order_of bound | At_most bound | Exactly bound; _ } ->
           Contracts.mentions_visited bound)

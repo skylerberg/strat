@@ -101,7 +101,7 @@ let assume_ensures (symbolic_state : State.symbolic_state) symbol ~types ~sorts 
            (Logic.conjunction (are_valid :: facts))
            (Logic.conjunction (List.map snd ensured)) ))
 
-let enter (symbolic_state : State.symbolic_state) (code : Mir.t) =
+let enter ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir.t) =
   let symbols =
     Array.map
       (fun _ -> Query.make_fresh_name symbolic_state.query "ghost_function")
@@ -119,7 +119,7 @@ let enter (symbolic_state : State.symbolic_state) (code : Mir.t) =
       match ghost_function.definition with
       | Defined body -> define inside symbol ~sorts ~result_sort body
       | Abstract { ensures; witness; reason } ->
-          oblige_witness inside ~types ~ensures ~witness ~reason;
+          if obliges_witnesses then oblige_witness inside ~types ~ensures ~witness ~reason;
           assume_ensures inside symbol ~types ~sorts ~result_sort ~ensures)
     (order_callees_first code.ghost_functions);
   inside

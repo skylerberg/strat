@@ -452,7 +452,8 @@ type ghost_problem =
   | Ghost_writes_real_local of { local : Mir.local }
   | Real_code_names_ghost of { local : Mir.local }
   | Reads_unassigned_ghost of { ghost : int }
-  | Ghost_data_race of { local : Mir.local }
+  | Ghost_data_race of { ghost : int }
+  | Duplicate_ghost_number of { ghost : int }
   | Recursive_ghost_function of { function_ : int }
 
 let show_ghost_problem = function
@@ -461,7 +462,10 @@ let show_ghost_problem = function
   | Real_code_names_ghost { local } -> Printf.sprintf "code that runs names the ghost _%d" local
   | Reads_unassigned_ghost { ghost } ->
       Printf.sprintf "a formula reads ghost %d on a path that does not assign it" ghost
-  | Ghost_data_race { local } -> Printf.sprintf "two concurrent branches assign the ghost _%d" local
+  | Ghost_data_race { ghost } ->
+      Printf.sprintf "two branches of a fork access ghost %d, and one of them assigns it" ghost
+  | Duplicate_ghost_number { ghost } ->
+      Printf.sprintf "more than one local of the tree declares ghost %d" ghost
   | Recursive_ghost_function { function_ } ->
       Printf.sprintf "ghost function %d calls itself" function_
 
@@ -531,7 +535,7 @@ let list_formula_ghost_reads formula =
 let list_loop_formulas (loop : Mir.loop) =
   List.concat_map
     (function
-      | Mir.Invariant clause | Ghost_invariant { clause; _ } -> [ clause ]
+      | Mir.Invariant { clause; _ } -> [ clause ]
       | Decreases measures -> measures
       | Cost { bound = Order_of amount | At_most amount | Exactly amount; _ } -> [ amount ])
     loop.clauses
@@ -546,6 +550,30 @@ let list_assigned_ghosts (block : Mir.block) =
       | _ -> ())
     block;
   List.sort_uniq compare !assigned
+
+let list_nested_ghost_reads (nested : Mir.nested_tree) =
+  let code : Mir.t = { body = nested.body; lambdas = nested.lambdas; ghost_functions = [||] } in
+  list_ghost_reads ~iter:(fun visit -> Mir.iter_locals visit code)
+
+let list_block_ghost_reads (block : Mir.block) =
+  let reads = ref [] in
+  Mir.iter_run_block
+    (fun (statement : Mir.statement) ->
+      let formulas =
+        match statement.kind with
+        | Basic (Ghost_assert { condition = formula; _ } | Ghost_assign { value = formula; _ }) ->
+            [ formula ]
+        | Basic (Ghost_choose { condition; witness; _ }) -> [ condition; witness ]
+        | While { loop; _ } | For { loop; _ } -> list_loop_formulas loop
+        | _ -> []
+      in
+      List.iter (fun formula -> reads := list_formula_ghost_reads formula @ !reads) formulas;
+      match statement.kind with
+      | Basic (Proof nested | Evaluated_assert nested) ->
+          reads := list_nested_ghost_reads nested @ !reads
+      | _ -> ())
+    block;
+  List.sort_uniq compare !reads
 
 type assigned = Unreachable | Assigned of int list
 
@@ -609,8 +637,8 @@ let check_ghost_body (body : Mir.body) =
         let chosen = assign assigned ghost in
         check_reads chosen (list_formula_ghost_reads condition);
         chosen
-    | Basic (Proof code | Evaluated_assert code) ->
-        check_reads assigned (list_ghost_reads ~iter:(fun visit -> Mir.iter_locals visit code));
+    | Basic (Proof nested | Evaluated_assert nested) ->
+        check_reads assigned (list_nested_ghost_reads nested);
         assigned
     | Basic
         ( Assign _ | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _
@@ -655,21 +683,29 @@ let check_ghost_body (body : Mir.body) =
         in
         walk_discarded (walk_block counted bindings) body;
         counted
-    | Fork { concurrent; branches; _ } ->
+    | Fork { branches; _ } ->
         List.iter (walk_discarded assigned) branches;
-        (if concurrent then
-           let assigned_by_branches = List.map list_assigned_ghosts branches in
-           List.iteri
-             (fun index ghosts ->
-               List.iter
-                 (fun local ->
-                   if
-                     List.exists
-                       (fun later -> List.mem local later)
-                       (List.drop (index + 1) assigned_by_branches)
-                   then report (Ghost_data_race { local }))
-                 ghosts)
-             assigned_by_branches);
+        let accesses =
+          List.map
+            (fun branch ->
+              ( List.filter_map find_ghost (list_assigned_ghosts branch),
+                list_block_ghost_reads branch ))
+            branches
+        in
+        List.iteri
+          (fun index (assigned_here, read_here) ->
+            List.iteri
+              (fun other (assigned_there, read_there) ->
+                if index < other then
+                  List.iter
+                    (fun ghost -> report (Ghost_data_race { ghost }))
+                    (List.sort_uniq compare
+                       (List.filter
+                          (fun ghost -> List.mem ghost assigned_there || List.mem ghost read_there)
+                          assigned_here
+                       @ List.filter (fun ghost -> List.mem ghost read_here) assigned_there)))
+              accesses)
+          accesses;
         assigned
     | Provide { body; _ } -> walk_block assigned body
     | Resume { exits; _ } ->
@@ -704,8 +740,26 @@ let list_recursive_ghost_functions (ghost_functions : Mir.ghost_function array) 
       if reaches_itself index then Some (Recursive_ghost_function { function_ = index }) else None)
     (List.init (Array.length ghost_functions) Fun.id)
 
+let list_duplicate_ghost_numbers (code : Mir.t) =
+  let declared =
+    List.concat_map
+      (fun (body : Mir.body) ->
+        List.filter_map
+          (fun (info : Mir.local_info) ->
+            match info.kind with
+            | Ghost ghost -> Some ghost
+            | Source _ | Temporary | Lent _ | Ghost_parameter _ -> None)
+          (Array.to_list body.locals))
+      (code.body :: Array.to_list code.lambdas)
+  in
+  List.map
+    (fun ghost -> Duplicate_ghost_number { ghost })
+    (List.sort_uniq compare
+       (List.filter (fun ghost -> List.length (List.filter (( = ) ghost) declared) > 1) declared))
+
 let list_ghost_problems (code : Mir.t) =
   List.concat_map check_ghost_body (code.body :: Array.to_list code.lambdas)
+  @ list_duplicate_ghost_numbers code
   @ list_recursive_ghost_functions code.ghost_functions
 
 let check_tree definition (code : Mir.t) =

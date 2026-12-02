@@ -168,15 +168,21 @@ let run_lambda_body ?(enter = Fun.id) ?is_ghost (symbolic_state : State.symbolic
   | Some (returned, Some term) -> Some (State.copy_costs ~from:returned symbolic_state, term)
   | Some (_, None) | None -> None
 
-let run_code (symbolic_state : State.symbolic_state) (code : Mir.t) ~type_ =
-  match
-    run_lambda_body
-      (Ghost_functions.enter symbolic_state code)
-      ~lambdas:code.lambdas code.body ~type_
-  with
-  | Some (returned, term) ->
-      (State.with_ghost_functions returned symbolic_state.ghost_functions, term)
+let run_tree_body (symbolic_state : State.symbolic_state) ~lambdas body ~type_ =
+  match run_lambda_body symbolic_state ~lambdas body ~type_ with
+  | Some returned -> returned
   | None -> (symbolic_state, Encoding.arrive symbolic_state "unfinished" type_)
+
+let run_nested_tree symbolic_state (nested : Mir.nested_tree) ~type_ =
+  run_tree_body symbolic_state ~lambdas:nested.lambdas nested.body ~type_
+
+let run_code ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir.t) ~type_ =
+  let returned, term =
+    run_tree_body
+      (Ghost_functions.enter ~obliges_witnesses symbolic_state code)
+      ~lambdas:code.lambdas code.body ~type_
+  in
+  (State.with_ghost_functions returned symbolic_state.ghost_functions, term)
 
 let list_captured_locals (written : State.lambda_code) =
   List.filter_map

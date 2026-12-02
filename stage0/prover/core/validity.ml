@@ -201,9 +201,7 @@ let find_type_clauses (environment : State.environment) ty =
 
 let list_invariants (clauses : Mir.loop_clause list) =
   List.filter_map
-    (function
-      | Mir.Invariant clause | Ghost_invariant { clause; _ } -> Some clause
-      | Decreases _ | Cost _ -> None)
+    (function Mir.Invariant { clause; _ } -> Some clause | Decreases _ | Cost _ -> None)
     clauses
 
 let find_invariants (environment : State.environment) (ty : Types.ty) =

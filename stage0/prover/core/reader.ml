@@ -1323,7 +1323,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
       Values.note_run symbolic_state (Assertion { definition; condition }) symbol;
       let _, holds =
         State.run_as_specification ~is_ghost:true symbolic_state (fun specification ->
-            Lambdas.run_code specification code ~type_:Types.bool)
+            Lambdas.run_nested_tree specification code ~type_:Types.bool)
       in
       Facts.assume symbolic_state (Logic.equal (Logic.Symbol symbol) holds);
       let location = Facts.locate symbolic_state statement.origin in

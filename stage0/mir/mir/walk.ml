@@ -143,7 +143,8 @@ let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
       | Basic (Ghost_choose { condition; witness; _ }) ->
           visit_formula ~on_locals ~on_value visit condition;
           visit_formula ~on_locals ~on_value visit witness
-      | Basic (Proof code | Evaluated_assert code) -> visit_code ~on_locals ~on_value visit code
+      | Basic (Proof nested | Evaluated_assert nested) ->
+          visit_nested ~on_locals ~on_value visit nested
       | While { loop; _ } | For { loop; _ } -> visit_loop ~on_locals ~on_value visit loop
       | Basic
           ( Assign _ | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _
@@ -162,8 +163,7 @@ and visit_formula ~on_locals ~on_value visit (formula : Tree.formula) =
 and visit_loop ~on_locals ~on_value visit (loop : Tree.loop) =
   List.iter
     (function
-      | Tree.Invariant clause | Ghost_invariant { clause; _ } ->
-          visit_formula ~on_locals ~on_value visit clause
+      | Tree.Invariant { clause; _ } -> visit_formula ~on_locals ~on_value visit clause
       | Decreases measures -> List.iter (visit_formula ~on_locals ~on_value visit) measures
       | Cost { bound = Order_of amount | At_most amount | Exactly amount; _ } ->
           visit_formula ~on_locals ~on_value visit amount)
@@ -179,6 +179,10 @@ and visit_ghost_function ~on_locals ~on_value visit (ghost_function : Tree.ghost
   | Abstract { ensures; witness; _ } ->
       List.iter (visit_formula ~on_locals ~on_value visit) ensures;
       visit_formula ~on_locals ~on_value visit witness
+
+and visit_nested ~on_locals ~on_value visit (nested : Tree.nested_tree) =
+  visit_body ~on_locals ~on_value visit nested.body;
+  Array.iter (visit_body ~on_locals ~on_value visit) nested.lambdas
 
 and visit_code ~on_locals ~on_value visit (code : Tree.t) =
   visit_body ~on_locals ~on_value visit code.body;
@@ -205,9 +209,14 @@ let rec iter_run_block visit (block : Tree.block) =
       List.iter (iter_run_block visit) (list_nested_blocks statement))
     block.statements
 
-let iter_run_code visit (code : Tree.t) =
-  iter_run_block visit code.body.code;
-  Array.iter (fun (body : Tree.body) -> iter_run_block visit body.code) code.lambdas
+let iter_run_bodies visit (body : Tree.body) lambdas =
+  iter_run_block visit body.code;
+  Array.iter (fun (lambda : Tree.body) -> iter_run_block visit lambda.code) lambdas
+
+let iter_run_code visit (code : Tree.t) = iter_run_bodies visit code.body code.lambdas
+
+let iter_run_nested visit (nested : Tree.nested_tree) =
+  iter_run_bodies visit nested.body nested.lambdas
 
 let iter_formula visit formula = visit_formula ~on_locals:ignore ~on_value:ignore visit formula
 
