@@ -1,5 +1,6 @@
 use mir.mir
 use prover.catalog
+use prover.cost_bounds
 use prover.logic
 use standard.math
 use type_checker.core
@@ -15,9 +16,10 @@ type LoopCostRule =
 
 type LoopCostEntry(
   counter: CostCounter,
-  entry: logic.Term,
+  entry: cost_bounds.PathCost,
   rule: LoopCostRule,
   holds_when: List[types.BoundCondition],
+  per_iteration: Option[cost_bounds.CostExpression],
 )
 
 type LoopCosts(
@@ -43,9 +45,68 @@ fn read_cost_clause_amount(
   Ok(read_specification(mut query, context, environment, symbolic_state: at, formula: formula, holds_when: holds_when)?.term)
 }
 
-fn make_clause_bound(counter: CostCounter, since: logic.Term, amount: logic.Term) -> logic.Term {
+fn fold_potential(counter: CostCounter, path_cost: cost_bounds.PathCost) -> cost_bounds.CostExpression {
+  if counter.is_amortized {
+    path_cost.charged.plus(path_cost.step_potential_change)
+  } else {
+    path_cost.charged.plus(path_cost.step_potential_change.positive_part())
+  }
+}
+
+fn find_exact_since(counter: CostCounter, start: cost_bounds.PathCost, at: cost_bounds.PathCost) -> logic.Term {
+  fold_potential(counter, at.since(start)).exact().copy()
+}
+
+fn find_clause_node(origin: core.Origin) -> UInt64 {
+  match origin {
+    Written(node_id) => node_id
+    _ => 0
+  }
+}
+
+fn charge_loop_clause(
+  query: Query,
+  environment: ProofEnvironment,
+  counter: CostCounter,
+  written: mir.Cost,
+  amount: logic.Term,
+) -> Option[cost_bounds.CostExpression]
+  uses Panic, RunForever
+{
+  let resource = convert_resource(query, counter.resource)
+  let reaches = match resource {
+    Calls(target) =>
+      [cost_bounds.TargetReach(counted: target.copy(), reach: cost_bounds.CallReach.Tracked(is_call_of_target: false, receiving_targets: [target.copy()]))]
+    _ => []
+  }
+  let summary = cost_bounds.CallSummary(
+    bounds: [
+      cost_bounds.CalleeBound(
+        reference: cost_bounds.BoundReference(
+          owner: cost_bounds.BoundOwner.LoopClause(definition: environment.current),
+          clause: find_clause_node(written.origin),
+        ),
+        bound: cost_bounds.Bound(
+          resource: resource.copy(),
+          kind: convert_kind(counter.is_amortized),
+          shape: cost_bounds.BoundShape.Asymptotic(growth: cost_bounds.CostExpression.of_exact(reduce_cost_constants(amount))),
+          condition: [],
+        ),
+      ),
+    ],
+    is_in_cycle: false,
+    lent_or_transferred_parameters: [],
+    reaches: own reaches,
+  )
+  cost_bounds.charge_call(convert_kind(counter.is_amortized), resource, summary).charge
+}
+
+fn make_clause_bound(query: Query, counter: CostCounter, since: logic.Term, amount: logic.Term) -> logic.Term {
   match counter.counting {
-    Units => logic.less_equal(since.copy(), right: todo)
+    Units => match plan_counter_bound(make_counter_bound(query, counter, amount, condition: [])) {
+      Some(plan) => logic.less_equal(since.copy(), right: plan.budget.copy())
+      None => logic.Term.Boolean(value: false)
+    }
     Exactly => logic.equal(since.copy(), right: amount.copy())
     AtMost => logic.less_equal(since.copy(), right: amount.copy())
   }
@@ -74,7 +135,7 @@ fn oblige_loop_cost_clause(
       clause: quote_origin(symbolic_state.source, written.origin),
       moment: moment,
     ),
-    make_clause_bound(cost_item.counter, since, amount),
+    make_clause_bound(query, cost_item.counter, since, amount),
     holds_when: Some(cost_item.holds_when),
   )
   Ok(Unit)
@@ -147,9 +208,10 @@ fn enter_loop_costs(
     mut costs.push(
       LoopCostEntry(
         counter: counter.copy(),
-        entry: spent_entry.amount.copy(),
+        entry: spent_entry.path_cost.copy(),
         rule: own rule,
         holds_when: own holds_when,
+        per_iteration: None,
       ),
     )
   }
@@ -211,21 +273,19 @@ fn enter_loop_head_costs(
   }
   var head_spent: List[SpentEntry] = []
   for cost_item in loop_costs.costs {
-    mut head_spent.push(
-      SpentEntry(
-        counter: cost_item.counter.copy(),
-        amount: declare_fresh(mut query, symbolic_state: head, label: "spent", sort: logic.Sort.Int),
-      ),
-    )
+    let at_head = declare_fresh(mut query, symbolic_state: head, label: "spent", sort: logic.Sort.Int)
+    let head_cost = with_charged_exact(cost_item.entry, at_head)
+    mut head_spent.push(SpentEntry(counter: cost_item.counter.copy(), path_cost: own head_cost))
   }
   let updated_head = set_costs(head.copy(), own head_spent)
   for cost_item in loop_costs.costs {
-    let at_head = lookup_spent(updated_head, cost_item.counter)
+    let entry_exact = cost_item.entry.charged.exact().copy()
+    let at_head = lookup_spent(updated_head, cost_item.counter).charged.exact().copy()
     match cost_item.rule {
       ClauseBound(written) => {
-        let since = logic.subtract(own at_head, right: cost_item.entry.copy())
+        let since = logic.subtract(own at_head, right: own entry_exact)
         let amount = read_cost_clause_amount(mut query, context, environment, at: without_obligations(updated_head.copy()), cost_item: written)?
-        assume_fact(mut query, symbolic_state: updated_head, term: make_clause_bound(cost_item.counter, since, amount))
+        assume_fact(mut query, symbolic_state: updated_head, term: make_clause_bound(query, cost_item.counter, since, amount))
       }
       PerIteration(per, ..) =>
         assume_fact(
@@ -234,7 +294,7 @@ fn enter_loop_head_costs(
           term: make_count_bound(
             cost_item.counter,
             at: at_head,
-            bound: logic.add(cost_item.entry.copy(), right: logic.multiply(iterations_term.copy(), right: per.copy())),
+            bound: logic.add(own entry_exact, right: logic.multiply(iterations_term.copy(), right: per.copy())),
           ),
         )
     }
@@ -291,6 +351,17 @@ fn is_written_in_home_package(
   }
 }
 
+fn mentions_charge_part(part: logic.Term, charge: cost_bounds.CostExpression) -> Bool
+  uses RunForever
+{
+  for coefficient in charge.coefficients() {
+    if mentions_cost_part(part, coefficient) {
+      return true
+    }
+  }
+  false
+}
+
 fn explain_unbounded_iteration(
   query: Query,
   context: ProverContext,
@@ -307,7 +378,7 @@ fn explain_unbounded_iteration(
     if call.counter == counter {
       var has_part = false
       for part in parts {
-        if mentions_cost_part(part, call.amount) {
+        if mentions_charge_part(part, call.charge) {
           has_part = true
         }
       }
@@ -342,7 +413,7 @@ fn explain_unbounded_iteration(
         let first_call = calls[0]
         var call_parts: List[logic.Term] = []
         for part in parts {
-          if mentions_cost_part(part, first_call.amount) {
+          if mentions_charge_part(part, first_call.charge) {
             mut call_parts.push(part.copy())
           }
         }
@@ -433,7 +504,7 @@ fn check_loop_iterations(
             cost_item,
             written,
             moment: catalog.Moment.AfterIteration,
-            since: logic.subtract(lookup_spent(exit_state, cost_item.counter), right: cost_item.entry.copy()),
+            since: find_exact_since(cost_item.counter, start: cost_item.entry, at: lookup_spent(exit_state, cost_item.counter)),
           )?
         }
         for exit_state in breaks {
@@ -445,7 +516,7 @@ fn check_loop_iterations(
             cost_item,
             written,
             moment: catalog.Moment.WhereLeft,
-            since: logic.subtract(lookup_spent(exit_state, cost_item.counter), right: cost_item.entry.copy()),
+            since: find_exact_since(cost_item.counter, start: cost_item.entry, at: lookup_spent(exit_state, cost_item.counter)),
           )?
         }
       }
@@ -454,10 +525,11 @@ fn check_loop_iterations(
         for symbolic_state in symbolic_states {
           mut facts.push(symbolic_state.condition.copy())
         }
-        let head_spent = lookup_spent(head, cost_item.counter)
+        let head_cost = lookup_spent(head, cost_item.counter)
+        let head_spent = head_cost.charged.exact().copy()
         var iteration_costs: List[logic.Term] = []
-        for _ in symbolic_states {
-          mut iteration_costs.push(todo)
+        for symbolic_state in symbolic_states {
+          mut iteration_costs.push(find_exact_since(cost_item.counter, start: head_cost, at: lookup_spent(symbolic_state, cost_item.counter)))
         }
         let spends_potential = iteration_costs.any(fn(iteration_cost) { mentions_potential(iteration_cost) })
         var most = cost_zero()
@@ -481,7 +553,7 @@ fn check_loop_iterations(
             var one_iteration_bound: Option[OneIterationBound] = None
             if constant_count is Some(constant) {
               if cost_item.counter.counting == CostCounting.Units && !spends_potential {
-                let bound_term = logic.add(cost_item.entry.copy(), right: logic.at_least_zero(per.copy()))
+                let bound_term = logic.add(cost_item.entry.charged.exact().copy(), right: logic.at_least_zero(per.copy()))
                 assume_fact(
                   mut query,
                   symbolic_state: head,
@@ -544,7 +616,111 @@ fn check_loop_iterations(
       }
     }
   }
+  for cost_index in 0..loop_costs.costs.length() {
+    if cost_index >= loop_costs.costs.length() {
+      break
+    }
+    let cost_item = loop_costs.costs[cost_index].copy()
+    let head_cost = lookup_spent(head, cost_item.counter)
+    var iterations_folded: List[cost_bounds.CostExpression] = []
+    for symbolic_state in symbolic_states {
+      mut iterations_folded.push(fold_potential(cost_item.counter, lookup_spent(symbolic_state, cost_item.counter).since(head_cost)))
+    }
+    var most = cost_bounds.CostExpression.zero()
+    for iteration in iterations_folded {
+      most = most.most(iteration)
+    }
+    if most.coefficient_count() > 1 {
+      var facts = base_facts.copy()
+      for symbolic_state in symbolic_states {
+        mut facts.push(symbolic_state.condition.copy())
+      }
+      let coefficients = most.coefficients()
+      var bounds: List[logic.Term] = [cost_zero()]
+      var unbounded: Option[logic.Term] = None
+      for position in 1..coefficients.length() {
+        match
+          find_cost_bound(
+            varies: fn(term: logic.Term) {
+              query_mentions_fresh_since(query, loop_costs.mark, term)
+            },
+            facts: facts,
+            cost_item: coefficients[position],
+          )
+        {
+          Some(bound) => mut bounds.push(own bound)
+          None => {
+            mut bounds.push(cost_zero())
+            unbounded = Some(coefficients[position].copy())
+          }
+        }
+      }
+      match unbounded {
+        Some(coefficient) => {
+          let explanation = explain_unbounded_iteration(
+            query,
+            context,
+            environment,
+            head,
+            cost_item.counter,
+            loop_costs.changed,
+            list_unbounded_parts(
+              varies: fn(term: logic.Term) {
+                query_mentions_fresh_since(query, loop_costs.mark, term)
+              },
+              facts: facts,
+              cost_item: coefficient,
+            ),
+          )
+          oblige(
+            mut query,
+            context,
+            environment,
+            symbolic_state: head,
+            location: location,
+            obligation: catalog.Obligation.UnboundedIterationCost(unbounded: own explanation),
+            goal: logic.Term.Boolean(value: false),
+            holds_when: Some(cost_item.holds_when),
+          )
+        }
+        None =>
+          if bounds.length() == most.coefficient_count() {
+            for index in 0..symbolic_states.length() {
+              if index >= iterations_folded.length() {
+                break
+              }
+              let aligned = iterations_folded[index].aligned_coefficients(most)
+              for position in 1..aligned.length() {
+                if position < bounds.length() {
+                  oblige(
+                    mut query,
+                    context,
+                    environment,
+                    symbolic_states[index],
+                    location,
+                    obligation: catalog.Obligation.IterationAboveInferredBound,
+                    goal: logic.less_equal(aligned[position].copy(), right: bounds[position].copy()),
+                    holds_when: Some(cost_item.holds_when),
+                  )
+                }
+              }
+            }
+            loop_costs.costs[cost_index].per_iteration = Some(most.with_coefficients(bounds))
+          }
+      }
+    }
+  }
   Ok(Unit)
+}
+
+fn find_iteration_multiplier(iterations: Option[logic.Term], most_list: List[logic.Term]) -> Option[logic.Term] {
+  if !most_list.is_empty() {
+    return Some(logic.add(logic.at_least_zero(most_list[0].copy()), right: logic.int(1)))
+  }
+  match iterations {
+    Some(count) => Some(logic.add(logic.at_least_zero(count.copy()), right: logic.int(1)))
+    None => None
+  }
 }
 
 fn leave_loop_costs(
@@ -565,16 +741,24 @@ fn leave_loop_costs(
   }
   var updated_spent: List[SpentEntry] = []
   for cost_item in loop_costs.costs {
-    let spent_at_exit = lookup_spent(exit_state, cost_item.counter)
-    let next_amount = match cost_item.rule {
+    let exit_cost = lookup_spent(exit_state, cost_item.counter)
+    let entry_exact = cost_item.entry.charged.exact().copy()
+    let spent_at_exit = logic.add(entry_exact.copy(), right: find_exact_since(cost_item.counter, start: cost_item.entry, at: exit_cost))
+    let partial = find_exact_since(cost_item.counter, start: lookup_spent(clause_at, cost_item.counter), at: exit_cost)
+    var loop_charge = match cost_item.rule {
       ClauseBound(written) => {
         let amount = read_cost_clause_amount(mut query, context, environment, at: without_obligations(clause_at.copy()), cost_item: written)?
-        let counted = match cost_item.counter.counting {
-          Units => todo
-          AtMost => declare_bounded_amount(mut query, exit_state, bound: amount)
-          Exactly => own amount
+        match cost_item.counter.counting {
+          Units => match charge_loop_clause(query, environment, cost_item.counter, written, amount) {
+            Some(charge) => charge.plus(cost_bounds.CostExpression.of_exact(partial))
+            None => cost_bounds.CostExpression.of_exact(declare_unknown_amount(mut query, exit_state, cost_item.counter))
+          }
+          AtMost =>
+            cost_bounds.CostExpression.of_exact(
+              logic.add(declare_bounded_amount(mut query, exit_state, bound: amount), right: own partial),
+            )
+          Exactly => cost_bounds.CostExpression.of_exact(logic.add(own amount, right: own partial))
         }
-        logic.add(logic.add(cost_item.entry.copy(), right: own counted), right: todo)
       }
       PerIteration(per, one_iteration_bound) => {
         if cost_item.counter.counting != CostCounting.Exactly {
@@ -588,7 +772,7 @@ fn leave_loop_costs(
                   [
                     logic.less_equal(
                       spent_at_exit.copy(),
-                      right: logic.add(cost_item.entry.copy(), right: logic.multiply(iterations_term.copy(), right: per.copy())),
+                      right: logic.add(entry_exact.copy(), right: logic.multiply(iterations_term.copy(), right: per.copy())),
                     ),
                     logic.less_equal(logic.int(0), right: iterations_term.copy()),
                     logic.less_equal(iterations_term.copy(), right: most.copy()),
@@ -597,19 +781,40 @@ fn leave_loop_costs(
                 ),
                 conclusion: logic.less_equal(
                   spent_at_exit.copy(),
-                  right: logic.add(cost_item.entry.copy(), right: logic.multiply(most.copy(), right: per.copy())),
+                  right: logic.add(entry_exact.copy(), right: logic.multiply(most.copy(), right: per.copy())),
                 ),
               ),
             )
           }
         }
-        match one_iteration_bound {
-          Some(iteration_bound) => logic.add(iteration_bound.bound.copy(), right: todo)
-          None => own spent_at_exit
+        let next_amount = match one_iteration_bound {
+          Some(iteration_bound) => logic.add(iteration_bound.bound.copy(), right: own partial)
+          None => spent_at_exit.copy()
+        }
+        cost_bounds.CostExpression.of_exact(logic.subtract(own next_amount, right: entry_exact.copy()))
+      }
+    }
+    if cost_item.per_iteration is Some(per_iteration) {
+      var monomial_coefficients = per_iteration.coefficients()
+      if !monomial_coefficients.is_empty() {
+        monomial_coefficients[0] = cost_zero()
+      }
+      if monomial_coefficients.length() == per_iteration.coefficient_count() {
+        match find_iteration_multiplier(iterations, most_list) {
+          Some(multiplier) => {
+            loop_charge = loop_charge.plus(per_iteration.with_coefficients(monomial_coefficients).times(multiplier))
+          }
+          None => {
+            loop_charge = loop_charge.plus(
+              cost_bounds.CostExpression.of_exact(declare_unknown_amount(mut query, exit_state, cost_item.counter)),
+            )
+          }
         }
       }
     }
-    mut updated_spent.push(SpentEntry(counter: cost_item.counter.copy(), amount: own next_amount))
+    var path_cost = cost_item.entry.copy()
+    mut path_cost.charge_call(loop_charge, exit_cost.spendable_parameters)
+    mut updated_spent.push(SpentEntry(counter: cost_item.counter.copy(), path_cost: own path_cost))
   }
   Ok(set_costs(exit_state.copy(), own updated_spent))
 }

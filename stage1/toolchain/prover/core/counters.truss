@@ -1,5 +1,6 @@
 use mir.mir
 use prover.catalog
+use prover.cost_bounds
 use prover.logic
 use support.language
 use type_checker.core
@@ -29,16 +30,17 @@ fn note_unbounded_method_cost(query: mut Query, method_cost: logic.MethodCost) {
   mut query.unbounded_method_costs.push(method_cost.copy())
 }
 
-fn list_unbounded_method_costs(query: Query, amount: logic.Term) -> List[catalog.UnstatedCost] {
-  let symbols = logic.list_free_constants(amount)
+fn list_unbounded_method_costs(query: Query, terms: List[logic.Term]) -> List[catalog.UnstatedCost] {
   var result: List[catalog.UnstatedCost] = []
-  for symbol in symbols {
-    if symbol is MethodCost(method_cost) && query.unbounded_method_costs.contains(method_cost) {
-      let is_listed = result.any(fn(listed) {
-        listed.method == method_cost.method && listed.self_type == method_cost.self_type
-      })
-      if !is_listed {
-        mut result.push(catalog.UnstatedCost(method: method_cost.method, self_type: method_cost.self_type.copy()))
+  for amount in terms {
+    for symbol in logic.list_free_constants(amount) {
+      if symbol is MethodCost(method_cost) && query.unbounded_method_costs.contains(method_cost) {
+        let is_listed = result.any(fn(listed) {
+          listed.method == method_cost.method && listed.self_type == method_cost.self_type
+        })
+        if !is_listed {
+          mut result.push(catalog.UnstatedCost(method: method_cost.method, self_type: method_cost.self_type.copy()))
+        }
       }
     }
   }
@@ -67,7 +69,7 @@ fn read_lambda_cost(
   query: mut Query,
   lambda: logic.Term,
   metric: language.Metric,
-) -> Option[logic.Term] {
+) -> Option[cost_bounds.CostExpression] {
   var updated_record = match query.lambdas.get(lambda) {
     Some(record) => record.copy()
     None => return None
@@ -89,10 +91,10 @@ fn read_lambda_cost(
   None
 }
 
-fn lookup_spent(symbolic_state: SymbolicState, counter: CostCounter) -> logic.Term
+fn lookup_spent(symbolic_state: SymbolicState, counter: CostCounter) -> cost_bounds.PathCost
   uses Panic
 {
-  match find_spent_amount(symbolic_state.spent, counter) {
+  match find_spent_cost(symbolic_state.spent, counter) {
     Some(spent) => spent
     None => Panic.crash("Prover: a symbolic state is asked for the amount of a counter that it does not count")
   }
@@ -206,7 +208,7 @@ fn count_state_costs(symbolic_state: SymbolicState, sources: List[CounterSource]
     if !has_unconditional {
       mut conditional.push(counter.copy())
     }
-    mut spent.push(SpentEntry(own counter, amount: cost_zero()))
+    mut spent.push(SpentEntry(own counter, path_cost: cost_bounds.PathCost.zero()))
   }
   set_costs(symbolic_state.copy(), own spent, Some(own conditional))
 }
@@ -219,12 +221,9 @@ fn spend_state(
 {
   var updated: List[SpentEntry] = []
   for entry in symbolic_state.spent {
-    mut updated.push(
-      SpentEntry(
-        counter: entry.counter.copy(),
-        amount: logic.add(entry.amount.copy(), right: amount_of(entry.counter)),
-      ),
-    )
+    var path_cost = entry.path_cost.copy()
+    mut path_cost.charge_steps(amount_of(entry.counter))
+    mut updated.push(SpentEntry(counter: entry.counter.copy(), path_cost: own path_cost))
   }
   set_costs(symbolic_state.copy(), spent: own updated)
 }
@@ -244,16 +243,35 @@ fn declare_unknown_amount(query: mut Query, symbolic_state: SymbolicState, count
 fn spend_charges(
   query: mut Query,
   symbolic_state: SymbolicState,
-  note_amount: (fn(mut Query, CostCounter, logic.Term) uses generic Granted),
-  charge_of: (fn(mut Query, CostCounter) -> Result[logic.Term, UnsupportedError] uses generic Granted),
+  note_amount: (fn(mut Query, CostCounter, Charge) uses generic Granted),
+  charge_of: (fn(mut Query, CostCounter) -> Result[Charge, UnsupportedError] uses generic Granted),
 ) -> Result[SymbolicState, UnsupportedError]
   uses generic Granted
 {
   var updated: List[SpentEntry] = []
   for entry in symbolic_state.spent {
-    let amount = charge_of(mut query, entry.counter)?
-    note_amount(mut query, entry.counter, amount)
-    mut updated.push(SpentEntry(counter: entry.counter.copy(), amount: logic.add(entry.amount.copy(), right: own amount)))
+    let charge = charge_of(mut query, entry.counter)?
+    note_amount(mut query, entry.counter, charge)
+    var path_cost = entry.path_cost.copy()
+    mut path_cost.charge_call(charge.amount, charge.spendable_parameters)
+    mut updated.push(SpentEntry(counter: entry.counter.copy(), path_cost: own path_cost))
+  }
+  Ok(set_costs(symbolic_state.copy(), spent: own updated))
+}
+
+fn spend_amounts(
+  query: mut Query,
+  symbolic_state: SymbolicState,
+  amount_of: (fn(mut Query, CostCounter) -> Result[logic.Term, UnsupportedError] uses generic Granted),
+) -> Result[SymbolicState, UnsupportedError]
+  uses generic Granted
+{
+  var updated: List[SpentEntry] = []
+  for entry in symbolic_state.spent {
+    let amount = amount_of(mut query, entry.counter)?
+    var path_cost = entry.path_cost.copy()
+    mut path_cost.charge_steps(amount)
+    mut updated.push(SpentEntry(counter: entry.counter.copy(), path_cost: own path_cost))
   }
   Ok(set_costs(symbolic_state.copy(), spent: own updated))
 }
@@ -269,37 +287,40 @@ fn spend_quantifier(
 ) -> SymbolicState
   uses Panic, RunForever
 {
-  spend_state(
-    symbolic_state,
-    amount_of: fn(counter: CostCounter) modifies query {
-      let spent = match find_spent_amount(before.spent, counter) {
-        Some(_) => match find_spent_amount(after.spent, counter) {
-          Some(_) => todo
-          None => cost_zero()
-        }
-        None => cost_zero()
+  var updated: List[SpentEntry] = []
+  for entry in symbolic_state.spent {
+    var path_cost = entry.path_cost.copy()
+    let iteration = match find_spent_cost(before.spent, entry.counter) {
+      Some(at_start) => match find_spent_cost(after.spent, entry.counter) {
+        Some(at_end) => at_end.since(at_start)
+        None => cost_bounds.PathCost.zero()
       }
-      if query_mentions_fresh_since(query, mark, term: spent)
-        || logic.mentions([bound.copy()], term: spent)
-      {
-        declare_unknown_amount(mut query, symbolic_state, counter)
-      } else {
-        match counter.counting {
-          Units =>
-            logic.add(
-              logic.multiply(logic.at_least_zero(count.copy()), right: logic.add(own spent, right: logic.int(1))),
-              right: logic.int(1),
-            )
-          AtMost | Exactly =>
-            if spent == cost_zero() {
-              cost_zero()
-            } else {
-              declare_unknown_amount(mut query, symbolic_state, counter)
-            }
-        }
+      None => cost_bounds.PathCost.zero()
+    }
+    var varies = false
+    for term in list_cost_terms(iteration) {
+      if query_mentions_fresh_since(query, mark, term) || logic.mentions([bound.copy()], term: term) {
+        varies = true
       }
-    },
-  )
+    }
+    if varies {
+      mut path_cost.charge_steps(declare_unknown_amount(mut query, symbolic_state, entry.counter))
+    } else {
+      match entry.counter.counting {
+        Units => {
+          let repetitions = logic.at_least_zero(count.copy())
+          mut path_cost.append(iteration.repeated(repetitions))
+          mut path_cost.charge_steps(logic.add(repetitions.copy(), right: logic.int(1)))
+        }
+        AtMost | Exactly =>
+          if !is_cost_zero(iteration) {
+            mut path_cost.charge_steps(declare_unknown_amount(mut query, symbolic_state, entry.counter))
+          }
+      }
+    }
+    mut updated.push(SpentEntry(counter: entry.counter.copy(), path_cost: own path_cost))
+  }
+  set_costs(symbolic_state.copy(), spent: own updated)
 }
 
 fn enter_body_counters(
@@ -413,6 +434,18 @@ fn enter_lambda_counters(
   Ok(EnteredLambdaCounters(counters: own counters, symbolic_state: count_state_costs(inside, sources)))
 }
 
+fn make_lambda_bound(query: Query, counter: CostCounter, bound: types.CostBound) -> cost_bounds.Bound {
+  let amount = match bound {
+    OrderOf => logic.int(1)
+    NoMoreThan(limit) | ExactlyCost(limit) => logic.Term.Integer(value: limit.copy())
+  }
+  make_counter_bound(query, counter, amount, condition: [])
+}
+
+fn count_with_potential_increase(path_cost: cost_bounds.PathCost) -> cost_bounds.CostExpression {
+  path_cost.charged.plus(path_cost.step_potential_change.positive_part())
+}
+
 fn check_lambda_exits(
   query: mut Query,
   context: ProverContext,
@@ -428,24 +461,22 @@ fn check_lambda_exits(
   for exit_state in exits {
     for entry in counters.promised {
       let spent = lookup_spent(exit_state, entry.counter)
-      let goal = match entry.bound {
-        OrderOf => logic.less_equal(own spent, right: todo)
-        NoMoreThan(limit) => logic.less_equal(own spent, right: logic.Term.Integer(value: limit.copy()))
-        ExactlyCost(limit) => logic.equal(own spent, right: logic.Term.Integer(value: limit.copy()))
-      }
+      let plan = plan_counter_bound(make_lambda_bound(query, entry.counter, entry.bound))
       let counting = match entry.counter.counting {
         Units | AtMost => catalog.Counting.UpperBound
         Exactly => catalog.Counting.Exact
       }
-      oblige(
-        mut query,
-        context,
-        environment,
-        exit_state,
-        location,
-        catalog.Obligation.LambdaCost(counting: counting, type_value: lambda_type.copy()),
-        goal,
-      )
+      for goal in list_domination_formulas(plan, spent, []) {
+        oblige(
+          mut query,
+          context,
+          environment,
+          exit_state,
+          location,
+          catalog.Obligation.LambdaCost(counting: counting, type_value: lambda_type.copy()),
+          goal,
+        )
+      }
     }
   }
   var facts = query_list_facts_since(query, mark)
@@ -454,53 +485,64 @@ fn check_lambda_exits(
   }
   var inferred: List[MetricLambdaBound] = []
   for entry in counters.operand_counters {
-    var spent_list: List[logic.Term] = []
+    var totals: List[cost_bounds.CostExpression] = []
     for exit_state in exits {
-      mut spent_list.push(lookup_spent(exit_state, entry.counter))
+      mut totals.push(count_with_potential_increase(lookup_spent(exit_state, entry.counter)))
     }
-    var most = cost_zero()
-    if !spent_list.is_empty() {
-      most = spent_list[0].copy()
-      for spent in spent_list[1..] {
-        most = logic.larger(own most, right: spent.copy())
+    var most = cost_bounds.CostExpression.zero()
+    for total in totals {
+      most = most.most(total)
+    }
+    var bounds: List[logic.Term] = []
+    var is_bounded = true
+    for coefficient in most.coefficients() {
+      match
+        find_cost_bound(
+          varies: fn(term: logic.Term) {
+            query_mentions_fresh_since(query, mark, term)
+          },
+          facts: facts,
+          cost_item: coefficient,
+        )
+      {
+        Some(bound) => mut bounds.push(own bound)
+        None => {
+          is_bounded = false
+        }
       }
     }
-    if
-      find_cost_bound(
-        varies: fn(term: logic.Term) {
-          query_mentions_fresh_since(query, mark, term)
-        },
-        facts: facts,
-        cost_item: most,
-      ) is Some(bound)
-    {
+    if is_bounded && bounds.length() == most.coefficient_count() {
       var deferred_list: List[Obligation] = []
       for index in 0..exits.length() {
-        if index >= spent_list.length() {
+        if index >= totals.length() {
           break
         }
         let exit_state = exits[index]
-        let spent_term = spent_list[index]
-        if
-          make_deferred(
-            query,
-            context,
-            environment,
-            exit_state,
-            location,
-            catalog.Obligation.LambdaCallAboveBound(metric: entry.metric),
-            logic.less_equal(spent_term.copy(), right: bound.copy()),
-            Some(read_counter_condition(environment, exit_state, entry.counter)),
-          ) is Some(deferred)
-        {
-          mut deferred_list.push(own deferred)
+        let aligned = totals[index].aligned_coefficients(most)
+        for position in 0..aligned.length() {
+          if position < bounds.length() {
+            if
+              make_deferred(
+                query,
+                context,
+                environment,
+                exit_state,
+                location,
+                catalog.Obligation.LambdaCallAboveBound(metric: entry.metric),
+                logic.less_equal(aligned[position].copy(), right: bounds[position].copy()),
+                Some(read_counter_condition(environment, exit_state, entry.counter)),
+              ) is Some(deferred)
+            {
+              mut deferred_list.push(own deferred)
+            }
+          }
         }
       }
       mut inferred.push(
         MetricLambdaBound(
           metric: entry.metric,
           bound: LambdaBound(
-            bound: own bound,
+            bound: most.with_coefficients(bounds),
             obligations: own deferred_list,
             emitted: false,
           ),

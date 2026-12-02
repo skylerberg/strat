@@ -1,5 +1,6 @@
 use mir.mir
 use prover.catalog
+use prover.cost_bounds
 use prover.logic
 use standard.math
 use standard_library.intrinsic
@@ -21,7 +22,9 @@ type ProviderWithOuter(
   outer: List[List[mir.Provided]],
 )
 
-type MatchingCosts(symbolic_state: SymbolicState, cost_items: List[mir.Cost])
+type IndexedCost(clause: UInt64, cost_item: mir.Cost)
+
+type MatchingCosts(symbolic_state: SymbolicState, cost_items: List[IndexedCost])
 
 fn list_call_amounts(query: Query) -> List[CallAmount] {
   query.call_amounts.copy()
@@ -314,9 +317,10 @@ fn compute_callee_amount(
   method_cost_callee: Option[Callee] = None,
   capability_method: Option[CapabilityMethodInfo] = None,
   is_recursive: Bool = false,
+  callee_definition: Option[names.DefinitionId] = None,
   clauses_list: List[Clauses] = [],
   bind_state: Option[(fn(Clauses) -> SymbolicState uses Panic, RunForever)] = None,
-) -> Result[logic.Term, UnsupportedError]
+) -> Result[Charge, UnsupportedError]
   uses Panic, RunForever
 {
   if capability_method is Some(callee_method) {
@@ -344,9 +348,9 @@ fn compute_callee_amount(
             }
           },
         )?
-        return Ok(own amount)
+        return Ok(exact_charge(amount))
       }
-      CallsResource(Through(_)) => return Ok(cost_zero())
+      CallsResource(Through(_)) => return Ok(exact_charge(cost_zero()))
       MetricResource(_) => {}
     }
   }
@@ -359,38 +363,27 @@ fn compute_callee_amount(
     && !is_recursive_call
     && passes_lambda_assuming_recursive_costs(query, values)
   {
-    return Ok(declare_unknown_amount(mut query, symbolic_state: after, counter: counter))
+    return Ok(exact_charge(declare_unknown_amount(mut query, symbolic_state: after, counter: counter)))
   }
   var first_matching: Option[MatchingCosts] = None
+  var clause_offset: UInt64 = 0
   for clauses in clauses_list {
     if first_matching is None {
       let bound_state = match bind_state {
         Some(bind_fn) => bind_fn(clauses)
         None => after.copy()
       }
-      var amortized_costs: List[mir.Cost] = []
-      var plain_costs: List[mir.Cost] = []
-      for cost_item in clauses.costs {
-        if is_same_cost_resource(cost_item, bound_state.locals, counter) {
-          if cost_item.is_amortized {
-            mut amortized_costs.push(cost_item.copy())
-          } else {
-            mut plain_costs.push(cost_item.copy())
-          }
+      var matched: List[IndexedCost] = []
+      for index in 0..clauses.costs.length() {
+        if is_same_cost_resource(clauses.costs[index], bound_state.locals, counter) {
+          mut matched.push(IndexedCost(clause: clause_offset.saturating_add(index), cost_item: clauses.costs[index].copy()))
         }
       }
-      if !amortized_costs.is_empty() || !plain_costs.is_empty() {
-        var ordered: List[mir.Cost] = []
-        if counter.is_amortized {
-          mut ordered.append(own amortized_costs)
-          mut ordered.append(own plain_costs)
-        } else {
-          mut ordered.append(own plain_costs)
-          mut ordered.append(own amortized_costs)
-        }
-        first_matching = Some(MatchingCosts(symbolic_state: own bound_state, cost_items: own ordered))
+      if !matched.is_empty() {
+        first_matching = Some(MatchingCosts(symbolic_state: own bound_state, cost_items: own matched))
       }
     }
+    clause_offset = clause_offset.saturating_add(clauses.costs.length())
   }
   match counter.resource {
     CallsResource(CapabilityTarget(capability_definition) | CapabilityMethodTarget(capability_definition, ..)) => {
@@ -403,31 +396,20 @@ fn compute_callee_amount(
         counter: counter,
         direct: fn(inner_query: mut Query) {
           match first_matching {
-            Some(matched) =>
-              if !matched.cost_items.is_empty() {
-                compute_matching_cost_charge(
-                  mut inner_query,
-                  context,
-                  environment,
-                  after,
-                  counter,
-                  matching_state: matched.symbolic_state,
-                  cost_item: matched.cost_items[0],
-                  is_recursive_call: is_recursive_call,
-                )
-              } else {
-                Ok(declare_unknown_amount(mut inner_query, symbolic_state: after, counter: counter))
-              }
+            Some(matched) => {
+              let charge = charge_matching_costs(mut inner_query, context, environment, after, counter, callee_definition, matched, is_recursive_call)?
+              Ok(find_exact_amount(mut inner_query, after, counter, charge))
+            }
             None => Ok(declare_unknown_amount(mut inner_query, symbolic_state: after, counter: counter))
           }
         },
       )?
-      Ok(own amount)
+      Ok(exact_charge(amount))
     }
     CallsResource(Through(term)) => {
       let reaches = make_reach_formula(query, context, environment, symbolic_state: after, values: values, term: term)
       match reaches {
-        Boolean(value: false) => Ok(cost_zero())
+        Boolean(value: false) => Ok(exact_charge(cost_zero()))
         _ => {
           var receiving_count: UInt64 = 0
           var captured = false
@@ -442,84 +424,144 @@ fn compute_callee_amount(
           match first_matching {
             Some(matched) =>
               if !captured && matched.cost_items.length() >= receiving_count && receiving_count > 0 {
-                var total = cost_zero()
-                for cost_item in matched.cost_items {
-                  let charge = compute_matching_cost_charge(
-                    mut query,
-                    context,
-                    environment,
-                    after,
-                    counter,
-                    matching_state: matched.symbolic_state,
-                    cost_item: cost_item,
-                    is_recursive_call: is_recursive_call,
-                  )?
-                  total = logic.add(own total, right: own charge)
-                }
-                Ok(own total)
+                charge_matching_costs(mut query, context, environment, after, counter, callee_definition, matched, is_recursive_call)
               } else {
                 let unknown = declare_unknown_amount(mut query, symbolic_state: after, counter: counter)
-                Ok(make_conditional_amount(reaches, unknown))
+                Ok(exact_charge(make_conditional_amount(reaches, unknown)))
               }
             None => {
               let unknown = declare_unknown_amount(mut query, symbolic_state: after, counter: counter)
-              Ok(make_conditional_amount(reaches, unknown))
+              Ok(exact_charge(make_conditional_amount(reaches, unknown)))
             }
           }
         }
       }
     }
     MetricResource(metric) => match first_matching {
-      Some(matched) =>
-        if !matched.cost_items.is_empty() {
-          let first = matched.cost_items[0]
-          var least = compute_matching_cost_charge(
-            mut query,
-            context,
-            environment,
-            after,
-            counter,
-            matching_state: matched.symbolic_state,
-            cost_item: first,
-            is_recursive_call: is_recursive_call,
-          )?
-          for cost_item in matched.cost_items[1..] {
-            if cost_item.is_amortized == first.is_amortized {
-              let charge = compute_matching_cost_charge(
-                mut query,
-                context,
-                environment,
-                after,
-                counter,
-                matching_state: matched.symbolic_state,
-                cost_item: cost_item,
-                is_recursive_call: is_recursive_call,
-              )?
-              least = logic.smaller(own least, right: own charge)
-            }
-          }
-          Ok(own least)
-        } else {
-          compute_fallback_metric_charge(mut query, context, environment, after, counter, metric, method_cost_callee)
-        }
-      None => compute_fallback_metric_charge(mut query, context, environment, after, counter, metric, method_cost_callee)
+      Some(matched) => charge_matching_costs(mut query, context, environment, after, counter, callee_definition, matched, is_recursive_call)
+      None => Ok(exact_charge(compute_fallback_metric_charge(mut query, context, environment, after, counter, metric, method_cost_callee)?))
     }
   }
 }
 
-fn compute_matching_cost_charge(
+fn find_exact_amount(query: mut Query, symbolic_state: SymbolicState, counter: CostCounter, charge: Charge) -> logic.Term
+  uses Panic, RunForever
+{
+  if charge.amount.coefficient_count() == 1 && charge.spendable_parameters.is_empty() {
+    charge.amount.exact().copy()
+  } else {
+    declare_unknown_amount(mut query, symbolic_state, counter)
+  }
+}
+
+fn make_callee_shape(
+  query: mut Query,
+  symbolic_state: SymbolicState,
+  counter: CostCounter,
+  cost_item: mir.Cost,
+  amount: logic.Term,
+) -> cost_bounds.BoundShape
+  uses Panic, RunForever
+{
+  match cost_item.bound {
+    OrderOf(_) => cost_bounds.BoundShape.Asymptotic(growth: cost_bounds.CostExpression.of_exact(reduce_cost_constants(amount)))
+    AtMost(_) =>
+      cost_bounds.BoundShape.AtMost(
+        limit: cost_bounds.CostExpression.of_exact(compute_amount_within(mut query, symbolic_state, counter, bound: amount)),
+      )
+    Exactly(_) => cost_bounds.BoundShape.Exactly(limit: cost_bounds.CostExpression.of_exact(amount.copy()))
+  }
+}
+
+fn convert_clause_resource(query: Query, cost_item: mir.Cost, receiving: mut List[core.Local]) -> cost_bounds.Resource {
+  match cost_item.resource {
+    Metric(Time) => cost_bounds.Resource.Time
+    Metric(Allocations) => cost_bounds.Resource.Allocations
+    Metric(AllocatedBytes) => cost_bounds.Resource.AllocatedBytes
+    Calls(FunctionParameter(local)) => {
+      var position = receiving.length()
+      for index in 0..receiving.length() {
+        if receiving[index] == local {
+          position = index
+        }
+      }
+      if position == receiving.length() {
+        mut receiving.push(local.copy())
+      }
+      cost_bounds.Resource.Calls(target: cost_bounds.CallTarget.FunctionParameter(index: position))
+    }
+    Calls(Capability(capability_definition)) =>
+      cost_bounds.Resource.Calls(target: cost_bounds.CallTarget.Capability(definition: capability_definition))
+    Calls(CapabilityMethod(capability_definition, method_name)) =>
+      cost_bounds.Resource.Calls(
+        target: cost_bounds.CallTarget.CapabilityMethod(definition: capability_definition, name: method_name.copy()),
+      )
+  }
+}
+
+fn charge_matching_costs(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   after: SymbolicState,
   counter: CostCounter,
-  matching_state: SymbolicState,
-  cost_item: mir.Cost,
+  callee_definition: Option[names.DefinitionId],
+  matched: MatchingCosts,
   is_recursive_call: Bool,
-) -> Result[logic.Term, UnsupportedError]
+) -> Result[Charge, UnsupportedError]
   uses Panic, RunForever
 {
-  todo
+  let Some(callee) = callee_definition else {
+    return Ok(exact_charge(declare_unknown_amount(mut query, symbolic_state: after, counter: counter)))
+  }
+  var bounds: List[cost_bounds.CalleeBound] = []
+  var receiving: List[core.Local] = []
+  for indexed in matched.cost_items {
+    let amount = read_cost_clause_amount(
+      mut query,
+      context,
+      environment,
+      at: without_obligations(matched.symbolic_state.copy()),
+      cost_item: indexed.cost_item,
+    )?
+    mut bounds.push(
+      cost_bounds.CalleeBound(
+        reference: cost_bounds.BoundReference(owner: cost_bounds.BoundOwner.NamedFunction(definition: callee), clause: indexed.clause),
+        bound: cost_bounds.Bound(
+          resource: convert_clause_resource(query, indexed.cost_item, mut receiving),
+          kind: convert_kind(indexed.cost_item.is_amortized),
+          shape: make_callee_shape(mut query, after, counter, indexed.cost_item, amount),
+          condition: indexed.cost_item.holds_when.copy(),
+        ),
+      ),
+    )
+  }
+  let counted = convert_resource(query, counter.resource)
+  var receiving_targets: List[cost_bounds.CallTarget] = []
+  for index in 0..receiving.length() {
+    mut receiving_targets.push(cost_bounds.CallTarget.FunctionParameter(index: index))
+  }
+  let reaches = match counted {
+    Calls(target) => match counter.resource {
+      CallsResource(Through(_)) =>
+        [cost_bounds.TargetReach(counted: target.copy(), reach: cost_bounds.CallReach.Tracked(is_call_of_target: false, receiving_targets: own receiving_targets))]
+      _ =>
+        [cost_bounds.TargetReach(counted: target.copy(), reach: cost_bounds.CallReach.Tracked(is_call_of_target: false, receiving_targets: [target.copy()]))]
+    }
+    _ => []
+  }
+  let is_in_cycle = is_recursive_call && (forall callee_bound in bounds => callee_bound.bound.shape.is_exact())
+  let summary = cost_bounds.CallSummary(
+    bounds: own bounds,
+    is_in_cycle: is_in_cycle,
+    lent_or_transferred_parameters: [],
+    reaches: own reaches,
+  )
+  let call_charge = cost_bounds.charge_call(convert_kind(counter.is_amortized), counted, summary)
+  match call_charge.charge {
+    Some(charge) => Ok(Charge(amount: charge.copy(), spendable_parameters: call_charge.spendable_parameters.copy()))
+    None => Ok(exact_charge(declare_unknown_amount(mut query, symbolic_state: after, counter: counter)))
+  }
 }
 
 fn compute_fallback_metric_charge(
@@ -590,7 +632,66 @@ fn compute_intrinsic_amount(
   }
 }
 
+fn find_stated_callback_charge(costs: List[types.Cost], metric: language.Metric, callee_term: logic.Term) -> Option[cost_bounds.CostExpression] {
+  for bound in list_stated_cost_bounds(costs, metric, is_amortized: false) {
+    match bound {
+      OrderOf =>
+        return Some(
+          cost_bounds.domination_constant(
+            cost_bounds.BoundReference(owner: cost_bounds.BoundOwner.FunctionValue(value: callee_term.copy()), clause: 0),
+          ),
+        )
+      NoMoreThan(limit) | ExactlyCost(limit) =>
+        return Some(cost_bounds.CostExpression.of_exact(logic.Term.Integer(value: limit.copy())))
+    }
+  }
+  None
+}
+
 fn make_callback_cost(
+  query: mut Query,
+  context: ProverContext,
+  symbolic_state: SymbolicState,
+  metric: language.Metric,
+  value_type: types.Type,
+  term: logic.Term,
+) -> cost_bounds.CostExpression
+  uses Panic, RunForever
+{
+  if value_type is Function(function_type) {
+    if find_stated_callback_charge(function_type.costs, metric, callee_term: term) is Some(stated) {
+      return stated
+    }
+  }
+  let stated_by_signature = match term {
+    Symbol(FunctionValue(callee, ..)) => match read_callee_signature(mut query, context, callee) {
+      Some(signature) => find_stated_callback_charge(signature.costs, metric, callee_term: term)
+      None => None
+    }
+    _ => None
+  }
+  let known_cost = match stated_by_signature {
+    Some(stated) => Some(stated.copy())
+    None => read_lambda_cost(mut query, term, metric)
+  }
+  match known_cost {
+    Some(value) => value.copy()
+    None => {
+      let sort = sort_of(value_type)
+      let symbol = logic.Symbol.CallbackCost(metric: metric, sort: own sort)
+      let cost_item = logic.Term.Apply(symbol: own symbol, arguments: [term.copy()])
+      add_theorem(
+        mut query,
+        symbolic_state,
+        TheoremReason.Specifies(subject: cost_item.copy()),
+        logic.less_equal(least_cost_amount(CostResource.MetricResource(metric: metric)), right: cost_item.copy()),
+      )
+      cost_bounds.CostExpression.of_exact(cost_item)
+    }
+  }
+}
+
+fn make_callback_cost_term(
   query: mut Query,
   context: ProverContext,
   symbolic_state: SymbolicState,
@@ -600,36 +701,20 @@ fn make_callback_cost(
 ) -> logic.Term
   uses Panic, RunForever
 {
-  if value_type is Function(function_type) {
-    if find_stated_operand_cost(function_type.costs, metric) is Some(stated) {
-      return stated
-    }
+  let charge = make_callback_cost(mut query, context, symbolic_state, metric, value_type, term)
+  if charge.coefficient_count() == 1 {
+    return charge.exact().copy()
   }
-  let sort = sort_of(value_type)
-  let symbol = logic.Symbol.CallbackCost(metric: metric, sort: own sort)
-  let cost_item = logic.Term.Apply(symbol: own symbol, arguments: [term.copy()])
-  let least = least_cost_amount(CostResource.MetricResource(metric: metric))
-  let stated_by_sig = match term {
-    Symbol(FunctionValue(callee, ..)) => match read_callee_signature(mut query, context, callee) {
-      Some(signature) => find_stated_operand_cost(signature.costs, metric)
-      None => None
-    }
-    _ => None
-  }
-  let known_cost = match stated_by_sig {
-    Some(stated) => Some(stated.copy())
-    None => read_lambda_cost(mut query, term, metric)
-  }
-  match known_cost {
-    None =>
-      add_theorem(
-        mut query,
-        symbolic_state,
-        TheoremReason.Specifies(subject: cost_item.copy()),
-        logic.less_equal(own least, right: cost_item.copy()),
-      )
-    Some(value) => define_term(mut query, symbolic_state, defined: cost_item, value: logic.larger(own least, right: value.copy()))
-  }
+  let cost_item = logic.Term.Apply(
+    symbol: logic.Symbol.CallbackCost(metric: metric, sort: sort_of(value_type)),
+    arguments: [term.copy()],
+  )
+  add_theorem(
+    mut query,
+    symbolic_state,
+    TheoremReason.Specifies(subject: cost_item.copy()),
+    logic.less_equal(least_cost_amount(CostResource.MetricResource(metric: metric)), right: cost_item.copy()),
+  )
   cost_item
 }
 
@@ -643,27 +728,23 @@ fn compute_function_value_amount(
   callee_term: logic.Term,
   values: List[Passed],
   counter: CostCounter,
-) -> logic.Term
+) -> Charge
   uses Panic, RunForever
 {
   if counter.counting == CostCounting.Units && passes_lambda_assuming_recursive_costs(query, values) {
-    return declare_unknown_amount(mut query, symbolic_state, counter)
+    return exact_charge(declare_unknown_amount(mut query, symbolic_state, counter))
   }
   match counter.resource {
     MetricResource(metric) => {
       if counter.is_amortized && counter.counting == CostCounting.Units {
         let amortized_bounds = list_stated_cost_bounds(function_type.costs, metric, is_amortized: true)
         if !amortized_bounds.is_empty() && amortized_bounds[0] is OrderOf {
-          return logic.int(1)
-        }
-      }
-      let plain_bounds = list_stated_cost_bounds(function_type.costs, metric, is_amortized: false)
-      if !plain_bounds.is_empty() {
-        if plain_bounds[0] is OrderOf && counter.counting == CostCounting.Units {
-          return logic.int(1)
-        }
-        if plain_bounds[0] is ExactlyCost(limit) && counter.counting != CostCounting.Units {
-          return logic.Term.Integer(value: limit.copy())
+          return Charge(
+            amount: cost_bounds.domination_constant(
+              cost_bounds.BoundReference(owner: cost_bounds.BoundOwner.FunctionValue(value: callee_term.copy()), clause: 1),
+            ),
+            spendable_parameters: [],
+          )
         }
       }
       let callback_cost = make_callback_cost(
@@ -674,10 +755,14 @@ fn compute_function_value_amount(
         types.Type.Function(function_type: function_type.copy()),
         callee_term,
       )
+      if callback_cost.coefficient_count() != 1 {
+        return Charge(amount: own callback_cost, spendable_parameters: [])
+      }
+      let exact = callback_cost.exact().copy()
       match counter.counting {
-        Units | AtMost => compute_amount_within(mut query, symbolic_state, counter, bound: callback_cost)
+        Units | AtMost => exact_charge(compute_amount_within(mut query, symbolic_state, counter, bound: exact))
         Exactly => {
-          if callback_cost != cost_zero() {
+          if exact != cost_zero() {
             oblige(
               mut query,
               context,
@@ -688,37 +773,39 @@ fn compute_function_value_amount(
                 metric: metric,
                 call: catalog.Call(at: location.copy(), callee: None),
               ),
-              logic.equal(callback_cost.copy(), right: cost_zero()),
+              logic.equal(exact.copy(), right: cost_zero()),
               holds_when: Some(read_counter_condition(environment, symbolic_state, counter)),
             )
           }
-          own callback_cost
+          exact_charge(exact)
         }
       }
     }
     CallsResource(Through(term)) =>
       if lambda_captures_target(query, callee_term, target: term) {
-        declare_unknown_amount(mut query, symbolic_state, counter)
+        exact_charge(declare_unknown_amount(mut query, symbolic_state, counter))
       } else {
-        make_conditional_amount(
-          make_may_be_target(
-            query,
-            context,
-            environment,
-            symbolic_state,
-            callee_term,
-            types.Type.Function(function_type: function_type.copy()),
-            target: term,
+        exact_charge(
+          make_conditional_amount(
+            make_may_be_target(
+              query,
+              context,
+              environment,
+              symbolic_state,
+              callee_term,
+              types.Type.Function(function_type: function_type.copy()),
+              target: term,
+            ),
+            logic.int(1),
           ),
-          logic.int(1),
         )
       }
     CallsResource(CapabilityTarget(capability_definition) | CapabilityMethodTarget(capability_definition, ..)) =>
       match
         reach_capability_through(context, symbolic_state.provided, function_type.used_capabilities, capability_definition)
       {
-        NotReached => cost_zero()
-        ReachedThroughProviders | ReachedDirectly => declare_unknown_amount(mut query, symbolic_state, counter)
+        NotReached => exact_charge(cost_zero())
+        ReachedThroughProviders | ReachedDirectly => exact_charge(declare_unknown_amount(mut query, symbolic_state, counter))
       }
   }
 }
@@ -950,21 +1037,20 @@ fn find_body_cost(
       }
       let counted_start = set_costs(
         snapshot_entry(own start),
-        [SpentEntry(counter: counter.copy(), amount: cost_zero())],
+        [SpentEntry(counter: counter.copy(), path_cost: cost_bounds.PathCost.zero())],
         conditional_counters: Some([]),
       )
       match run_lambda_body(mut query, context, environment, symbolic_state: counted_start, lambdas: code.tree.lambdas, body: code.tree.body, value_type: result_type) {
         Ok(Some(finished)) => {
-          let body_cost = match find_spent_amount(finished.symbolic_state.spent, counter) {
-            Some(spent) =>
-              if metric == language.Metric.Time {
-                match compute_potential(mut query, context, environment, finished.symbolic_state, result_type, finished.term) {
-                  Ok(result_potential) => Some(logic.add(own spent, right: own result_potential))
-                  Err(_) => return Ok(None)
-                }
+          let body_cost = match find_spent_cost(finished.symbolic_state.spent, counter) {
+            Some(spent) => {
+              let total = spent.charged.plus(spent.step_potential_change.positive_part())
+              if total.coefficient_count() == 1 && spent.spendable_parameters.is_empty() {
+                Some(total.exact().copy())
               } else {
-                Some(own spent)
+                None
               }
+            }
             None => None
           }
           match body_cost {
@@ -1250,11 +1336,10 @@ fn spend_copy(
     return Ok(symbolic_state.copy())
   }
   let copy_method = names.make_well_known_method_id(well_known.Method.CopyableCopy)
-  spend_charges(
+  spend_amounts(
     mut query,
     symbolic_state,
-    note_amount: fn(_: mut Query, _: CostCounter, _: logic.Term) {},
-    charge_of: fn(inner_query: mut Query, counter: CostCounter) {
+    amount_of: fn(inner_query: mut Query, counter: CostCounter) {
       match effective_literal {
         Some(copied_literal) => match counter.resource {
           MetricResource(Time) =>
@@ -1430,7 +1515,7 @@ fn spend_contract_call(
   spend_charges(
     mut query,
     symbolic_state: after,
-    note_amount: fn(inner_query: mut Query, counter: CostCounter, amount: logic.Term) {
+    note_amount: fn(inner_query: mut Query, counter: CostCounter, charge: Charge) {
       if counter.resource is MetricResource(metric) && is_home(environment, before) {
         var has_metric_cost = false
         for clauses in declared_clauses {
@@ -1446,7 +1531,7 @@ fn spend_contract_call(
             callee: definition.callee,
             states_cost: has_method_cost || has_metric_cost,
             counter: counter.copy(),
-            amount: amount.copy(),
+            charge: charge.amount.copy(),
           ),
         )
       }
@@ -1463,6 +1548,7 @@ fn spend_contract_call(
         method_cost_callee,
         definition.capability_method,
         is_recursive,
+        Some(definition.callee),
         declared_clauses,
         bind_state: Some(
           fn(clauses: Clauses) {
@@ -1494,7 +1580,7 @@ fn spend_call_without_a_contract(
   spend_charges(
     mut query,
     symbolic_state,
-    note_amount: fn(_: mut Query, _: CostCounter, _: logic.Term) {},
+    note_amount: fn(_: mut Query, _: CostCounter, _: Charge) {},
     charge_of: fn(inner_query: mut Query, counter: CostCounter) {
       compute_callee_amount(
         mut inner_query,
@@ -1525,7 +1611,7 @@ fn spend_indirect_call(
   spend_charges(
     mut query,
     symbolic_state: after,
-    note_amount: fn(_: mut Query, _: CostCounter, _: logic.Term) {},
+    note_amount: fn(_: mut Query, _: CostCounter, _: Charge) {},
     charge_of: fn(inner_query: mut Query, counter: CostCounter) {
       Ok(
         compute_function_value_amount(
@@ -1552,11 +1638,10 @@ fn spend_intrinsic(
 ) -> Result[SymbolicState, UnsupportedError]
   uses Panic, RunForever
 {
-  spend_charges(
+  spend_amounts(
     mut query,
     symbolic_state,
-    note_amount: fn(_: mut Query, _: CostCounter, _: logic.Term) {},
-    charge_of: fn(inner_query: mut Query, counter: CostCounter) {
+    amount_of: fn(inner_query: mut Query, counter: CostCounter) {
       Ok(compute_intrinsic_amount(mut inner_query, symbolic_state, operation, values, counter))
     },
   )
