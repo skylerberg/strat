@@ -1622,6 +1622,52 @@ fn elaborate_generics(
   generics
 }
 
+type ParameterMentionFinder(resolved: resolve.Resolved, mentions_parameter: Bool)
+
+impl walk.Visitor for ParameterMentionFinder {
+  fn visit_expression(mut self, expression: syntax.Expression) {
+    if expression.kind is SelfValue {
+      self.mentions_parameter = true
+    }
+  }
+
+  fn visit_name(mut self, name: syntax.Name) {
+    if self.resolved.names.get(name.id) is Some(Some(Local(_) | ResultValue | Old | Final)) {
+      self.mentions_parameter = true
+    }
+  }
+}
+
+fn mentions_parameter(resolved: resolve.Resolved, value: syntax.Expression) -> Bool {
+  var finder = ParameterMentionFinder(resolved: resolved.copy(), mentions_parameter: false)
+  walk.walk_expression(mut finder, value)
+  finder.mentions_parameter
+}
+
+fn list_metric_bounds(resolved: resolve.Resolved, clauses: List[syntax.Clause]) -> List[types.MetricBound] {
+  var metric_bounds: List[types.MetricBound] = []
+  for clause in clauses {
+    if !clause.condition.is_empty() {
+      continue
+    }
+    if clause.kind is Cost(cost_clause) && !cost_clause.is_expected {
+      if cost_clause.resource is Metric(metric) {
+        let bound_mentions_parameter = match cost_clause.bound {
+          BigO(value) | AtMost(value) | Exactly(value) => mentions_parameter(resolved, value)
+        }
+        mut metric_bounds.push(
+          types.MetricBound(
+            metric: convert_metric(metric),
+            is_asymptotic: cost_clause.bound is BigO(_),
+            mentions_parameter: bound_mentions_parameter,
+          ),
+        )
+      }
+    }
+  }
+  metric_bounds
+}
+
 fn list_constant_costs(clauses: List[syntax.Clause]) -> List[types.Cost] {
   var costs: List[types.Cost] = []
   for clause in clauses {
@@ -1761,7 +1807,7 @@ fn report_time_of_parameters_that_run_forever(
           }
           for operand in list_cost_operands(context.resolved, bound_value) {
             match operand.metric, operand.callee {
-              Time, FunctionParameter(name) => {
+              Time, Named(name) => {
                 for parameter in parameters {
                   if parameter.name == name.text {
                     match parameter.parameter_type {
@@ -1904,6 +1950,7 @@ fn elaborate_signature(
       output: own output,
       used_capabilities: own used_capabilities,
       costs: list_constant_costs(written.clauses),
+      metric_bounds: list_metric_bounds(context.resolved, written.clauses),
       modified_parts: list_modified_parts(modifies_entries),
       is_specification_only,
       capture_free_parameters: own capture_free_parameters,
@@ -2785,13 +2832,8 @@ fn elaborate_definition(
       for entry in derives_entries {
         mut derives_traits.push(entry.trait_definition.copy())
       }
-      var declares_potential = false
-      for clause in clauses {
-        if clause.kind is Potential(_) {
-          declares_potential = true
-          break
-        }
-      }
+      let declares_potential = clauses.any(fn(clause) { clause.kind is Potential(_) })
+      let publishes_potential_bound = clauses.any(fn(clause) { clause.kind is PotentialBound(_) })
       let is_opaque = program.read_declaration(definition_id).visibility == language.Visibility.PublicOpaque
       make_elaborated_interface(
         table,
@@ -2805,6 +2847,7 @@ fn elaborate_definition(
             is_tuple,
             derives_traits: own derives_traits,
             declares_potential,
+            publishes_potential_bound,
           ),
         ),
         derives_entries: own derives_entries,
@@ -2845,6 +2888,7 @@ fn elaborate_definition(
             output: types.Output.Returns(value: types.unit_type()),
             used_capabilities: own used_capabilities,
             costs: [],
+            metric_bounds: [],
             modified_parts: [],
             is_specification_only: false,
             capture_free_parameters: [],
@@ -2878,6 +2922,7 @@ fn elaborate_definition(
         output: own elaborated.signature.output,
         used_capabilities: own elaborated.signature.used_capabilities,
         costs: own elaborated.signature.costs,
+        metric_bounds: own elaborated.signature.metric_bounds,
         modified_parts: own elaborated.signature.modified_parts,
         is_specification_only: true,
         capture_free_parameters: own elaborated.signature.capture_free_parameters,
@@ -2984,8 +3029,8 @@ public fn build_interfaces(
 }
 
 type OperandCallee =
-  | FunctionParameter(name: syntax.Name)
-  | BoundMethod(type_expression: syntax.Expression, method_name: syntax.Name)
+  | Named(name: syntax.Name)
+  | Method(type_expression: syntax.Expression, method_name: syntax.Name)
   | NotACallee
 
 type WrittenCostOperand(
@@ -3012,9 +3057,9 @@ impl walk.Visitor for CostOperandCollector {
             {
               let operand_callee = if arguments.length() == 1 {
                 match arguments[0].value.kind {
-                  Name(last) => OperandCallee.FunctionParameter(name: last.copy())
+                  Name(last) => OperandCallee.Named(name: last.copy())
                   Member(base, name) =>
-                    OperandCallee.BoundMethod(
+                    OperandCallee.Method(
                       type_expression: base.copy(),
                       method_name: name.copy(),
                     )
@@ -3040,9 +3085,9 @@ impl walk.Visitor for CostOperandCollector {
   }
 }
 
-fn list_cost_operands(resolved: resolve.Resolved, bound: syntax.Expression) -> List[WrittenCostOperand] {
+fn list_cost_operands(resolved: resolve.Resolved, value: syntax.Expression) -> List[WrittenCostOperand] {
   var collector = CostOperandCollector(resolved: resolved.copy(), operands: [])
-  walk.walk_expression(mut collector, bound)
+  walk.walk_expression(mut collector, value)
   collector.operands
 }
 
@@ -3068,7 +3113,7 @@ fn list_derives_written(
           }
         }
       }
-      TypeInvariant(_) | Potential(_) => {}
+      TypeInvariant(_) | Potential(_) | PotentialBound(_) => {}
     }
   }
   entries
@@ -3128,10 +3173,10 @@ fn elaborate_body(
         mut written_types.insert(base.id, own bounded)
       }
     }
-    for bound in part.cost_bounds {
-      enter_enclosing_clauses(mut context, written_conditions, clauses, order, node_id: bound.id)
-      let operands = elaborate_cost_operands(table, program, mut context, bound)
-      mut cost_operands.insert(bound.id, own operands)
+    for value in part.cost_clause_values {
+      enter_enclosing_clauses(mut context, written_conditions, clauses, order, node_id: value.id)
+      let operands = elaborate_cost_operands(table, program, mut context, value)
+      mut cost_operands.insert(value.id, own operands)
     }
   }
   Some(
@@ -3166,23 +3211,38 @@ fn enter_enclosing_clauses(
   }
 }
 
+fn show_written_path(written: syntax.Expression) -> Option[String] {
+  match written.kind {
+    Name(name) => Some(name.text.copy())
+    SelfTypeValue => Some("Self".copy())
+    Member(base, name) => match show_written_path(base) {
+      Some(shown_base) => Some("${shown_base}.${name.text}")
+      None => None
+    }
+    _ => None
+  }
+}
+
 fn elaborate_cost_operands(
   table: interface.InterfaceTable,
   program: names.Program,
   context: mut Elaborator,
-  bound: syntax.Expression,
+  value: syntax.Expression,
 ) -> List[interface.ElaboratedCostOperand]
   uses Panic, RunForever
 {
   var operands: List[interface.ElaboratedCostOperand] = []
-  for written in list_cost_operands(context.resolved, bound) {
+  for written in list_cost_operands(context.resolved, value) {
     let callee = match written.callee {
-      FunctionParameter(name) => types.CostCallee.FunctionParameter(name: name.text.copy())
-      BoundMethod(type_expression, method_name) => match find_bounded_type(table, program, mut context, type_expression) {
-        Some(self_type) => types.CostCallee.BoundMethod(self_type: own self_type, method_name: method_name.text.copy())
-        None => types.CostCallee.UnknownCallee
+      Named(name) => name.text.copy()
+      Method(type_expression, method_name) => match find_bounded_type(table, program, mut context, type_expression) {
+        Some(self_type) => "${types.show(program, self_type)}.${method_name.text}"
+        None => match show_written_path(type_expression) {
+          Some(shown_base) => "${shown_base}.${method_name.text}"
+          None => "...".copy()
+        }
       }
-      NotACallee => types.CostCallee.UnknownCallee
+      NotACallee => "...".copy()
     }
     mut operands.push(
       interface.ElaboratedCostOperand(
