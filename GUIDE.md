@@ -1820,7 +1820,8 @@ A `cost` clause proves resource bounds from the body and callees' `cost`
 clauses (any function called from a cost-bounded function must also state a
 `cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`, and
-`time(callback)`.
+`time(f)` for a callback, a function, or a method whose bound mentions none of
+its parameters.
 
 | Clause | Guarantee |
 |---|---|
@@ -1873,6 +1874,75 @@ test "cost bounds" {
   assert count_cells([[1, 2], [], [3, 4, 5]]) == 5
 }
 ```
+
+### Amortized costs
+
+An amortized bound may spend credit that earlier calls saved. A type saves it
+in a `cost potential` clause: an expression over its fields that is never
+negative, read only by packages that can read the fields.
+
+| Bound | Covers |
+|---|---|
+| `cost time O(f)` | The steps taken, plus any increase in the potential of the values the function mutates, consumes, or returns |
+| `cost amortized time O(f)` | The steps taken, plus the net change in that potential |
+
+A call is charged its callee's bound. An `O(g)` bound hides a factor and an
+offset that no caller learns, so a potential in coins, such as
+`8 * inbox.length()`, cannot pay for the call: the prover rejects the bound
+with the note that a credit in coins cannot pay for calls charged by their
+`O` bounds. A credit written in the callee's constants can. `time(List.reverse)`
+is the sum of the factor and the offset of `List.reverse`'s `O` bound, so
+`n * time(List.reverse)` pays for reversing a list of at most `n` items. Each
+`push` below saves one such credit, and `pop` spends them when it reverses the
+inbox:
+
+```truss
+public opaque type Queue[Element](inbox: List[Element], outbox: List[Element])
+  cost potential inbox.length() * time(List.reverse)
+
+public fn Queue[Element].push(mut self, item: own Element)
+  cost amortized time O(1)
+{
+  mut self.inbox.push(own item)
+}
+
+public fn Queue[Element].pop(mut self) -> Option[Element]
+  cost amortized time O(1)
+{
+  if self.outbox.length() == 0 {
+    mut self.inbox.reverse()
+    self.outbox = own self.inbox
+    self.inbox = []
+  }
+  mut self.outbox.pop()
+}
+
+test "a queue returns its items in order" {
+  var queue: Queue[Int64] = Queue(inbox: [], outbox: [])
+  mut queue.push(1)
+  mut queue.push(2)
+  let first = mut queue.pop()
+  assert first == Some(1)
+}
+```
+
+- Coins pay for the function's own steps and for callees with `<=` or `==`
+  bounds. A `<=` or `==` bound cannot count a call charged by an `O` bound.
+- `time(f)` names `f`'s first `O` bound without `when` or `expected`. A
+  caller with an amortized bound is charged `f`'s amortized bound when `f`
+  states one, so give `f` an amortized bound only where its growth is smaller
+  than its plain bound's.
+- A plain bound that calls a callee with only an amortized bound, such as
+  `List.push`, also counts the potential that each parameter it lends to the
+  callee held on entry. A list the function creates counts nothing, so a
+  plain `O(n)` function may push `n` items onto a list of its own. The
+  potential of a `List[Element]` includes its elements', which nothing
+  bounds for a type parameter, so a function that pushes onto a caller's
+  list states an amortized bound.
+- A plain bound that builds a value holding potential pays for it: a
+  `Queue` built from a list of `n` items costs `O(n)`.
+- `cost potential <= expression` publishes an upper bound over the type's
+  public methods, for packages that cannot read its fields.
 
 ### Theorems, `proof` blocks, `by bit_vector`, and `by evaluation`
 

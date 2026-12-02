@@ -1444,7 +1444,8 @@ fn List[Element].push(mut self, item: own Element)
 
 - A `cost potential` is an expression over a type's fields. Its parts are
   coins, an integer amount, and credits in a callee's constants, written
-  `time(f)`: the domination constant of `f`'s `O(...)` bound, the credit
+  `time(f)`: the domination constant of `f`'s first `O(...)` bound on the
+  resource that has no `when` condition and is not `expected`, the credit
   that pays for one unit of its growth, as in
   `cost potential inbox.length() * time(List.push)`. Each part must be at
   least zero for every value that meets the type's invariants. A value's
@@ -1463,16 +1464,23 @@ fn List[Element].push(mut self, item: own Element)
   returned values is `O(f)`. A plain bound guarantees the same of actual
   cost plus any increase in that potential.
 - A function may state both a plain bound and an amortized bound on the same
-  resource; callers use whichever kind matches their own clause. A callee
-  may state several plain bounds on one resource; each holds, so a call
-  counts the least of them.
+  resource; callers use whichever kind matches their own clause. A caller
+  of a callee that states only the other kind counts that kind: an
+  amortized caller counts a plain bound unchanged, so an amortized bound
+  with the same growth as a plain bound adds nothing. A callee may state
+  several plain bounds on one resource; each holds, so a call counts the
+  least of them.
 - **A call counts its callee's bound**, evaluated with the call's arguments,
   and never the potential that the callee changes, which that bound holds.
-  A call charged by an `O(...)` bound is charged in the callee's domination
-  constants: coins never pay for it, and a credit written as `time(f)` pays
-  only for calls of `f`. Coins pay for the function's own steps and for
-  callees with `<=` or `==` bounds. A `<=` or `==` bound cannot count a call
-  charged by an `O(...)` bound.
+  A call charged by an `O(...)` bound is charged in the domination
+  constants of that clause, so coins never pay for it. A credit
+  `m * time(f)` pays for a call of `f` whose growth is at most `m`, if the
+  call is charged by the clause that `time(f)` names. When `f` states both
+  kinds of bound, a plain caller is charged the plain one and an amortized
+  caller the amortized one, so a credit `time(f)` pays only for the calls
+  of one kind of caller. Coins pay for the function's own steps and for
+  callees with `<=` or `==` bounds. A `<=` or `==` bound cannot count a
+  call charged by an `O(...)` bound.
 - A function changes potential only by its own steps: constructing a value,
   writing a field directly or through a `mut` call on it (which changes the
   `cost potential` of each value that holds the field), and intrinsic
@@ -1483,7 +1491,11 @@ fn List[Element].push(mut self, item: own Element)
   caller reads the type's fields, and otherwise its published bound. A
   parameter whose type has neither cannot be counted, so the plain bound is
   not proven. A value made in the function needs nothing more, so pushing
-  onto a freshly created empty list satisfies a plain bound.
+  onto a freshly created empty list satisfies a plain bound. The potential
+  of a `List[Element]` includes its elements' potential, which no bound
+  states for a type parameter, so a plain bound that pushes onto a
+  parameter of that type is not proven: such a function states an
+  amortized bound.
 - **A capability method's bound** means what any bound means, checked in the
   `impl` with the provider as `self`. A `provide` block charges nothing,
   since the provider's potential was paid when it was constructed. A plain

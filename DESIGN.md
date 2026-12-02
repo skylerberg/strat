@@ -820,16 +820,23 @@ and a value's potential includes the potential of its fields and elements.
 ownership ensures credit is never duplicated: `own` transfers it, `mut`
 lends it, and read-only access leaves it untouched. Views and `Plain` types
 therefore hold no potential (an implicit copy would duplicate credit), and a
-capability provider's potential is owned and accounted for inside its
-`impl`.
+capability provider holds its potential as any other value does.
 
-**Amortized callers account for amortized callees using only their declared
-bounds.** Because an amortized callee's bound already accounts for potential
-changes in the values it touches, callers never inspect the internal
-potential formulas of foreign types. An amortized caller pays only for
-potential it introduces itself (new values, field writes, and non-amortized
-callees). A non-amortized caller must pay for any potential an amortized
-callee spends, which is zero for a freshly created empty collection.
+**Callers count only their callees' declared bounds.** A plain bound holds
+any increase in the potential of the values its function mutates, consumes,
+or returns, and an amortized bound holds the net change, so callers never
+inspect the potential formulas of foreign types. A caller pays only for the
+potential that its own steps create: new values and field writes. A plain
+caller of a callee with only an amortized bound also counts the entry
+potential of each parameter that it lends or transfers to that callee, since
+the callee may spend it. A value that the caller created holds only
+potential that the caller paid for.
+
+**Credit is kept in the constants it pays.** `O(g)` hides a factor and an
+offset that no caller learns, so a potential in coins cannot pay for a call
+charged by an `O` bound: those constants may exceed any number of coins. A
+credit `time(f)` is in `f`'s constants and pays only for calls of `f`, as
+in Guéneau, Charguéraud, and Pottier's *A Fistful of Dollars* (ESOP 2018).
 
 **There are no expected-time bounds.** A hash map is `O(1)` only on average
 under random-hash assumptions that fail under adversarial input, and formal
@@ -843,7 +850,8 @@ verification of expected bounds remains an open research problem.
 | A bound can mention `result`. | Output-sensitive bounds cannot be stated otherwise. |
 | The `time` of a generic function counts the methods of its bounds. | `O(self.length())` would be false for `List[String].contains`, where `Equal.equal` is not `O(1)`. |
 | A type declaring a `cost potential` is not `Plain`. | An implicit copy would duplicate potential and let an amortized callee spend it twice. |
-| A capability method's bound counts the change in its provider's potential. | Callers cannot inspect providers, so potential changes are checked in the `impl`, allowing stateful providers to state bounds. |
+| A capability method's bound means what any bound means, and `provide` charges nothing. | The provider is a value whose potential was paid when it was constructed. A plain bound that held a call spending saved credit would not bound the call's actual cost. |
+| An exact bound, `<=` or `==`, cannot count a call charged by an `O` bound. | An exact bound states the cost with no hidden constant. |
 | `amortized` applies only to `O(...)` bounds on `time`, `allocations`, or `allocated_bytes`. | Potential is credit in time or memory; exact counts have no slack to borrow, and credit cannot pay for capability calls. |
 | Higher-order functions bound allocations with `allocations(visit)` and `allocated_bytes(visit)`. | Combinators such as `Option.map` allocate what their callback allocates; without these terms, zero-allocation code could not call them without constraining every callback's type. |
 
