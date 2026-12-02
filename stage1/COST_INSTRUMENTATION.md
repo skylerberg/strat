@@ -92,7 +92,7 @@ body uses.
 ### Counters
 
 Each cost clause of the function, and each loop `cost` clause, owns one
-vector of ghost locals of type `Integer`. The vector has one counter for
+vector of ghosts of type `Integer`, each starting at zero. The vector has one counter for
 the exact part and one for each monomial of domination constants that
 the pass charges to the clause. A clause has its own vector because
 charge selection and callee cost atoms depend on the clause: a `<=`
@@ -108,15 +108,15 @@ vector.
 
 | Construct | Ghost code |
 |---|---|
-| Body entry | Assign every counter zero, then add 1 to the exact time counter: `pay()`. This charges every call one step, recursive calls included (U13). |
+| Body entry | Every counter starts at zero, its initial value; add 1 to the exact time counter: `pay()`. This charges every call one step, recursive calls included (U13). |
 | Loop iteration | Add 1 to the exact time counter at the start of the loop's body: `pay()` |
 | Construction, intrinsic, copy | After the statement, add the construct's own cost to the exact counter, from the cost model's table, which moves from the prover to the pass |
 | Call of a callee outside the recursion cycle | See "Calls" below |
 | Call inside the recursion cycle | Before the call, add the cycle shape at the arguments to the `CycleFactor` counter; for an amortized shape, subtract `ΔΦ` as for any call |
 | Call of a function value | Its type's bound in the constants of the value, which is a parameter or a lambda of this body |
 | Return | Assert each clause's goals over its counters, each with its own generated check |
-| Join, early exit | Nothing: the prover's joins merge ghost locals |
-| Concurrent fork | Each branch adds to its own counters, and the pass adds them to the enclosing counters after the join. Two branches never assign one ghost local, which the ghost lint checks. |
+| Join, early exit | Nothing: the prover's joins merge ghosts |
+| Concurrent fork | Nothing: the prover composes the branches' ghost updates in order, so each branch's charges add to the same counters |
 | `provide` | Nothing is charged. Calls inside see the provided place as the provider. |
 
 ### Calls
@@ -136,7 +136,7 @@ arguments as they are then:
   clause never counts the limit as exact.
 - An `==` bound adds its limit.
 - An amortized bound also subtracts `ΔΦ` over the callee's boundary. The
-  pass measures the boundary's potentials into ghost locals before the
+  pass measures the boundary's potentials into ghosts before the
   call, and subtracts the difference after it.
 - When the clause names `time(g)` and the callee is `g`, the call adds 1
   to the atom counter of `g` instead, in that clause's vector only (R11),
@@ -160,7 +160,7 @@ caller's own bound is plain or amortized.
 At each return, a plain clause asserts its goals over its counters. An
 amortized clause first adds `ΔΦ` over the function's own boundary:
 `Φ(mut parameters now) + Φ(result) − Φ(parameters at entry)`. The pass
-measures the parameters' potential at entry into ghost locals.
+measures the parameters' potential at entry into ghosts, as their initial values.
 
 This needs no record of where potential went. A value moved into a local,
 aliased by a `match mut`, captured by a lambda, or passed `own` is
@@ -222,7 +222,7 @@ exits, so the loop's cost reaches the function's goals (U8, U15).
 
 A loop without a clause charges the enclosing vectors directly. The
 prover havocs their values at the head, so the pass records each
-counter's value before the loop in a ghost local, and adds an invariant:
+counter's value before the loop in a ghost, and adds an invariant:
 
 | Loop | Ghost invariant |
 |---|---|
@@ -272,7 +272,7 @@ unsupported (D4).
 | Reading cost clauses into bounds | `costs.truss`, `CostCounter`, `CostResource`, `CostCounting`, `Charge`, `SpentEntry` | The pass |
 | A call's charge, `calls` reach, function values | `compute_callee_amount`, `charge_matching_costs`, `reach_capability_through`, `compute_function_value_amount` | The pass |
 | Callee cost terms | `compute_callee_cost`, `find_order_clause`, `compute_method_cost`, `query.callee_cost_values`, `query.own_bound_atoms` | The pass |
-| Loops, joins, forks, lambdas, quantifiers of costs | `loop_costs.truss`, the cost parts of `kernel.truss` and `forks.truss`, `check_lambda_exits`, `spend_quantifier` | The prover's rules for ghost locals |
+| Loops, joins, forks, lambdas, quantifiers of costs | `loop_costs.truss`, the cost parts of `kernel.truss` and `forks.truss`, `check_lambda_exits`, `spend_quantifier` | The prover's rules for ghosts |
 | Bounding cost expressions | `find_cost_bound`, `rewrite_choices_as_most` | Removed |
 | Cost promises and their goals | `cost_promises.truss`, `list_domination_formulas` | The pass, as ghost assertions |
 | Expected costs | `check_expected_promise` | The pass |
@@ -298,7 +298,6 @@ The prover's soundness is used as it is, as Iris's is.
 | Level | Tests | Runs |
 |---|---|---|
 | The pass, one rule | A body in, and the ghost statements that the rule inserts out, such as "a call of an `O(n)` callee adds `max(n, 0)` to its `Factor` counter before the call" | stage0's suites; stage1's `truss test -C stage1/toolchain/cost_bounds`, with MIR built in the test |
-| The ghost lint | Every instrumented body in the tests passes `GHOST_STATE.md`'s lint | The same |
 | Programs | The bug hunt's tests: each states the behavior the design requires, and fails now | `prover_tests` in stage0, the probes in stage1 |
 
 Printing an instrumented body shows what cost checking asks the prover
