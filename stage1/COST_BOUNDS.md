@@ -72,6 +72,15 @@ fields: the type's own package, and every package for a type that is
 public and not opaque. Elsewhere the potential is hidden, as the
 abstract predicate hides it in Union-Find.
 
+A potential is never negative: a negative potential would let a
+function create credits from nothing (Fistful, §4.4). Its value
+depends on domination constants that no one learns, so the prover
+proves each coefficient nonnegative for every valid value of the type
+(`PotentialGoal.CoefficientIsNonnegative`), not only their sum. A
+published bound `cost potential <= e` must hold for every value of the
+constants too, so the prover proves each coefficient of `e` minus the
+potential nonnegative (`PotentialGoal.PublishedBoundCovers`).
+
 ### What a bound covers
 
 | Bound | Covers |
@@ -131,6 +140,9 @@ B + K^d * A = (A + B) + (K^d - 1) * A <= b + (K^d - 1) * b = K^d * b
 ```
 
 so the cost is `O(g)` with factor `K^d * 2^17` and offset `K^d * 2^16`.
+The argument counts potential as credits, so it needs each potential
+to be nonnegative for every value of the constants, which the
+potential goals prove.
 This is Fistful's composition of dominated functions, with one constant
 for every callee. For an exact bound, `A <= 0` makes every monomial's
 coefficient at most zero, so the real cost is at most `B`, whatever the
@@ -182,7 +194,7 @@ type at once.
 | Plain bound | Covers potential increases | Covers actual cost only |
 | Amortized caller of a plain callee | Counts the callee's bound | Counts the bound plus the net potential change |
 | Plain caller of an amortized-only callee | Counts the bound plus the entry potential of each lent or transferred parameter | Counts the bound plus the potential spent, offset by potential saved |
-| Crediting a potential decrease | Always, in the exact part | Unless a blocked holder |
+| Crediting a potential decrease | An amortized bound credits it in every coefficient; a plain bound never does | Unless a blocked holder |
 | A repeated `cost potential` clause | Rejected with `RepeatedClause` | The second clause is ignored |
 | A `for` loop over a cursor | `next` is called as any callee, and its contract is not read for costs | `next`'s cost clauses are read, and a loop whose `next` has none that it can read is rejected as `UnreadableCursor` |
 
@@ -197,12 +209,13 @@ names a domination constant or a monomial.
 | File | `internal` | Private |
 |---|---|---|
 | `cost_expression.truss` | `CostExpression` with `zero`, `of_exact`, `plus`, `minus`, `times`, `from_term`, `coefficient_count`, `coefficients`, `with_coefficients`; `CostTermValue` | `DominationConstant`, `Monomial`, and the rest of the algebra: `coefficient`, `exact`, `constant_monomials`, `is_exact`, `of_monomial`, `of_constant`, `times_monomial`, `sum`, `choose`, `positive_part`, `constant_units`, `least` |
-| `bounds.truss` | `Resource` (with `Calls`), `CallTarget`, `BoundKind`, `BoundShape`, `Bound`, `BoundOwner`, `BoundReference`, `is_exact`, `may_hold_potential`, `domination_constant` | `budget`, `charge_for`, the witnesses `2^17` and `2^16` |
-| `calls.truss` | `CallSite`, `CalleeBound`, `CallSummary`, `CallCharge` | Charge selection: `has_bound`, `charged_kind`, `is_candidate`, `candidate_charges`, `least_charge`, `charges_parameter_potential`, `charge_call` |
+| `bounds.truss` | `Resource` (with `Calls`), `CallTarget`, `BoundKind`, `BoundShape`, `Bound`, `BoundOwner`, `BoundReference`, `is_exact`, `may_hold_potential`, `domination_constant` | `budget`, `charge_for`, `CallTarget.covers`, the witnesses `2^17` and `2^16` |
+| `calls.truss` | `CallSite`, `CalleeBound`, `CallReach`, `TargetReach`, `CallSummary`, `CallCharge` | Charge selection: `counts`, `has_bound`, `charged_kind`, `is_candidate`, `candidate_charges`, `least_charge`, `find_reach`, `charge_receiving_targets`, `select_charge`, `charges_parameter_potential`, `charge_call` |
 | `ownership.truss` | `PotentialOwners` with `for_program` and `visibility`; `PotentialVisibility` | `owner`, `has_public_fields`, `has_published_bound`, `can_read_fields` |
 | `plan.truss` | `BoundPlan`, `plan_bound`, `charge_of` | None |
 | `path_cost.truss` | `PathCost` with `zero`, `charge_steps`, `charge_call`, `record_step_potential_change`, `join`, `since`, `repeated` | None |
 | `domination.truss` | `ParameterPotential`, `DominationGoal`, `BoundError`, `domination_for` | `Domination`, `Comparison`, `potential_term`, `spendable_entry_potentials`, `total_charge` |
+| `potential.truss` | `PotentialGoal`, `nonnegative_potential_goals`, `published_bound_goals` | None |
 
 The module uses the compiler's own types:
 
@@ -217,6 +230,22 @@ The module uses the compiler's own types:
 `CallSite` is the module's own identity, the call's index in the plan.
 It holds the origin only to quote the call, so the design does not
 depend on an origin naming exactly one call.
+
+A `calls` bound names its target in the terms of the function that
+states it: a parameter of that function, a capability, or a method of a
+capability. For each target that the caller counts, a call states its
+*reach*, a `CallReach`:
+
+| Reach | Meaning | Charge |
+|---|---|---|
+| `Tracked(is_call_of_target, receiving_targets)` | Whether the call is itself a call of the target, and which of the callee's own targets receive it, such as the callee's parameter that the caller's function argument is passed to | One for a call of the target, plus, for each receiving target, the least of the callee's bounds that cover it |
+| `Untracked` | The call may reach the target in a way that no bound states, such as through a lambda that captures it | None: the call is unbounded |
+
+A bound on a capability covers each method of the capability, and
+every other target covers only itself. A call with no receiving
+target and no call of the target is charged zero. Bounds of one
+receiving target are alternatives, so the least is charged; the bounds
+of different receiving targets add up.
 
 Coefficients are compared as terms, with `identical`. Monomials are
 compared by value, with `==`, which `BoundOwner` and `BoundReference`
@@ -263,7 +292,7 @@ The old accounting is removed. Each place where the module plugs in is a
 | `check_lambda_exits` | `core/counters.truss` | the goals of `domination_for` |
 | `spend_quantifier` | `core/counters.truss` | `PathCost.since` and `PathCost.repeated` |
 | `describe_fork_state` | `core/forks.truss` | `PathCost.since` |
-| `merge_paths` | `core/kernel.truss` | `PathCost.join` |
+| `merge_paths` | `core/kernel.truss` | `PathCost.join`, with each coefficient named by a fresh symbol, as the old join named the merged amount, so that terms do not grow with each join |
 | `forget_changes` | `core/kernel.truss` | `record_step_potential_change` for each dropped value |
 | `make_clause_bound` | `core/loop_costs.truss` | the plan's budget |
 | `check_loop_iterations` | `core/loop_costs.truss` | `domination_for` on `PathCost.since` of an iteration |
@@ -291,13 +320,19 @@ telescopes.
 | `find_body_cost` | Stops adding the result's potential to an inferred cost. Construction records it as a step potential change, so adding it again would count it twice. |
 | `find_cost_bound`, `list_unbounded_parts` | Bound each coefficient of a cost expression on its own, through `coefficients` and `with_coefficients`. |
 | `check_expected_promise` | Unchanged: it reads the function's own bound, not its charges. |
+| `translate_type` | Obliges `nonnegative_potential_goals` of the potential in place of `0 <= potential`, and `published_bound_goals` when the type publishes a bound. |
 
 ### Added
 
 - A pass that builds the `CallSummary` of each call before symbolic
   execution: its bounds, whether the callee is in the recursion cycle
-  (`list_recursion_group`), and the parameters lent or transferred to
-  it.
+  (`list_recursion_group`), the parameters lent or transferred to it,
+  and its reach for each target that a `calls` bound counts. The
+  summary lists only the callee bounds whose `when` condition holds in
+  the run being checked. A callee's growth is written over the callee's
+  parameters, so at the call, core substitutes the call's arguments in
+  each coefficient of the charge, through `coefficients` and
+  `with_coefficients`.
 - A rejection of a callee cost term that names a member of the
   recursion cycle being checked, the function itself included.
 - The description of each `DominationGoal` and `BoundError` in the
@@ -310,7 +345,7 @@ telescopes.
 | Change | Where |
 |---|---|
 | A callee cost term names any callee: a function parameter, a named function, a method of a type, or a trait method of a type or of a type parameter. `SpecificationCall.MethodCost`, `core.ExpressionKind.MethodCost`, and `mir.Specification.MethodCost` became `CalleeCost`. The MIR callee is a `core.Target`. | `infer`, `core`, `mir` |
-| `TypesCode.UndefinedCalleeCost` rejects a callee cost term in a cost bound whose callee's bound mentions a parameter, and one in a potential whose callee has no `O` bound on that resource. `Signature.metric_bounds` lists each function's unconditional bounds. | `infer/clauses.truss`, the elaborator |
+| `TypesCode.UndefinedCalleeCost` rejects a callee cost term in a cost bound whose callee's bound mentions a parameter, and one in a potential whose callee has no `O` bound on that resource. `ElaboratedDefinition.metric_bounds` lists each function's unconditional bounds; it is part of the definition's contract, not of its type, so it is not in `Signature`. | `infer/clauses.truss`, the elaborator |
 | `cost potential <= expression` is the type clause `TypeClauseKind.PotentialBound`. `ParserCode.PotentialBoundWithoutPotential` rejects it on a type with no potential. `TypesCode.FieldInPotentialBound` rejects a field read in it, and `PrivateInPublic` rejects a name that other packages cannot see. `TypeInterface.publishes_potential_bound` records it, and MIR lowers it beside the potential. | the parser, `infer/exported_parts.truss`, `interface`, `mir` |
 | A repeated `cost potential` clause, or a repeated published bound, is rejected with `RepeatedClause`. | the parser |
 
@@ -349,6 +384,19 @@ with `truss test -C stage1/toolchain/prover`:
   `ExactChargesEqual`.
 - `domination_for` reports `UnreadablePotential` for a spendable
   parameter with no entry potential.
+- A credit in a callee's constants cancels the charge for that callee,
+  and a credit in coins leaves the constant units unchanged.
+- An amortized bound counts a decrease in potential, and a plain bound
+  does not.
+- A plain caller is charged the callee's plain bound when the callee
+  also states an amortized one.
+- A callee's `calls` bound counts only the target it names; the bounds
+  of two receiving parameters add up; an unreached call is charged zero;
+  a bound on a capability covers its methods; an untracked call is
+  unbounded.
+- Every coefficient of a potential is obliged to be nonnegative, and a
+  published bound is obliged to cover each coefficient of the
+  potential.
 
 `probes/prover.tests.truss` holds the whole programs of the table in
 "What it accepts and rejects". They are type-checked and proven, but not
