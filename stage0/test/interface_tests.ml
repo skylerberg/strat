@@ -208,7 +208,18 @@ let () =
       expect_one_diagnostic "type Point(x: Int64)\n  derives Copyable\n" "types.derives_inferred");
   Harness.test "declaring Copyable on an internal opaque type is an error" (fun () ->
       expect_one_diagnostic "internal opaque type Token(code: Int64)\n  derives Copyable\n"
-        "types.derives_inferred")
+        "types.derives_inferred");
+  Harness.test "declaring Copyable on an internal opaque type does not say its fields are visible"
+    (fun () ->
+      let packages =
+        Support.setup
+          [ ("app.main", "internal opaque type Token(code: Int64)\n  derives Copyable\n") ]
+      in
+      List.iter
+        (fun (diagnostic : Diagnostic.t) ->
+          if String.includes ~affix:"which are visible" diagnostic.message then
+            Harness.fail "the message says the fields are visible: %s" diagnostic.message)
+        (check packages (Support.parse_file "app.main")))
 
 let () =
   Harness.test "an opaque type cannot declare Copyable when a field is not Copyable" (fun () ->

@@ -2941,7 +2941,33 @@ let () =
         ~says:"those packages cannot see `app.main.count`");
   Harness.test "a public cost bound does not name the time of a private function" (fun () ->
       expect_one_diagnostic Fixtures.Infer.public_cost_naming_time_of_a_private_function
-        "types.private_in_public" ~at:("time(step)", 1))
+        "types.private_in_public" ~at:("time(step)", 1));
+  Harness.test
+    "a cost bound does not name the time of a function whose bound mentions a value generic"
+    (fun () ->
+      expect_undefined_callee_cost
+        Fixtures.Infer.cost_naming_time_of_a_function_whose_bound_mentions_a_value_generic
+        ~at:"time(fill)" ~says:"`fill` states no `time` bound free of its parameters");
+  Harness.test "a public cost bound does not name the time of a trait method of a private type"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.public_cost_naming_time_of_a_private_types_trait_method
+        "types.private_in_public" ~at:("time(Hidden.tick)", 1));
+  Harness.test "a published potential bound does not read a field through a pattern" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.potential_bound_reading_a_field_through_a_pattern
+        "types.field_in_potential_bound" ~at:("(count)", 1));
+  Harness.test "a potential does not name the time of a trait method of a type parameter" (fun () ->
+      expect_undefined_callee_cost Fixtures.Infer.potential_naming_time_of_a_type_parameters_method
+        ~at:"time(Element.not_equal)");
+  Harness.test "the time of a derived method is not rejected with advice to give it a bound"
+    (fun () ->
+      let packages =
+        Support.setup [ ("app.main", Fixtures.Infer.cost_naming_time_of_a_derived_method) ]
+      in
+      List.iter
+        (fun (diagnostic : Diagnostic.t) ->
+          if String.includes ~affix:"Give `Point.equal`" diagnostic.message then
+            Harness.fail "the message advises a bound on a derived method: %s" diagnostic.message)
+        (check packages (Support.parse_file "app.main")))
 
 let () =
   Harness.test "the body of an impl's method whose signature is not its trait's is not checked"

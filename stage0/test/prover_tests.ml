@@ -5404,3 +5404,127 @@ let () =
         (list_diagnostics Fixtures.Prover.exact_bound_over_an_o_callee));
   Harness.test "a bound that names the time of a callee charges each call the callee's time"
     (fun () -> expect_proven Fixtures.Prover.bound_naming_the_time_of_its_callee)
+
+let list_messages text =
+  List.map (fun (diagnostic : Diagnostic.t) -> diagnostic.message) (list_diagnostics text)
+
+let expect_no_message_saying ~says text =
+  let messages = list_messages text in
+  if List.exists (String.includes ~affix:says) messages then
+    Harness.fail "a message says %S: %s" says (String.concat "; " messages)
+
+let expect_a_diagnostic_coded code text =
+  let codes = list_codes text in
+  if not (List.mem code codes) then
+    Harness.fail "no diagnostic is %s: %s" code (String.concat ", " codes)
+
+let expect_rejected text = if list_diagnostics text = [] then Harness.fail "the program is proven"
+
+let () =
+  Harness.test
+    "a plain bound that names the time of a callee does not cover the callee's plain growth"
+    (fun () ->
+      expect_a_diagnostic_coded "prover.cost"
+        Fixtures.Prover.bound_naming_the_time_of_a_callee_with_a_linear_plain_clause);
+  Harness.test
+    "a potential written in the constants of a caller of the function that raises it is rejected"
+    (fun () ->
+      expect_rejected Fixtures.Prover.potential_in_the_constants_of_a_caller_of_its_changer);
+  Harness.test
+    "a plain bound counts the potential that it moves from one parameter into one that an \
+     amortized callee spends" (fun () ->
+      expect_a_diagnostic_coded "prover.cost"
+        Fixtures.Prover.plain_bound_spending_potential_moved_from_another_parameter);
+  Harness.test
+    "a plain bound counts the entry potential of a parameter moved into a local that an amortized \
+     callee spends" (fun () ->
+      expect_a_diagnostic_coded "prover.cost"
+        Fixtures.Prover.plain_bound_spending_a_parameter_moved_into_a_local);
+  Harness.test
+    "a plain bound counts the potential that a lambda's amortized callee spends from its argument"
+    (fun () ->
+      expect_a_diagnostic_coded "prover.cost"
+        Fixtures.Prover.plain_bound_spending_through_a_lambda_parameter);
+  Harness.test
+    "a lambda that spends its parameter's potential through an amortized callee has no plain \
+     constant bound" (fun () ->
+      expect_rejected Fixtures.Prover.plain_lambda_type_spending_its_parameter);
+  Harness.test
+    "a lambda's inferred cost counts the potential that its amortized callee spends from a capture"
+    (fun () ->
+      expect_a_diagnostic_coded "prover.cost"
+        Fixtures.Prover.plain_bound_spending_a_capture_through_a_lambda);
+  Harness.test
+    "a plain bound counts the potential of a provided parameter that a callee using the capability \
+     spends" (fun () ->
+      expect_a_diagnostic_coded "prover.cost"
+        Fixtures.Prover.plain_provide_of_a_parameter_spent_by_a_capability_user);
+  Harness.test
+    "a plain bound cannot count an amortized-only callee that uses a capability, whose provider it \
+     cannot read" (fun () ->
+      expect_a_message_saying ~says:"this function cannot read that potential"
+        (list_diagnostics (sink ^ Fixtures.Prover.plain_caller_of_an_amortized_capability_user)));
+  Harness.test "a return from inside a loop counts the calls of the iterations before it" (fun () ->
+      expect_a_diagnostic_coded "prover.cost"
+        Fixtures.Prover.return_from_a_loop_after_iterations_of_linear_calls);
+  Harness.test "a published bound on a potential is obliged to cover the potential of its fields"
+    (fun () ->
+      expect_a_message_saying
+        ~says:"The published bound on the potential of `Wallet` may be below its potential"
+        (list_diagnostics Fixtures.Prover.published_bound_below_the_potential_of_a_field));
+  Harness.test
+    "a constant bound over a generic callee whose bound names its type parameter's time is not \
+     proven for a linear instantiation" (fun () ->
+      expect_rejected
+        Fixtures.Prover.constant_bound_over_a_generic_callee_naming_its_type_parameters_time)
+
+let () =
+  Harness.test "a potential in a callee's time constants is not charged to an allocation bound"
+    (fun () -> expect_proven Fixtures.Prover.potential_in_callee_constants_under_no_allocation);
+  Harness.test
+    "a plain bound counts the entry potential of a `List[Int64]` parameter it pushes onto"
+    (fun () -> expect_proven Fixtures.Prover.plain_push_onto_a_list_of_integers_within_its_length);
+  Harness.test
+    "an amortized reserve pays for the copy with the slack that setting the capacity spends"
+    (fun () -> expect_proven_in_standard Fixtures.Prover.reserve_paid_by_the_slack_it_spends);
+  Harness.test "a halving loop that calls a constant step is logarithmic" (fun () ->
+      expect_proven Fixtures.Prover.halvings_calling_a_constant_step);
+  Harness.test "a loop whose calls grow by its clause's sum is bounded by the sum" (fun () ->
+      expect_proven Fixtures.Prover.count_cells_through_a_linear_callee);
+  Harness.test
+    "a loop's calls are paid by the potential that a `mut` call in the loop releases, as the \
+     callee's `ensures` states" (fun () -> expect_proven Fixtures.Prover.inbox_drained_through_pop);
+  Harness.test "a call in a loop counts the least of its callee's bounds" (fun () ->
+      expect_proven Fixtures.Prover.least_of_two_bounds_in_a_loop);
+  Harness.test "a loop of map lookups counts each lookup's logarithmic bound" (fun () ->
+      expect_proven Fixtures.Prover.map_lookups_in_a_loop);
+  Harness.test "an amortized bound spends the potential of a value it consumes" (fun () ->
+      expect_proven Fixtures.Prover.consumed_tokens_spending_their_potential;
+      expect_proven Fixtures.Prover.tokens_rebuilt_from_a_consumed_value);
+  Harness.test "a loop that has a cost clause is not told to add one" (fun () ->
+      expect_no_message_saying ~says:"Give the loop a `cost` clause"
+        Fixtures.Prover.map_built_in_a_loop_with_a_cost_clause);
+  Harness.test "a bound too small for a function that holds no potential says nothing of credits"
+    (fun () ->
+      expect_no_message_saying ~says:"A credit in coins"
+        Fixtures.Prover.linear_loop_under_a_constant_bound);
+  Harness.test "an exact bound over a potential in callee constants does not blame a call"
+    (fun () ->
+      expect_no_message_saying ~says:"cannot count a call"
+        Fixtures.Prover.potential_in_callee_constants_under_no_allocation);
+  Harness.test "a loop's cost clause bounds the calls in the loop" (fun () ->
+      expect_a_message_saying ~says:"The loop's `cost time O(index)`"
+        (list_diagnostics Fixtures.Prover.loop_clause_below_its_calls));
+  Harness.test
+    "a caller counts the allocations of a function named in a bound at the function's exact bound"
+    (fun () ->
+      expect_proven
+        Fixtures.Prover
+        .caller_of_a_bound_naming_the_allocations_of_a_function_that_allocates_nothing);
+  Harness.test "a published potential bound calls a public method of its type" (fun () ->
+      expect_proven Fixtures.Prover.potential_bound_calling_a_method_of_its_type);
+  Harness.test "a bound that names the time of its own function is rejected, not unsupported"
+    (fun () ->
+      let codes = list_codes Fixtures.Prover.bound_naming_the_time_of_its_own_function in
+      if codes = [] || List.mem "prover.unsupported" codes then
+        Harness.fail "codes: %s" (String.concat ", " codes))
