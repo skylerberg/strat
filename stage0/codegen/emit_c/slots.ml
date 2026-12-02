@@ -156,16 +156,16 @@ let describe_statement env ~local_type (statement : Lowered.statement) =
         match result with
         | Discarded -> (None, stores)
         | Returned place | Written place -> (collect_destination place ~reads ~addresses, stores))
+    | Check_obligation { violation = _, left, right; reported; trace; _ } ->
+        collect_operands
+          (left :: right :: (Option.to_list reported @ Option.to_list trace))
+          ~reads ~addresses;
+        (None, ([], []))
     | Drop place | Free_block { place; _ } ->
         collect_place ~is_addressed:false place ~reads ~addresses;
         (None, ([], []))
     | Echo { text; length; _ } ->
         collect_operands [ text; length ] ~reads ~addresses;
-        (None, ([], []))
-    | Fail_obligation_when { test = _, left, right; message; length; reported; trace; _ } ->
-        collect_operands
-          (left :: right :: list_failure_operands ~message ~length ~reported ~trace)
-          ~reads ~addresses;
         (None, ([], []))
     | Fork { branches } ->
         collect_operands (List.map snd branches) ~reads ~addresses;

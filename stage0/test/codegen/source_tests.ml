@@ -387,7 +387,7 @@ let () =
       let unit_text = render_unit ~profile:Release Fixtures.Source.calls_on_two_lines "multiply" in
       let lines = String.split_on_char '\n' unit_text in
       let find_position affix = List.find_index (fun line -> String.includes ~affix line) lines in
-      match (find_position "TRUSS_FAIL_OBLIGATION_WHEN(", find_position " = ((int64_t)(l") with
+      match (find_position "TRUSS_CHECK_OBLIGATION(", find_position " = ((int64_t)(l") with
       | Some obligation, Some product when obligation < product ->
           let product_line = List.nth lines product in
           if
