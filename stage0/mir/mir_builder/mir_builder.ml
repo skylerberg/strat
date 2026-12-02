@@ -15,7 +15,7 @@ let make_code tree : Mir.code =
     graph = Expansion.expand tree;
     evaluated_asserts =
       List.map
-        (fun (node, asserted) -> (node, Expansion.expand asserted))
+        (fun (node, asserted) -> (node, Expansion.expand_nested asserted))
         (list_evaluated_asserts tree);
   }
 
@@ -198,3 +198,7 @@ let make_contract_part ?type_interface path (form : Core.t) : Mir.contract_part 
     laws = list_laws form.definition;
     type_clauses = find_type_clauses ~type_interface path form.definition;
   }
+
+module For_testing = struct
+  let make_code = make_code
+end

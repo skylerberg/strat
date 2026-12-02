@@ -7,7 +7,15 @@ val run_lambda_body :
   type_:Types.ty ->
   (State.symbolic_state * Logic.term) option
 
-val run_code : State.symbolic_state -> Mir.t -> type_:Types.ty -> State.symbolic_state * Logic.term
+val run_code :
+  obliges_witnesses:bool ->
+  State.symbolic_state ->
+  Mir.t ->
+  type_:Types.ty ->
+  State.symbolic_state * Logic.term
+
+val run_nested_tree :
+  State.symbolic_state -> Mir.nested_tree -> type_:Types.ty -> State.symbolic_state * Logic.term
 
 val translate_lambda :
   State.symbolic_state ->

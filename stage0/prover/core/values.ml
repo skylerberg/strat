@@ -9,17 +9,23 @@ let note_unfinished (symbolic_state : State.symbolic_state) =
   let private_state = Query.read_private_state symbolic_state.query private_state in
   private_state.unfinished <- symbolic_state.condition :: private_state.unfinished
 
-let run_ghost_code (symbolic_state : State.symbolic_state) (code : Mir.t) =
+let run_ghost_body (symbolic_state : State.symbolic_state) ~lambdas (body : Mir.body) =
   let private_state = Query.read_private_state symbolic_state.query private_state in
   let unfinished = private_state.unfinished in
   private_state.unfinished <- [];
   Fun.protect
     ~finally:(fun () -> private_state.unfinished <- unfinished)
     (fun () ->
-      ignore
-        (Lambdas.run_lambda_body ~is_ghost:true symbolic_state ~lambdas:code.lambdas code.body
-           ~type_:Types.unit);
+      ignore (Lambdas.run_lambda_body ~is_ghost:true symbolic_state ~lambdas body ~type_:Types.unit);
       Logic.disjunction private_state.unfinished)
+
+let run_ghost_code symbolic_state (nested : Mir.nested_tree) =
+  run_ghost_body symbolic_state ~lambdas:nested.lambdas nested.body
+
+let run_proof_definition symbolic_state (code : Mir.t) =
+  run_ghost_body
+    (Ghost_state.enter ~obliges_witnesses:true symbolic_state code)
+    ~lambdas:code.lambdas code.body
 
 let assume_extensional (symbolic_state : State.symbolic_state) (ty : Types.ty) left right =
   match ty with
@@ -348,7 +354,7 @@ let evaluate_constant (symbolic_state : State.symbolic_state) path substitution 
           in
           let sort = Encoding.sort_of ty in
           Query.declare top_level.query (Logic.Constant (symbol, sort));
-          let _, defined_value = Lambdas.run_code empty code ~type_:ty in
+          let _, defined_value = Lambdas.run_code ~obliges_witnesses:false empty code ~type_:ty in
           Query.define top_level.query (Logic.Symbol symbol) defined_value;
           if
             Types.is_empty_substitution substitution

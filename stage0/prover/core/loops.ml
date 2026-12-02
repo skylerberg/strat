@@ -41,7 +41,7 @@ type for_loop = {
 let is_valid_index index bound = Logic.(less_equal (int 0) index &&& less index bound)
 
 let find_clause_condition : Mir.loop_clause -> Types.condition = function
-  | Invariant invariant -> invariant.holds_when
+  | Invariant { clause = invariant; _ } -> invariant.holds_when
   | Decreases (measure :: _) -> measure.holds_when
   | Decreases [] -> []
   | Cost cost -> cost.holds_when
@@ -52,18 +52,24 @@ let keep_holding_clauses (environment : State.environment) (query : Query.t)
     (fun clause -> Conditions.holds_here environment query (find_clause_condition clause))
     clauses
 
+let check_invariant ~moment (symbolic_state : State.symbolic_state) (invariant : Mir.formula) reason
+    =
+  let _, term =
+    Validity.read_specification ~holds_when:invariant.holds_when symbolic_state invariant
+  in
+  Obligations.oblige_ghost_check ~holds_when:invariant.holds_when symbolic_state reason
+    ~moment:(Some moment)
+    ~written:
+      ( invariant.origin,
+        Loop_invariant { clause = Facts.quote symbolic_state.source invariant.origin; moment } )
+    term
+
 let check_loop_clauses (symbolic_state : State.symbolic_state) clauses ~moment =
   List.iter
     (fun (clause : Mir.loop_clause) ->
       match clause with
-      | Invariant invariant ->
-          let _, term =
-            Validity.read_specification ~holds_when:invariant.holds_when symbolic_state invariant
-          in
-          Obligations.oblige ~holds_when:invariant.holds_when symbolic_state
-            (Facts.locate symbolic_state invariant.origin)
-            (Loop_invariant { clause = Facts.quote symbolic_state.source invariant.origin; moment })
-            term
+      | Invariant { clause = invariant; reason } ->
+          check_invariant symbolic_state invariant reason ~moment
       | Decreases measures ->
           List.iter
             (fun (measure : Mir.formula) ->
@@ -182,7 +188,7 @@ let declare_elements_so_far (head : State.symbolic_state) ~element ~collection ~
 let names_visited (clauses : Mir.loop_clause list) =
   List.exists
     (function
-      | Mir.Invariant invariant -> Contracts.mentions_visited invariant
+      | Mir.Invariant { clause = invariant; _ } -> Contracts.mentions_visited invariant
       | Decreases measures -> List.exists Contracts.mentions_visited measures
       | Cost { bound = Order_of bound | At_most bound | Exactly bound; _ } ->
           Contracts.mentions_visited bound)

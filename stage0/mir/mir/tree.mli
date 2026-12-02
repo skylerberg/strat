@@ -82,6 +82,10 @@ type iteration =
   | Range of { start : operand; stop : operand; inclusive : bool }
   | Pull of { cursor : place; next : callee; next_origin : Source.origin }
 
+type ghost_reason =
+  | Written
+  | Generated of { origin : Source.origin; check : Catalog.Ghost.generated_check }
+
 type rvalue =
   | Operand of operand
   | Operation of {
@@ -130,6 +134,8 @@ and specification =
       matches : block;
       body : block;
     }
+  | Ghost_call of { function_ : int; arguments : operand list }
+  | Ghost of int
 
 and case = { tests : block; guard : block option; value : block }
 
@@ -160,7 +166,11 @@ and cost = {
   holds_when : Types.condition;
 }
 
-and loop_clause = Invariant of formula | Decreases of formula list | Cost of cost
+and loop_clause =
+  | Invariant of { clause : formula; reason : ghost_reason }
+  | Decreases of formula list
+  | Cost of cost
+
 and quantified = { quantifier : Language.Quantifier.t; decides : local }
 
 and loop = {
@@ -202,9 +212,11 @@ and basic =
       duration : loan_duration;
     }
   | Loan_end of int list
-  | Ghost_assert of { condition : formula; by_bit_vector : bool }
-  | Proof of t
-  | Evaluated_assert of t
+  | Ghost_assert of { condition : formula; by_bit_vector : bool; reason : ghost_reason }
+  | Ghost_assign of { ghost : local; value : formula }
+  | Ghost_choose of { ghost : local; condition : formula; witness : formula; reason : ghost_reason }
+  | Proof of nested_tree
+  | Evaluated_assert of nested_tree
 
 and statement_kind =
   | Basic of basic
@@ -250,7 +262,25 @@ and body = {
   modifies : Types.modified list;
 }
 
-and t = { body : body; lambdas : body array }
+and ghost_definition =
+  | Defined of formula
+  | Abstract of { ensures : formula list; witness : formula; reason : ghost_reason }
+
+and ghost_function = {
+  parameter_types : Types.ty list;
+  result_type : Types.ty;
+  definition : ghost_definition;
+}
+
+and ghost_declaration = { ghost_type : Types.ty; initial : formula }
+and nested_tree = { body : body; lambdas : body array }
+
+and t = {
+  body : body;
+  lambdas : body array;
+  ghosts : ghost_declaration array;
+  ghost_functions : ghost_function array;
+}
 
 type 'code default = { variant : string option; name : string; value : 'code }
 type requirement = { clause : formula; is_executable : bool }

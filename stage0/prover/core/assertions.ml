@@ -96,14 +96,21 @@ let add_bitwise_definitions (query : Logic.query) =
   in
   { query with facts = query.facts @ List.filter_map find_defined (List.rev !bitwise_terms) }
 
-let assert_bit_vector (symbolic_state : State.symbolic_state) ~named ~origin
+let make_assertion_obligation (symbolic_state : State.symbolic_state) ~origin ~check ~written :
+    Catalog.Prover.obligation =
+  match check with
+  | Some check -> Generated_check_may_fail { check; moment = None }
+  | None -> written (Facts.quote symbolic_state.source origin)
+
+let assert_bit_vector ?check (symbolic_state : State.symbolic_state) ~named ~origin
     ~(read : State.symbolic_state -> Logic.term) =
   let cited =
     if not (Facts.is_home symbolic_state) then Some (symbolic_state.source.key, origin) else None
   in
   Obligations.oblige_isolated ?cited ~transform:add_bitwise_definitions symbolic_state
     (Facts.locate symbolic_state origin)
-    (Bit_vector_assertion_may_fail { clause = Facts.quote symbolic_state.source origin })
+    (make_assertion_obligation symbolic_state ~origin ~check ~written:(fun clause ->
+         Bit_vector_assertion_may_fail { clause }))
     ~read:(fun isolated ->
       let isolated =
         List.fold_left
@@ -116,12 +123,13 @@ let assert_bit_vector (symbolic_state : State.symbolic_state) ~named ~origin
       in
       (isolated, read isolated))
 
-let check_assertion (symbolic_state : State.symbolic_state) ~origin ~bit_vector term =
+let check_assertion ?check (symbolic_state : State.symbolic_state) ~origin ~bit_vector term =
+  let is_checked_by_running = is_test symbolic_state.environment && Option.is_none check in
   (match bit_vector with
-  | Some (named, read) when not (is_test symbolic_state.environment) ->
-      assert_bit_vector symbolic_state ~named ~origin ~read
+  | Some (named, read) when not is_checked_by_running ->
+      assert_bit_vector ?check symbolic_state ~named ~origin ~read
   | _ -> ());
-  if is_test symbolic_state.environment || bit_vector <> None then Facts.assume symbolic_state term
+  if is_checked_by_running || bit_vector <> None then Facts.assume symbolic_state term
   else
     let symbolic_state =
       if Obligations.is_in_law_proof symbolic_state then State.with_obligations symbolic_state
@@ -129,5 +137,6 @@ let check_assertion (symbolic_state : State.symbolic_state) ~origin ~bit_vector 
     in
     Obligations.oblige symbolic_state
       (Facts.locate symbolic_state origin)
-      (Assertion_may_fail { clause = Facts.quote symbolic_state.source origin })
+      (make_assertion_obligation symbolic_state ~origin ~check ~written:(fun clause ->
+           Assertion_may_fail { clause }))
       term

@@ -196,7 +196,9 @@ and lower_basic state (basic : Mir.basic) ~origin =
       in
       lower_call_into state call destination ~origin
   | Lend { part; call } -> lend state part call ~origin
-  | Live _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _ -> ()
+  | Live _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _
+  | Evaluated_assert _ ->
+      ()
   | Dead locals -> List.iter (Mir_drops.end_local state) locals
   | Assert condition ->
       let holds = Mir_places.lower_operand state condition in

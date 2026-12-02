@@ -149,8 +149,8 @@ let list_written_places (statement : Mir.statement) : Mir.place list =
       | Immediate _ -> [])
   | For { iteration = Pull { cursor; _ }; _ } -> [ cursor ]
   | Basic
-      ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _
-      | Evaluated_assert _ )
+      ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
+      | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
   | For _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Yield _ | Jump _ ->
       []
 
@@ -890,7 +890,7 @@ and walk_lambda walk state body (captures : Mir.capture list) =
   in
   ignore (walk_block walk start lambda.code)
 
-and walk_nested_code walk state (code : Mir.t) =
+and walk_nested_code walk state (code : Mir.nested_tree) =
   let nested =
     {
       walk with
@@ -1039,7 +1039,7 @@ and walk_statement walk state (statement : Mir.statement) =
   | Basic (Proof code | Evaluated_assert code) ->
       walk_nested_code walk state code;
       Some state
-  | Basic (Ghost_assert _) -> Some state
+  | Basic (Ghost_assert _ | Ghost_assign _ | Ghost_choose _) -> Some state
   | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_end _ | Loan_start _) ->
       Some (forget_written state)
   | Yield _ -> Some state
@@ -1095,14 +1095,15 @@ let rec expand_graph walk ~depth (raw : raw_arc list) : graph list =
         (fun alternative -> expand_graph walk ~depth:(depth + 1) (substitute alternative))
         (match alternatives with [] -> [ None ] | _ -> List.map Option.some alternatives)
 
-let rec iter_called_statements visit (code : Mir.t) =
-  Mir.iter_run_code
-    (fun (statement : Mir.statement) ->
-      visit statement;
-      match statement.kind with
-      | Basic (Proof nested | Evaluated_assert nested) -> iter_called_statements visit nested
-      | _ -> ())
-    code
+let rec visit_called_statement visit (statement : Mir.statement) =
+  visit statement;
+  match statement.kind with
+  | Basic (Proof nested | Evaluated_assert nested) ->
+      Mir.iter_run_nested (visit_called_statement visit) nested
+  | _ -> ()
+
+let iter_called_statements visit (code : Mir.t) =
+  Mir.iter_run_code (visit_called_statement visit) code
 
 let states_decreases (lookups : Call_edges.lookups) path =
   match Mir.read_contract lookups.mir path with

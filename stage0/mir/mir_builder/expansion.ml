@@ -342,5 +342,8 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
     blocks = Mir.Graph.canonicalize (Dynarray.to_array blocks);
   }
 
-let expand (code : Mir.t) : Mir.Graph.t =
-  { body = expand_body code.body; lambdas = Array.map expand_body code.lambdas }
+let expand_parts body lambdas : Mir.Graph.t =
+  { body = expand_body body; lambdas = Array.map expand_body lambdas }
+
+let expand (code : Mir.t) = expand_parts code.body code.lambdas
+let expand_nested (nested : Mir.nested_tree) = expand_parts nested.body nested.lambdas

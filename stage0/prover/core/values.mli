@@ -1,5 +1,6 @@
 val note_unfinished : State.symbolic_state -> unit
-val run_ghost_code : State.symbolic_state -> Mir.t -> Logic.term
+val run_ghost_code : State.symbolic_state -> Mir.nested_tree -> Logic.term
+val run_proof_definition : State.symbolic_state -> Mir.t -> Logic.term
 val assume_extensional : State.symbolic_state -> Types.ty -> Logic.term -> Logic.term -> unit
 
 val apply_list_literal :

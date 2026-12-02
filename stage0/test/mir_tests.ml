@@ -781,7 +781,7 @@ let () =
           | _ -> ())
         mir;
       (match !loops with
-      | [ ({ clauses = [ Invariant invariant ]; _ }, compared) ] -> (
+      | [ ({ clauses = [ Invariant { clause = invariant; _ } ]; _ }, compared) ] -> (
           if List.length invariant.parameters <> 2 then
             Harness.fail "the invariant's formula takes %d locals"
               (List.length invariant.parameters);
