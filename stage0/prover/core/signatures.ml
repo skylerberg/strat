@@ -22,7 +22,7 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Integer_power -> Some ([ Int; Int ], Int)
   | Potential_measure _ -> Some ([], Function_sort 1)
   | Literal { type_; _ } -> Some ([], Encoding.sort_of type_)
-  | Block_bytes _ | Method_cost _ | Libc_number _ | Generic_value _ -> Some ([], Int)
+  | Block_bytes _ | Method_cost _ | Callee_cost _ | Libc_number _ | Generic_value _ -> Some ([], Int)
   | System _ -> Some ([], Bool)
   | Model _ | Variable _ | Function _ | Limited _ | Can_call _ | Function_value _ | Constant _
   | Evaluated_assertion _ | Named_term _ | Lambda _ | Lifted _ | Unspecified _ | Constructor _

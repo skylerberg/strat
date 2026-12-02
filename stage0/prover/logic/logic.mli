@@ -34,6 +34,7 @@ module Symbol : sig
     | Potential_measure of Types.ty
     | Block_bytes of { type_ : Types.ty; variant : string option }
     | Callback_cost of { metric : Language.Metric.t; sort : sort }
+    | Callee_cost of { metric : Language.Metric.t; callee : Path.t }
     | Method_cost of {
         metric : Language.Metric.t;
         method_ : Path.t;

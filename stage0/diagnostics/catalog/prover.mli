@@ -66,12 +66,6 @@ type unbounded =
       counts_units : bool;
     }
   | Changing_cost of { is_amortized : bool; call : quoted; values : changed_part list }
-  | Uncounted_potential of {
-      metric : Language.Metric.t;
-      callee : Path.t;
-      call : quoted;
-      is_editable : bool;
-    }
   | Unbounded_iteration
 
 type postcondition_moment = At_return | Where_lent | At_lend_end
@@ -79,6 +73,14 @@ type postcondition_moment = At_return | Where_lent | At_lend_end
 type promise =
   | Own_promise of { counting : counting; clause : quoted }
   | Inherited_promise of { counting : counting; promiser : Path.t; clause : quoted }
+
+type cost_goal =
+  | Constant_charges_fit
+  | All_charges_fit
+  | No_constant_charges
+  | Exact_charges_fit
+  | Exact_charges_equal
+  | Readable_potential
 
 type function_value = Named_function of Path.t | Callback_parameter of string
 type function_use = Passed_for_parameter | Used_as_value of Types.ty
@@ -131,7 +133,7 @@ type obligation =
   | Not_a_scalar_value of { at : quoted }
   | Unreachable_reached
   | May_not_return_under_no_allocation of returning
-  | Cost_promise of { promise : promise; unstated : (Path.t * Types.ty) list }
+  | Cost_promise of { promise : promise; unstated : (Path.t * Types.ty) list; goal : cost_goal }
   | Expected_cost_promise of { clause : quoted; plain : quoted option }
   | Impl_precondition of { clause : quoted }
   | Trait_precondition of { clause : quoted }
@@ -148,6 +150,7 @@ type obligation =
       case : law_case option;
     }
   | Negative_potential of { type_ : Types.ty }
+  | Published_bound_below_potential of { type_ : Types.ty }
   | May_alias of { first : quoted; second : quoted }
   | Function_requirement of { function_ : function_value; use : function_use; clause : quoted }
   | Callback_promise of { promise : quoted; unpromised : unpromised }
@@ -156,6 +159,7 @@ type obligation =
 type construct =
   | Potential_of_elements
   | Metric_of_non_trait_method of Language.Metric.t
+  | Callee_cost_in_recursion_cycle of Language.Metric.t
   | Calls_target
   | Unsolved_size
   | Elements_of of Types.ty
@@ -165,7 +169,6 @@ type construct =
   | Negation_of of Types.ty
   | Shift_of of Types.ty
   | Range_of of Types.ty
-  | Unreadable_cursor of Types.ty
   | Field of string
   | Alternatives_binding_mut
   | Hidden_field_of of Types.ty

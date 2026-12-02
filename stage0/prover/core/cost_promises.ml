@@ -8,9 +8,12 @@ type promise = {
 type private_state = {
   mutable call_targets : (Logic.term * Mir.source_local) list;
   mutable bounded_counters : Costs.counter list;
+  mutable own_bound_atoms : Logic.symbol list;
 }
 
-let private_state = Private_state.make_key (fun () -> { call_targets = []; bounded_counters = [] })
+let private_state =
+  Private_state.make_key (fun () ->
+      { call_targets = []; bounded_counters = []; own_bound_atoms = [] })
 
 let find_call_target query target =
   List.assoc_opt target (Query.read_private_state query private_state).call_targets
@@ -18,29 +21,44 @@ let find_call_target query target =
 let is_bounded query counter =
   List.mem counter (Query.read_private_state query private_state).bounded_counters
 
+let is_own_bound_atom query atom =
+  List.mem atom (Query.read_private_state query private_state).own_bound_atoms
+
+let rec find_index item ~position = function
+  | [] -> position
+  | (listed, _) :: rest ->
+      if listed = item then position else find_index item ~position:(position + 1) rest
+
+let convert_target query : Costs.target -> Cost_bounds.target = function
+  | Through term ->
+      Function_parameter
+        (find_index term ~position:0 (Query.read_private_state query private_state).call_targets)
+  | Capability capability -> Capability capability
+  | Capability_method (capability, name) -> Capability_method (capability, name)
+
+let convert_resource query : Costs.resource -> Cost_bounds.resource = function
+  | Metric metric -> Costs.convert_metric metric
+  | Calls target -> Calls (convert_target query target)
+
+let make_counter_bound query (counter : Costs.counter) amount ~condition =
+  Costs.make_bound ~resource:(convert_resource query counter.resource) counter amount ~condition
+
 let list_promises (environment : State.environment) (query : Query.t) (source : State.source) locals
-    (costs : Mir.cost list) ~inherited ~counts_provider_potential =
+    (costs : Mir.cost list) ~inherited =
   List.filter_map
     (fun (cost : Mir.cost) ->
       match Costs.find_resource cost ~locals with
       | None ->
           Facts.raise_unsupported (Facts.locate_source environment source cost.origin) Calls_target
       | Some resource ->
-          let counting = Costs.classify_counting cost in
           let counter =
-            {
-              Costs.resource;
-              counting;
-              amortized =
-                (cost.amortized
-                || counts_provider_potential && counting = Units
-                   && match resource with Metric _ -> true | Calls _ -> false);
-            }
+            { Costs.resource; counting = Costs.classify_counting cost; amortized = cost.amortized }
           in
           let private_state = Query.read_private_state query private_state in
           (match (cost.resource, resource) with
           | Calls (Function_parameter local), Calls (Through term) ->
-              private_state.call_targets <- (term, local) :: private_state.call_targets
+              if not (List.mem_assoc term private_state.call_targets) then
+                private_state.call_targets <- private_state.call_targets @ [ (term, local) ]
           | _ -> ());
           if counter.counting = Units && not (List.mem counter private_state.bounded_counters) then
             private_state.bounded_counters <- counter :: private_state.bounded_counters;
@@ -67,44 +85,59 @@ let check_promise_amounts (start : State.symbolic_state) promises ~output =
                   State.with_result returned (Some result)
               | Some _ | None -> start
             in
-            Validity.check_defined at_return ~holds_when:promise.clause.holds_when amount)
+            let _, evaluated =
+              Validity.read_specification ~holds_when:promise.clause.holds_when at_return amount
+            in
+            let private_state = Query.read_private_state start.query private_state in
+            List.iter
+              (fun (symbol : Logic.symbol) ->
+                match symbol with
+                | Callee_cost _ when not (List.mem symbol private_state.own_bound_atoms) ->
+                    private_state.own_bound_atoms <- symbol :: private_state.own_bound_atoms
+                | _ -> ())
+              (Logic.list_free_constants evaluated))
     promises
 
 let check_promise ?cited (symbolic_state : State.symbolic_state) promise
     ~(at : State.symbolic_state) ~location =
+  let promise_condition = promise.clause.holds_when in
   let spent = Counters.lookup_spent symbolic_state promise.counter in
   let amount =
     match promise.clause.bound with
     | Order_of amount | At_most amount | Exactly amount ->
         snd (Validity.read_specification (State.without_obligations at) amount)
   in
-  let goal =
-    match promise.counter.counting with
-    | Units -> Logic.less_equal spent (Costs.bound amount)
-    | Exactly -> Logic.equal spent amount
-    | At_most -> Logic.less_equal spent amount
-  in
+  let query = symbolic_state.query in
   let unstated =
     List.filter
       (fun unbounded ->
-        not (List.mem unbounded (Counters.list_unbounded_method_costs symbolic_state.query amount)))
-      (Counters.list_unbounded_method_costs symbolic_state.query spent)
+        not (List.mem unbounded (Counters.list_unbounded_method_costs query [ amount ])))
+      (Counters.list_unbounded_method_costs query (Costs.list_cost_terms spent))
   in
-  let goal = if unstated = [] then goal else Logic.Boolean false in
+  let goals : Costs.goal_formula list =
+    match unstated with
+    | [] ->
+        Costs.list_domination_formulas
+          (Cost_bounds.plan_bound
+             (make_counter_bound query promise.counter amount ~condition:promise.clause.holds_when))
+          spent
+          (Potentials.list_entry_potentials symbolic_state spent)
+    | _ :: _ -> [ { goal = All_charges_fit; formula = Logic.Boolean false } ]
+  in
   let counting : Catalog.Prover.counting =
     match promise.counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact
   and clause = Facts.quote promise.written_in promise.clause.origin in
-  Obligations.oblige ?cited symbolic_state location ~holds_when:promise.clause.holds_when
-    (Cost_promise
-       {
-         unstated;
-         promise =
-           (if promise.inherited then
-              Inherited_promise
-                { counting; promiser = Contracts.find_promiser promise.written_in; clause }
-            else Own_promise { counting; clause });
-       })
-    goal
+  let promise : Catalog.Prover.promise =
+    if promise.inherited then
+      Inherited_promise { counting; promiser = Contracts.find_promiser promise.written_in; clause }
+    else Own_promise { counting; clause }
+  in
+  List.iter
+    (fun ({ goal; formula } : Costs.goal_formula) ->
+      Obligations.oblige ?cited symbolic_state location ~holds_when:promise_condition
+        (Cost_promise { unstated; promise; goal })
+        formula)
+    goals
 
 let seed_count =
   let modulus = Z.of_string "2305843009213693951" in

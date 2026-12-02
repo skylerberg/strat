@@ -42,9 +42,8 @@ let assume_an_outcome (symbolic_state : State.symbolic_state) (left : State.symb
       @ List.map
           (fun (counter, amount) ->
             Logic.equal amount
-              (Costs.since
-                 ~start:(Counters.lookup_spent symbolic_state counter)
-                 (Counters.lookup_spent at counter)))
+              (Cost_bounds.Cost_expression.exact
+                 (Counters.find_cost_since at ~entry:symbolic_state counter).charged))
           amounts)
   in
   Facts.assume left
@@ -53,8 +52,23 @@ let assume_an_outcome (symbolic_state : State.symbolic_state) (left : State.symb
        :: List.map
             (fun (at : State.symbolic_state) -> Logic.( &&& ) at.condition (describe at))
             outcomes));
-  Counters.spend left (fun counter ->
-      Option.value (List.assoc_opt counter amounts) ~default:Costs.zero)
+  State.set_costs left
+    (List.map
+       (fun (counter, path_cost) ->
+         let most =
+           List.fold_left
+             (fun most at ->
+               Cost_bounds.Path_cost.most most
+                 (Counters.find_cost_since at ~entry:symbolic_state counter))
+             Cost_bounds.Path_cost.zero outcomes
+         in
+         let fork_cost =
+           match List.assoc_opt counter amounts with
+           | Some amount -> Costs.with_charged_exact most amount
+           | None -> most
+         in
+         (counter, Cost_bounds.Path_cost.append path_cost fork_cost))
+       left.spent)
 
 let leave_other_branches (symbolic_state : State.symbolic_state) others exit =
   let _, left_early = Facts.suppose exit.exited "cancel" in

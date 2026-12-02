@@ -204,26 +204,24 @@ let describe_unbounded = function
                 ", which this loop changes, so the prover cannot bound the cost of an iteration by \
                  the values the loop does not mutate. Give the loop a `cost` clause.";
             ])
-  | Uncounted_potential { metric; callee; call; is_editable } ->
-      let metric = Language.Metric.show metric in
-      let callee = Printf.sprintf "`%s`" (show_callee callee) in
-      [
-        Text
-          (Printf.sprintf "%s states no `cost amortized %s`, so the prover counts `" callee metric);
-        quote_in call;
-        Text
-          (Printf.sprintf
-             "` at its plain cost plus the change in potential of the values it mutates or \
-              returns. The prover cannot bound that change by the values this loop does not \
-              mutate.%s"
-             (if is_editable then
-                Printf.sprintf " Give %s a `cost amortized %s` clause." callee metric
-              else ""));
-      ]
   | Unbounded_iteration ->
       say
         "The prover cannot bound the cost of one iteration of this loop by the values the loop \
          does not mutate, so it cannot count the loop's cost: give the loop a `cost` clause."
+
+let describe_cost_goal : Prover.cost_goal -> _ = function
+  | Constant_charges_fit ->
+      say
+        " The calls charged by their `O` bounds may grow faster than this bound. A credit in coins \
+         cannot pay for them; a potential written in their callees' constants, as `time(f)`, can."
+  | No_constant_charges ->
+      say " An exact bound cannot count a call that is charged by its `O` bound."
+  | Readable_potential ->
+      say
+        " A plain bound that counts a callee with only an amortized bound also counts the \
+         potential that each parameter lent to it held on entry, and this function cannot read \
+         that potential."
+  | All_charges_fit | Exact_charges_fit | Exact_charges_equal -> []
 
 let describe_promise = function
   | Prover.Own_promise { counting; clause } ->
@@ -478,19 +476,22 @@ let describe_obligation = function
         ^ " may not return: its code, or a function it calls, may run out of memory. `cost \
            allocations == 0` is stated for it, and a call through a bound, or of a function value, \
            takes that clause to mean that the function returns.")
-  | Cost_promise { promise; unstated = [] } -> describe_promise promise
-  | Cost_promise { promise; unstated } ->
-      describe_promise promise
-      @ Description.Text " The prover has no bound for the cost of "
-        :: join_with_and
-             (List.map
-                (fun (method_, self_type) ->
-                  [
-                    Description.Text
-                      (Printf.sprintf "`%s` of `%s`" (show_callee method_) (Types.show self_type));
-                  ])
-                unstated)
-      @ [ Description.Text ", which the cost here depends on." ]
+  | Cost_promise { promise; unstated; goal } -> (
+      describe_promise promise @ describe_cost_goal goal
+      @
+      match unstated with
+      | [] -> []
+      | unstated ->
+          Description.Text " The prover has no bound for the cost of "
+          :: join_with_and
+               (List.map
+                  (fun (method_, self_type) ->
+                    [
+                      Description.Text
+                        (Printf.sprintf "`%s` of `%s`" (show_callee method_) (Types.show self_type));
+                    ])
+                  unstated)
+          @ [ Description.Text ", which the cost here depends on." ])
   | Expected_cost_promise { clause; plain = Some plain } ->
       [
         Description.Text "The average over the seed of `";
@@ -600,7 +601,16 @@ let describe_obligation = function
   | Negative_potential { type_ } ->
       say
         (Printf.sprintf
-           "The potential of `%s` may be below zero for a value that meets its invariants."
+           "A part of the potential of `%s` may be below zero for a value that meets its \
+            invariants. Each part must be at least zero: the coins, and the credits in each \
+            callee's constants."
+           (Types.show type_))
+  | Published_bound_below_potential { type_ } ->
+      say
+        (Printf.sprintf
+           "The published bound on the potential of `%s` may be below its potential for a value \
+            that meets its invariants. Each part of the bound must be at least the same part of \
+            the potential."
            (Types.show type_))
   | May_alias { first; second } ->
       [
@@ -663,7 +673,8 @@ let find_code : Prover.obligation -> Diagnostic.Code.prover = function
   | Precondition_may_use _ | Uses_where_ruled_out _ -> Capability_condition
   | Upper_bound_in_exact_cost _ | Lambda_cost _ | Lambda_call_above_bound _ | Loop_cost_clause _
   | May_not_return_under_no_allocation _ | Iteration_above_inferred_bound
-  | Unbounded_iteration_cost _ | Cost_promise _ | Expected_cost_promise _ | Negative_potential _ ->
+  | Unbounded_iteration_cost _ | Cost_promise _ | Expected_cost_promise _ | Negative_potential _
+  | Published_bound_below_potential _ ->
       Cost
   | Out_of_bounds _ -> Out_of_bounds
   | Invariant_may_fail _ | Preserved_invariant _ | Loop_invariant _ | Visited_out_of_order
@@ -758,6 +769,9 @@ let show_construct = function
   | Metric_of_non_trait_method metric ->
       Printf.sprintf "the %s of a function that is not a trait's method"
         (Language.Metric.show metric)
+  | Callee_cost_in_recursion_cycle metric ->
+      Printf.sprintf "the %s of a function in the recursion cycle that is being checked"
+        (Language.Metric.show metric)
   | Calls_target -> "this `calls` target"
   | Unsolved_size -> "an unsolved size"
   | Elements_of type_ -> Printf.sprintf "the elements of `%s`" (Types.show type_)
@@ -770,8 +784,6 @@ let show_construct = function
   | Negation_of type_ -> Printf.sprintf "negating a value of `%s`" (Types.show type_)
   | Shift_of type_ -> Printf.sprintf "a shift of `%s`" (Types.show type_)
   | Range_of type_ -> Printf.sprintf "a range of `%s`" (Types.show type_)
-  | Unreadable_cursor type_ ->
-      Printf.sprintf "a loop over `%s`, whose `next` the prover cannot read" (Types.show type_)
   | Field field -> Printf.sprintf "the field `%s`" field
   | Alternatives_binding_mut -> "a name that the alternatives of a pattern bind `mut`, here"
   | Hidden_field_of type_ ->

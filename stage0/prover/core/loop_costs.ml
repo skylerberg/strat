@@ -1,19 +1,14 @@
-type gain = No_gain | Whole_potential | Potential_without_elements | Whole_potential_deducted
-type one_iteration_bound = { spent_at_head : Logic.term; bound : Logic.term }
-
 type rule =
-  | Clause_bound of { written : Mir.cost; gained_at_head : Logic.term option; mutable gain : gain }
-  | Per_iteration of {
-      rules : (gain * Logic.term) list;
-      mutable one_iteration_bound : one_iteration_bound option;
-    }
+  | Clause_bound of Mir.cost
+  | Per_iteration of { per : Logic.term; mutable one_iteration_bound : Logic.term option }
 
 type loop_cost = {
   counter : Costs.counter;
-  entry : Logic.term;
+  entry : Cost_bounds.Path_cost.t;
   rule : rule;
-  measure_gained : gain -> State.symbolic_state -> Logic.term;
   holds_when : Types.condition;
+  mutable per_iteration : Cost_bounds.Cost_expression.t option;
+  mutable iteration_parameters : Cost_bounds.parameter list;
 }
 
 type t = {
@@ -23,84 +18,59 @@ type t = {
   changed : State.changed_part list;
 }
 
-let read_declared_part_type (environment : State.environment) (part : State.changed_part) =
-  List.fold_left
-    (fun declared field ->
-      match
-        Option.bind
-          (Encoding.find_declared_fields environment declared)
-          (List.assoc_opt (None, field))
-      with
-      | Some field_type -> field_type
-      | None ->
-          Facts.raise_bug "a loop changes the field `%s`, which `%s` does not declare" field
-            (Types.show declared))
-    part.declared_root_type part.fields
+let fold_potential (counter : Costs.counter) (path_cost : Cost_bounds.Path_cost.t) =
+  Cost_bounds.Cost_expression.plus path_cost.charged
+    (if counter.amortized then path_cost.step_potential_change
+     else Cost_bounds.Cost_expression.positive_part path_cost.step_potential_change)
 
-let measure_held_gains (entry : State.symbolic_state) (changed : State.changed_part list) =
-  let held =
-    List.filter_map
-      (fun part ->
-        Option.map
-          (fun _ ->
-            ( read_declared_part_type entry.environment part,
-              fun (at : State.symbolic_state) -> Option.map snd (Encoding.find_changed_part at part)
-            ))
-          (Encoding.find_changed_part entry part))
-      changed
-  in
-  let sum_held measure (at : State.symbolic_state) =
-    List.fold_left
-      (fun total (ty, read) ->
-        match read at with Some term -> Logic.add total (measure at ty term) | None -> total)
-      Costs.zero held
-  in
-  let measure_whole = sum_held (fun at ty term -> Potentials.compute_potential at ty term)
-  and measure_elements =
-    sum_held (fun _ ty term ->
-        Potentials.compute_elements_potential entry.environment entry.query ty term)
-  in
-  lazy
-    (let holds_potential =
-       List.exists (fun (ty, _) -> Potentials.has_potential entry.environment entry.query ty) held
-     in
-     let whole_on_entry = measure_whole entry in
-     let elements_on_entry = measure_elements entry in
-     let rec measure_gained gain (at : State.symbolic_state) =
-       match gain with
-       | No_gain -> Costs.zero
-       | Whole_potential -> Logic.subtract (measure_whole at) whole_on_entry
-       | Whole_potential_deducted -> Logic.subtract whole_on_entry (measure_whole at)
-       | Potential_without_elements ->
-           Logic.subtract
-             (measure_gained Whole_potential at)
-             (Logic.subtract (measure_elements at) elements_on_entry)
-     in
-     ( (if holds_potential then [ Whole_potential ] else [])
-       @ (No_gain :: (if elements_on_entry = Costs.zero then [] else [ Potential_without_elements ])),
-       measure_gained ))
+let find_exact_since counter ~start at =
+  Cost_bounds.Cost_expression.exact (fold_potential counter (Costs.find_cost_since at ~entry:start))
 
-let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Mir.loop_clause list)
-    ~held_gains =
+let find_clause_node : Source.origin -> int = function
+  | Written node | Desugared { construct = node; _ } -> node
+
+let charge_loop_clause (symbolic_state : State.symbolic_state) (counter : Costs.counter)
+    (written : Mir.cost) amount =
+  let resource = Cost_promises.convert_resource symbolic_state.query counter.resource in
+  let kind = Costs.convert_kind ~amortized:counter.amortized in
+  (Cost_bounds.charge_call kind resource
+     {
+       bounds =
+         [
+           {
+             reference =
+               {
+                 owner = Loop_clause symbolic_state.environment.current;
+                 clause = find_clause_node written.origin;
+               };
+             bound =
+               {
+                 resource;
+                 kind;
+                 shape =
+                   Asymptotic (Cost_bounds.Cost_expression.of_exact (Costs.reduce_constants amount));
+                 condition = [];
+               };
+           };
+         ];
+       is_in_cycle = false;
+       lent_or_transferred_parameters = [];
+       reaches =
+         (match resource with
+         | Calls target ->
+             [
+               {
+                 counted = target;
+                 reach = Tracked { is_call_of_target = false; receiving_targets = [ target ] };
+               };
+             ]
+         | Time | Allocations | Allocated_bytes -> []);
+     })
+    .charge
+
+let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Mir.loop_clause list) =
   List.map
-    (fun (counter : Costs.counter) ->
-      let gains, measure_gained = Lazy.force held_gains in
-      let measure_gained =
-        if counter.amortized then measure_gained
-        else fun gain at ->
-          Counters.make_potential_credit symbolic_state.query (measure_gained gain at)
-      in
-      let gains =
-        if counter.amortized then
-          List.filter_map
-            (function
-              | Whole_potential -> Some Whole_potential_deducted
-              | No_gain -> Some No_gain
-              | Potential_without_elements | Whole_potential_deducted -> None)
-            gains
-        else gains
-      in
-      let entry = Counters.lookup_spent symbolic_state counter in
+    (fun ((counter : Costs.counter), entry) ->
       let written =
         List.find_map
           (fun (clause : Mir.loop_clause) ->
@@ -114,23 +84,11 @@ let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Mir.loop_
       in
       let rule =
         match written with
-        | Some written ->
-            let gained_at_head =
-              if List.mem Whole_potential gains && counter.counting <> Exactly then
-                Some (Facts.declare_fresh symbolic_state "gained" Logic.Int)
-              else None
-            in
-            Clause_bound { written; gained_at_head; gain = No_gain }
+        | Some written -> Clause_bound written
         | None ->
-            let needs_whole_potential = counter.counting = Exactly in
             Per_iteration
               {
-                rules =
-                  List.filter_map
-                    (fun gain ->
-                      if gain = Potential_without_elements && needs_whole_potential then None
-                      else Some (gain, Facts.declare_fresh symbolic_state "per" Logic.Int))
-                    gains;
+                per = Facts.declare_fresh symbolic_state "per" Logic.Int;
                 one_iteration_bound = None;
               }
       in
@@ -147,17 +105,24 @@ let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Mir.loop_
         if is_conditional_clause then symbolic_state.environment.condition
         else Counters.read_condition symbolic_state counter
       in
-      { counter; entry; rule; measure_gained; holds_when })
-    (List.map fst symbolic_state.spent)
+      { counter; entry; rule; holds_when; per_iteration = None; iteration_parameters = [] })
+    symbolic_state.spent
 
 let read_amount ?holds_when (at : State.symbolic_state) (cost : Mir.cost) =
   match cost.bound with
   | Order_of amount | At_most amount | Exactly amount ->
       snd (Validity.read_specification ?holds_when at amount)
 
-let make_clause_bound (counter : Costs.counter) ~since ~amount =
+let make_clause_bound (symbolic_state : State.symbolic_state) (counter : Costs.counter) ~since
+    ~amount =
   match counter.counting with
-  | Units -> Logic.less_equal since (Costs.bound amount)
+  | Units -> (
+      match
+        Cost_bounds.plan_bound
+          (Cost_promises.make_counter_bound symbolic_state.query counter amount ~condition:[])
+      with
+      | Some plan -> Logic.less_equal since plan.budget
+      | None -> Logic.Boolean false)
   | Exactly -> Logic.equal since amount
   | At_most -> Logic.less_equal since amount
 
@@ -166,7 +131,7 @@ let oblige_clause (symbolic_state : State.symbolic_state) cost (written : Mir.co
   Obligations.oblige ~holds_when:cost.holds_when symbolic_state
     (Facts.locate symbolic_state written.origin)
     (Loop_cost_clause { clause = Facts.quote symbolic_state.source written.origin; moment })
-    (make_clause_bound cost.counter ~since ~amount)
+    (make_clause_bound symbolic_state cost.counter ~since ~amount)
 
 let make_count_bound ~(counter : Costs.counter) ~at ~bound =
   if counter.counting = Exactly then Logic.equal at bound else Logic.less_equal at bound
@@ -175,15 +140,13 @@ let check_entry (symbolic_state : State.symbolic_state) costs =
   List.iter
     (fun cost ->
       match cost.rule with
-      | Clause_bound { written; _ } ->
+      | Clause_bound written ->
           oblige_clause symbolic_state cost written ~moment:On_entry ~since:Costs.zero
       | Per_iteration _ -> ())
     costs
 
-let enter (symbolic_state : State.symbolic_state) ~entry clauses ~holds ~changed =
-  let costs =
-    list_loop_costs symbolic_state clauses ~held_gains:(measure_held_gains symbolic_state holds)
-  in
+let enter (symbolic_state : State.symbolic_state) ~entry clauses ~changed =
+  let costs = list_loop_costs symbolic_state clauses in
   check_entry entry costs;
   {
     costs;
@@ -193,12 +156,7 @@ let enter (symbolic_state : State.symbolic_state) ~entry clauses ~holds ~changed
   }
 
 let declare_iterations (head : State.symbolic_state) loop =
-  if
-    List.exists
-      (fun (cost : loop_cost) ->
-        match cost.rule with Per_iteration _ -> true | Clause_bound _ -> false)
-      loop.costs
-  then begin
+  if loop.costs <> [] then begin
     let iterations = Facts.declare_fresh head "iterations" Logic.Int in
     Facts.assume head (Logic.less_equal (Logic.int 0) iterations);
     Some iterations
@@ -209,28 +167,29 @@ let enter_head (head : State.symbolic_state) loop ~iterations =
   let iterations = Option.value iterations ~default:Costs.zero in
   let head =
     State.set_costs head
-      (List.map (fun cost -> (cost.counter, Facts.declare_fresh head "spent" Logic.Int)) loop.costs)
+      (List.map
+         (fun cost ->
+           ( cost.counter,
+             Costs.with_charged_exact cost.entry (Facts.declare_fresh head "spent" Logic.Int) ))
+         loop.costs)
   in
   List.iter
     (fun cost ->
-      let at_head = Counters.lookup_spent head cost.counter in
+      let entry_exact = Cost_bounds.Cost_expression.exact cost.entry.charged in
+      let at_head =
+        Cost_bounds.Cost_expression.exact (Counters.lookup_spent head cost.counter).charged
+      in
       match cost.rule with
-      | Clause_bound { written; gained_at_head; _ } ->
-          let since =
-            Logic.add
-              (Logic.subtract at_head cost.entry)
-              (Option.value gained_at_head ~default:Costs.zero)
-          in
+      | Clause_bound written ->
           let amount = read_amount (State.without_obligations head) written in
-          Facts.assume head (make_clause_bound cost.counter ~since ~amount)
-      | Per_iteration { rules; _ } ->
-          List.iter
-            (fun (gain, per) ->
-              Facts.assume head
-                (make_count_bound ~counter:cost.counter
-                   ~at:(Logic.add at_head (cost.measure_gained gain head))
-                   ~bound:(Logic.add cost.entry (Logic.multiply iterations per))))
-            rules)
+          Facts.assume head
+            (make_clause_bound head cost.counter
+               ~since:(Logic.subtract at_head entry_exact)
+               ~amount)
+      | Per_iteration { per; _ } ->
+          Facts.assume head
+            (make_count_bound ~counter:cost.counter ~at:at_head
+               ~bound:(Logic.add entry_exact (Logic.multiply iterations per))))
     loop.costs;
   head
 
@@ -258,16 +217,6 @@ let is_written_in_home_package (environment : State.environment) callee =
       = 0
   | Some (Inherited _, _) | None -> false
 
-let explain_uncounted_potential (environment : State.environment) (call : Amounts.call_amount)
-    metric : Catalog.Prover.unbounded =
-  Uncounted_potential
-    {
-      metric;
-      callee = call.callee;
-      call = call.call;
-      is_editable = is_written_in_home_package environment call.callee;
-    }
-
 let describe_part (part : State.changed_part) : Catalog.Prover.changed_part =
   { root = part.root_description; fields = part.fields }
 
@@ -293,7 +242,11 @@ let explain_unbounded_iteration (head : State.symbolic_state) (counter : Costs.c
     ~parts : Catalog.Prover.unbounded =
   let list_call_parts (call : Amounts.call_amount) =
     if call.counter = counter then
-      List.filter (fun part -> Costs.mentions_part ~part call.amount) parts
+      List.filter
+        (fun part ->
+          List.exists (Costs.mentions_part ~part)
+            (Cost_bounds.Cost_expression.coefficients call.charge))
+        parts
     else []
   in
   let calls =
@@ -315,16 +268,105 @@ let explain_unbounded_iteration (head : State.symbolic_state) (counter : Costs.c
           editable = List.filter (is_written_in_home_package head.environment) unstated;
           counts_units = counter.counting = Units;
         }
-  | Metric metric, [], call :: _
-    when counter.amortized && (not call.counts_potential)
-         && List.exists Costs.mentions_potential (list_call_parts call) ->
-      explain_uncounted_potential head.environment call metric
   | Metric _, [], call :: _ ->
       explain_changing_cost head call ~changed ~parts:(list_call_parts call)
   | (Metric _ | Calls _), _, _ -> Unbounded_iteration
 
 let assumes_recursive_costs (query : Query.t) loop =
   Counters.count_recursive_costs_assumed query > loop.recursive_costs_mark
+
+let oblige_unbounded_iteration (head : State.symbolic_state) location loop cost ~varies ~facts
+    unbounded =
+  Obligations.oblige ~holds_when:cost.holds_when head location
+    (Unbounded_iteration_cost
+       (explain_unbounded_iteration head cost.counter ~changed:loop.changed
+          ~parts:(Costs.list_unbounded_parts ~varies ~facts unbounded)))
+    (Logic.Boolean false)
+
+let bound_exact_iterations (head : State.symbolic_state) location loop cost ~per ~constant_count
+    ~varies ~facts symbolic_states =
+  let head_cost = Counters.lookup_spent head cost.counter in
+  let iteration_costs =
+    List.map
+      (fun symbolic_state ->
+        find_exact_since cost.counter ~start:head_cost
+          (Counters.lookup_spent symbolic_state cost.counter))
+      symbolic_states
+  in
+  let spends_potential = List.exists Costs.mentions_potential iteration_costs in
+  let most =
+    match iteration_costs with
+    | [] -> Costs.zero
+    | first :: rest -> List.fold_left Logic.larger first rest
+  in
+  match Costs.find_cost_bound ~varies ~facts most with
+  | Some bound ->
+      Facts.define head per bound;
+      List.iter2
+        (fun (symbolic_state : State.symbolic_state) iteration_cost ->
+          Obligations.oblige ~holds_when:cost.holds_when symbolic_state location
+            Iteration_above_inferred_bound
+            (make_count_bound ~counter:cost.counter ~at:iteration_cost ~bound:per))
+        symbolic_states iteration_costs;
+      begin match constant_count with
+      | Some (iterations, count) when cost.counter.counting = Units && not spends_potential ->
+          let spent_at_head = Cost_bounds.Cost_expression.exact head_cost.charged in
+          let bound =
+            Logic.add
+              (Cost_bounds.Cost_expression.exact cost.entry.charged)
+              (Logic.at_least_zero per)
+          in
+          Facts.assume head
+            Logic.(less_equal iterations (Integer count) ==> less_equal spent_at_head bound);
+          Some bound
+      | _ -> None
+      end
+  | None ->
+      oblige_unbounded_iteration head location loop cost ~varies ~facts most;
+      None
+
+let bound_iteration_monomials (head : State.symbolic_state) location loop cost ~varies ~facts
+    symbolic_states =
+  let head_cost = Counters.lookup_spent head cost.counter in
+  let iterations =
+    List.map
+      (fun symbolic_state ->
+        fold_potential cost.counter
+          (Costs.find_cost_since
+             (Counters.lookup_spent symbolic_state cost.counter)
+             ~entry:head_cost))
+      symbolic_states
+  in
+  let most =
+    List.fold_left Cost_bounds.Cost_expression.most Cost_bounds.Cost_expression.zero iterations
+  in
+  match Cost_bounds.Cost_expression.coefficients most with
+  | [] | [ _ ] -> ()
+  | _ :: monomial_coefficients -> (
+      let bounds =
+        List.map
+          (fun coefficient -> (coefficient, Costs.find_cost_bound ~varies ~facts coefficient))
+          monomial_coefficients
+      in
+      match List.find_opt (fun (_, bound) -> Option.is_none bound) bounds with
+      | Some (unbounded, _) ->
+          oblige_unbounded_iteration head location loop cost ~varies ~facts unbounded
+      | None ->
+          let bounds = List.filter_map snd bounds in
+          List.iter2
+            (fun (symbolic_state : State.symbolic_state) iteration ->
+              match Cost_bounds.Cost_expression.aligned_coefficients iteration ~template:most with
+              | _ :: monomial_coefficients ->
+                  List.iter2
+                    (fun coefficient bound ->
+                      Obligations.oblige ~holds_when:cost.holds_when symbolic_state location
+                        Iteration_above_inferred_bound
+                        (Logic.less_equal coefficient bound))
+                    monomial_coefficients bounds
+              | [] -> ())
+            symbolic_states iterations;
+          cost.per_iteration <-
+            Some (Cost_bounds.Cost_expression.with_coefficients most (Costs.zero :: bounds)))
 
 let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~iteration_bounds
     ~(inside : State.symbolic_state) ~ends ~breaks =
@@ -338,163 +380,120 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
       Option.bind iterations (fun iterations ->
           Option.map (fun count -> (iterations, count)) (find_constant_count iteration_bounds))
   in
+  let state_facts =
+    facts
+    @ List.map
+        (fun (symbolic_state : State.symbolic_state) -> symbolic_state.condition)
+        symbolic_states
+  in
   List.iter
     (fun cost ->
-      let measure_spent (symbolic_state : State.symbolic_state) =
-        Costs.since
-          ~start:(Counters.lookup_spent head cost.counter)
-          (Counters.lookup_spent symbolic_state cost.counter)
-      in
-      let spends_potential =
-        List.exists
-          (fun symbolic_state -> Costs.mentions_potential (measure_spent symbolic_state))
-          symbolic_states
-      in
-      match cost.rule with
-      | Clause_bound clause ->
-          let moves_in_potential () =
-            let held_at_head =
-              Costs.list_potentials
-                (Logic.normalize_linear (cost.measure_gained Whole_potential head))
-            in
-            let is_moved_in term =
-              Costs.mentions_potential term && not (List.mem term held_at_head)
-            in
-            List.exists
-              (fun symbolic_state ->
-                Costs.grows_with ~varies:is_moved_in (measure_spent symbolic_state))
-              symbolic_states
-          in
-          clause.gain <-
-            (if Option.is_none clause.gained_at_head || not spends_potential then No_gain
-             else if moves_in_potential () then Potential_without_elements
-             else Whole_potential);
-          Option.iter
-            (fun gained -> Facts.define head gained (cost.measure_gained clause.gain head))
-            clause.gained_at_head;
+      (match cost.rule with
+      | Clause_bound written ->
           List.iter
             (fun (symbolic_state, moment) ->
-              oblige_clause symbolic_state cost clause.written ~moment
+              oblige_clause symbolic_state cost written ~moment
                 ~since:
-                  (Logic.add
-                     (Logic.subtract (Counters.lookup_spent symbolic_state cost.counter) cost.entry)
-                     (cost.measure_gained clause.gain symbolic_state)))
+                  (find_exact_since cost.counter ~start:cost.entry
+                     (Counters.lookup_spent symbolic_state cost.counter)))
             (List.map (fun exit_state -> (exit_state, Catalog.Prover.After_iteration)) ends
             @ List.map (fun exit_state -> (exit_state, Catalog.Prover.Where_left)) breaks)
-      | Per_iteration per_iteration -> (
-          let facts =
-            facts
-            @ List.map
-                (fun (symbolic_state : State.symbolic_state) -> symbolic_state.condition)
-                symbolic_states
-          in
-          let measure_most (gain, per) =
-            let gained_before = cost.measure_gained gain head in
-            let measure_iteration (symbolic_state : State.symbolic_state) =
-              let gained = Logic.subtract (cost.measure_gained gain symbolic_state) gained_before in
-              if gain = No_gain then measure_spent symbolic_state
-              else Logic.normalize_linear (Logic.add (measure_spent symbolic_state) gained)
-            in
-            let spent = List.map measure_iteration symbolic_states in
-            let amortize amount = Logic.normalize_linear (Costs.take_potential_as_zero amount) in
-            let most =
-              match
-                if gain = Potential_without_elements then List.map amortize spent else spent
-              with
-              | [] -> Costs.zero
-              | first :: rest -> List.fold_left Logic.larger first rest
-            in
-            (per, spent, most)
-          in
-          let rec find_bounded unbounded = function
-            | [] -> Error unbounded
-            | (gain, _) :: rules when gain <> No_gain && not spends_potential ->
-                find_bounded unbounded rules
-            | ((gain, _) as rule) :: rules -> (
-                let per, spent, most = measure_most rule in
-                match Costs.find_cost_bound ~varies ~facts most with
-                | Some bound -> Ok (gain, per, spent, bound)
-                | None ->
-                    find_bounded
-                      (if gain = Whole_potential_deducted then unbounded else most :: unbounded)
-                      rules)
-          in
-          match find_bounded [] per_iteration.rules with
-          | Ok (gain, per, spent, bound) ->
-              Facts.define head per bound;
-              (match constant_count with
-              | Some (iterations, count)
-                when cost.counter.counting = Units && gain = No_gain && not spends_potential ->
-                  let spent_at_head = Counters.lookup_spent head cost.counter in
-                  let bound = Logic.add cost.entry (Logic.at_least_zero per) in
-                  Facts.assume head
-                    Logic.(less_equal iterations (Integer count) ==> less_equal spent_at_head bound);
-                  per_iteration.one_iteration_bound <- Some { spent_at_head; bound }
-              | _ -> ());
-              List.iter2
-                (fun (symbolic_state : State.symbolic_state) spent ->
-                  Obligations.oblige ~holds_when:cost.holds_when symbolic_state location
-                    Iteration_above_inferred_bound
-                    (make_count_bound ~counter:cost.counter ~at:spent ~bound:per))
-                symbolic_states spent
-          | Error unbounded ->
-              let parts =
-                match List.map (Costs.list_unbounded_parts ~varies ~facts) unbounded with
-                | [] -> []
-                | first :: rest -> List.filter (fun part -> List.for_all (List.mem part) rest) first
-              in
-              Obligations.oblige ~holds_when:cost.holds_when head location
-                (Unbounded_iteration_cost
-                   (explain_unbounded_iteration head cost.counter ~changed:loop.changed ~parts))
-                (Logic.Boolean false)))
+      | Per_iteration per_iteration ->
+          per_iteration.one_iteration_bound <-
+            bound_exact_iterations head location loop cost ~per:per_iteration.per ~constant_count
+              ~varies ~facts:state_facts symbolic_states);
+      bound_iteration_monomials head location loop cost ~varies ~facts:state_facts symbolic_states;
+      cost.iteration_parameters <-
+        List.concat_map
+          (fun symbolic_state ->
+            (Counters.lookup_spent symbolic_state cost.counter).spendable_parameters)
+          symbolic_states)
     loop.costs
+
+let repeat_iteration_monomials monomials ~iterations ~most =
+  match (iterations, most) with
+  | Some count, _ -> Some (Cost_bounds.Cost_expression.times monomials (Logic.at_least_zero count))
+  | None, upper_bound :: _ ->
+      Some
+        (Cost_bounds.Cost_expression.times
+           (Cost_bounds.Cost_expression.positive_part monomials)
+           (Logic.at_least_zero upper_bound))
+  | None, [] -> None
 
 let leave ~(clause_at : State.symbolic_state) (exit_ : State.symbolic_state) loop ~iterations ~most
     =
-  let iterations = Option.value iterations ~default:Costs.zero in
-  let assumes_recursive_costs = assumes_recursive_costs clause_at.query loop in
+  let iterations_term = Option.value iterations ~default:Costs.zero in
   let spent =
     List.map
       (fun cost ->
-        let at = Counters.lookup_spent exit_ cost.counter in
-        match cost.rule with
-        | Clause_bound { written; gain; _ } ->
-            let amount = read_amount (State.without_obligations clause_at) written in
-            let counted =
+        let exit_cost = Counters.lookup_spent exit_ cost.counter in
+        let entry_exact = Cost_bounds.Cost_expression.exact cost.entry.charged in
+        let spent_at_exit =
+          Logic.add entry_exact (find_exact_since cost.counter ~start:cost.entry exit_cost)
+        in
+        let partial_cost =
+          fold_potential cost.counter
+            (Costs.find_cost_since exit_cost ~entry:(Counters.lookup_spent clause_at cost.counter))
+        in
+        let partial = Cost_bounds.Cost_expression.exact partial_cost in
+        let loop_charge =
+          match cost.rule with
+          | Clause_bound written -> (
+              let amount = read_amount (State.without_obligations clause_at) written in
               match cost.counter.counting with
-              | Units when assumes_recursive_costs -> Costs.bound amount
-              | Units -> Costs.units amount
-              | At_most -> Amounts.declare_bounded_amount exit_ amount
-              | Exactly -> amount
-            in
-            ( cost.counter,
-              Logic.add
-                (Logic.subtract (Logic.add cost.entry counted) (cost.measure_gained gain clause_at))
-                (Costs.since ~start:(Counters.lookup_spent clause_at cost.counter) at) )
-        | Per_iteration { rules; one_iteration_bound } -> (
-            List.iter
-              (fun (gain, per) ->
-                let banked = Logic.add at (cost.measure_gained gain exit_) in
-                if cost.counter.counting <> Exactly then
-                  List.iter
-                    (fun most ->
-                      Facts.add_theorem exit_ ~because:Lemma
-                        Logic.(
-                          conjunction
-                            [
-                              less_equal banked (add cost.entry (multiply iterations per));
-                              less_equal (int 0) iterations;
-                              less_equal iterations most;
-                              less_equal (int 0) per;
-                            ]
-                          ==> less_equal banked (add cost.entry (multiply most per))))
-                    most)
-              rules;
-            ( cost.counter,
-              match one_iteration_bound with
-              | Some { spent_at_head; bound } ->
-                  Logic.add bound (Costs.since ~start:spent_at_head at)
-              | None -> at )))
+              | Units -> (
+                  match charge_loop_clause clause_at cost.counter written amount with
+                  | Some charge ->
+                      Cost_bounds.Cost_expression.plus charge
+                        (Cost_bounds.Cost_expression.of_exact partial)
+                  | None ->
+                      Cost_bounds.Cost_expression.of_exact
+                        (Counters.declare_unknown_amount exit_ cost.counter))
+              | At_most ->
+                  Cost_bounds.Cost_expression.of_exact
+                    (Logic.add (Amounts.declare_bounded_amount exit_ amount) partial)
+              | Exactly -> Cost_bounds.Cost_expression.of_exact (Logic.add amount partial))
+          | Per_iteration { per; one_iteration_bound } ->
+              if cost.counter.counting <> Exactly then
+                List.iter
+                  (fun most ->
+                    Facts.add_theorem exit_ ~because:Lemma
+                      Logic.(
+                        conjunction
+                          [
+                            less_equal spent_at_exit
+                              (add entry_exact (multiply iterations_term per));
+                            less_equal (int 0) iterations_term;
+                            less_equal iterations_term most;
+                            less_equal (int 0) per;
+                          ]
+                        ==> less_equal spent_at_exit (add entry_exact (multiply most per))))
+                  most;
+              Cost_bounds.Cost_expression.of_exact
+                (Logic.subtract
+                   (match one_iteration_bound with
+                   | Some bound -> Logic.add bound partial
+                   | None -> spent_at_exit)
+                   entry_exact)
+        in
+        let loop_charge =
+          Cost_bounds.Cost_expression.plus loop_charge (Costs.without_exact_part partial_cost)
+        in
+        let loop_charge =
+          match cost.per_iteration with
+          | None -> loop_charge
+          | Some per_iteration -> (
+              let monomials = Costs.without_exact_part per_iteration in
+              match repeat_iteration_monomials monomials ~iterations ~most with
+              | Some repeated -> Cost_bounds.Cost_expression.plus loop_charge repeated
+              | None ->
+                  Cost_bounds.Cost_expression.plus loop_charge
+                    (Cost_bounds.Cost_expression.of_exact
+                       (Counters.declare_unknown_amount exit_ cost.counter)))
+        in
+        ( cost.counter,
+          Cost_bounds.Path_cost.charge_call cost.entry loop_charge
+            (exit_cost.spendable_parameters @ cost.iteration_parameters) ))
       loop.costs
   in
   State.set_costs exit_ spent

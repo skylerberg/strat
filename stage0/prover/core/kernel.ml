@@ -149,28 +149,43 @@ let merge ?value_type ~condition
         Locals.union (fun _ ty _ -> Some ty) types symbolic_state.types)
       Locals.empty paths
   in
-  let list_renamings (symbolic_state : State.symbolic_state) =
-    Locals.fold
-      (fun id joined renamings ->
-        match Locals.find_opt id symbolic_state.locals with
-        | Some incoming when incoming != joined && incoming <> joined ->
-            (incoming, joined) :: renamings
-        | _ -> renamings)
-      locals []
+  let name_joined_coefficient coefficient =
+    match coefficient with
+    | Logic.Operation (Ite, _) when not (Logic.mentions first.bound coefficient) ->
+        let symbol = Facts.declare_fresh first "spent" Logic.Int in
+        Facts.define first symbol coefficient;
+        symbol
+    | _ -> coefficient
+  in
+  let name_coefficients expression =
+    Cost_bounds.Cost_expression.with_coefficients expression
+      (List.map name_joined_coefficient (Cost_bounds.Cost_expression.coefficients expression))
   in
   let spent =
-    Costs.join_spent first.spent
-      ~paths:
-        (List.map
-           (fun (on, (symbolic_state : State.symbolic_state), _) ->
-             (on, list_renamings symbolic_state, symbolic_state.spent))
-           paths)
-      ~name:(fun amount ->
-        if Logic.mentions first.bound amount then amount
-        else
-          let symbol = Facts.declare_fresh first "spent" Logic.Int in
-          Facts.define first symbol amount;
-          symbol)
+    List.map
+      (fun (counter, _) ->
+        let path_cost_on (symbolic_state : State.symbolic_state) =
+          Option.value
+            (List.assoc_opt counter symbolic_state.spent)
+            ~default:Cost_bounds.Path_cost.zero
+        in
+        let joined =
+          match List.rev paths with
+          | (_, last, _) :: earlier ->
+              List.fold_left
+                (fun later (on, symbolic_state, _) ->
+                  Cost_bounds.Path_cost.join ~when_true:(path_cost_on symbolic_state)
+                    ~when_false:later on)
+                (path_cost_on last) earlier
+          | [] -> Cost_bounds.Path_cost.zero
+        in
+        ( counter,
+          {
+            joined with
+            charged = name_coefficients joined.charged;
+            step_potential_change = name_coefficients joined.step_potential_change;
+          } ))
+      first.spent
   in
   let value =
     let values =
@@ -334,9 +349,4 @@ let havoc (symbolic_state : State.symbolic_state) (changed : State.changed_part 
   (after, preserved)
 
 let forget_changes (symbolic_state : State.symbolic_state) (changed : State.changed_part list) =
-  let after, _ = havoc symbolic_state changed in
-  let roots =
-    List.sort_uniq compare
-      (List.map (fun (part : State.changed_part) -> (part.root, part.declared_root_type)) changed)
-  in
-  Potentials.spend_forgotten roots ~before:symbolic_state ~after
+  fst (havoc symbolic_state changed)

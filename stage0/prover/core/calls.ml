@@ -133,7 +133,6 @@ type call = {
   contract : State.contract;
   values : State.passed list;
   required : Logic.term;
-  declared_result_type : Types.ty;
   result_type : Types.ty;
   may_abort : bool;
   is_recursive : bool;
@@ -321,11 +320,9 @@ let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~appli
     None
     (Contracts.list_clause_sets call.contract)
 
-let spend (call : call) ~(before : State.symbolic_state) ~(after : State.symbolic_state) ~changed
-    ~result ~final =
+let spend (call : call) ~(before : State.symbolic_state) ~(after : State.symbolic_state) ~result =
   Amounts.spend_contract_call ~before ~after call.site call.callee call.definition call.contract
-    call.values ~changed ~result ~result_type:call.declared_result_type ~final
-    ~is_recursive:call.is_recursive ~bind_state:(fun clauses ->
+    call.values ~is_recursive:call.is_recursive ~bind_state:(fun clauses ->
       State.with_result (read_entry_state call.definition call.values after clauses) (Some result))
 
 let end_lend (call : call) ~applied ~result ~where_lent (ended : State.symbolic_state) final =
@@ -348,7 +345,7 @@ let end_lend (call : call) ~applied ~result ~where_lent (ended : State.symbolic_
         (assume_ensures call ~after:(enter after) ~changed ~applied ~result ~final:(Some final)
            (fun clause -> not (Lending.holds_where_lent clause))))
     (enter_instantiation call.at_call call.definition);
-  let after = spend call ~before:ended ~after ~changed ~result ~final:(Some final) in
+  let after = spend call ~before:ended ~after ~result in
   havoc.end_writes after;
   after
 
@@ -375,7 +372,6 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
       ~recursive_callee
       ~read_entry_state:(read_entry_state definition values)
   in
-  let declared_result_type = Encoding.substitute_declared_type symbolic_state site.type_ in
   let call =
     {
       at_call = symbolic_state;
@@ -385,8 +381,7 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
       contract;
       values;
       required;
-      declared_result_type;
-      result_type = Types.erase_views declared_result_type;
+      result_type = Encoding.substitute_type symbolic_state site.type_;
       may_abort = Callee.may_abort symbolic_state.environment definition;
       is_recursive = Option.is_some recursive_callee;
     }
@@ -442,7 +437,7 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
                ~where_lent:(List.filter (fun (position, _) -> position <> 0) changed));
       }
   | (`Lends | `Returns), _ ->
-      let after = spend call ~before:symbolic_state ~after ~changed ~result ~final:None in
+      let after = spend call ~before:symbolic_state ~after ~result in
       havoc.end_writes after;
       { symbolic_state = after; result = returned; end_lend = None }
 
@@ -510,7 +505,7 @@ let find_compiler_given_result (symbolic_state : State.symbolic_state)
   | _ -> None
 
 let call_function_value (symbolic_state : State.symbolic_state) (site : Invocation.site) ~through
-    (values : State.passed list) ~result_type ~declared_result_type =
+    (values : State.passed list) ~result_type =
   let function_type, called =
     match through with
     | Some (Types.Function function_type, called) -> (function_type, called)
@@ -520,7 +515,6 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
   let inputs = List.filter (fun (passed : State.passed) -> not passed.is_lent_capture) values in
   let entries = List.map (fun (passed : State.passed) -> passed.term) inputs in
   let is_defined = Callbacks.oblige_requires symbolic_state site called entries in
-  let before = symbolic_state in
   let havoc =
     havoc_mut symbolic_state values
       ~list_modified:(Types.list_function_modified_parts function_type)
@@ -544,8 +538,7 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
       (State.restrict_unless_proven symbolic_state is_defined)
       result_type result;
   let symbolic_state =
-    Amounts.spend_indirect_call ~before ~after:symbolic_state ~location function_type called values
-      ~changed:(List.rev havoc.written) ~result_type:declared_result_type ~result
+    Amounts.spend_indirect_call ~after:symbolic_state ~location function_type called values
   in
   if not is_unspecified_application then
     Callbacks.assume_returned
@@ -626,9 +619,7 @@ let apply_lend (symbolic_state : State.symbolic_state) (site : Invocation.site) 
     | Definition definition -> call_definition definition
     | Function_value ->
         Without_contract
-          (Some
-             (call_function_value symbolic_state site ~through values ~result_type
-                ~declared_result_type))
+          (Some (call_function_value symbolic_state site ~through values ~result_type))
     | Intrinsic { operation; type_arguments } ->
         Without_contract
           (Some

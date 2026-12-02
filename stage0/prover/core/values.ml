@@ -383,7 +383,12 @@ let apply_construct (symbolic_state : State.symbolic_state) (site : Invocation.s
           Logic.Apply (Encoding.make_constructor_symbol ty variant, List.map read_field_value shaped)
         in
         check_built symbolic_state site ty built;
-        let symbolic_state = Potentials.spend_declared_potential symbolic_state ty built in
+        let symbolic_state =
+          if Counters.counts_metric symbolic_state then
+            Counters.record_potential_change symbolic_state ~before:Cost_bounds.Cost_expression.zero
+              ~after:(Potentials.evaluate_declared_potential symbolic_state ty built)
+          else symbolic_state
+        in
         (symbolic_state, built)
     | None -> (symbolic_state, Encoding.arrive symbolic_state "built" ty)
 
@@ -461,7 +466,7 @@ let apply_specification_function (symbolic_state : State.symbolic_state) ~locati
   | Power, [ base; exponent ], _, _ ->
       (symbolic_state, Operations.make_power symbolic_state base exponent)
   | Callback_cost metric, [ function_term ], _, [ function_type ] ->
-      (symbolic_state, Amounts.make_callback_cost symbolic_state metric function_type function_term)
+      (symbolic_state, Amounts.read_callback_cost symbolic_state metric function_type function_term)
   | Callback_ensures, _, _, Types.Function function_type :: _ ->
       (symbolic_state, Callbacks.apply_callback_ensures function_type values)
   | _ -> Facts.raise_unsupported location Specification_function

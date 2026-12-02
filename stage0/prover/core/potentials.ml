@@ -12,19 +12,50 @@ type stated_potential = Quantified | Needs_ground
 
 type private_state = {
   holds_potential : bool Tables.Type_table.t;
-  holds_elements_potential : bool Tables.Type_table.t;
   buffers : buffer option Tables.Type_table.t;
   stated : stated_potential Tables.Type_table.t;
+  mutable callee_cost_values : Cost_bounds.Cost_expression.cost_term_value list;
+  mutable spendable_roots : (Locals.key * Types.ty) list;
 }
 
 let private_state =
   Private_state.make_key (fun () ->
       {
         holds_potential = Tables.Type_table.create 16;
-        holds_elements_potential = Tables.Type_table.create 16;
         buffers = Tables.Type_table.create 16;
         stated = Tables.Type_table.create 16;
+        callee_cost_values = [];
+        spendable_roots = [];
       })
+
+let record_callee_cost_value (query : Query.t) atom value =
+  let private_state = Query.read_private_state query private_state in
+  if
+    not
+      (List.exists
+         (fun (entry : Cost_bounds.Cost_expression.cost_term_value) -> entry.atom = atom)
+         private_state.callee_cost_values)
+  then
+    private_state.callee_cost_values <-
+      private_state.callee_cost_values @ [ { Cost_bounds.Cost_expression.atom; value } ]
+
+let read_cost_expression (query : Query.t) term =
+  match
+    Cost_bounds.Cost_expression.from_term term
+      (Query.read_private_state query private_state).callee_cost_values
+  with
+  | Some expression -> expression
+  | None -> Cost_bounds.Cost_expression.of_exact term
+
+let number_spendable_root (query : Query.t) root ~declared_type =
+  let private_state = Query.read_private_state query private_state in
+  let rec find_position position = function
+    | [] ->
+        private_state.spendable_roots <- private_state.spendable_roots @ [ (root, declared_type) ];
+        position
+    | (listed, _) :: rest -> if listed = root then position else find_position (position + 1) rest
+  in
+  find_position 0 private_state.spendable_roots
 
 let compute_buffer (environment : State.environment) (query : Query.t) (ty : Types.ty) =
   match Encoding.find_storage_element ty with
@@ -104,14 +135,32 @@ let find_potential_clause (environment : State.environment) (ty : Types.ty) =
   | Some (source, { potential = Some potential; _ }) -> Some (source, potential)
   | _ -> None
 
-let compute_declared_potential (symbolic_state : State.symbolic_state) (ty : Types.ty) term =
+let evaluate_declared_potential (symbolic_state : State.symbolic_state) (ty : Types.ty) term =
   match find_potential_clause symbolic_state.environment ty with
   | Some (source, written) ->
-      snd
-        (Validity.read_specification
-           (Validity.make_type_state symbolic_state source ty term)
-           written)
-  | None -> Costs.zero
+      read_cost_expression symbolic_state.query
+        (snd
+           (Validity.read_specification
+              (Validity.make_type_state symbolic_state source ty term)
+              written))
+  | None -> Cost_bounds.Cost_expression.zero
+
+let has_declared_potential (environment : State.environment) ty =
+  Option.is_some (find_potential_clause environment ty)
+
+let compute_declared_potential (symbolic_state : State.symbolic_state) (ty : Types.ty) term =
+  Cost_bounds.Cost_expression.exact (evaluate_declared_potential symbolic_state ty term)
+
+let evaluate_published_bound (symbolic_state : State.symbolic_state) (ty : Types.ty) term =
+  match Validity.find_type_clauses symbolic_state.environment ty with
+  | Some (source, { potential_bound = Some written; _ }) ->
+      Some
+        (read_cost_expression symbolic_state.query
+           (snd
+              (Validity.read_specification
+                 (Validity.make_type_state symbolic_state source ty term)
+                 written)))
+  | _ -> None
 
 let rec has_potential_with_seen (environment : State.environment) (query : Query.t) ~seen
     (declared : Types.ty) =
@@ -397,7 +446,7 @@ let state_ground_buffer_potential (top_level : State.symbolic_state) declared ty
       Facts.define top_level held (Logic.add slack elements)
   | _ -> ()
 
-let compute_potential (symbolic_state : State.symbolic_state) (declared : Types.ty) term =
+let compute_held_potential (symbolic_state : State.symbolic_state) (declared : Types.ty) term =
   if not (has_potential symbolic_state.environment symbolic_state.query declared) then Costs.zero
   else begin
     let ty = Types.erase_views declared in
@@ -433,196 +482,57 @@ let compute_potential (symbolic_state : State.symbolic_state) (declared : Types.
         held
   end
 
-let rec has_elements_potential (environment : State.environment) (query : Query.t) ~seen
-    (declared : Types.ty) =
-  let cache = (Query.read_private_state query private_state).holds_elements_potential in
-  match Tables.Type_table.find_opt cache declared with
-  | Some holds -> holds
-  | None ->
-      let holds =
-        if
-          (not (has_potential environment query declared))
-          || List.exists (Types.equal declared) seen
-        then false
-        else
-          let ty = Types.erase_views declared in
-          match Encoding.find_constructors environment ty with
-          | Some [ (None, fields) ] ->
-              let declared_fields =
-                Option.value ~default:[] (Encoding.find_declared_fields environment declared)
-              in
-              List.exists
-                (fun (field, erased_field_type) ->
-                  let field_type =
-                    Option.value ~default:erased_field_type
-                      (List.assoc_opt (None, field) declared_fields)
-                  in
-                  has_elements_potential environment query ~seen:(declared :: seen) field_type)
-                fields
-          | Some _ -> false
-          | None -> (
-              match (find_potential_clause environment ty, find_buffer environment query ty) with
-              | None, Some { element; _ } ->
-                  has_potential environment query (find_declared_element declared ~erased:element)
-              | _ -> false)
-      in
-      if holds || seen = [] then Tables.Type_table.replace cache declared holds;
-      holds
-
-let compute_elements_potential (environment : State.environment) (query : Query.t)
-    (declared : Types.ty) term =
-  if not (has_elements_potential environment query ~seen:[] declared) then Costs.zero
+let compute_potential (symbolic_state : State.symbolic_state) (declared : Types.ty) term =
+  if not (has_potential symbolic_state.environment symbolic_state.query declared) then
+    Cost_bounds.Cost_expression.zero
   else
-    let remaining_nodes = ref 32 in
-    let rec sum_elements ~enclosing (declared : Types.ty) term =
-      if !remaining_nodes <= 0 || not (has_elements_potential environment query ~seen:[] declared)
-      then Costs.zero
-      else begin
-        decr remaining_nodes;
-        let ty = Types.erase_views declared in
-        match Encoding.find_constructors environment ty with
-        | Some [ (None, fields) ] -> (
-            let declared_fields =
-              Option.value ~default:[] (Encoding.find_declared_fields environment declared)
-            in
-            try
-              List.fold_left
-                (fun total (field, erased_field_type) ->
-                  let field_type =
-                    Option.value ~default:erased_field_type
-                      (List.assoc_opt (None, field) declared_fields)
-                  in
-                  if List.exists (Types.equal field_type) (declared :: enclosing) then total
-                  else
-                    Logic.add total
-                      (sum_elements ~enclosing:(declared :: enclosing) field_type
-                         (Encoding.select_field environment ty None field term)))
-                Costs.zero fields
-            with Facts.Unsupported _ -> Costs.zero)
-        | Some _ -> Costs.zero
-        | None -> (
-            match (find_potential_clause environment ty, find_buffer environment query ty) with
-            | None, Some { element; model_of; _ }
-              when has_potential environment query (find_declared_element declared ~erased:element)
-              ->
-                sum_element_potentials query element (model_of term)
-            | _ -> Costs.zero)
-      end
-    in
-    let result = sum_elements ~enclosing:[] declared term in
-    if !remaining_nodes <= 0 then Costs.zero else result
+    Cost_bounds.Cost_expression.plus
+      (Cost_bounds.Cost_expression.of_exact (compute_held_potential symbolic_state declared term))
+      (Costs.without_exact_part
+         (evaluate_declared_potential symbolic_state (Types.erase_views declared) term))
 
-let has_declared_potential (environment : State.environment) ty =
-  Option.is_some (find_potential_clause environment ty)
+let find_visibility (environment : State.environment) (ty : Types.ty) : Cost_bounds.visibility =
+  match ty with
+  | Types.Named { path; _ } -> (
+      match Interface.Definition.find_interface environment.lookups.interface path with
+      | Some (Interface.Environment.Type_interface interface) ->
+          Cost_bounds.find_visibility
+            ~reader:(Path.locate_package environment.current)
+            {
+              package = Path.locate_package path;
+              has_public_fields = not (Types.hides_fields_from_other_packages interface);
+              has_published_bound = interface.publishes_potential_bound;
+            }
+      | _ -> Defined)
+  | _ -> Defined
 
-let compute_arguments_potential_change ~(before : State.symbolic_state)
-    ~(after : State.symbolic_state) (values : State.passed list) ~changed =
-  List.fold_left
-    (fun total (passed : State.passed) ->
-      match passed.mode with
-      | Language.Mode.Mut -> (
-          match List.assoc_opt passed.position changed with
-          | Some later ->
-              Logic.add total
-                (Logic.subtract
-                   (compute_potential after passed.declared_type later)
-                   (compute_potential before passed.declared_type passed.term))
-          | None -> total)
-      | Own -> Logic.subtract total (compute_potential before passed.declared_type passed.term)
-      | Read -> total)
-    Costs.zero values
-
-let compute_call_potential_change ~before ~after values ~changed ~result_type ~result =
-  Logic.add
-    (compute_arguments_potential_change ~before ~after values ~changed)
-    (compute_potential after result_type result)
-
-let assume_element_potential_change (symbolic_state : State.symbolic_state) (sequence : Types.ty)
-    ~before ~after ~replaced ~written =
-  if symbolic_state.spent <> [] then
-    match find_buffer symbolic_state.environment symbolic_state.query sequence with
-    | Some { element; model_of; _ } -> (
-        try
-          if has_potential symbolic_state.environment symbolic_state.query element then
-            let sum term = sum_element_potentials symbolic_state.query element (model_of term) in
-            Facts.assume symbolic_state
-              (Logic.equal (sum after)
-                 (Logic.add
-                    (Logic.subtract (sum before)
-                       (compute_potential symbolic_state element replaced))
-                    (compute_potential symbolic_state element written)))
-        with Facts.Unsupported _ -> ())
-    | None -> ()
-
-let spend_declared_potential (symbolic_state : State.symbolic_state) ty term =
-  Counters.spend symbolic_state (fun (counter : Costs.counter) ->
-      if counter.amortized then
-        Counters.count_declared_potential symbolic_state.environment symbolic_state.query ~of_:ty
-          (compute_declared_potential symbolic_state ty term)
-      else Costs.zero)
-
-let compute_enclosing_change ~(before : State.symbolic_state) ~(after : State.symbolic_state)
-    (place : Mir.place) ~place_type ~read =
-  let measure_declared (at : State.symbolic_state) prefix =
-    let ty = place_type at prefix in
-    if has_declared_potential before.environment ty then
-      compute_declared_potential at ty (read (State.without_obligations at) prefix)
-    else Costs.zero
-  in
-  snd
-    (List.fold_left
-       (fun (prefix, total) (projection : Mir.projection) ->
-         let base = { place with Mir.projections = prefix } in
-         ( prefix @ [ projection ],
-           match projection with
-           | Field _ | Variant_field _ ->
-               Logic.add total
-                 (Counters.count_declared_potential before.environment before.query
-                    ~of_:(place_type after base)
-                    (Logic.subtract (measure_declared after base) (measure_declared before base)))
-           | Element _ | Range _ -> total ))
-       ([], Costs.zero) place.Mir.projections)
-
-let spend_enclosing_change ~before ~(after : State.symbolic_state) alternatives ~place_type ~read =
-  let parts =
-    List.filter
-      (fun (_, (place : Mir.place)) ->
-        place.projections <> [] && match place.root with Local _ -> true | _ -> false)
-      alternatives
-  in
-  if
-    parts = []
-    || not (List.exists (fun ((counter : Costs.counter), _) -> counter.amortized) after.spent)
-  then after
+let compute_entry_potential (symbolic_state : State.symbolic_state) (declared : Types.ty) term =
+  if not (has_potential symbolic_state.environment symbolic_state.query declared) then
+    Some Cost_bounds.Cost_expression.zero
   else
-    let change =
-      lazy
-        (List.fold_left
-           (fun total (condition, place) ->
-             Logic.add total
-               (Costs.make_conditional_amount condition
-                  (compute_enclosing_change ~before:(State.restrict before condition)
-                     ~after:(State.restrict after condition) place ~place_type ~read)))
-           Costs.zero parts)
-    in
-    Counters.spend after (fun (counter : Costs.counter) ->
-        if counter.amortized then Lazy.force change else Costs.zero)
+    let ty = Types.erase_views declared in
+    match find_visibility symbolic_state.environment ty with
+    | Defined -> Some (compute_potential symbolic_state declared term)
+    | Published | Hidden -> evaluate_published_bound symbolic_state ty term
 
-let spend_forgotten roots ~(before : State.symbolic_state) ~(after : State.symbolic_state) =
-  let measure (at : State.symbolic_state) =
-    List.fold_left
-      (fun total (root, ty) ->
-        match Locals.find_opt root at.locals with
-        | Some term -> Logic.add total (compute_potential at ty term)
-        | None -> total)
-      Costs.zero roots
+let list_entry_potentials (symbolic_state : State.symbolic_state)
+    (path_cost : Cost_bounds.Path_cost.t) =
+  let spendable_roots =
+    (Query.read_private_state symbolic_state.query private_state).spendable_roots
   in
-  Counters.spend after (fun (counter : Costs.counter) ->
-      if counter.amortized then
-        Counters.count_whole_potential before.environment before.query
-          (Logic.subtract (Logic.at_least_zero (measure after)) (measure before))
-      else Costs.zero)
-
-let spend_provided (symbolic_state : State.symbolic_state) potential =
-  Counters.spend symbolic_state (fun (counter : Costs.counter) ->
-      if counter.amortized || counter.counting <> Units then Costs.zero else Lazy.force potential)
+  let entry = State.without_obligations (State.at_entry symbolic_state) in
+  List.filter_map
+    (fun (parameter : Cost_bounds.parameter) ->
+      match parameter with
+      | Explicit index -> (
+          match List.nth_opt spendable_roots index with
+          | Some (root, declared_type) -> (
+              match Locals.find_opt root symbolic_state.old_locals with
+              | Some term ->
+                  Option.map
+                    (fun entry_potential -> { Cost_bounds.parameter; entry_potential })
+                    (compute_entry_potential entry declared_type term)
+              | None -> None)
+          | None -> None)
+      | Provider _ -> None)
+    path_cost.spendable_parameters

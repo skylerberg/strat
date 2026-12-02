@@ -236,12 +236,7 @@ let write_resolved (symbolic_state : State.symbolic_state) run (place : Mir.plac
             in
             let element = rebuilt replaced in
             if rest <> [] then check_element symbolic_state ~origin part_type element;
-            let after =
-              Intrinsics.write_sequence_element symbolic_state base_type whole index element
-            in
-            Potentials.assume_element_potential_change symbolic_state base_type ~before:whole ~after
-              ~replaced ~written:element;
-            after
+            Intrinsics.write_sequence_element symbolic_state base_type whole index element
         | Range { node; start; stop; origin; _ } ->
             let _, viewed, start, stop =
               Intrinsics.apply_range symbolic_state ~node { origin; type_ = part_type } ~base_type
@@ -289,14 +284,53 @@ let write_alternatives (symbolic_state : State.symbolic_state) run alternatives 
               | _ -> symbolic_state))
         symbolic_state alternatives
 
+let measure_enclosing_potentials (at : State.symbolic_state) run (place : Mir.place) =
+  snd
+    (List.fold_left
+       (fun (prefix, total) (projection : Mir.projection) ->
+         let base = { place with Mir.projections = prefix } in
+         ( prefix @ [ projection ],
+           match projection with
+           | Field _ | Variant_field _ ->
+               let ty = compute_place_type at run base in
+               if Potentials.has_declared_potential at.environment ty then
+                 Cost_bounds.Cost_expression.plus total
+                   (Potentials.evaluate_declared_potential at ty
+                      (read_resolved (State.without_obligations at) run base))
+               else total
+           | Element _ | Range _ -> total ))
+       ([], Cost_bounds.Cost_expression.zero)
+       place.Mir.projections)
+
+let record_enclosing_changes ~(before : State.symbolic_state) ~(after : State.symbolic_state) run
+    alternatives =
+  if not (Counters.counts_metric after) then after
+  else
+    List.fold_left
+      (fun recorded (condition, (place : Mir.place)) ->
+        match place.Mir.root with
+        | Local _ when place.Mir.projections <> [] ->
+            let weigh expression =
+              match condition with
+              | Logic.Boolean true -> expression
+              | _ ->
+                  Cost_bounds.Cost_expression.times expression
+                    (Logic.ite condition (Logic.int 1) (Logic.int 0))
+            in
+            Counters.record_potential_change recorded
+              ~before:
+                (weigh (measure_enclosing_potentials (State.restrict before condition) run place))
+              ~after:
+                (weigh (measure_enclosing_potentials (State.restrict after condition) run place))
+        | Local _ | Constant _ | Literal _ -> recorded)
+      after alternatives
+
 let write_through (symbolic_state : State.symbolic_state) run (place : Mir.place) ~check_element
     new_value =
   let alternatives = resolve_aliases symbolic_state run place in
-  Potentials.spend_enclosing_change ~before:symbolic_state
+  record_enclosing_changes ~before:symbolic_state
     ~after:(write_alternatives symbolic_state run alternatives ~check_element new_value)
-    alternatives
-    ~place_type:(fun at place -> compute_place_type at run place)
-    ~read:(fun at place -> read_resolved at run place)
+    run alternatives
 
 let check_changed_element (symbolic_state : State.symbolic_state) ~origin element_type element =
   Validity.check_valid symbolic_state
@@ -344,8 +378,6 @@ let compute_changes ?(also = []) (environment : State.environment) run
                 {
                   State.root;
                   root_description = describe_root symbolic_state run.infos.(local);
-                  declared_root_type =
-                    Encoding.substitute_declared_type symbolic_state run.infos.(local).type_;
                   fields = Mir.list_leading_fields place.Mir.projections;
                 }
             else None
@@ -408,6 +440,33 @@ let find_argument_place run (mode : Language.Mode.t) (value : Mir.operand) =
   | Mut, Borrow { place; _ } -> Some (make_passed_place run place)
   | Mut, (Use _ | Take _ | Immediate _) | (Read | Own), _ -> None
 
+let list_place_roots (symbolic_state : State.symbolic_state) run (place : Mir.place) =
+  List.fold_left
+    (fun roots (_, (resolved : Mir.place)) ->
+      match resolved.Mir.root with
+      | Local local ->
+          let root = Locals.make_key run.infos local in
+          if List.exists (fun (listed : State.passed_root) -> listed.root = root) roots then roots
+          else
+            roots
+            @ [
+                {
+                  State.root;
+                  declared_root_type =
+                    Encoding.substitute_declared_type symbolic_state run.infos.(local).type_;
+                };
+              ]
+      | Constant _ | Literal _ -> roots)
+    []
+    (resolve_aliases symbolic_state run place)
+
+let list_argument_roots (symbolic_state : State.symbolic_state) run (mode : Language.Mode.t)
+    (value : Mir.operand) =
+  match (mode, value) with
+  | Mut, Borrow { place; _ } | Own, (Take { place; _ } | Use { place; _ }) ->
+      list_place_roots symbolic_state run place
+  | Mut, (Use _ | Take _ | Immediate _) | Own, (Borrow _ | Immediate _) | Read, _ -> []
+
 let evaluate_call_values (symbolic_state : State.symbolic_state) run ~at (callee : Callee.t)
     (arguments : Mir.argument list) =
   Lambdas.make_passed_values symbolic_state ~at callee
@@ -430,8 +489,7 @@ let evaluate_call_values (symbolic_state : State.symbolic_state) run ~at (callee
                  origin = find_operand_origin value;
                  passed_place = find_argument_place run mode value;
                  type_ = compute_operand_type symbolic_state value;
-                 declared_type =
-                   Encoding.substitute_declared_type symbolic_state (Mir.extract_operand_type value);
+                 roots = list_argument_roots symbolic_state run mode value;
                  term =
                    State.reading_callback symbolic_state (fun reading ->
                        read_operand reading run value);
@@ -629,7 +687,7 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
         ~types:(List.map (compute_operand_type symbolic_state) arguments)
   | Specification (Callee_cost { metric; callee }) ->
       ( symbolic_state,
-        Amounts.compute_method_cost symbolic_state metric
+        Amounts.compute_callee_cost symbolic_state metric
           (Callee.resolve symbolic_state callee ~is_lending:false ~uses:Types.no_capabilities) )
   | Specification (Map entries) ->
       Values.apply_map_literal symbolic_state ~ty ~location
@@ -803,31 +861,17 @@ and read_provide (symbolic_state : State.symbolic_state) run origin target provi
         ~deep:true
         ~moment:(When_passed { at = location; callee = None }))
     provided;
-  let provider_potential =
-    lazy
-      (List.fold_left
-         (fun total (implementation : Mir.provided) ->
-           Logic.add total
-             (Potentials.compute_potential symbolic_state
-                (Encoding.substitute_type symbolic_state implementation.type_)
-                (read_operand (State.without_obligations symbolic_state) run implementation.value)))
-         Costs.zero provided)
-  in
   State.run_providing symbolic_state provided (fun ~pop inside_provide ->
       let refresh (inside : State.symbolic_state) =
         pop
-          (Potentials.spend_provided
-             (List.fold_left
-                (fun symbolic_state place ->
-                  let root =
-                    { (expand_place symbolic_state run place) with Mir.projections = [] }
-                  in
-                  refresh_place symbolic_state
-                    (compute_place_type symbolic_state run root)
-                    (make_passed_place run root))
-                inside
-                (Mir.list_mut_provided_places provided))
-             provider_potential)
+          (List.fold_left
+             (fun symbolic_state place ->
+               let root = { (expand_place symbolic_state run place) with Mir.projections = [] } in
+               refresh_place symbolic_state
+                 (compute_place_type symbolic_state run root)
+                 (make_passed_place run root))
+             inside
+             (Mir.list_mut_provided_places provided))
       in
       let read = read_providing run ~refresh (fun () -> read_block inside_provide run body) in
       write_assignment run target (Option.map (fun (after, term) -> (refresh after, term)) read))
@@ -1099,6 +1143,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
           {
             cursor = make_passed_place run cursor;
             cursor_type = compute_place_type symbolic_state run cursor;
+            cursor_roots = list_place_roots symbolic_state run cursor;
             next = resolve_callee symbolic_state next ~is_lending:false;
             next_origin;
           }
@@ -1161,9 +1206,6 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
         (fun symbolic_state ->
           compute_changes ~also:iterated symbolic_state.environment run symbolic_state
             [ loop_bindings; body ]);
-      compute_changed_by_body =
-        (fun symbolic_state ->
-          compute_changes symbolic_state.environment run symbolic_state [ loop_bindings; body ]);
       run_body;
       bind_parts = (fun symbolic_state -> bind_parts symbolic_state run);
     }

@@ -2,9 +2,8 @@ type call_amount = {
   call : Catalog.Prover.quoted;
   callee : Path.t;
   states_cost : bool;
-  counts_potential : bool;
   counter : Costs.counter;
-  amount : Logic.term;
+  charge : Cost_bounds.Cost_expression.t;
 }
 
 type private_state = { mutable call_amounts : call_amount list }
@@ -27,22 +26,6 @@ let compute_amount_within (symbolic_state : State.symbolic_state) (counter : Cos
   match counter.counting with
   | Units -> bound
   | At_most | Exactly -> declare_bounded_amount symbolic_state bound
-
-let compute_promised_amount (symbolic_state : State.symbolic_state) (counter : Costs.counter)
-    (bound : Mir.bound) ~evaluate ~is_recursive_call ~exact_target ~is_converted =
-  match (bound, counter.counting) with
-  | Order_of amount, Units ->
-      let amount = evaluate amount in
-      if is_recursive_call then
-        let hypothesis = Logic.at_least_zero (Costs.bound amount) in
-        if counter.resource = Metric Time then Logic.add hypothesis (Logic.int 1) else hypothesis
-      else Costs.units (if is_converted then amount else Costs.reduce_constants amount)
-  | (At_most amount | Exactly amount), Units -> Logic.at_least_zero (evaluate amount)
-  | At_most amount, (At_most | Exactly) -> declare_bounded_amount symbolic_state (evaluate amount)
-  | Exactly amount, (At_most | Exactly) ->
-      let amount = evaluate amount in
-      if exact_target then amount else declare_bounded_amount symbolic_state amount
-  | Order_of _, _ -> Counters.declare_unknown_amount symbolic_state counter
 
 let make_may_be_target (symbolic_state : State.symbolic_state) term ty target =
   if term = target then Logic.Boolean true
@@ -149,148 +132,268 @@ let passes_lambda_assuming_recursive_costs (query : Query.t) (values : State.pas
     (fun (passed : State.passed) -> Counters.assumes_recursive_costs query passed.term)
     values
 
+let find_exact_amount (symbolic_state : State.symbolic_state) (counter : Costs.counter)
+    (charge : Costs.charge) =
+  if
+    Cost_bounds.Cost_expression.coefficient_count charge.amount = 1
+    && charge.spendable_parameters = []
+  then Cost_bounds.Cost_expression.exact charge.amount
+  else Counters.declare_unknown_amount symbolic_state counter
+
+let make_callee_shape (query : Query.t) (after : State.symbolic_state) (counter : Costs.counter)
+    (cost : Mir.cost) amount ~is_recursive_call ~is_exact_target : Cost_bounds.shape =
+  match cost.bound with
+  | Order_of _ ->
+      let growth = Costs.reduce_constants amount in
+      Asymptotic
+        (if is_recursive_call then Cost_bounds.Cost_expression.of_exact growth
+         else Potentials.read_cost_expression query growth)
+  | Exactly _ when is_exact_target -> Exactly (Cost_bounds.Cost_expression.of_exact amount)
+  | At_most _ | Exactly _ ->
+      At_most (Cost_bounds.Cost_expression.of_exact (compute_amount_within after counter amount))
+
+let convert_clause_resource (cost : Mir.cost) ~receiving : Cost_bounds.resource =
+  match cost.resource with
+  | Metric metric -> Costs.convert_metric metric
+  | Calls (Function_parameter local) ->
+      let rec find_position position = function
+        | [] ->
+            receiving := !receiving @ [ local ];
+            position
+        | listed :: rest -> if listed = local then position else find_position (position + 1) rest
+      in
+      Calls (Function_parameter (find_position 0 !receiving))
+  | Calls (Capability capability) -> Calls (Capability capability)
+  | Calls (Capability_method (capability, name)) -> Calls (Capability_method (capability, name))
+
+let list_lent_parameters (after : State.symbolic_state) (values : State.passed list)
+    ~capability_method =
+  let explicit =
+    List.fold_left
+      (fun parameters (passed : State.passed) ->
+        match passed.mode with
+        | Language.Mode.Mut | Own ->
+            List.fold_left
+              (fun parameters ({ root; declared_root_type } : State.passed_root) ->
+                if Locals.mem root after.old_locals then
+                  let parameter =
+                    Cost_bounds.Explicit
+                      (Potentials.number_spendable_root after.query root
+                         ~declared_type:declared_root_type)
+                  in
+                  if List.mem parameter parameters then parameters else parameters @ [ parameter ]
+                else parameters)
+              parameters passed.roots
+        | Read -> parameters)
+      [] values
+  in
+  match capability_method with
+  | Some (capability, _) -> explicit @ [ Cost_bounds.Provider capability ]
+  | None -> explicit
+
+let read_clause_amount (at : State.symbolic_state) (cost : Mir.cost) =
+  match cost.bound with
+  | Order_of amount | At_most amount | Exactly amount ->
+      snd (Validity.read_specification (State.without_obligations at) amount)
+
+let charge_matching_costs (query : Query.t) (after : State.symbolic_state) (counter : Costs.counter)
+    ~callee ~matching_state ~(costs : (int * Mir.cost) list) ~is_recursive_call ~values
+    ~capability_method : Costs.charge =
+  let own_bound_atom =
+    match counter.resource with
+    | Metric metric ->
+        let atom = Logic.Symbol.Callee_cost { metric; callee } in
+        if Cost_promises.is_own_bound_atom query atom then Some atom else None
+    | Calls _ -> None
+  in
+  match own_bound_atom with
+  | Some atom ->
+      let has_plain_bound = List.exists (fun (_, (cost : Mir.cost)) -> not cost.amortized) costs in
+      {
+        amount = Cost_bounds.Cost_expression.of_exact (Logic.Symbol atom);
+        spendable_parameters =
+          (if (not counter.amortized) && not has_plain_bound then
+             list_lent_parameters after values ~capability_method
+           else []);
+      }
+  | None -> (
+      let receiving = ref [] in
+      let bounds =
+        List.map
+          (fun (clause, (cost : Mir.cost)) ->
+            let is_exact_target =
+              match (cost.resource, counter.resource) with
+              | Calls (Capability _), Calls (Capability_method _) -> false
+              | _ -> true
+            in
+            {
+              Cost_bounds.reference = { owner = Named_function callee; clause };
+              bound =
+                {
+                  resource = convert_clause_resource cost ~receiving;
+                  kind = Costs.convert_kind ~amortized:cost.amortized;
+                  shape =
+                    make_callee_shape query after counter cost
+                      (read_clause_amount matching_state cost)
+                      ~is_recursive_call ~is_exact_target;
+                  condition = cost.holds_when;
+                };
+            })
+          costs
+      in
+      let counted = Cost_promises.convert_resource query counter.resource in
+      let reaches : Cost_bounds.target_reach list =
+        match (counted, counter.resource) with
+        | Calls target, Calls (Through _) ->
+            [
+              {
+                counted = target;
+                reach =
+                  Tracked
+                    {
+                      is_call_of_target = false;
+                      receiving_targets =
+                        List.mapi
+                          (fun position _ -> Cost_bounds.Function_parameter position)
+                          !receiving;
+                    };
+              };
+            ]
+        | Calls target, _ ->
+            [
+              {
+                counted = target;
+                reach = Tracked { is_call_of_target = false; receiving_targets = [ target ] };
+              };
+            ]
+        | (Time | Allocations | Allocated_bytes), _ -> []
+      in
+      let is_in_cycle =
+        is_recursive_call
+        && List.for_all
+             (fun (callee_bound : Cost_bounds.callee_bound) ->
+               Cost_bounds.is_exact callee_bound.bound.shape)
+             bounds
+      in
+      let call_charge =
+        Cost_bounds.charge_call
+          (Costs.convert_kind ~amortized:counter.amortized)
+          counted
+          {
+            bounds;
+            is_in_cycle;
+            lent_or_transferred_parameters = list_lent_parameters after values ~capability_method;
+            reaches;
+          }
+      in
+      let call_step =
+        if is_in_cycle && counter.resource = Metric Time then Logic.int 1 else Costs.zero
+      in
+      match call_charge.charge with
+      | Some amount ->
+          {
+            amount =
+              Cost_bounds.Cost_expression.plus amount
+                (Cost_bounds.Cost_expression.of_exact call_step);
+            spendable_parameters = call_charge.spendable_parameters;
+          }
+      | None -> Costs.make_exact_charge (Counters.declare_unknown_amount after counter))
+
 let compute_callee_amount ?(method_cost : (Language.Metric.t -> Logic.term) option)
-    ?capability_method ?(is_recursive = false) ?(clauses : State.clauses list = []) ?bind_state
-    ?(counts_provider_potential = false) (query : Query.t) (after : State.symbolic_state) ~uses
-    ~(values : State.passed list) (counter : Costs.counter) =
-  let make_counted amount = Costs.make_counted_charge counter amount in
+    ?capability_method ?(is_recursive = false) ?callee ?(clauses : State.clauses list = [])
+    ?bind_state (query : Query.t) (after : State.symbolic_state) ~uses ~(values : State.passed list)
+    (counter : Costs.counter) : Costs.charge =
   let unknown () = Counters.declare_unknown_amount after counter in
   match (capability_method, counter.resource) with
   | Some (capability, name), Calls (Capability counted | Capability_method (counted, _)) ->
-      make_counted
+      Costs.make_exact_charge
         (compute_capability_amount after ~uses counted counter ~direct:(fun () ->
              match counter.resource with
              | _ when not (Path.equal counted capability) -> unknown ()
              | Calls (Capability_method (_, method_)) when method_ <> name -> Costs.zero
              | Calls _ | Metric _ -> Logic.int 1))
-  | Some _, Calls (Through _) -> make_counted Costs.zero
+  | Some _, Calls (Through _) -> Costs.make_exact_charge Costs.zero
   | _ -> (
       if is_recursive && counter.counting = Units then Counters.note_recursive_cost_assumed query;
       let is_recursive_call =
         is_recursive && counter.counting = Units && Cost_promises.is_bounded query counter
       in
       let bind_state = Option.value bind_state ~default:(fun _ -> after) in
-      let list_matching_costs (clauses : State.clauses) =
-        let symbolic_state = bind_state clauses in
-        List.filter_map
-          (fun (cost : Mir.cost) ->
-            if Costs.is_same_resource cost ~locals:symbolic_state.locals counter then
-              Some (symbolic_state, cost)
-            else None)
-          clauses.costs
-      in
-      let counts_potential (cost : Mir.cost) =
-        cost.amortized
-        || (counts_provider_potential && match cost.bound with Order_of _ -> true | _ -> false)
-      in
-      let compute_amount ((symbolic_state : State.symbolic_state), (cost : Mir.cost)) =
-        let exact_target =
-          match (cost.resource, counter.resource) with
-          | Calls (Capability _), Calls (Capability_method _) -> false
-          | _ -> true
+      let first_matching =
+        let rec find_first offset = function
+          | [] -> None
+          | (clause_set : State.clauses) :: later -> (
+              let matching_state = bind_state clause_set in
+              match
+                List.filter_map
+                  (fun (index, (cost : Mir.cost)) ->
+                    if Costs.is_same_resource cost ~locals:matching_state.locals counter then
+                      Some (offset + index, cost)
+                    else None)
+                  (List.mapi (fun index cost -> (index, cost)) clause_set.costs)
+              with
+              | [] -> find_first (offset + List.length clause_set.costs) later
+              | costs -> Some (matching_state, costs))
         in
-        let counts_potential = counts_potential cost in
-        {
-          Costs.amount =
-            compute_promised_amount after counter cost.bound
-              ~evaluate:(fun amount -> snd (Validity.read_specification symbolic_state amount))
-              ~is_recursive_call ~exact_target
-              ~is_converted:(counts_potential <> counter.amortized);
-          counted = (if counts_potential then Potential_change else No_potential);
-        }
+        find_first 0 clauses
       in
-      let find_first_clauses () =
-        let amortized_first = counter.amortized in
-        List.find_map
-          (fun clauses ->
-            match list_matching_costs clauses with
-            | [] -> None
-            | costs ->
-                let amortized, plain =
-                  List.partition (fun (_, (cost : Mir.cost)) -> cost.amortized) costs
-                in
-                Some (if amortized_first then amortized @ plain else plain @ amortized))
-          clauses
+      let charge_matching (matching_state, costs) =
+        match callee with
+        | Some callee ->
+            charge_matching_costs query after counter ~callee ~matching_state ~costs
+              ~is_recursive_call ~values ~capability_method
+        | None -> Costs.make_exact_charge (unknown ())
       in
       if
         counter.counting = Units && (not is_recursive_call)
         && passes_lambda_assuming_recursive_costs query values
-      then make_counted (unknown ())
+      then Costs.make_exact_charge (unknown ())
       else
         match counter.resource with
         | Calls (Capability capability | Capability_method (capability, _)) ->
-            make_counted
+            Costs.make_exact_charge
               (compute_capability_amount after ~uses capability counter ~direct:(fun () ->
-                   match find_first_clauses () with
-                   | Some (clause :: _) -> (compute_amount clause).amount
-                   | Some [] | None -> unknown ()))
+                   match first_matching with
+                   | Some matched -> find_exact_amount after counter (charge_matching matched)
+                   | None -> unknown ()))
         | Calls (Through term) -> (
             match make_reach_formula after values term with
-            | Logic.Boolean false -> make_counted Costs.zero
-            | reaches ->
-                let receiving =
-                  List.filter_map
-                    (fun (passed : State.passed) ->
-                      if passed.term = term then Some passed.position else None)
-                    values
+            | Logic.Boolean false -> Costs.make_exact_charge Costs.zero
+            | reaches -> (
+                let receiving_count =
+                  List.length
+                    (List.filter (fun (passed : State.passed) -> passed.term = term) values)
                 in
                 let captured =
                   List.exists
                     (fun (passed : State.passed) -> lambda_captures_target query passed.term term)
                     values
                 in
-                make_counted
-                  (match find_first_clauses () with
-                  | Some clauses
-                    when (not captured)
-                         && List.length clauses >= List.length receiving
-                         && receiving <> [] ->
-                      List.fold_left
-                        (fun total clause -> Logic.add total (compute_amount clause).amount)
-                        Costs.zero clauses
-                  | _ -> Costs.make_conditional_amount reaches (unknown ())))
-        | Metric _ -> (
-            match find_first_clauses () with
-            | Some (((_, first) as clause) :: rest) ->
-                let alike =
-                  List.filter
-                    (fun (_, (cost : Mir.cost)) ->
-                      cost.amortized = first.amortized
-                      && counts_potential cost = counts_potential first)
-                    rest
-                in
-                List.fold_left
-                  (fun (least : Costs.charge) clause ->
-                    {
-                      least with
-                      amount = Logic.smaller least.amount (compute_amount clause).amount;
-                    })
-                  (compute_amount clause) alike
-            | Some [] | None -> (
-                match (method_cost, counter.resource, counter.counting) with
-                | Some compute_cost, Metric Time, Units ->
-                    {
-                      Costs.amount = Logic.add (compute_cost Time) (Logic.int 1);
-                      counted = Potential_growth;
-                    }
-                | Some compute_cost, Metric ((Allocations | Allocated_bytes) as metric), _ ->
-                    {
-                      Costs.amount = compute_amount_within after counter (compute_cost metric);
-                      counted = No_potential;
-                    }
-                | _ -> make_counted (unknown ()))))
+                match first_matching with
+                | Some ((_, costs) as matched)
+                  when (not captured) && List.length costs >= receiving_count && receiving_count > 0
+                  ->
+                    charge_matching matched
+                | Some _ | None ->
+                    Costs.make_exact_charge (Costs.make_conditional_amount reaches (unknown ()))))
+        | Metric metric -> (
+            match (first_matching, method_cost, counter.counting) with
+            | Some matched, _, _ -> charge_matching matched
+            | None, Some compute_cost, Units when metric = Time ->
+                let amount = Logic.add (compute_cost Time) (Logic.int 1) in
+                { amount = Potentials.read_cost_expression query amount; spendable_parameters = [] }
+            | None, Some compute_cost, _ when metric <> Time ->
+                Costs.make_exact_charge (compute_amount_within after counter (compute_cost metric))
+            | None, _, _ -> Costs.make_exact_charge (unknown ())))
 
 let compute_intrinsic_amount (symbolic_state : State.symbolic_state) operation
     (values : State.passed list) (counter : Costs.counter) =
   let cost = Intrinsic.classify_cost operation in
-  let count amount = { Costs.amount; counted = No_potential } in
-  let unknown () =
-    Costs.make_counted_charge counter (Counters.declare_unknown_amount symbolic_state counter)
-  in
+  let unknown () = Counters.declare_unknown_amount symbolic_state counter in
   match counter.resource with
   | Metric Time -> (
       match (cost.time, counter.counting) with
-      | Constant_time, _ -> count Costs.zero
+      | Constant_time, _ -> Costs.zero
       | Linear_in position, Units -> (
           match
             Option.bind
@@ -301,100 +404,128 @@ let compute_intrinsic_amount (symbolic_state : State.symbolic_state) operation
                   (Encoding.find_storage_element passed.type_))
           with
           | Some (element, term) ->
-              count
-                (Models.make_sequence_length element
-                   (Intrinsics.make_buffer_model Storage element term))
+              Models.make_sequence_length element
+                (Intrinsics.make_buffer_model Storage element term)
           | None -> unknown ())
       | (Linear_in _ | Unbounded_time), _ -> unknown ())
   | Metric (Allocations | Allocated_bytes) -> (
-      match cost.allocations with
-      | No_allocations -> count Costs.zero
-      | Unknown_allocations -> unknown ())
-  | Calls _ -> Costs.make_counted_charge counter Costs.zero
+      match cost.allocations with No_allocations -> Costs.zero | Unknown_allocations -> unknown ())
+  | Calls _ -> Costs.zero
+
+let find_stated_callback_charge (costs : Types.cost list) (metric : Language.Metric.t) callee_term =
+  match Costs.list_stated_bounds costs metric ~amortized:false with
+  | Order_of :: _ ->
+      Some (Cost_bounds.domination_constant { owner = Function_value callee_term; clause = 0 })
+  | (No_more_than limit | Exactly_cost limit) :: _ ->
+      Some (Cost_bounds.Cost_expression.of_exact (Logic.Integer limit))
+  | [] -> None
 
 let make_callback_cost (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)
     (ty : Types.ty) term =
   let stated_by_type =
     match ty with
-    | Types.Function { costs; _ } -> Costs.find_stated_operand costs metric
+    | Types.Function { costs; _ } -> find_stated_callback_charge costs metric term
+    | _ -> None
+  in
+  let stated_by_its_signature () =
+    match term with
+    | Logic.Symbol (Function_value { callee; _ }) ->
+        Option.bind (Contracts.read_signature symbolic_state.environment callee)
+          (fun (signature : Types.signature) ->
+            find_stated_callback_charge signature.costs metric term)
     | _ -> None
   in
   match stated_by_type with
   | Some stated -> stated
-  | None ->
-      let sort = Encoding.sort_of ty in
-      let symbol = Logic.Symbol.Callback_cost { metric; sort } in
-      let cost = Logic.Apply (symbol, [ term ]) in
-      let least = Costs.least_amount (Metric metric) in
-      let stated_by_its_signature =
-        match term with
-        | Logic.Symbol (Function_value { callee; _ }) ->
-            Option.bind (Contracts.read_signature symbolic_state.environment callee)
-              (fun (signature : Types.signature) ->
-                Costs.find_stated_operand signature.costs metric)
-        | _ -> None
-      in
-      let known_cost =
-        match stated_by_its_signature with
-        | Some _ as stated -> stated
-        | None -> Counters.read_lambda_cost symbolic_state.query term metric
-      in
-      (match known_cost with
-      | None ->
-          Facts.add_theorem symbolic_state ~because:(Specifies cost) (Logic.less_equal least cost)
-      | Some value -> Facts.define symbolic_state cost (Logic.larger least value));
-      cost
+  | None -> (
+      match stated_by_its_signature () with
+      | Some stated -> stated
+      | None -> (
+          match Counters.read_lambda_cost symbolic_state.query term metric with
+          | Some lambda_cost -> lambda_cost
+          | None ->
+              let cost =
+                Logic.Apply
+                  (Logic.Symbol.Callback_cost { metric; sort = Encoding.sort_of ty }, [ term ])
+              in
+              Facts.add_theorem symbolic_state ~because:(Specifies cost)
+                (Logic.less_equal (Costs.least_amount (Metric metric)) cost);
+              Cost_bounds.Cost_expression.of_exact cost))
+
+let read_callback_cost (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)
+    (ty : Types.ty) term =
+  let charge = make_callback_cost symbolic_state metric ty term in
+  if Cost_bounds.Cost_expression.coefficient_count charge = 1 then
+    Cost_bounds.Cost_expression.exact charge
+  else
+    let cost = Facts.declare_fresh symbolic_state "time" Logic.Int in
+    Facts.add_theorem symbolic_state ~because:(Specifies cost)
+      (Logic.less_equal (Costs.least_amount (Metric metric)) cost);
+    (match cost with
+    | Logic.Symbol atom -> Potentials.record_callee_cost_value symbolic_state.query atom charge
+    | _ -> ());
+    cost
 
 let compute_function_value_amount (symbolic_state : State.symbolic_state) ~location
-    (function_type : Types.function_type) callee_term ~values (counter : Costs.counter) =
-  let make_counted amount = Costs.make_counted_charge counter amount in
-  let compute_call_amount metric =
-    let make_cost () =
-      make_callback_cost symbolic_state metric (Types.Function function_type) callee_term
-    in
-    let make_plain amount = { Costs.amount; counted = No_potential } in
+    (function_type : Types.function_type) callee_term ~values (counter : Costs.counter) :
+    Costs.charge =
+  let unknown () = Counters.declare_unknown_amount symbolic_state counter in
+  let compute_call_amount metric : Costs.charge =
     match
       ( counter.amortized,
         Costs.list_stated_bounds function_type.costs metric ~amortized:true,
         counter.counting )
     with
-    | true, Order_of :: _, Units -> { Costs.amount = Logic.int 1; counted = Potential_change }
+    | true, Order_of :: _, Units ->
+        {
+          amount =
+            Cost_bounds.domination_constant { owner = Function_value callee_term; clause = 1 };
+          spendable_parameters = [];
+        }
+    | _, _, (At_most | Exactly)
+      when match Costs.list_stated_bounds function_type.costs metric ~amortized:false with
+           | Exactly_cost _ :: _ -> true
+           | _ -> false ->
+        Costs.make_exact_charge
+          (Cost_bounds.Cost_expression.exact
+             (make_callback_cost symbolic_state metric (Types.Function function_type) callee_term))
     | _ -> (
-        match
-          (Costs.list_stated_bounds function_type.costs metric ~amortized:false, counter.counting)
-        with
-        | Order_of :: _, Units -> make_plain (Logic.int 1)
-        | Exactly_cost amount :: _, (At_most | Exactly) -> make_plain (Logic.Integer amount)
-        | _, (Units | At_most) ->
-            make_plain (compute_amount_within symbolic_state counter (make_cost ()))
-        | _, Exactly ->
-            let cost = make_cost () in
-            if cost <> Costs.zero then
-              Obligations.oblige
-                ~holds_when:(Counters.read_condition symbolic_state counter)
-                symbolic_state location
-                (Upper_bound_in_exact_cost { metric; call = { at = location; callee = None } })
-                (Logic.equal cost Costs.zero);
-            make_plain cost)
+        let callback_cost =
+          make_callback_cost symbolic_state metric (Types.Function function_type) callee_term
+        in
+        if Cost_bounds.Cost_expression.coefficient_count callback_cost <> 1 then
+          { amount = callback_cost; spendable_parameters = [] }
+        else
+          let exact = Cost_bounds.Cost_expression.exact callback_cost in
+          match counter.counting with
+          | Units | At_most ->
+              Costs.make_exact_charge (compute_amount_within symbolic_state counter exact)
+          | Exactly ->
+              if exact <> Costs.zero then
+                Obligations.oblige
+                  ~holds_when:(Counters.read_condition symbolic_state counter)
+                  symbolic_state location
+                  (Upper_bound_in_exact_cost { metric; call = { at = location; callee = None } })
+                  (Logic.equal exact Costs.zero);
+              Costs.make_exact_charge exact)
   in
   match counter.resource with
   | _
     when counter.counting = Units
          && passes_lambda_assuming_recursive_costs symbolic_state.query values ->
-      make_counted (Counters.declare_unknown_amount symbolic_state counter)
+      Costs.make_exact_charge (unknown ())
   | Metric metric -> compute_call_amount metric
   | Calls (Through term) ->
-      make_counted
-        (if lambda_captures_target symbolic_state.query callee_term term then
-           Counters.declare_unknown_amount symbolic_state counter
+      Costs.make_exact_charge
+        (if lambda_captures_target symbolic_state.query callee_term term then unknown ()
          else
            Costs.make_conditional_amount
              (make_may_be_target symbolic_state callee_term (Types.Function function_type) term)
              (Logic.int 1))
   | Calls (Capability capability | Capability_method (capability, _)) ->
-      make_counted
+      Costs.make_exact_charge
         (compute_capability_amount symbolic_state ~uses:function_type.uses capability counter
-           ~direct:(fun () -> Counters.declare_unknown_amount symbolic_state counter))
+           ~direct:unknown)
 
 let is_indirect (environment : State.environment) (ty : Types.ty) variant =
   match (ty, variant) with
@@ -524,25 +655,32 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
       in
       let start =
         State.set_costs ~conditional_counters:[] (State.snapshot_entry start)
-          [ (counter, Costs.zero) ]
+          [ (counter, Cost_bounds.Path_cost.zero) ]
       in
       let find_spent () =
         match Lambdas.run_lambda_body start ~lambdas:code.lambdas code.body ~type_:result_type with
-        | Some (finished, result) ->
-            let spent =
-              match (List.assoc_opt counter finished.spent, metric) with
-              | Some spent, Time ->
-                  Some (Logic.add spent (Potentials.compute_potential finished result_type result))
-              | spent, (Allocations | Allocated_bytes) -> spent
-              | None, Time -> None
-            in
-            Option.bind spent (fun spent ->
-                Option.map
-                  (fun bound ->
-                    match counter.counting with
-                    | Units -> Costs.reduce_constants bound
-                    | At_most | Exactly -> bound)
-                  (drop_parameter_branches parameter_symbols spent))
+        | Some (finished, _) ->
+            Option.bind (List.assoc_opt counter finished.spent)
+              (fun (spent : Cost_bounds.Path_cost.t) ->
+                let total =
+                  Cost_bounds.Cost_expression.plus spent.charged
+                    (Cost_bounds.Cost_expression.positive_part spent.step_potential_change)
+                in
+                match
+                  ( spent.spendable_parameters,
+                    List.map
+                      (drop_parameter_branches parameter_symbols)
+                      (Cost_bounds.Cost_expression.coefficients total) )
+                with
+                | [], Some exact :: monomial_coefficients
+                  when List.for_all Option.is_some monomial_coefficients ->
+                    Some
+                      (Cost_bounds.Cost_expression.with_coefficients total
+                         ((match counter.counting with
+                          | Units -> Costs.reduce_constants exact
+                          | At_most | Exactly -> exact)
+                         :: List.filter_map Fun.id monomial_coefficients))
+                | _ -> None)
         | None -> None
       in
       try find_spent () with Facts.Unsupported _ -> None)
@@ -551,12 +689,11 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
 let find_method_cost_bound (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)
     (method_ : Path.t) ~trait_arguments self_type =
   let holds ty = may_hold_potential symbolic_state.environment symbolic_state.query ty in
-  let includes_created_potential = metric = Time in
   match method_ with
   | Method { owner = trait; name } -> (
       if Well_known.is Copyable trait then
         if is_plain symbolic_state.environment self_type && not (holds self_type) then
-          Some (Costs.least_amount (Metric metric))
+          Some (Cost_bounds.Cost_expression.of_exact (Costs.least_amount (Metric metric)))
         else None
       else
         let reference : Types.trait_reference = { trait; trait_arguments; associated = [] } in
@@ -584,41 +721,23 @@ let find_method_cost_bound (symbolic_state : State.symbolic_state) (metric : Lan
                               impl_generics))
                        signature.generics
                 in
-                let holds_at_impl ty =
-                  holds
-                    (Interface.Impls.normalize symbolic_state.environment.lookups.interface
-                       ~list_bounds:symbolic_state.environment.bounds
-                       (Types.substitute substitution ty))
-                in
-                let creates_no_potential =
-                  List.for_all
-                    (fun (parameter : Types.parameter_info) ->
-                      parameter.mode <> Language.Mode.Mut || not (holds_at_impl parameter.type_))
-                    signature.parameters
-                  && (match signature.receiver with
-                    | Some (Mut, ty) -> not (holds_at_impl ty)
-                    | _ -> true)
-                  && match signature.output with Returns ty | Lends ty -> not (holds_at_impl ty)
-                in
                 let stated_bound =
-                  if includes_created_potential && not creates_no_potential then None
-                  else
-                    Option.bind
-                      (Contracts.find_method_contract symbolic_state.environment reference name
-                         (Impl { impl; substitution }))
-                      (fun contract ->
-                        List.find_map
-                          (fun (clauses : State.clauses) ->
-                            find_static_bound symbolic_state metric clauses ~has_own_generics
-                              ~substitution:
-                                (if clauses.inherited then
-                                   Contracts.make_trait_substitution
-                                     symbolic_state.environment.lookups reference self_type
-                                 else substitution))
-                          (Contracts.list_clause_sets contract))
+                  Option.bind
+                    (Contracts.find_method_contract symbolic_state.environment reference name
+                       (Impl { impl; substitution }))
+                    (fun contract ->
+                      List.find_map
+                        (fun (clauses : State.clauses) ->
+                          find_static_bound symbolic_state metric clauses ~has_own_generics
+                            ~substitution:
+                              (if clauses.inherited then
+                                 Contracts.make_trait_substitution
+                                   symbolic_state.environment.lookups reference self_type
+                               else substitution))
+                        (Contracts.list_clause_sets contract))
                 in
                 match (stated_bound, impl) with
-                | Some bound, _ -> Some bound
+                | Some bound, _ -> Some (Cost_bounds.Cost_expression.of_exact bound)
                 | None, Impl { trait = { path = trait; _ }; _ }
                   when (not has_own_generics)
                        && (Well_known.is Equal trait || Well_known.is Hash trait
@@ -637,9 +756,11 @@ let make_method_cost (symbolic_state : State.symbolic_state) (metric : Language.
       Query.add_theorem top_level.query ~because:(Specifies (Logic.Symbol symbol))
         (Logic.less_equal least (Logic.Symbol symbol));
       match find_method_cost_bound top_level metric method_ ~trait_arguments self_type with
-      | Some bound ->
+      | Some bound when Cost_bounds.Cost_expression.coefficient_count bound = 1 ->
           Query.add_theorem top_level.query ~because:Generalizes_an_execution
-            (Logic.less_equal (Logic.Symbol symbol) (Logic.larger bound least))
+            (Logic.less_equal (Logic.Symbol symbol)
+               (Logic.larger (Cost_bounds.Cost_expression.exact bound) least))
+      | Some value -> Potentials.record_callee_cost_value top_level.query symbol value
       | None -> Counters.note_unbounded_method_cost top_level.query symbol method_ ~self_type);
   Logic.Symbol symbol
 
@@ -653,6 +774,60 @@ let compute_method_cost (symbolic_state : State.symbolic_state) (metric : Langua
   | Definition _ | Function_value | Intrinsic _ ->
       Facts.raise_unsupported Whole_definition (Metric_of_non_trait_method metric)
 
+let find_order_clause (contract : State.contract option) (metric : Language.Metric.t) =
+  Option.bind contract (fun contract ->
+      let rec find_in offset = function
+        | [] -> None
+        | (clause_set : State.clauses) :: later -> (
+            match
+              List.find_index
+                (fun (cost : Mir.cost) ->
+                  cost.resource = Metric metric
+                  && (match cost.bound with Order_of _ -> true | At_most _ | Exactly _ -> false)
+                  && cost.holds_when = [] && not cost.expected)
+                clause_set.costs
+            with
+            | Some index -> Some (offset + index)
+            | None -> find_in (offset + List.length clause_set.costs) later)
+      in
+      find_in 0 (Contracts.list_clause_sets contract))
+
+let record_callee_cost_value (query : Query.t) atom (definition : Callee.definition) metric =
+  Option.iter
+    (fun clause ->
+      Potentials.record_callee_cost_value query atom
+        (Cost_bounds.domination_constant { owner = Named_function definition.path; clause }))
+    (find_order_clause definition.contract metric)
+
+let compute_callee_cost (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)
+    (callee : Callee.t) =
+  match callee.target with
+  | Definition definition -> (
+      let environment = symbolic_state.environment in
+      if
+        Path.equal definition.path environment.current
+        || Path.equal definition.path environment.node
+        || List.exists (Path.equal definition.path)
+             (environment.lookups.list_recursion_group environment.node)
+      then Facts.raise_unsupported Whole_definition (Callee_cost_in_recursion_cycle metric);
+      match definition.trait_method with
+      | Some ({ evidence; _ } : Callee.trait_method) ->
+          let term = compute_method_cost symbolic_state metric callee in
+          (match (evidence, term) with
+          | Bound, _ -> ()
+          | (Impl _ | Derived_for_view _), Logic.Symbol atom ->
+              record_callee_cost_value symbolic_state.query atom definition metric
+          | (Impl _ | Derived_for_view _), _ -> ());
+          term
+      | None ->
+          let atom = Logic.Symbol.Callee_cost { metric; callee = definition.path } in
+          Facts.add_theorem symbolic_state ~because:(Specifies (Logic.Symbol atom))
+            (Logic.less_equal (Costs.least_amount (Metric metric)) (Logic.Symbol atom));
+          record_callee_cost_value symbolic_state.query atom definition metric;
+          Logic.Symbol atom)
+  | Function_value | Intrinsic _ ->
+      Facts.raise_unsupported Whole_definition (Metric_of_non_trait_method metric)
+
 let has_method_cost (environment : State.environment) (definition : Callee.definition) =
   match definition.trait_method with
   | Some { evidence = Bound; _ } -> true
@@ -661,25 +836,6 @@ let has_method_cost (environment : State.environment) (definition : Callee.defin
       | Some (signature : Types.signature) -> Types.terminates signature.uses
       | None -> true)
   | None -> false
-
-let list_held_types (environment : State.environment) (query : Query.t) (values : State.passed list)
-    ~result_type =
-  List.filter
-    (may_hold_potential environment query)
-    (result_type
-    :: List.filter_map
-         (fun (passed : State.passed) ->
-           match passed.mode with
-           | Language.Mode.Mut | Own -> Some passed.declared_type
-           | Read -> None)
-         values)
-
-let spend_operation ?before ~(after : State.symbolic_state) ?(values = [])
-    ?(result_type = Types.unit) ?note ~potential_change charge_of =
-  let before = Option.value before ~default:after in
-  Counters.spend_operation after ~potential_change
-    ~held:(fun () -> list_held_types before.environment before.query values ~result_type)
-    ?note charge_of
 
 let spend_copy ?literal (symbolic_state : State.symbolic_state) ~(declared : Types.ty) term =
   let ty = Types.erase_views declared in
@@ -715,43 +871,38 @@ let spend_copy ?literal (symbolic_state : State.symbolic_state) ~(declared : Typ
           Logic.multiply (Models.make_sequence_length element (model_of term)) per_element)
         (Potentials.find_buffer symbolic_state.environment symbolic_state.query ty)
     in
-    spend_operation ~after:symbolic_state ~result_type:declared
-      ~potential_change:(Some (fun () -> Potentials.compute_potential symbolic_state declared term))
-      (fun (counter : Costs.counter) ->
-        let make_plain amount = { Costs.amount; counted = No_potential } in
-        let make_unknown () =
-          Costs.make_counted_charge counter (Counters.declare_unknown_amount symbolic_state counter)
-        in
-        match (literal, counter.resource, counter.counting) with
-        | None, Metric Time, Units -> (
-            match compute_elements_cost Time with
-            | Some cost -> make_plain (Logic.add cost (Logic.int 1))
-            | None ->
-                {
-                  Costs.amount = Logic.add (declare_copy_cost Time) (Logic.int 1);
-                  counted = Potential_change;
-                })
-        | Some _, Metric Time, Units -> { Costs.amount = Logic.int 1; counted = Potential_change }
-        | Some literal, Metric (Allocations | Allocated_bytes), Units
-        | Some literal, Metric Allocations, _ ->
-            make_plain
-              (Logic.int
-                 (match literal with Text "" | Elements [] -> 0 | Text _ | Elements _ -> 1))
-        | Some (Text text), Metric Allocated_bytes, (At_most | Exactly) ->
-            make_plain (Logic.int (String.length text))
-        | Some (Elements _), Metric Allocated_bytes, (At_most | Exactly) -> make_unknown ()
-        | Some _, Calls _, _ -> Costs.make_counted_charge counter Costs.zero
-        | None, Metric Allocations, _ ->
-            let cost =
-              match compute_elements_cost Allocations with
-              | Some cost -> Logic.add cost (Logic.int 1)
-              | None -> declare_copy_cost Allocations
-            in
-            make_plain (compute_amount_within symbolic_state counter cost)
-        | None, Metric Allocated_bytes, _ ->
-            make_plain
-              (compute_amount_within symbolic_state counter (declare_copy_cost Allocated_bytes))
-        | _, Metric Time, (At_most | Exactly) | None, Calls _, _ -> make_unknown ())
+    Counters.spend_charges symbolic_state (fun (counter : Costs.counter) ->
+        let make_unknown () = Counters.declare_unknown_amount symbolic_state counter in
+        {
+          spendable_parameters = [];
+          amount =
+            (Potentials.read_cost_expression symbolic_state.query
+            @@
+            match (literal, counter.resource, counter.counting) with
+            | None, Metric Time, Units -> (
+                match compute_elements_cost Time with
+                | Some cost -> Logic.add cost (Logic.int 1)
+                | None -> Logic.add (declare_copy_cost Time) (Logic.int 1))
+            | Some _, Metric Time, Units -> Logic.int 1
+            | Some literal, Metric (Allocations | Allocated_bytes), Units
+            | Some literal, Metric Allocations, _ ->
+                Logic.int
+                  (match literal with Text "" | Elements [] -> 0 | Text _ | Elements _ -> 1)
+            | Some (Text text), Metric Allocated_bytes, (At_most | Exactly) ->
+                Logic.int (String.length text)
+            | Some (Elements _), Metric Allocated_bytes, (At_most | Exactly) -> make_unknown ()
+            | Some _, Calls _, _ -> Costs.zero
+            | None, Metric Allocations, _ ->
+                let cost =
+                  match compute_elements_cost Allocations with
+                  | Some cost -> Logic.add cost (Logic.int 1)
+                  | None -> declare_copy_cost Allocations
+                in
+                compute_amount_within symbolic_state counter cost
+            | None, Metric Allocated_bytes, _ ->
+                compute_amount_within symbolic_state counter (declare_copy_cost Allocated_bytes)
+            | _, Metric Time, (At_most | Exactly) | None, Calls _, _ -> make_unknown ());
+        })
 
 let spend_wait_for_tasks (symbolic_state : State.symbolic_state) =
   Counters.spend symbolic_state (fun (counter : Costs.counter) ->
@@ -761,21 +912,7 @@ let spend_wait_for_tasks (symbolic_state : State.symbolic_state) =
 
 let spend_contract_call ~(before : State.symbolic_state) ~(after : State.symbolic_state)
     (site : Invocation.site) (callee : Callee.t) (definition : Callee.definition)
-    (contract : State.contract) (values : State.passed list) ~changed ~result ~result_type ~final
-    ~is_recursive ~bind_state =
-  let compute_potential_change () =
-    Logic.add
-      (Potentials.compute_arguments_potential_change ~before ~after values ~changed)
-      (match contract.result_kind with
-      | `Lends -> (
-          match final with
-          | Some final ->
-              Logic.subtract
-                (Potentials.compute_potential after result_type result)
-                (Potentials.compute_potential after result_type final)
-          | None -> Costs.zero)
-      | `Returns -> Potentials.compute_potential after result_type result)
-  in
+    (contract : State.contract) (values : State.passed list) ~is_recursive ~bind_state =
   let declared_clauses = Contracts.list_clause_sets contract in
   let method_cost =
     lazy
@@ -783,14 +920,13 @@ let spend_contract_call ~(before : State.symbolic_state) ~(after : State.symboli
          Some (fun metric -> compute_method_cost before metric callee)
        else None)
   in
-  let list_metric_costs metric =
-    List.concat_map
+  let states_metric_cost metric =
+    List.exists
       (fun (clauses : State.clauses) ->
-        List.filter (fun (cost : Mir.cost) -> cost.resource = Metric metric) clauses.costs)
+        List.exists (fun (cost : Mir.cost) -> cost.resource = Metric metric) clauses.costs)
       declared_clauses
   in
-  let counts_provider_potential = Option.is_some definition.capability_method in
-  let note_amount (counter : Costs.counter) amount =
+  let note_amount (counter : Costs.counter) (charge : Costs.charge) =
     match counter.resource with
     | Metric metric when Facts.is_home before ->
         let private_state = Query.read_private_state before.query private_state in
@@ -798,22 +934,17 @@ let spend_contract_call ~(before : State.symbolic_state) ~(after : State.symboli
           {
             call = Facts.quote before.source site.origin;
             callee = definition.path;
-            states_cost = Option.is_some (Lazy.force method_cost) || list_metric_costs metric <> [];
-            counts_potential =
-              counts_provider_potential
-              || (metric = Time && Option.is_some (Lazy.force method_cost))
-              || List.exists (fun (cost : Mir.cost) -> cost.amortized) (list_metric_costs metric);
+            states_cost = Option.is_some (Lazy.force method_cost) || states_metric_cost metric;
             counter;
-            amount;
+            charge = charge.amount;
           }
           :: private_state.call_amounts
     | Metric _ | Calls _ -> ()
   in
-  spend_operation ~before ~after ~values ~result_type ~note:note_amount
-    ~potential_change:(Some compute_potential_change) (fun counter ->
+  Counters.spend_charges after ~note:note_amount (fun counter ->
       compute_callee_amount ?method_cost:(Lazy.force method_cost)
-        ?capability_method:definition.capability_method ~is_recursive ~clauses:declared_clauses
-        ~bind_state ~counts_provider_potential before.query after ~uses:callee.uses ~values counter)
+        ?capability_method:definition.capability_method ~is_recursive ~callee:definition.path
+        ~clauses:declared_clauses ~bind_state before.query after ~uses:callee.uses ~values counter)
 
 let spend_call_without_a_contract (symbolic_state : State.symbolic_state) (callee : Callee.t) values
     =
@@ -822,28 +953,46 @@ let spend_call_without_a_contract (symbolic_state : State.symbolic_state) (calle
     | Definition { capability_method; _ } -> capability_method
     | Function_value | Intrinsic _ -> None
   in
-  spend_operation ~after:symbolic_state ~values ~potential_change:None
+  Counters.spend_charges symbolic_state
     (compute_callee_amount ?capability_method symbolic_state.query symbolic_state ~uses:callee.uses
        ~values)
 
-let spend_indirect_call ~before ~(after : State.symbolic_state) ~location function_type called
-    values ~changed ~result_type ~result =
-  spend_operation ~before ~after ~values ~result_type
-    ~potential_change:
-      (Some
-         (fun () ->
-           Potentials.compute_call_potential_change ~before ~after values ~changed ~result_type
-             ~result))
+let spend_indirect_call ~(after : State.symbolic_state) ~location function_type called values =
+  Counters.spend_charges after
     (compute_function_value_amount after ~location function_type called ~values)
+
+let measure_intrinsic_change (symbolic_state : State.symbolic_state) (values : State.passed list)
+    ~changed ~result_type ~result =
+  let potential_of ty term = Potentials.compute_potential symbolic_state ty term in
+  let sum = List.fold_left Cost_bounds.Cost_expression.plus Cost_bounds.Cost_expression.zero in
+  ( sum
+      (List.filter_map
+         (fun (passed : State.passed) ->
+           match passed.mode with
+           | Language.Mode.Mut | Own -> Some (potential_of passed.type_ passed.term)
+           | Read -> None)
+         values),
+    sum
+      (potential_of result_type result
+      :: List.filter_map
+           (fun (passed : State.passed) ->
+             match passed.mode with
+             | Language.Mode.Mut ->
+                 Option.map (potential_of passed.type_) (List.assoc_opt passed.position changed)
+             | Own | Read -> None)
+           values) )
 
 let spend_intrinsic (symbolic_state : State.symbolic_state) operation values ~changed ~result_type
     ~result =
-  spend_operation ~after:symbolic_state ~values ~result_type
-    ~potential_change:
-      (Some
-         (fun () ->
-           if Intrinsics.keeps_potential operation then Costs.zero
-           else
-             Potentials.compute_call_potential_change ~before:symbolic_state ~after:symbolic_state
-               values ~changed ~result_type ~result))
-    (compute_intrinsic_amount symbolic_state operation values)
+  let spent =
+    Counters.spend symbolic_state (compute_intrinsic_amount symbolic_state operation values)
+  in
+  if Intrinsics.keeps_potential operation || not (Counters.counts_metric spent) then spent
+  else
+    match measure_intrinsic_change symbolic_state values ~changed ~result_type ~result with
+    | before, after -> Counters.record_potential_change spent ~before ~after
+    | exception Facts.Unsupported _ ->
+        Counters.spend spent (fun (counter : Costs.counter) ->
+            match counter.resource with
+            | Metric _ -> Counters.declare_unknown_amount spent counter
+            | Calls _ -> Costs.zero)

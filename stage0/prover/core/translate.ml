@@ -1,6 +1,5 @@
 let make_environment ?node ?(condition = []) ?(keeps = State.Every_capability) ?ruled_out
-    ?blocked_holders ?proven_laws (lookups : Lookups.t) ~home ~current ~terminates ~measures
-    ~inherits_precondition =
+    ?proven_laws (lookups : Lookups.t) ~home ~current ~terminates ~measures ~inherits_precondition =
   let node = Option.value node ~default:current in
   let inductive_heads = Cycles.list_inductive_heads lookups node in
   {
@@ -18,7 +17,6 @@ let make_environment ?node ?(condition = []) ?(keeps = State.Every_capability) ?
     terminates;
     measures;
     termination = lazy (lookups.find_termination node);
-    blocked_holders = Option.value blocked_holders ~default:[];
     proven_laws;
     inductive_heads;
     policy = { keeps; ruled_out };
@@ -45,27 +43,11 @@ let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
       List.concat_map (fun (outcome : Obligation.outcome) -> outcome.failed_evaluations) outcomes;
   }
 
-let start_proof ?blocked_holders ?proven_laws (lookups : Lookups.t) (source : State.source) ~current
-    =
+let start_proof ?proven_laws (lookups : Lookups.t) (source : State.source) ~current =
   State.make_empty_state
-    (make_environment lookups ?blocked_holders ?proven_laws ~home:source.key ~current
-       ~terminates:false ~measures:[] ~inherits_precondition:false)
+    (make_environment lookups ?proven_laws ~home:source.key ~current ~terminates:false ~measures:[]
+       ~inherits_precondition:false)
     (Query.create ()) source
-
-let is_capability_implementation (lookups : Lookups.t) (path : Path.t) =
-  match path with
-  | Method { owner; _ } -> (
-      match Interface.Definition.find_impl_interface lookups.interface owner with
-      | Some impl ->
-          (Interface.Definition.read_trait_interface lookups.interface impl.implements.trait)
-            .is_capability
-      | None -> false)
-  | _ -> false
-
-let rec run_blocking ?blocked_holders translate =
-  try translate ?blocked_holders ()
-  with Counters.Blocks_credited_potential blocked_holders ->
-    run_blocking ~blocked_holders translate
 
 let bind_parameters (empty : State.symbolic_state) (parameters : Mir.parameter list) =
   let bound =
@@ -261,8 +243,8 @@ type run = {
   available : Types.capability_set;
 }
 
-let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Lookups.t)
-    (source : State.source) ~path (contract : Mir.contract) =
+let make_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source : State.source) ~path
+    (contract : Mir.contract) =
   let signature =
     Option.map
       (Types.map_signature (Types.substitute_erased substitution))
@@ -319,7 +301,7 @@ let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Loo
       contract.decreases
   in
   let environment =
-    make_environment lookups ~condition ~keeps ?ruled_out ?blocked_holders ~home ~current:path
+    make_environment lookups ~condition ~keeps ?ruled_out ~home ~current:path
       ~node:
         (Call_edges.resolve_node
            { interface = lookups.interface; mir = lookups.mir }
@@ -407,17 +389,15 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
   in
   (start, output)
 
-let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Lookups.t)
-    (source : State.source) ~path (query : Query.t) =
+let enter_function ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source : State.source)
+    ~path (query : Query.t) =
   let contract =
     match Mir.read_contract lookups.mir path with
     | Some { form; _ } -> form
     | None -> Facts.raise_bug "`%s` has no MIR of its contract" (Names.show_key source.key)
   in
   let parameters = contract.parameters in
-  let run =
-    make_run ~substitution ~condition ?ruled_out ?blocked_holders lookups source ~path contract
-  in
+  let run = make_run ~substitution ~condition ?ruled_out lookups source ~path contract in
   let environment = run.environment in
   let own, inherited, added, clause_sets =
     resolve_clause_sets environment query source ~path contract
@@ -468,7 +448,6 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
     | Some { form; _ } -> form
     | None -> Facts.raise_bug "`%s` has a body and no MIR" (Names.show_key source.key)
   in
-  let counts_provider_potential = is_capability_implementation lookups path in
   let cases =
     List.map
       (fun (clauses : State.clauses) ->
@@ -476,8 +455,7 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
           clauses;
           costs =
             Cost_promises.list_promises environment query clauses.callee
-              (bind_values clauses entry).locals clauses.costs ~inherited:clauses.inherited
-              ~counts_provider_potential;
+              (bind_values clauses entry).locals clauses.costs ~inherited:clauses.inherited;
           bind_values = bind_values clauses;
         })
       clause_sets
@@ -589,11 +567,8 @@ let check_return entered ({ symbolic_state; returned; return_origin } : State.fu
 
 let translate_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source : State.source)
     ~path =
-  run_blocking @@ fun ?blocked_holders () ->
   let query = Query.create () in
-  let entered =
-    enter_function ~substitution ~condition ?ruled_out ?blocked_holders lookups source ~path query
-  in
+  let entered = enter_function ~substitution ~condition ?ruled_out lookups source ~path query in
   let exits = Reader.read_body entered.start ~lambdas:entered.code.lambdas entered.code.body in
   Termination.reject_unreached_calls_without_decrease entered.start;
   List.iter (check_lent_part entered) (List.rev exits.lends);
@@ -811,7 +786,7 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
   let start = start_proof lookups source ~current:path in
   let failed_evaluations =
     match Mir.read_type_clauses lookups.mir path with
-    | Some { form = { invariants; potential; _ }; _ } ->
+    | Some { form = { invariants; potential; potential_bound; _ }; _ } ->
         let ty =
           match Interface.Definition.find_interface lookups.interface path with
           | Some (Interface.Environment.Type_interface interface) ->
@@ -832,11 +807,29 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
               invariants;
             Option.iter
               (fun (written : Mir.formula) ->
-                let _, potential_term = Validity.read_specification at_value written in
-                Obligations.oblige at_value
-                  (Facts.locate at_value written.origin)
-                  (Negative_potential { type_ = ty })
-                  (Logic.less_equal (Logic.int 0) potential_term))
+                let read_cost_expression (formula : Mir.formula) =
+                  Potentials.read_cost_expression at_value.query
+                    (snd (Validity.read_specification at_value formula))
+                in
+                let potential = read_cost_expression written in
+                List.iter
+                  (fun goal ->
+                    Obligations.oblige at_value
+                      (Facts.locate at_value written.origin)
+                      (Negative_potential { type_ = ty })
+                      (Costs.read_potential_goal_formula goal))
+                  (Cost_bounds.nonnegative_potential_goals potential);
+                Option.iter
+                  (fun (bound : Mir.formula) ->
+                    List.iter
+                      (fun goal ->
+                        Obligations.oblige at_value
+                          (Facts.locate at_value bound.origin)
+                          (Published_bound_below_potential { type_ = ty })
+                          (Costs.read_potential_goal_formula goal))
+                      (Cost_bounds.published_bound_goals potential
+                         ~published_bound:(read_cost_expression bound)))
+                  potential_bound)
               potential);
         failed_evaluations
     | None -> []

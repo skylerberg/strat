@@ -1,5 +1,10 @@
 val find_call_target : Query.t -> Logic.term -> Mir.source_local option
 val is_bounded : Query.t -> Costs.counter -> bool
+val is_own_bound_atom : Query.t -> Logic.symbol -> bool
+val convert_resource : Query.t -> Costs.resource -> Cost_bounds.resource
+
+val make_counter_bound :
+  Query.t -> Costs.counter -> Logic.term -> condition:Types.condition -> Cost_bounds.bound
 
 type promise = {
   counter : Costs.counter;
@@ -15,7 +20,6 @@ val list_promises :
   Logic.term Locals.t ->
   Mir.cost list ->
   inherited:bool ->
-  counts_provider_potential:bool ->
   promise list
 
 val enter_definition :

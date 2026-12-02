@@ -1,33 +1,17 @@
 val has_potential : State.environment -> Query.t -> Types.ty -> bool
-val compute_potential : State.symbolic_state -> Types.ty -> Logic.term -> Logic.term
+val record_callee_cost_value : Query.t -> Logic.symbol -> Cost_bounds.Cost_expression.t -> unit
+val read_cost_expression : Query.t -> Logic.term -> Cost_bounds.Cost_expression.t
+val number_spendable_root : Query.t -> Locals.key -> declared_type:Types.ty -> int
+val has_declared_potential : State.environment -> Types.ty -> bool
 
-val compute_arguments_potential_change :
-  before:State.symbolic_state ->
-  after:State.symbolic_state ->
-  State.passed list ->
-  changed:(int * Logic.term) list ->
-  Logic.term
+val evaluate_declared_potential :
+  State.symbolic_state -> Types.ty -> Logic.term -> Cost_bounds.Cost_expression.t
 
-val compute_call_potential_change :
-  before:State.symbolic_state ->
-  after:State.symbolic_state ->
-  State.passed list ->
-  changed:(int * Logic.term) list ->
-  result_type:Types.ty ->
-  result:Logic.term ->
-  Logic.term
+val compute_potential :
+  State.symbolic_state -> Types.ty -> Logic.term -> Cost_bounds.Cost_expression.t
 
-val compute_elements_potential :
-  State.environment -> Query.t -> Types.ty -> Logic.term -> Logic.term
-
-val assume_element_potential_change :
-  State.symbolic_state ->
-  Types.ty ->
-  before:Logic.term ->
-  after:Logic.term ->
-  replaced:Logic.term ->
-  written:Logic.term ->
-  unit
+val list_entry_potentials :
+  State.symbolic_state -> Cost_bounds.Path_cost.t -> Cost_bounds.parameter_potential list
 
 type buffer = {
   kind : Language.Builtin_type.t;
@@ -37,22 +21,3 @@ type buffer = {
 
 val find_buffer : State.environment -> Query.t -> Types.ty -> buffer option
 val find_declared_element : Types.ty -> erased:Types.ty -> Types.ty
-
-val spend_declared_potential :
-  State.symbolic_state -> Types.ty -> Logic.term -> State.symbolic_state
-
-val spend_enclosing_change :
-  before:State.symbolic_state ->
-  after:State.symbolic_state ->
-  (Logic.term * Mir.place) list ->
-  place_type:(State.symbolic_state -> Mir.place -> Types.ty) ->
-  read:(State.symbolic_state -> Mir.place -> Logic.term) ->
-  State.symbolic_state
-
-val spend_forgotten :
-  (Locals.local * Types.ty) list ->
-  before:State.symbolic_state ->
-  after:State.symbolic_state ->
-  State.symbolic_state
-
-val spend_provided : State.symbolic_state -> Logic.term Lazy.t -> State.symbolic_state

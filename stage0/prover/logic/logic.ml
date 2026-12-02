@@ -34,6 +34,7 @@ module Symbol = struct
     | Potential_measure of Types.ty
     | Block_bytes of { type_ : Types.ty; variant : string option }
     | Callback_cost of { metric : Language.Metric.t; sort : sort }
+    | Callee_cost of { metric : Language.Metric.t; callee : Path.t }
     | Method_cost of {
         metric : Language.Metric.t;
         method_ : Path.t;
@@ -402,6 +403,7 @@ let rec show_symbol : symbol -> string = function
   | Potential_measure ty -> "potential.measure." ^ Types.show ty
   | Block_bytes { type_; variant } -> "bytes." ^ Types.show type_ ^ "." ^ show_variant variant
   | Callback_cost { metric; sort } -> Language.Metric.show metric ^ "." ^ show_sort sort
+  | Callee_cost { metric; callee } -> Language.Metric.show metric ^ ".callee." ^ Path.show callee
   | Method_cost { metric; method_; trait_arguments; self_type } ->
       Printf.sprintf "%s.method.%s%s[%s]" (Language.Metric.show metric) (Path.show method_)
         (show_type_arguments trait_arguments)

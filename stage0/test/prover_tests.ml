@@ -54,9 +54,17 @@ let () =
   Harness.test
     "a cost bound that the solver cannot decide may be too small, and its message says so"
     (fun () ->
-      let actual = read_message Fixtures.Prover.quadratic_work_under_a_linear_bound in
-      if not (String.includes ~affix:"A bound that is too small ends this way too" actual) then
-        Harness.fail "message %S" actual);
+      let messages =
+        List.map
+          (fun (diagnostic : Diagnostic.t) -> diagnostic.message)
+          (list_diagnostics Fixtures.Prover.quadratic_work_under_a_linear_bound)
+      in
+      if
+        not
+          (List.exists
+             (String.includes ~affix:"A bound that is too small ends this way too")
+             messages)
+      then Harness.fail "messages %s" (String.concat "; " messages));
   Harness.test "code generic over an integer trait is proven for each type that implements it"
     (fun () ->
       expect_proven Fixtures.Prover.twice_of_a_signed_integer;
@@ -1881,7 +1889,7 @@ let () =
         [ "prover.cost" ]);
   Harness.test "potential that a callee saved pays for no step of a plain bound" (fun () ->
       expect_codes Fixtures.Prover.false_plain_bounds_paid_for_by_saved_potential
-        (List.init 9 (fun _ -> "prover.cost")));
+        (List.init 16 (fun _ -> "prover.cost")));
   Harness.test "potential that an amortized callee saved pays for no step of an amortized bound"
     (fun () ->
       expect_codes Fixtures.Prover.amortized_bound_paid_for_by_saved_potential [ "prover.cost" ]);
@@ -2144,7 +2152,9 @@ let () =
   Harness.test "a loop over a range is linear" (fun () ->
       expect_proven (constant_step ^ Fixtures.Prover.range_loop_of_linear_time));
   Harness.test "a loop over a range is not constant" (fun () ->
-      expect_not_proven (constant_step ^ Fixtures.Prover.range_loop_of_constant_time) "prover.cost");
+      expect_codes
+        (constant_step ^ Fixtures.Prover.range_loop_of_constant_time)
+        [ "prover.cost"; "prover.cost" ]);
   Harness.test "a callee's cost of a constant amount of any size meets every O bound" (fun () ->
       expect_proven Fixtures.Prover.table_of_a_constant_size_in_linear_time;
       expect_proven Fixtures.Prover.callee_of_a_large_constant_time);
@@ -2247,9 +2257,9 @@ let () =
     "an obligation whose quantified facts exhaust the steps is proven from its ground facts"
     (fun () -> expect_proven Fixtures.Prover.product_bound_beside_a_growing_measure);
   Harness.test "nested loops are not linear" (fun () ->
-      expect_not_proven
+      expect_codes
         (constant_step ^ Fixtures.Prover.nested_range_loops_ensured_linear)
-        "prover.cost");
+        [ "prover.cost"; "prover.cost" ]);
   Harness.test "two recursive calls on one less are not linear" (fun () ->
       expect_not_proven Fixtures.Prover.two_recursive_calls_on_one_less "prover.cost");
   Harness.test "functions in a cycle that branch are not linear" (fun () ->
@@ -3060,8 +3070,9 @@ let () =
     (fun () -> expect_proven Fixtures.Prover.named_law_reading_equal)
 
 let () =
-  Harness.test "a deque's potential pays for moving half of one list to the other" (fun () ->
-      expect_proven Fixtures.Prover.deque_with_potential);
+  Harness.test
+    "a deque's potential in coins does not pay for the list calls that move half of one list"
+    (fun () -> expect_not_proven Fixtures.Prover.deque_with_potential "prover.cost");
   Harness.test "a copy pays for the potential it makes" (fun () ->
       expect_proven Fixtures.Prover.push_copy);
   Harness.test "a loop of pushed copies is amortized over the copies' time" (fun () ->
@@ -3084,17 +3095,16 @@ let () =
       expect_not_proven Fixtures.Prover.loop_pushing_values_of_a_type_parameter_within_a_small_bound
         "prover.cost");
   Harness.test
-    "an amortized push onto a list that a callback returned pays for the list's potential"
-    (fun () ->
-      expect_not_proven Fixtures.Prover.amortized_push_onto_a_list_that_a_callback_returns
-        "prover.cost");
-  Harness.test "a push onto a list that a callback returned spends the list's potential" (fun () ->
-      expect_not_proven Fixtures.Prover.loop_pushing_onto_a_list_that_a_callback_returns
-        "prover.cost");
+    "an amortized push onto a list that a callback returned counts the callback at its bound"
+    (fun () -> expect_proven Fixtures.Prover.amortized_push_onto_a_list_that_a_callback_returns);
+  Harness.test "a push onto a list that a callback returned is paid by the callback's time"
+    (fun () -> expect_proven Fixtures.Prover.loop_pushing_onto_a_list_that_a_callback_returns);
   Harness.test "a loop that pushes the values of a callback's options costs the callback's time"
     (fun () -> expect_proven Fixtures.Prover.loop_pushing_the_values_of_a_callbacks_options);
-  Harness.test "a loop that appends a callback's lists costs their lengths and the callback's time"
-    (fun () -> expect_proven Fixtures.Prover.loop_appending_lists_that_a_callback_returns);
+  Harness.test
+    "a loop that appends a callback's lists is not bounded by their lengths, which each iteration \
+     spends in `List.append`'s constants" (fun () ->
+      expect_not_proven Fixtures.Prover.loop_appending_lists_that_a_callback_returns "prover.cost");
   Harness.test "a cost bound may call a method of the result, whose invariant holds" (fun () ->
       expect_proven Fixtures.Prover.cost_bound_reading_a_method_of_the_result);
   Harness.test "a loop that appends a callback's lists spends their lengths" (fun () ->
@@ -3103,9 +3113,8 @@ let () =
         "prover.cost");
   Harness.test "nested loops that push lists of unknown length cost their iterations" (fun () ->
       expect_proven Fixtures.Prover.nested_loops_pushing_lists_of_unknown_length);
-  Harness.test "an amortized bound pays for the potential of the values a loop pushes" (fun () ->
-      expect_not_proven Fixtures.Prover.amortized_loop_pushing_values_of_a_type_parameter
-        "prover.cost");
+  Harness.test "an amortized bound counts the callback that makes the values a loop pushes"
+    (fun () -> expect_proven Fixtures.Prover.amortized_loop_pushing_values_of_a_type_parameter);
   Harness.test "an amortized bound covers the potential of the lists a loop pushes" (fun () ->
       expect_proven Fixtures.Prover.amortized_loop_pushing_lists_of_known_length);
   Harness.test
@@ -3116,11 +3125,10 @@ let () =
     (fun () ->
       expect_proven Fixtures.Prover.loop_moving_values_of_a_type_parameter_without_a_cost_clause);
   Harness.test
-    "a loop without a cost clause that pushes onto a list a callback returned spends its potential"
+    "a loop without a cost clause that pushes onto a list a callback returned is paid by its time"
     (fun () ->
-      expect_not_proven
-        Fixtures.Prover.loop_pushing_onto_a_list_that_a_callback_returns_without_a_cost_clause
-        "prover.cost");
+      expect_proven
+        Fixtures.Prover.loop_pushing_onto_a_list_that_a_callback_returns_without_a_cost_clause);
   Harness.test
     "a loop without a cost clause around one that pushes lists costs both loops' iterations"
     (fun () ->
@@ -3268,14 +3276,9 @@ let () =
     (fun () -> expect_proven Fixtures.Prover.loop_pushing_onto_a_parameter_in_one_branch);
   Harness.test "a loop that pushes on one path is counted by its cost clause" (fun () ->
       expect_proven Fixtures.Prover.loop_pushing_in_one_branch_with_a_cost_clause);
-  Harness.test "an amortized loop names a mutating callee that states no amortized bound" (fun () ->
-      expect_a_message_saying
-        ~says:
-          "`drop_last` states no `cost amortized time`, so the prover counts `drop_last(mut kept)` \
-           at its plain cost plus the change in potential of the values it mutates or returns. The \
-           prover cannot bound that change by the values this loop does not mutate. Give \
-           `drop_last` a `cost amortized time` clause."
-        (list_diagnostics Fixtures.Prover.loop_calling_a_mutating_callee_without_an_amortized_bound))
+  Harness.test "an amortized loop counts a mutating callee with only a plain bound at its bound"
+    (fun () ->
+      expect_proven Fixtures.Prover.loop_calling_a_mutating_callee_without_an_amortized_bound)
 
 let () =
   Harness.test
@@ -4433,7 +4436,7 @@ let () =
   Harness.test "a loop whose iterations cost different amounts is bounded by a sum" (fun () ->
       expect_proven Fixtures.Prover.count_cells);
   Harness.test "a loop's bound that leaves out its iterations' sum does not hold" (fun () ->
-      expect_not_proven Fixtures.Prover.count_cells_in_rows_time "prover.cost")
+      expect_codes Fixtures.Prover.count_cells_in_rows_time [ "prover.cost"; "prover.cost" ])
 
 let () =
   Harness.test "a permutation of a range argument is a permutation of the whole range" (fun () ->
@@ -4730,9 +4733,9 @@ let () =
   Harness.test "a loop of calls through a bound spends the method's time once for each call"
     (fun () ->
       expect_proven (probe ^ Fixtures.Prover.probe_each_bounded_by_the_count_times_the_time_of_probe);
-      expect_not_proven
+      expect_codes
         (probe ^ Fixtures.Prover.probe_each_bounded_by_the_time_of_one_probe)
-        "prover.cost");
+        [ "prover.cost"; "prover.cost" ]);
   Harness.test "a call of a method of an associated type's bound spends the method's time"
     (fun () ->
       expect_proven (ticker ^ Fixtures.Prover.movement_ticked_twice_bounded_by_the_time_of_its_tick));
@@ -5362,3 +5365,42 @@ let () =
         "prover.termination");
   Harness.test "a lambda that calls a listed callback costs the callback's time" (fun () ->
       expect_proven Fixtures.Prover.lambda_relaying_a_capture_modifying_callback)
+
+let sink = Fixtures.Prover.sink_capability
+
+let () =
+  Harness.test "a credit in a callee's constants pays for the calls of that callee" (fun () ->
+      expect_proven Fixtures.Prover.tokens_paying_in_the_constants_of_their_callee);
+  Harness.test "a credit in coins does not pay for calls charged by their `O` bound" (fun () ->
+      expect_a_message_saying ~says:"A credit in coins cannot pay for them"
+        (list_diagnostics Fixtures.Prover.tokens_paying_in_coins_for_calls));
+  Harness.test "each part of a potential is obliged to be at least zero" (fun () ->
+      expect_a_message_saying
+        ~says:
+          "Each part must be at least zero: the coins, and the credits in each callee's constants."
+        (list_diagnostics Fixtures.Prover.potential_with_a_negative_credit_in_a_callee));
+  Harness.test "a published bound on a potential is obliged to cover it" (fun () ->
+      expect_a_message_saying
+        ~says:"The published bound on the potential of `Gauge` may be below its potential"
+        (list_diagnostics Fixtures.Prover.published_bound_below_the_potential);
+      expect_proven Fixtures.Prover.published_bound_covering_the_potential);
+  Harness.test
+    "a plain bound cannot count an amortized-only callee that spends a parameter whose potential \
+     it cannot read" (fun () ->
+      expect_a_message_saying ~says:"this function cannot read that potential"
+        (list_diagnostics Fixtures.Prover.plain_push_onto_a_list_parameter));
+  Harness.test
+    "a plain bound cannot count an amortized-only capability method, whose provider it cannot read"
+    (fun () ->
+      expect_a_message_saying ~says:"this function cannot read that potential"
+        (list_diagnostics (sink ^ Fixtures.Prover.plain_caller_of_an_amortized_capability_method)));
+  Harness.test "an amortized bound counts an amortized capability method at its bound" (fun () ->
+      expect_proven (sink ^ Fixtures.Prover.amortized_caller_of_an_amortized_capability_method));
+  Harness.test "a `provide` block charges nothing for its provider's potential" (fun () ->
+      expect_proven (sink ^ Fixtures.Prover.provide_of_a_box_with_potential));
+  Harness.test "an exact bound cannot count a call charged by its `O` bound" (fun () ->
+      expect_a_message_saying
+        ~says:"An exact bound cannot count a call that is charged by its `O` bound."
+        (list_diagnostics Fixtures.Prover.exact_bound_over_an_o_callee));
+  Harness.test "a bound that names the time of a callee charges each call the callee's time"
+    (fun () -> expect_proven Fixtures.Prover.bound_naming_the_time_of_its_callee)

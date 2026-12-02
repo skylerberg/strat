@@ -1,7 +1,5 @@
-exception Blocks_credited_potential of string list
-
 type lambda_bound = {
-  bound : Logic.term;
+  bound : Cost_bounds.Cost_expression.t;
   mutable obligations : Obligations.deferred list;
   mutable emitted : bool;
 }
@@ -9,7 +7,8 @@ type lambda_bound = {
 type lambda_record = {
   captures : Mir.source_local list;
   mutable assumes_recursive_costs : bool;
-  mutable checked_bounds : ((Language.Metric.t * Logic.term) list * Mir.source_local list) option;
+  mutable checked_bounds :
+    ((Language.Metric.t * Cost_bounds.Cost_expression.t) list * Mir.source_local list) option;
   mutable costs : (Language.Metric.t * lambda_bound) list;
 }
 
@@ -17,8 +16,6 @@ type private_state = {
   mutable recursive_costs_assumed : int;
   mutable unbounded_method_costs : (Logic.symbol * (Path.t * Types.ty)) list;
   lambdas : lambda_record Tables.Term_table.t;
-  mutable credited_holders : string list;
-  mutable newly_blocked_holders : string list;
 }
 
 let private_state =
@@ -27,8 +24,6 @@ let private_state =
         recursive_costs_assumed = 0;
         unbounded_method_costs = [];
         lambdas = Tables.Term_table.create 8;
-        credited_holders = [];
-        newly_blocked_holders = [];
       })
 
 let read_private_state query = Query.read_private_state query private_state
@@ -43,8 +38,8 @@ let note_unbounded_method_cost query symbol method_ ~self_type =
   private_state.unbounded_method_costs <-
     (symbol, (method_, self_type)) :: private_state.unbounded_method_costs
 
-let list_unbounded_method_costs query amount =
-  let symbols = Logic.list_free_constants amount in
+let list_unbounded_method_costs query terms =
+  let symbols = List.concat_map Logic.list_free_constants terms in
   List.sort_uniq compare
     (List.filter_map
        (fun (symbol, method_) -> if List.mem symbol symbols then Some method_ else None)
@@ -135,145 +130,85 @@ let count (symbolic_state : State.symbolic_state) (sources : (Costs.counter * Ty
     ~conditional_counters:
       (List.filter (fun counter -> not (List.mem (counter, []) sources)) counters)
     symbolic_state
-    (List.map (fun counter -> (counter, Costs.zero)) counters)
+    (List.map (fun counter -> (counter, Cost_bounds.Path_cost.zero)) counters)
 
 let spend (symbolic_state : State.symbolic_state) (amount_of : Costs.counter -> Logic.term) =
   State.set_costs symbolic_state
     (List.map
-       (fun (counter, term) -> (counter, Logic.add term (amount_of counter)))
+       (fun (counter, path_cost) ->
+         (counter, Cost_bounds.Path_cost.charge_steps path_cost (amount_of counter)))
        symbolic_state.spent)
+
+let spend_charges (symbolic_state : State.symbolic_state) ?(note = fun _ _ -> ())
+    (charge_of : Costs.counter -> Costs.charge) =
+  State.set_costs symbolic_state
+    (List.map
+       (fun (counter, path_cost) ->
+         let charge = charge_of counter in
+         note counter charge;
+         ( counter,
+           Cost_bounds.Path_cost.charge_call path_cost charge.amount charge.spendable_parameters ))
+       symbolic_state.spent)
+
+let counts_metric (symbolic_state : State.symbolic_state) =
+  List.exists
+    (fun ((counter : Costs.counter), _) ->
+      match counter.resource with Metric _ -> true | Calls _ -> false)
+    symbolic_state.spent
+
+let record_potential_change (symbolic_state : State.symbolic_state) ~before ~after =
+  if Cost_bounds.Cost_expression.equal before after then symbolic_state
+  else
+    State.set_costs symbolic_state
+      (List.map
+         (fun ((counter : Costs.counter), path_cost) ->
+           match counter.resource with
+           | Metric _ ->
+               (counter, Cost_bounds.Path_cost.record_step_potential_change path_cost ~before ~after)
+           | Calls _ -> (counter, path_cost))
+         symbolic_state.spent)
 
 let declare_unknown_amount (symbolic_state : State.symbolic_state) (counter : Costs.counter) =
   let amount = Facts.declare_fresh symbolic_state "spent" Logic.Int in
   Facts.assume symbolic_state (Logic.less_equal (Costs.least_amount counter.resource) amount);
   amount
 
-let make_potential_credit (query : Query.t) change =
-  if Option.is_none (Query.find_argument_sorts query Costs.credit_symbol) then begin
-    let is_credited = Logic.Symbol.Variable { label = "cost.is_credited"; numbers = [] }
-    and saved = Logic.Symbol.Variable { label = "cost.saved"; numbers = [] } in
-    Query.declare query (Logic.Constant (is_credited, Logic.Bool));
-    Query.declare query (Logic.Function (Costs.credit_symbol, [ Logic.Int ], Logic.Int));
-    let applied = Logic.Apply (Costs.credit_symbol, [ Logic.Symbol saved ]) in
-    Query.add_theorem query ~because:(Defines (Logic.Symbol Costs.credit_symbol))
-      (Logic.forall ~trigger:[ applied ]
-         ( [ (saved, Logic.Int) ],
-           Logic.equal applied
-             (Logic.ite (Logic.Symbol is_credited) (Logic.Symbol saved) Costs.zero) ))
-  end;
-  let sums, constant = Logic.linearize change in
-  let credit part = Logic.Apply (Costs.credit_symbol, [ part ]) in
-  Logic.add
-    (Logic.combine_linear (List.map (fun (part, factor) -> (credit part, factor)) sums, Z.zero))
-    (if Z.equal constant Z.zero then Costs.zero else credit (Logic.Integer constant))
-
-let whole_values = "*"
-
-let list_blocked_holders (environment : State.environment) (query : Query.t) =
-  (read_private_state query).newly_blocked_holders @ environment.blocked_holders
-
-let count_held_potential (environment : State.environment) (query : Query.t) ~holder change =
-  if List.mem holder (list_blocked_holders environment query) then Logic.at_least_zero change
-  else begin
-    let private_state = read_private_state query in
-    if change <> Costs.zero && not (List.mem holder private_state.credited_holders) then
-      private_state.credited_holders <- holder :: private_state.credited_holders;
-    change
-  end
-
-let count_declared_potential (environment : State.environment) (query : Query.t) ~(of_ : Types.ty)
-    change =
-  match Types.erase_views of_ with
-  | Named { path; _ } -> count_held_potential environment query ~holder:(Path.show path) change
-  | _ -> count_held_potential environment query ~holder:whole_values change
-
-let count_whole_potential (environment : State.environment) (query : Query.t) change =
-  count_held_potential environment query ~holder:whole_values change
-
-let rec list_reached_types (environment : State.environment) ?(entered = []) (ty : Types.ty) =
-  match Types.erase_views ty with
-  | Named { path; arguments } when not (List.exists (Path.equal path) entered) ->
-      Path.show path
-      :: List.concat_map
-           (list_reached_types environment ~entered:(path :: entered))
-           (Call_edges.list_instance_field_types environment.lookups.interface ty
-           @ List.filter_map (function Types.Type argument -> Some argument | _ -> None) arguments)
-  | _ -> []
-
-let block_saved_potential (environment : State.environment) (query : Query.t) (held : Types.ty list)
+let find_cost_since (symbolic_state : State.symbolic_state) ~(entry : State.symbolic_state) counter
     =
-  let private_state = read_private_state query in
-  let blocked = list_blocked_holders environment query in
-  match
-    List.filter
-      (fun holder -> not (List.mem holder blocked))
-      (List.sort_uniq String.compare
-         (match List.concat_map (list_reached_types environment) held with
-         | [] -> []
-         | reached -> whole_values :: reached))
-  with
-  | [] -> ()
-  | reached ->
-      if List.exists (fun holder -> List.mem holder private_state.credited_holders) reached then
-        raise (Blocks_credited_potential (reached @ blocked));
-      private_state.newly_blocked_holders <- reached @ private_state.newly_blocked_holders
-
-let spend_operation (symbolic_state : State.symbolic_state) ~potential_change ~held
-    ?(note = fun _ _ -> ()) (charge_of : Costs.counter -> Costs.charge) =
-  let change = Option.map Lazy.from_fun potential_change in
-  spend symbolic_state (fun counter ->
-      let ({ amount; counted } : Costs.charge) = charge_of counter in
-      let find_change () =
-        match Option.map Lazy.force change with
-        | change -> change
-        | exception Facts.Unsupported _ -> None
-      in
-      let amount =
-        match (counted, counter.amortized) with
-        | No_potential, false -> amount
-        | (Potential_change | Potential_growth), true ->
-            block_saved_potential symbolic_state.environment symbolic_state.query (held ());
-            amount
-        | No_potential, true -> (
-            match find_change () with
-            | Some change ->
-                Logic.add amount
-                  (count_whole_potential symbolic_state.environment symbolic_state.query change)
-            | None -> declare_unknown_amount symbolic_state counter)
-        | Potential_change, false -> (
-            match find_change () with
-            | Some change ->
-                Logic.subtract amount (make_potential_credit symbolic_state.query change)
-            | None -> declare_unknown_amount symbolic_state counter)
-        | Potential_growth, false -> (
-            match find_change () with
-            | Some change ->
-                Logic.subtract amount
-                  (make_potential_credit symbolic_state.query (Logic.at_least_zero change))
-            | None -> amount)
-      in
-      note counter amount;
-      amount)
+  match (List.assoc_opt counter entry.spent, List.assoc_opt counter symbolic_state.spent) with
+  | Some at_entry, Some at_end -> Costs.find_cost_since at_end ~entry:at_entry
+  | _ -> Cost_bounds.Path_cost.zero
 
 let spend_quantifier (symbolic_state : State.symbolic_state) ~count ~mark ~bound
     ~(before : State.symbolic_state) ~(after : State.symbolic_state) =
-  spend symbolic_state (fun counter ->
-      let spent =
-        match (List.assoc_opt counter before.spent, List.assoc_opt counter after.spent) with
-        | Some start, Some total -> Costs.since ~start total
-        | _ -> Costs.zero
-      in
-      if
-        Query.mentions_fresh_since symbolic_state.query mark spent || Logic.mentions [ bound ] spent
-      then declare_unknown_amount symbolic_state counter
-      else
-        match counter.counting with
-        | Units ->
-            Logic.add
-              (Logic.multiply (Logic.at_least_zero count) (Logic.add spent (Logic.int 1)))
-              (Logic.int 1)
-        | At_most | Exactly ->
-            if spent = Costs.zero then Costs.zero else declare_unknown_amount symbolic_state counter)
+  State.set_costs symbolic_state
+    (List.map
+       (fun ((counter : Costs.counter), path_cost) ->
+         let iteration = find_cost_since after ~entry:before counter in
+         let varies =
+           List.exists
+             (fun term ->
+               Query.mentions_fresh_since symbolic_state.query mark term
+               || Logic.mentions [ bound ] term)
+             (Costs.list_cost_terms iteration)
+         in
+         let spend_unknown () =
+           Cost_bounds.Path_cost.charge_steps path_cost
+             (declare_unknown_amount symbolic_state counter)
+         in
+         ( counter,
+           if varies then spend_unknown ()
+           else
+             match counter.counting with
+             | Units ->
+                 let repetitions = Logic.at_least_zero count in
+                 Cost_bounds.Path_cost.charge_steps
+                   (Cost_bounds.Path_cost.append path_cost
+                      (Cost_bounds.Path_cost.repeated iteration repetitions))
+                   (Logic.add repetitions (Logic.int 1))
+             | At_most | Exactly ->
+                 if Costs.is_cost_zero iteration then path_cost else spend_unknown () ))
+       symbolic_state.spent)
 
 let enter_body (symbolic_state : State.symbolic_state) sources ~body =
   count symbolic_state
@@ -345,57 +280,85 @@ let enter_lambda (inside : State.symbolic_state) (function_type : Types.function
       @ List.map (fun (counter, _) -> (counter, [])) promised
       @ list_loop_counters inside.environment inside.query inside.locals body) )
 
+let make_lambda_bound (counter : Costs.counter) (bound : Types.cost_bound) =
+  let amount =
+    match bound with
+    | Order_of -> Logic.int 1
+    | No_more_than limit | Exactly_cost limit -> Logic.Integer limit
+  in
+  match counter.resource with
+  | Metric metric ->
+      Some (Costs.make_bound ~resource:(Costs.convert_metric metric) counter amount ~condition:[])
+  | Calls _ -> None
+
+let count_with_potential_increase (path_cost : Cost_bounds.Path_cost.t) =
+  Cost_bounds.Cost_expression.plus path_cost.charged
+    (Cost_bounds.Cost_expression.positive_part path_cost.step_potential_change)
+
 let check_lambda_exits (query : Query.t) counters (exits : State.symbolic_state list) location
     ~type_ ~mark =
   List.iter
     (fun (exit_ : State.symbolic_state) ->
       List.iter
         (fun ((counter : Costs.counter), (bound : Types.cost_bound)) ->
-          let spent = lookup_spent exit_ counter in
-          let goal =
-            match bound with
-            | Order_of -> Logic.less_equal spent (Costs.bound (Logic.int 1))
-            | No_more_than limit -> Logic.less_equal spent (Logic.Integer limit)
-            | Exactly_cost limit -> Logic.equal spent (Logic.Integer limit)
-          in
-          Obligations.oblige exit_ location
-            (Lambda_cost
-               {
-                 counting =
-                   (match counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact);
-                 type_;
-               })
-            goal)
+          let plan = Option.bind (make_lambda_bound counter bound) Cost_bounds.plan_bound in
+          List.iter
+            (fun ({ formula; _ } : Costs.goal_formula) ->
+              Obligations.oblige exit_ location
+                (Lambda_cost
+                   {
+                     counting =
+                       (match counter.counting with
+                       | Units | At_most -> Upper_bound
+                       | Exactly -> Exact);
+                     type_;
+                   })
+                formula)
+            (Costs.list_domination_formulas plan (lookup_spent exit_ counter) []))
         counters.promised)
     exits;
   let facts =
     Query.list_facts_since query mark
     @ List.map (fun (exit_ : State.symbolic_state) -> exit_.condition) exits
   in
+  let varies = Query.mentions_fresh_since query mark in
   List.filter_map
     (fun ((metric : Language.Metric.t), counter) ->
-      let spent = List.map (fun exit_ -> lookup_spent exit_ counter) exits in
-      let most =
-        match spent with
-        | [] -> Costs.zero
-        | first :: rest -> List.fold_left Logic.larger first rest
+      let totals =
+        List.map (fun exit_ -> count_with_potential_increase (lookup_spent exit_ counter)) exits
       in
-      Option.map
-        (fun bound ->
+      let most =
+        match totals with
+        | [] -> Cost_bounds.Cost_expression.zero
+        | first :: rest -> List.fold_left Cost_bounds.Cost_expression.most first rest
+      in
+      let bounds =
+        List.map
+          (Costs.find_cost_bound ~varies ~facts)
+          (Cost_bounds.Cost_expression.coefficients most)
+      in
+      if List.exists Option.is_none bounds then None
+      else
+        let bounds = List.filter_map Fun.id bounds in
+        Some
           ( metric,
             {
-              bound;
+              bound = Cost_bounds.Cost_expression.with_coefficients most bounds;
               obligations =
-                List.filter_map
-                  (fun ((exit_ : State.symbolic_state), spent) ->
-                    Obligations.make_deferred ~holds_when:(read_condition exit_ counter) exit_
-                      location
-                      (Lambda_call_above_bound { metric })
-                      (Logic.less_equal spent bound))
-                  (List.combine exits spent);
+                List.concat_map
+                  (fun ((exit_ : State.symbolic_state), total) ->
+                    List.filter_map
+                      (fun (coefficient, bound) ->
+                        Obligations.make_deferred ~holds_when:(read_condition exit_ counter) exit_
+                          location
+                          (Lambda_call_above_bound { metric })
+                          (Logic.less_equal coefficient bound))
+                      (List.combine
+                         (Cost_bounds.Cost_expression.aligned_coefficients total ~template:most)
+                         bounds))
+                  (List.combine exits totals);
               emitted = false;
             } ))
-        (Costs.find_cost_bound ~varies:(Query.mentions_fresh_since query mark) ~facts most))
     counters.operand_counters
 
 let list_bound_terms bounds = List.map (fun (metric, cost) -> (metric, cost.bound)) bounds

@@ -1417,11 +1417,11 @@ argument-independent upper bound.
   arguments: it names the callee's own clause.
 - A trait method with its own generic or capability parameters supplies a
   callee cost term only when its bound is an integer literal.
-- `time(...)` is undefined for a method that mutates or returns a type with
-  potential (except derived `Default`, whose body cost includes its value's
-  potential), or for an `impl` method that may diverge. `allocations(...)`
-  and `allocated_bytes(...)` are undefined when the `impl` states no bound
-  on that resource.
+- `time(...)` is undefined for an `impl` method that may diverge. A
+  method's bound holds any increase in the potential of the values it
+  mutates or returns, so `time(...)` covers that increase.
+  `allocations(...)` and `allocated_bytes(...)` are undefined when the
+  `impl` states no bound on that resource.
 - A function with an `==` cost bound may call a callback only if the
   callback's cost on that resource is exact (`==` or `0`).
 
@@ -1442,11 +1442,16 @@ fn List[Element].push(mut self, item: own Element)
   cost amortized time O(1)
 ```
 
-- A `cost potential` is a non-negative integer expression over a type's
-  fields. A value's total potential is its own potential plus the potential
-  of its parts; `copy()` pays for the copy's potential. Views hold no
-  potential (potential stays with the owner, so `List[view String]` holds
-  only the list's own potential).
+- A `cost potential` is an expression over a type's fields. Its parts are
+  coins, an integer amount, and credits in a callee's constants, written
+  `time(f)`: the domination constant of `f`'s `O(...)` bound, the credit
+  that pays for one unit of its growth, as in
+  `cost potential inbox.length() * time(List.push)`. Each part must be at
+  least zero for every value that meets the type's invariants. A value's
+  total potential is its own potential plus the potential of its parts;
+  `copy()` pays for the copy's potential. Views hold no potential
+  (potential stays with the owner, so `List[view String]` holds only the
+  list's own potential).
 - **Potential follows ownership:** `own` transfers it, `mut` lends it (with
   the callee's bound accounting for changes), and read-only access leaves it
   unchanged.
@@ -1454,36 +1459,45 @@ fn List[Element].push(mut self, item: own Element)
   type parameter bounded by `Plain` has zero potential.
 - `cost amortized` applies only to `O(...)` bounds on `time`, `allocations`,
   or `allocated_bytes` (never `calls`, `<=`, or `==`). It guarantees that
-  actual cost plus the net potential increase of mutated or returned values
-  is `O(f)`.
+  actual cost plus the net potential change of mutated, consumed, or
+  returned values is `O(f)`. A plain bound guarantees the same of actual
+  cost plus any increase in that potential.
 - A function may state both a plain bound and an amortized bound on the same
-  resource; callers use whichever kind matches their own clause.
-- **Amortized callers** count an amortized callee at its declared amortized
-  bound without inspecting its potential changes. For a callee with only a
-  plain bound, they add the callee's bound plus the net potential change of
-  values the call mutates, consumes, or returns. They also count potential
-  introduced directly by value construction and field writes.
-- **Plain callers** count a callee's plain bound when present. A callee may
-  state several plain bounds on one resource; each holds, so a call counts
-  the least of them. When calling
-  an amortized-only callee, they count its bound plus any net potential
-  spent (potential saved by one call may offset potential spent by a later
-  call, but never pays for caller steps). Pushing onto a freshly created
-  empty list therefore satisfies a plain bound.
-- **Capability method `O(...)` bounds** (plain or amortized) include changes
-  in the provider's potential, checked in the `impl`. A `provide` block's
-  enclosing plain bound pays for the provider's initial potential on entry.
-- A potential may name the cost of a callee, as in
-  `cost potential inbox.length() * time(List.push)`. There `time(f)` is the
-  domination constant of `f`'s `O(...)` bound: the credit that pays for one
-  unit of its growth.
+  resource; callers use whichever kind matches their own clause. A callee
+  may state several plain bounds on one resource; each holds, so a call
+  counts the least of them.
+- **A call counts its callee's bound**, evaluated with the call's arguments,
+  and never the potential that the callee changes, which that bound holds.
+  A call charged by an `O(...)` bound is charged in the callee's domination
+  constants: coins never pay for it, and a credit written as `time(f)` pays
+  only for calls of `f`. Coins pay for the function's own steps and for
+  callees with `<=` or `==` bounds. A `<=` or `==` bound cannot count a call
+  charged by an `O(...)` bound.
+- A function changes potential only by its own steps: constructing a value,
+  writing a field directly or through a `mut` call on it (which changes the
+  `cost potential` of each value that holds the field), and intrinsic
+  operations.
+- **Plain callers** of a callee with only an amortized bound also count,
+  once for each parameter that they lend or transfer to it, the potential
+  that the parameter held on entry: its type's `cost potential` where the
+  caller reads the type's fields, and otherwise its published bound. A
+  parameter whose type has neither cannot be counted, so the plain bound is
+  not proven. A value made in the function needs nothing more, so pushing
+  onto a freshly created empty list satisfies a plain bound.
+- **A capability method's bound** means what any bound means, checked in the
+  `impl` with the provider as `self`. A `provide` block charges nothing,
+  since the provider's potential was paid when it was constructed. A plain
+  caller of a capability method with only an amortized bound would count the
+  provider's entry potential, which it cannot read, so such a caller states
+  an amortized bound.
 - `cost potential <= expression` publishes an upper bound on the potential
   to packages that cannot read the type's fields. It reads no field
   (`types.field_in_potential_bound`) and names nothing that other packages
   cannot see (`types.private_in_public`). It needs a `cost potential` to
   bound (`parser.potential_bound_without_potential`), and a type states at
   most one `cost potential` and one `cost potential <=`
-  (`parser.repeated_clause`).
+  (`parser.repeated_clause`). Each part of the bound must be at least the
+  same part of the potential.
 
 ```truss
 public opaque type Gauge(level: UInt64)

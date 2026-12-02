@@ -2,21 +2,20 @@ type call_amount = {
   call : Catalog.Prover.quoted;
   callee : Path.t;
   states_cost : bool;
-  counts_potential : bool;
   counter : Costs.counter;
-  amount : Logic.term;
+  charge : Cost_bounds.Cost_expression.t;
 }
 
 val list_call_amounts : Query.t -> call_amount list
 val declare_bounded_amount : State.symbolic_state -> Logic.term -> Logic.term
 
-val make_callback_cost :
+val read_callback_cost :
   State.symbolic_state -> Language.Metric.t -> Types.ty -> Logic.term -> Logic.term
 
 val compute_construction_amount :
   State.environment -> Types.ty -> string option -> Costs.counter -> Logic.term
 
-val compute_method_cost : State.symbolic_state -> Language.Metric.t -> Callee.t -> Logic.term
+val compute_callee_cost : State.symbolic_state -> Language.Metric.t -> Callee.t -> Logic.term
 
 val spend_copy :
   ?literal:Language.Literal.t ->
@@ -35,10 +34,6 @@ val spend_contract_call :
   Callee.definition ->
   State.contract ->
   State.passed list ->
-  changed:(int * Logic.term) list ->
-  result:Logic.term ->
-  result_type:Types.ty ->
-  final:Logic.term option ->
   is_recursive:bool ->
   bind_state:(State.clauses -> State.symbolic_state) ->
   State.symbolic_state
@@ -47,15 +42,11 @@ val spend_call_without_a_contract :
   State.symbolic_state -> Callee.t -> State.passed list -> State.symbolic_state
 
 val spend_indirect_call :
-  before:State.symbolic_state ->
   after:State.symbolic_state ->
   location:Obligation.location ->
   Types.function_type ->
   Logic.term ->
   State.passed list ->
-  changed:(int * Logic.term) list ->
-  result_type:Types.ty ->
-  result:Logic.term ->
   State.symbolic_state
 
 val spend_intrinsic :

@@ -15,6 +15,7 @@ type iterable =
   | Over_cursor of {
       cursor : State.passed_place;
       cursor_type : Types.ty;
+      cursor_roots : State.passed_root list;
       next : Callee.t;
       next_origin : Source.origin;
     }
@@ -30,7 +31,6 @@ type for_loop = {
   element_call : (State.symbolic_state -> Logic.term) option;
   bind_element : State.symbolic_state -> Logic.term -> State.symbolic_state;
   compute_changed_in : State.symbolic_state -> State.changed_part list;
-  compute_changed_by_body : State.symbolic_state -> State.changed_part list;
   run_body :
     State.symbolic_state -> Logic.term -> State.symbolic_state list * State.symbolic_state list;
   bind_parts : State.symbolic_state -> State.symbolic_state;

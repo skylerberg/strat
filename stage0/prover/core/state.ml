@@ -39,7 +39,6 @@ type environment = {
   terminates : bool;
   measures : Mir.formula list;
   termination : Size_change.verdict Lazy.t;
-  blocked_holders : string list;
   proven_laws : (Types.trait_reference * Types.ty) option;
   inductive_heads : Path.t list;
   policy : obligation_policy;
@@ -76,7 +75,7 @@ and symbolic_state = {
   substitution : Types.substitution;
   visited : Logic.term option;
   final_result : Logic.term option;
-  spent : (Costs.counter * Logic.term) list;
+  spent : (Costs.counter * Cost_bounds.Path_cost.t) list;
   conditional_counters : Costs.counter list;
   aliases : (Logic.term * Mir.place) list Locals.t;
   lends : (Logic.term * (symbolic_state -> Logic.term -> symbolic_state)) list Locals.t;
@@ -113,7 +112,6 @@ and body_exits = { returns : function_exit list; lends : lent_part list }
 type changed_part = {
   root : Locals.local;
   root_description : Catalog.Prover.value;
-  declared_root_type : Types.ty;
   fields : string list;
 }
 
@@ -122,13 +120,15 @@ type passed_place = {
   write : symbolic_state -> Logic.term -> symbolic_state * (symbolic_state -> unit);
 }
 
+type passed_root = { root : Locals.key; declared_root_type : Types.ty }
+
 type passed = {
   position : int;
   mode : Language.Mode.t;
   origin : Source.origin option;
   passed_place : passed_place option;
   type_ : Types.ty;
-  declared_type : Types.ty;
+  roots : passed_root list;
   term : Logic.term;
   is_lent_capture : bool;
 }

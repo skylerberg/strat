@@ -539,7 +539,7 @@ let make_passed_values (symbolic_state : State.symbolic_state) ~at (callee : Cal
                  origin = Some site.origin;
                  passed_place = None;
                  type_ = Encoding.substitute_type symbolic_state site.type_;
-                 declared_type = Encoding.substitute_declared_type symbolic_state site.type_;
+                 roots = [];
                  term;
                  is_lent_capture = false;
                } ))
