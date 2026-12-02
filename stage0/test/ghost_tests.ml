@@ -1,5 +1,3 @@
-open Ghost_builder
-
 let find_key packages name =
   match
     List.find_opt
@@ -33,87 +31,106 @@ let expect_one_failure ~name ?says ?at rewrite text =
   Support.expect_diagnostic ~list_diagnostics:(prove_rewritten ~name rewrite) ?says ?at text
     "prover.assertion"
 
-let is_at_least_zero term = Compare (Greater_equal, term, Integer 0)
+let is_at_least_zero term = Ghost_builder.Compare (Greater_equal, term, Integer 0)
 
 let assign_before_and_in_one_branch code =
-  let code, chosen = declare_ghost code in
-  let origin = find_returned_origin code in
-  let formula = formula code.body ~origin in
-  let set value = assign chosen (formula (Integer value)) in
-  let holds value = Compare (Equal, Ghost chosen, Integer value) in
+  let code, chosen = Ghost_builder.declare_ghost code in
+  let origin = Ghost_builder.find_returned_origin code in
+  let formula = Ghost_builder.formula code.body ~origin in
+  let set value = Ghost_builder.assign chosen (formula (Integer value)) in
+  let holds value = Ghost_builder.Compare (Equal, Ghost chosen, Integer value) in
   code
-  |> rewrite_first is_conditional (fun statement -> [ set 10; append_to_then [ set 20 ] statement ])
-  |> rewrite_first is_return (fun statement ->
+  |> Ghost_builder.rewrite_first Ghost_builder.is_conditional (fun statement ->
+      [ set 10; Ghost_builder.append_to_then [ set 20 ] statement ])
+  |> Ghost_builder.rewrite_first Ghost_builder.is_return (fun statement ->
       [
-        assert_
+        Ghost_builder.assert_
           (formula
              (And (Implies (Source "flag", holds 20), Implies (Not (Source "flag"), holds 10))))
-          (generated origin);
+          (Ghost_builder.generated origin);
         statement;
       ])
 
 let count_iterations ~invariant code =
-  let code, counter = declare_ghost code in
-  let origin = (find_statement is_while code).origin in
-  let formula = formula code.body ~origin in
-  rewrite_first is_while
+  let code, counter = Ghost_builder.declare_ghost code in
+  let origin = (Ghost_builder.find_statement Ghost_builder.is_while code).origin in
+  let formula = Ghost_builder.formula code.body ~origin in
+  Ghost_builder.rewrite_first Ghost_builder.is_while
     (fun statement ->
       [
-        assign counter (formula (Integer 0));
+        Ghost_builder.assign counter (formula (Integer 0));
         statement
-        |> append_to_loop_body [ assign counter (formula (Add (Ghost counter, Integer 1))) ]
-        |> add_loop_clause
-             (Invariant { clause = formula (invariant (Ghost counter)); reason = generated origin });
+        |> Ghost_builder.append_to_loop_body
+             [ Ghost_builder.assign counter (formula (Add (Ghost counter, Integer 1))) ]
+        |> Ghost_builder.add_loop_clause
+             (Invariant
+                {
+                  clause = formula (invariant (Ghost_builder.Ghost counter));
+                  reason = Ghost_builder.generated origin;
+                });
       ])
     code
 
 let choose_between_zero_and_ten ~witness ~asserted code =
-  let code, chosen = declare_ghost code in
-  let origin = find_returned_origin code in
-  let formula = formula code.body ~origin in
+  let code, chosen = Ghost_builder.declare_ghost code in
+  let origin = Ghost_builder.find_returned_origin code in
+  let formula = Ghost_builder.formula code.body ~origin in
   let condition =
     formula
       (And
          ( Compare (Less_equal, Integer 0, Ghost chosen),
            Compare (Less_equal, Ghost chosen, Integer 10) ))
   in
-  rewrite_first is_return
+  Ghost_builder.rewrite_first Ghost_builder.is_return
     (fun statement ->
-      choose chosen ~condition ~witness:(formula (Integer witness)) (generated origin)
-      :: List.map (fun asserted -> assert_ (formula (asserted chosen)) (generated origin)) asserted
+      Ghost_builder.choose chosen ~condition ~witness:(formula (Integer witness))
+        (Ghost_builder.generated origin)
+      :: List.map
+           (fun asserted ->
+             Ghost_builder.assert_ (formula (asserted chosen)) (Ghost_builder.generated origin))
+           asserted
       @ [ statement ])
     code
 
 let call_ghost_function ~definition ~asserted code =
-  let origin = find_returned_origin code in
-  let function_formula = formula ~arity:1 code.body ~origin in
-  let formula = formula code.body ~origin in
+  let origin = Ghost_builder.find_returned_origin code in
+  let function_formula = Ghost_builder.formula ~arity:1 code.body ~origin in
+  let formula = Ghost_builder.formula code.body ~origin in
   let code, ghost_function =
-    define_ghost_function code (definition function_formula (generated origin))
+    Ghost_builder.define_ghost_function code
+      (definition function_formula (Ghost_builder.generated origin))
   in
-  rewrite_first is_return
+  Ghost_builder.rewrite_first Ghost_builder.is_return
     (fun statement ->
       List.map
         (fun asserted ->
-          assert_
-            (formula (asserted (fun argument -> Call (ghost_function, [ argument ]))))
-            (generated origin))
+          Ghost_builder.assert_
+            (formula (asserted (fun argument -> Ghost_builder.Call (ghost_function, [ argument ]))))
+            (Ghost_builder.generated origin))
         asserted
       @ [ statement ])
     code
 
 let assert_before_return term code =
-  let origin = find_returned_origin code in
-  rewrite_first is_return
-    (fun statement -> [ assert_ (formula code.body ~origin term) (generated origin); statement ])
+  let origin = Ghost_builder.find_returned_origin code in
+  Ghost_builder.rewrite_first Ghost_builder.is_return
+    (fun statement ->
+      [
+        Ghost_builder.assert_
+          (Ghost_builder.formula code.body ~origin term)
+          (Ghost_builder.generated origin);
+        statement;
+      ])
     code
 
 let define_never_negative ~witness formula reason =
   Mir.Abstract
     { ensures = [ formula (is_at_least_zero Result) ]; witness = formula (Integer witness); reason }
 
-let define_square formula _ = Mir.Defined (formula (Multiply (Parameter 0, Parameter 0)))
-let value = Source "value"
+let define_square formula _ =
+  Mir.Defined (formula (Ghost_builder.Multiply (Parameter 0, Parameter 0)))
+
+let value = Ghost_builder.Source "value"
 
 let () =
   Harness.test
@@ -195,20 +212,24 @@ let render_rewritten ~name rewrite text =
     ~rewrite
 
 let instrument_every_construct code =
-  let code, chosen = declare_ghost code in
-  let origin = find_returned_origin code in
-  let formula = formula code.body ~origin in
+  let code, chosen = Ghost_builder.declare_ghost code in
+  let origin = Ghost_builder.find_returned_origin code in
+  let formula = Ghost_builder.formula code.body ~origin in
   let code, square =
-    define_ghost_function code
-      (define_square (Ghost_builder.formula ~arity:1 code.body ~origin) (generated origin))
+    Ghost_builder.define_ghost_function code
+      (define_square
+         (Ghost_builder.formula ~arity:1 code.body ~origin)
+         (Ghost_builder.generated origin))
   in
   count_iterations ~invariant:(fun counter -> Compare (Equal, counter, Source "index")) code
-  |> rewrite_first is_return (fun statement ->
+  |> Ghost_builder.rewrite_first Ghost_builder.is_return (fun statement ->
       [
-        choose chosen
+        Ghost_builder.choose chosen
           ~condition:(formula (is_at_least_zero (Ghost chosen)))
-          ~witness:(formula (Integer 0)) (generated origin);
-        assert_ (formula (is_at_least_zero (Call (square, [ Ghost chosen ])))) (generated origin);
+          ~witness:(formula (Integer 0)) (Ghost_builder.generated origin);
+        Ghost_builder.assert_
+          (formula (is_at_least_zero (Call (square, [ Ghost chosen ]))))
+          (Ghost_builder.generated origin);
         statement;
       ])
 
@@ -222,22 +243,24 @@ let () =
   Harness.test "a ghost read before any assignment is its declared initial value" (fun () ->
       expect_proven ~name:"identity"
         (fun code ->
-          let code, ghost = declare_ghost ~initial:7 code in
+          let code, ghost = Ghost_builder.declare_ghost ~initial:7 code in
           assert_before_return (Compare (Equal, Ghost ghost, Integer 7)) code)
         Fixtures.Ghost.identity);
   Harness.test "two branches of a fork that each add one to a ghost add two" (fun () ->
       expect_proven ~name:"halves"
         (fun code ->
-          let code, ghost = declare_ghost code in
-          let origin = find_returned_origin code in
-          let formula = formula code.body ~origin in
-          rewrite_first is_fork
+          let code, ghost = Ghost_builder.declare_ghost code in
+          let origin = Ghost_builder.find_returned_origin code in
+          let formula = Ghost_builder.formula code.body ~origin in
+          Ghost_builder.rewrite_first Ghost_builder.is_fork
             (fun statement ->
               [
-                append_to_branches
-                  [ assign ghost (formula (Add (Ghost ghost, Integer 1))) ]
+                Ghost_builder.append_to_branches
+                  [ Ghost_builder.assign ghost (formula (Add (Ghost ghost, Integer 1))) ]
                   statement;
-                assert_ (formula (Compare (Equal, Ghost ghost, Integer 2))) (generated origin);
+                Ghost_builder.assert_
+                  (formula (Compare (Equal, Ghost ghost, Integer 2)))
+                  (Ghost_builder.generated origin);
               ])
             code)
         Fixtures.Ghost.parallel_lets);
@@ -246,12 +269,12 @@ let () =
     (fun () ->
       expect_one_failure ~name:"adds two numbers"
         (fun code ->
-          let origin = find_first_origin code in
-          prepend
+          let origin = Ghost_builder.find_first_origin code in
+          Ghost_builder.prepend
             [
-              assert_
-                (formula code.body ~origin (Compare (Equal, Integer 1, Integer 2)))
-                (generated origin);
+              Ghost_builder.assert_
+                (Ghost_builder.formula code.body ~origin (Compare (Equal, Integer 1, Integer 2)))
+                (Ghost_builder.generated origin);
             ]
             code)
         Fixtures.Ghost.adding_test);
@@ -259,12 +282,14 @@ let () =
       expect_proven ~name:"drain"
         (fun code ->
           let measure, parameter_types =
-            lift_formula
-              (find_measure (find_statement is_while code))
+            Ghost_builder.lift_formula
+              (Ghost_builder.find_measure
+                 (Ghost_builder.find_statement Ghost_builder.is_while code))
               ~parameters:[ "items"; "index" ]
           in
           let code, measured =
-            define_ghost_function ~parameter_types ~result_type:measure.type_ code (Defined measure)
+            Ghost_builder.define_ghost_function ~parameter_types ~result_type:measure.type_ code
+              (Defined measure)
           in
           assert_before_return
             (Compare (Greater, Call (measured, [ Source "items"; Integer 0 ]), Integer 2))
