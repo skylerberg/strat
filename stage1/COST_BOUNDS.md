@@ -1,17 +1,14 @@
-# Cost bounds in stage1
+# Cost bounds
 
-This document is stage1's design for proving `cost` clauses. It replaces
-the blocked holders of amortized costs, which do not make the accounting
-sound. stage0 keeps its design, and SPECIFICATION.md describes stage0,
-until stage1 checks the standard library and the root documents. Where
-the two disagree, `DIVERGENCES.md` lists the difference.
-
-The interface is the module `prover.cost_bounds`, written as signatures,
-contracts, and `todo` bodies.
+This document is the design for proving `cost` clauses. It replaces the
+blocked holders of amortized costs, which do not make the accounting
+sound. stage1 implements it in the module `prover.cost_bounds` and in
+the prover's core. stage0 implements the language half, and the prover
+half is being ported to it. SPECIFICATION.md states the language rules.
 
 ## Sources
 
-| Paper | What stage1 takes from it |
+| Paper | What the design takes from it |
 |---|---|
 | Guéneau, Charguéraud, Pottier, *A Fistful of Dollars* (ESOP 2018) | A function's cost is a concrete cost function that callers see only through its domination by the stated bound. A recursive function is checked by the substitution method against a guessed shape. Domination composes under sum and product. |
 | Charguéraud, Pottier, *Verifying the Correctness and Amortized Complexity of a Union-Find Implementation in Separation Logic with Time Credits* (JAR 2017) | Potential is credits stored in a value, hidden behind the type's abstract predicate. Every operation keeps `potential + advertised cost ≥ new potential + actual cost`. A worst-case bound cannot draw on saved credits (§8). |
@@ -201,22 +198,22 @@ type at once.
 | A `<= n` or `== n` bound that calls an `O(1)` callee | Rejected: `NoConstantCharges` | An exact bound cannot hold a domination constant |
 | A plain bound that calls an amortized-only method of a capability that the function uses | Rejected: `UnreadablePotential` | The provider is an implicit parameter whose potential the function cannot read |
 
-## Language in stage1
+## Language changes
 
-| Rule | stage1 | SPECIFICATION.md (stage0) |
+| Rule | Before | Now |
 |---|---|---|
-| `time(f)` on a named function or method | Allowed in `cost potential` clauses for any `O` bound of `f`, and in bounds when `f`'s bound mentions no parameter | Only for function parameters and trait methods on type parameters |
-| `time(f)` on a method that mutates or returns a type with potential | Defined: `f`'s bound covers the potential | Undefined |
-| Who reads a type's potential | Packages that read its fields | Every package |
-| Published potential bound | New clause `cost potential <= expression`, over the type's public methods | None |
-| Plain bound | Covers potential increases | Covers actual cost only |
-| Amortized caller of a plain callee | Counts the callee's bound | Counts the bound plus the net potential change |
-| Plain caller of an amortized-only callee | Counts the bound plus the entry potential of each lent or transferred parameter | Counts the bound plus the potential spent, offset by potential saved |
-| Crediting a potential decrease | An amortized bound credits it in every coefficient; a plain bound never does | Unless a blocked holder |
-| A repeated `cost potential` clause | Rejected with `RepeatedClause` | The second clause is ignored |
-| A capability method's bound | Means what any bound means, checked with the provider as `self` | Covers the change in the provider's potential, whether plain or amortized |
-| `provide` | Charges nothing: the provider's potential was paid when it was constructed | The enclosing plain bound pays the provider's initial potential |
-| A `for` loop over a cursor | `next` is called as any callee, and its contract is not read for costs | `next`'s cost clauses are read, and a loop whose `next` has none that it can read is rejected as `UnreadableCursor` |
+| `time(f)` on a named function or method | Only for function parameters and trait methods on type parameters | Allowed in `cost potential` clauses for any `O` bound of `f`, and in bounds when `f`'s bound mentions no parameter |
+| `time(f)` on a method that mutates or returns a type with potential | Undefined | Defined: `f`'s bound covers the potential |
+| Who reads a type's potential | Every package | Packages that read its fields |
+| Published potential bound | None | New clause `cost potential <= expression`, over the type's public methods |
+| Plain bound | Covers actual cost only | Covers potential increases |
+| Amortized caller of a plain callee | Counts the bound plus the net potential change | Counts the callee's bound |
+| Plain caller of an amortized-only callee | Counts the bound plus the potential spent, offset by potential saved | Counts the bound plus the entry potential of each lent or transferred parameter |
+| Crediting a potential decrease | Unless a blocked holder | An amortized bound credits it in every coefficient; a plain bound never does |
+| A repeated `cost potential` clause | The second clause is ignored | Rejected with `RepeatedClause` |
+| A capability method's bound | Covers the change in the provider's potential, whether plain or amortized | Means what any bound means, checked with the provider as `self` |
+| `provide` | The enclosing plain bound pays the provider's initial potential | Charges nothing: the provider's potential was paid when it was constructed |
+| A `for` loop over a cursor | `next`'s cost clauses are read, and a loop whose `next` has none that it can read is rejected as `UnreadableCursor` | `next` is called as any callee, and its contract is not read for costs |
 
 ## The interface: `prover.cost_bounds`
 
@@ -331,7 +328,10 @@ stands for it, and with neither it is unreadable. A capability method
 lends its provider, whose potential a function generic over the
 capability cannot read.
 
-## Changes to the stage1 type checker
+## Changes to the type checkers
+
+Both compilers make these changes. The names are stage1's; stage0 uses
+the same names in OCaml's case.
 
 | Change | Where |
 |---|---|
@@ -339,6 +339,7 @@ capability cannot read.
 | `TypesCode.UndefinedCalleeCost` rejects a callee cost term in a cost bound whose callee's bound mentions a parameter, and one in a potential whose callee has no `O` bound on that resource. `ElaboratedDefinition.metric_bounds` lists each function's unconditional bounds; it is part of the definition's contract, not of its type, so it is not in `Signature`. | `infer/clauses.truss`, the elaborator |
 | `cost potential <= expression` is the type clause `TypeClauseKind.PotentialBound`. `ParserCode.PotentialBoundWithoutPotential` rejects it on a type with no potential. `TypesCode.FieldInPotentialBound` rejects a field read in it, and `PrivateInPublic` rejects a name that other packages cannot see. `TypeInterface.publishes_potential_bound` records it, and MIR lowers it beside the potential. | the parser, `infer/exported_parts.truss`, `interface`, `mir` |
 | A repeated `cost potential` clause, or a repeated published bound, is rejected with `RepeatedClause`. | the parser |
+| A function named only in `time(f)` counts as used, and a public clause that names a hidden function in `time(f)` is rejected as `PrivateInPublic`. | package usage, `infer/exported_parts.truss` |
 
 The placement checks are in inference, not in `interface`, because only
 inference identifies the callee. A named callee's term carries no type
@@ -346,19 +347,25 @@ arguments, since domination constants belong to a definition's clause.
 How to charge a generic callee whose bound names its own type
 parameters' cost terms is open.
 
+stage0 differs from stage1 where its structure requires:
+
+| Part | stage1 | stage0 |
+|---|---|---|
+| The callee that a diagnostic about a cost operand names | A `String` that the elaborator builds | The written callee's range, which the catalog quotes, since a stage0 pass does not print into a payload |
+| A definition's metric bounds | `ElaboratedDefinition.metric_bounds` | `Environment.elaborated_interface.metric_bounds` |
+| The evidence of `time(Element.copy)` on a type parameter | The form's evidence | The impl's evidence when there is one, and `Bound` otherwise, since `Copyable` is decided without an impl |
+
 ## The standard library and the documents
 
-stage0 checks the library and the root documents in CI, so neither
-changes until stage1 does that work:
-
 - `Deque`, `Map`, and `ByteQueue` keep potentials in coins that pay for
-  calls charged by `O` bounds. stage1 rejects them. Their rewrite, in
-  their callees' currency, waits until stage1 proves the library.
-- SPECIFICATION.md, GUIDE.md, and DIAGNOSTICS.md keep stage0's rules and
-  codes. This document is the reference for stage1 until then.
-- `DIVERGENCES.md` records each claim of stage0's cost fixtures that
-  stage1 does not meet. AGENTS.md records that this design is stage1's
-  alone, so that no change ports blocking back.
+  calls charged by `O` bounds, which the design rejects. They are
+  rewritten in their callees' currency once stage0's prover checks the
+  design, since stage0 checks the library in CI.
+- SPECIFICATION.md states the language rules of both compilers. Its
+  rules for the prover, GUIDE.md's, and DIAGNOSTICS.md's change with
+  stage0's prover.
+- `stage1/DIVERGENCES.md` records each claim of stage0's cost tests that
+  stage1 does not meet.
 
 ## Tests
 
