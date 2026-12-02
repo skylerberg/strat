@@ -59,13 +59,6 @@ let lay_out_program_types lookups main =
     (Emit_c.trace_reachable ~lookup [ Lowering.make_root main ]);
   List.map (fun ty -> (ty, Memory_layout.of_type env ty)) (Type_set.elements !laid_out)
 
-let show_type (ty : Ground.ty) =
-  match (ty, Ground.find_viewed ty) with
-  | Named { path; arguments = [] }, None -> Path.show path
-  | Named { path; arguments }, None ->
-      Path.show path ^ "[" ^ String.concat ", " (List.map Ground.show_argument arguments) ^ "]"
-  | (Named _ | Function _ | Never), _ -> Ground.to_string ty
-
 let compare_rows (left_name, (left : Memory_layout.t)) (right_name, (right : Memory_layout.t)) =
   match Int.compare right.size left.size with
   | 0 -> String.compare left_name right_name
@@ -101,4 +94,5 @@ let () =
       let layouts = lay_out_program_types lookups main in
       Workspace.flush ();
       print_rows
-        (List.sort compare_rows (List.map (fun (ty, layout) -> (show_type ty, layout)) layouts))
+        (List.sort compare_rows
+           (List.map (fun (ty, layout) -> (Ground.to_string ~show_path:Path.show ty, layout)) layouts))
