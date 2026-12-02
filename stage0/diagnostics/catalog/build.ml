@@ -13,8 +13,8 @@ let write_hidden path (visibility : Language.Visibility.t) =
   Printf.sprintf "`%s` is %s, so it cannot be used here." (Path.show path)
     (match visibility with
     | Private -> "private to its module"
-    | Internal | Internal_opaque -> "internal to its package"
-    | Public | Public_opaque ->
+    | Internal -> "internal to its package"
+    | Public ->
         Compiler_bug.raise_bug ~stage:"Catalog" "%s is public, so it is not hidden" (Path.show path))
 
 let rec show_callee (path : Path.t) =

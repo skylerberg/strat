@@ -33,13 +33,7 @@ let is_constant : kind -> bool = function
   | Constant | Member_constant -> true
   | Function | Type | Trait | Capability | Theorem | Method | Impl | Test | Law_proof -> false
 
-type visibility = Language.Visibility.t =
-  | Private
-  | Internal
-  | Internal_opaque
-  | Public
-  | Public_opaque
-
+type visibility = Language.Visibility.t = Private | Internal | Public
 type key = Path.key = { module_ : Path.module_; path : Path.t; ordinal : int }
 type declaration = { key : key; kind : kind; visibility : visibility; generic : bool }
 type place = { file : Path.file; base : int }
@@ -64,9 +58,7 @@ let classify_receiver (parameters : Syntax.parameter list) : Language.Mode.t opt
 
 type entry = { name : string; kind : named; visibility : visibility; generic : bool }
 
-let is_public = function
-  | Public | Public_opaque -> true
-  | Private | Internal | Internal_opaque -> false
+let is_public = function Public -> true | Private | Internal -> false
 
 let is_visible_to_package ~(package : Path.package) (module_ : Path.module_) visibility =
   module_.package = package || is_public visibility
@@ -189,8 +181,7 @@ let find_kind symbols (path : Path.t) =
 type 'visible lookup = Visible of 'visible | Hidden of (Path.t * visibility) | Absent
 
 let is_visible ~(from : Path.module_) (module_ : Path.module_) visibility =
-  module_ = from || is_public visibility
-  || ((visibility = Internal || visibility = Internal_opaque) && module_.package = from.package)
+  module_ = from || is_public visibility || (visibility = Internal && module_.package = from.package)
 
 let lookup_in symbols ~(from : Path.module_) module_ name ~is_kind =
   match symbols.find_entry module_ name with

@@ -7,9 +7,7 @@ end))
 let convert_visibility : Syntax.visibility option -> Names.visibility = function
   | None -> Private
   | Some Internal -> Internal
-  | Some Internal_opaque -> Internal_opaque
   | Some Public -> Public
-  | Some Public_opaque -> Public_opaque
 
 let convert_intended : Syntax.intended_kind -> Names.named = function
   | Intended_function -> Function
@@ -159,8 +157,8 @@ let resolve_header scope ~spell (trait_ : Syntax.path_type) (head : Syntax.type_
 let restrict_visibility (left : Names.visibility) (right : Names.visibility) : Names.visibility =
   match (left, right) with
   | Private, _ | _, Private -> Private
-  | (Internal | Internal_opaque), _ | _, (Internal | Internal_opaque) -> Internal
-  | (Public | Public_opaque), (Public | Public_opaque) -> Public
+  | Internal, _ | _, Internal -> Internal
+  | Public, Public -> Public
 
 let rec list_reference_paths (reference : Path.reference) =
   reference.path :: List.concat_map list_argument_paths reference.arguments

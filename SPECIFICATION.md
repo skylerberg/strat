@@ -3462,12 +3462,12 @@ and the prelude changes only with a language version.
 - Member lookup (`Shape.unit`, `shape.area()`, `Shape.area(shape)`, pattern
   constants, and `for`/quantifier trait methods) considers only members
   visible to the caller, skipping inaccessible ones.
-- `opaque` appears only before `type`, after `public` or `internal`
-  (`public opaque type`, `internal opaque type`). Outside its package, a
-  `public opaque` type's fields cannot be read, constructed, updated, or
-  matched on. Outside its module, an `internal opaque` type's fields
-  cannot be either, so a module can keep its representation from the rest
-  of its package.
+- `opaque` appears only on a type definition, after `public` or
+  `internal` (`public opaque type`, `internal opaque type`). Outside its
+  package, a `public opaque` type's fields cannot be read, constructed,
+  updated, or matched on. Outside its module, an `internal opaque` type's
+  fields cannot be either, so a module can keep its representation from the
+  rest of its package.
 - Outside its package, a `public opaque` type's invariant is neither
   assumed nor proven; external callers rely on the contracts of its public
   functions.

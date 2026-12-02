@@ -468,10 +468,10 @@ and report_not_a_record state at type_ =
 
 and find_opaque_error state at type_path type_ =
   Option.map
-    (fun scope ->
+    (fun boundary ->
       State.make_error_type state
-        (Opaque_construction { at; type_ = State.normalize_known state type_; scope }))
-    (Members.find_hidden_field_scope state.lookups ~module_:state.key.module_ type_path)
+        (Opaque_construction { at; type_ = State.normalize_known state type_; boundary }))
+    (Members.find_hidden_field_boundary state type_path)
 
 and make_field_parameters ~keeps_unlisted (fields : Types.field list) =
   List.map

@@ -224,8 +224,8 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
 
 and check_fields_visible (state : State.state) at path type_ =
   Option.iter
-    (fun scope -> State.report state (Opaque_pattern { at; type_; scope }))
-    (Members.find_hidden_field_scope state.lookups ~module_:state.key.module_ path)
+    (fun boundary -> State.report state (Opaque_pattern { at; type_; boundary }))
+    (Members.find_hidden_field_boundary state path)
 
 and find_parenthesized_tuple (declared : Types.field list)
     (written_fields : Syntax.pattern_field list) =
@@ -388,8 +388,7 @@ and is_structural ?(seen = []) state (type_ : Types.ty) =
     | Types.Named { path; arguments } -> (
         match Interface.Definition.find_interface state.lookups.interface path with
         | Some (Interface.Environment.Type_interface interface)
-          when Option.is_none
-                 (Members.find_hidden_field_scope state.lookups ~module_:state.key.module_ path) ->
+          when Option.is_none (Members.find_hidden_field_boundary state path) ->
             let derives_equal =
               List.exists (fun derived -> Well_known.is Equal derived) interface.derives
             in

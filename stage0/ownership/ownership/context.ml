@@ -106,7 +106,7 @@ let list_modified_parts context (callee : Mir.callee) position (argument_type : 
           | [] -> Some (List.rev resolved)
           | (part : Types.modified) :: rest -> (
               match
-                Interface.Definition.find_field_path_type interface ~module_:context.module_
+                Interface.Definition.find_field_path_type interface ~from:context.module_
                   argument_type part.field_path
               with
               | Ok part_type ->

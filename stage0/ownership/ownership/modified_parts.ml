@@ -21,7 +21,7 @@ let check_body (context : Context.context) ~function_ ~(modifies : Types.modifie
         part.position <> position
         ||
         match
-          Interface.Definition.find_field_path_type interface ~module_:context.module_
+          Interface.Definition.find_field_path_type interface ~from:context.module_
             (parameter_type position) part.field_path
         with
         | Ok _ | Error (Hidden_fields _) -> true
@@ -37,7 +37,7 @@ let check_body (context : Context.context) ~function_ ~(modifies : Types.modifie
   | _ :: _ -> (
       let find_storage_field (container : Types.modified) =
         match
-          Interface.Definition.find_field_path_type interface ~module_:context.module_
+          Interface.Definition.find_field_path_type interface ~from:context.module_
             (parameter_type container.position)
             container.field_path
         with
