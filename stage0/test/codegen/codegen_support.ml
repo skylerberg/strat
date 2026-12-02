@@ -5,19 +5,28 @@ let expect_string = Harness.expect_string
 let expect_int ~expected actual =
   if expected <> actual then fail "expected %d, got %d" expected actual
 
-let render_records records =
+let render_record (record : Backend.Test_report.record) =
   let render_block label = function
     | Some content -> Printf.sprintf "%s %d\n%s\n" label (String.length content) content
     | None -> ""
   in
+  Backend.Test_report.show_outcome record.outcome
+  ^ "\n"
+  ^ render_block "message" record.message
+  ^ render_block "echo" record.echo
+  ^ render_block "output" record.output
+
+let render_records records =
   String.concat ""
     (List.mapi
-       (fun index (record : Backend.Test_report.record) ->
-         Printf.sprintf "test %d %s\n" index (Backend.Test_report.show_outcome record.outcome)
-         ^ render_block "message" record.message
-         ^ render_block "echo" record.echo
-         ^ render_block "output" record.output)
+       (fun index record -> Printf.sprintf "test %d %s" index (render_record record))
        records)
+
+let render_named_records named_records =
+  String.concat ""
+    (List.map
+       (fun (name, record) -> Printf.sprintf "test %S %s" name (render_record record))
+       named_records)
 
 let definition name : Path.t =
   Top { module_ = { package = { owner = None; name = "test" }; modules = [] }; name }
@@ -288,6 +297,38 @@ let run_source text =
   run_example_tests database backend
 
 let expect_output text expected = expect_string ~expected (run_source text)
+
+let run_named_tests text =
+  let database, backend = load text in
+  let tests = list_tests database in
+  match Backend.run_tests backend ~time_limit_ms:2000 tests with
+  | Error failure -> failwith (describe_failure failure)
+  | Ok records ->
+      List.map2
+        (fun (test : Path.t) record ->
+          match test with
+          | Test { name; _ } -> (name, record)
+          | _ -> failwith "list_tests gave a path that is not a test")
+        tests records
+
+let expect_outcomes text expected =
+  let named_records = run_named_tests text in
+  let is_met (name, outcome, message_affix) =
+    match List.assoc_opt name named_records with
+    | None -> false
+    | Some (record : Backend.Test_report.record) -> (
+        record.outcome = outcome
+        &&
+        match (message_affix, record.message) with
+        | None, None -> true
+        | Some affix, Some message -> String.includes ~affix message
+        | Some _, None | None, Some _ -> false)
+  in
+  let unmet = List.filter (fun expectation -> not (is_met expectation)) expected in
+  if unmet <> [] || List.length named_records <> List.length expected then
+    fail "unmet expectations for [%s]; the tests gave:\n%s"
+      (String.concat ", " (List.map (fun (name, _, _) -> Printf.sprintf "%S" name) unmet))
+      (render_named_records named_records)
 
 let build_program backend ~main =
   let output = make_scratch_path "program" in

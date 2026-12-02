@@ -1450,10 +1450,10 @@ Rules: [Tests](SPECIFICATION.md#tests).
 
 **Proofs gate tests.** A failed proof is a compile error, so `truss test`
 and `truss run` refuse to execute code whose proofs fail. Unfinished proofs
-use `todo`, which `truss holes` lists and release builds reject. Test builds
-keep constant-time runtime checks on primitive operations (even proven ones)
-so tests stop cleanly instead of hitting undefined behavior behind a `todo`
-hole, and test results never depend on proof state.
+use `todo`, which `truss check --holes` lists and release builds reject. Test
+builds keep constant-time runtime checks on primitive operations (even proven
+ones) so tests stop cleanly instead of hitting undefined behavior behind a
+`todo` hole, and test results never depend on proof state.
 
 **No contract clause is evaluated at run time.** Checking a `requires` at
 run time would duplicate the proof's work at the clause's asymptotic cost

@@ -88,14 +88,26 @@ let skip_proofs_flag =
     & info [ "skip-proofs" ] ~doc:"Skip the prover pass instead of proving the packages.")
 
 let check =
+  let holes =
+    Cmdliner.Arg.(
+      value & flag
+      & info [ "holes" ]
+          ~doc:
+            "After the diagnostics, list each $(b,todo) with its position: for a value, the type \
+             it must have and the names in scope; for a proof, the $(b,ensures) clauses it must \
+             prove and the $(b,requires) clauses it may assume; for a type, that the type is \
+             defined as $(b,todo).")
+  in
   make_command "check"
     ~doc:
       "Report every diagnostic of the packages and of the project's packages they depend on. Once \
-       they have no error, prove them and report the prover's diagnostics."
+       they have no error, prove them and report the prover's diagnostics. The summary counts the \
+       $(b,todo) holes, which never fail the check."
     (make_project_term ~is_timed:true
        Cmdliner.Term.(
-         const (fun skip_proofs () -> Outcome.Exit (Check_command.run ~skip_proofs))
-         $ skip_proofs_flag))
+         const (fun skip_proofs shows_holes () ->
+             Outcome.Exit (Check_command.run ~skip_proofs ~shows_holes))
+         $ skip_proofs_flag $ holes))
 
 let test =
   let match_ =
@@ -216,16 +228,6 @@ let install =
        Cmdliner.Term.(
          const (fun path root name () -> Program_command.install ~path ~root ~name)
          $ path $ root $ name))
-
-let holes =
-  make_command "holes"
-    ~doc:
-      "List every $(b,todo) with its expected type, the bindings in scope, and the tests and \
-       $(b,main) that reach it."
-    (make_project_term
-       Cmdliner.Term.(
-         const (fun paths () -> Outcome.Exit (Holes_command.run ~paths))
-         $ make_paths_argument "holes"))
 
 let show =
   let paths =
@@ -486,8 +488,13 @@ let with_directory directory work =
       Sys.chdir directory;
       work ())
 
+let describe_building package =
+  if Path.compare_package package Path.standard_package = 0 then "checking the standard library"
+  else "checking package " ^ Path.show_package package
+
 let show_database_progress : Database.progress option -> unit = function
-  | Some { stage; completed; total } ->
+  | Some { stage; completed; total; building } ->
+      Output.begin_section (Option.map describe_building building);
       Output.show_progress (Database.Kind.show_activity stage) ~completed ~total
   | None -> Output.end_stage ()
 
@@ -521,7 +528,7 @@ let execute ~doing run =
                     Output.eprintf "The compiler failed: %s\n" (Printexc.to_string exception_);
                     Outcome.Exit 2)))
   in
-  Output.end_stage ();
+  Output.end_table ();
   outcome
 
 let forwarded =
@@ -670,7 +677,6 @@ let truss =
       run;
       build;
       install;
-      holes;
       show;
       dependents;
       dependencies;

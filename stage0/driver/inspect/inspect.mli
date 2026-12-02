@@ -31,11 +31,20 @@ type unfinished = {
 
 val list_unfinished : Source.Definition_span.t array -> Syntax.definition -> unfinished list
 
-type hole = { offset : int; expected : string option; scope : (string * string) list }
+type written = {
+  text : string;
+  spans : Source.Definition_span.t array;
+  definition : Syntax.definition;
+}
+
+type goal = { assumptions : string list; conclusions : string list }
+type expectation = Value of string | Proof of goal | Defined_type
+type hole = { offset : int; expectation : expectation; scope : (string * string) list }
 
 val list_holes :
-  Source.Definition_span.t array ->
-  Syntax.definition ->
+  path:Path.t ->
+  read_trait:(Path.t -> written option) ->
+  written ->
   Resolve.resolved ->
   Infer.tables option ->
   hole list

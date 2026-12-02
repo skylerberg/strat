@@ -108,27 +108,6 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a hole has the type it must have and the names in scope with theirs" | stage1's driver has no `hole` command, so nothing says the type a hole must have. | Regression |
-| "a hole whose type nothing fixes, such as one interpolated, is not decided yet" | As above. | Regression |
-| "a name that is not a package's makes nothing" | stage1's driver has no `new` command. | Regression |
-| "a new package with an owner is made in a directory named without it" | As above. | Regression |
-| "a new package checks cleanly" | As above. | Regression |
-| "a path is shown relative to the directory it is read from" | stage1 shows every file by its path from the project's root, so it has no path relative to the working directory to show. | Neutral |
-| "build refuses a program that can reach a hole in a proof" | stage1 refuses a release build only where `main`'s code reaches a `todo`, an `echo`, or a type defined as todo. A `todo` in a proof, a contract, a theorem, a law's proof, or the body of a function that a proof relies on leaves the proof unfinished, and stage1 builds the program anyway. | Regression |
-| "build refuses a program that can reach a hole in a contract" | As above. | Regression |
-| "build refuses a program whose proof relies on a theorem that relies on a hole" | As above. | Regression |
-| "build refuses a program whose proof relies on a function whose body is a todo" | As above. | Regression |
-| "build refuses a program that gives generic code an impl whose law proof is a hole" | As above. | Regression |
-| "build refuses a program that gives generic code an unfinished impl of a trait with a law" | As above. | Regression |
-| "a hole blocks the tests that can reach it, and only those" | stage1 lists no holes, so nothing says which tests and which `main` a hole blocks, and the type that a hole must have. | Regression |
-| "a hole in a capability's method blocks the tests and main that call the method" | As above. | Regression |
-| "a hole in a theorem that main's proofs rely on blocks main" | As above. | Regression |
-| "a hole blocks a test that also reaches a type defined as todo" | As above. | Regression |
-| "a hole blocks the tests that can reach it while other code has errors" | As above. | Regression |
-| "a type defined as todo is a hole" | As above. | Regression |
-| "a type defined as todo blocks main and the tests that reach it, and only those" | As above. | Regression |
-| "a file narrows the tests to those defined in it" | stage1's `test` command matches each path it is given against the file's path from the project's root, so a path written from elsewhere, such as an absolute path, selects no test. | Regression |
-| "the file-system root as a path keeps every test" | As above: `/` is no prefix of any path from the project's root, so it selects no test. | Regression |
 | "the status line is cut by characters, never inside one" | stage1's status line hands its text to the terminal whole and cuts nothing to the terminal's width, so a status longer than the terminal wraps, and erasing it with `\r` leaves its first rows on the screen. | Regression |
 
 ## Type inference
@@ -221,11 +200,6 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a build checks each primitive operation that could fail, and evaluates no requires clause" | stage1 numbers a program's tests in the order they are written, and stage0 in the order of their names, so the records the test expects come under other numbers. | Neutral |
-| "a test that reaches a constant whose evaluation reaches a todo is incomplete, and the others run" | As above. | Neutral |
-| "a region nested in another reaches the enclosing function's locals through it, by address where the inner region writes them and by value where it only reads them" | stage1 numbers the outlined function's parameters after the enclosing function's locals, so the C text the test expects, such as `_NestedBody_0(int32_t l0, ...)`, names other locals. | Neutral |
-| "a shared record that a region only reads arrives as a restrict pointer, not as a copy" | As above. | Neutral |
-| "an outlined function's own local goes with it, a shared local it only reads arrives by value, and one it writes arrives as a restrict pointer" | As above. | Neutral |
 | "a test that reaches a type defined as todo is incomplete, and the others run" | stage1 stops with the compiler bug "todo type" when it lowers a type defined as `todo`. | Regression |
 | "build refuses a program whose main can reach a type defined as todo" | As above. | Regression |
 | "build refuses a todo that main reaches beside a type defined as todo" | As above. | Regression |
@@ -237,13 +211,11 @@ probe, so the test has nothing to read.
 | "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration" | stage1 rejects the lending method with `types.lent_value`. | Regression |
 | "a call of a lending method that never lends compiles, and the code after it is unreachable" | As above. | Regression |
 | "a program whose capability method lends is not built yet" | stage1 stops with the compiler bug "capability method current cannot lend" instead of refusing the build. | Regression |
-| "a panic prints the site of each call that led to it" | stage1 names a standard library file in a panic's call chain by its absolute path, and stage0 by its path from the repository's root. | Neutral |
 | "a program waits for the signals it is sent" | stage1's program ends with the signal it is sent instead of waiting for it. | Regression |
 | "Shared's operations need Tasks except directly in a method of a capability's impl, and its value must be Storable" | stage1 reports only the unmet `Storable` bound, and not the uses of `Tasks` outside a method of a capability's impl. | Regression |
 | "the modules' tests build" | stage1 rejects the standard library's module tests with `types.not_a_value` at methods with type arguments, and with `types.lent_value`. | Regression |
 | "branches use the enclosing capabilities and bind lets for the code after the block" | stage1's program runs out of memory. | Regression |
 | "on threads, a task that leaves its thread in a coroutine resumes with any number of threads" | stage1 rejects the `provide` of `SeededTasks` with `capabilities.not_an_implementation`. | Regression |
-| "build ignores an unreached todo in an impl of a trait without laws" | stage1 refuses no `todo` of the program, not even the one that `main` reaches through the impl. | Regression |
 | "functions of one name in modules `a.b`, `a__b`, and `my-dir` build apart" | stage1 names a module by a path of identifiers, and `my-dir` is not one, so the probe cannot name the module. | Neutral |
 
 ## MIR

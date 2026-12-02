@@ -356,7 +356,8 @@ let gather ?(proofs = false) (snapshot, packages) =
 let select (snapshot, packages) =
   Cli.Test_command.select snapshot (Workspace.open_database snapshot) packages
 
-let list_mains (snapshot, packages) = Cli.Program_command.list_mains snapshot packages
+let list_mains (snapshot, packages) =
+  List.filter_map (Database.find_main (Workspace.open_database snapshot)) packages
 
 let () =
   test "the package is found from a directory below its manifest" (fun () ->
@@ -1195,47 +1196,135 @@ let () =
       expect_strings
         ~expected:[ "\r\027[Kchecking bodies 1/2\r\027[Kerror\n"; "error\n" ]
         (List.map (fun is_terminal -> show_status_then_print ~is_terminal) [ true; false ]));
-  let run_timed_stages ~is_terminal ~json =
-    let err = Buffer.create 64 in
+  let run_timed ?(is_terminal = true) ?(json = false) work =
+    let err = Buffer.create 256 in
     Cli.Output.with_
       (Cli.Output.create ~print_out:ignore ~print_err:(Buffer.add_string err) ~is_terminal
          ~is_colored:false ~columns:None)
       (fun () ->
         Cli.Output.set_json json;
         Cli.Output.set_timed true;
-        Cli.Output.show_progress "parsing" ~completed:0 ~total:2;
-        Cli.Output.show_progress "parsing" ~completed:2 ~total:2;
-        Cli.Output.show_activity "linking 3 objects";
-        Cli.Output.eprint "error\n");
+        work ());
     Buffer.contents err
   in
-  let mask_durations text =
-    String.concat "\n"
-      (List.map
-         (fun line ->
-           match String.rindex_opt line ' ' with
-           | Some index
-             when index + 1 < String.length line
-                  && match line.[index + 1] with '0' .. '9' -> true | _ -> false ->
-               String.sub line 0 (index + 1) ^ "<duration>"
-           | Some _ | None -> line)
-         (String.split_on_char '\n' text))
+  let run_two_stages () =
+    Cli.Output.show_progress "parsing" ~completed:0 ~total:2;
+    Cli.Output.show_progress "parsing" ~completed:2 ~total:2;
+    Cli.Output.show_activity ~items:3 "linking objects";
+    Cli.Output.eprint "error\n"
   in
-  test "a timed command leaves each stage's last status and duration when the next one begins"
+  let list_shown_lines text =
+    List.filter_map
+      (fun segment ->
+        match List.rev (String.split_on_char '\r' segment) with
+        | last :: _ ->
+            let erase = "\027[K" in
+            let shown =
+              if String.starts_with ~prefix:erase last then
+                String.sub last (String.length erase) (String.length last - String.length erase)
+              else last
+            in
+            if shown = "" then None else Some shown
+        | [] -> None)
+      (String.split_on_char '\n' text)
+  in
+  let list_characters line =
+    let characters = ref [] in
+    String.iteri
+      (fun index character ->
+        if Char.code character land 0xC0 <> 0x80 then characters := index :: !characters)
+      line;
+    let starts = List.rev !characters in
+    List.mapi
+      (fun position start ->
+        let stop =
+          match List.nth_opt starts (position + 1) with
+          | Some next -> next
+          | None -> String.length line
+        in
+        String.sub line start (stop - start))
+      starts
+  in
+  let list_cells line =
+    let cells = ref [] and current = Buffer.create 16 in
+    List.iter
+      (fun character ->
+        if character = "│" then begin
+          cells := String.trim (Buffer.contents current) :: !cells;
+          Buffer.clear current
+        end
+        else Buffer.add_string current character)
+      (list_characters line);
+    match List.rev !cells with _ :: cells -> cells | [] -> []
+  in
+  let list_joints line =
+    List.filter_map
+      (fun (position, character) ->
+        if List.mem character [ "│"; "┌"; "┐"; "└"; "┘"; "├"; "┤"; "┬"; "┴"; "┼" ] then
+          Some position
+        else None)
+      (List.mapi (fun position character -> (position, character)) (list_characters line))
+  in
+  let show_lines lines = String.concat " / " lines in
+  test "a timed command shows each finished stage as a row of a table, closed before it prints"
     (fun () ->
-      expect_string
-        ~expected:
-          "\r\027[Kparsing 0/2\r\027[Kparsing 2/2\r\027[Kparsing 2/2 in <duration>\n\
-           \r\027[Klinking 3 objects\r\027[Klinking 3 objects in <duration>\n\
-           error\n"
-        (mask_durations (run_timed_stages ~is_terminal:true ~json:false)));
-  test "a timed command leaves no stage on a standard error that is no terminal, or with JSON"
+      match list_shown_lines (run_timed run_two_stages) with
+      | [ top; header; rule; parsing; linking; bottom; "error" ] ->
+          let lead line = List.hd (list_characters line) in
+          expect_strings ~expected:[ "┌"; "├"; "└" ] (List.map lead [ top; rule; bottom ]);
+          expect_strings ~expected:[ "step"; "items"; "time" ] (list_cells header);
+          expect_strings ~expected:[ "parsing"; "2" ] (List.take 2 (list_cells parsing));
+          expect_strings ~expected:[ "linking objects"; "3" ] (List.take 2 (list_cells linking))
+      | lines -> fail "showed %s" (show_lines lines));
+  test "the columns of a timed command's table line up" (fun () ->
+      match
+        List.filter (fun line -> line <> "error") (list_shown_lines (run_timed run_two_stages))
+      with
+      | first :: rest ->
+          List.iter
+            (fun line ->
+              if list_joints line <> list_joints first then
+                fail "%S and %S put their column lines in different places" first line)
+            rest
+      | [] -> fail "showed no table");
+  test "a section's title comes before its table, and the next section begins a new table"
+    (fun () ->
+      let shown =
+        list_shown_lines
+          (run_timed (fun () ->
+               Cli.Output.begin_section (Some "checking the standard library");
+               Cli.Output.show_progress "parsing" ~completed:1 ~total:1;
+               Cli.Output.begin_section None;
+               Cli.Output.show_progress "parsing" ~completed:2 ~total:2;
+               Cli.Output.end_table ()))
+      in
+      match shown with
+      | title :: table ->
+          expect_string ~expected:"checking the standard library" title;
+          expect_strings
+            ~expected:[ "┌"; "│"; "├"; "│"; "└"; "┌"; "│"; "├"; "│"; "└" ]
+            (List.map (fun line -> List.hd (list_characters line)) table)
+      | [] -> fail "showed nothing");
+  test "a stage's duration is yellow past a second and red past ten seconds" (fun () ->
+      expect_strings
+        ~expected:[ "500ms"; "\027[33m2.00s\027[0m"; "\027[31m20.00s\027[0m"; "20.00s" ]
+        [
+          Cli.Output.For_testing.paint_duration ~is_colored:true 500_000;
+          Cli.Output.For_testing.paint_duration ~is_colored:true 2_000_000;
+          Cli.Output.For_testing.paint_duration ~is_colored:true 20_000_000;
+          Cli.Output.For_testing.paint_duration ~is_colored:false 20_000_000;
+        ]);
+  test "every stage of the code database fits the step column" (fun () ->
+      List.iter
+        (fun stage ->
+          let activity = Database.Kind.show_activity stage in
+          if String.length activity > Cli.Output.For_testing.step_width then
+            fail "%S is wider than the step column" activity)
+        Database.Kind.stages);
+  test "a timed command shows no table on a standard error that is no terminal, or with JSON"
     (fun () ->
       expect_strings ~expected:[ "error\n"; "error\n" ]
-        [
-          run_timed_stages ~is_terminal:false ~json:false;
-          run_timed_stages ~is_terminal:true ~json:true;
-        ])
+        [ run_timed ~is_terminal:false run_two_stages; run_timed ~json:true run_two_stages ])
 
 let suite = Fixtures.Cli.suite
 
@@ -1884,7 +1973,10 @@ let () =
         [ "parsed file"; "checked body"; "proof"; "lowered code" ])
 
 let list_holes root =
-  list_objects (Cli.Json.lookup_field "holes" (run_json [ "holes"; "-C"; root ]))
+  list_objects (Cli.Json.lookup_field "holes" (run_json [ "check"; "--holes"; "-C"; root ]))
+
+let list_goal field hole =
+  list_strings (Cli.Json.lookup_field field (Cli.Json.lookup_field "goal" hole))
 
 let () =
   test "a hole has the type it must have and the names in scope with theirs" (fun () ->
@@ -1897,48 +1989,6 @@ let () =
                (fun binding ->
                  read_string_field "name" binding ^ ": " ^ read_string_field "type" binding)
                (list_objects (Cli.Json.lookup_field "in_scope" hole)))
-      | found -> fail "found %d holes" (List.length found));
-  test "a hole blocks the tests that can reach it, and only those" (fun () ->
-      match list_holes (make_package [ ("main.truss", Fixtures.Cli.unfinished) ]) with
-      | [ hole ] ->
-          expect_strings ~expected:[ "test demo \"renders\"" ]
-            (list_strings (Cli.Json.lookup_field "blocks" hole))
-      | found -> fail "found %d holes" (List.length found));
-  test "a hole in a capability's method blocks the tests and main that call the method" (fun () ->
-      let list_blocks called =
-        match list_holes (make_speaker_calling called) with
-        | [ hole ] -> list_strings (Cli.Json.lookup_field "blocks" hole)
-        | found -> failwith (Printf.sprintf "found %d holes" (List.length found))
-      in
-      expect_strings ~expected:[] (list_blocks "say");
-      expect_strings ~expected:[ "main"; "test demo \"speaks\"" ] (list_blocks "shout"));
-  test "a hole in a theorem that main's proofs rely on blocks main" (fun () ->
-      match
-        list_holes
-          (make_package
-             [ ("main.truss", Fixtures.Cli.next_through_a_theorem_that_relies_on_a_hole) ])
-      with
-      | [ hole ] ->
-          expect_strings ~expected:[ "main" ] (list_strings (Cli.Json.lookup_field "blocks" hole))
-      | found -> fail "found %d holes" (List.length found));
-  test "a hole blocks a test that also reaches a type defined as todo" (fun () ->
-      match
-        list_holes
-          (make_package [ ("main.truss", Fixtures.Cli.hole_beside_a_type_defined_as_todo) ])
-      with
-      | [ session; greet ] ->
-          expect_strings
-            ~expected:[ "main"; "test demo \"greets\"" ]
-            (list_strings (Cli.Json.lookup_field "blocks" session));
-          expect_strings
-            ~expected:[ "main"; "test demo \"greets\"" ]
-            (list_strings (Cli.Json.lookup_field "blocks" greet))
-      | found -> fail "found %d holes" (List.length found));
-  test "a hole blocks the tests that can reach it while other code has errors" (fun () ->
-      match list_holes (make_package [ ("main.truss", Fixtures.Cli.hole_beside_an_error) ]) with
-      | [ hole ] ->
-          expect_strings ~expected:[ "test demo \"greets\"" ]
-            (list_strings (Cli.Json.lookup_field "blocks" hole))
       | found -> fail "found %d holes" (List.length found));
   test "a hole whose type nothing fixes, such as one interpolated, is not decided yet" (fun () ->
       match
@@ -1954,12 +2004,81 @@ let () =
           if read_string_field "kind" hole <> "type" then
             fail "kind %s" (read_string_field "kind" hole)
       | found -> fail "found %d holes" (List.length found));
-  test "a type defined as todo blocks main and the tests that reach it, and only those" (fun () ->
-      match list_holes (make_package [ ("main.truss", Fixtures.Cli.unfinished_type) ]) with
-      | [ hole ] ->
+  test "a hole in JSON has its definition, position, kind, type, goal, and names in scope"
+    (fun () ->
+      let _, output =
+        run_truss
+          [
+            "check";
+            "--holes";
+            "--json";
+            "-C";
+            make_package [ ("main.truss", Fixtures.Cli.unfinished) ];
+          ]
+      in
+      let hole =
+        "{\"definition\":\"demo.render\",\"file\":\"main.truss\",\"line\":4,\"column\":3,\"kind\":\"value\",\"type\":\"String\",\"goal\":null,\"in_scope\":[{\"name\":\"count\",\"type\":\"Int64\"},{\"name\":\"header\",\"type\":\"String\"},{\"name\":\"title\",\"type\":\"String\"}]}"
+      in
+      if not (String.includes ~affix:("\"holes\":[" ^ hole ^ "]") output) then fail "%s" output);
+  test "check prints each hole after the diagnostics when asked" (fun () ->
+      let status, output =
+        run_truss
+          [
+            "check";
+            "--holes";
+            "-C";
+            make_package [ ("main.truss", Fixtures.Cli.holes_beside_an_error_and_a_warning) ];
+          ]
+      in
+      if status <> 1 then fail "status %d: %s" status output;
+      let holes =
+        "main.truss:1:6: the type demo.Session is defined as todo\n\
+         main.truss:9:3: hole of type String\n\
+        \    in scope: unused: Int64\n"
+      in
+      match
+        (String.find_first ~sub:"usage.unused_variable" output, String.find_first ~sub:holes output)
+      with
+      | Some diagnostic, Some listed when diagnostic < listed -> ()
+      | _ -> fail "%s" output);
+  test "the summary counts the holes after the errors and the warnings" (fun () ->
+      let _, output =
+        run_truss
+          [
+            "check";
+            "-C";
+            make_package [ ("main.truss", Fixtures.Cli.holes_beside_an_error_and_a_warning) ];
+          ]
+      in
+      if not (String.ends_with ~suffix:"1 error, 1 warning, and 2 holes\n" output) then
+        fail "%s" output;
+      if String.includes ~affix:"hole of type" output then fail "listed the holes: %s" output);
+  test "a hole does not fail the check" (fun () ->
+      let status, output =
+        run_truss [ "check"; "-C"; make_package [ ("main.truss", Fixtures.Cli.unfinished) ] ]
+      in
+      if status <> 0 || output <> "1 hole\n" then fail "status %d: %s" status output);
+  test "a hole in a theorem has its ensures as the goal and its requires as assumptions" (fun () ->
+      match list_holes (make_package [ ("main.truss", Fixtures.Cli.proof_holes) ]) with
+      | theorem :: _ ->
+          if read_string_field "kind" theorem <> "proof" then
+            fail "kind %s" (read_string_field "kind" theorem);
           expect_strings
-            ~expected:[ "main"; "test demo \"reaches\"" ]
-            (list_strings (Cli.Json.lookup_field "blocks" hole))
+            ~expected:[ "items.is_sorted()"; "first <= second"; "second < items.length()" ]
+            (list_goal "requires" theorem);
+          expect_strings ~expected:[ "items[first] <= items[second]" ] (list_goal "ensures" theorem)
+      | [] -> fail "found no holes");
+  test "a hole in a law proof has the law as the goal" (fun () ->
+      match list_holes (make_package [ ("main.truss", Fixtures.Cli.proof_holes) ]) with
+      | [ _; law; _ ] ->
+          expect_strings ~expected:[ "value == other" ] (list_goal "requires" law);
+          expect_strings ~expected:[ "value.limit() == other.limit()" ] (list_goal "ensures" law)
+      | found -> fail "found %d holes" (List.length found));
+  test "a hole in a proof block has the enclosing function's contract as the goal" (fun () ->
+      match list_holes (make_package [ ("main.truss", Fixtures.Cli.proof_holes) ]) with
+      | [ _; _; block ] ->
+          expect_strings ~expected:[ "n % 2 == 0" ] (list_goal "requires" block);
+          expect_strings ~expected:[ "result * 2 == n" ] (list_goal "ensures" block)
       | found -> fail "found %d holes" (List.length found));
   test "a test that reaches a type defined as todo is incomplete, and the others run" (fun () ->
       let outcomes =

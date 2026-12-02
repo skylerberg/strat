@@ -1,6 +1,7 @@
 use codegen.builtin_records
 use codegen.c_compiler
 use codegen.convention
+use codegen.emit_c
 use codegen.ground
 use codegen.lowered
 use codegen.memory_layout
@@ -11,6 +12,7 @@ use standard.files
 use standard.processes
 use support.language
 use support.x86_64_level
+use type_checker.names
 
 fn expect_same_with_any_workers(text: String, expected: String)
   uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever, Tasks
@@ -299,9 +301,151 @@ test "a parallel for over a range of characters steps over the surrogates" uses 
   expect_panic_saying(run_with_eight_workers(parallel_for_over_characters_around_the_surrogates), saying: "the last character ran")
 }
 
-type BuiltEntry(c_file: String, status: processes.ExitStatus, error_output: String)
+fn add_locals(left: UInt64, right: UInt64) -> lowered.Rvalue {
+  lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: copy_local(left), right: copy_local(right))
+}
+
+fn take_address(holder: UInt64) -> lowered.Operand {
+  lowered.Operand.Address(place: at_local(holder), is_writable: false)
+}
+
+type EntryBody(result_local: UInt64, expected_c: List[String])
+
+fn expect_built_entry(
+  program: names.Program,
+  build: (fn(mut emit_c.IrBuilder, mut memory_layout.LayoutEnvironment) -> EntryBody uses Panic, RunForever),
+  status: UInt8,
+  extra: List[ExtraShape] = [],
+)
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let run = run_program_fragments(
+    program,
+    fn(layout_env: mut memory_layout.LayoutEnvironment) {
+      var builder = emit_c.IrBuilder.create(make_code_item(program, "entry"))
+      let parameters = start_entry(mut builder)
+      let body = build(mut builder, mut layout_env)
+      let fragment = finish_entry(program, mut builder, mut layout_env, parameters: parameters, result_local: body.result_local)
+      let c_file = emit_c.render_file(
+        program,
+        mut layout_env,
+        profile.Profile.Development,
+        resolve_position: resolve_test_position,
+        fragments: [emit_c.FragmentWithLinkage(fragment: fragment.copy(), linkage: emit_c.Linkage.External)],
+      )
+      for text in body.expected_c {
+        expect_c_contains(c_file, expected: text)
+      }
+      [own fragment]
+    },
+    extra: extra,
+  )
+  expect_program_status(run, expected: status)
+}
+
+test "an outlined function's own local goes with it, a shared local it only reads arrives by value, and one it writes arrives as a restrict pointer" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let program = declare_test_program()
+  expect_built_entry(
+    program,
+    fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment) {
+      let int32 = make_value(make_int32_type())
+      let parameter = mut builder.allocate_local(int32.copy())
+      let sum = mut builder.allocate_local(int32.copy())
+      let other = mut builder.allocate_local(int32.copy())
+      let own_local = mut builder.allocate_local(int32.copy(), name: Some("own"))
+      mut builder.emit(assign(at_local(parameter), rvalue: lowered.Rvalue.Use(operand: make_int32(5))))
+      var cache = Unit
+      let first = mut builder.outline(0, parts: [], cache: mut cache, layout_env: mut layout_env, body: fn(region: mut emit_c.IrBuilder, _: mut Unit, _: mut memory_layout.LayoutEnvironment) {
+        mut region.emit(assign(at_local(own_local), rvalue: add_locals(parameter, right: parameter)))
+        mut region.emit(assign(at_local(sum), rvalue: add_locals(own_local, right: parameter)))
+        mut region.finish(lowered.Terminator.Return(value: None))
+      })
+      let second = mut builder.outline(1, parts: [], cache: mut cache, layout_env: mut layout_env, body: fn(region: mut emit_c.IrBuilder, _: mut Unit, _: mut memory_layout.LayoutEnvironment) {
+        mut region.emit(assign(at_local(other), rvalue: lowered.Rvalue.Use(operand: copy_local(parameter))))
+        mut region.finish(lowered.Terminator.Return(value: None))
+      })
+      mut builder.emit(lowered.Statement.Fork(branches: [
+        lowered.ForkBranch(nested_index: 0, environment: take_address(first)),
+        lowered.ForkBranch(nested_index: 1, environment: take_address(second)),
+      ]))
+      mut builder.emit(assign(at_local(sum), rvalue: add_locals(sum, right: other)))
+      EntryBody(result_local: sum, expected_c: [
+        "_NestedBody_0(int32_t l${parameter}, int32_t *restrict l${sum}_address)",
+        "_NestedBody_1(int32_t l${parameter}, int32_t *restrict l${other}_address)",
+        "int32_t l${own_local}_own;",
+      ])
+    },
+    status: 20,
+  )
+}
+
+test "a region nested in another reaches the enclosing function's locals through it, by address where the inner region writes them and by value where it only reads them" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let program = declare_test_program()
+  expect_built_entry(
+    program,
+    fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment) {
+      let int32 = make_value(make_int32_type())
+      let written = mut builder.allocate_local(int32.copy(), name: Some("written"))
+      let read = mut builder.allocate_local(int32.copy(), name: Some("read"))
+      let target = mut builder.allocate_local(int32.copy(), name: Some("target"))
+      let pointer = mut builder.allocate_local(lowered.Type.Pointer(target: int32.copy(), is_writable: true), name: Some("pointer"))
+      let pointee = at_local(pointer, projections: [lowered.Projection.Deref])
+      mut builder.emit(assign(at_local(written), rvalue: lowered.Rvalue.Use(operand: make_int32(1))))
+      mut builder.emit(assign(at_local(read), rvalue: lowered.Rvalue.Use(operand: make_int32(3))))
+      mut builder.emit(assign(at_local(target), rvalue: lowered.Rvalue.Use(operand: make_int32(10))))
+      mut builder.emit(assign(at_local(pointer), rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Address(place: at_local(target), is_writable: true))))
+      var cache = Unit
+      let outer = mut builder.outline(0, parts: [], cache: mut cache, layout_env: mut layout_env, body: fn(region: mut emit_c.IrBuilder, inner_cache: mut Unit, inner_env: mut memory_layout.LayoutEnvironment) {
+        mut region.emit(assign(pointee, rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: lowered.Operand.Copy(place: pointee.copy()), right: make_int32(6))))
+        let inner = mut region.outline(1, parts: [], cache: mut inner_cache, layout_env: mut inner_env, body: fn(innermost: mut emit_c.IrBuilder, _: mut Unit, _: mut memory_layout.LayoutEnvironment) {
+          mut innermost.emit(assign(at_local(written), rvalue: lowered.Rvalue.Binary(operator: lowered.Binary.Add, left: copy_local(read), right: make_int32(4))))
+          mut innermost.finish(lowered.Terminator.Return(value: None))
+        })
+        mut region.emit(lowered.Statement.Fork(branches: [lowered.ForkBranch(nested_index: 1, environment: take_address(inner))]))
+        mut region.finish(lowered.Terminator.Return(value: None))
+      })
+      mut builder.emit(lowered.Statement.Fork(branches: [lowered.ForkBranch(nested_index: 0, environment: take_address(outer))]))
+      mut builder.emit(assign(at_local(written), rvalue: add_locals(written, right: target)))
+      EntryBody(result_local: written, expected_c: [
+        "_NestedBody_0(int32_t *restrict l${written}_written_address, int32_t l${read}_read, int32_t *restrict l${pointer}_pointer)",
+        "_NestedBody_1(int32_t *restrict l${written}_written_address, int32_t l${read}_read)",
+      ])
+    },
+    status: 23,
+  )
+}
+
+test "a shared record that a region only reads arrives as a restrict pointer, not as a copy" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let program = declare_test_program()
+  expect_built_entry(
+    program,
+    fn(builder: mut emit_c.IrBuilder, layout_env: mut memory_layout.LayoutEnvironment) {
+      let point = mut builder.allocate_local(make_value(make_ground_named(program, "Point")), name: Some("point"))
+      let sum = mut builder.allocate_local(make_value(make_int32_type()), name: Some("sum"))
+      mut builder.emit(assign(at_local(point, projections: [lowered.Projection.Field(name: "x")]), rvalue: lowered.Rvalue.Use(operand: make_int32(3))))
+      mut builder.emit(assign(at_local(point, projections: [lowered.Projection.Field(name: "y")]), rvalue: lowered.Rvalue.Use(operand: make_int32(4))))
+      var cache = Unit
+      let region = mut builder.outline(0, parts: [], cache: mut cache, layout_env: mut layout_env, body: fn(inside: mut emit_c.IrBuilder, _: mut Unit, _: mut memory_layout.LayoutEnvironment) {
+        mut inside.emit(assign(
+          at_local(sum),
+          rvalue: lowered.Rvalue.Binary(
+            operator: lowered.Binary.Add,
+            left: copy_local(point, projections: [lowered.Projection.Field(name: "x")]),
+            right: copy_local(point, projections: [lowered.Projection.Field(name: "y")]),
+          ),
+        ))
+        mut inside.finish(lowered.Terminator.Return(value: None))
+      })
+      mut builder.emit(lowered.Statement.Fork(branches: [lowered.ForkBranch(nested_index: 0, environment: take_address(region))]))
+      EntryBody(result_local: sum, expected_c: [" *restrict l${point}_point_address, int32_t *restrict l${sum}_sum_address)"])
+    },
+    status: 7,
+    extra: [make_point_shape()],
+  )
+}
 
 test "a coroutine runs when resumed, switches back when it suspends, and ends when it returns" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let program = declare_test_program()
   let int32 = make_int32_type()
   let uint64 = make_uint64_type()
   let work = ground.FunctionType(parameters: [ground.FunctionParameter(mode: language.Mode.Read, value: uint64.copy())], result: make_builtin_type(language.BuiltinType.Unit), used_capabilities: [])
@@ -337,6 +481,7 @@ test "a coroutine runs when resumed, switches back when it suspends, and ends wh
   }
   let to_int32 = memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.Int32)
   expect_ir_status(
+    program,
     [
       make_entry(
         [
@@ -427,7 +572,7 @@ let spinning: String = $$"""
 
   """
 
-fn expect_runtime_status(expected: UInt8, program: String)
+fn expect_runtime_status(program: names.Program, expected: UInt8, source_text: String)
   uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
 {
   let ran = files.with_temporary_directory(fn(directory) {
@@ -438,7 +583,7 @@ fn expect_runtime_status(expected: UInt8, program: String)
     var objects: List[files.Path] = []
     for source in [
       c_compiler.Source(name: "runtime", text: startup.render_runtime(tests: false)),
-      c_compiler.Source(name: "program", text: "${runtime_declarations}${program}"),
+      c_compiler.Source(name: "program", text: "${runtime_declarations}${source_text}"),
     ] {
       let object_path = directory.join("${source.name}.o")
       if c_compiler.compile_source(setup.compiler, profile.Profile.Development, source: source, object_path: object_path.copy()) is Err(message) {
@@ -462,7 +607,8 @@ fn expect_runtime_status(expected: UInt8, program: String)
 }
 
 test "a parallel block of 40 branches starts its last branch while its first still runs" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
-  let program = $$"""
+  let program = declare_test_program()
+  let source_text = $$"""
     static atomic_int last_ran;
 
     static void wait_for_last(void *environment) { wait_or_time_out(&last_ran); }
@@ -483,11 +629,12 @@ test "a parallel block of 40 branches starts its last branch while its first sti
     }
 
     """
-  expect_runtime_status(0, program: "${spinning}${program}")
+  expect_runtime_status(program, 0, source_text: "${spinning}${source_text}")
 }
 
 test "a thread that waits for a stolen branch runs only work forked inside that branch" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
-  let program = $$"""
+  let program = declare_test_program()
+  let source_text = $$"""
     static atomic_int outer_started, inner_started, inner_done, unrelated_ran_early;
 
     static void fork_two(void (*first)(void *environment), void (*second)(void *environment)) {
@@ -529,11 +676,12 @@ test "a thread that waits for a stolen branch runs only work forked inside that 
     }
 
     """
-  expect_runtime_status(0, program: "${spinning}${program}")
+  expect_runtime_status(program, 0, source_text: "${spinning}${source_text}")
 }
 
 test "one worker runs a parallel range as one call to its body" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
-  expect_runtime_status(0, program: $$"""
+  let program = declare_test_program()
+  expect_runtime_status(program, 0, source_text: $$"""
     static atomic_int calls, wrong_bounds;
 
     static void count_call(void *environment, uint64_t first, uint64_t last) {
@@ -554,7 +702,8 @@ test "one worker runs a parallel range as one call to its body" uses Environment
 }
 
 test "eight workers run every index of a parallel range once" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
-  expect_runtime_status(0, program: $$"""
+  let program = declare_test_program()
+  expect_runtime_status(program, 0, source_text: $$"""
     #define COUNT 100003
 
     static atomic_uchar visits[COUNT];

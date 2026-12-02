@@ -64,7 +64,6 @@ type unshippable = { failure : [ `Todo | `Echo ]; location : location; way : Pat
 
 val list_unshippable : lowered_lookups -> main:Path.t -> unshippable list
 val list_reached_definitions : lowered_lookups -> Path.t -> Path.t list
-val list_reached_todo_types : lowered_lookups -> Path.t -> Path.t list
 val make_program_path : t -> string
 
 val build_program :
