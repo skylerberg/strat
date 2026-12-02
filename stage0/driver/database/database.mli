@@ -110,7 +110,7 @@ module For_testing : sig
     | Usage
     | Ownership
     | Package_checks
-    | Unexported
+    | Package_usage
 
   val list_diagnostics : checker list -> t -> Path.file -> Diagnostic.t list
   val fragment_checkers : checker list

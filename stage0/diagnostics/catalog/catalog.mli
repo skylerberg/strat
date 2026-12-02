@@ -34,7 +34,7 @@ type diagnostic =
   | Usage of Usage.t
   | Ownership of Ownership.t
   | Package of Package.t
-  | Unexported of Unexported.t
+  | Package_usage of Package_usage.t
   | Prover of Prover.t
 
 val describe : diagnostic -> description
@@ -57,6 +57,6 @@ module Usage = Usage
 module Ownership = Ownership
 module Ownership_description = Ownership_description
 module Package = Package
-module Unexported = Unexported
+module Package_usage = Package_usage
 module Prover = Prover
 module Prover_description = Prover_description

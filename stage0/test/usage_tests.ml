@@ -170,7 +170,7 @@ let () =
 let () =
   let check_parameters packages =
     Database.For_testing.list_diagnostics
-      [ Resolve; Interface; Infer; Usage; Unexported ]
+      [ Resolve; Interface; Infer; Usage; Package_usage ]
       (Support.make_database packages)
   in
   let expect_used ?(file = "app.main") text =
@@ -199,4 +199,23 @@ let () =
   Harness.test "an unused parameter of main is not reported" (fun () ->
       expect_used ~file:"app" Fixtures.Package_checks.entry_point_alone);
   Harness.test "an unused parameter of a function named as a value is not reported" (fun () ->
-      expect_used Fixtures.Usage.unused_parameter_of_a_function_named_as_a_value)
+      expect_used Fixtures.Usage.unused_parameter_of_a_function_named_as_a_value);
+  Harness.test "an unused parameter of a function whose body is todo is not reported" (fun () ->
+      expect_used Fixtures.Usage.function_whose_body_is_todo);
+  Harness.test "an unused parameter of a function with a todo in one branch is not reported"
+    (fun () -> expect_used Fixtures.Usage.function_with_a_todo_in_one_branch);
+  Harness.test "a parameter only passed to its own position of a recursive call is reported"
+    (fun () ->
+      Support.expect_one_diagnostic ~check:check_parameters
+        Fixtures.Usage.parameter_only_passed_to_a_recursive_call "usage.unused_parameter"
+        ~at:("base", 1) ~says:"Nothing in `app.main.sum_steps` uses the parameter `base`.");
+  Harness.test
+    "a parameter only passed by its label to its own position of a recursive call is reported"
+    (fun () ->
+      Support.expect_one_diagnostic ~check:check_parameters
+        Fixtures.Usage.parameter_only_passed_by_its_label_to_a_recursive_call
+        "usage.unused_parameter" ~at:("base", 1));
+  Harness.test "parameters swapped in a recursive call are used" (fun () ->
+      expect_used Fixtures.Usage.parameters_swapped_in_a_recursive_call);
+  Harness.test "an expression of a parameter passed to a recursive call uses the parameter"
+    (fun () -> expect_used Fixtures.Usage.expression_of_a_parameter_passed_to_a_recursive_call)

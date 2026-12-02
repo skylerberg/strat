@@ -2450,10 +2450,10 @@ let () =
   expect_the_same_work_at_two_sizes "adding a function that nothing uses" (fun database ->
       Database.update database
         [ (first_part, Some (snd (make_part 0 "1") ^ "fn spare() -> Int64 { 4 }\n")) ]);
-  expect_the_same_work_at_two_sizes "an edit that adds a use of an unexported function"
+  expect_the_same_work_at_two_sizes "an edit that adds a use of a private function"
     ~make_part:make_helped_part
     (edit_first_part make_helped_part "helper0()");
-  expect_the_same_work_at_two_sizes "an edit that removes the last use of an unexported function"
+  expect_the_same_work_at_two_sizes "an edit that removes the last use of a private function"
     ~make_part:make_helped_part (fun database ->
       Database.update database
         [
@@ -2689,7 +2689,7 @@ let () =
   let helper_and_user = helper ^ "public fn top() -> Int64 { helper() }\n" in
   let helper_alone = helper ^ "public fn top() -> Int64 { 2 }\n" in
   expect_unused_after_edits
-    "an unexported function is reported while no body uses it, and at no other time"
+    "an internal function is reported while no body uses it, and at no other time"
     [ (helper_and_user, 0); (helper_alone, 1); (helper_and_user, 0) ];
   let make_chain top =
     "internal fn leaf() -> Int64 { 1 }\ninternal fn middle() -> Int64 { leaf() }\n" ^ top
@@ -2713,7 +2713,7 @@ let () =
       (make_cycle "public fn top() -> Int64 { pong(1) }\n", 0);
     ];
   expect_unused_after_edits
-    "a function that becomes unexported and unused is reported with the functions that only it uses"
+    "a function that becomes internal and unused is reported with the functions that only it uses"
     [
       (helper_and_user, 0);
       (helper ^ "internal fn top() -> Int64 { helper() }\n", 2);
@@ -2728,7 +2728,7 @@ let () =
       (make_dead_chain "public fn top() -> Int64 { 2 }\n", 3);
     ];
   expect_unused_after_edits
-    "no unexported function is reported while a body of its package fails to check"
+    "no internal function is reported while a body of its package fails to check"
     [
       (helper_and_user, 0);
       (helper ^ "public fn top() -> Int64 { \"one\" }\n", 0);
@@ -2737,7 +2737,7 @@ let () =
       (helper_and_user, 0);
     ];
   expect_unused_after_edits
-    "an unexported function whose definition has a syntax error after its name is not reported"
+    "an internal function whose definition has a syntax error after its name is not reported"
     [
       ("public fn top() -> Int64 { 2 }\ninternal fn helper( -> Int64 { 1 }\n", 0); (helper_alone, 1);
     ];

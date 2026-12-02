@@ -21,7 +21,7 @@ type stage =
   | Check_instantiation
   | Check_test
   | Check_parameters
-  | Check_unexported
+  | Check_package_usage
   | Prove
   | Lower
   | Key_tests

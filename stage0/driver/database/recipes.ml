@@ -611,12 +611,12 @@ let classify_together (database : Tracker.t) classify (rows : Store.definition l
     (List.map Declarations.decode_declaration rows)
 
 let classify_uses database rows =
-  check_classified database Check_unexported
+  check_classified database Check_package_usage
     (List.map
        (fun ((declaration : Names.declaration), (use : Package_checks.use)) ->
          ( Ids.of_path declaration.key.path,
            match use with
-           | Unused _ -> Some (Package_checks.Unexported (declaration.key, use))
+           | Unused _ -> Some (Package_checks.Definition_use (declaration.key, use))
            | Used -> None ))
        (classify_together database Package_checks.classify_uses rows))
 
@@ -1175,7 +1175,7 @@ let definition_stages =
       run = run_definition_check Check_parameters (fun key -> Parameters key);
     };
     {
-      stage = Check_unexported;
+      stage = Check_package_usage;
       unit_id = Of_path;
       applies =
         (fun row ->
@@ -1335,7 +1335,7 @@ let run_declare (database : Tracker.t) id =
         | (Declaration | Container) when not (is_added scope) ->
             Option.iter
               (fun (row : Store.definition) ->
-                Tracker.mark_stale database Check_unexported row.path)
+                Tracker.mark_stale database Check_package_usage row.path)
               (Store.find_definition database.store Main ~id:scope)
         | _ -> ()
       end)
@@ -1455,7 +1455,7 @@ let locate_entity (stage : Kind.stage) : Store.unit_entity =
   | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Compute_type_facts
   | Check_signature | Check_contract | Check_body | List_calls | Group_recursion | Find_aborts
   | Check_ownership | Check_impl | Check_type | Check_instantiation | Check_test | Check_parameters
-  | Check_unexported -> (
+  | Check_package_usage -> (
       match (find_recipe stage).unit_id with
       | Of_definition -> Definition_unit
       | Of_path -> Path_unit)
@@ -1597,7 +1597,7 @@ let run_stale_units (database : Tracker.t) ?on_bug (stage : Kind.stage) stale =
           match Store.find_definition database.store Main ~id with
           | Some impl -> run_synthesize database impl
           | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale impl has no row")
-  | Check_instantiation | Check_unexported ->
+  | Check_instantiation | Check_package_usage ->
       let recipe = find_recipe stage in
       let find_unit id =
         match recipe.unit_id with
@@ -1623,7 +1623,7 @@ let run_stale_units (database : Tracker.t) ?on_bug (stage : Kind.stage) stale =
         guard
           (List.map (identify_unit recipe) rows)
           (fun () ->
-            if stage = Check_unexported then classify_uses database rows
+            if stage = Check_package_usage then classify_uses database rows
             else find_growing_cycles database rows)
   | Lower | Key_tests ->
       Compiler_bug.raise_bug ~stage:"Database"

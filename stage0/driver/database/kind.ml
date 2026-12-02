@@ -21,7 +21,7 @@ type stage =
   | Check_instantiation
   | Check_test
   | Check_parameters
-  | Check_unexported
+  | Check_package_usage
   | Prove
   | Lower
   | Key_tests
@@ -53,7 +53,7 @@ let stages =
     Check_instantiation;
     Check_test;
     Check_parameters;
-    Check_unexported;
+    Check_package_usage;
     Prove;
     Lower;
     Key_tests;
@@ -66,7 +66,7 @@ let stages =
 let may_report = function
   | Parse | Declare | Resolve | Check_imports | Elaborate_header | Elaborate | Check_signature
   | Check_contract | Check_body | Check_ownership | Check_impl | Check_type | Check_instantiation
-  | Check_test | Check_parameters | Check_unexported ->
+  | Check_test | Check_parameters | Check_package_usage ->
       true
   | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
   | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _ ->
@@ -256,7 +256,7 @@ let show_stage = function
   | Check_instantiation -> "instantiation cycle check"
   | Check_test -> "test name check"
   | Check_parameters -> "unused parameter check"
-  | Check_unexported -> "unused definition check"
+  | Check_package_usage -> "unused definition check"
   | Prove -> "proof"
   | Lower -> "lowered code"
   | Key_tests -> "test key"
@@ -288,7 +288,7 @@ let show_activity = function
   | Check_instantiation -> "checking instantiation cycles"
   | Check_test -> "checking test names"
   | Check_parameters -> "finding unused parameters"
-  | Check_unexported -> "finding unused definitions"
+  | Check_package_usage -> "finding unused definitions"
   | Prove -> "generating and solving proof obligations"
   | Lower -> "lowering"
   | Key_tests -> "hashing lowered code"

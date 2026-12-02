@@ -10,7 +10,7 @@ type check =
   | Instantiation of Names.key
   | Test of Names.key
   | Parameters of Names.key
-  | Unexported of Names.key * use
+  | Definition_use of Names.key * use
 
 val list_uses : Core.t -> Path.t list
 val list_function_values : Core.t -> Path.t list

@@ -1,4 +1,4 @@
-let describe : Unexported.t -> Nodes.description = function
+let describe : Package_usage.t -> Nodes.description = function
   | Unused_definition { name; definition; kind; is_used_by_unused } ->
       let code, noun =
         match kind with

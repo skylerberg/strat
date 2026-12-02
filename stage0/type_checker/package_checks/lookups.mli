@@ -2,6 +2,7 @@ type t = {
   interface : Interface.Lookups.t;
   names : Names.lookups;
   read_resolved : Resolve.section -> Names.key -> Resolve.resolved;
+  read_body_form : Names.key -> Core.t;
   is_function_value : Path.t -> bool;
   list_tests : Path.package -> string -> Names.key list;
   list_instantiations : Names.key -> (Names.key * bool) list;

@@ -174,7 +174,7 @@ let follow_edge_changes tracker (stage : Kind.stage) changes_by_unit =
   let differs (change : Store.edge_change) marker =
     Kind.has_marker change.before marker <> Kind.has_marker change.after marker
   in
-  let unexported_paths = ref [] in
+  let rereferenced_paths = ref [] in
   let instantiation_ids = ref [] in
   let reader_targets = ref [] in
   let recursion_paths = ref [] in
@@ -185,7 +185,7 @@ let follow_edge_changes tracker (stage : Kind.stage) changes_by_unit =
           (fun (change : Store.edge_change) ->
             if change.changed.kind = definition_kind then begin
               if differs change References then
-                unexported_paths := change.changed.id :: !unexported_paths;
+                rereferenced_paths := change.changed.id :: !rereferenced_paths;
               if differs change Names_as_value then
                 reader_targets :=
                   (Kind.Selection Function_values, change.changed.id, "") :: !reader_targets
@@ -214,10 +214,10 @@ let follow_edge_changes tracker (stage : Kind.stage) changes_by_unit =
              changes
       then recursion_paths := id :: !recursion_paths)
     changes_by_unit;
-  if !unexported_paths <> [] then
+  if !rereferenced_paths <> [] then
     Store.mark_paths_stale tracker.store
-      ~stage:(Kind.rank_stage Check_unexported)
-      ~paths:!unexported_paths;
+      ~stage:(Kind.rank_stage Check_package_usage)
+      ~paths:!rereferenced_paths;
   if !instantiation_ids <> [] then begin
     let stage = Kind.rank_stage Check_instantiation in
     Store.mark_stale tracker.store ~stage ~ids:!instantiation_ids;

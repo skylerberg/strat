@@ -332,6 +332,7 @@ let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
     names;
     read_resolved =
       (fun section key -> read_of_key database recorder (Facts.resolved section).whole key);
+    read_body_form = read_of_key database recorder Facts.body_form;
     is_function_value =
       (fun path ->
         let id = Ids.of_path path in
@@ -367,7 +368,7 @@ let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
       (fun path ->
         require_untracked ();
         Store.has_diagnostic database.store
-          ~stage:(Kind.rank_stage Check_unexported)
+          ~stage:(Kind.rank_stage Check_package_usage)
           ~unit:(Ids.of_path path));
   }
 

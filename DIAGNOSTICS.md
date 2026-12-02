@@ -97,7 +97,7 @@ family's `describe` may give codes of several topics:
 | `Usage` | The usage check of a body | `usage` |
 | `Ownership` | The ownership check | `ownership`, and `usage.unmodified_part` |
 | `Package` | The checks of impls, types, instantiations, and tests | `package` |
-| `Unexported` | The checks that read every body's uses of a definition: of unused functions and constants, and of unused parameters | `usage.unused_function`, `usage.unused_constant`, `usage.unused_parameter` |
+| `Package_usage` | The usage check of a package, which reads every body of the package: unused functions, constants, and parameters | `usage.unused_function`, `usage.unused_constant`, `usage.unused_parameter` |
 | `Prover` | The prover | `prover` |
 
 A later pass that finds an error of the interface reports it through its
