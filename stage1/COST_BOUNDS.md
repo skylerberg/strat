@@ -5,9 +5,9 @@ blocked holders of amortized costs, which do not make the accounting
 sound. stage1 implements it in the module `prover.cost_bounds` and in
 the prover's core, and stage0 in the library `stage0/prover/cost_bounds`
 and in its prover's core. SPECIFICATION.md states the rules for users.
-[COST_OBLIGATIONS.md](COST_OBLIGATIONS.md) designs the next form, in which
-`cost_bounds` maps a function's MIR to a plan of ghost counters and
-obligations, and the core holds no cost semantics.
+[COST_INSTRUMENTATION.md](COST_INSTRUMENTATION.md) designs the next form,
+in which `cost_bounds` is a pass that inserts ghost code into MIR, and
+the prover holds no cost semantics.
 
 ## Sources
 
