@@ -1008,10 +1008,13 @@ type shape =
   | Todo_type
   | Builtin_type of Language.Builtin_type.t
 
+type field_scope = Own_package | Own_module
+
 type type_interface = {
   type_generics : generic list;
   shape : shape;
   opaque : bool;
+  are_fields_module_private : bool;
   is_tuple : bool;
   derives : Path.t list;
   declares_potential : bool;
@@ -1113,3 +1116,5 @@ let find_specification_sequence_element (sequence : ty) =
   match sequence with
   | Named { path; arguments = [ Type element ] } when Well_known.is Sequence path -> Some element
   | _ -> None
+
+let show_field_scope = function Own_package -> "package" | Own_module -> "module"

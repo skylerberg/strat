@@ -263,15 +263,19 @@ type shape =
   | Todo_type
   | Builtin_type of Language.Builtin_type.t
 
+type field_scope = Own_package | Own_module
+
 type type_interface = {
   type_generics : generic list;
   shape : shape;
   opaque : bool;
+  are_fields_module_private : bool;
   is_tuple : bool;
   derives : Path.t list;
   declares_potential : bool;
 }
 
+val show_field_scope : field_scope -> string
 val instantiate_fields : type_interface -> argument list -> field list option
 val instantiate_variants : type_interface -> argument list -> variant list option
 val list_field_types : type_interface -> ty list

@@ -54,7 +54,8 @@ let list_ambiguous_declarations lookups ~base bounds name (kind : Types.associat
   in
   match instances with [] | [ _ ] -> [] | _ when is_fixed_to_one_type -> [] | _ -> instances
 
-let list_application_diagnostics lookups ~package ~list_bounds applications =
+let list_application_diagnostics lookups ~(module_ : Path.module_) ~list_bounds applications =
+  let package = module_.package in
   List.concat_map
     (fun (id, (application : Types.application)) ->
       let at : Source.origin = Written id in
@@ -80,7 +81,7 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
           | [] | [ _ ] -> [])
       | Modified_part_application { parameter; root_type; fields = named_fields; is_elements } -> (
           let fields = List.map snd named_fields in
-          match Definition.find_field_path_type lookups ~package root_type fields with
+          match Definition.find_field_path_type lookups ~module_ root_type fields with
           | Ok type_
             when is_elements
                  && not
@@ -99,7 +100,8 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
                 Catalog.Interface.Fieldless_part
                   { at; parameter; prefix; fields; type_; has_variants = true };
               ]
-          | Error (Hidden_fields type_) -> [ Catalog.Interface.Opaque_part { at; type_ } ]
+          | Error (Hidden_fields { type_; scope }) ->
+              [ Catalog.Interface.Opaque_part { at; type_; scope } ]
           | Error (Unknown_field { type_; field }) ->
               let at : Source.origin =
                 match List.find_opt (fun (_, text) -> text = field) named_fields with
@@ -111,7 +113,7 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
 
 let check_bounds (state : Checking.state) =
   state.diagnostics :=
-    list_application_diagnostics state.lookups ~package:state.key.module_.package
+    list_application_diagnostics state.lookups ~module_:state.key.module_
       ~list_bounds:(Checking.list_bounds state) state.elaborated.applications
     @ !(state.diagnostics)
 
@@ -143,7 +145,8 @@ let check_private_in_public state ~visibility paths (span : Source.origin) =
     List.iter
       (fun path ->
         match find_visibility state path with
-        | Some (Private | Internal) -> Checking.report state (Private_in_public { at = span; path })
+        | Some (Private | Internal | Internal_opaque) ->
+            Checking.report state (Private_in_public { at = span; path })
         | _ -> ())
       (List.sort_uniq Path.compare paths)
 

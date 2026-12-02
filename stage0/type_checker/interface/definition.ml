@@ -19,6 +19,7 @@ let make_builtin_shape (builtin : Language.Builtin_type.t) : Types.type_interfac
     type_generics;
     shape = Builtin_type builtin;
     opaque = true;
+    are_fields_module_private = false;
     is_tuple = false;
     derives = [];
     declares_potential = false;
@@ -30,14 +31,22 @@ let find_type_interface lookups (path : Path.t) =
   | None -> (
       match find_interface lookups path with Some (Type_interface type_) -> Some type_ | _ -> None)
 
+let find_hidden_field_scope lookups ~(module_ : Path.module_) (path : Path.t) =
+  Option.bind (find_type_interface lookups path) (fun (interface : Types.type_interface) ->
+      if interface.are_fields_module_private && Path.locate_module path <> module_ then
+        Some Types.Own_module
+      else if interface.opaque && Path.locate_package path <> module_.package then
+        Some Types.Own_package
+      else None)
+
 type field_path_error =
   | Broken_type
   | No_fields of { type_ : Types.ty; prefix : string list }
   | Variant_fields of { type_ : Types.ty; prefix : string list }
-  | Hidden_fields of Types.ty
+  | Hidden_fields of { type_ : Types.ty; scope : Types.field_scope }
   | Unknown_field of { type_ : Types.ty; field : string }
 
-let find_field_path_type lookups ~package (parameter_type : Types.ty) field_path =
+let find_field_path_type lookups ~module_ (parameter_type : Types.ty) field_path =
   let rec walk (ty : Types.ty) prefix = function
     | [] -> Ok ty
     | field :: fields -> (
@@ -46,19 +55,19 @@ let find_field_path_type lookups ~package (parameter_type : Types.ty) field_path
         | Named { path; arguments } -> (
             match find_type_interface lookups path with
             | Some ({ shape = Record _; _ } as interface) -> (
-                if interface.opaque && Path.locate_package path <> package then
-                  Error (Hidden_fields ty)
-                else
-                  let fields_of_type =
-                    Option.value ~default:[] (Types.instantiate_fields interface arguments)
-                  in
-                  match
-                    List.find_opt
-                      (fun (written : Types.field) -> written.field_name = field)
-                      fields_of_type
-                  with
-                  | Some written -> walk written.field_type (prefix @ [ field ]) fields
-                  | None -> Error (Unknown_field { type_ = ty; field }))
+                match find_hidden_field_scope lookups ~module_ path with
+                | Some scope -> Error (Hidden_fields { type_ = ty; scope })
+                | None -> (
+                    let fields_of_type =
+                      Option.value ~default:[] (Types.instantiate_fields interface arguments)
+                    in
+                    match
+                      List.find_opt
+                        (fun (written : Types.field) -> written.field_name = field)
+                        fields_of_type
+                    with
+                    | Some written -> walk written.field_type (prefix @ [ field ]) fields
+                    | None -> Error (Unknown_field { type_ = ty; field })))
             | Some { shape = Sum _; _ } -> Error (Variant_fields { type_ = ty; prefix })
             | Some { shape = Todo_type | Builtin_type _; _ } | None ->
                 Error (No_fields { type_ = ty; prefix }))

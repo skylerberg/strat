@@ -16,8 +16,13 @@ let parse_visibility cursor =
           let opaque = Cursor.take cursor in
           { visibility = Some Public_opaque; tokens = [ public; opaque ]; opaque = Some opaque }
       | _ -> { visibility = Some Public; tokens = [ public ]; opaque = None })
-  | Keyword Internal ->
-      { visibility = Some Internal; tokens = [ Cursor.take cursor ]; opaque = None }
+  | Keyword Internal -> (
+      let internal = Cursor.take cursor in
+      match Cursor.peek_kind cursor with
+      | Keyword Opaque ->
+          let opaque = Cursor.take cursor in
+          { visibility = Some Internal_opaque; tokens = [ internal; opaque ]; opaque = Some opaque }
+      | _ -> { visibility = Some Internal; tokens = [ internal ]; opaque = None })
   | _ -> { visibility = None; tokens = []; opaque = None }
 
 let report_misplaced_visibility cursor (tokens : Token.t list) owner =
@@ -371,7 +376,7 @@ let parse_top_level cursor ~parse_function =
   let finish_definition kind =
     (match (visibility, opaque, kind) with
     | _, None, _
-    | Some Public_opaque, Some _, Either.Left (Syntax.Type_definition _, _)
+    | Some (Public_opaque | Internal_opaque), Some _, Either.Left (Syntax.Type_definition _, _)
     | _, Some _, Left ((Impl _ | Test _ | Law_proof _), _) ->
         ()
     | _, Some opaque, _ -> Cursor.report cursor opaque.span Misplaced_opaque);

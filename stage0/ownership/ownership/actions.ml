@@ -398,7 +398,7 @@ let find_place_type builder (place : Mir.place) =
         Interface.Impls.normalize interface ~list_bounds:builder.context.list_bounds base_type
       in
       match
-        Interface.Definition.find_field_path_type interface ~package:builder.context.package
+        Interface.Definition.find_field_path_type interface ~module_:builder.context.module_
           base_type field_path
       with
       | Ok ty -> Some ty

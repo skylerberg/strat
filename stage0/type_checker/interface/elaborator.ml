@@ -1550,6 +1550,8 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                      type_generics;
                      shape;
                      opaque = (lookups.names.read_declaration key).visibility = Public_opaque;
+                     are_fields_module_private =
+                       (lookups.names.read_declaration key).visibility = Internal_opaque;
                      is_tuple;
                      derives;
                      declares_potential =

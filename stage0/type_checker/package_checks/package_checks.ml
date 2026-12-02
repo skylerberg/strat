@@ -571,7 +571,9 @@ let check_type lookups ~list_contained (declaration : Names.declaration) =
   check_recursion lookups ~list_contained declaration (read_definition lookups declaration)
 
 let must_be_used (lookups : Lookups.t) (declaration : Names.declaration) =
-  (match declaration.visibility with Private | Internal -> true | Public | Public_opaque -> false)
+  (match declaration.visibility with
+    | Private | Internal | Internal_opaque -> true
+    | Public | Public_opaque -> false)
   && declaration.key.ordinal = 0
   && Option.is_none (lookups.names.find_container declaration.key)
   && Option.is_none (Well_known.of_path declaration.key.path)

@@ -385,6 +385,7 @@ and show_pattern_field (field : Syntax.pattern_field) =
 let show_visibility : Syntax.visibility option -> string = function
   | None -> ""
   | Some Internal -> "internal"
+  | Some Internal_opaque -> "internal opaque"
   | Some Public -> "public"
   | Some Public_opaque -> "public opaque"
 

@@ -22,7 +22,7 @@ let is_hidden_from (lookups : Lookups.t) ~(current : Path.module_ option) path =
   | Some key -> (
       match lookups.read_visibility key with
       | Private -> current <> Some key.module_
-      | Internal ->
+      | Internal | Internal_opaque ->
           Option.fold ~none:true
             ~some:(fun (current : Path.module_) ->
               Path.compare_package current.package key.module_.package <> 0)

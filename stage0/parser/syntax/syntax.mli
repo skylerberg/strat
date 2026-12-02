@@ -220,7 +220,7 @@ and range_end_kind = End_literal of literal | End_constant of constant
 and pattern_field = pattern_field_kind node
 and pattern_field_kind = Named_field of name * pattern | Field of pattern | Rest
 
-type visibility = Internal | Public | Public_opaque
+type visibility = Internal | Internal_opaque | Public | Public_opaque
 type type_head = { path : path; generics : generic_parameter list; id : id }
 type definition_name = Plain_name of name | Member_name of type_head * name
 
