@@ -3,8 +3,8 @@
 This document is the design for proving `cost` clauses. It replaces the
 blocked holders of amortized costs, which do not make the accounting
 sound. stage1 implements it in the module `prover.cost_bounds` and in
-the prover's core. stage0 implements the language half, and the prover
-half is being ported to it. SPECIFICATION.md states the language rules.
+the prover's core, and stage0 in the library `stage0/prover/cost_bounds`
+and in its prover's core. SPECIFICATION.md states the rules for users.
 
 ## Sources
 
@@ -357,15 +357,20 @@ stage0 differs from stage1 where its structure requires:
 
 ## The standard library and the documents
 
-- `Deque`, `Map`, and `ByteQueue` keep potentials in coins that pay for
-  calls charged by `O` bounds, which the design rejects. They are
-  rewritten in their callees' currency once stage0's prover checks the
-  design, since stage0 checks the library in CI.
-- SPECIFICATION.md states the language rules of both compilers. Its
-  rules for the prover, GUIDE.md's, and DIAGNOSTICS.md's change with
-  stage0's prover.
-- `stage1/DIVERGENCES.md` records each claim of stage0's cost tests that
-  stage1 does not meet.
+| Type | Potential in coins | Potential in callee constants |
+|---|---|---|
+| `Deque` | `8 * abs(f - b)` | `abs(f - b) * (time(List.split_off) + time(List.reverse) + time(List.append))` |
+| `Map` | `16 * max(16 * n - s, 0)` | `4 * max(4 * n - s, 0) * time(HashIndex.grow)` |
+| `ByteQueue` | `4 * start` | `2 * storage.length() * time(List.remove_range)` |
+| `PendingText` | `8 * text.length()` | `text.length() * time(String.push)` |
+| `Utf8Chunks` | `bytes.length() - offset` | `(bytes.length() - offset) * time(find_valid_stop)` |
+
+`f` and `b` are the lengths of a deque's halves, `n` is a map's key count,
+and `s` its slot count. A function that builds a value holding linear
+potential has a linear bound, such as `Deque.from_elements`. A function
+whose plain bound lent a parameter to an amortized-only callee, such as
+`Map.insert`, states only its amortized bound, since a generic `List`'s
+entry potential includes its elements' potential, which nothing bounds.
 
 ## Tests
 
@@ -404,16 +409,23 @@ run on the development machine.
 
 ## Order of work
 
-The module, the removal of blocking, the type checker's changes, and the
-prover's use of the module are done in stage1. What remains:
+The module, the removal of blocking, the type checkers' changes, the
+provers' use of the module, and the library's potentials are done in
+both compilers. What remains:
 
-1. Port the whole change to stage0, so that both compilers check the
-   same standard library.
-2. Rewrite the potentials of `Deque`, `Map`, and `ByteQueue` in their
-   callees' currency, and publish bounds for the library's opaque types
-   whose potential other packages spend.
-3. Count the monomials of potentials that nested fields hold.
-4. Record the divergences of stage0's cost tests in `DIVERGENCES.md`.
+1. Bound a loop's charges in callee constants over the whole loop, not
+   per iteration. Fistful checks a loop as a recursive function, so a
+   loop clause can be checked with the domination goals against its
+   budget, as a function's bound is. Until then, amortized nested loops,
+   logarithmic loops with a call, and loops whose growth per iteration
+   sums to a bound fail, and with them many library proofs.
+2. Decide whether a potential is per metric or counts only in time. A
+   type's one potential is charged in every metric now, so a plain
+   `allocations == 0` bound that builds a value with potential fails.
+3. Record the change in potential of an intrinsic that has a contract,
+   such as `storage_set_capacity`.
+4. Count the monomials of potentials that nested fields hold.
+5. Record the divergences of stage0's cost tests in `DIVERGENCES.md`.
 
 ## Decisions
 
