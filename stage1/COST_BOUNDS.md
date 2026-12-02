@@ -289,12 +289,10 @@ run on the development machine.
 7. Add the catalog descriptions and the probes.
 8. Record the divergences in `DIVERGENCES.md` and the scope in AGENTS.md.
 
-## Open decisions
+## Decisions
 
-1. The syntax of the published potential bound.
-2. Whether `time(f)` in a potential may name a callee whose bound grows
-   with more than one argument. The domination constant pays for one
-   unit of growth, so the potential must multiply it by an amount at
-   least as large as the callee's growth at every call it pays for.
-3. Whether an exact bound, `<=` or `==`, may count potential at all.
-   The goals above let it count potential only in the exact part.
+| Question | Decision |
+|---|---|
+| The syntax of the published potential bound | `cost potential <= expression`, over the type's public methods, beside the type's `cost potential` clause |
+| Whether `time(f)` in a potential may name a callee whose bound grows with several arguments | Yes, for any `O` bound. Credits of `m * time(f)` pay for a call whose growth is at most `m`. Where they fall short, the rest of the charge stays a positive coefficient, and `ConstantChargesFit` decides. The check needs no rule of its own. |
+| Whether an exact bound, `<=` or `==`, counts potential | Yes, as any plain bound does: it covers the potential increase, in the exact part. Potential written in a callee's constants makes an exact bound unprovable, through `NoConstantCharges`, as it should: an exact bound cannot depend on a hidden constant. |
