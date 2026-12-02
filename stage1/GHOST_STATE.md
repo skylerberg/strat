@@ -54,8 +54,11 @@ public type LocalKind =
   derives Equal, Hash
 ```
 
-A body declares each ghost local in its `locals`, with its type, which is
-an integer or a `Bool`. A formula's parameter of kind `Ghost(ghost)`
+A body declares each ghost local in its `locals`, with its type. A ghost
+local may hold a specification-only type, such as `Integer`, whose
+arithmetic is unbounded and so needs no overflow obligation, or
+`Sequence`; runtime code cannot hold these types, and the lint keeps it
+from reading the ghost. A formula's parameter of kind `Ghost(ghost)`
 reads the body's ghost local with that number, as a parameter of kind
 `Source(local)` reads a source local. `GhostParameter(position)` is a
 ghost function's parameter.
