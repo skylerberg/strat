@@ -47,6 +47,12 @@ It does not mean everyday vocabulary.
    "What the X does" in place of a noun is the commonest form of this
    failure. When a sentence needs one, find the term it stands for.
 
+   A standard term names one thing, so do not use it for another. A
+   reader who knows the term assumes its meaning wherever it appears. In
+   a compiler, a frame is the activation record of one call. The facts
+   that stay fixed while the prover reads a definition are not a frame,
+   so do not name their type `Frame`.
+
 2. **Keep Truss's own terms.** `view`, `own`, `mut`, `lends`, `uses`,
    `provide`, capability, and cursor mean what SPECIFICATION.md
    defines. Do not coin more terms. If a new concept needs a name,
