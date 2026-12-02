@@ -251,6 +251,19 @@ Open, for a later change:
 - **Definite assignment.** The lint's check is conservative: an assignment inside a loop's body, a fork's branch, or the right side of a short-circuit operator does not count after it.
 - **Assumptions about chosen values.** A chosen value is assumed in its type's range only, and an abstract function's result is not assumed valid. Each is a missing assumption, which can fail a proof but never proves something false.
 
+## Decided while building stage1
+
+The decisions above hold in stage1, with these differences:
+
+| Question | Decision |
+|---|---|
+| The field that holds an abstract function's `ensures` | `postconditions`, since `ensures` is a keyword of Truss. `Contract` names its own field the same way. |
+| Where a generated check's code and message are | In `mir/catalog_ghost`, as `find_code` and `describe`. The prover's catalog calls both and does not match on the check. |
+| The hook that rewrites a definition's MIR in tests | No hook in the pipeline. `lower_and_check_ownership` returns the MIR table as a value, so a probe replaces the definition's body part with `mir_builder.build_code` of the rewritten tree before `pipeline.prove`, where a producer will. |
+| Where the prover enters a tree | `run_tree` in `prover/core/lambdas.truss`, which `run_code`, a proof block, and a body whose cost is read share. The function's own proof enters its tree in `translate.truss`. |
+| How a check chooses between its written and its generated obligation | `locate_ghost_check` in `prover/core/obligations.truss`. An assertion, a choice, a witness, and a loop invariant share it. |
+| Call edges and lent roots | Unchanged. `mir/call_edges` reaches ghost formulas through `iter_code`, and `find_callee` finds no callee in a ghost statement. `mir/lent_roots` matches no ghost statement. |
+
 ## Order of work
 
 Build it in stage0 first, then port it to stage1 from this document, not

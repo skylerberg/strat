@@ -1,0 +1,336 @@
+use mir.mir
+use prover.catalog
+use prover.logic
+use type_checker.types
+
+type TypedParameter(variable: logic.BoundVariable, parameter_type: types.Type)
+
+type AssumedPostconditions(are_valid: logic.Term, postconditions: List[logic.Term])
+
+fn order_callees_first(ghost_functions: List[mir.GhostFunction]) -> List[UInt64]
+  uses Panic
+{
+  var ordered: List[UInt64] = []
+  for _ in 0..ghost_functions.length() {
+    for index in 0..ghost_functions.length() {
+      if !ordered.contains(index)
+        && mir.list_ghost_calls(ghost_functions[index]).all(fn(callee) { ordered.contains(callee) })
+      {
+        mut ordered.push(index)
+      }
+    }
+  }
+  if ordered.length() != ghost_functions.length() {
+    Panic.crash("Prover: a ghost function calls itself")
+  }
+  ordered
+}
+
+fn read_ghost_function_formula(
+  query: mut Query,
+  context: ProverContext,
+  symbolic_state: SymbolicState,
+  formula: mir.Formula,
+  arguments: List[logic.Term],
+) -> Result[StateTerm, ProverAbort]
+  uses Panic, RunForever
+{
+  var positioned: List[logic.Term] = []
+  for parameter in formula.parameters {
+    match read_local_info(formula.locals, parameter).kind {
+      GhostParameter(position) => match arguments.get(position) {
+        Some(argument) => mut positioned.push(argument.copy())
+        None => Panic.crash("Prover: a ghost function's formula reads parameter ${position}, which the function lacks")
+      }
+      Source(..) | Temporary | Lent(_) | Ghost(_) =>
+        Panic.crash("Prover: a ghost function's formula takes a local that is no parameter of it")
+    }
+  }
+  read_specification(mut query, context, symbolic_state, formula, arguments: positioned)
+}
+
+fn read_ghost_postconditions(
+  query: mut Query,
+  context: ProverContext,
+  symbolic_state: SymbolicState,
+  postconditions: List[mir.Formula],
+  arguments: List[logic.Term],
+  result_term: logic.Term,
+) -> Result[List[logic.Term], ProverAbort]
+  uses Panic, RunForever
+{
+  let with_result_term = with_result(symbolic_state.copy(), Some(result_term.copy()))
+  var ensured: List[logic.Term] = []
+  for postcondition in postconditions {
+    let read = read_ghost_function_formula(mut query, context, with_result_term, postcondition, arguments)?
+    mut ensured.push(own read.term)
+  }
+  Ok(own ensured)
+}
+
+fn make_ghost_parameters(
+  query: mut Query,
+  context: ProverContext,
+  symbolic_state: SymbolicState,
+  parameter_types: List[types.Type],
+) -> List[TypedParameter]
+  uses Panic, RunForever
+{
+  var parameters: List[TypedParameter] = []
+  for written_type in parameter_types {
+    let parameter_type = substitute_type(symbolic_state, context, written_type)
+    mut parameters.push(
+      TypedParameter(
+        variable: logic.BoundVariable(
+          symbol: query_make_fresh_name(mut query, label: "ghost_parameter"),
+          sort: sort_of(parameter_type),
+        ),
+        parameter_type: own parameter_type,
+      ),
+    )
+  }
+  parameters
+}
+
+fn list_parameter_variables(parameters: List[TypedParameter]) -> List[logic.BoundVariable] {
+  var variables: List[logic.BoundVariable] = []
+  for parameter in parameters {
+    mut variables.push(parameter.variable.copy())
+  }
+  variables
+}
+
+fn list_parameter_symbols(parameters: List[TypedParameter]) -> List[logic.Symbol] {
+  var symbols: List[logic.Symbol] = []
+  for parameter in parameters {
+    mut symbols.push(parameter.variable.symbol.copy())
+  }
+  symbols
+}
+
+fn list_parameter_terms(parameters: List[TypedParameter]) -> List[logic.Term] {
+  var terms: List[logic.Term] = []
+  for parameter in parameters {
+    mut terms.push(logic.Term.Symbol(symbol: parameter.variable.symbol.copy()))
+  }
+  terms
+}
+
+fn list_parameter_sorts(parameters: List[TypedParameter]) -> List[logic.Sort] {
+  var sorts: List[logic.Sort] = []
+  for parameter in parameters {
+    mut sorts.push(parameter.variable.sort.copy())
+  }
+  sorts
+}
+
+fn reject_fresh_values(
+  query: Query,
+  symbolic_state: SymbolicState,
+  mark: QueryMark,
+  formula: mir.Formula,
+  term: logic.Term,
+) -> Result[Unit, ProverAbort] {
+  if query_mentions_fresh_since(query, since: mark, term: term) {
+    return make_unsupported(
+      locate(symbolic_state, formula.origin),
+      construct: catalog.Construct.GhostFunctionDefinition,
+    )
+  }
+  Ok(Unit)
+}
+
+fn define_ghost_function(
+  query: mut Query,
+  context: ProverContext,
+  symbolic_state: SymbolicState,
+  symbol: logic.Symbol,
+  parameters: List[TypedParameter],
+  result_sort: logic.Sort,
+  body: mir.Formula,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let symbols = list_parameter_symbols(parameters)
+  let inputs = list_parameter_terms(parameters)
+  let mark = query_mark(query)
+  let inside = enter_top_level(symbolic_state.copy(), bound: symbols.copy())
+  let scoped = query_run_in_scope(
+    mut query,
+    symbols,
+    run: fn(scoped_query: mut Query) { read_ghost_function_formula(mut scoped_query, context, inside, body, inputs) },
+  )
+  let facts = own scoped.newest_facts
+  let outcome = own scoped.outcome
+  let defined = outcome?
+  reject_fresh_values(query, symbolic_state, mark, body, defined.term)?
+  if facts.is_empty() {
+    query_declare(
+      mut query,
+      logic.Declaration.Definition(
+        symbol: symbol.copy(),
+        parameters: list_parameter_variables(parameters),
+        result: result_sort.copy(),
+        body: defined.term.copy(),
+      ),
+    )
+  } else {
+    let applied = logic.Term.Apply(symbol: symbol.copy(), arguments: own inputs)
+    query_declare(
+      mut query,
+      logic.Declaration.Function(symbol: symbol.copy(), inputs: list_parameter_sorts(parameters), output: result_sort.copy()),
+    )
+    add_theorem(
+      mut query,
+      symbolic_state,
+      because: TheoremReason.Lemma,
+      theorem_term: logic.make_forall(
+        list_parameter_variables(parameters),
+        trigger: [applied.copy()],
+        body: logic.implies(logic.conjunction(own facts), conclusion: logic.equal(own applied, right: defined.term.copy())),
+      ),
+    )
+  }
+  Ok(Unit)
+}
+
+fn oblige_ghost_witness(
+  query: mut Query,
+  context: ProverContext,
+  symbolic_state: SymbolicState,
+  parameters: List[TypedParameter],
+  postconditions: List[mir.Formula],
+  witness: mir.Formula,
+  reason: mir.GhostReason,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  var arguments: List[logic.Term] = []
+  for parameter in parameters {
+    let argument = arrive(mut query, symbolic_state, prefix: "witnessed", value_type: parameter.parameter_type)
+    assume_valid(mut query, context, symbolic_state, value_type: parameter.parameter_type, term: argument)?
+    mut arguments.push(own argument)
+  }
+  let witnessed = read_ghost_function_formula(mut query, context, symbolic_state, witness, arguments)?
+  let ensured = read_ghost_postconditions(
+    mut query,
+    context,
+    witnessed.symbolic_state,
+    postconditions,
+    arguments,
+    result_term: witnessed.term,
+  )?
+  oblige_ghost_check(
+    mut query,
+    context,
+    witnessed.symbolic_state,
+    reason,
+    written_check: LocatedObligation(
+      origin: witness.origin,
+      obligation: catalog.Obligation.AssertionMayFail(clause: quote_origin(symbolic_state.source, witness.origin)),
+    ),
+    goal: logic.conjunction(own ensured),
+  )
+  Ok(Unit)
+}
+
+fn assume_ghost_postconditions(
+  query: mut Query,
+  context: ProverContext,
+  symbolic_state: SymbolicState,
+  symbol: logic.Symbol,
+  parameters: List[TypedParameter],
+  result_sort: logic.Sort,
+  postconditions: List[mir.Formula],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let symbols = list_parameter_symbols(parameters)
+  let inputs = list_parameter_terms(parameters)
+  let applied = logic.Term.Apply(symbol: symbol.copy(), arguments: inputs.copy())
+  query_declare(
+    mut query,
+    logic.Declaration.Function(symbol: symbol.copy(), inputs: list_parameter_sorts(parameters), output: result_sort.copy()),
+  )
+  let mark = query_mark(query)
+  let inside = enter_top_level(symbolic_state.copy(), bound: symbols.copy())
+  let scoped = query_run_in_scope(
+    mut query,
+    symbols,
+    run: fn(scoped_query: mut Query) {
+      var validity: List[logic.Term] = []
+      for parameter in parameters {
+        mut validity.push(
+          make_validity(
+            mut scoped_query,
+            context,
+            inside,
+            assuming: true,
+            value_type: parameter.parameter_type,
+            term: logic.Term.Symbol(symbol: parameter.variable.symbol.copy()),
+            includes_ranges: true,
+          )?,
+        )
+      }
+      let ensured = read_ghost_postconditions(
+        mut scoped_query,
+        context,
+        inside,
+        postconditions,
+        inputs,
+        result_term: applied,
+      )?
+      Ok(AssumedPostconditions(are_valid: logic.conjunction(own validity), postconditions: own ensured))
+    },
+  )
+  let facts = own scoped.newest_facts
+  let outcome = own scoped.outcome
+  let assumed = outcome?
+  for index in 0..assumed.postconditions.length() {
+    if postconditions.get(index) is Some(postcondition) {
+      reject_fresh_values(query, symbolic_state, mark, postcondition, assumed.postconditions[index])?
+    }
+  }
+  var premises = [assumed.are_valid.copy()]
+  mut premises.append(own facts)
+  add_theorem(
+    mut query,
+    symbolic_state,
+    because: TheoremReason.Lemma,
+    theorem_term: logic.make_forall(
+      list_parameter_variables(parameters),
+      trigger: [applied.copy()],
+      body: logic.implies(logic.conjunction(own premises), conclusion: logic.conjunction(assumed.postconditions.copy())),
+    ),
+  )
+  Ok(Unit)
+}
+
+fn enter_ghost_functions(
+  query: mut Query,
+  context: ProverContext,
+  symbolic_state: SymbolicState,
+  tree: mir.Tree,
+) -> Result[SymbolicState, ProverAbort]
+  uses Panic, RunForever
+{
+  var symbols: List[logic.Symbol] = []
+  for _ in tree.ghost_functions {
+    mut symbols.push(query_make_fresh_name(mut query, label: "ghost_function"))
+  }
+  let inside = with_ghost_functions(symbolic_state.copy(), symbols.copy())
+  for index in order_callees_first(tree.ghost_functions) {
+    if tree.ghost_functions.get(index) is Some(ghost_function) && symbols.get(index) is Some(symbol) {
+      let parameters = make_ghost_parameters(mut query, context, inside, ghost_function.parameters)
+      let result_sort = sort_of(substitute_type(inside, context, ghost_function.result_type))
+      match ghost_function.definition {
+        Defined(body) => define_ghost_function(mut query, context, inside, symbol, parameters, result_sort, body)?
+        Abstract(postconditions, witness, reason) => {
+          oblige_ghost_witness(mut query, context, inside, parameters, postconditions, witness, reason)?
+          assume_ghost_postconditions(mut query, context, inside, symbol, parameters, result_sort, postconditions)?
+        }
+      }
+    }
+  }
+  Ok(own inside)
+}
