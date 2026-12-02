@@ -7,3 +7,4 @@ type t =
       kind : definition_kind;
       is_used_by_unused : bool;
     }
+  | Unused_parameter of { parameter : Source.origin; name : string; definition : Path.t }

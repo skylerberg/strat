@@ -183,8 +183,13 @@ let follow_edge_changes tracker (stage : Kind.stage) changes_by_unit =
       if stage = Check_body && tracker.records_reads then begin
         List.iter
           (fun (change : Store.edge_change) ->
-            if change.changed.kind = definition_kind && differs change References then
-              unexported_paths := change.changed.id :: !unexported_paths)
+            if change.changed.kind = definition_kind then begin
+              if differs change References then
+                unexported_paths := change.changed.id :: !unexported_paths;
+              if differs change Names_as_value then
+                reader_targets :=
+                  (Kind.Selection Function_values, change.changed.id, "") :: !reader_targets
+            end)
           changes;
         if
           List.exists

@@ -2669,6 +2669,18 @@ let () =
       ([ make_body "" ], [ ("app.main", 0) ]);
       ([ make_body "  let unread = 2\n" ], [ ("app.main", 1) ]);
     ];
+  let make_caller body =
+    ("app.main", "fn zero(count: Int64) -> Int64 { 0 }\npublic fn top() -> Int64 {\n" ^ body ^ "}\n")
+  in
+  let names_zero_as_a_value = make_caller "  let read = zero\n  read(1)\n" in
+  expect_reports_after_edits
+    "an unused parameter is reported while no other body names its function as a value"
+    ~code:"usage.unused_parameter"
+    [
+      ([ names_zero_as_a_value ], [ ("app.main", 0) ]);
+      ([ make_caller "  zero(1)\n" ], [ ("app.main", 1) ]);
+      ([ names_zero_as_a_value ], [ ("app.main", 0) ]);
+    ];
   let expect_unused_after_edits name texts =
     expect_reports_after_edits name ~code:"usage.unused_function"
       (List.map (fun (text, count) -> ([ ("app.main", text) ], [ ("app.main", count) ])) texts)

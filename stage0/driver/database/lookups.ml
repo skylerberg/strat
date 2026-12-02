@@ -330,6 +330,18 @@ let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
   {
     interface = make_interface_with database recorder ~is_checked:true names;
     names;
+    read_resolved =
+      (fun section key -> read_of_key database recorder (Facts.resolved section).whole key);
+    is_function_value =
+      (fun path ->
+        let id = Ids.of_path path in
+        recorder.note Reads (Selection Function_values) id "";
+        Option.is_some
+          (Store.find_source_definition database.store
+             ~target:(Tracker.locate (Entity Definition) id "")
+             ~source_kind:body_kind
+             ~markers:(Kind.encode_markers [ Names_as_value ])
+             ~from_:min_int));
     list_tests =
       (fun package name ->
         recorder.note Reads (Lookup Tests) (Ids.of_package package) name;

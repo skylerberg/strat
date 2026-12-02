@@ -20,6 +20,7 @@ type stage =
   | Check_type
   | Check_instantiation
   | Check_test
+  | Check_parameters
   | Check_unexported
   | Prove
   | Lower
@@ -51,6 +52,7 @@ let stages =
     Check_type;
     Check_instantiation;
     Check_test;
+    Check_parameters;
     Check_unexported;
     Prove;
     Lower;
@@ -64,7 +66,7 @@ let stages =
 let may_report = function
   | Parse | Declare | Resolve | Check_imports | Elaborate_header | Elaborate | Check_signature
   | Check_contract | Check_body | Check_ownership | Check_impl | Check_type | Check_instantiation
-  | Check_test | Check_unexported ->
+  | Check_test | Check_parameters | Check_unexported ->
       true
   | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
   | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _ ->
@@ -199,10 +201,10 @@ let lookups =
   ]
 
 type entity = Definition | Import | Package | Item
-type selection = Unresolved | Import_references
+type selection = Unresolved | Import_references | Function_values
 
 let entities = [ Definition; Import; Package; Item ]
-let selections = [ Unresolved; Import_references ]
+let selections = [ Unresolved; Import_references; Function_values ]
 
 type target = Fact of fact | Lookup of lookup | Entity of entity | Selection of selection
 
@@ -253,6 +255,7 @@ let show_stage = function
   | Check_type -> "type recursion check"
   | Check_instantiation -> "instantiation cycle check"
   | Check_test -> "test name check"
+  | Check_parameters -> "unused parameter check"
   | Check_unexported -> "unused definition check"
   | Prove -> "proof"
   | Lower -> "lowered code"
@@ -284,6 +287,7 @@ let show_activity = function
   | Check_type -> "checking types for recursion"
   | Check_instantiation -> "checking instantiation cycles"
   | Check_test -> "checking test names"
+  | Check_parameters -> "finding unused parameters"
   | Check_unexported -> "finding unused definitions"
   | Prove -> "generating and solving proof obligations"
   | Lower -> "lowering"
@@ -366,7 +370,16 @@ let list_read_targets = function
 let lookups_of_definition = [ Imports; Declaration; Tree; Text; Place; Container; Contained ]
 let facts_of_definition = facts
 
-type marker = Reads | References | Calls | Assumes | Instantiates | Grows | Roots | Asserts
+type marker =
+  | Reads
+  | References
+  | Calls
+  | Assumes
+  | Instantiates
+  | Grows
+  | Roots
+  | Asserts
+  | Names_as_value
 
 let rank_marker = function
   | Reads -> 1
@@ -377,6 +390,7 @@ let rank_marker = function
   | Roots -> 32
   | Assumes -> 64
   | Asserts -> 128
+  | Names_as_value -> 256
 
 let encode_markers markers =
   List.fold_left (fun encoded marker -> encoded lor rank_marker marker) 0 markers

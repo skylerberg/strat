@@ -256,6 +256,11 @@ test "caller with Panic" uses Panic {
   between the signature and `{`.
 - There is no overloading; definition order in a file does not
   matter.
+- **Unused parameters** produce a warning: remove the parameter, and its
+  argument from each call. A parameter that a clause or a `proof` block reads
+  is used. The warning skips `self`, `main`, the methods of traits and
+  `impl`s, and a function named as a value, since something other than the
+  function fixes each of their signatures.
 - `if` is an expression (both branches must share a type when used as a value;
   `if` without `else` has type `Unit`).
 - `while` and `for` (`0..n` exclusive, `1..=n` inclusive) are statements with

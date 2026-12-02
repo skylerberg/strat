@@ -20,6 +20,7 @@ type stage =
   | Check_type
   | Check_instantiation
   | Check_test
+  | Check_parameters
   | Check_unexported
   | Prove
   | Lower
@@ -88,7 +89,7 @@ type lookup =
   | Tests
 
 type entity = Definition | Import | Package | Item
-type selection = Unresolved | Import_references
+type selection = Unresolved | Import_references | Function_values
 type target = Fact of fact | Lookup of lookup | Entity of entity | Selection of selection
 
 val rank_target : target -> int
@@ -102,7 +103,16 @@ val list_read_targets : fact -> fact list
 val lookups_of_definition : lookup list
 val facts_of_definition : fact list
 
-type marker = Reads | References | Calls | Assumes | Instantiates | Grows | Roots | Asserts
+type marker =
+  | Reads
+  | References
+  | Calls
+  | Assumes
+  | Instantiates
+  | Grows
+  | Roots
+  | Asserts
+  | Names_as_value
 
 val encode_markers : marker list -> int
 val has_marker : int -> marker -> bool

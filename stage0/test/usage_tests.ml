@@ -27,8 +27,6 @@ let () =
         ~says:"`count` is never used. Replace it with `_`.");
   Harness.test "an unused var is reported" (fun () ->
       expect_one_diagnostic Fixtures.Usage.unused_var "usage.unused_variable");
-  Harness.test "a parameter nothing reads is not an error" (fun () ->
-      expect_fine "fn f(count: Int64) {}\n");
   Harness.test "an unused lambda parameter is reported" (fun () ->
       expect_one_diagnostic Fixtures.Usage.unused_lambda_parameter "usage.unused_variable");
   Harness.test "an unused loop variable is reported" (fun () ->
@@ -168,3 +166,37 @@ let () =
   Harness.test "a test's capability that nothing uses is reported" (fun () ->
       expect_unused_capability Fixtures.Usage.test_capability_that_nothing_uses
         ~says:"Nothing in the test \"adds\" uses `Console`. Remove it.")
+
+let () =
+  let check_parameters packages =
+    Database.For_testing.list_diagnostics
+      [ Resolve; Interface; Infer; Usage; Unexported ]
+      (Support.make_database packages)
+  in
+  let expect_used ?(file = "app.main") text =
+    Support.expect_no_diagnostics ~check:check_parameters [ (file, text) ]
+  in
+  Harness.test "a parameter that nothing uses is reported" (fun () ->
+      Support.expect_one_diagnostic ~check:check_parameters Fixtures.Usage.unused_parameter
+        "usage.unused_parameter" ~at:("label", 1)
+        ~says:
+          "Nothing in `app.main.describe` uses the parameter `label`. Remove it from the signature \
+           and from every call.");
+  Harness.test "a parameter that only a requires reads is used" (fun () ->
+      expect_used Fixtures.Usage.parameter_read_only_by_a_requires);
+  Harness.test "a parameter that only a cost clause reads is used" (fun () ->
+      expect_used Fixtures.Usage.parameter_read_only_by_a_cost_clause);
+  Harness.test "a parameter that only a proof block reads is used" (fun () ->
+      expect_used Fixtures.Usage.parameter_read_only_by_a_proof);
+  Harness.test "a method that ignores self is not reported" (fun () ->
+      expect_used Fixtures.Usage.method_that_ignores_self);
+  Harness.test "an unused parameter of a trait impl's method is not reported" (fun () ->
+      expect_used Fixtures.Usage.impl_method_with_an_unused_parameter);
+  Harness.test "an unused parameter of a capability implementation is not reported" (fun () ->
+      expect_used Fixtures.Usage.capability_impl_with_an_unused_parameter);
+  Harness.test "an unused parameter of a trait's provided method is not reported" (fun () ->
+      expect_used Fixtures.Usage.trait_method_body_with_an_unused_parameter);
+  Harness.test "an unused parameter of main is not reported" (fun () ->
+      expect_used ~file:"app" Fixtures.Package_checks.entry_point_alone);
+  Harness.test "an unused parameter of a function named as a value is not reported" (fun () ->
+      expect_used Fixtures.Usage.unused_parameter_of_a_function_named_as_a_value)

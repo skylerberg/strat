@@ -620,6 +620,61 @@ let list_uses (form : Core.t) =
     form.definition;
   !used
 
+let list_function_values (form : Core.t) =
+  let values = ref [] in
+  Core_walk.walk_definition
+    {
+      Core_walk.ignore_all with
+      expression =
+        (fun (node : Core.expression) ->
+          match node.kind with Function_value { path; _ } -> values := path :: !values | _ -> ());
+    }
+    form.definition;
+  !values
+
+let has_fixed_parameters (lookups : Lookups.t) (key : Names.key) =
+  Option.is_some (lookups.names.find_container key)
+  || Path.is_entry_point key.path
+  || Option.is_some (Well_known.of_path key.path)
+  || Option.is_some (Well_known.find_method key.path)
+  || Option.is_some (Intrinsic.find_contract_operation key.path)
+  || lookups.is_function_value key.path
+
+let is_read_in (resolved : Resolve.resolved) =
+  let is_read = Array.make (Array.length resolved.names) false in
+  Array.iter
+    (function
+      | Some (Resolve.Local binding) when binding < Array.length is_read ->
+          is_read.(binding) <- true
+      | _ -> ())
+    resolved.names;
+  fun binding -> binding >= Array.length is_read || is_read.(binding)
+
+let check_parameters (lookups : Lookups.t) (declaration : Names.declaration) =
+  let key = declaration.key in
+  match (read_definition lookups declaration).kind with
+  | Function { signature; _ } when not (has_fixed_parameters lookups key) ->
+      let is_read =
+        is_read_in
+          (Resolve.merge
+             (List.map (fun section -> lookups.read_resolved section key) Resolve.sections))
+      in
+      List.filter_map
+        (fun (parameter : Syntax.parameter) ->
+          match parameter.kind with
+          | Named_parameter { name; _ } when not (is_read name.id) ->
+              Some
+                {
+                  key;
+                  diagnostic =
+                    Catalog.Unexported
+                      (Unused_parameter
+                         { parameter = Written name.id; name = name.text; definition = key.path });
+                }
+          | Named_parameter _ | Self_parameter _ | Parameter_error -> None)
+        signature.parameters
+  | _ -> []
+
 let find_name (definition : Syntax.definition) : Core.origin =
   match definition.kind with
   | Function { signature; _ } | Method_declaration signature ->
@@ -765,6 +820,7 @@ type check =
   | Type of Names.key
   | Instantiation of Names.key
   | Test of Names.key
+  | Parameters of Names.key
   | Unexported of Names.key * use
 
 let check_definition (lookups : Lookups.t) key check_declaration =
@@ -781,4 +837,5 @@ let run (lookups : Lookups.t) check =
   | Type key -> check_definition lookups key (check_type lookups ~list_contained)
   | Instantiation key -> check_definition lookups key (report_growing_cycle lookups)
   | Test key -> check_definition lookups key (check_test lookups)
+  | Parameters key -> check_definition lookups key (check_parameters lookups)
   | Unexported (key, use) -> check_definition lookups key (check_unexported lookups use)

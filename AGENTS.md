@@ -266,7 +266,7 @@ library.
   the probe does too. Loading the whole library from disk costs far more,
   most of it in declaring, resolving, and elaborating the library.
 - **A probe selects passes as its stage0 suite selected checkers.** stage0
-  reports unused definitions from a stage outside its
+  reports unused definitions and unused parameters from a stage outside its
   `fragment_checkers`, so stage1 reports them under `Pass.Unexported`,
   which `fragment_passes` leaves out and `package_passes` includes.
 - **A check of a package checks its dependencies' test files.**

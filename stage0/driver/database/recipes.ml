@@ -724,6 +724,9 @@ let check_body database recorder (row : Store.definition) key =
         (fun path -> recorder.note References (Entity Definition) (Ids.of_path path) "")
         (Package_checks.list_uses checked.form
         @ Inspect.References.list_named_members checked.tables definition);
+      List.iter
+        (fun path -> recorder.note Names_as_value (Entity Definition) (Ids.of_path path) "")
+        (Package_checks.list_function_values checked.form);
       if is_checked_for_instantiation row then
         List.iter
           (fun (callee, grows) ->
@@ -1163,6 +1166,15 @@ let definition_stages =
       run = run_definition_check Check_test (fun key -> Test key);
     };
     {
+      stage = Check_parameters;
+      unit_id = Of_definition;
+      applies =
+        (fun row ->
+          is_written row && is_first row
+          && match decode_kind row with Function | Method -> true | _ -> false);
+      run = run_definition_check Check_parameters (fun key -> Parameters key);
+    };
+    {
       stage = Check_unexported;
       unit_id = Of_path;
       applies =
@@ -1442,8 +1454,8 @@ let locate_entity (stage : Kind.stage) : Store.unit_entity =
   | Synthesize | Prove -> Definition_unit
   | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Compute_type_facts
   | Check_signature | Check_contract | Check_body | List_calls | Group_recursion | Find_aborts
-  | Check_ownership | Check_impl | Check_type | Check_instantiation | Check_test | Check_unexported
-    -> (
+  | Check_ownership | Check_impl | Check_type | Check_instantiation | Check_test | Check_parameters
+  | Check_unexported -> (
       match (find_recipe stage).unit_id with
       | Of_definition -> Definition_unit
       | Of_path -> Path_unit)
@@ -1689,7 +1701,7 @@ let run_stale_units (database : Tracker.t) ?on_bug (stage : Kind.stage) stale =
       in
       List.iter run_after_callees stale
   | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Check_signature | Check_body
-  | List_calls | Check_ownership | Check_impl | Check_type | Check_test ->
+  | List_calls | Check_ownership | Check_impl | Check_type | Check_test | Check_parameters ->
       let recipe = find_recipe stage in
       run_each (fun database id -> recipe.run database (read_first_definition database recipe id))
 
