@@ -1,0 +1,471 @@
+use mir.catalog_ghost
+use mir.mir
+use standard.math
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type LambdaSite(lambda: UInt64, function_type: types.FunctionType, site: core.Origin)
+
+type MadeBoundary(boundary: Option[Boundary], measure_entry: List[mir.Statement])
+
+fn declare_entry_value(context: mut Context, body: mir.Body, local: UInt64) -> Term
+  uses Panic
+{
+  let info = read_local(body.locals, local)
+  let initial = mir.Formula(
+    parameters: [0],
+    locals: [info.copy()],
+    value: mir.Block(
+      statements: [],
+      value: Some(mir.Operand.Use(place: make_local_place(0), operand_type: info.local_type.copy(), origin: info.origin.copy())),
+    ),
+    formula_type: info.local_type.copy(),
+    origin: info.origin.copy(),
+    lambdas: [],
+    holds_when: [],
+  )
+  Term.Ghost(ghost: mut context.ghosts.declare(info.local_type, own initial), ghost_type: info.local_type.copy())
+}
+
+fn definition_clauses(lookups: Lookups, context: mut Context) -> List[RegionClause]
+  uses Panic
+{
+  var clauses: List[RegionClause] = []
+  for written in list_callee_clauses(lookups, context.definition, types.no_substitution()) {
+    mut clauses.push(
+      RegionClause(
+        id: mut context.next_clause_id(),
+        resource: written.clause.resource.copy(),
+        shape: shape_of_written(written.clause.bound),
+        is_amortized: written.clause.is_amortized,
+        holds_when: written.clause.holds_when.copy(),
+        owner: written.owner.copy(),
+        origin: written.clause.origin.copy(),
+        written_in: written.written_in,
+        substitution: written.substitution.copy(),
+        goal_kind: GoalKind.WrittenClause,
+      ),
+    )
+  }
+  clauses
+}
+
+fn parameter_mode(body: mir.Body, local: UInt64) -> language.Mode
+  uses Panic
+{
+  match read_local(body.locals, local).kind {
+    Source(mode, ..) => mode
+    Lent(mode) => mode
+    Temporary => language.Mode.Read
+  }
+}
+
+fn make_boundary(lookups: Lookups, context: mut Context, walker: Walker, body: mir.Body, origin: core.Origin) -> MadeBoundary
+  uses Panic, RunForever
+{
+  var mutated: List[UInt64] = []
+  var parts: List[Part] = []
+  for local in body.parameters {
+    if parameter_mode(body, local) == language.Mode.Mut {
+      mut mutated.push(local)
+    }
+  }
+  for local in body.captures {
+    if parameter_mode(body, local) == language.Mode.Mut {
+      mut mutated.push(local)
+    }
+  }
+  for local in mutated {
+    mut parts.push(Part(value: Some(use_local(body, local, origin)), provider: None, part_type: read_local(body.locals, local).local_type.copy()))
+  }
+  for local in body.parameters {
+    if parameter_mode(body, local) == language.Mode.Own {
+      mut parts.push(Part(value: Some(use_local(body, local, origin)), provider: None, part_type: read_local(body.locals, local).local_type.copy()))
+    }
+  }
+  mut parts.append(provider_parts(walker))
+  if measure_parts(lookups, mut context, parts).charge.is_nothing() {
+    return MadeBoundary(boundary: None, measure_entry: [])
+  }
+  let boundary = Boundary(
+    entry: declare_measurement(lookups, mut context, origin, parts),
+    exit: declare_measurement(lookups, mut context, origin, parts),
+    mutated: own mutated,
+  )
+  let measure_entry = assign_measurement(lookups, mut context, origin, boundary.entry, parts)
+  MadeBoundary(boundary: Some(own boundary), measure_entry: own measure_entry)
+}
+
+fn body_origin(context: Context, body: mir.Body) -> core.Origin {
+  match body.code.statements.get(0) {
+    Some(first) => first.origin.copy()
+    None => context.origin.copy()
+  }
+}
+
+fn instrument_body(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  body: mir.Body,
+  prefix: List[mir.Statement],
+  includes_atoms: Bool,
+) -> mir.Body
+  uses Panic, RunForever
+{
+  let origin = body_origin(context, body)
+  let walked = instrument_block(lookups, mut context, tree, walker, body.code)
+  let end_goals = return_goals(lookups, mut context, tree, walker, origin, body.code.value)
+  var statements: List[mir.Statement] = if includes_atoms { context.entry.copy() } else { [] }
+  mut statements.append_items(prefix)
+  mut statements.append(charge_steps(lookups, mut context, walker, origin))
+  mut statements.append_items(walked.statements)
+  mut statements.append(own end_goals)
+  body.copy() with (code: mir.Block(statements: own statements, value: walked.value.copy()))
+}
+
+fn list_body_lambda_sites(body: mir.Body, sites: mut List[LambdaSite])
+  uses Panic
+{
+  mir.iter_run_block(body.code, fn(statement) modifies sites {
+    match statement.kind {
+      Basic(Call(call, ..) | Lend(call, ..)) => {
+        for argument in call.arguments {
+          if argument.function_argument is Some(LambdaExpression(body: lambda, origin, lambda_type: Function(function_type))) {
+            mut sites.push(LambdaSite(lambda: lambda, function_type: function_type.copy(), site: origin.copy()))
+          }
+        }
+      }
+      Basic(Assign(target, value: Lambda(body: lambda, ..))) if target.projections.is_empty() && target.root is Local(local) => {
+        if read_local(body.locals, local).local_type is Function(function_type) {
+          mut sites.push(LambdaSite(lambda: lambda, function_type: function_type.copy(), site: statement.origin.copy()))
+        }
+      }
+      _ => {}
+    }
+  })
+}
+
+fn list_lambda_sites(tree: mir.Tree) -> List[LambdaSite]
+  uses Panic
+{
+  var sites: List[LambdaSite] = []
+  list_body_lambda_sites(tree.body, mut sites)
+  for lambda_body in tree.lambdas {
+    list_body_lambda_sites(lambda_body, mut sites)
+  }
+  sites
+}
+
+fn find_lambda_site(sites: List[LambdaSite], lambda: UInt64) -> Option[LambdaSite] {
+  for site in sites {
+    if site.lambda == lambda {
+      return Some(site.copy())
+    }
+  }
+  None
+}
+
+fn resource_of_stated(resource: types.Resource) -> core.Resource {
+  match resource {
+    Metric(metric) => core.Resource.Metric(metric: metric)
+    Calls(capability_definition, method_name) => match method_name {
+      Some(name) => core.Resource.Calls(target: core.CallsTarget.CapabilityMethod(capability_definition: capability_definition, method_name: name.copy()))
+      None => core.Resource.Calls(target: core.CallsTarget.Capability(capability_definition: capability_definition))
+    }
+  }
+}
+
+fn shape_of_stated(bound: types.CostBound) -> Shape {
+  match bound {
+    OrderOf => Shape.Order(budget: Budget.Fixed(term: Term.one()))
+    NoMoreThan(limit) => Shape.AtMost(budget: Budget.Fixed(term: Term.Integer(value: limit.copy())))
+    ExactlyCost(limit) => Shape.Exactly(budget: Budget.Fixed(term: Term.Integer(value: limit.copy())))
+  }
+}
+
+fn lambda_clauses(context: mut Context, walker: Walker, lambda: UInt64, function_type: types.FunctionType, origin: core.Origin) -> List[RegionClause]
+  uses Panic
+{
+  let owner = Owner.LambdaOf(definition: context.definition, body: lambda)
+  var checked: List[types.Cost] = []
+  for stated in function_type.costs {
+    let plain = stated.copy() with (is_expected: false)
+    if !checked.contains(plain) {
+      mut checked.push(own plain)
+    }
+  }
+  var clauses: List[RegionClause] = []
+  for stated in checked {
+    mut clauses.push(
+      make_region_clause(
+        mut context,
+        resource_of_stated(stated.resource),
+        shape_of_stated(stated.bound),
+        [],
+        owner,
+        origin,
+        GoalKind.WrittenClause,
+        stated.is_amortized,
+      ),
+    )
+  }
+  for enclosing in innermost_region(walker).clauses {
+    if enclosing.resource is Metric(_) && !clauses.any(fn(known) { known.resource == enclosing.resource }) {
+      let shape = if enclosing.shape is Order(_) {
+        Shape.Order(budget: Budget.Fixed(term: Term.one()))
+      } else {
+        Shape.Exactly(budget: Budget.Fixed(term: Term.zero()))
+      }
+      mut clauses.push(
+        make_region_clause(mut context, enclosing.resource, shape, enclosing.holds_when, owner, origin, GoalKind.DefaultLambdaClause, false),
+      )
+    }
+  }
+  clauses
+}
+
+fn instrument_lambda(lookups: Lookups, context: mut Context, tree: mir.Tree, walker: Walker, site: LambdaSite, body: mir.Body) -> mir.Body
+  uses Panic, RunForever
+{
+  let clauses = lambda_clauses(mut context, walker, site.lambda, site.function_type, site.site)
+  if clauses.is_empty() {
+    return body.copy()
+  }
+  let lambda_walker = Walker(
+    body_index: Some(site.lambda),
+    regions: [Region(clauses: own clauses, kind: RegionKind.LambdaRegion)],
+    provided: [],
+    entry_values: [],
+    boundary: None,
+    capabilities: list_capabilities(site.function_type.used_capabilities),
+  )
+  let made = make_boundary(lookups, mut context, lambda_walker, body, site.site)
+  let bounded = lambda_walker.copy() with (boundary: made.boundary.copy())
+  instrument_body(lookups, mut context, tree, bounded, body, made.measure_entry, false)
+}
+
+fn seed_count() -> math.BigInteger {
+  let modulus = math.BigInteger.from(2305843009213693951)
+  modulus * modulus * modulus
+}
+
+fn names_seed(formula: mir.Formula) -> Bool {
+  var is_seeded = false
+  mir.iter_formula(formula, fn(statement) modifies is_seeded {
+    if statement.kind is Basic(Call(call, ..)) && call.callee.target is Function(callee, ..) && names.is_well_known(well_known.Item.RunSeed, callee) {
+      is_seeded = true
+    }
+  })
+  is_seeded
+}
+
+fn expected_replacement(context: mut Context, owner: Owner, formula: mir.Formula, extra: Extra) -> Option[mir.Rvalue]
+  uses Panic
+{
+  let atom = match extra {
+    CalleeCostTerm(callee: Function(callee: definition, ..), ..) => Atom.OwnBound(clause: owner.copy(), callee: definition)
+    CalleeCostTerm(metric, callee: TraitMethod(trait_reference, name, self_type, ..)) =>
+      Atom.BoundMethod(self_type: self_type.copy(), trait_definition: trait_reference.trait_definition, name: name.copy(), metric: metric)
+    CalleeCostTerm(metric, callee: CapabilityMethod(capability_definition, name)) =>
+      Atom.ProviderMethod(capability_definition: capability_definition, name: name.copy(), metric: metric)
+    CallbackCostTerm(metric, function_value) => {
+      let Some(local) = operand_local(function_value) else {
+        return None
+      }
+      var position: Option[UInt64] = None
+      for index in 0..formula.parameters.length() {
+        if formula.parameters[index] == local {
+          position = Some(index)
+        }
+      }
+      let Some(parameter) = position else {
+        return None
+      }
+      Atom.FunctionValue(parameter: parameter, metric: metric)
+    }
+    CalleeCostTerm(..) | ResultValue | VisitedValue => return None
+  }
+  Some(mir.Rvalue.Specification(specification: mir.Specification.Ghost(ghost: mut context.find_atom(atom))))
+}
+
+fn substitute_expected(context: mut Context, owner: Owner, formula: mir.Formula) -> Option[mir.Formula]
+  uses Panic
+{
+  var replacements: List[mir.Rvalue] = []
+  for extra in parameterize(formula).extras {
+    match expected_replacement(mut context, owner, formula, extra) {
+      Some(replacement) => mut replacements.push(own replacement)
+      None => return None
+    }
+  }
+  Some(substitute_extras(formula, replacements))
+}
+
+fn select_plain_growth(walker: Walker, expected: mir.Cost) -> Option[mir.Formula]
+  uses Panic
+{
+  var plain: List[mir.Formula] = []
+  for clause in innermost_region(walker).clauses {
+    if clause.resource == expected.resource && clause.is_amortized == expected.is_amortized && clause.shape is Order(WrittenBudget(formula)) {
+      mut plain.push(formula.copy())
+    }
+  }
+  for formula in plain {
+    if names_seed(formula) {
+      return Some(formula.copy())
+    }
+  }
+  match plain.get(0) {
+    Some(formula) => Some(formula.copy())
+    None => None
+  }
+}
+
+fn expected_check(context: mut Context, walker: Walker, owner: Owner, expected: mir.Cost) -> List[mir.Statement]
+  uses Panic
+{
+  let origin = expected.origin
+  let failure = [assert_goal(origin, catalog_ghost.GeneratedCheck.ExpectedBoundAverages, expected.holds_when, [], Term.Boolean(value: false))]
+  let OrderOf(averaged) = expected.bound else {
+    return failure
+  }
+  let Some(growth) = select_plain_growth(walker, expected) else {
+    return failure
+  }
+  let Some(summed_growth) = substitute_expected(mut context, owner, growth) else {
+    return failure
+  }
+  let Some(averaged_bound) = substitute_expected(mut context, owner, averaged) else {
+    return failure
+  }
+  let Some(growth_value) = summed_growth.value.value else {
+    return failure
+  }
+  let Some(averaged_value) = averaged_bound.value.value else {
+    return failure
+  }
+  let total = mut context.ghosts.declare_counter(origin)
+  var summed = summed_growth.copy()
+  let seed_total = append_computation(
+    mut summed,
+    types.Type.Integer,
+    mir.Rvalue.Specification(specification: mir.Specification.SeedTotal(value: growth_value.copy())),
+  )
+  summed.value.value = Some(own seed_total)
+  summed.formula_type = types.Type.Integer
+  var compared = averaged_bound.copy()
+  let scaled = append_computation(
+    mut compared,
+    types.Type.Integer,
+    mir.Rvalue.Operation(
+      operation: intrinsic.Scalar.Multiply,
+      type_arguments: [types.Argument.Type(value: types.Type.Integer)],
+      operands: [averaged_value.copy(), mir.Operand.Immediate(value: mir.Constant.Integer(value: seed_count()), operand_type: types.Type.Integer)],
+    ),
+  )
+  let read_total = append_computation(
+    mut compared,
+    types.Type.Integer,
+    mir.Rvalue.Specification(specification: mir.Specification.Ghost(ghost: total)),
+  )
+  let comparison = append_computation(
+    mut compared,
+    types.bool_type(),
+    mir.Rvalue.Compare(comparison: language.Comparison.LessEqual, left: own read_total, right: own scaled),
+  )
+  compared.value.value = Some(own comparison)
+  compared.formula_type = types.bool_type()
+  compared.holds_when = expected.holds_when.copy()
+  [
+    mir.Statement(
+      kind: mir.StatementKind.Basic(basic: mir.Basic.GhostAssign(ghost: total, value: own summed, arguments: [])),
+      origin: origin.copy(),
+    ),
+    mir.Statement(
+      kind: mir.StatementKind.Basic(
+        basic: mir.Basic.GhostAssert(
+          condition: own compared,
+          is_by_bit_vector: false,
+          arguments: [],
+          reason: generated_reason(origin, catalog_ghost.GeneratedCheck.ExpectedBoundAverages),
+        ),
+      ),
+      origin: origin.copy(),
+    ),
+  ]
+}
+
+fn definition_capabilities(lookups: Lookups, definition: names.DefinitionId) -> List[names.DefinitionId]
+  uses Panic, RunForever
+{
+  match interface.read_signature(lookups.call_context.interface_table, lookups.call_context.program, definition) {
+    Ok(Some(signature)) => list_capabilities(signature.used_capabilities)
+    Ok(None) | Err(_) => []
+  }
+}
+
+public fn instrument(lookups: Lookups, definition: names.DefinitionId, tree: mir.Tree) -> mir.Tree
+  uses Panic, RunForever
+{
+  let written = list_callee_clauses(lookups, definition, types.no_substitution())
+  let sites = list_lambda_sites(tree)
+  let origin = match written.get(0) {
+    Some(first) => first.clause.origin.copy()
+    None => {
+      var stated: Option[core.Origin] = None
+      for site in sites {
+        if stated is None && !site.function_type.costs.is_empty() {
+          stated = Some(site.site.copy())
+        }
+      }
+      match own stated {
+        Some(site_origin) => own site_origin
+        None => return tree.copy()
+      }
+    }
+  }
+  var context = Context.create(lookups, definition, GhostTable.create(tree), origin)
+  let clauses = definition_clauses(lookups, mut context)
+  let base_walker = Walker(
+    body_index: None,
+    regions: [Region(clauses: own clauses, kind: RegionKind.DefinitionRegion)],
+    provided: [],
+    entry_values: [],
+    boundary: None,
+    capabilities: definition_capabilities(lookups, definition),
+  )
+  var entry_values: List[Term] = []
+  for parameter in tree.body.parameters {
+    mut entry_values.push(declare_entry_value(mut context, tree.body, parameter))
+  }
+  let made = if written.is_empty() {
+    MadeBoundary(boundary: None, measure_entry: [])
+  } else {
+    make_boundary(lookups, mut context, base_walker, tree.body, origin)
+  }
+  let walker = base_walker.copy() with (entry_values: own entry_values, boundary: made.boundary.copy())
+  var lambdas: List[mir.Body] = []
+  for index in 0..tree.lambdas.length() {
+    let lambda_body = tree.lambdas[index]
+    match find_lambda_site(sites, index) {
+      Some(site) => mut lambdas.push(instrument_lambda(lookups, mut context, tree, walker, site, lambda_body))
+      None => mut lambdas.push(lambda_body.copy())
+    }
+  }
+  var prefix: List[mir.Statement] = []
+  if written.get(0) is Some(first) {
+    for expected in read_costs(lookups, definition, is_expected: true) {
+      mut prefix.append(expected_check(mut context, walker, first.owner, expected))
+    }
+  }
+  mut prefix.append_items(made.measure_entry)
+  let body = instrument_body(lookups, mut context, tree, walker, tree.body, prefix, true)
+  context.ghosts.finish(tree.copy() with (body: own body, lambdas: own lambdas))
+}
