@@ -89,7 +89,7 @@ bound: an input that no constant of the definition can absorb.
 |---|---|
 | `time(visit)` for a function-value parameter whose type states an `O` bound or none | The domination constant of whatever function the caller passes |
 | `time(K.method)` for a capability method reached through the definition's own provider | The domination constant of the caller's provider's method |
-| `time(T.method)` for a trait method of a type parameter `T` | The domination constant of the instantiation's method |
+| `time(T.method)` for a trait method of a type parameter `T`, whose trait states an `O` bound or none first | The domination constant of the instantiation's method. When the trait first states a `<=` or `==` bound, `time(T.method)` is that limit, as `time(g)` is for a named callee. |
 | `time(g)` that a clause of the definition names, for a callee `g` whose bound mentions no parameter | `g`'s charge as that clause selects it; one atom for each clause, since a plain and an amortized clause select different bounds |
 
 An atom is a ghost that the pass chooses at entry, at least one for a
@@ -436,6 +436,7 @@ exactly, so under an `==` clause it is the check `ExactChargesEqual`.
 | A function value passed as an argument: a lambda | The lambda's clauses, in its constants |
 | A function value passed as an argument: a named function | Its clauses |
 | A function value that is a parameter, or a capture of one | Its type's literal bound, or the atom `time(visit)` when the type states `O` or nothing |
+| A trait method of a type parameter `T` | Its trait's `<=` and `==` bounds on the resource, selected as a named function's, with `Self` and the trait's parameters bound to the call's types; the atom `time(T.method)` when the trait states only `O` or nothing |
 | Any other function value | Unknown: a check that fails |
 | A member of the definition's recursion cycle | See "Recursion" |
 
@@ -578,9 +579,10 @@ ghosts that calls in the loop choose again.
 | Loop | Clauses |
 |---|---|
 | A loop with a `cost` clause on the resource | Its clauses |
-| A `for` loop over a range or a collection, with no clause on a resource that the enclosing region counts | Default clauses: `cost R O(n * s)` when the enclosing region has an `O` clause on `R`, `cost R <= 0` when it has a `<=` clause on `R`, and `cost R == 0` when it has an `==` clause on `R`, where `n` is the loop's count and the potential at a head is `n` minus the iterations started, times `s` |
+| Any loop with no clause on a resource that the enclosing region counts with a `<=` or `==` clause | The default clause `cost R <= 0` or `cost R == 0`, of the enclosing clause's shape. A clause of zero needs no count of the iterations. |
+| A `for` loop over a range or a collection, with no clause on a resource that the enclosing region counts with an `O` clause | The default clause `cost R O(n * s)`, where `n` is the loop's count and the potential at a head is `n` minus the iterations started, times `s` |
 | Any other loop with one integer `decreases` measure `m`, whose `when` condition the enclosing clause's implies, with no clause on a resource that the enclosing region counts with an `O` clause | The default clause `cost R O(m * s)`: its potential at a head is the measure times `s` |
-| Any other loop with no clause on a resource that the enclosing region counts | The check `LoopNeedsCostClause`, asserted before the loop (D2) |
+| Any other loop with no clause on a resource that the enclosing region counts with an `O` clause | The check `LoopNeedsCostClause`, asserted before the loop (D2) |
 
 `s` is the loop's *scale*: one plus each atom that the loop charges to
 the default clause, other than a provider's potential. A loop whose
@@ -624,7 +626,7 @@ refundable one:
 
 | Shape | Goals, at a head and at a `break` or `return` | Charge to the enclosing region at an exit |
 |---|---|---|
-| `O(g)` | `A ≤ b` and `A + B ≤ b`, with `b = 2^17 * (E⁺ − Φ⁺) + 2^16` | `E⁺ − Φ(exit)⁺` to `Factor(loop)`, 1 to `Offset(loop)` |
+| `O(g)` | `A + max(B, 0) ≤ b`, with `b = 2^17 * (E⁺ − Φ⁺) + 2^16` | `E⁺ − Φ(exit)⁺` to `Factor(loop)`, 1 to `Offset(loop)` |
 | `<= e` | `A ≤ 0`, `B + Φ⁺ ≤ E⁺` | `E⁺ − Φ(exit)⁺` to `ε` |
 | `== e` | `A ≤ 0`, `B + Φ⁺ == E⁺` | `E⁺ − Φ(exit)⁺` to `ε` |
 
@@ -647,7 +649,7 @@ cursor loop computes inside the loop statement.
 | Before the loop | Zero the loop's accounts. Measure `Φ(changed places)` into `entry` ghosts and into `measured` ghosts. Assign each default clause's scale, then `E` for each written and measured clause. |
 | The loop's invariant | Generated, with the changed places as arguments: `measured == Φ(changed places)`, and each clause's goals with `Φ(head)`. |
 | Start of each iteration | At the start of the body, add 1 to the exact `time` account of each `time` clause: `pay()`. The prover runs a `for` loop's bindings again to bind its variable on entry, at the head, and after each iteration, so the bindings carry no ghost code: their charges go at the start of the body with `pay()`. |
-| A `while` condition | Its charges go to a `pending` account. At the start of the body, add `pending` to the loop's accounts; in the loop's `failed` statements, add it to the enclosing region's, so the final test is outside the loop's cost. Before the condition, capture `Φ` of each refundable clause. |
+| A `while` condition | Its charges go to a `pending` account. At the start of the body, add `pending` to the loop's accounts; in the loop's `failed` statements, add it to the enclosing region's, so the final test is outside the loop's cost. Before the condition, capture `Φ` of each refundable clause. The prover havocs at the loop's head only what the condition and the body change: `failed` runs once, after the loop, so the enclosing accounts that it adds to keep their values from before the loop. |
 | A `for` loop's implicit calls | `count` and the collection's `element` are charged as calls: `count` to the enclosing region before the loop, `element` to the loop at the start of each iteration |
 | A `for` loop over a cursor | The call of `next` is charged as any call, at the start of the body. The prover runs it at the head, before the body, so its change in potential is `Φ(changed places)` at the start of the body minus `measured`, which holds their potential at the head. Its final call, which returns no element, is charged to the enclosing region after the loop in the same way, unless the loop left by `break`, which a `broke` ghost records. |
 | End of each iteration, and `continue` | Set `measured` to `Φ(changed places)`. |
@@ -894,7 +896,7 @@ The prover depends on neither. The pipeline depends on both.
 | What a plain caller of an amortized callee counts | The bound plus the entry potential of each lent parameter | The bound minus `ΔΦ` over the callee's boundary, which counts the entry potential of what the callee spends |
 | A loop's `cost` clause | Bounds the loop's cost so far at each head; cannot be `amortized` | The potential of the loop's state: at each head, it bounds the cost of the rest of the loop plus the change in potential of the places it changes. The code around the loop pays its value on entry and gets back its value at the exit when it reads only variables defined before the loop. |
 | A plain `time` bound | Covered the increase in potential of the definition's boundary | A worst case, saying nothing of potential |
-| A loop with no `cost` clause | Inferred | A `for` loop over a range or collection gets `O(count)` or `== 0`, and a loop with one integer `decreases` measure gets `O(measure)` under an `O` clause, each times one plus the atoms its iterations charge; any other loop in a bounded function needs a clause |
+| A loop with no `cost` clause | Inferred | Under a `<=` or `==` clause, any loop gets `<= 0` or `== 0`. Under an `O` clause, a `for` loop over a range or collection gets `O(count)`, and a loop with one integer `decreases` measure gets `O(measure)`, each times one plus the atoms its iterations charge; any other loop needs a clause |
 | A lambda's cost | Inferred | The clauses of its function type, else `O(1)` or `== 0` |
 | A call of a function value that is neither a parameter nor passed directly | Inferred where possible | Rejected |
 | Several bounds of a callee | The least | The least growth at the arguments within the preferred group |

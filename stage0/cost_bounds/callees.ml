@@ -9,7 +9,7 @@ type named = { path : Path.t; clauses : clause list }
 
 type t =
   | Named of named
-  | Bound_method of { self_type : Types.ty; method_ : Path.t }
+  | Bound_method of { self_type : Types.ty; declared : named }
   | By_fields of { trait : Types.trait_reference; name : string; self_type : Types.ty }
   | Provider_method of { capability : Path.t; name : string }
   | Function_value of Mir.operand
@@ -100,7 +100,19 @@ let rec resolve (lookups : Context.lookups) (target : Mir.operand Mir.target) =
       | Bound -> (
           match Types.erase_views self_type with
           | Parameter _ | Projection _ ->
-              Bound_method { self_type; method_ = Path.Method { owner = trait.trait; name } }
+              let trait_generics =
+                (Interface.Definition.read_trait_interface lookups.interface trait.trait)
+                  .trait_generics
+              in
+              Bound_method
+                {
+                  self_type;
+                  declared =
+                    resolve_named lookups
+                      (Path.Method { owner = trait.trait; name })
+                      instantiation
+                      ~fixed:(Types.make_trait_substitution trait_generics ~self:self_type trait);
+                }
           | built_in -> By_fields { trait; name; self_type = built_in }))
   | Capability_method { capability; name } -> Provider_method { capability; name }
   | Intrinsic { operation; type_arguments } when Intrinsic.has_contract operation ->

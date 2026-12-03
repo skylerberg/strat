@@ -9,7 +9,7 @@ type named = { path : Path.t; clauses : clause list }
 
 type t =
   | Named of named
-  | Bound_method of { self_type : Types.ty; method_ : Path.t }
+  | Bound_method of { self_type : Types.ty; declared : named }
   | By_fields of { trait : Types.trait_reference; name : string; self_type : Types.ty }
   | Provider_method of { capability : Path.t; name : string }
   | Function_value of Mir.operand

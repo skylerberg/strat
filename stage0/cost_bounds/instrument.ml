@@ -456,6 +456,18 @@ let callee_mentions_time_of clause (named : Callees.named) =
 let shape_of_cycle_member growth =
   Term.add (Term.multiply (Term.integer 131072) (Term.at_least_zero growth)) (Term.integer 65536)
 
+let select_by_bounds walker clause (named : Callees.named) invocation ~before_after =
+  let candidates = list_candidates walker clause named in
+  let charge candidate = charge_of_bound walker clause candidate invocation ~before_after in
+  let growth (candidate : Callees.clause) =
+    let formula =
+      match candidate.cost.bound with
+      | Order_of formula | At_most formula | Exactly formula -> formula
+    in
+    Option.bind (evaluate_at walker candidate invocation formula) growth_value
+  in
+  select_least candidates ~charge ~growth
+
 let select_for_named walker clause (named : Callees.named) invocation ~before_after =
   if Context.is_in_cycle walker.context named.path then
     let matching =
@@ -503,17 +515,7 @@ let select_for_named walker clause (named : Callees.named) invocation ~before_af
                  (Model.of_term Model.exact atom))
         | None -> Fails Call_has_no_bound)
     | None -> Fails Call_has_no_bound
-  else
-    let candidates = list_candidates walker clause named in
-    let charge candidate = charge_of_bound walker clause candidate invocation ~before_after in
-    let growth (candidate : Callees.clause) =
-      let formula =
-        match candidate.cost.bound with
-        | Order_of formula | At_most formula | Exactly formula -> formula
-      in
-      Option.bind (evaluate_at walker candidate invocation formula) growth_value
-    in
-    select_least candidates ~charge ~growth
+  else select_by_bounds walker clause named invocation ~before_after
 
 let read_result walker (place : Mir.place) ~origin : Mir.operand =
   match place with
@@ -878,8 +880,18 @@ let rec select_call_at ~expanding walker clause invocation ~before_after =
   | Named named -> select_for_named walker clause named invocation ~before_after
   | By_fields { trait; name; self_type } ->
       select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
-  | Bound_method { self_type; method_ } ->
-      select_atom walker clause (fun metric -> Bound_method { self_type; method_; metric })
+  | Bound_method { self_type; declared } -> (
+      let states_limit (candidate : Callees.clause) =
+        matches_resource clause candidate
+        && match candidate.cost.bound with At_most _ | Exactly _ -> true | Order_of _ -> false
+      in
+      match List.filter states_limit declared.clauses with
+      | [] ->
+          select_atom walker clause (fun metric ->
+              Bound_method { self_type; method_ = declared.path; metric })
+      | limits ->
+          select_by_bounds walker clause { declared with clauses = limits } invocation ~before_after
+      )
   | Provider_method { capability; name } -> (
       match provided_named walker capability name with
       | Some named -> select_for_named walker clause named invocation ~before_after
@@ -1543,22 +1555,24 @@ let default_loop_clause walker (loop : Mir.loop) (enclosing : clause) ~count ~it
          ~owner:(loop_owner walker loop) ~origin:loop.origin ~goal_kind:Default_loop_clause
          ~is_amortized:true)
   in
-  match (count, enclosing.shape, find_measure walker loop enclosing) with
-  | Some count, Order _, _ ->
+  match (enclosing.shape, count) with
+  | At_most _, _ -> make (At_most (Fixed Term.zero))
+  | Exactly _, _ -> make (Exactly (Fixed Term.zero))
+  | Order _, Some count ->
       make
         (Order
            (Remaining
               { count; iterations; scale = Ghosts.declare_counter ghosts ~origin:loop.origin }))
-  | Some _, At_most _, _ -> make (At_most (Fixed Term.zero))
-  | Some _, Exactly _, _ -> make (Exactly (Fixed Term.zero))
-  | None, Order _, Some formula ->
-      Some
-        (potential_clause walker loop ~resource:enclosing.resource
-           ~shape_of:(fun budget -> Order budget)
-           ~holds_when:enclosing.holds_when ~origin:loop.origin ~goal_kind:Default_loop_clause
-           ~formula
-           ~scale:(Some (Ghosts.declare_counter ghosts ~origin:loop.origin)))
-  | None, (Order _ | At_most _ | Exactly _), _ -> None
+  | Order _, None -> (
+      match find_measure walker loop enclosing with
+      | Some formula ->
+          Some
+            (potential_clause walker loop ~resource:enclosing.resource
+               ~shape_of:(fun budget -> Order budget)
+               ~holds_when:enclosing.holds_when ~origin:loop.origin ~goal_kind:Default_loop_clause
+               ~formula
+               ~scale:(Some (Ghosts.declare_counter ghosts ~origin:loop.origin)))
+      | None -> None)
 
 let list_loop_clauses walker (loop : Mir.loop) ~count ~iterations =
   let written =

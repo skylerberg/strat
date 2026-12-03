@@ -2272,6 +2272,13 @@ let () =
       expect_not_proven Fixtures.Prover.quantifier_over_a_spinning_body "prover.cost");
   Harness.test "a loop's cost clause that is too small" (fun () ->
       expect_not_proven Fixtures.Prover.while_loop_with_a_small_cost_clause "prover.cost");
+  Harness.test
+    "a call in a while condition is charged to the enclosing bound when the condition fails"
+    (fun () -> expect_proven Fixtures.Prover.while_condition_call_under_an_exact_bound);
+  Harness.test "a while loop with no clause under an exact bound has the default clause of zero"
+    (fun () -> expect_proven Fixtures.Prover.while_loop_without_a_clause_under_an_exact_bound);
+  Harness.test "a call of a type parameter's method is charged its trait's stated limit" (fun () ->
+      expect_proven Fixtures.Prover.type_parameter_method_under_its_trait_limit);
   Harness.test "calls of a capability's method are counted" (fun () ->
       expect_proven Fixtures.Prover.meter_ticks_counted);
   Harness.test

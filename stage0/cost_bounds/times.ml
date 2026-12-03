@@ -19,11 +19,14 @@ let substitute_target substitution (target : Mir.operand Mir.target) : Mir.opera
         }
   | Capability_method _ | Indirect _ -> target
 
+let find_unconditional (named : Callees.named) metric =
+  List.find_opt
+    (fun (clause : Callees.clause) ->
+      clause.cost.resource = Metric metric && clause.cost.holds_when = [])
+    named.clauses
+
 let rec of_named_at ~evaluating (context : Context.t) (named : Callees.named) metric =
-  let is_candidate (clause : Callees.clause) =
-    clause.cost.resource = Metric metric && clause.cost.holds_when = []
-  in
-  match List.find_opt is_candidate named.clauses with
+  match find_unconditional named metric with
   | None -> None
   | Some clause -> (
       let formula =
@@ -62,10 +65,16 @@ let rec of_named_at ~evaluating (context : Context.t) (named : Callees.named) me
 and of_term_at ~evaluating (context : Context.t) metric target ~substitution ~provided =
   match Callees.resolve context.lookups (substitute_target substitution target) with
   | Named named -> of_named_at ~evaluating context named metric
-  | Bound_method { self_type; method_ } ->
-      Some
-        (Model.of_term Model.exact
-           (Term.counter (Context.find_atom context (Bound_method { self_type; method_; metric }))))
+  | Bound_method { self_type; declared } -> (
+      match find_unconditional declared metric with
+      | Some { cost = { bound = At_most _ | Exactly _; _ }; _ } ->
+          of_named_at ~evaluating context declared metric
+      | Some { cost = { bound = Order_of _; _ }; _ } | None ->
+          Some
+            (Model.of_term Model.exact
+               (Term.counter
+                  (Context.find_atom context
+                     (Bound_method { self_type; method_ = declared.path; metric })))))
   | Provider_method { capability; name } -> (
       match provided capability name with
       | Some named -> of_named_at ~evaluating context named metric

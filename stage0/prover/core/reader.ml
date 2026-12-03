@@ -808,7 +808,7 @@ and read_statement (symbolic_state : State.symbolic_state) run (statement : Mir.
       read_fork symbolic_state run statement.origin fork ~concurrent branches
   | Resume { winner; exits } -> read_resume symbolic_state run statement winner exits
   | While { loop; condition; body; failed; compared } ->
-      read_while symbolic_state run statement loop condition body failed compared
+      read_while symbolic_state run loop condition body failed compared
   | For
       {
         loop = { quantified = Some { quantifier; decides }; _ };
@@ -993,17 +993,15 @@ and read_resume (symbolic_state : State.symbolic_state) run (statement : Mir.sta
   in
   Kernel.join_states (others :: resumed)
 
-and read_while (symbolic_state : State.symbolic_state) run (statement : Mir.statement)
-    (loop : Mir.loop) condition (body : Mir.block) failed compared =
+and read_while (symbolic_state : State.symbolic_state) run (loop : Mir.loop) condition
+    (body : Mir.block) failed compared =
   Loops.run_while_loop symbolic_state
     {
       while_at = loop.origin;
       read_while_arguments = read_arguments run;
       while_clauses =
         Loops.keep_holding_clauses symbolic_state.environment symbolic_state.query loop.clauses;
-      changed =
-        compute_changes symbolic_state.environment run symbolic_state
-          (Mir.list_nested_blocks statement);
+      changed = compute_changes symbolic_state.environment run symbolic_state [ condition; body ];
       bind_parts = (fun symbolic_state -> bind_parts symbolic_state run);
       test = (fun head -> read_block head run condition);
       run_body =
