@@ -9,6 +9,56 @@ type parameterized = { formula : Mir.formula; extras : extra list }
 let make_parameter_info origin type_ : Mir.local_info =
   { kind = Temporary; type_; origin; has_several_bindings = false; is_bound_from_a_local = false }
 
+let classify_specification : Mir.rvalue -> extra option = function
+  | Specification Result -> Some Result_value
+  | Specification Visited -> Some Visited_value
+  | Specification (Callee_cost { metric; callee }) -> Some (Callee_cost_term { metric; callee })
+  | Specification (Applied { function_ = Callback_cost metric; arguments = [ function_value ]; _ })
+    ->
+      Some (Callback_cost_term { metric; function_value })
+  | _ -> None
+
+let map_values (formula : Mir.formula) transform =
+  let rec map_block (block : Mir.block) : Mir.block =
+    { block with statements = List.map map_statement block.statements }
+  and map_statement (statement : Mir.statement) : Mir.statement =
+    let kind : Mir.statement_kind =
+      match statement.kind with
+      | Basic (Assign { target = { root = Local local; projections = [] } as target; value }) ->
+          Basic (Assign { target; value = transform local statement.origin (map_nested value) })
+      | Choose { target; choice } -> Choose { target; choice = map_choice choice }
+      | other -> other
+    in
+    { statement with kind }
+  and map_choice : Mir.choice -> Mir.choice = function
+    | Conditional { condition; then_; else_ } ->
+        Conditional
+          { condition = map_block condition; then_ = map_block then_; else_ = map_block else_ }
+    | Cases cases ->
+        Cases
+          (List.map
+             (fun (case : Mir.case) ->
+               {
+                 Mir.tests = map_block case.tests;
+                 guard = Option.map map_block case.guard;
+                 value = map_block case.value;
+               })
+             cases)
+    | Connective { connective; left; right } ->
+        Connective { connective; left = map_block left; right = map_block right }
+  and map_nested : Mir.rvalue -> Mir.rvalue = function
+    | Specification (Quantified quantified) ->
+        Specification
+          (Quantified
+             {
+               quantified with
+               matches = map_block quantified.matches;
+               body = map_block quantified.body;
+             })
+    | other -> other
+  in
+  map_block formula.value
+
 let parameterize (formula : Mir.formula) =
   let locals = Dynarray.of_array formula.locals in
   let added = ref [] in
@@ -21,73 +71,17 @@ let parameterize (formula : Mir.formula) =
         added := !added @ [ (extra, local) ];
         local
   in
-  let read local type_ origin : Mir.rvalue =
-    Operand (Use { place = { root = Local local; projections = [] }; type_; origin })
+  let value =
+    map_values formula (fun local origin rvalue ->
+        let type_ = (Dynarray.get locals local).type_ in
+        let read parameter : Mir.rvalue =
+          Operand (Use { place = { root = Local parameter; projections = [] }; type_; origin })
+        in
+        match (rvalue, classify_specification rvalue) with
+        | _, Some extra -> read (parameter_for extra type_ origin)
+        | Specification (Entry entered), None -> read entered
+        | _, None -> rvalue)
   in
-  let rewrite_specification type_ origin (value : Mir.rvalue) : Mir.rvalue =
-    match value with
-    | Specification Result -> read (parameter_for Result_value type_ origin) type_ origin
-    | Specification Visited -> read (parameter_for Visited_value type_ origin) type_ origin
-    | Specification (Callee_cost { metric; callee }) ->
-        read (parameter_for (Callee_cost_term { metric; callee }) type_ origin) type_ origin
-    | Specification
-        (Applied { function_ = Callback_cost metric; arguments = [ function_value ]; _ }) ->
-        read
-          (parameter_for (Callback_cost_term { metric; function_value }) type_ origin)
-          type_ origin
-    | Specification (Entry local) -> read local type_ origin
-    | other -> other
-  in
-  let rec rewrite_block (block : Mir.block) : Mir.block =
-    { block with statements = List.map rewrite_statement block.statements }
-  and rewrite_statement (statement : Mir.statement) : Mir.statement =
-    let kind : Mir.statement_kind =
-      match statement.kind with
-      | Basic (Assign { target = { root = Local local; projections = [] } as target; value }) ->
-          Basic
-            (Assign
-               {
-                 target;
-                 value =
-                   rewrite_specification (Dynarray.get locals local).type_ statement.origin
-                     (rewrite_nested value);
-               })
-      | Choose { target; choice } -> Choose { target; choice = rewrite_choice choice }
-      | other -> other
-    in
-    { statement with kind }
-  and rewrite_choice : Mir.choice -> Mir.choice = function
-    | Conditional { condition; then_; else_ } ->
-        Conditional
-          {
-            condition = rewrite_block condition;
-            then_ = rewrite_block then_;
-            else_ = rewrite_block else_;
-          }
-    | Cases cases ->
-        Cases
-          (List.map
-             (fun (case : Mir.case) ->
-               {
-                 Mir.tests = rewrite_block case.tests;
-                 guard = Option.map rewrite_block case.guard;
-                 value = rewrite_block case.value;
-               })
-             cases)
-    | Connective { connective; left; right } ->
-        Connective { connective; left = rewrite_block left; right = rewrite_block right }
-  and rewrite_nested : Mir.rvalue -> Mir.rvalue = function
-    | Specification (Quantified quantified) ->
-        Specification
-          (Quantified
-             {
-               quantified with
-               matches = rewrite_block quantified.matches;
-               body = rewrite_block quantified.body;
-             })
-    | other -> other
-  in
-  let value = rewrite_block formula.value in
   {
     formula =
       {
@@ -155,3 +149,53 @@ let evaluate ~function_ ~base ~extras =
               (Model.of_term Model.exact Term.one)
               subset)))
     Model.nothing (list_subsets monomial_valued)
+
+let substitute (formula : Mir.formula) replace =
+  let is_complete = ref true in
+  let value =
+    map_values formula (fun _ origin rvalue ->
+        match (rvalue, classify_specification rvalue) with
+        | _, Some extra -> (
+            match replace extra with
+            | Some replacement -> replacement
+            | None ->
+                is_complete := false;
+                rvalue)
+        | Specification (Entry entered), None ->
+            Operand
+              (Use
+                 {
+                   place = { root = Local entered; projections = [] };
+                   type_ = formula.locals.(entered).type_;
+                   origin;
+                 })
+        | _, None -> rvalue)
+  in
+  if !is_complete then Some { formula with value } else None
+
+let extend (formula : Mir.formula) ~type_ build =
+  match formula.value.value with
+  | None -> None
+  | Some value ->
+      let locals = Dynarray.of_array formula.locals in
+      let statements = ref [] in
+      let compute local_type rvalue : Mir.operand =
+        let local = Dynarray.length locals in
+        Dynarray.add_last locals (make_parameter_info formula.origin local_type);
+        let target : Mir.place = { root = Local local; projections = [] } in
+        statements :=
+          !statements
+          @ [
+              ({ kind = Basic (Assign { target; value = rvalue }); origin = formula.origin }
+                : Mir.statement);
+            ];
+        Use { place = target; type_ = local_type; origin = formula.origin }
+      in
+      let result = build ~compute value in
+      Some
+        {
+          formula with
+          locals = Dynarray.to_array locals;
+          value = { statements = formula.value.statements @ !statements; value = Some result };
+          type_;
+        }

@@ -39,7 +39,7 @@ let rec list_rvalue_locals : Mir.rvalue -> Mir.local list = function
       list_operand_locals first @ list_operand_locals second
   | Specification (Applied { arguments; _ } | Ghost_call { arguments; _ }) ->
       List.concat_map list_operand_locals arguments
-  | Specification (Ghost_sum { elements; _ }) -> list_operand_locals elements
+  | Specification (Ghost_sum { elements; _ } | Seed_total elements) -> list_operand_locals elements
   | Specification (Callee_cost { callee; _ }) -> (
       match callee with Indirect function_value -> list_operand_locals function_value | _ -> [])
   | Specification (Map entries) ->

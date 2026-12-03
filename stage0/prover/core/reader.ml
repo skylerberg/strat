@@ -730,6 +730,8 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
   | Specification (Ghost ghost) -> (symbolic_state, read_ghost symbolic_state ghost)
   | Specification (Ghost_sum { function_; elements }) ->
       (symbolic_state, read_ghost_sum symbolic_state function_ elements (translate_operand elements))
+  | Specification (Seed_total value) ->
+      (symbolic_state, Seed_totals.read_total symbolic_state (translate_operand value))
 
 and translate_quantifier_value (symbolic_state : State.symbolic_state) run quantifier range
     ~parameter ~(matches : Mir.block) ~(body : Mir.block) =

@@ -97,3 +97,8 @@ let rec resolve (lookups : Context.lookups) (target : Mir.operand Mir.target) =
            })
   | Intrinsic { operation; _ } -> Intrinsic operation
   | Indirect operand -> Function_value operand
+
+let list_expected (lookups : Context.lookups) path =
+  match Mir.read_contract lookups.mir path with
+  | Some { form; _ } -> List.filter (fun (cost : Mir.cost) -> cost.expected) form.costs
+  | None -> []

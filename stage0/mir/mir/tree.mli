@@ -137,6 +137,7 @@ and specification =
   | Ghost_call of { function_ : int; arguments : operand list }
   | Ghost of int
   | Ghost_sum of { function_ : int; elements : operand }
+  | Seed_total of operand
 
 and case = { tests : block; guard : block option; value : block }
 

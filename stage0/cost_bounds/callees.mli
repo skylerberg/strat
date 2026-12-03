@@ -19,3 +19,5 @@ val resolve : Context.lookups -> Mir.operand Mir.target -> t
 
 val resolve_named :
   Context.lookups -> Path.t -> Types.instantiation -> fixed:Types.substitution -> named
+
+val list_expected : Context.lookups -> Path.t -> Mir.cost list

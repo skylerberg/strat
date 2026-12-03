@@ -2058,6 +2058,125 @@ let instrument_lambda walker ~lambda ~function_type (body : Mir.body) =
   in
   instrument_body lambda_walker body ~entry:(fun () -> [])
 
+let seed_count =
+  let modulus = Z.of_string "2305843009213693951" in
+  Z.mul modulus (Z.mul modulus modulus)
+
+let names_seed (formula : Mir.formula) =
+  let names = ref false in
+  Mir.iter_formula
+    (fun (statement : Mir.statement) ->
+      match statement.kind with
+      | Basic (Call { call = { callee = { target = Function { path; _ }; _ }; _ }; _ })
+        when Well_known.is Run_seed path ->
+          names := true
+      | _ -> ())
+    formula;
+  !names
+
+let expected_check walker ~(owner : Model.owner) (expected : Mir.cost) =
+  let origin = expected.origin in
+  let failure =
+    [
+      Ghosts.assert_ ~origin ~check:Expected_bound_averages ~holds_when:expected.holds_when
+        ~arguments:[] (Term.Boolean false);
+    ]
+  in
+  let atom_read atom : Mir.rvalue = Specification (Ghost (Context.find_atom walker.context atom)) in
+  let replace (formula : Mir.formula) : Written.extra -> Mir.rvalue option = function
+    | Callee_cost_term { callee = Function { path; _ }; _ } ->
+        Some (atom_read (Own_bound { clause = owner; callee = path }))
+    | Callee_cost_term { metric; callee = Trait_method { trait; name; self_type; _ } } ->
+        Some
+          (atom_read
+             (Bound_method
+                { self_type; method_ = Path.Method { owner = trait.trait; name }; metric }))
+    | Callee_cost_term { metric; callee = Capability_method { capability; name } } ->
+        Some (atom_read (Provider_method { capability; method_ = name; metric }))
+    | Callback_cost_term
+        { metric; function_value = Use { place = { root = Local local; projections = [] }; _ } } ->
+        Option.map
+          (fun parameter -> atom_read (Function_value { parameter; metric }))
+          (List.find_index (Int.equal local) formula.parameters)
+    | Callee_cost_term { callee = Intrinsic _ | Indirect _; _ }
+    | Callback_cost_term _ | Result_value | Visited_value ->
+        None
+  in
+  let plain_clauses =
+    List.filter
+      (fun clause ->
+        clause.resource = expected.resource
+        && clause.is_amortized = expected.amortized
+        && match clause.shape with Order (Written_budget _) -> true | _ -> false)
+      walker.region.clauses
+  in
+  let plain_growth clause =
+    match clause.shape with Order (Written_budget formula) -> Some formula | _ -> None
+  in
+  let plain =
+    match
+      List.find_opt
+        (fun clause -> Option.fold ~none:false ~some:names_seed (plain_growth clause))
+        plain_clauses
+    with
+    | Some clause -> Some clause
+    | None -> List.nth_opt plain_clauses 0
+  in
+  match (expected.bound, Option.bind plain plain_growth) with
+  | Order_of averaged, Some growth -> (
+      let total = Ghosts.declare_counter walker.context.ghosts ~origin in
+      let summed =
+        Option.bind
+          (Written.substitute growth (replace growth))
+          (fun growth ->
+            Written.extend growth ~type_:Types.Integer (fun ~compute value ->
+                compute Types.Integer (Specification (Seed_total value))))
+      in
+      let compared =
+        Option.bind
+          (Written.substitute averaged (replace averaged))
+          (fun averaged ->
+            Written.extend averaged ~type_:Types.bool (fun ~compute value ->
+                let scaled =
+                  compute Types.Integer
+                    (Operation
+                       {
+                         operation = Multiply;
+                         type_arguments = [ Type Types.Integer ];
+                         operands =
+                           [
+                             value; Immediate { value = Integer seed_count; type_ = Types.Integer };
+                           ];
+                       })
+                in
+                let read_total = compute Types.Integer (Specification (Ghost total)) in
+                compute Types.bool
+                  (Compare { comparison = Less_equal; left = read_total; right = scaled })))
+      in
+      match (summed, compared) with
+      | Some summed, Some compared ->
+          [
+            ({
+               kind = Basic (Ghost_assign { ghost = total; value = summed; arguments = [] });
+               origin;
+             }
+              : Mir.statement);
+            {
+              kind =
+                Basic
+                  (Ghost_assert
+                     {
+                       condition = { compared with holds_when = expected.holds_when };
+                       by_bit_vector = false;
+                       arguments = [];
+                       reason = Generated { origin; check = Expected_bound_averages };
+                     });
+              origin;
+            };
+          ]
+      | _ -> failure)
+  | _ -> failure
+
 let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
   match Callees.list_clauses lookups definition ~substitution:Types.no_substitution with
   | [] -> code
@@ -2120,9 +2239,14 @@ let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
             | None -> body)
           code.lambdas
       in
+      let expected_checks =
+        List.concat_map
+          (expected_check walker ~owner:first.owner)
+          (Callees.list_expected lookups definition)
+      in
       let body =
         instrument_body walker code.body ~entry:(fun () ->
-            context.entry
+            context.entry @ expected_checks
             @
             match walker.boundary with
             | Some boundary -> assign_measurement walker ~origin boundary.entry boundary_parts
