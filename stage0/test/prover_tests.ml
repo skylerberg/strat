@@ -3101,10 +3101,8 @@ let () =
     (fun () -> expect_proven Fixtures.Prover.loop_pushing_onto_a_list_that_a_callback_returns);
   Harness.test "a loop that pushes the values of a callback's options costs the callback's time"
     (fun () -> expect_proven Fixtures.Prover.loop_pushing_the_values_of_a_callbacks_options);
-  Harness.test
-    "a loop that appends a callback's lists is not bounded by their lengths, which each iteration \
-     spends in `List.append`'s constants" (fun () ->
-      expect_not_proven Fixtures.Prover.loop_appending_lists_that_a_callback_returns "prover.cost");
+  Harness.test "a loop that appends a callback's lists costs their lengths and the callback's time"
+    (fun () -> expect_proven Fixtures.Prover.loop_appending_lists_that_a_callback_returns);
   Harness.test "a cost bound may call a method of the result, whose invariant holds" (fun () ->
       expect_proven Fixtures.Prover.cost_bound_reading_a_method_of_the_result);
   Harness.test "a loop that appends a callback's lists spends their lengths" (fun () ->
@@ -5285,7 +5283,7 @@ let () =
         \  while index < items.length()\n\
         \    invariant index <= items.length()\n\
         \    decreases items.length() - index\n\
-        \    cost time O(index)\n\
+        \    cost time O(items.length() - index)\n\
         \  {\n\
         \    if items[index] == 0 {\n\
         \      return index\n\
@@ -5513,7 +5511,7 @@ let () =
       expect_no_message_saying ~says:"cannot count a call"
         Fixtures.Prover.potential_in_callee_constants_under_no_allocation);
   Harness.test "a loop's cost clause bounds the calls in the loop" (fun () ->
-      expect_a_message_saying ~says:"The loop's `cost time O(index)`"
+      expect_a_message_saying ~says:"The loop's `cost time O(count - index)`"
         (list_diagnostics Fixtures.Prover.loop_clause_below_its_calls));
   Harness.test
     "a caller counts the allocations of a function named in a bound at the function's exact bound"

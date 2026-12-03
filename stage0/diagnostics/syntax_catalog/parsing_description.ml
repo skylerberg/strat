@@ -513,8 +513,8 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
          parentheses."
   | Amortized_loop_cost ->
       say
-        "A loop's `cost` bounds the loop's cost so far, so it is never `amortized`. Potential \
-         belongs to the values the loop mutates, which the function's own `cost` accounts for."
+        "A loop's `cost` is the potential of the loop's state, which its iterations spend, so it \
+         is amortized already and never says `amortized`."
   | Amortized_bound ->
       say
         "`amortized` applies only to an `O(...)` bound on `time`, `allocations`, or \
@@ -522,8 +522,8 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
          and an exact count with `<=` or `==` cannot borrow from it."
   | Expected_loop_cost ->
       say
-        "A loop's `cost` bounds the loop's cost so far on every path, so it is never `expected`. \
-         The function's own `cost expected` averages over the seed."
+        "A loop's `cost` bounds the cost of the rest of the loop on every path, so it is never \
+         `expected`. The function's own `cost expected` averages over the seed."
   | Expected_bound ->
       say
         "`expected` applies only to an `O(...)` bound on `time`, `allocations`, or \

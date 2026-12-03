@@ -158,14 +158,14 @@ let describe_generated_check : Ghost.generated_check -> string = function
   | Exact_charges_equal -> "The cost may differ from this exact bound."
   | Loop_clause_holds -> "The loop's cost may exceed its `cost` clause."
   | Default_loop_clause_holds ->
-      "This loop has no `cost` clause, so each iteration must cost at most a constant, which it \
-       may not. Give the loop a `cost` clause."
+      "This loop has no `cost` clause, so each iteration may run only a constant number of steps \
+       and calls, and it may run more. Give the loop a `cost` clause."
   | Default_lambda_clause_holds ->
       "The function type this lambda is passed as states no cost, so the lambda must cost at most \
        a constant, which it may not. Pass a named function with a `cost` clause."
   | Loop_needs_cost_clause ->
       "Give this loop a `cost` clause: the enclosing bound counts its cost, and only a `for` loop \
-       over a range or a collection has one by default."
+       over a range or a collection, or a loop with one integer measure, has one by default."
   | Call_has_no_bound -> "This call states no bound that the enclosing `cost` clause can count."
   | Unknown_function_value ->
       "Nothing states the cost of this function value: it is neither a parameter nor passed \
