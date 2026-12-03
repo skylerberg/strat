@@ -1,0 +1,856 @@
+use mir.catalog_ghost
+use mir.mir
+use standard.math
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type Receiving =
+  | ReceivesParameter(local: core.Local)
+  | ReceivesCapability(capability_definition: names.DefinitionId, method_name: Option[String])
+
+type CallCharges(before: List[mir.Statement], after: List[mir.Statement])
+
+fn operand_local(operand: mir.Operand) -> Option[UInt64] {
+  match operand {
+    Use(place, ..) | Borrow(place, ..) | Take(place, ..) if place.projections.is_empty() && place.root is Local(local) => Some(local)
+    _ => None
+  }
+}
+
+fn operand_source(tree: mir.Tree, walker: Walker, operand: mir.Operand) -> Option[core.Local]
+  uses Panic
+{
+  let Some(local) = operand_local(operand) else {
+    return None
+  }
+  match read_local(current_body(tree, walker).locals, local).kind {
+    Source(local: source, ..) => Some(source.copy())
+    Temporary | Lent(_) => None
+  }
+}
+
+fn captures_source(tree: mir.Tree, lambda: UInt64, source: core.Local) -> Bool
+  uses Panic
+{
+  let body = read_lambda(tree, lambda)
+  body.captures.any(fn(capture) { read_local(body.locals, capture).kind is Source(local: captured, ..) && captured == source })
+}
+
+fn is_call_of_target(tree: mir.Tree, walker: Walker, target: core.CallsTarget, call: mir.Call) -> Bool
+  uses Panic
+{
+  match target {
+    FunctionParameter(local: parameter) => match call.callee.target {
+      Indirect(value) => operand_source(tree, walker, value) == Some(parameter.copy())
+      _ => false
+    }
+    Capability(capability_definition) => match call.callee.target {
+      CapabilityMethod(capability_definition: called, ..) =>
+        called == capability_definition && find_provided(walker, called) is None
+      _ => false
+    }
+    CapabilityMethod(capability_definition, method_name) => match call.callee.target {
+      CapabilityMethod(capability_definition: called, name) =>
+        called == capability_definition && name == method_name && find_provided(walker, called) is None
+      _ => false
+    }
+  }
+}
+
+fn uses_capability(capabilities: types.CapabilitySet, capability_definition: names.DefinitionId) -> Bool {
+  list_capabilities(capabilities).contains(capability_definition)
+}
+
+fn impl_uses_capability(lookups: Lookups, impl_definition: names.DefinitionId, capability_definition: names.DefinitionId) -> Bool
+  uses Panic, RunForever
+{
+  let table = lookups.call_context.interface_table
+  let program = lookups.call_context.program
+  let Some(impl_interface) = interface.find_impl_interface(table, impl_definition) else {
+    return true
+  }
+  if uses_capability(impl_interface.impl_uses, capability_definition) {
+    return true
+  }
+  impl_interface.impl_methods.any(fn(name) {
+    match interface.read_signature(table, program, program.read_method(impl_definition, name)) {
+      Ok(Some(signature)) => uses_capability(signature.used_capabilities, capability_definition)
+      Ok(None) | Err(_) => true
+    }
+  })
+}
+
+fn read_contract_parameters(lookups: Lookups, definition: names.DefinitionId) -> List[mir.Parameter] {
+  if lookups.call_context.mir_table.find_contract_part(definition) is Some(part) && part.contract is Some(contract) {
+    return contract.parameters.copy()
+  }
+  []
+}
+
+fn receives(receiving: Receiving, target: core.CallsTarget) -> Bool {
+  match receiving {
+    ReceivesParameter(local) => target is FunctionParameter(local: received) && received == local
+    ReceivesCapability(capability_definition, method_name) => match target {
+      Capability(capability_definition: received) => received == capability_definition
+      CapabilityMethod(capability_definition: received, method_name: received_method) =>
+        received == capability_definition && method_name == Some(received_method.copy())
+      FunctionParameter(_) => false
+    }
+  }
+}
+
+fn select_calls_bound(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  clause: RegionClause,
+  named: NamedCallee,
+  call: mir.Call,
+  destination_index: Option[UInt64],
+  receiving: Receiving,
+) -> Selection
+  uses Panic, RunForever
+{
+  var candidates: List[CalleeClause] = []
+  for candidate in named.clauses {
+    if candidate.clause.resource is Calls(target) && receives(receiving, target) {
+      mut candidates.push(candidate.copy())
+    }
+  }
+  if candidates.is_empty() {
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.UntrackedCall)
+  }
+  select_least(
+    mut context,
+    candidates,
+    fn(charging: mut Context, candidate: CalleeClause) {
+      charge_of_bound(lookups, mut charging, tree, walker, clause, candidate, call, destination_index, None)
+    },
+    fn(_, _) { None },
+  )
+}
+
+fn select_parameter_calls(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  clause: RegionClause,
+  parameter: core.Local,
+  call: mir.Call,
+  destination_index: Option[UInt64],
+) -> Selection
+  uses Panic, RunForever
+{
+  var positions: List[UInt64] = []
+  for position in 0..call.arguments.length() {
+    let argument = call.arguments[position]
+    if argument.function_argument is Some(LambdaExpression(body, ..)) && captures_source(tree, body, parameter) {
+      return Selection.Fails(check: catalog_ghost.GeneratedCheck.UntrackedCall)
+    }
+    if operand_source(tree, walker, argument.value) == Some(parameter.copy()) {
+      mut positions.push(position)
+    }
+  }
+  if positions.is_empty() {
+    return Selection.Charged(charge: Charge.nothing())
+  }
+  let Named(named) = resolve_callee(lookups, call.callee.target) else {
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.UntrackedCall)
+  }
+  let parameters = read_contract_parameters(lookups, named.definition)
+  var total = Charge.nothing()
+  for position in positions {
+    let Some(callee_parameter) = parameters.get(position) else {
+      return Selection.Fails(check: catalog_ghost.GeneratedCheck.UntrackedCall)
+    }
+    match select_calls_bound(
+      lookups,
+      mut context,
+      tree,
+      walker,
+      clause,
+      named,
+      call,
+      destination_index,
+      Receiving.ReceivesParameter(local: callee_parameter.local.copy()),
+    ) {
+      Charged(charge) => total = total.plus(charge)
+      Fails(check) => return Selection.Fails(check: check)
+    }
+  }
+  Selection.Charged(charge: own total)
+}
+
+fn select_capability_calls(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  clause: RegionClause,
+  capability_definition: names.DefinitionId,
+  method_name: Option[String],
+  call: mir.Call,
+  destination_index: Option[UInt64],
+) -> Selection
+  uses Panic, RunForever
+{
+  if !uses_capability(call.callee.used_capabilities, capability_definition) {
+    return Selection.Charged(charge: Charge.nothing())
+  }
+  if find_provided(walker, capability_definition) is Some(known) {
+    return if impl_uses_capability(lookups, known.provided.impl_definition, capability_definition) {
+      Selection.Fails(check: catalog_ghost.GeneratedCheck.UntrackedCall)
+    } else {
+      Selection.Charged(charge: Charge.nothing())
+    }
+  }
+  match resolve_callee(lookups, call.callee.target) {
+    Named(named) =>
+      select_calls_bound(
+        lookups,
+        mut context,
+        tree,
+        walker,
+        clause,
+        named,
+        call,
+        destination_index,
+        Receiving.ReceivesCapability(capability_definition: capability_definition, method_name: method_name.copy()),
+      )
+    ProviderMethod(..) => Selection.Charged(charge: Charge.nothing())
+    BoundMethod(..) | ByFields(..) | FunctionValue(_) | Intrinsic(_) =>
+      Selection.Fails(check: catalog_ghost.GeneratedCheck.UntrackedCall)
+  }
+}
+
+fn select_calls(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  clause: RegionClause,
+  target: core.CallsTarget,
+  call: mir.Call,
+  destination_index: Option[UInt64],
+) -> Selection
+  uses Panic, RunForever
+{
+  let reached = match target {
+    FunctionParameter(local: parameter) =>
+      select_parameter_calls(lookups, mut context, tree, walker, clause, parameter, call, destination_index)
+    Capability(capability_definition) =>
+      select_capability_calls(lookups, mut context, tree, walker, clause, capability_definition, None, call, destination_index)
+    CapabilityMethod(capability_definition, method_name) =>
+      select_capability_calls(
+        lookups,
+        mut context,
+        tree,
+        walker,
+        clause,
+        capability_definition,
+        Some(method_name.copy()),
+        call,
+        destination_index,
+      )
+  }
+  match reached {
+    Charged(charge) =>
+      if is_call_of_target(tree, walker, target, call) {
+        Selection.Charged(charge: charge.plus(Charge.exact(Term.one())))
+      } else {
+        Selection.Charged(charge: charge.copy())
+      }
+    Fails(check) => Selection.Fails(check: check)
+  }
+}
+
+fn place_operand(tree: mir.Tree, walker: Walker, place: mir.Place, origin: core.Origin) -> mir.Operand
+  uses Panic
+{
+  mir.Operand.Use(place: place.copy(), operand_type: find_place_type(tree, walker, place), origin: origin.copy())
+}
+
+fn charge_named_call(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  call: mir.Call,
+  named: NamedCallee,
+  destination: Option[mir.Place],
+  pulled_from: Option[LoopFrame],
+) -> CallCharges
+  uses Panic, RunForever
+{
+  let origin = call.origin.copy()
+  var arguments: List[mir.Operand] = []
+  for argument in call.arguments {
+    mut arguments.push(read_operand(argument.value))
+  }
+  let parts = match pulled_from {
+    Some(frame) => BoundaryParts(before: [], after: frame.parts.copy())
+    None => boundary_parts(tree, walker, call, destination)
+  }
+  let before_measured = measure_parts(lookups, mut context, parts.before)
+  let after_measured = measure_parts(lookups, mut context, parts.after)
+  let needs_potential = !before_measured.charge.is_nothing() || !after_measured.charge.is_nothing()
+  let taken = match pulled_from {
+    Some(frame) => Snapshot(ghosts: frame.measured.copy(), statements: [])
+    None => if needs_potential {
+      snapshot(lookups, mut context, origin, parts.before)
+    } else {
+      Snapshot(ghosts: [], statements: [])
+    }
+  }
+  var destination_index: Option[UInt64] = None
+  if destination is Some(place) {
+    destination_index = Some(arguments.length())
+    mut arguments.push(place_operand(tree, walker, place, origin))
+  }
+  let offset = arguments.length()
+  var before_after: Option[Charge] = None
+  if needs_potential {
+    mut arguments.append_items(after_measured.arguments)
+    let shifted = after_measured.charge.map_coefficients(fn(coefficient) { coefficient.shift_parameters(offset) })
+    before_after = Some(shifted.plus(ghost_charge(taken.ghosts).negate()))
+  }
+  let charges = charge_region(lookups, mut context, walker, origin, arguments, fn(charging: mut Context, clause: RegionClause) {
+    match clause.resource {
+      Metric(_) =>
+        select_for_named(lookups, mut charging, tree, walker, clause, named, call, destination_index, before_after)
+      Calls(target) => select_calls(lookups, mut charging, tree, walker, clause, target, call, destination_index)
+    }
+  })
+  var reproviding: List[mir.Statement] = []
+  for capability_definition in list_capabilities(call.callee.used_capabilities) {
+    if find_provided(walker, capability_definition) is None {
+      mut reproviding.push(rechoose_provider(mut context, origin, capability_definition))
+    }
+  }
+  if reads_result(named) || needs_potential {
+    var after = own charges
+    mut after.append(own reproviding)
+    CallCharges(before: own taken.statements, after: own after)
+  } else {
+    var before = own taken.statements
+    mut before.append(own charges)
+    CallCharges(before: own before, after: own reproviding)
+  }
+}
+
+fn select_indirect(context: mut Context, tree: mir.Tree, walker: Walker, clause: RegionClause, operand: mir.Operand) -> Selection
+  uses Panic
+{
+  let Some(metric) = metric_of(clause) else {
+    return Selection.Charged(charge: Charge.nothing())
+  }
+  let Function(function_type) = mir.extract_operand_type(operand) else {
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.UnknownFunctionValue)
+  }
+  if stated_limit(function_type, metric) is Some(limit) {
+    return Selection.Charged(charge: Charge.exact(limit))
+  }
+  match function_value_charge(mut context, tree, walker, metric, operand) {
+    Some(charge) => Selection.Charged(charge: own charge)
+    None => Selection.Fails(check: catalog_ghost.GeneratedCheck.UnknownFunctionValue)
+  }
+}
+
+fn select_intrinsic(clause: RegionClause, operation: intrinsic.Operation, operands: List[mir.Operand]) -> Selection {
+  let classified = intrinsic.classify_cost(operation)
+  match metric_of(clause) {
+    Some(Time) => match classified.time {
+      ConstantTime => Selection.Charged(charge: Charge.nothing())
+      LinearIn(parameter_index) => match operands.get(parameter_index) {
+        Some(operand) => match mir.extract_operand_type(operand) {
+          Named(arguments, ..) if arguments.length() == 1 && arguments[0] is Type(value: element) =>
+            Selection.Charged(
+              charge: Charge.exact(read_storage_term(intrinsic.Buffer.StorageLength, element, Term.Parameter(index: parameter_index))),
+            )
+          _ => Selection.Fails(check: catalog_ghost.GeneratedCheck.UnboundedIntrinsic)
+        }
+        None => Selection.Fails(check: catalog_ghost.GeneratedCheck.UnboundedIntrinsic)
+      }
+      UnboundedTime => Selection.Fails(check: catalog_ghost.GeneratedCheck.UnboundedIntrinsic)
+    }
+    Some(Allocations | AllocatedBytes) => match classified.allocations {
+      NoAllocations => Selection.Charged(charge: Charge.nothing())
+      UnknownAllocations => Selection.Fails(check: catalog_ghost.GeneratedCheck.UnboundedIntrinsic)
+    }
+    None => Selection.Charged(charge: Charge.nothing())
+  }
+}
+
+fn select_atom(context: mut Context, atom: Atom) -> Selection
+  uses Panic
+{
+  Selection.Charged(charge: Charge.exact(Term.counter(mut context.find_atom(atom))))
+}
+
+fn is_indirect_variant(lookups: Lookups, value_type: types.Type, variant: Option[String]) -> Bool {
+  let Named(definition, ..) = value_type else {
+    return false
+  }
+  match interface.find_type_interface(lookups.call_context.interface_table, definition) {
+    Some(type_interface) => match type_interface.shape {
+      Sum(variants) => variants.any(fn(known) { Some(known.variant_name) == variant && known.is_indirect })
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn copy_target(self_type: types.Type) -> core.Target[mir.Operand] {
+  core.Target.TraitMethod(
+    trait_reference: types.TraitReference(
+      trait_definition: names.make_well_known_id(well_known.Item.Copyable),
+      trait_arguments: [],
+      associated: [],
+    ),
+    name: "copy",
+    self_type: self_type.copy(),
+    instantiation: no_instantiation(),
+    evidence: types.Evidence.Bound,
+  )
+}
+
+fn select_block_allocation(clause: RegionClause) -> Selection {
+  match metric_of(clause) {
+    Some(Allocations) => Selection.Charged(charge: Charge.exact(Term.one()))
+    Some(AllocatedBytes) =>
+      if is_exact_shape(clause.shape) {
+        Selection.Fails(check: catalog_ghost.GeneratedCheck.UnknownBlockSize)
+      } else {
+        Selection.Charged(charge: Charge.exact(Term.one()))
+      }
+    Some(Time) | None => Selection.Charged(charge: Charge.nothing())
+  }
+}
+
+fn select_literal_copy(clause: RegionClause, literal: language.Literal) -> Selection {
+  let is_empty = match literal {
+    Text(text) => text.is_empty()
+    Elements(elements) => elements.is_empty()
+  }
+  match metric_of(clause) {
+    Some(Time) => Selection.Charged(charge: Charge.exact(Term.one()))
+    None => Selection.Charged(charge: Charge.nothing())
+    Some(Allocations | AllocatedBytes) if is_empty => Selection.Charged(charge: Charge.nothing())
+    Some(AllocatedBytes) if is_exact_shape(clause.shape) && literal is Text(text) =>
+      Selection.Charged(charge: Charge.exact(Term.Integer(value: math.BigInteger.from(text.length()))))
+    Some(Allocations | AllocatedBytes) => select_block_allocation(clause)
+  }
+}
+
+fn select_storage_copy(lookups: Lookups, context: mut Context, walker: Walker, clause: RegionClause, element: types.Type) -> Selection
+  uses Panic, RunForever
+{
+  let Some(metric) = metric_of(clause) else {
+    return Selection.Charged(charge: Charge.nothing())
+  }
+  let per_element = if is_plain_type(lookups, context, element) {
+    Some(Charge.nothing())
+  } else {
+    term_time(mut context, lookups, metric, copy_target(element), types.no_substitution(), list_provided(walker))
+  }
+  let Some(element_copy) = per_element else {
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+  }
+  let storage = Term.Parameter(index: 0)
+  let length = read_storage_term(intrinsic.Buffer.StorageLength, element, storage)
+  match metric {
+    Time =>
+      Selection.Charged(charge: Charge.exact(Term.one()).plus(Charge.exact(Term.one()).plus(element_copy).scale(length)))
+    Allocations =>
+      if clause.shape is Exactly(_) {
+        Selection.Fails(check: catalog_ghost.GeneratedCheck.ExactChargesEqual)
+      } else {
+        Selection.Charged(charge: Charge.exact(Term.one()).plus(element_copy.scale(length)))
+      }
+    AllocatedBytes =>
+      if is_exact_shape(clause.shape) {
+        Selection.Fails(check: catalog_ghost.GeneratedCheck.UnknownBlockSize)
+      } else {
+        Selection.Charged(
+          charge: Charge.exact(read_storage_term(intrinsic.Buffer.StorageCapacity, element, storage)).plus(element_copy.scale(length)),
+        )
+      }
+  }
+}
+
+fn select_call_at(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  expanding: List[types.Type],
+  clause: RegionClause,
+  call: mir.Call,
+  destination_index: Option[UInt64],
+  before_after: Option[Charge],
+) -> Selection
+  uses Panic, RunForever
+{
+  match resolve_callee(lookups, call.callee.target) {
+    Named(named) => select_for_named(lookups, mut context, tree, walker, clause, named, call, destination_index, before_after)
+    ByFields(trait_reference, name, self_type) =>
+      select_by_fields(lookups, mut context, tree, walker, expanding, clause, call, trait_reference, name, self_type)
+    BoundMethod(self_type, trait_definition, name) => match metric_of(clause) {
+      Some(metric) =>
+        select_atom(mut context, Atom.BoundMethod(self_type: own self_type, trait_definition: trait_definition, name: own name, metric: metric))
+      None => Selection.Charged(charge: Charge.nothing())
+    }
+    ProviderMethod(capability_definition, name) => match find_provided_named(lookups, list_provided(walker), capability_definition, name) {
+      Some(provided_named) =>
+        select_for_named(lookups, mut context, tree, walker, clause, provided_named, call, destination_index, before_after)
+      None => match metric_of(clause) {
+        Some(metric) =>
+          select_atom(mut context, Atom.ProviderMethod(capability_definition: capability_definition, name: own name, metric: metric))
+        None => Selection.Charged(charge: Charge.nothing())
+      }
+    }
+    FunctionValue(operand) => select_indirect(mut context, tree, walker, clause, operand)
+    Intrinsic(operation) => {
+      var operands: List[mir.Operand] = []
+      for argument in call.arguments {
+        mut operands.push(argument.value.copy())
+      }
+      select_intrinsic(clause, operation, operands)
+    }
+  }
+}
+
+type ProjectedArgument(argument: mir.Argument, is_projected: Bool)
+
+fn project_argument(self_type: types.Type, projection: mir.Projection, field_type: types.Type, argument: mir.Argument) -> ProjectedArgument {
+  if types.erase_views(mir.extract_operand_type(argument.value)) == self_type {
+    match argument.value {
+      Use(place, origin, ..) | Borrow(place, origin, ..) | Take(place, origin, ..) => {
+        var projected_place = place.copy()
+        mut projected_place.projections.push(projection.copy())
+        return ProjectedArgument(
+          argument: argument.copy() with (
+            value: mir.Operand.Use(place: own projected_place, operand_type: field_type.copy(), origin: origin.copy()),
+          ),
+          is_projected: true,
+        )
+      }
+      Immediate(..) => {}
+    }
+  }
+  ProjectedArgument(argument: argument.copy(), is_projected: false)
+}
+
+fn select_field(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  expanding: List[types.Type],
+  clause: RegionClause,
+  call: mir.Call,
+  trait_reference: types.TraitReference,
+  name: String,
+  self_type: types.Type,
+  field: types.Field,
+  variant: Option[String],
+) -> Selection
+  uses Panic, RunForever
+{
+  let projection = match variant {
+    Some(variant_name) => mir.Projection.VariantField(variant: variant_name.copy(), field: field.field_name.copy())
+    None => mir.Projection.Field(name: field.field_name.copy())
+  }
+  var projected: List[ProjectedArgument] = []
+  var arguments: List[mir.Argument] = []
+  for argument in call.arguments {
+    let projected_argument = project_argument(self_type, projection, field.field_type, argument)
+    mut arguments.push(projected_argument.argument.copy())
+    mut projected.push(own projected_argument)
+  }
+  var nested = expanding.copy()
+  mut nested.push(self_type.copy())
+  let selection = if names.is_well_known(well_known.Item.Copyable, trait_reference.trait_definition) {
+    if arguments.length() == 1 {
+      select_copy(lookups, mut context, tree, walker, nested, clause, call.origin, arguments[0].value)
+    } else {
+      Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+    }
+  } else {
+    let field_call = call.copy() with (
+      callee: call.callee.copy() with (
+        target: core.Target.TraitMethod(
+          trait_reference: trait_reference.copy(),
+          name: name.copy(),
+          self_type: field.field_type.copy(),
+          instantiation: no_instantiation(),
+          evidence: types.Evidence.Bound,
+        ),
+      ),
+      arguments: own arguments,
+    )
+    select_call_at(lookups, mut context, tree, walker, nested, clause, field_call, None, None)
+  }
+  match selection {
+    Fails(check) => Selection.Fails(check: check)
+    Charged(charge) =>
+      Selection.Charged(
+        charge: charge.map_coefficients(fn(coefficient) {
+          coefficient.map_parameters(fn(index) {
+            match projected.get(index) {
+              Some(entry) if entry.is_projected => match variant {
+                Some(variant_name) =>
+                  Term.VariantField(
+                    value: Term.Parameter(index: index),
+                    variant: variant_name.copy(),
+                    field: field.field_name.copy(),
+                    field_type: field.field_type.copy(),
+                  )
+                None => Term.Field(value: Term.Parameter(index: index), field: field.field_name.copy(), field_type: field.field_type.copy())
+              }
+              _ => Term.Parameter(index: index)
+            }
+          })
+        }),
+      )
+  }
+}
+
+fn select_fields(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  expanding: List[types.Type],
+  clause: RegionClause,
+  call: mir.Call,
+  trait_reference: types.TraitReference,
+  name: String,
+  self_type: types.Type,
+  fields: List[types.Field],
+  variant: Option[String],
+  start: Selection,
+) -> Selection
+  uses Panic, RunForever
+{
+  var total = match start {
+    Charged(charge) => charge.copy()
+    Fails(check) => return Selection.Fails(check: check)
+  }
+  for field in fields {
+    match select_field(lookups, mut context, tree, walker, expanding, clause, call, trait_reference, name, self_type, field, variant) {
+      Charged(charge) => total = total.plus(charge)
+      Fails(check) => return Selection.Fails(check: check)
+    }
+  }
+  Selection.Charged(charge: own total)
+}
+
+fn select_by_fields(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  expanding: List[types.Type],
+  clause: RegionClause,
+  call: mir.Call,
+  trait_reference: types.TraitReference,
+  name: String,
+  self_type: types.Type,
+) -> Selection
+  uses Panic, RunForever
+{
+  if expanding.contains(self_type) {
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+  }
+  let step = if metric_of(clause) == Some(language.Metric.Time) { Charge.exact(Term.one()) } else { Charge.nothing() }
+  let is_copy = names.is_well_known(well_known.Item.Copyable, trait_reference.trait_definition)
+  let Named(definition, arguments) = self_type else {
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+  }
+  let Some(type_interface) = interface.find_type_interface(lookups.call_context.interface_table, definition) else {
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+  }
+  match type_interface.shape {
+    Record(_) => match types.instantiate_fields(type_interface, arguments) {
+      Some(fields) =>
+        select_fields(
+          lookups,
+          mut context,
+          tree,
+          walker,
+          expanding,
+          clause,
+          call,
+          trait_reference,
+          name,
+          self_type,
+          fields,
+          None,
+          Selection.Charged(charge: step.copy()),
+        )
+      None => Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+    }
+    Sum(_) => {
+      var self_index: Option[UInt64] = None
+      for index in 0..call.arguments.length() {
+        if self_index is None && types.erase_views(mir.extract_operand_type(call.arguments[index].value)) == self_type {
+          self_index = Some(index)
+        }
+      }
+      let Some(self_position) = self_index else {
+        return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+      }
+      let Some(variants) = types.instantiate_variants(type_interface, arguments) else {
+        return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+      }
+      var otherwise = step.copy()
+      for offset in 0..variants.length() {
+        let variant = variants[variants.length() - 1 - offset]
+        let start = if is_copy && variant.is_indirect {
+          match select_block_allocation(clause) {
+            Charged(block) => Selection.Charged(charge: step.plus(block))
+            Fails(check) => Selection.Fails(check: check)
+          }
+        } else {
+          Selection.Charged(charge: step.copy())
+        }
+        let fields = match variant.fields {
+          Some(written) => written.copy()
+          None => []
+        }
+        match select_fields(
+          lookups,
+          mut context,
+          tree,
+          walker,
+          expanding,
+          clause,
+          call,
+          trait_reference,
+          name,
+          self_type,
+          fields,
+          Some(variant.variant_name.copy()),
+          start,
+        ) {
+          Charged(charge) =>
+            otherwise = Charge.choose(
+              Term.IsVariant(value: Term.Parameter(index: self_position), variant: variant.variant_name.copy()),
+              charge,
+              otherwise,
+            )
+          Fails(check) => return Selection.Fails(check: check)
+        }
+      }
+      Selection.Charged(charge: own otherwise)
+    }
+    TodoType | BuiltinType(_) => Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+  }
+}
+
+fn select_copy(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  expanding: List[types.Type],
+  clause: RegionClause,
+  origin: core.Origin,
+  operand: mir.Operand,
+) -> Selection
+  uses Panic, RunForever
+{
+  match operand {
+    Use(place, ..) | Borrow(place, ..) if place.projections.is_empty() && place.root is Literal(value: literal, ..) =>
+      return select_literal_copy(clause, literal)
+    _ => {}
+  }
+  let copied_type = types.erase_views(mir.extract_operand_type(operand))
+  if is_plain_type(lookups, context, copied_type) {
+    return Selection.Charged(charge: Charge.nothing())
+  }
+  if copied_type is Named(definition, arguments)
+    && names.find_builtin_type(definition) == Some(language.BuiltinType.Storage)
+    && arguments.length() == 1
+    && arguments[0] is Type(value: element)
+  {
+    return select_storage_copy(lookups, mut context, walker, clause, element)
+  }
+  match clause.resource {
+    Calls(_) => Selection.Charged(charge: Charge.nothing())
+    Metric(_) =>
+      select_call_at(
+        lookups,
+        mut context,
+        tree,
+        walker,
+        expanding,
+        clause,
+        mir.Call(
+          callee: mir.Callee(target: copy_target(copied_type), used_capabilities: types.no_capabilities()),
+          arguments: [mir.Argument(mode: language.Mode.Read, value: operand.copy(), function_argument: None, is_lent_capture: false)],
+          node: node_of_origin(origin),
+          origin: origin.copy(),
+        ),
+        None,
+        None,
+      )
+  }
+}
+
+fn select_call(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  clause: RegionClause,
+  call: mir.Call,
+) -> Selection
+  uses Panic, RunForever
+{
+  match clause.resource {
+    Metric(_) => select_call_at(lookups, mut context, tree, walker, [], clause, call, None, None)
+    Calls(target) => select_calls(lookups, mut context, tree, walker, clause, target, call, None)
+  }
+}
+
+fn charge_call(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  call: mir.Call,
+  destination: Option[mir.Place],
+  pulled_from: Option[LoopFrame],
+) -> CallCharges
+  uses Panic, RunForever
+{
+  let named = match resolve_callee(lookups, call.callee.target) {
+    Named(named) => Some(own named)
+    ProviderMethod(capability_definition, name) => find_provided_named(lookups, list_provided(walker), capability_definition, name)
+    BoundMethod(..) | ByFields(..) | FunctionValue(_) | Intrinsic(_) => None
+  }
+  if named is Some(named_callee) {
+    return charge_named_call(lookups, mut context, tree, walker, call, named_callee, destination, pulled_from)
+  }
+  var arguments: List[mir.Operand] = []
+  for argument in call.arguments {
+    mut arguments.push(read_operand(argument.value))
+  }
+  let charges = charge_region(lookups, mut context, walker, call.origin, arguments, fn(charging: mut Context, clause: RegionClause) {
+    select_call(lookups, mut charging, tree, walker, clause, call)
+  })
+  var reproviding: List[mir.Statement] = []
+  if call.callee.target is CapabilityMethod(capability_definition, ..) {
+    mut reproviding.push(rechoose_provider(mut context, call.origin, capability_definition))
+  }
+  CallCharges(before: own charges, after: own reproviding)
+}
