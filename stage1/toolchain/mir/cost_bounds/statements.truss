@@ -1,13 +1,41 @@
 use mir.mir
 use support.language
 use type_checker.core
+use type_checker.types
+
+fn list_defined_locals(statement: mir.Statement) -> List[UInt64] {
+  match statement.kind {
+    Basic(Assign(target, ..)) | Choose(target, ..) | Provide(target, ..) if target.projections.is_empty() && target.root is Local(local) =>
+      [local]
+    Basic(Call(destination: Some(target), ..)) if target.projections.is_empty() && target.root is Local(local) => [local]
+    Basic(Lend(part, ..)) => [part]
+    Basic(Live(locals)) => locals.copy()
+    _ => []
+  }
+}
+
+fn list_block_definitions(block: mir.Block) -> List[UInt64] {
+  var defined: List[UInt64] = []
+  for statement in block.statements {
+    mut defined.append(list_defined_locals(statement))
+  }
+  defined
+}
+
+fn with_defined(walker: Walker, locals: List[UInt64]) -> Walker {
+  var defined = walker.defined.copy()
+  mut defined.append_items(locals)
+  walker.copy() with (defined: own defined)
+}
 
 fn instrument_block(lookups: Lookups, context: mut Context, tree: mir.Tree, walker: Walker, block: mir.Block) -> mir.Block
   uses Panic, RunForever
 {
+  var current = walker.copy()
   var statements: List[mir.Statement] = []
   for statement in block.statements {
-    mut statements.append(instrument_statement(lookups, mut context, tree, walker, statement))
+    mut statements.append(instrument_statement(lookups, mut context, tree, current, statement))
+    current = with_defined(current, list_defined_locals(statement))
   }
   mir.Block(statements: own statements, value: block.value.copy())
 }
@@ -69,11 +97,11 @@ fn instrument_statement(lookups: Lookups, context: mut Context, tree: mir.Tree, 
       None => [statement.copy()]
     }
     Basic(Call(destination, call)) => {
-      let charges = charge_call(lookups, mut context, tree, walker, call, destination, None)
+      let charges = charge_call(lookups, mut context, tree, walker, call, destination, CallSite.AfterCall)
       surround(own charges.before, statement, own charges.after)
     }
     Basic(Lend(part, call)) => {
-      let charges = charge_call(lookups, mut context, tree, walker, call, Some(make_local_place(part)), None)
+      let charges = charge_call(lookups, mut context, tree, walker, call, Some(make_local_place(part)), CallSite.AfterCall)
       surround(own charges.before, statement, own charges.after)
     }
     Choose(target, choice) =>
@@ -120,7 +148,7 @@ fn instrument_statement(lookups: Lookups, context: mut Context, tree: mir.Tree, 
     Jump(Break) => match innermost_region(walker).kind {
       LoopRegion(frame) => {
         var statements = remeasure(lookups, mut context, origin, frame)
-        mut statements.push(assign_ghost(origin, frame.broke, [], Term.one()))
+        mut statements.push(assign_ghost(origin, frame.broke, Term.one()))
         mut statements.push(statement.copy())
         statements
       }
@@ -154,7 +182,7 @@ fn leave_for_return(
     decreases current.regions.length()
   {
     mut statements.append(remeasure(lookups, mut context, origin, frame))
-    mut statements.append(charge_loop_exit(lookups, mut context, tree, current, origin, frame))
+    mut statements.append(charge_loop_exit(lookups, mut context, tree, current, origin, frame, inside_loop(frame)))
     current = enclosing_walker(current)
   }
   mut statements.append(return_goals(lookups, mut context, tree, current, origin, returned))
@@ -177,10 +205,10 @@ fn return_goals(
     let body = current_body(tree, walker)
     var parts: List[Part] = []
     for local in boundary.mutated {
-      mut parts.push(Part(value: Some(use_local(body, local, origin)), provider: None, part_type: read_local(body.locals, local).local_type.copy()))
+      mut parts.push(Part.Value(operand: use_local(body, local, origin)))
     }
     if returned is Some(operand) {
-      mut parts.push(Part(value: Some(read_operand(operand)), provider: None, part_type: mir.extract_operand_type(operand)))
+      mut parts.push(Part.Value(operand: read_operand(operand)))
     }
     mut parts.append(provider_parts(walker))
     mut statements.append(assign_measurement(lookups, mut context, origin, boundary.exit, parts))
@@ -196,7 +224,9 @@ fn return_goals(
     } else {
       Charge.nothing()
     }
-    mut statements.append(goals(lookups, mut context, tree, walker, clause, origin, adjustment, returned))
+    mut statements.append(
+      goals(lookups, mut context, tree, walker, clause, origin, adjustment, returned, BudgetPoint(readable: walker.defined.copy(), has_visited: false)),
+    )
   }
   statements
 }
@@ -216,7 +246,7 @@ fn instrument_while(
   uses Panic, RunForever
 {
   let origin = loop_info.origin
-  let entered = enter_loop(lookups, mut context, tree, walker, loop_info, [condition.copy(), body.copy()], false, None)
+  let entered = enter_loop(lookups, mut context, tree, walker, loop_info, [condition.copy(), body.copy()], None, [], false, None)
   let inner = entered.inner
   let frame = entered.frame
   let loop_twins = twin_clauses(mut context, innermost_region(inner).clauses)
@@ -228,7 +258,7 @@ fn instrument_while(
   var condition_statements = zero_accounts(context, origin, testing_clauses)
   mut condition_statements.append_items(tested.statements)
   let instrumented_condition = mir.Block(statements: own condition_statements, value: tested.value.copy())
-  let walked = instrument_block(lookups, mut context, tree, inner, body)
+  let walked = instrument_block(lookups, mut context, tree, with_defined(inner, list_block_definitions(condition)), body)
   var body_statements = transfer(mut context, origin, Term.one(), loop_twins, innermost_region(inner).clauses)
   mut body_statements.append(start_iteration(lookups, mut context, inner, origin, frame))
   mut body_statements.append_items(walked.statements)
@@ -272,16 +302,9 @@ fn count_iterations(
 {
   match iteration {
     Range(start, stop, is_inclusive) => {
-      let size = Term.subtract(Term.Parameter(index: 1), Term.Parameter(index: 0))
+      let size = Term.subtract(read_value(stop), read_value(start))
       Counting(
-        statements: [
-          assign_ghost(
-            origin,
-            count,
-            [read_operand(start), read_operand(stop)],
-            Term.at_least_zero(if is_inclusive { Term.add(size, Term.one()) } else { size }),
-          ),
-        ],
+        statements: [assign_ghost(origin, count, Term.at_least_zero(if is_inclusive { Term.add(size, Term.one()) } else { size }))],
         elements: elements.copy(),
         is_counted: true,
       )
@@ -291,7 +314,7 @@ fn count_iterations(
         let counted = instrument_block(lookups, mut context, tree, walker, loop_elements.count)
         var count_statements = counted.statements.copy()
         if counted.value is Some(value) {
-          mut count_statements.push(assign_ghost(origin, count, [read_operand(value)], Term.Parameter(index: 0)))
+          mut count_statements.push(assign_ghost(origin, count, read_value(value)))
         }
         Counting(
           statements: [],
@@ -301,6 +324,15 @@ fn count_iterations(
       }
       None => Counting(statements: [], elements: None, is_counted: false)
     }
+  }
+}
+
+fn find_root_type(tree: mir.Tree, walker: Walker, place: mir.Place) -> types.Type
+  uses Panic
+{
+  match place.root {
+    Local(local) => read_local(current_body(tree, walker).locals, local).local_type.copy()
+    Constant(..) | Literal(..) => types.Type.Integer
   }
 }
 
@@ -315,7 +347,7 @@ fn make_next_call(tree: mir.Tree, walker: Walker, iteration: mir.Iteration) -> O
           arguments: [
             mir.Argument(
               mode: language.Mode.Mut,
-              value: mir.Operand.Use(place: cursor.copy(), operand_type: find_place_type(tree, walker, cursor), origin: next_origin.copy()),
+              value: mir.Operand.Use(place: cursor.copy(), operand_type: find_root_type(tree, walker, cursor), origin: next_origin.copy()),
               function_argument: None,
               is_lent_capture: false,
             ),
@@ -340,7 +372,7 @@ fn charge_next(
 {
   match next_call {
     Some(call) => {
-      let charges = charge_call(lookups, mut context, tree, walker, call, None, Some(frame.copy()))
+      let charges = charge_call(lookups, mut context, tree, walker, call, None, CallSite.AfterPull(frame: frame.copy()))
       var statements = own charges.before
       mut statements.append(own charges.after)
       statements
@@ -367,6 +399,10 @@ fn instrument_for(
   let origin = loop_info.origin
   let count = mut context.ghosts.declare_counter(origin)
   let counting = count_iterations(lookups, mut context, tree, walker, origin, count, iteration, elements)
+  let cursor = match iteration {
+    Pull(cursor: place, ..) if place.projections.is_empty() && place.root is Local(local) => Some(local)
+    _ => None
+  }
   let entered = enter_loop(
     lookups,
     mut context,
@@ -374,6 +410,8 @@ fn instrument_for(
     walker,
     loop_info,
     [bindings.copy(), body.copy()],
+    cursor,
+    list_block_definitions(bindings),
     counting.is_counted,
     if counting.is_counted { Some(count) } else { None },
   )
@@ -382,12 +420,16 @@ fn instrument_for(
   let next_call = make_next_call(tree, walker, iteration)
   let next_twins = twin_clauses(mut context, innermost_region(walker).clauses)
   let final_next = charge_next(lookups, mut context, tree, with_innermost_clauses(walker, next_twins), next_call, frame)
-  let walked_bindings = instrument_block(lookups, mut context, tree, inner, bindings)
-  let walked_body = instrument_block(lookups, mut context, tree, inner, body)
-  var binding_statements = start_iteration(lookups, mut context, inner, origin, frame)
-  mut binding_statements.append(charge_next(lookups, mut context, tree, inner, next_call, frame))
-  mut binding_statements.append_items(walked_bindings.statements)
-  var body_statements = walked_body.statements.copy()
+  let walked_body = instrument_block(lookups, mut context, tree, with_defined(inner, list_block_definitions(bindings)), body)
+  let bound_items = list_pure_charges(lookups, bindings, false)
+  var body_statements = start_iteration(lookups, mut context, inner, origin, frame)
+  mut body_statements.append(charge_next(lookups, mut context, tree, inner, next_call, frame))
+  mut body_statements.append(
+    charge_region(lookups, mut context, inner, origin, fn(charging: mut Context, clause: RegionClause) {
+      select_pure_items(lookups, mut charging, tree, inner, clause, bound_items, Charge.nothing())
+    }),
+  )
+  mut body_statements.append_items(walked_body.statements)
   mut body_statements.append(remeasure(lookups, mut context, origin, frame))
   let finished = finish_loop(lookups, mut context, tree, inner, loop_info, frame, entered.missing, counting.statements)
   var statements = finished.before.copy()
@@ -398,11 +440,7 @@ fn instrument_for(
         iteration: iteration.copy(),
         part: part,
         elements: counting.elements.copy(),
-        bindings: insert_exit_goals(
-          finished.exit_goals,
-          false,
-          mir.Block(statements: own binding_statements, value: walked_bindings.value.copy()),
-        ),
+        bindings: bindings.copy(),
         body: insert_exit_goals(finished.exit_goals, false, mir.Block(statements: own body_statements, value: walked_body.value.copy())),
       ),
       origin: statement.origin.copy(),

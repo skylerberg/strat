@@ -123,16 +123,27 @@ fn provider_parts(walker: Walker) -> List[Part] {
   var parts: List[Part] = []
   for capability_definition in walker.capabilities {
     if find_provided(walker, capability_definition) is None {
-      mut parts.push(Part(value: None, provider: Some(capability_definition), part_type: types.Type.Integer))
+      mut parts.push(Part.Provider(capability_definition: capability_definition))
     }
   }
   parts
 }
 
-fn changed_parts(lookups: Lookups, context: mut Context, tree: mir.Tree, walker: Walker, blocks: List[mir.Block], origin: core.Origin) -> List[Part]
+fn changed_parts(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  blocks: List[mir.Block],
+  cursor: Option[UInt64],
+  origin: core.Origin,
+) -> List[Part]
   uses Panic, RunForever
 {
   var roots: List[UInt64] = []
+  if cursor is Some(local) {
+    mut roots.push(local)
+  }
   for changed in mir.list_changed_places(blocks, fn(_, _) { None }) {
     if changed.place.root is Local(local) && !roots.contains(local) {
       mut roots.push(local)
@@ -142,9 +153,8 @@ fn changed_parts(lookups: Lookups, context: mut Context, tree: mir.Tree, walker:
   let body = current_body(tree, walker)
   var parts: List[Part] = []
   for local in roots {
-    let local_type = read_local(body.locals, local).local_type
-    if holds_potential(lookups, mut context, local_type) {
-      mut parts.push(Part(value: Some(use_local(body, local, origin)), provider: None, part_type: local_type.copy()))
+    if walker.defined.contains(local) && holds_potential(lookups, mut context, read_local(body.locals, local).local_type) {
+      mut parts.push(Part.Value(operand: use_local(body, local, origin)))
     }
   }
   mut parts.append(provider_parts(walker))
@@ -154,9 +164,9 @@ fn changed_parts(lookups: Lookups, context: mut Context, tree: mir.Tree, walker:
 fn declare_measurement(lookups: Lookups, context: mut Context, origin: core.Origin, parts: List[Part]) -> List[GhostEntry]
   uses Panic, RunForever
 {
-  let measured = measure_parts(lookups, mut context, parts)
+  let measured = measure_parts(lookups, mut context, parts, before_call: false)
   var entries: List[GhostEntry] = []
-  for entry in measured.charge.entries {
+  for entry in measured.entries {
     mut entries.push(GhostEntry(monomial: entry.monomial.copy(), ghost: mut context.ghosts.declare_counter(origin)))
   }
   entries
@@ -165,10 +175,10 @@ fn declare_measurement(lookups: Lookups, context: mut Context, origin: core.Orig
 fn assign_measurement(lookups: Lookups, context: mut Context, origin: core.Origin, entries: List[GhostEntry], parts: List[Part]) -> List[mir.Statement]
   uses Panic, RunForever
 {
-  let measured = measure_parts(lookups, mut context, parts)
+  let measured = measure_parts(lookups, mut context, parts, before_call: false)
   var statements: List[mir.Statement] = []
   for entry in entries {
-    mut statements.push(assign_ghost(origin, entry.ghost, measured.arguments, measured.charge.find_coefficient(entry.monomial)))
+    mut statements.push(assign_ghost(origin, entry.ghost, measured.find_coefficient(entry.monomial)))
   }
   statements
 }
@@ -222,7 +232,31 @@ fn loop_charge(
   Selection.Charged(charge: shaped.plus(refund))
 }
 
-fn charge_loop_exit(lookups: Lookups, context: mut Context, tree: mir.Tree, inner: Walker, origin: core.Origin, frame: LoopFrame) -> List[mir.Statement]
+fn at_head(frame: LoopFrame) -> BudgetPoint {
+  var readable = frame.defined_at_entry.copy()
+  mut readable.append_items(frame.bound)
+  BudgetPoint(readable: own readable, has_visited: true)
+}
+
+fn inside_loop(frame: LoopFrame) -> BudgetPoint {
+  var readable = frame.defined_at_entry.copy()
+  mut readable.append_items(frame.bound)
+  BudgetPoint(readable: own readable, has_visited: false)
+}
+
+fn after_loop(frame: LoopFrame) -> BudgetPoint {
+  BudgetPoint(readable: frame.defined_at_entry.copy(), has_visited: false)
+}
+
+fn charge_loop_exit(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  inner: Walker,
+  origin: core.Origin,
+  frame: LoopFrame,
+  point: BudgetPoint,
+) -> List[mir.Statement]
   uses Panic, RunForever
 {
   let outer = enclosing_walker(inner)
@@ -240,16 +274,16 @@ fn charge_loop_exit(lookups: Lookups, context: mut Context, tree: mir.Tree, inne
     match selected {
       None =>
         mut statements.append(
-          apply_selection(lookups, mut context, clause, origin, [], Selection.Fails(check: catalog_ghost.GeneratedCheck.LoopNeedsCostClause)),
+          apply_selection(lookups, mut context, clause, origin, Selection.Fails(check: catalog_ghost.GeneratedCheck.LoopNeedsCostClause)),
         )
-      Some(loop_clause) => match budget_site(tree, inner, loop_clause, None) {
+      Some(loop_clause) => match budget_site(tree, inner, loop_clause, None, point) {
         None =>
           mut statements.append(
-            apply_selection(lookups, mut context, clause, origin, [], Selection.Fails(check: catalog_ghost.GeneratedCheck.CalleeCostUndefined)),
+            apply_selection(lookups, mut context, clause, origin, Selection.Fails(check: catalog_ghost.GeneratedCheck.CalleeCostUndefined)),
           )
         Some(site) => {
           let selection = loop_charge(lookups, mut context, tree, inner, loop_clause, frame, site)
-          mut statements.append(apply_selection(lookups, mut context, clause, origin, site.arguments, selection))
+          mut statements.append(apply_selection(lookups, mut context, clause, origin, selection))
         }
       }
     }
@@ -263,13 +297,21 @@ fn remeasure(lookups: Lookups, context: mut Context, origin: core.Origin, frame:
   assign_measurement(lookups, mut context, origin, frame.measured, frame.parts)
 }
 
-fn loop_goal_statements(lookups: Lookups, context: mut Context, tree: mir.Tree, inner: Walker, origin: core.Origin, frame: LoopFrame) -> List[mir.Statement]
+fn loop_goal_statements(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  inner: Walker,
+  origin: core.Origin,
+  frame: LoopFrame,
+  point: BudgetPoint,
+) -> List[mir.Statement]
   uses Panic, RunForever
 {
   let adjustment = loop_adjustment(frame)
   var statements: List[mir.Statement] = []
   for clause in innermost_region(inner).clauses {
-    mut statements.append(goals(lookups, mut context, tree, inner, clause, origin, adjustment, None))
+    mut statements.append(goals(lookups, mut context, tree, inner, clause, origin, adjustment, None, point))
   }
   statements
 }
@@ -291,7 +333,7 @@ fn transfer(context: mut Context, origin: core.Origin, factor: Term, twins: List
       let target = targets[index]
       for account in context.list_accounts(twins[index].id) {
         let ghost = mut context.account(target.id, account.monomial, target.origin)
-        mut statements.push(add_to_ghost(origin, ghost, [], Term.multiply(factor, Term.counter(account.ghost))))
+        mut statements.push(add_to_ghost(origin, ghost, Term.multiply(factor, Term.counter(account.ghost))))
       }
     }
   }
@@ -304,7 +346,7 @@ fn zero_accounts(context: Context, origin: core.Origin, clauses: List[RegionClau
   var statements: List[mir.Statement] = []
   for clause in clauses {
     for account in context.list_accounts(clause.id) {
-      mut statements.push(assign_ghost(origin, account.ghost, [], Term.zero()))
+      mut statements.push(assign_ghost(origin, account.ghost, Term.zero()))
     }
   }
   statements
@@ -313,7 +355,7 @@ fn zero_accounts(context: Context, origin: core.Origin, clauses: List[RegionClau
 fn measured_invariants(lookups: Lookups, context: mut Context, origin: core.Origin, frame: LoopFrame) -> List[mir.LoopClause]
   uses Panic, RunForever
 {
-  let measured = measure_parts(lookups, mut context, frame.parts)
+  let measured = measure_parts(lookups, mut context, frame.parts, before_call: false)
   var invariants: List[mir.LoopClause] = []
   for entry in frame.measured {
     mut invariants.push(
@@ -321,12 +363,7 @@ fn measured_invariants(lookups: Lookups, context: mut Context, origin: core.Orig
         origin,
         catalog_ghost.GeneratedCheck.LoopClauseHolds,
         [],
-        measured.arguments,
-        Term.Compare(
-          comparison: language.Comparison.Equal,
-          left: Term.counter(entry.ghost),
-          right: measured.charge.find_coefficient(entry.monomial),
-        ),
+        Term.Compare(comparison: language.Comparison.Equal, left: Term.counter(entry.ghost), right: measured.find_coefficient(entry.monomial)),
       ),
     )
   }
@@ -350,6 +387,8 @@ fn enter_loop(
   walker: Walker,
   loop_info: mir.Loop,
   blocks: List[mir.Block],
+  cursor: Option[UInt64],
+  bound: List[UInt64],
   is_counted: Bool,
   count: Option[UInt64],
 ) -> EnteredLoop
@@ -359,7 +398,7 @@ fn enter_loop(
   let iterations = mut context.ghosts.declare_counter(origin)
   let broke = mut context.ghosts.declare_counter(origin)
   let listed = list_loop_clauses(mut context, walker, loop_info, is_counted, iterations)
-  let parts = changed_parts(lookups, mut context, tree, walker, blocks, origin)
+  let parts = changed_parts(lookups, mut context, tree, walker, blocks, cursor, origin)
   let frame = LoopFrame(
     parts: parts.copy(),
     entry_potential: declare_measurement(lookups, mut context, origin, parts),
@@ -368,6 +407,8 @@ fn enter_loop(
     broke: broke,
     count: count,
     is_in_cycle: contains_cycle_call(context, blocks),
+    defined_at_entry: walker.defined.copy(),
+    bound: bound.copy(),
   )
   EnteredLoop(
     inner: with_region(walker, Region(clauses: listed.clauses.copy(), kind: RegionKind.LoopRegion(frame: frame.copy()))),
@@ -380,7 +421,7 @@ fn start_iteration(lookups: Lookups, context: mut Context, inner: Walker, origin
   uses Panic
 {
   var statements = charge_steps(lookups, mut context, inner, origin)
-  mut statements.push(add_to_ghost(origin, frame.iterations, [], Term.one()))
+  mut statements.push(add_to_ghost(origin, frame.iterations, Term.one()))
   statements
 }
 
@@ -496,17 +537,18 @@ fn finish_loop(
   uses Panic, RunForever
 {
   let origin = loop_info.origin
-  let exit_goals = loop_goal_statements(lookups, mut context, tree, inner, origin, frame)
+  let head_goals = loop_goal_statements(lookups, mut context, tree, inner, origin, frame, at_head(frame))
+  let exit_goals = loop_goal_statements(lookups, mut context, tree, inner, origin, frame, inside_loop(frame))
   var clauses = loop_info.clauses.copy()
   mut clauses.append(measured_invariants(lookups, mut context, origin, frame))
-  mut clauses.append(goal_invariants(exit_goals))
+  mut clauses.append(goal_invariants(head_goals))
   var before: List[mir.Statement] = []
   for clause in missing {
     mut before.push(fail_clause(origin, clause, catalog_ghost.GeneratedCheck.LoopNeedsCostClause))
   }
   mut before.append(zero_accounts(context, origin, innermost_region(inner).clauses))
-  mut before.push(assign_ghost(origin, frame.iterations, [], Term.zero()))
-  mut before.push(assign_ghost(origin, frame.broke, [], Term.zero()))
+  mut before.push(assign_ghost(origin, frame.iterations, Term.zero()))
+  mut before.push(assign_ghost(origin, frame.broke, Term.zero()))
   mut before.append_items(before_loop)
   mut before.append(assign_measurement(lookups, mut context, origin, frame.entry_potential, frame.parts))
   mut before.append(assign_measurement(lookups, mut context, origin, frame.measured, frame.parts))
@@ -514,6 +556,6 @@ fn finish_loop(
     before: own before,
     loop_info: loop_info.copy() with (clauses: own clauses),
     exit_goals: own exit_goals,
-    after: charge_loop_exit(lookups, mut context, tree, inner, origin, frame),
+    after: charge_loop_exit(lookups, mut context, tree, inner, origin, frame, after_loop(frame)),
   )
 }

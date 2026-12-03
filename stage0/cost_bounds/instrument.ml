@@ -169,12 +169,13 @@ let ghost_charge ghosts =
     Model.nothing ghosts
 
 let is_same_prior (left : Term.t) (right : Term.t) =
-  left == right
-  ||
   match (left, right) with
   | Read left, Read right -> Term.is_same_read left right
   | Ghost left, Ghost right -> left.ghost = right.ghost
-  | _ -> false
+  | (Read _ | Ghost _), _ -> false
+  | _ ->
+      Compiler_bug.raise_bug ~stage:"cost_bounds"
+        "a value from before a call is neither an operand nor a ghost"
 
 let is_unchanged_by_calls : Term.t -> bool = function
   | Read (Immediate _ | Use { place = { root = Constant _ | Literal _; _ }; _ }) -> true
