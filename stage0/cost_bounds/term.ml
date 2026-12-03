@@ -133,6 +133,11 @@ let rec list_priors term =
   | Prior earlier -> [ earlier ]
   | _ -> List.concat_map list_priors (list_children term)
 
+let rec list_ghosts term =
+  match term with
+  | Ghost { ghost; _ } -> [ ghost ]
+  | _ -> List.concat_map list_ghosts (list_children term)
+
 let rec reads is_wanted term =
   match term with
   | Read operand -> is_wanted operand

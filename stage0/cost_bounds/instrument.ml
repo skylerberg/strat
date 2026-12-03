@@ -1,8 +1,8 @@
 type budget =
   | Written_budget of Mir.formula
   | Fixed of Term.t
-  | Loop_potential of { formula : Mir.formula; entry : int; exit : int option }
-  | Remaining of { count : int; iterations : int }
+  | Loop_potential of { formula : Mir.formula; entry : int; exit : int option; scale : int option }
+  | Remaining of { count : int; iterations : int; scale : int }
 
 type shape = Order of budget | At_most of budget | Exactly of budget
 type goal_kind = Written_clause | Default_loop_clause | Default_lambda_clause
@@ -18,6 +18,7 @@ type clause = {
   substitution : Types.substitution;
   goal_kind : goal_kind;
   mutable accounts : (Model.monomial * int) list;
+  mutable atoms : int list;
 }
 
 type part = Value of Mir.operand | Provider of Path.t
@@ -101,11 +102,25 @@ let names_a_constant_chosen_later (context : Context.t) charge =
         (Model.list_owners monomial))
     (Model.list_terms charge)
 
+let list_charged_atoms (context : Context.t) charge =
+  let atoms =
+    List.filter_map
+      (fun ((atom : Model.atom), ghost) ->
+        match atom with Provider_potential _ -> None | _ -> Some ghost)
+      context.atoms
+  in
+  List.filter
+    (fun ghost -> List.mem ghost atoms)
+    (List.concat_map (fun (_, term) -> Term.list_ghosts term) (Model.list_terms charge))
+
+let add_atoms clause atoms = clause.atoms <- List.sort_uniq Int.compare (atoms @ clause.atoms)
+
 let apply walker clause ~origin selection =
   match selection with
   | Charged charge when names_a_constant_chosen_later walker.context charge ->
       [ fail ~origin clause Cycle_of_constants ]
   | Charged charge ->
+      add_atoms clause (list_charged_atoms walker.context charge);
       List.map
         (fun (monomial, coefficient) ->
           Ghosts.add_to ~origin (account walker.context clause monomial) coefficient)
@@ -1252,16 +1267,25 @@ let potential_where walker clause (formula : Mir.formula) ~read ~visited =
   Option.bind (read_formula_arguments walker formula ~read) (fun base ->
       evaluate_clause walker clause formula ~base ~result:None ~visited)
 
+let scaled clause term =
+  match budget_of clause with
+  | Loop_potential { scale = Some scale; _ } | Remaining { scale; _ } ->
+      Term.multiply term (Term.counter scale)
+  | Loop_potential { scale = None; _ } | Fixed _ | Written_budget _ -> term
+
+let scaled_potential walker clause formula ~read ~visited =
+  Option.map (scaled clause) (potential_where walker clause formula ~read ~visited)
+
 let head_potential walker clause (frame : loop_frame) (formula : Mir.formula) =
-  potential_where walker clause formula ~visited:Visited_at_head
+  scaled_potential walker clause formula ~visited:Visited_at_head
     ~read:(read_defined walker ~origin:formula.origin (frame.defined_at_entry @ frame.bound))
 
 let defined_potential walker clause (frame : loop_frame) (formula : Mir.formula) =
-  potential_where walker clause formula ~visited:No_visited
+  scaled_potential walker clause formula ~visited:No_visited
     ~read:(read_defined walker ~origin:formula.origin frame.defined_at_entry)
 
 let entry_potential walker clause (frame : loop_frame) (formula : Mir.formula) =
-  potential_where walker clause formula ~visited:Empty_visited ~read:(fun local ->
+  scaled_potential walker clause formula ~visited:Empty_visited ~read:(fun local ->
       match read_defined walker ~origin:formula.origin frame.defined_at_entry local with
       | Some value -> Some value
       | None -> (
@@ -1272,7 +1296,7 @@ let entry_potential walker clause (frame : loop_frame) (formula : Mir.formula) =
 let entry_value clause =
   match budget_of clause with
   | Loop_potential { entry; _ } -> Term.counter entry
-  | Remaining { count; _ } -> Term.counter count
+  | Remaining { count; _ } -> scaled clause (Term.counter count)
   | Fixed term -> term
   | Written_budget _ ->
       Compiler_bug.raise_bug ~stage:"cost_bounds" "a definition's clause read as a loop's"
@@ -1290,7 +1314,7 @@ let unspent clause ~potential =
 
 let available_at_head walker clause (frame : loop_frame) =
   match budget_of clause with
-  | Remaining { iterations; _ } -> Some (Term.counter iterations)
+  | Remaining { iterations; _ } -> Some (scaled clause (Term.counter iterations))
   | Loop_potential { formula; _ } ->
       Option.map
         (fun potential -> unspent clause ~potential)
@@ -1301,7 +1325,7 @@ let available_at_head walker clause (frame : loop_frame) =
 
 let available_at_exit clause =
   match budget_of clause with
-  | Remaining { iterations; _ } -> Term.counter iterations
+  | Remaining { iterations; _ } -> scaled clause (Term.counter iterations)
   | Loop_potential _ | Fixed _ | Written_budget _ -> unspent clause ~potential:(exit_value clause)
 
 let goal_statements clause ~origin ~adjustment ~available =
@@ -1378,25 +1402,17 @@ let make_clause walker ~resource ~shape ~holds_when ~owner ~origin ~goal_kind ~i
     substitution = Types.no_substitution;
     goal_kind;
     accounts = [];
+    atoms = [];
   }
 
-let written_loop_clause walker (loop : Mir.loop) (cost : Mir.cost) =
+let potential_clause walker (loop : Mir.loop) ~resource ~shape_of ~holds_when ~origin ~goal_kind
+    ~(formula : Mir.formula) ~scale =
   let ghosts = walker.context.ghosts in
-  let entry = Ghosts.declare_counter ghosts ~origin:cost.origin in
-  let formula =
-    match cost.bound with Order_of formula | At_most formula | Exactly formula -> formula
-  in
-  let with_potential exit =
-    let budget = Loop_potential { formula; entry; exit } in
-    match cost.bound with
-    | Order_of _ -> Order budget
-    | At_most _ -> At_most budget
-    | Exactly _ -> Exactly budget
-  in
+  let entry = Ghosts.declare_counter ghosts ~origin in
+  let with_exit exit = shape_of (Loop_potential { formula; entry; exit; scale }) in
   let clause =
-    make_clause walker ~resource:cost.resource ~shape:(with_potential None)
-      ~holds_when:cost.holds_when ~owner:(loop_owner walker loop) ~origin:cost.origin
-      ~goal_kind:Written_clause ~is_amortized:true
+    make_clause walker ~resource ~shape:(with_exit None) ~holds_when ~owner:(loop_owner walker loop)
+      ~origin ~goal_kind ~is_amortized:true
   in
   let is_refundable =
     Option.is_some
@@ -1404,11 +1420,54 @@ let written_loop_clause walker (loop : Mir.loop) (cost : Mir.cost) =
          ~read:(read_defined walker ~origin:formula.origin walker.defined))
   in
   if is_refundable then
-    {
-      clause with
-      shape = with_potential (Some (Ghosts.declare_counter ghosts ~origin:cost.origin));
-    }
+    { clause with shape = with_exit (Some (Ghosts.declare_counter ghosts ~origin)) }
   else clause
+
+let written_loop_clause walker (loop : Mir.loop) (cost : Mir.cost) =
+  let formula, shape_of =
+    match cost.bound with
+    | Order_of formula -> (formula, fun budget -> Order budget)
+    | At_most formula -> (formula, fun budget -> At_most budget)
+    | Exactly formula -> (formula, fun budget -> Exactly budget)
+  in
+  potential_clause walker loop ~resource:cost.resource ~shape_of ~holds_when:cost.holds_when
+    ~origin:cost.origin ~goal_kind:Written_clause ~formula ~scale:None
+
+let find_measure (loop : Mir.loop) =
+  match
+    List.find_map (function Mir.Decreases measures -> Some measures | _ -> None) loop.clauses
+  with
+  | Some [ (measure : Mir.formula) ]
+    when (measure.type_ = Types.Integer || Types.is_integer_type measure.type_)
+         && measure.holds_when = [] ->
+      Some measure
+  | Some _ | None -> None
+
+let is_order_shape = function Order _ -> true | At_most _ | Exactly _ -> false
+
+let default_loop_clause walker (loop : Mir.loop) (enclosing : clause) ~count ~iterations =
+  let ghosts = walker.context.ghosts in
+  let make shape =
+    Some
+      (make_clause walker ~resource:enclosing.resource ~shape ~holds_when:enclosing.holds_when
+         ~owner:(loop_owner walker loop) ~origin:loop.origin ~goal_kind:Default_loop_clause
+         ~is_amortized:true)
+  in
+  match (count, enclosing.shape, find_measure loop) with
+  | Some count, Order _, _ ->
+      make
+        (Order
+           (Remaining
+              { count; iterations; scale = Ghosts.declare_counter ghosts ~origin:loop.origin }))
+  | Some _, (At_most _ | Exactly _), _ -> make (Exactly (Fixed Term.zero))
+  | None, Order _, Some formula ->
+      Some
+        (potential_clause walker loop ~resource:enclosing.resource
+           ~shape_of:(fun budget -> Order budget)
+           ~holds_when:enclosing.holds_when ~origin:loop.origin ~goal_kind:Default_loop_clause
+           ~formula
+           ~scale:(Some (Ghosts.declare_counter ghosts ~origin:loop.origin)))
+  | None, (Order _ | At_most _ | Exactly _), _ -> None
 
 let list_loop_clauses walker (loop : Mir.loop) ~count ~iterations =
   let written =
@@ -1418,34 +1477,21 @@ let list_loop_clauses walker (loop : Mir.loop) ~count ~iterations =
         | Invariant _ | Decreases _ -> None)
       loop.clauses
   in
-  let is_stated resource =
-    List.exists (fun (clause : clause) -> clause.resource = resource) written
-  in
   List.fold_left
     (fun (clauses, missing) (enclosing : clause) ->
-      match count with
-      | _ when is_stated enclosing.resource -> (clauses, missing)
-      | None -> (clauses, missing @ [ enclosing ])
-      | Some count ->
-          let shape =
-            match enclosing.shape with
-            | Order _ -> Order (Remaining { count; iterations })
-            | At_most _ | Exactly _ -> Exactly (Fixed Term.zero)
-          in
-          if
-            List.exists
-              (fun (clause : clause) ->
-                clause.resource = enclosing.resource && clause.shape = shape)
-              clauses
-          then (clauses, missing)
-          else
-            ( clauses
-              @ [
-                  make_clause walker ~resource:enclosing.resource ~shape
-                    ~holds_when:enclosing.holds_when ~owner:(loop_owner walker loop)
-                    ~origin:loop.origin ~goal_kind:Default_loop_clause ~is_amortized:true;
-                ],
-              missing ))
+      let is_stated =
+        List.exists
+          (fun (clause : clause) ->
+            clause.resource = enclosing.resource
+            && (clause.goal_kind = Written_clause
+               || is_order_shape clause.shape = is_order_shape enclosing.shape))
+          clauses
+      in
+      if is_stated then (clauses, missing)
+      else
+        match default_loop_clause walker loop enclosing ~count ~iterations with
+        | Some clause -> (clauses @ [ clause ], missing)
+        | None -> (clauses, missing @ [ enclosing ]))
     (written, []) walker.region.clauses
 
 let provider_parts walker =
@@ -1499,7 +1545,7 @@ let contains_cycle_call walker (blocks : Mir.block list) =
 
 let paid_at_exit clause =
   match budget_of clause with
-  | Remaining { count; _ } -> Term.counter count
+  | Remaining _ -> entry_value clause
   | Loop_potential _ | Fixed _ | Written_budget _ -> unspent clause ~potential:(exit_value clause)
 
 let loop_charge clause (frame : loop_frame) =
@@ -1579,12 +1625,13 @@ let rec function_walker walker =
   | Loop_region _, Some enclosing -> function_walker { walker with region = enclosing }
   | _ -> walker
 
-let twin clause = { clause with accounts = [] }
+let twin clause = { clause with accounts = []; atoms = [] }
 
 let transfer walker ~origin ~factor twins targets =
   List.concat
     (List.map2
        (fun twin_clause target ->
+         add_atoms target twin_clause.atoms;
          List.map
            (fun (monomial, ghost) ->
              Ghosts.add_to ~origin
@@ -1622,19 +1669,33 @@ let goal_invariants walker ~origin (frame : loop_frame) =
       | _ -> None)
     (head_goals walker ~origin frame)
 
-let assign_entry_values walker ~origin (frame : loop_frame) =
-  List.concat_map
+let assign_scales ~origin clauses =
+  List.filter_map
     (fun clause ->
       match budget_of clause with
-      | Loop_potential { formula; entry; exit } -> (
-          match entry_potential walker clause frame formula with
-          | Some potential ->
-              Ghosts.assign ~origin entry potential
-              :: Option.to_list
-                   (Option.map (fun ghost -> Ghosts.assign ~origin ghost (Term.counter entry)) exit)
-          | None -> [ fail ~origin clause Callee_cost_undefined ])
-      | Remaining _ | Fixed _ | Written_budget _ -> [])
-    walker.region.clauses
+      | Loop_potential { scale = Some scale; _ } | Remaining { scale; _ } ->
+          Some
+            (Ghosts.assign ~origin scale
+               (Term.add Term.one (Term.sum (List.map Term.counter clause.atoms))))
+      | Loop_potential { scale = None; _ } | Fixed _ | Written_budget _ -> None)
+    clauses
+
+let assign_entry_values walker ~origin (frame : loop_frame) =
+  assign_scales ~origin walker.region.clauses
+  @ List.concat_map
+      (fun clause ->
+        match budget_of clause with
+        | Loop_potential { formula; entry; exit; _ } -> (
+            match entry_potential walker clause frame formula with
+            | Some potential ->
+                Ghosts.assign ~origin entry potential
+                :: Option.to_list
+                     (Option.map
+                        (fun ghost -> Ghosts.assign ~origin ghost (Term.counter entry))
+                        exit)
+            | None -> [ fail ~origin clause Callee_cost_undefined ])
+        | Remaining _ | Fixed _ | Written_budget _ -> [])
+      walker.region.clauses
 
 let enter_loop walker ~(loop : Mir.loop) ~blocks ~cursor ~bound ~range_start ~count =
   let origin = loop.origin in
@@ -2094,6 +2155,7 @@ let definition_clauses (context : Context.t) =
         substitution = written.substitution;
         goal_kind = Written_clause;
         accounts = [];
+        atoms = [];
       })
     (Callees.list_clauses context.lookups context.definition ~substitution:Types.no_substitution)
 

@@ -42,6 +42,7 @@ val node_of_origin : Source.origin -> Mir.node
 val type_of : t -> Types.ty
 val map_priors : (t -> t) -> t -> t
 val list_priors : t -> t list
+val list_ghosts : t -> int list
 val reads : (Mir.operand -> bool) -> t -> bool
 val is_same_read : Mir.operand -> Mir.operand -> bool
 val list_reads : t list -> Mir.operand list
