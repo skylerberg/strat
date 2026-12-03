@@ -1158,7 +1158,9 @@ test "custom and narrowing capability" {
 - **Module:** every directory containing `.truss` files. All files in a
   directory share one namespace (file names have no semantic meaning). The
   directory with `truss.toml` is the package's root module (`geometry`);
-  subdirectories extend the path (`geometry.measure`).
+  subdirectories extend the path (`geometry.measure`). A package's name may
+  have several parts, and a path starts with all of them: the module
+  `measure` of `acme.geometry` is `acme.geometry.measure`.
 - **Imports (`use`):** `use geometry.measure` imports the module, never
   individual names; calls stay qualified as `measure.manhattan`. All paths
   start with a package name (no relative `super`/`self::`, no import aliases).
@@ -1185,9 +1187,9 @@ Public signatures cannot mention private or internal types.
 
 ### Packages, capability grants, and projects
 
-A package manifest (`truss.toml`) declares the package name (`lower_snake_case`,
-or `owner.name` for registry packages), language version, and dependency
-capability grants:
+A package manifest (`truss.toml`) declares the package name (one or more
+`lower_snake_case` parts joined by `.`, such as `app` or `acme.geometry`),
+language version, and dependency capability grants:
 
 ```toml
 [package]
@@ -1200,6 +1202,10 @@ geometry = ["Console"]
 
 - A package with a root `main` is an executable; otherwise it is a library.
   `standard` is implicitly available to all packages.
+- **Package names:** a dependency's name with `.` is written in quotes
+  (`"acme.geometry" = []`). No package name in a build is a prefix of another,
+  such as `acme.geometry` of `acme.geometry.extras`, since a path that starts
+  with the longer name could then name a module of either package.
 - **Capability grants:** each dependency entry lists the exact capabilities it
   may use (`geometry = []` restricts `geometry` to pure computation). Calling a
   dependency function that uses an ungranted capability fails with
@@ -1213,10 +1219,13 @@ geometry = ["Console"]
   outside the project in `[paths]`, relative to the manifest, such as
   `lexer = "../toolchain/lexer"`. Packages depend on a path package by name,
   as on a package of the project. `[paths]` lists every package outside the
-  project that the build reaches, a path package's own dependencies included.
-  A path package named `owner.name` replaces the registry's package.
-- **Registry:** `truss add acme.geometry` adds a dependency with `[]` grants
-  and writes `truss.lock`; `truss upgrade` updates versions; `truss publish
+  project that the build reaches and the registry does not provide, a path
+  package's own dependencies included. A path package replaces the
+  registry's package of the same name.
+- **Registry:** a dependency that neither the project nor `[paths]` provides
+  is a registry package, whatever its name, and `truss.lock` names its
+  version. `truss add acme.geometry` adds a dependency with `[]` grants and
+  writes `truss.lock`; `truss upgrade` updates versions; `truss publish
   1.4.2` publishes once all proofs and deterministic tests pass with no `todo`
   or `echo`. Releases under the same name stay backwards compatible (public
   paths preserved, preconditions never stronger, postconditions never weaker,

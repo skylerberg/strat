@@ -23,8 +23,8 @@ let parse_entry line text =
   | written :: version :: hash :: rest ->
       let name =
         match Manifest.parse_name written with
-        | Some ({ owner = Some _; _ } as name) -> name
-        | _ -> raise_malformed line (Not_a_registry_name written)
+        | Some name -> name
+        | None -> raise_malformed line (Not_a_package_name written)
       in
       let version =
         match Version.parse version with

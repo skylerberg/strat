@@ -13,12 +13,13 @@ let () =
           let actual = Registry.Version.parse_major name in
           if actual <> major then Harness.fail "%s gives %d" (Path.show_package name) actual)
         [
-          ({ owner = Some "acme"; name = "geometry" }, 1);
-          ({ owner = Some "acme"; name = "geometry_v2" }, 2);
-          ({ owner = Some "acme"; name = "geometry_v17" }, 17);
-          ({ owner = Some "acme"; name = "v2" }, 1);
-          ({ owner = Some "acme"; name = "move" }, 1);
-          ({ owner = Some "acme"; name = "geometry_v" }, 1);
+          ([ "acme"; "geometry" ], 1);
+          ([ "acme"; "geometry_v2" ], 2);
+          ([ "acme"; "geometry_v17" ], 17);
+          ([ "acme"; "v2" ], 1);
+          ([ "acme"; "move" ], 1);
+          ([ "acme"; "geometry_v" ], 1);
+          ([ "acme_v2"; "geometry" ], 1);
         ])
 
 let () =
@@ -52,14 +53,9 @@ let () =
   Harness.test "a lock file is read, and is written back as it is" (fun () ->
       match Registry.Lock.parse lock_text with
       | [
+          { name = [ "acme"; "geometry_v2" ]; version = 2, 1, 3; holds = []; _ };
           {
-            name = { Path.owner = Some "acme"; name = "geometry_v2" };
-            version = 2, 1, 3;
-            holds = [];
-            _;
-          };
-          {
-            name = { Path.owner = Some "truss"; name = "postgres" };
+            name = [ "truss"; "postgres" ];
             version = 1, 12, 0;
             holds = [ Prelude "Clock"; Prelude "Handles"; Prelude "NetworkClient" ];
             _;
@@ -85,7 +81,7 @@ let () =
   Harness.test "a line that is not a name, a version, and a hash is malformed, at its line"
     (fun () ->
       expect_malformed_at 2 "format 1\nacme.geometry 1.0.0\n";
-      expect_malformed_at 2 (Printf.sprintf "format 1\ngeometry 1.0.0 %s\n" hash);
+      expect_malformed_at 2 (Printf.sprintf "format 1\nacme.Geometry 1.0.0 %s\n" hash);
       expect_malformed_at 2 (Printf.sprintf "format 1\nacme.geometry 1.0 %s\n" hash);
       expect_malformed_at 2 "format 1\nacme.geometry 1.0.0 abc\n";
       expect_malformed_at 3
@@ -103,7 +99,7 @@ let () =
   Harness.test "a capability that a lock file holds is a name or a full path" (fun () ->
       expect_malformed_at 2 (Printf.sprintf "format 1\nacme.geometry 1.0.0 %s holds a:b\n" hash);
       expect_malformed_at 2 (Printf.sprintf "format 1\nacme.geometry 1.0.0 %s holds Clock,\n" hash));
-  Harness.test "a lock file's lines are in order of owner, and then of name" (fun () ->
+  Harness.test "a lock file's lines are in order of their names' parts" (fun () ->
       let first = Printf.sprintf "a.y 1.0.0 %s\n" hash
       and second = Printf.sprintf "a1.x 1.0.0 %s\n" hash in
       let written = Registry.Lock.print (Registry.Lock.parse ("format 1\n" ^ second ^ first)) in
@@ -119,41 +115,40 @@ let use_registry_at root =
   Option.get (Registry.Index.find_current_registry ())
 
 let make_version_directory root (package : Path.package) version =
-  List.fold_left Filename.concat root
-    (Path.list_package_parts package @ [ Registry.Version.show version ])
+  List.fold_left Filename.concat root [ Path.show_package package; Registry.Version.show version ]
 
 let () =
   let files = [ ("truss.toml", "[package]\nname = \"acme.geometry\"\n"); ("vector.truss", "") ] in
   Harness.test "a registry lists a package's versions in the order they were added" (fun () ->
       let registry = use_registry_at (make_scratch_directory "registry") in
-      Registry.Index.add registry { Path.owner = Some "acme"; name = "geometry" } (1, 0, 0) files;
-      Registry.Index.add registry
-        { Path.owner = Some "acme"; name = "geometry" }
-        (1, 1, 0) (("angle.truss", "") :: files);
-      (match
-         Registry.Index.list_versions registry { Path.owner = Some "acme"; name = "geometry" }
-       with
+      Registry.Index.add registry [ "acme"; "geometry" ] (1, 0, 0) files;
+      Registry.Index.add registry [ "acme"; "geometry" ] (1, 1, 0) (("angle.truss", "") :: files);
+      (match Registry.Index.list_versions registry [ "acme"; "geometry" ] with
       | [ ((1, 0, 0), first); ((1, 1, 0), second) ] ->
           if first <> Registry.Content.hash files || first = second then
             Harness.fail "the hashes are wrong"
       | _ -> Harness.fail "listed differently");
       if
-        Option.map fst
-          (Registry.Index.find_newest registry { Path.owner = Some "acme"; name = "geometry" })
-        <> Some (1, 1, 0)
+        Option.map fst (Registry.Index.find_newest registry [ "acme"; "geometry" ]) <> Some (1, 1, 0)
       then Harness.fail "the newest is not 1.1.0";
-      if Registry.Index.list_versions registry { Path.owner = Some "acme"; name = "nothing" } <> []
-      then Harness.fail "a package it does not hold");
+      if Registry.Index.list_versions registry [ "acme"; "nothing" ] <> [] then
+        Harness.fail "a package it does not hold");
+  Harness.test "a registry keeps a package apart from one whose name extends it" (fun () ->
+      let registry = use_registry_at (make_scratch_directory "registry") in
+      let longer = [ "acme"; "geometry"; "versions" ] in
+      Registry.Index.add registry [ "acme"; "geometry" ] (1, 0, 0) files;
+      Registry.Index.add registry longer (2, 0, 0) files;
+      if
+        List.map fst (Registry.Index.list_versions registry [ "acme"; "geometry" ]) <> [ (1, 0, 0) ]
+      then Harness.fail "the shorter name lists another version";
+      if List.map fst (Registry.Index.list_versions registry longer) <> [ (2, 0, 0) ] then
+        Harness.fail "the longer name lists another version");
   Harness.test "a version is fetched into a directory named by its hash, with every file" (fun () ->
       let registry = use_registry_at (make_scratch_directory "registry")
       and into = make_scratch_directory "packages" in
-      Registry.Index.add registry { Path.owner = Some "acme"; name = "geometry" } (1, 0, 0) files;
+      Registry.Index.add registry [ "acme"; "geometry" ] (1, 0, 0) files;
       let hash = Registry.Content.hash files in
-      match
-        Registry.Index.fetch registry ~into
-          { Path.owner = Some "acme"; name = "geometry" }
-          (1, 0, 0) ~hash
-      with
+      match Registry.Index.fetch registry ~into [ "acme"; "geometry" ] (1, 0, 0) ~hash with
       | Ok directory ->
           if Filename.basename directory <> hash then Harness.fail "in %s" directory;
           if Registry.Content.hash (Registry.Content.list_all_files directory) <> hash then
@@ -162,19 +157,15 @@ let () =
   Harness.test "files that do not have the hash asked for are not kept" (fun () ->
       let root = make_scratch_directory "registry" and into = make_scratch_directory "packages" in
       let registry = use_registry_at root in
-      Registry.Index.add registry { Path.owner = Some "acme"; name = "geometry" } (1, 0, 0) files;
+      Registry.Index.add registry [ "acme"; "geometry" ] (1, 0, 0) files;
       let hash = Registry.Content.hash files in
       let changed =
         Filename.concat
-          (make_version_directory root { Path.owner = Some "acme"; name = "geometry" } (1, 0, 0))
+          (make_version_directory root [ "acme"; "geometry" ] (1, 0, 0))
           "vector.truss"
       in
       Out_channel.with_open_bin changed (fun channel -> output_string channel "fn extra() {}\n");
-      (match
-         Registry.Index.fetch registry ~into
-           { Path.owner = Some "acme"; name = "geometry" }
-           (1, 0, 0) ~hash
-       with
+      (match Registry.Index.fetch registry ~into [ "acme"; "geometry" ] (1, 0, 0) ~hash with
       | Error (Changed_in_registry _) -> ()
       | Error _ -> Harness.fail "another failure"
       | Ok _ -> Harness.fail "kept");
@@ -183,9 +174,8 @@ let () =
       let registry = use_registry_at (make_scratch_directory "registry")
       and into = make_scratch_directory "packages" in
       match
-        Registry.Index.fetch registry ~into
-          { Path.owner = Some "acme"; name = "geometry" }
-          (1, 0, 0) ~hash:(String.make 64 'b')
+        Registry.Index.fetch registry ~into [ "acme"; "geometry" ] (1, 0, 0)
+          ~hash:(String.make 64 'b')
       with
       | Error (Missing_from_registry _) -> ()
       | Error _ -> Harness.fail "another failure"
@@ -225,6 +215,16 @@ let load published name version ~hash =
 let make_entry name version =
   { Registry.Lock.name = parse_package name; version; hash = hash_of name version; holds = [] }
 
+let make_local_package name dependencies : Manifest.package =
+  {
+    name = parse_package name;
+    truss = Some "0.1";
+    dependencies =
+      List.map
+        (fun dependency -> { Manifest.package = parse_package dependency; capabilities = [] })
+        dependencies;
+  }
+
 let list_chosen (packages, problems) =
   if problems <> [] then
     Harness.fail "problems: %s"
@@ -245,10 +245,9 @@ let () =
       (("acme.units", (1, 3, 0)), ([], []));
     ]
   in
-  let choose lock roots =
+  let choose lock dependencies =
     Registry.Selection.choose ~lock
-      ~roots:(List.map (fun name -> (parse_package "app", parse_package name)) roots)
-      ~is_local:(fun name -> name = parse_package "app" || name = parse_package "acme.local")
+      ~local_packages:[ make_local_package "app" dependencies; make_local_package "acme.local" [] ]
       ~load:(load published)
   in
   Harness.test "a build uses the version its lock file names, and nothing newer" (fun () ->
@@ -276,24 +275,11 @@ let () =
   Harness.test "a dependency that nothing gives a version is a problem that names who wants it"
     (fun () ->
       match choose [] [ "acme.units" ] with
-      | ( _,
-          [
-            No_version
-              {
-                name = { Path.owner = Some "acme"; name = "units" };
-                wanted_by = { Path.owner = None; name = "app" };
-              };
-          ] ) ->
-          ()
+      | _, [ No_version { name = [ "acme"; "units" ]; wanted_by = [ "app" ] } ] -> ()
       | _ -> Harness.fail "not reported");
   Harness.test "a version whose files cannot be had is a problem" (fun () ->
       match choose [ make_entry "acme.units" (1, 9, 0) ] [ "acme.units" ] with
-      | ( _,
-          [
-            Cannot_load
-              { name = { Path.owner = Some "acme"; name = "units" }; version = 1, 9, 0; _ };
-          ] ) ->
-          ()
+      | _, [ Cannot_load { name = [ "acme"; "units" ]; version = 1, 9, 0; _ } ] -> ()
       | _ -> Harness.fail "not reported");
   Harness.test "a record that names a version under another hash than the build's is a problem"
     (fun () ->
@@ -309,9 +295,7 @@ let () =
             not
               (List.exists
                  (function
-                   | Registry.Selection.Two_contents
-                       { name = { Path.owner = Some "acme"; name = "units" }; _ } ->
-                       true
+                   | Registry.Selection.Two_contents { name = [ "acme"; "units" ]; _ } -> true
                    | _ -> false)
                  problems)
           then Harness.fail "not reported");
@@ -323,12 +307,11 @@ let () =
       let packages =
         Registry.Selection.choose
           ~lock:[ make_entry "acme.walls" (1, 0, 0) ]
-          ~roots:
+          ~local_packages:
             [
-              ({ Path.owner = None; name = "app" }, { Path.owner = Some "acme"; name = "walls" });
-              ({ Path.owner = None; name = "app" }, { Path.owner = Some "acme"; name = "local" });
+              make_local_package "app" [ "acme.walls"; "acme.local" ];
+              make_local_package "acme.local" [];
             ]
-          ~is_local:(fun name -> name = { Path.owner = Some "acme"; name = "local" })
           ~load:(load published)
       in
       if list_chosen packages <> [ ("acme.walls", (1, 0, 0)) ] then Harness.fail "chose another")
@@ -355,37 +338,22 @@ let () =
   Harness.test "a package holds the capabilities the project grants it" (fun () ->
       let held =
         Registry.Selection.For_testing.list_holds
-          ~project:
-            [
-              make_grant
-                { Path.owner = Some "truss"; name = "http" }
-                [ Prelude "NetworkClient"; Prelude "Clock" ];
-            ]
-          [ make_package { Path.owner = Some "truss"; name = "http" } [] ]
+          ~project:[ make_grant [ "truss"; "http" ] [ Prelude "NetworkClient"; Prelude "Clock" ] ]
+          [ make_package [ "truss"; "http" ] [] ]
       in
-      if
-        held
-        <> [
-             ( { Path.owner = Some "truss"; name = "http" },
-               [ Prelude "Clock"; Prelude "NetworkClient" ] );
-           ]
-      then Harness.fail "holds another");
+      if held <> [ ([ "truss"; "http" ], [ Prelude "Clock"; Prelude "NetworkClient" ]) ] then
+        Harness.fail "holds another");
   Harness.test "a package holds only the granted capabilities that its user holds itself" (fun () ->
       let held =
         Registry.Selection.For_testing.list_holds
-          ~project:
-            [ make_grant { Path.owner = Some "truss"; name = "http" } [ Prelude "NetworkClient" ] ]
+          ~project:[ make_grant [ "truss"; "http" ] [ Prelude "NetworkClient" ] ]
           [
-            make_package
-              { Path.owner = Some "truss"; name = "http" }
-              [
-                ( { Path.owner = Some "truss"; name = "tls" },
-                  [ Prelude "NetworkClient"; Prelude "Clock" ] );
-              ];
-            make_package { Path.owner = Some "truss"; name = "tls" } [];
+            make_package [ "truss"; "http" ]
+              [ ([ "truss"; "tls" ], [ Prelude "NetworkClient"; Prelude "Clock" ]) ];
+            make_package [ "truss"; "tls" ] [];
           ]
       in
-      let tls : Path.package = { owner = Some "truss"; name = "tls" } in
+      let tls : Path.package = [ "truss"; "tls" ] in
       if List.assoc tls held <> [ Prelude "NetworkClient" ] then
         Harness.fail "holds [%s]"
           (String.concat "; " (List.map Grant.show_capability (List.assoc tls held))));
@@ -394,17 +362,15 @@ let () =
         Registry.Selection.For_testing.list_holds
           ~project:
             [
-              make_grant { Path.owner = Some "truss"; name = "http" } [ Prelude "NetworkClient" ];
-              make_grant { Path.owner = Some "truss"; name = "tls" } [ Prelude "Random" ];
+              make_grant [ "truss"; "http" ] [ Prelude "NetworkClient" ];
+              make_grant [ "truss"; "tls" ] [ Prelude "Random" ];
             ]
           [
-            make_package
-              { Path.owner = Some "truss"; name = "http" }
-              [ ({ Path.owner = Some "truss"; name = "tls" }, [ Prelude "NetworkClient" ]) ];
-            make_package { Path.owner = Some "truss"; name = "tls" } [];
+            make_package [ "truss"; "http" ] [ ([ "truss"; "tls" ], [ Prelude "NetworkClient" ]) ];
+            make_package [ "truss"; "tls" ] [];
           ]
       in
-      let tls : Path.package = { owner = Some "truss"; name = "tls" } in
+      let tls : Path.package = [ "truss"; "tls" ] in
       if List.assoc tls held <> [ Prelude "NetworkClient"; Prelude "Random" ] then
         Harness.fail "holds another");
   Harness.test
@@ -415,8 +381,7 @@ let () =
         | { package = Some package; _ } -> package.dependencies
         | { package = None; _ } -> failwith "the manifest has no package"
       in
-      let http : Path.package = { owner = Some "truss"; name = "http" }
-      and tls : Path.package = { owner = Some "truss"; name = "tls" } in
+      let http : Path.package = [ "truss"; "http" ] and tls : Path.package = [ "truss"; "tls" ] in
       let http_package = make_package http [] in
       let lock =
         Registry.Lock.print

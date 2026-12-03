@@ -1,17 +1,7 @@
-type package = { owner : string option; name : string }
+type package = string list
 
-let list_package_parts package = Option.to_list package.owner @ [ package.name ]
-let show_package package = String.concat "." (list_package_parts package)
-
-let compare_package left right =
-  match Option.compare String.compare left.owner right.owner with
-  | 0 -> String.compare left.name right.name
-  | order -> order
-
-let parse_package_parts = function
-  | [ name ] -> Some { owner = None; name }
-  | [ owner; name ] -> Some { owner = Some owner; name }
-  | _ -> None
+let show_package package = String.concat "." package
+let compare_package = List.compare String.compare
 
 let is_name text =
   text <> ""
@@ -30,24 +20,26 @@ let parse_names text =
   let names = String.split_on_char '.' text in
   if List.for_all is_name names then Some names else None
 
-let parse_package text = Option.bind (parse_names text) parse_package_parts
+let parse_package = parse_names
 
 type module_ = { package : package; modules : string list }
 
-let list_module_parts module_ = list_package_parts module_.package @ module_.modules
+let list_module_parts module_ = module_.package @ module_.modules
 let show_module module_ = String.concat "." (list_module_parts module_)
 
-let split_module ~is_package = function
-  | owner :: name :: modules when is_package { owner = Some owner; name } ->
-      Some { package = { owner = Some owner; name }; modules }
-  | name :: modules when is_package { owner = None; name } ->
-      Some { package = { owner = None; name }; modules }
-  | _ -> None
+let split_module ~is_package parts =
+  let rec split package = function
+    | [] -> None
+    | part :: modules ->
+        let package = package @ [ part ] in
+        if is_package package then Some { package; modules } else split package modules
+  in
+  split [] parts
 
 type file = { module_ : module_; name : string }
 
 let list_file_names file = file.module_.modules @ [ file.name ^ ".truss" ]
-let show_package_directory package = String.concat "/" (list_package_parts package)
+let show_package_directory package = String.concat "/" package
 
 let show_file file =
   String.concat "/" (show_package_directory file.module_.package :: list_file_names file)
@@ -65,7 +57,7 @@ type t =
 and reference = { path : t; arguments : argument list; associated : (string * argument) list }
 and argument = Named of reference | Parameter of string | Count of Z.t | Constant of t
 
-let standard_package = { owner = None; name = "standard" }
+let standard_package = [ "standard" ]
 let make_standard_module modules = { package = standard_package; modules }
 let make_standard_path modules name = Top { module_ = make_standard_module modules; name }
 

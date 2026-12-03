@@ -705,53 +705,69 @@ let () =
       | reported -> Harness.fail "found [%s]" (String.concat "; " (list_codes reported)))
 
 let () =
-  let geometry : Path.module_ =
-    { package = { Path.owner = Some "acme"; name = "geometry" }; modules = [ "vector" ] }
-  in
-  let with_geometry ~dependencies text =
+  let make_vector_module package : Path.module_ = { package; modules = [ "vector" ] } in
+  let with_vector_package package ~is_dependency text =
     Support.with_dependencies
       (setup [ ("app.main", text) ]
       @ [
           {
-            name = { Path.owner = Some "acme"; name = "geometry" };
+            name = package;
             dependencies = [];
-            files = [ ({ module_ = geometry; name = "vector" }, Fixtures.Resolve.geometry_length) ];
+            files =
+              [
+                ( { module_ = make_vector_module package; name = "vector" },
+                  Fixtures.Resolve.vector_length );
+              ];
           };
         ])
-      { Path.owner = None; name = "app" }
-      (List.map (fun package -> { Manifest.package; capabilities = [] }) dependencies)
+      [ "app" ]
+      (if is_dependency then [ { Manifest.package; capabilities = [] } ] else [])
   in
-  let uses_both = Fixtures.Resolve.uses_both in
-  Harness.test "a path into a package with an owner starts with the owner and the name" (fun () ->
+  let list_imports packages =
+    let module_ = (parse_file "app.main").module_ in
+    (Support.make_names packages).list_imports
+      { module_; path = Top { module_; name = "f" }; ordinal = 0 }
+  in
+  let expect_resolved package fixture =
+    let packages = with_vector_package package ~is_dependency:true fixture in
+    (match list_diagnostics packages "app.main" with
+    | [] -> ()
+    | reported -> Harness.fail "found [%s]" (String.concat "; " (list_codes reported)));
+    match list_imports packages with
+    | [ ("vector", imported) ] when imported = make_vector_module package -> ()
+    | _ -> Harness.fail "imported differently"
+  in
+  Harness.test "a path into a package of two parts starts with both parts" (fun () ->
+      expect_resolved [ "acme"; "geometry" ] Fixtures.Resolve.uses_a_package_of_two_parts);
+  Harness.test "a package name of three parts resolves through a use and a full path" (fun () ->
+      expect_resolved
+        [ "acme"; "graphics"; "geometry" ]
+        Fixtures.Resolve.uses_a_package_of_three_parts);
+  Harness.test "a package of two parts that the manifest does not list cannot be named" (fun () ->
       let packages =
-        with_geometry ~dependencies:[ { Path.owner = Some "acme"; name = "geometry" } ] uses_both
+        with_vector_package [ "acme"; "geometry" ] ~is_dependency:false
+          Fixtures.Resolve.uses_a_package_of_two_parts
       in
-      (match list_diagnostics packages "app.main" with
-      | [] -> ()
-      | reported -> Harness.fail "found [%s]" (String.concat "; " (list_codes reported)));
-      match
-        (Support.make_names packages).list_imports
-          {
-            module_ = (parse_file "app.main").module_;
-            path = Top { module_ = (parse_file "app.main").module_; name = "f" };
-            ordinal = 0;
-          }
-      with
-      | [ ("vector", imported) ] when imported = geometry -> ()
-      | _ -> Harness.fail "imported differently");
-  Harness.test "a package with an owner that the manifest does not list cannot be named" (fun () ->
-      let packages = with_geometry ~dependencies:[] uses_both in
       match list_codes (list_diagnostics packages "app.main") with
       | "resolve.unknown_module" :: _ -> ()
       | reported -> Harness.fail "found [%s]" (String.concat "; " reported));
-  Harness.test "an owner alone names no package" (fun () ->
+  Harness.test "a prefix of a package's name names no package" (fun () ->
       let packages =
-        with_geometry
-          ~dependencies:[ { Path.owner = Some "acme"; name = "geometry" } ]
-          Fixtures.Resolve.import_of_an_owner_alone
+        with_vector_package [ "acme"; "geometry" ] ~is_dependency:true
+          Fixtures.Resolve.import_through_a_prefix_of_a_package_name
       in
       match list_codes (list_diagnostics packages "app.main") with
       | "resolve.unknown_module" :: _ -> ()
+      | reported -> Harness.fail "found [%s]" (String.concat "; " reported));
+  Harness.test
+    "a path that starts with a definition's name and a package name's first part is ambiguous"
+    (fun () ->
+      let packages =
+        with_vector_package [ "acme"; "geometry" ] ~is_dependency:true
+          Fixtures.Resolve.definition_named_like_the_first_part_of_a_package
+      in
+      match list_codes (list_diagnostics packages "app.main") with
+      | [ "resolve.ambiguous_module" ] -> ()
       | reported -> Harness.fail "found [%s]" (String.concat "; " reported))
 
 let () =

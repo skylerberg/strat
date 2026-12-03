@@ -439,7 +439,7 @@ let () =
         not
           (List.exists
              (fun (problem : Project.problem) ->
-               String.includes ~affix:"`two` is not a package of this project"
+               String.includes ~affix:"`two`, which is not a package of this project"
                  (Project.show_problem problem))
              problems)
       then fail "problems: %s" (String.concat "; " (List.map Project.show_problem problems));
@@ -586,14 +586,23 @@ let () =
            ])
         "one/truss.toml: Packages cannot depend on each other in a cycle: `one` -> `two` -> \
          `three` -> `one`");
-  test "a package's name cannot be the owner in another's" (fun () ->
-      expect_problem
+  test "a package's name cannot be a prefix of another's" (fun () ->
+      expect_problem ~file:"geometry/truss.toml"
         [
           ("truss.toml", "[project]\n");
-          ("acme/truss.toml", make_manifest "acme");
           ("geometry/truss.toml", make_manifest "acme.geometry");
+          ("extras/truss.toml", make_manifest "acme.geometry.extras");
         ]
-        "The package name `acme` is the owner in `acme.geometry`");
+        "The package name `acme.geometry` is a prefix of the package name `acme.geometry.extras`, \
+         so a module path that starts with `acme.geometry.extras` would be ambiguous");
+  test "a dependency's name cannot be a prefix of a project package's" (fun () ->
+      expect_problem ~file:"extras/truss.toml"
+        [
+          ("truss.toml", "[project]\n");
+          ( "extras/truss.toml",
+            make_manifest "acme.geometry.extras" ^ "[dependencies]\n\"acme.geometry\" = []\n" );
+        ]
+        "The package name `acme.geometry` is a prefix of the package name `acme.geometry.extras`");
   test "a directory whose name is not a module's name is a problem" (fun () ->
       let source = "fn value() -> Int64 {\n  1\n}\n" in
       let files =
@@ -713,7 +722,8 @@ let () =
       if
         status <> 1 || not (String.includes ~affix:"../library/two/numbers/numbers.truss:2:" output)
       then fail "exited with %d: %s" status output);
-  test "a path package's dependencies are packages of the project or of its [paths]" (fun () ->
+  test "a path package's dependency outside the project and its [paths] needs a lock file line"
+    (fun () ->
       let library =
         [
           ("library/two/truss.toml", make_manifest "two" ^ "[dependencies]\nthree = []\n");
@@ -722,8 +732,11 @@ let () =
         ]
       in
       let _, app = make_path_project library in
-      expect_problems_in ~file:"../library/two/truss.toml" app
-        [ "`three` is not a package of this project, and `[paths]` gives no directory for it" ];
+      expect_problems_in ~file:"truss.lock" app
+        [
+          "`two` depends on `three`, which is not a package of this project and has no line in \
+           `truss.lock`";
+        ];
       let _, app =
         make_path_project ~paths:"two = \"../library/two\"\nthree = \"../library/three\"\n" library
       in
@@ -821,7 +834,7 @@ let () =
           | _ -> fail "%s" (Cli.Json.to_string file))
       | _ -> fail "%s" (Cli.Json.to_string answer))
 
-let owned =
+let two_part_project =
   [
     ("truss.toml", "[project]\n");
     ("geometry/truss.toml", make_manifest "acme.geometry");
@@ -831,19 +844,20 @@ let owned =
   ]
 
 let () =
-  test "a project's package with an owner in its name is named by both in a path" (fun () ->
-      let root = make_directory owned in
+  test "a project's package whose name has two parts is named by both in a path" (fun () ->
+      let root = make_directory two_part_project in
       let project = Cli.Command_packages.load root in
       expect_strings ~expected:[ "acme.geometry"; "app" ] (list_names project);
       if Cli.Report.has_errors (gather ~proofs:true project) then fail "has errors");
-  test "show finds a definition of a package with an owner by its full path" (fun () ->
-      match run_show (make_directory owned) "acme.geometry.vector.double" with
+  test "show finds a definition of a package of two parts by its full path" (fun () ->
+      match run_show (make_directory two_part_project) "acme.geometry.vector.double" with
       | [ text ] ->
           if not (String.includes ~affix:"public fn double(value: Int64) -> Int64" text) then
             fail "showed %s" text
       | texts -> fail "found %d" (List.length texts));
-  test "show lists the public definitions of a package with an owner" (fun () ->
-      if List.length (run_show (make_directory owned) "acme.geometry") < 3 then fail "found too few");
+  test "show lists the public definitions of a package of two parts" (fun () ->
+      if List.length (run_show (make_directory two_part_project) "acme.geometry") < 3 then
+        fail "found too few");
   test "show finds a public definition of another package where the directory has no valid package"
     (fun () ->
       let root =
@@ -1742,8 +1756,8 @@ let () =
           (String.includes ~affix:"use demo.outlook" main
           && String.includes ~affix:"outlook.total([1]) + demo.weather.daily.forecast()" main)
       then fail "wrote %s" main);
-  test "renaming in a package with an owner rewrites a full path into it" (fun () ->
-      let root = make_directory owned in
+  test "renaming in a package of two parts rewrites a full path into it" (fun () ->
+      let root = make_directory two_part_project in
       if rename root "acme.geometry.vector.double" "twice" <> 0 then fail "refused";
       let main = read root "app/main.truss" in
       if
@@ -1751,8 +1765,8 @@ let () =
           (String.includes ~affix:"let _ = vector.twice(1)" main
           && String.includes ~affix:"  acme.geometry.vector.twice(2)" main)
       then fail "wrote %s" main);
-  test "renaming a module of a package with an owner rewrites its uses and full paths" (fun () ->
-      let root = make_directory owned in
+  test "renaming a module of a package of two parts rewrites its uses and full paths" (fun () ->
+      let root = make_directory two_part_project in
       if rename root "acme.geometry.vector" "acme.geometry.arrow" <> 0 then fail "refused";
       if not (Sys.file_exists (Filename.concat root "geometry/arrow/vector.truss")) then
         fail "did not move the file";
@@ -2173,7 +2187,7 @@ let make_registry () =
 
 let make_version_directory (package : Path.package) version =
   List.fold_left Filename.concat !registry_root
-    (Path.list_package_parts package @ [ Registry.Version.show version ])
+    [ Path.show_package package; Registry.Version.show version ]
 
 let publish registry name version ?(dependencies = []) ?(record = []) modules =
   let manifest =
@@ -2214,7 +2228,7 @@ let make_stocked_registry () =
   publish registry "acme.units" (1, 1, 0) (list_units "100");
   publish registry "acme.geometry" (1, 0, 0)
     ~dependencies:[ ("acme.units", []) ]
-    ~record:[ ({ Path.owner = Some "acme"; name = "units" }, (1, 0, 0)) ]
+    ~record:[ ([ "acme"; "units" ], (1, 0, 0)) ]
     geometry;
   registry
 
@@ -2251,7 +2265,7 @@ let () =
       ignore (add root [ "acme.geometry" ]);
       publish registry "acme.shapes" (1, 0, 0)
         ~dependencies:[ ("acme.units", []) ]
-        ~record:[ ({ Path.owner = Some "acme"; name = "units" }, (1, 1, 0)) ]
+        ~record:[ ([ "acme"; "units" ], (1, 1, 0)) ]
         [ ("square/square.truss", Fixtures.Cli.public_sides) ];
       rewrite root "main.truss" (snd uses_geometry ^ Fixtures.Cli.sides_through_square);
       if add root [ "acme.shapes" ] <> 0 then fail "not added";
@@ -2291,7 +2305,7 @@ let () =
   test "registry packages that depend on each other in a cycle are a problem, and none is built"
     (fun () ->
       let registry = make_registry () in
-      let make_acme_package name : Path.package = { owner = Some "acme"; name } in
+      let make_acme_package name : Path.package = [ "acme"; name ] in
       publish registry "acme.rings" (1, 0, 0) [ ("ring/ring.truss", "") ];
       publish registry "acme.chains" (1, 0, 0)
         ~dependencies:[ ("acme.rings", []) ]
@@ -2313,6 +2327,18 @@ let () =
             String.includes ~affix:"acme.rings" state || String.includes ~affix:"acme.chains" state)
           (Workspace.list_package_databases ())
       then fail "a package of the cycle has a state");
+  test "a registry package's name cannot be a prefix of another's in the same build" (fun () ->
+      let registry = make_registry () in
+      publish registry "acme.shapes" (1, 0, 0) [ ("square/square.truss", "") ];
+      publish registry "acme.shapes.extras" (1, 0, 0)
+        ~dependencies:[ ("acme.shapes", []) ]
+        ~record:[ ([ "acme"; "shapes" ], (1, 0, 0)) ]
+        [];
+      let root = make_package [ ("main.truss", "") ] in
+      if add root [ "acme.shapes.extras" ] <> 0 then fail "not added";
+      expect_problem_in root
+        "truss.lock: The package name `acme.shapes` is a prefix of the package name \
+         `acme.shapes.extras`");
   test "a project's package and a registry package that depend on each other form a cycle"
     (fun () ->
       let _ = make_stocked_registry () in
@@ -2348,15 +2374,12 @@ let () =
       let registry = make_stocked_registry () in
       publish registry "acme.angles" (1, 0, 0) [ ("degrees/degrees.truss", "") ];
       let root = make_package [ ("main.truss", "") ] in
-      let hash =
-        Option.get
-          (Registry.Index.hash_of registry { Path.owner = Some "acme"; name = "angles" } (1, 0, 0))
-      in
+      let hash = Option.get (Registry.Index.hash_of registry [ "acme"; "angles" ] (1, 0, 0)) in
       rewrite root "truss.toml" (make_manifest "demo" ^ "[dependencies]\n\"acme.angles\" = []\n");
       rewrite root "truss.lock" (Printf.sprintf "format 1\nacme.angles 1.0.0 %s\n" hash);
       Out_channel.with_open_bin
         (Filename.concat
-           (make_version_directory { Path.owner = Some "acme"; name = "angles" } (1, 0, 0))
+           (make_version_directory [ "acme"; "angles" ] (1, 0, 0))
            "degrees/degrees.truss")
         (fun channel -> output_string channel "fn stolen() {}\n");
       expect_problem_in root "do not have the hash the lock file names");
@@ -2364,10 +2387,7 @@ let () =
       let registry = make_stocked_registry () in
       publish registry "acme.tides" (1, 0, 0) [ ("moon/moon.truss", "") ];
       let root = make_package [ ("main.truss", "") ] in
-      let hash =
-        Option.get
-          (Registry.Index.hash_of registry { Path.owner = Some "acme"; name = "tides" } (1, 0, 0))
-      in
+      let hash = Option.get (Registry.Index.hash_of registry [ "acme"; "tides" ] (1, 0, 0)) in
       rewrite root "truss.toml" (make_manifest "demo" ^ "[dependencies]\n\"acme.tides\" = []\n");
       rewrite root "truss.lock" (Printf.sprintf "format 1\nacme.tides 1.0.0 %s\n" hash);
       Unix.putenv Registry.Index.variable "";
@@ -2463,7 +2483,7 @@ let () =
       ignore (upgrade root [ "acme.geometry" ]);
       publish registry "acme.geometry" (1, 1, 0)
         ~dependencies:[ ("acme.units", [ "Clock" ]) ]
-        ~record:[ ({ Path.owner = Some "acme"; name = "units" }, (1, 0, 0)) ]
+        ~record:[ ([ "acme"; "units" ], (1, 0, 0)) ]
         geometry;
       let _, output = upgrade root [ "acme.geometry" ] in
       if not (String.includes ~affix:"`acme.units` would hold Clock, which it did not" output) then
@@ -2475,7 +2495,7 @@ let make_angles_package text =
   make_directory [ ("truss.toml", make_manifest "acme.angles"); ("degrees/degrees.truss", text) ]
 
 let turn = Fixtures.Cli.turn
-let angles : Path.package = { owner = Some "acme"; name = "angles" }
+let angles : Path.package = [ "acme"; "angles" ]
 
 let list_published registry name =
   List.map
@@ -2526,7 +2546,7 @@ let () =
       let status, output = publish_from root ~version:"2.0.0" in
       if status <> 0 then fail "status %d: %s" status output;
       expect_published registry angles [];
-      expect_published registry { Path.owner = Some "acme"; name = "angles_v2" } [ "2.0.0" ]);
+      expect_published registry [ "acme"; "angles_v2" ] [ "2.0.0" ]);
   test "the name suggested for the next major version replaces the number at the end of the name"
     (fun () ->
       let _ = make_registry () in
@@ -2547,13 +2567,6 @@ let () =
       let status, output = publish_from root ~version:"1.1.1" in
       if status <> 0 then fail "status %d: %s" status output;
       expect_published registry angles [ "1.1.0"; "1.1.1" ]);
-  test "a package with no owner in its name is not published" (fun () ->
-      let _ = make_registry () in
-      let status, output =
-        publish_from (make_package [ ("degrees/degrees.truss", turn) ]) ~version:"1.0.0"
-      in
-      if status <> 2 || not (String.includes ~affix:"has no owner in its name" output) then
-        fail "status %d: %s" status output);
   test "a package with an error is not published" (fun () ->
       let _ = make_registry () in
       expect_refused (make_angles_package Fixtures.Cli.turn_of_a_boolean) "1 error");
@@ -2593,15 +2606,13 @@ let () =
       let record =
         Registry.Lock.parse
           (In_channel.with_open_bin
-             (Filename.concat
-                (make_version_directory { Path.owner = Some "acme"; name = "walls" } (1, 0, 0))
-                "truss.lock")
+             (Filename.concat (make_version_directory [ "acme"; "walls" ] (1, 0, 0)) "truss.lock")
              In_channel.input_all)
       in
       match record with
       | [
-       { name = { Path.owner = Some "acme"; name = "geometry" }; version = 1, 0, 0; holds = []; _ };
-       { name = { Path.owner = Some "acme"; name = "units" }; version = 1, 0, 0; holds = []; _ };
+       { name = [ "acme"; "geometry" ]; version = 1, 0, 0; holds = []; _ };
+       { name = [ "acme"; "units" ]; version = 1, 0, 0; holds = []; _ };
       ] ->
           ()
       | _ -> fail "published with other versions");
@@ -2637,9 +2648,7 @@ let () =
       if status <> 0 then fail "status %d: %s" status output;
       if
         Sys.file_exists
-          (Filename.concat
-             (make_version_directory { Path.owner = Some "acme"; name = "walls" } (1, 0, 0))
-             "truss.lock")
+          (Filename.concat (make_version_directory [ "acme"; "walls" ] (1, 0, 0)) "truss.lock")
       then fail "published with a package only its test uses";
       let user = make_package [ ("main.truss", Fixtures.Cli.tall_through_walls) ] in
       ignore (add user [ "acme.walls" ]);
@@ -2776,12 +2785,12 @@ let () =
       let root = make_directory [] in
       List.iter
         (fun name -> if run_quietly [ "new"; "-C"; root; name ] <> 2 then fail "made %s" name)
-        [ "Weather"; "weather__x"; "1st"; ""; "a.b.c" ]);
-  test "a new package with an owner is made in a directory named without it" (fun () ->
+        [ "Weather"; "weather__x"; "1st"; ""; "a..b"; "a.B" ]);
+  test "a new package is made in a directory named after its name's last part" (fun () ->
       let root = make_directory [] in
-      if run_quietly [ "new"; "-C"; root; "acme.weather" ] <> 0 then fail "not made";
+      if run_quietly [ "new"; "-C"; root; "acme.climate.weather" ] <> 0 then fail "not made";
       let project = Cli.Command_packages.load (Filename.concat root "weather") in
-      expect_strings ~expected:[ "acme.weather" ] (list_names project);
+      expect_strings ~expected:[ "acme.climate.weather" ] (list_names project);
       if Cli.Report.has_errors (gather ~proofs:true project) then fail "has errors");
   test "a new package checks cleanly" (fun () ->
       let root = make_directory [] in

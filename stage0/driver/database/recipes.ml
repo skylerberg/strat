@@ -19,34 +19,61 @@ let read_file (database : Tracker.t) id =
 let parse (file : Path.file) text =
   Parser.parse_source (Source.create ~path:(Path.show_file file) text)
 
-let replace_entries (database : Tracker.t) ~source (module_ : Path.module_) ~file_name entries =
-  let module_id = Ids.of_module module_ in
+type namespace_snapshot = {
+  entries : (int * string, Path.module_ * Names.entry option) Hashtbl.t;
+  modules : (int, Path.module_ * bool) Hashtbl.t;
+}
+
+let create_namespace_snapshot () = { entries = Hashtbl.create 16; modules = Hashtbl.create 4 }
+
+let snapshot_namespace (database : Tracker.t) snapshot (module_ : Path.module_) names =
   let symbols = (Lookups.make_names database Tracker.untracked).symbols in
+  let module_id = Ids.of_module module_ in
+  if not (Hashtbl.mem snapshot.modules module_id) then
+    Hashtbl.replace snapshot.modules module_id (module_, symbols.module_exists module_);
+  List.iter
+    (fun name ->
+      if not (Hashtbl.mem snapshot.entries (module_id, name)) then
+        Hashtbl.replace snapshot.entries (module_id, name) (module_, symbols.find_entry module_ name))
+    names
+
+let mark_changed_namespace_readers (database : Tracker.t) snapshot =
+  let symbols = (Lookups.make_names database Tracker.untracked).symbols in
+  Hashtbl.iter
+    (fun (module_id, name) (module_, entry_before) ->
+      if symbols.find_entry module_ name <> entry_before then
+        Tracker.mark_readers database (Lookup Entry) module_id name)
+    snapshot.entries;
+  Hashtbl.iter
+    (fun module_id (module_, existed) ->
+      if symbols.module_exists module_ <> existed then
+        Tracker.mark_readers database (Lookup Module) module_id "")
+    snapshot.modules
+
+let replace_entries (database : Tracker.t) snapshot ~source (module_ : Path.module_) ~file_name
+    entries =
   let entries = List.mapi (Declarations.encode_entry ~source ~module_ ~file_name) entries in
   let entries_before = Store.list_file_entries database.store ~file:source in
-  if entries_before <> entries then begin
+  let is_changed = entries_before <> entries in
+  if is_changed then begin
     let list_names rows = List.map (fun (entry : Store.entry) -> entry.name) rows in
-    let touched = List.sort_uniq String.compare (list_names entries_before @ list_names entries) in
-    let entries_found_before = List.map (symbols.find_entry module_) touched in
-    let existed = symbols.module_exists module_ in
-    Store.replace_file_entries database.store ~file:source entries;
-    List.iter2
-      (fun name before ->
-        if symbols.find_entry module_ name <> before then
-          Tracker.mark_readers database (Lookup Entry) module_id name)
-      touched entries_found_before;
-    if symbols.module_exists module_ <> existed then
-      Tracker.mark_readers database (Lookup Module) module_id ""
+    snapshot_namespace database snapshot module_
+      (List.sort_uniq String.compare (list_names entries_before @ list_names entries));
+    Store.replace_file_entries database.store ~file:source entries
   end;
-  entries_before <> entries
+  is_changed
+
+let replace_entries_now (database : Tracker.t) ~source module_ ~file_name entries =
+  let snapshot = create_namespace_snapshot () in
+  ignore (replace_entries database snapshot ~source module_ ~file_name entries);
+  mark_changed_namespace_readers database snapshot
 
 let replace_builtin_entries database =
-  ignore
-    (replace_entries database
-       ~source:(Ids.of_module Well_known.intrinsic_module)
-       Well_known.intrinsic_module ~file_name:"" Resolve.Namespace.builtin_entries)
+  replace_entries_now database
+    ~source:(Ids.of_module Well_known.intrinsic_module)
+    Well_known.intrinsic_module ~file_name:"" Resolve.Namespace.builtin_entries
 
-let run_parse (database : Tracker.t) id =
+let run_parse snapshot (database : Tracker.t) id =
   let file, text = read_file database id in
   let tree, is_diagnosed_otherwise =
     Tracker.record_reported database Parse id (fun recorder ->
@@ -58,7 +85,7 @@ let run_parse (database : Tracker.t) id =
         tree)
   in
   let is_named_otherwise =
-    replace_entries database ~source:id file.module_ ~file_name:file.name
+    replace_entries database snapshot ~source:id file.module_ ~file_name:file.name
       (Resolve.Namespace.list_entries tree)
   in
   Tracker.report Parse id ~is_changed:(is_diagnosed_otherwise || is_named_otherwise)
@@ -83,7 +110,7 @@ let remove_file (database : Tracker.t) (file : Path.file) =
   let id = Ids.of_file file and module_id = Ids.of_module file.module_ in
   if Option.is_some (Store.find_file database.store Main ~id) then begin
     Store.remove_file database.store ~id;
-    ignore (replace_entries database ~source:id file.module_ ~file_name:file.name []);
+    replace_entries_now database ~source:id file.module_ ~file_name:file.name [];
     Store.replace_imports database.store ~file:id [];
     List.iter (fun stage -> Tracker.forget database stage id) file_stages;
     Tracker.mark_stale database Declare module_id;
@@ -1556,7 +1583,11 @@ let run_stale_units (database : Tracker.t) ?on_bug (stage : Kind.stage) stale =
   let guard = guard_units database ?on_bug stage in
   let run_each = run_units database ?on_bug stage stale in
   match stage with
-  | Parse -> run_each run_parse
+  | Parse ->
+      let snapshot = create_namespace_snapshot () in
+      Fun.protect
+        ~finally:(fun () -> mark_changed_namespace_readers database snapshot)
+        (fun () -> run_each (run_parse snapshot))
   | Declare -> run_each run_declare
   | Resolve_grant -> run_each run_grant
   | Check_imports -> drain_check_imports database ?on_bug stale

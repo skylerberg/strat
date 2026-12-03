@@ -82,7 +82,7 @@ let raise_bug format = Compiler_bug.raise_bug ~stage:"Catalog" format
 let show_as_written : Path.t -> string = function
   | Top { module_; name } ->
       Grant.show_capability
-        (Grant.make_capability ~module_names:(Path.list_module_parts module_) name)
+        (Grant.make_capability ~module_path:(Path.list_module_parts module_) name)
   | path -> raise_bug "the capability %s is not a definition of a module" (Path.show path)
 
 let describe_granted = function

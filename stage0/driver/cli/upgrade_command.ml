@@ -14,12 +14,10 @@ let parse_wanted text =
   in
   let name =
     match Manifest.parse_name written with
-    | Some ({ owner = Some _; _ } as name) -> name
-    | _ ->
-        Outcome.raise_cannot_run
-          "`%s` is not a registry package's name, which is an owner and a name, such as \
-           `acme.geometry`."
-          written
+    | Some name -> name
+    | None ->
+        Outcome.raise_cannot_run "%s"
+          (Project_catalog.describe_manifest_problem (Not_a_package_name written))
   in
   (name, Option.map read_version version)
 

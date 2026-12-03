@@ -6,7 +6,7 @@ let split_full_module ~visible_packages first rest : Path.module_ =
     Path.split_module ~is_package:(fun package -> List.mem package visible_packages) (first :: rest)
   with
   | Some module_ -> module_
-  | None -> { package = { owner = None; name = first }; modules = rest }
+  | None -> { package = [ first ]; modules = rest }
 
 let resolve_used_module ~visible_packages (path : Syntax.path) =
   let list_texts = List.map (fun (name : Syntax.name) -> name.text) in

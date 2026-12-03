@@ -1,6 +1,6 @@
 let parse_module text : Path.module_ =
   match Path.parse_names text with
-  | Some (name :: modules) -> { package = { owner = None; name }; modules }
+  | Some (name :: modules) -> { package = [ name ]; modules }
   | Some [] | None -> invalid_arg text
 
 let make_top_path module_ name : Path.t = Top { module_ = parse_module module_; name }
@@ -38,8 +38,8 @@ let setup ?(dependencies = []) files : Project.package list =
         dependencies =
           List.filter_map
             (fun (dependent, dependency) ->
-              if dependent = package.name then
-                Some { Manifest.package = { owner = None; name = dependency }; capabilities = [] }
+              if [ dependent ] = package then
+                Some { Manifest.package = [ dependency ]; capabilities = [] }
               else None)
             dependencies;
         files = List.filter (fun file -> package_of file = package) files;

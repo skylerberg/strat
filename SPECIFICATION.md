@@ -3414,7 +3414,17 @@ beside the package's manifest are its root module, `weather`.
 - A module's subdirectory is a module of its own: `forecast/hourly/` is
   `weather.forecast.hourly`, which names `weather.forecast` by its full path
   like any other module.
+- A package's name is one or more `lower_snake_case` parts joined by `.`,
+  such as `weather` or `acme.climate.weather`. The module `forecast` of
+  `acme.climate.weather` is `acme.climate.weather.forecast`.
 - Every path starts with a package name, including inside the package.
+  The package of a path is the visible package whose name is a prefix of the
+  path, and the names after it are modules.
+- No package name in a build is a proper prefix of another. With the
+  packages `acme.climate` and `acme.climate.weather`, the path
+  `acme.climate.weather.forecast` would be ambiguous: it could be the module
+  `weather.forecast` of `acme.climate` or the module `forecast` of
+  `acme.climate.weather`.
 - A path holds no version.
 - The modules of a package may use each other in a cycle.
 

@@ -31,7 +31,10 @@ let read_manifest_and_record ~read name =
   | Some { package = Some manifest; _ }, record when manifest.name = name -> Ok (manifest, record)
   | _ -> Error (Project_catalog.Problem.Misnamed_manifest name)
 
-let choose ~lock ~roots ~is_local ~load =
+let choose ~lock ~(local_packages : Manifest.package list) ~load =
+  let is_local name =
+    List.exists (fun (package : Manifest.package) -> package.name = name) local_packages
+  in
   let chosen = Package_table.create 16 in
   List.iter
     (fun (entry : Lock.entry) ->
@@ -71,7 +74,12 @@ let choose ~lock ~roots ~is_local ~load =
                   manifest.dependencies)
       end
     in
-    List.iter (fun (wanted_by, name) -> visit wanted_by name) roots;
+    List.iter
+      (fun (package : Manifest.package) ->
+        List.iter
+          (fun (dependency : Manifest.dependency) -> visit package.name dependency.package)
+          package.dependencies)
+      local_packages;
     if !changed then pass ()
     else
       ( List.sort (fun left right -> Path.compare_package left.name right.name) !selected,
