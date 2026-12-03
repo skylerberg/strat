@@ -27,19 +27,23 @@ do not want to pot them.
 | "a definition's diagnostics are placed in the file by its base" | As above. | Neutral |
 | "moving a broken definition changes nothing in its tree" | As above. | Neutral |
 | "an example's diagnostics include those of the methods declared inside it" | As above: stage1 has no parse of one definition apart from its file. | Neutral |
+| "a definition whose header did not parse keeps its keyword and name" | stage1's parser returns no tree for a file with a syntax error, so its tree holds no error nodes and records no broken parts. The pipeline stops after parsing, and no later pass reads a broken definition. | Neutral |
+| "a failed const keeps its name" | As above. | Neutral |
+| "a failed definition keeps its visibility" | As above. | Neutral |
+| "a function without a body keeps its signature" | As above. | Neutral |
+| "a definition whose header was read again has an id of its own" | As above. | Neutral |
+| "a lexer error in a method is recorded in the method alone" | As above. | Neutral |
+| "a syntax error at the end of a body lies in the body" | As above. | Neutral |
+| "a failed clause at the end lies in the signature" | As above. | Neutral |
+| "a field and an update that do not parse are errors in the tree" | As above. stage1 tests that each is one error. | Neutral |
+| "indenting a method changes neither its tree nor its diagnostics" | As above. stage1 tests that indenting moves no diagnostic within the method. | Neutral |
+| "a trailing lambda followed by more of its line" | stage0 reports `parser.trailing_lambda` and then `parser.unexpected_token` at the rest of the line. stage1 drops the statement at the trailing lambda and reports only `parser.trailing_lambda`. The rest of the line is valid once the lambda is passed as an argument. | Enhancement |
 
 ## Patterns
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
 | "a match on a type whose field failed to resolve reports nothing more" | A field of `Broken`'s variant `B` names an unknown type. stage1 then has no interface for `Broken`, and reports the arm `A` as `types.unknown_variant` after the resolver's `resolve.unknown_name`. stage0 reports only the unknown name. | Regression |
-| "code that builds a type that failed to parse reports nothing more" | `type Entry = { name: String }` does not parse. stage1 reports `Entry(name: …)` as `types.not_a_record`; stage0 reports nothing beyond the syntax error. | Regression |
-
-## Interfaces
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "a trait whose header did not parse satisfies every bound that names it" | stage1 reports `types.unsatisfied_bound` at a bound that names a trait whose header did not parse. | Regression |
 
 ## Core forms
 
@@ -103,6 +107,7 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
+| "a part with a syntax error is not checked, and the other definitions are" | stage1 stops after parsing a program with a syntax error, so it checks none of its definitions until the syntax errors are fixed. A later layer never handles a definition that the parser could not read. | Neutral |
 | "a bound that a literal local's default type fails and several of its types meet is one error that says to declare the local with a type" | stage1 reports the mismatch without the note that says where the literal local took its default type and that it should be declared with a type. | Regression |
 | "a bound that a literal local's default type fails is one error that says to declare the local with a type" | As above. | Regression |
 | "a literal local given its default type by a member read is one error, with a note, that says to declare the local with a type" | As above. | Regression |
@@ -215,5 +220,4 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a file with a syntax error reports no unused import" | stage1 reports `resolve.unused_import` in a file whose syntax error hides the import's use. | Regression |
-| "an import used only in a part the parser could not read is not unused" | As above. | Regression |
+| "impls rejected for different function type arguments have distinct keys" | stage1 stops after parsing a program with a syntax error, so it declares no definition of the file, and no impl has a key. | Neutral |
