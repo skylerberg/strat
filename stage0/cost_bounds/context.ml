@@ -41,10 +41,11 @@ let find_atom context atom =
   | Some (_, ghost) -> ghost
   | None ->
       let ghost = Ghosts.declare_counter context.ghosts ~origin:context.origin in
+      let floor = Term.integer (Model.atom_floor atom) in
       add_entry context
         (Ghosts.choose ~origin:context.origin ghost
-           ~condition:(Term.Compare (Greater_equal, Term.counter ghost, Term.zero))
-           ~witness:Term.zero ~check:Assertion);
+           ~condition:(Term.Compare (Greater_equal, Term.counter ghost, floor))
+           ~witness:floor ~check:Assertion);
       context.atoms <- context.atoms @ [ (atom, ghost) ];
       ghost
 

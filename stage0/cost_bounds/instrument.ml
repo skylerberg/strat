@@ -496,7 +496,7 @@ let select_for_named walker clause (named : Callees.named) invocation ~before_af
             let atom =
               Term.counter
                 (Context.find_atom walker.context
-                   (Own_bound { clause = clause.owner; callee = named.path }))
+                   (Own_bound { clause = clause.owner; callee = named.path; metric }))
             in
             Charged
               (refund_potential clause ~is_amortized:candidate.cost.amortized ~before_after
@@ -1227,12 +1227,12 @@ let evaluate_clause walker clause (formula : Mir.formula) ~base ~result ~visited
       (function
         | Written.Result_value -> Option.map (Model.of_term Model.exact) result
         | Visited_value -> Option.map (Model.of_term Model.exact) (visited_term formula visited)
-        | Callee_cost_term { callee = Function { path; _ }; _ } ->
+        | Callee_cost_term { callee = Function { path; _ }; metric } ->
             Some
               (Model.of_term Model.exact
                  (Term.counter
                     (Context.find_atom walker.context
-                       (Own_bound { clause = clause.owner; callee = path }))))
+                       (Own_bound { clause = clause.owner; callee = path; metric }))))
         | Callee_cost_term { metric; callee } ->
             Times.of_term walker.context metric callee ~substitution:clause.substitution
               ~provided:(provided_named walker)
@@ -2351,8 +2351,8 @@ let expected_check walker ~(owner : Model.owner) (expected : Mir.cost) =
   in
   let atom_read atom : Mir.rvalue = Specification (Ghost (Context.find_atom walker.context atom)) in
   let replace (formula : Mir.formula) : Written.extra -> Mir.rvalue option = function
-    | Callee_cost_term { callee = Function { path; _ }; _ } ->
-        Some (atom_read (Own_bound { clause = owner; callee = path }))
+    | Callee_cost_term { callee = Function { path; _ }; metric } ->
+        Some (atom_read (Own_bound { clause = owner; callee = path; metric }))
     | Callee_cost_term { metric; callee = Trait_method { trait; name; self_type; _ } } ->
         Some
           (atom_read

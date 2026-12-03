@@ -92,8 +92,11 @@ bound: an input that no constant of the definition can absorb.
 | `time(T.method)` for a trait method of a type parameter `T` | The domination constant of the instantiation's method |
 | `time(g)` that a clause of the definition names, for a callee `g` whose bound mentions no parameter | `g`'s charge as that clause selects it; one atom for each clause, since a plain and an amortized clause select different bounds |
 
-An atom is a ghost that the pass chooses at entry, with the condition
-that it is at least zero and the witness zero. A charge is therefore a
+An atom is a ghost that the pass chooses at entry, at least one for a
+`time` atom and at least zero for any other, with the floor as its
+witness. Every call pays one step at its entry, so any bound on a call's
+`time` is at least one, and a bound such as `O(n * time(f))` covers the
+steps of the loop that calls `f`. A charge is therefore a
 sum, over monomials, of a coefficient times the monomial, and a
 coefficient is a value that may mention atoms.
 

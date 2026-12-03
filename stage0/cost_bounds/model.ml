@@ -45,7 +45,7 @@ type atom =
   | Provider_method of { capability : Path.t; method_ : string; metric : Language.Metric.t }
   | Provider_potential of Path.t
   | Bound_method of { self_type : Types.ty; method_ : Path.t; metric : Language.Metric.t }
-  | Own_bound of { clause : owner; callee : Path.t }
+  | Own_bound of { clause : owner; callee : Path.t; metric : Language.Metric.t }
 
 let equal_atoms first second =
   match (first, second) with
@@ -61,10 +61,20 @@ let equal_atoms first second =
       && first.metric = second.metric
   | Provider_potential first, Provider_potential second -> Path.equal first second
   | Own_bound first, Own_bound second ->
-      compare_owners first.clause second.clause = 0 && Path.equal first.callee second.callee
+      compare_owners first.clause second.clause = 0
+      && Path.equal first.callee second.callee
+      && first.metric = second.metric
   | (Function_value _ | Provider_method _ | Provider_potential _ | Bound_method _ | Own_bound _), _
     ->
       false
+
+let atom_floor = function
+  | Function_value { metric; _ }
+  | Provider_method { metric; _ }
+  | Bound_method { metric; _ }
+  | Own_bound { metric; _ } -> (
+      match (metric : Language.Metric.t) with Time -> 1 | Allocations | Allocated_bytes -> 0)
+  | Provider_potential _ -> 0
 
 type charge = (monomial * Term.t) list
 

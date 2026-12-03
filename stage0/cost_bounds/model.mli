@@ -17,9 +17,10 @@ type atom =
   | Provider_method of { capability : Path.t; method_ : string; metric : Language.Metric.t }
   | Provider_potential of Path.t
   | Bound_method of { self_type : Types.ty; method_ : Path.t; metric : Language.Metric.t }
-  | Own_bound of { clause : owner; callee : Path.t }
+  | Own_bound of { clause : owner; callee : Path.t; metric : Language.Metric.t }
 
 val equal_atoms : atom -> atom -> bool
+val atom_floor : atom -> int
 
 type charge
 
