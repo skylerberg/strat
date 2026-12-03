@@ -273,12 +273,62 @@ gone, after the call. So a callee's bound is always evaluated at the
 arguments it was called with, and no charge is placed by whether it
 reads the result.
 
-The pass tracks the locals defined at each point of its walk: the
-parameters and captures, and each local that a statement of the current
-or an enclosing block defined before that point. A loop measures only
-the places it changes that are defined at its entry. A local introduced
-inside the loop starts each iteration anew, so it carries no potential
-from one iteration to the next, and it is not set at the loop's head.
+### Where a local is bound
+
+The MIR library states the one rule for where a local is bound: `Bound`
+in stage0 and `BoundLocals` in stage1. The prover's reader implements
+it, the pass reads it to choose where its statements go, and a validator
+checks it. A source local is one variable across a definition's bodies
+and formulas, as the prover keys it, and a temporary is one within its
+body:
+
+| Point | Bound locals |
+|---|---|
+| A body's entry | Its parameters and captures, and the locals that its resumed exits return |
+| After an assignment, a call, or a lend that writes a whole local | That local too |
+| After a `Choose` or a `provide` | Its target too |
+| After `Dead` | Not the locals it ends |
+| After `Live` | No change: `Live` starts a local's storage, not its value |
+| A join of paths | Each local bound on a path that reaches it |
+| A loop's head, and after a `for` loop | The locals bound before the loop |
+| The start of a `for` loop's body | Those, and its part and the locals its bindings bind |
+| After a `while` loop | The join of its condition's failure, through `failed`, and its `break`s |
+
+A formula or a nested body names the enclosing body's source locals
+through its parameters, and each of them is bound at the statement that
+holds it. A join keeps a local that any path binds, as the prover's
+reader does; definite assignment, which keeps only a local that every
+path binds, would reject trees that the reader reads today.
+
+The validator checks every read in a tree that reaches the prover, once
+after lowering and once after the pass, and reports a read of an unbound
+local as a compiler bug at the statement that reads it.
+
+The pass walks a body with the set of bound locals and offers a site only
+the locals bound there. A loop measures only the places it changes that
+are bound at its entry: a local introduced inside the loop starts each
+iteration anew, so it carries no potential from one iteration to the
+next, and it is not bound at the loop's head.
+
+A jump leaves scopes, and lowering ends them just before the jump,
+inner scopes first: each scope's loans end, then its locals are `Dead`.
+A loop's remeasurement at a jump that leaves the loop goes where control
+leaves the loop: before the first `Dead` that ends a local bound at the
+loop's entry, or at the jump when none does. Earlier, a `Dead` of a local
+lent `mut` inside the loop has not yet written its value back to a
+measured place; later, a measured local may be dead. The loop's exit
+charge and goals read only ghosts, and go at the jump.
+
+### A body's end
+
+A body is built only through `make_body`, which rejects a body whose end
+control reaches: lowering ends every path with a jump, and the prover
+reads a body as left only by one. `reaches_end` is the MIR library's one
+definition of falling through: a jump does not, a `Choose` does when one
+of its arms does, a `provide` does when its body does, and every other
+statement does. In stage0 the body record is private to the MIR library.
+Truss has no type whose fields others can read but not construct, so in
+stage1 the validator also checks that no body's end is reachable.
 
 ## Ghost MIR additions
 

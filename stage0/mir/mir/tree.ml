@@ -292,6 +292,30 @@ and t = {
   ghost_functions : ghost_function array;
 }
 
+let rec reaches_end statements = List.for_all falls_through statements
+
+and falls_through (statement : statement) =
+  match statement.kind with
+  | Jump _ -> false
+  | Choose { choice = Conditional { then_; else_; _ }; _ } ->
+      reaches_end then_.statements || reaches_end else_.statements
+  | Choose { choice = Cases cases; _ } ->
+      List.exists (fun (case : case) -> reaches_end case.value.statements) cases
+  | Provide { body; _ } -> reaches_end body.statements
+  | Basic _
+  | Choose { choice = Connective _; _ }
+  | Assert_by_bit_vector _ | While _ | For _ | Fork _ | Resume _ | Yield _ ->
+      true
+
+let make_body ~parameters ~captures ~locals ~statements ~is_functional ~value_type ~modifies =
+  if reaches_end statements then
+    Compiler_bug.raise_bug ~stage:"MIR" "a body whose end control reaches";
+  { parameters; captures; locals; statements; is_functional; value_type; modifies }
+
+let with_statements (body : body) statements =
+  make_body ~parameters:body.parameters ~captures:body.captures ~locals:body.locals ~statements
+    ~is_functional:body.is_functional ~value_type:body.value_type ~modifies:body.modifies
+
 type 'code default = { variant : string option; name : string; value : 'code }
 type conditional_use = { capability : Types.capability; unless : formula list }
 type callback = { inputs : source_local list; requires : formula list; ensures : formula list }

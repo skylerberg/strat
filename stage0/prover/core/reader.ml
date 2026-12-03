@@ -1424,18 +1424,6 @@ let read_formula (symbolic_state : State.symbolic_state) (formula : Mir.formula)
 let read_body (start : State.symbolic_state) ~(lambdas : Mir.body array) (body : Mir.body) =
   let run = make_run ~locals:body.locals ~lambdas in
   let start = State.enter_body start in
-  let rec list_returned_locals statements =
-    List.concat_map
-      (fun (statement : Mir.statement) ->
-        (match statement.kind with
-          | Resume { exits; _ } ->
-              List.filter_map (fun (exit : Mir.early_exit) -> exit.returned) exits
-          | _ -> [])
-        @ List.concat_map
-            (fun (nested : Mir.block) -> list_returned_locals nested.statements)
-            (Mir.list_nested_blocks statement))
-      statements
-  in
   let start =
     List.fold_left
       (fun symbolic_state local ->
@@ -1443,7 +1431,7 @@ let read_body (start : State.symbolic_state) ~(lambdas : Mir.body array) (body :
         State.bind symbolic_state (Locals.make_key run.infos local) ty
           (Encoding.arrive symbolic_state "returned" ty))
       start
-      (list_returned_locals body.statements)
+      (Mir.Bound.list_returned_locals body.statements)
   in
   match collect_exits run (fun () -> read_statements start run body.statements) with
   | Some _, _ -> Facts.raise_bug "a body whose end control reaches"

@@ -3,29 +3,23 @@ use support.language
 use type_checker.core
 use type_checker.types
 
-fn list_defined_locals(statement: mir.Statement) -> List[UInt64] {
-  match statement.kind {
-    Basic(Assign(target, ..)) | Choose(target, ..) | Provide(target, ..) if target.projections.is_empty() && target.root is Local(local) =>
-      [local]
-    Basic(Call(destination: Some(target), ..)) if target.projections.is_empty() && target.root is Local(local) => [local]
-    Basic(Lend(part, ..)) => [part]
-    Basic(Live(locals)) => locals.copy()
-    _ => []
-  }
+type LeavingLoop(entry: mir.BoundLocals, remeasured: List[mir.Statement])
+
+fn with_bound(walker: Walker, bound: own mir.BoundLocals) -> Walker {
+  walker.copy() with (bound: own bound)
 }
 
-fn list_block_definitions(block: mir.Block) -> List[UInt64] {
-  var defined: List[UInt64] = []
-  for statement in block.statements {
-    mut defined.append(list_defined_locals(statement))
+fn ends_entry_local(leaving: LeavingLoop, statement: mir.Statement) -> Bool
+  uses Panic
+{
+  if statement.kind is Basic(Dead(locals)) {
+    for local in locals {
+      if leaving.entry.is_bound(local) {
+        return true
+      }
+    }
   }
-  defined
-}
-
-fn with_defined(walker: Walker, locals: List[UInt64]) -> Walker {
-  var defined = walker.defined.copy()
-  mut defined.append_items(locals)
-  walker.copy() with (defined: own defined)
+  false
 }
 
 fn instrument_block(lookups: Lookups, context: mut Context, tree: mir.Tree, walker: Walker, block: mir.Block) -> mir.Block
@@ -46,34 +40,113 @@ fn instrument_statements(
   var current = walker.copy()
   var instrumented: List[mir.Statement] = []
   for statement in statements {
-    mut instrumented.append(instrument_statement(lookups, mut context, tree, current, statement))
-    current = with_defined(current, list_defined_locals(statement))
+    if statement.kind is Jump(jump) {
+      instrumented = instrument_jump(lookups, mut context, tree, current, own instrumented, statement, jump)
+    } else {
+      mut instrumented.append(instrument_statement(lookups, mut context, tree, current, statement))
+    }
+    current = with_bound(current, current.bound.after(statement))
   }
   instrumented
+}
+
+fn instrument_jump(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  earlier: own List[mir.Statement],
+  statement: mir.Statement,
+  jump: mir.Jump,
+) -> List[mir.Statement]
+  uses Panic, RunForever
+{
+  let origin = statement.origin
+  var leaving: List[LeavingLoop] = []
+  var at_jump: List[mir.Statement] = []
+  match jump {
+    Return(value) => {
+      var current = walker.copy()
+      while innermost_region(current).kind is LoopRegion(frame)
+        decreases current.regions.length()
+      {
+        mut leaving.push(LeavingLoop(entry: frame.defined_at_entry.copy(), remeasured: remeasure(lookups, mut context, tree, current, origin, frame)))
+        mut at_jump.append(charge_loop_exit(lookups, mut context, current, origin, frame))
+        current = enclosing_walker(current)
+      }
+      mut at_jump.append(return_goals(lookups, mut context, tree, current, origin, value))
+    }
+    Break => if innermost_region(walker).kind is LoopRegion(frame) {
+      mut leaving.push(LeavingLoop(entry: frame.defined_at_entry.copy(), remeasured: remeasure(lookups, mut context, tree, walker, origin, frame)))
+      mut at_jump.push(assign_ghost(origin, frame.broke, Term.one()))
+    }
+    Continue => if innermost_region(walker).kind is LoopRegion(frame) {
+      mut leaving.push(LeavingLoop(entry: frame.defined_at_entry.copy(), remeasured: remeasure(lookups, mut context, tree, walker, origin, frame)))
+    }
+    Cancel(..) | Unreachable | WrittenUnreachable | Todo => {}
+  }
+  var scope_ends_start: UInt64 = 0
+  var position: UInt64 = 0
+  for earlier_statement in earlier {
+    position += 1
+    if !(earlier_statement.kind is Basic(Dead(_) | LoanEnd(_))) {
+      scope_ends_start = position
+    }
+  }
+  var placed: List[mir.Statement] = []
+  position = 0
+  for earlier_statement in earlier {
+    if position >= scope_ends_start {
+      var waiting: List[LeavingLoop] = []
+      for leaving_loop in leaving {
+        if ends_entry_local(leaving_loop, earlier_statement) {
+          mut placed.append_items(leaving_loop.remeasured)
+        } else {
+          mut waiting.push(leaving_loop.copy())
+        }
+      }
+      leaving = own waiting
+    }
+    mut placed.push(earlier_statement.copy())
+    position += 1
+  }
+  for leaving_loop in leaving {
+    mut placed.append_items(leaving_loop.remeasured)
+  }
+  mut placed.append(own at_jump)
+  mut placed.push(statement.copy())
+  placed
 }
 
 fn instrument_choice(lookups: Lookups, context: mut Context, tree: mir.Tree, walker: Walker, choice: mir.Choice) -> mir.Choice
   uses Panic, RunForever
 {
   match choice {
-    Conditional(condition, then_branch, else_branch) =>
+    Conditional(condition, then_branch, else_branch) => {
+      let tested = with_bound(walker, walker.bound.after_statements(condition.statements))
       mir.Choice.Conditional(
         condition: instrument_block(lookups, mut context, tree, walker, condition),
-        then_branch: instrument_block(lookups, mut context, tree, walker, then_branch),
-        else_branch: instrument_block(lookups, mut context, tree, walker, else_branch),
+        then_branch: instrument_block(lookups, mut context, tree, tested, then_branch),
+        else_branch: instrument_block(lookups, mut context, tree, tested, else_branch),
       )
+    }
     Cases(cases) => {
       var instrumented: List[mir.Case] = []
       for case in cases {
+        let tested = with_bound(walker, walker.bound.after_statements(case.tests.statements))
+        var guarded = tested.copy()
         let guard = match case.guard {
-          Some(guard_block) => Some(instrument_block(lookups, mut context, tree, walker, guard_block))
+          Some(guard_block) => {
+            guarded = with_bound(tested, tested.bound.after_statements(guard_block.statements))
+            Some(instrument_block(lookups, mut context, tree, tested, guard_block))
+          }
           None => None
         }
         mut instrumented.push(
           mir.Case(
             tests: instrument_block(lookups, mut context, tree, walker, case.tests),
             guard: own guard,
-            value: instrument_block(lookups, mut context, tree, walker, case.value),
+            value: instrument_block(lookups, mut context, tree, guarded, case.value),
           ),
         )
       }
@@ -83,7 +156,7 @@ fn instrument_choice(lookups: Lookups, context: mut Context, tree: mir.Tree, wal
       mir.Choice.Connective(
         connective: connective,
         left: instrument_block(lookups, mut context, tree, walker, left),
-        right: instrument_block(lookups, mut context, tree, walker, right),
+        right: instrument_block(lookups, mut context, tree, with_bound(walker, walker.bound.after_statements(left.statements)), right),
       )
   }
 }
@@ -156,49 +229,13 @@ fn instrument_statement(lookups: Lookups, context: mut Context, tree: mir.Tree, 
       }
       rebuild_statement(statement, mir.StatementKind.Resume(winner: winner, exits: own instrumented))
     }
-    Jump(Return(value)) => surround(leave_for_return(lookups, mut context, tree, walker, origin, value), statement, [])
-    Jump(Break) => match innermost_region(walker).kind {
-      LoopRegion(frame) => {
-        var statements = remeasure(lookups, mut context, tree, walker, origin, frame)
-        mut statements.push(assign_ghost(origin, frame.broke, Term.one()))
-        mut statements.push(statement.copy())
-        statements
-      }
-      DefinitionRegion | LambdaRegion => [statement.copy()]
-    }
-    Jump(Continue) => match innermost_region(walker).kind {
-      LoopRegion(frame) => surround(remeasure(lookups, mut context, tree, walker, origin, frame), statement, [])
-      DefinitionRegion | LambdaRegion => [statement.copy()]
-    }
+    Jump(jump) => instrument_jump(lookups, mut context, tree, walker, [], statement, jump)
     While(loop_info, condition, body, failed, compared) =>
       instrument_while(lookups, mut context, tree, walker, statement, loop_info, condition, body, failed, compared)
     For(loop_info, iteration, part, elements, bindings, body) =>
       instrument_for(lookups, mut context, tree, walker, statement, loop_info, iteration, part, elements, bindings, body)
     _ => [statement.copy()]
   }
-}
-
-fn leave_for_return(
-  lookups: Lookups,
-  context: mut Context,
-  tree: mir.Tree,
-  walker: Walker,
-  origin: core.Origin,
-  returned: Option[mir.Operand],
-) -> List[mir.Statement]
-  uses Panic, RunForever
-{
-  var statements: List[mir.Statement] = []
-  var current = walker.copy()
-  while innermost_region(current).kind is LoopRegion(frame)
-    decreases current.regions.length()
-  {
-    mut statements.append(remeasure(lookups, mut context, tree, current, origin, frame))
-    mut statements.append(charge_loop_exit(lookups, mut context, current, origin, frame))
-    current = enclosing_walker(current)
-  }
-  mut statements.append(return_goals(lookups, mut context, tree, current, origin, returned))
-  statements
 }
 
 fn return_goals(
@@ -253,7 +290,7 @@ fn instrument_while(
   uses Panic, RunForever
 {
   let origin = loop_info.origin
-  let entered = enter_loop(lookups, mut context, tree, walker, loop_info, [condition.copy(), body.copy()], None, [], None, None)
+  let entered = enter_loop(lookups, mut context, tree, walker, loop_info, [condition.copy(), body.copy()], None, walker.bound.copy(), None, None)
   let inner = entered.inner
   let frame = entered.frame
   let loop_twins = twin_clauses(mut context, innermost_region(inner).clauses)
@@ -265,16 +302,14 @@ fn instrument_while(
   var condition_statements = zero_accounts(context, origin, testing_clauses)
   mut condition_statements.append_items(tested.statements)
   let instrumented_condition = mir.Block(statements: own condition_statements, value: tested.value.copy())
-  let walked = instrument_block(lookups, mut context, tree, with_defined(inner, list_block_definitions(condition)), body)
+  let walked = instrument_block(lookups, mut context, tree, with_bound(inner, inner.bound.after_statements(condition.statements)), body)
   var body_statements = transfer(mut context, origin, Term.one(), loop_twins, innermost_region(inner).clauses)
   mut body_statements.append(start_iteration(lookups, mut context, inner, origin, frame))
   mut body_statements.append_items(walked.statements)
   mut body_statements.append(remeasure(lookups, mut context, tree, inner, origin, frame))
   let instrumented_body = mir.Block(statements: own body_statements, value: walked.value.copy())
   var failed_statements = transfer(mut context, origin, Term.one(), enclosing_twins, innermost_region(walker).clauses)
-  for failed_statement in failed {
-    mut failed_statements.append(instrument_statement(lookups, mut context, tree, walker, failed_statement))
-  }
+  mut failed_statements.append(instrument_statements(lookups, mut context, tree, walker, failed))
   let finished = finish_loop(lookups, mut context, tree, inner, loop_info, frame, entered.missing, [])
   var statements = finished.before.copy()
   mut statements.push(
@@ -409,15 +444,20 @@ fn instrument_for(
     Pull(cursor: place, ..) if place.projections.is_empty() && place.root is Local(local) => Some(local)
     _ => None
   }
+  let at_entry = match elements {
+    Some(iterated) => walker.bound.after_statements(iterated.count.statements)
+    None => walker.bound.copy()
+  }
+  let at_body = at_entry.at_for_body(part, bindings)
   let entered = enter_loop(
     lookups,
     mut context,
     tree,
-    walker,
+    with_bound(walker, at_entry.copy()),
     loop_info,
     [bindings.copy(), body.copy()],
     cursor,
-    list_block_definitions(bindings),
+    at_body.copy(),
     match iteration {
       Range(start, ..) => Some(start.copy())
       Pull(..) => None
@@ -429,7 +469,7 @@ fn instrument_for(
   let next_call = make_next_call(tree, walker, iteration)
   let next_twins = twin_clauses(mut context, innermost_region(walker).clauses)
   let final_next = charge_next(lookups, mut context, tree, with_innermost_clauses(walker, next_twins), next_call, frame)
-  let walked_body = instrument_block(lookups, mut context, tree, with_defined(inner, list_block_definitions(bindings)), body)
+  let walked_body = instrument_block(lookups, mut context, tree, with_bound(inner, at_body.copy()), body)
   let bound_items = list_pure_charges(lookups, bindings, false)
   var body_statements = start_iteration(lookups, mut context, inner, origin, frame)
   mut body_statements.append(charge_next(lookups, mut context, tree, inner, next_call, frame))

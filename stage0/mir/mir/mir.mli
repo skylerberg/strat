@@ -4,6 +4,7 @@ end
 
 module Graph = Graph
 module Lent_roots = Lent_roots
+module Bound = Bound
 
 include module type of struct
   include Walk

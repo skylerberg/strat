@@ -261,7 +261,7 @@ and jump =
   | Written_unreachable
   | Todo
 
-and body = {
+and body = private {
   parameters : local list;
   captures : local list;
   locals : local_info array;
@@ -291,6 +291,20 @@ and t = {
   ghosts : ghost_declaration array;
   ghost_functions : ghost_function array;
 }
+
+val reaches_end : statement list -> bool
+
+val make_body :
+  parameters:local list ->
+  captures:local list ->
+  locals:local_info array ->
+  statements:statement list ->
+  is_functional:bool ->
+  value_type:Types.ty option ->
+  modifies:Types.modified list ->
+  body
+
+val with_statements : body -> statement list -> body
 
 type 'code default = { variant : string option; name : string; value : 'code }
 type conditional_use = { capability : Types.capability; unless : formula list }

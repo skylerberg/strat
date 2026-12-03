@@ -315,15 +315,25 @@ let instrument_costs (database : Tracker.t) recorder (key : Names.key) (lookups 
       list_callees = Structural_key.memoize (list_callees database recorder);
     }
   in
+  let checked ~after_stage tree =
+    Mir.Bound.check ~after_stage ~definition:(Names.show_key key) tree;
+    tree
+  in
   let instrumented =
     lazy
       (match lookups.mir.read_body_part key with
       | Body code ->
+          let lowered = checked ~after_stage:"lowering" code.tree in
           Mir.Body
-            { code with tree = Cost_bounds.instrument cost_lookups ~definition:key.path code.tree }
+            {
+              code with
+              tree =
+                checked ~after_stage:"cost_bounds"
+                  (Cost_bounds.instrument cost_lookups ~definition:key.path lowered);
+            }
       | No_code -> (
           match Cost_bounds.instrument_type cost_lookups ~path:key.path with
-          | Some tree -> Mir.Body (Mir_builder.make_code tree)
+          | Some tree -> Mir.Body (Mir_builder.make_code (checked ~after_stage:"cost_bounds" tree))
           | None -> No_code)
       | Initializer _ as part -> part)
   in

@@ -1,6 +1,7 @@
 include Tree
 module Graph = Graph
 module Lent_roots = Lent_roots
+module Bound = Bound
 include Walk
 include Parts
 

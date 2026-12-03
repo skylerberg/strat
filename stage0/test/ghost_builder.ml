@@ -22,7 +22,7 @@ let find_first_origin (code : Mir.t) =
   | [] -> failwith "a body with no statement"
 
 let prepend statements (code : Mir.t) =
-  { code with body = { code.body with statements = statements @ code.body.statements } }
+  { code with body = Mir.with_statements code.body (statements @ code.body.statements) }
 
 type parameter_key = Read_local of Mir.local_kind | Position of int
 
@@ -240,7 +240,7 @@ let rewrite_first is_wanted rewrite (code : Mir.t) =
     | statement :: rest -> statement :: replace rest
     | [] -> failwith "the body has no such statement"
   in
-  { code with body = { code.body with statements = replace code.body.statements } }
+  { code with body = Mir.with_statements code.body (replace code.body.statements) }
 
 let append (block : Mir.block) statements =
   { block with statements = block.statements @ statements }

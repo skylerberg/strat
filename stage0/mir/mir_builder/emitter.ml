@@ -661,16 +661,8 @@ let continue_ builder origin =
 
 let finish ?(captures = []) ?(is_functional = false) ?value_type ?(modifies = []) builder
     ~parameters : Mir.body =
-  if builder.reaches then raise_bug "a body whose end control reaches";
-  {
-    parameters;
-    captures;
-    locals = collect_locals builder;
-    statements = statements builder;
-    is_functional;
-    value_type;
-    modifies;
-  }
+  Mir.make_body ~parameters ~captures ~locals:(collect_locals builder)
+    ~statements:(statements builder) ~is_functional ~value_type ~modifies
 
 let build_formula builder ~origin ~type_ (build : unit -> Mir.local list * Mir.operand option) :
     Mir.formula =

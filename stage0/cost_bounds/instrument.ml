@@ -30,8 +30,8 @@ type loop_frame = {
   iterations : int;
   broke : int;
   is_in_cycle : bool;
-  defined_at_entry : int list;
-  bound : int list;
+  defined_at_entry : Mir.Bound.t;
+  at_body : Mir.Bound.t;
   range_start : Mir.operand option;
 }
 
@@ -54,7 +54,7 @@ type walker = {
   entry_values : Term.t list;
   boundary : boundary option;
   capabilities : Path.t list;
-  defined : int list;
+  bound : Mir.Bound.t;
 }
 
 type selection = Charged of Model.charge | Fails of Catalog.Ghost.generated_check
@@ -1261,8 +1261,10 @@ let budget_at_return walker clause ~returned =
   | Order _ -> Option.map Term.at_least_zero limit
   | At_most _ | Exactly _ -> limit
 
-let read_defined walker ~(origin : Source.origin) defined local =
-  if List.mem local defined then Some (Term.Read (use_local walker.body local origin)) else None
+let read_bound walker ~(origin : Source.origin) is_bound local =
+  if is_bound local then Some (Term.Read (use_local walker.body local origin)) else None
+
+let is_bound_at_head (frame : loop_frame) local = Mir.Bound.is_bound frame.at_body local
 
 let potential_where walker clause (formula : Mir.formula) ~read ~visited =
   Option.bind (read_formula_arguments walker formula ~read) (fun base ->
@@ -1279,19 +1281,21 @@ let scaled_potential walker clause formula ~read ~visited =
 
 let head_potential walker clause (frame : loop_frame) (formula : Mir.formula) =
   scaled_potential walker clause formula ~visited:Visited_at_head
-    ~read:(read_defined walker ~origin:formula.origin (frame.defined_at_entry @ frame.bound))
+    ~read:(read_bound walker ~origin:formula.origin (is_bound_at_head frame))
 
 let defined_potential walker clause (frame : loop_frame) (formula : Mir.formula) =
   scaled_potential walker clause formula ~visited:No_visited
-    ~read:(read_defined walker ~origin:formula.origin frame.defined_at_entry)
+    ~read:(read_bound walker ~origin:formula.origin (Mir.Bound.is_bound frame.defined_at_entry))
 
 let entry_potential walker clause (frame : loop_frame) (formula : Mir.formula) =
   scaled_potential walker clause formula ~visited:Empty_visited ~read:(fun local ->
-      match read_defined walker ~origin:formula.origin frame.defined_at_entry local with
+      match
+        read_bound walker ~origin:formula.origin (Mir.Bound.is_bound frame.defined_at_entry) local
+      with
       | Some value -> Some value
       | None -> (
           match frame.range_start with
-          | Some start when List.mem local frame.bound -> Some (read_value start)
+          | Some start when Mir.Bound.is_bound frame.at_body local -> Some (read_value start)
           | Some _ | None -> None))
 
 let entry_value clause =
@@ -1424,7 +1428,7 @@ let potential_clause walker (loop : Mir.loop) ~resource ~shape_of ~holds_when ~o
   let is_refundable =
     Option.is_some
       (potential_where walker clause formula ~visited:No_visited
-         ~read:(read_defined walker ~origin:formula.origin walker.defined))
+         ~read:(read_bound walker ~origin:formula.origin (Mir.Bound.is_bound walker.bound)))
   in
   if is_refundable then
     { clause with shape = with_exit (Some (Ghosts.declare_counter ghosts ~origin)) }
@@ -1521,8 +1525,8 @@ let changed_parts walker (blocks : Mir.block list) ~cursor ~origin =
   List.filter_map
     (fun local ->
       let type_ = walker.body.locals.(local).type_ in
-      if List.mem local walker.defined && Potentials.holds_potential walker.context type_ then
-        Some (Value (use_local walker.body local origin))
+      if Mir.Bound.is_bound walker.bound local && Potentials.holds_potential walker.context type_
+      then Some (Value (use_local walker.body local origin))
       else None)
     (List.sort_uniq Int.compare (Option.to_list cursor @ list_changed_locals blocks))
   @ provider_parts walker
@@ -1706,7 +1710,7 @@ let assign_entry_values walker ~origin (frame : loop_frame) =
         | Remaining _ | Fixed _ | Written_budget _ -> [])
       walker.region.clauses
 
-let enter_loop walker ~(loop : Mir.loop) ~blocks ~cursor ~bound ~range_start ~count =
+let enter_loop walker ~(loop : Mir.loop) ~blocks ~cursor ~at_body ~range_start ~count =
   let origin = loop.origin in
   let ghosts = walker.context.ghosts in
   let iterations = Ghosts.declare_counter ghosts ~origin in
@@ -1721,8 +1725,8 @@ let enter_loop walker ~(loop : Mir.loop) ~blocks ~cursor ~bound ~range_start ~co
       iterations;
       broke;
       is_in_cycle = contains_cycle_call walker blocks;
-      defined_at_entry = walker.defined;
-      bound;
+      defined_at_entry = walker.bound;
+      at_body;
       range_start;
     }
   in
@@ -1815,60 +1819,95 @@ let finish_loop walker inner ~(statement : Mir.statement) ~(loop : Mir.loop) (fr
   @ [ { statement with kind } ]
   @ charge_loop_exit inner ~origin frame
 
-let list_defined_locals (statement : Mir.statement) =
-  match statement.kind with
-  | Basic
-      ( Assign { target = { root = Local local; projections = [] }; _ }
-      | Call { destination = Some { root = Local local; projections = [] }; _ }
-      | Lend { part = local; _ } )
-  | Choose { target = { root = Local local; projections = []; _ }; _ }
-  | Provide { target = { root = Local local; projections = []; _ }; _ } ->
-      [ local ]
-  | Basic (Live locals) -> locals
-  | Basic
-      ( Assign _ | Call _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
-      | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
-  | Choose _ | Provide _ | Assert_by_bit_vector _ | While _ | For _ | Fork _ | Resume _ | Yield _
-  | Jump _ ->
-      []
-
-let list_block_definitions (block : Mir.block) =
-  List.concat_map list_defined_locals block.statements
-
 let rec instrument_block walker (block : Mir.block) : Mir.block =
   { block with statements = instrument_statements walker block.statements }
 
 and instrument_statements walker statements =
   let _, instrumented =
     List.fold_left
-      (fun (walker, instrumented) statement ->
-        ( { walker with defined = list_defined_locals statement @ walker.defined },
-          List.rev_append (instrument_statement walker statement) instrumented ))
+      (fun (walker, instrumented) (statement : Mir.statement) ->
+        let instrumented =
+          match statement.kind with
+          | Jump jump -> instrument_jump walker instrumented statement jump
+          | _ -> List.rev_append (instrument_statement walker statement) instrumented
+        in
+        ({ walker with bound = Mir.Bound.after walker.bound statement }, instrumented))
       (walker, []) statements
   in
   List.rev instrumented
 
-and instrument_choice walker : Mir.choice -> Mir.choice = function
+and instrument_jump walker instrumented (statement : Mir.statement) (jump : Mir.jump) =
+  let origin = statement.origin in
+  let leave (frame_walker, frame) = (frame, remeasure frame_walker ~origin frame) in
+  let remeasured, at_jump =
+    match (jump, walker.region.kind) with
+    | Return returned, _ ->
+        let loops = enclosing_loops walker in
+        ( List.map leave loops,
+          List.concat_map (fun (at_loop, frame) -> charge_loop_exit at_loop ~origin frame) loops
+          @ return_goals (function_walker walker) ~origin ~returned )
+    | Break, Loop_region frame ->
+        ([ leave (walker, frame) ], [ Ghosts.assign ~origin frame.broke Term.one ])
+    | Continue, Loop_region frame -> ([ leave (walker, frame) ], [])
+    | (Break | Continue), (Definition_region | Lambda_region)
+    | (Cancel _ | Unreachable | Written_unreachable | Todo), _ ->
+        ([], [])
+  in
+  let rec split_scope_ends ended = function
+    | ({ kind = Basic (Dead _ | Loan_end _); _ } as scope_end : Mir.statement) :: earlier ->
+        split_scope_ends (scope_end :: ended) earlier
+    | earlier -> (ended, earlier)
+  in
+  let scope_ends, earlier = split_scope_ends [] instrumented in
+  let ends_entry_local ((frame : loop_frame), _) (scope_end : Mir.statement) =
+    match scope_end.kind with
+    | Basic (Dead ended) -> List.exists (Mir.Bound.is_bound frame.defined_at_entry) ended
+    | _ -> false
+  in
+  let rec place pending = function
+    | [] -> List.concat_map snd pending
+    | scope_end :: later ->
+        let due, waiting =
+          List.partition (fun leaving -> ends_entry_local leaving scope_end) pending
+        in
+        List.concat_map snd due @ (scope_end :: place waiting later)
+  in
+  List.rev_append (place remeasured scope_ends @ at_jump @ [ statement ]) earlier
+
+and instrument_choice walker : Mir.choice -> Mir.choice =
+  let after (block : Mir.block) walker =
+    { walker with bound = Mir.Bound.after_statements walker.bound block.statements }
+  in
+  function
   | Conditional { condition; then_; else_ } ->
+      let tested = after condition walker in
       Conditional
         {
           condition = instrument_block walker condition;
-          then_ = instrument_block walker then_;
-          else_ = instrument_block walker else_;
+          then_ = instrument_block tested then_;
+          else_ = instrument_block tested else_;
         }
   | Cases cases ->
       Cases
         (List.map
            (fun (case : Mir.case) ->
+             let tested = after case.tests walker in
+             let guarded =
+               Option.fold ~none:tested ~some:(fun guard -> after guard tested) case.guard
+             in
              {
                Mir.tests = instrument_block walker case.tests;
-               guard = Option.map (instrument_block walker) case.guard;
-               value = instrument_block walker case.value;
+               guard = Option.map (instrument_block tested) case.guard;
+               value = instrument_block guarded case.value;
              })
            cases)
   | Connective { connective; left; right } ->
       Connective
-        { connective; left = instrument_block walker left; right = instrument_block walker right }
+        {
+          connective;
+          left = instrument_block walker left;
+          right = instrument_block (after left walker) right;
+        }
 
 and instrument_statement walker (statement : Mir.statement) : Mir.statement list =
   let origin = statement.origin in
@@ -1931,30 +1970,11 @@ and instrument_statement walker (statement : Mir.statement) : Mir.statement list
               };
         };
       ]
-  | Jump (Return returned) -> leave_for_return walker ~origin ~returned @ [ statement ]
-  | Jump Break -> (
-      match walker.region.kind with
-      | Loop_region frame ->
-          remeasure walker ~origin frame @ [ Ghosts.assign ~origin frame.broke Term.one; statement ]
-      | Definition_region | Lambda_region -> [ statement ])
-  | Jump Continue -> (
-      match walker.region.kind with
-      | Loop_region frame -> remeasure walker ~origin frame @ [ statement ]
-      | Definition_region | Lambda_region -> [ statement ])
+  | Jump jump -> List.rev (instrument_jump walker [] statement jump)
   | While { loop; condition; body; failed; compared } ->
       instrument_while walker statement ~loop ~condition ~body ~failed ~compared
   | For { loop; iteration; part; elements; bindings; body } ->
       instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~body
-
-and leave_for_return walker ~origin ~returned =
-  let loops = enclosing_loops walker in
-  let exits =
-    List.concat_map
-      (fun (at_loop, frame) ->
-        remeasure at_loop ~origin frame @ charge_loop_exit at_loop ~origin frame)
-      loops
-  in
-  exits @ return_goals (function_walker walker) ~origin ~returned
 
 and return_goals walker ~origin ~returned =
   let exit_measurement =
@@ -1985,8 +2005,8 @@ and return_goals walker ~origin ~returned =
 and instrument_while walker statement ~loop ~condition ~body ~failed ~compared =
   let origin = loop.origin in
   let inner, frame, missing =
-    enter_loop walker ~loop ~blocks:[ condition; body ] ~cursor:None ~bound:[] ~range_start:None
-      ~count:None
+    enter_loop walker ~loop ~blocks:[ condition; body ] ~cursor:None ~at_body:walker.bound
+      ~range_start:None ~count:None
   in
   let loop_twins = List.map twin inner.region.clauses in
   let enclosing_twins = List.map twin walker.region.clauses in
@@ -2001,7 +2021,9 @@ and instrument_while walker statement ~loop ~condition ~body ~failed ~compared =
     }
   in
   let body =
-    instrument_block { inner with defined = list_block_definitions condition @ inner.defined } body
+    instrument_block
+      { inner with bound = Mir.Bound.after_statements inner.bound condition.statements }
+      body
   in
   let body =
     {
@@ -2014,7 +2036,7 @@ and instrument_while walker statement ~loop ~condition ~body ~failed ~compared =
   in
   let failed =
     transfer walker ~origin ~factor:Term.one enclosing_twins walker.region.clauses
-    @ List.concat_map (instrument_statement walker) failed
+    @ instrument_statements walker failed
   in
   finish_loop walker inner ~statement ~loop frame ~missing ~before_loop:[]
     ~rebuilt:(fun ~exit_goals loop ->
@@ -2053,9 +2075,16 @@ and instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~
     | Pull _ | Range _ -> None
   in
   let range_start = match iteration with Range { start; _ } -> Some start | Pull _ -> None in
+  let at_entry =
+    Option.fold ~none:walker.bound
+      ~some:(fun (elements : Mir.elements) ->
+        Mir.Bound.after_statements walker.bound elements.count.statements)
+      elements
+  in
+  let at_body = Mir.Bound.at_for_body at_entry ~part ~bindings in
   let inner, frame, missing =
-    enter_loop walker ~loop ~blocks:[ bindings; body ] ~cursor
-      ~bound:(list_block_definitions bindings) ~range_start
+    enter_loop { walker with bound = at_entry } ~loop ~blocks:[ bindings; body ] ~cursor ~at_body
+      ~range_start
       ~count:(if is_counted then Some count else None)
   in
   let next_twins = List.map twin walker.region.clauses in
@@ -2094,9 +2123,7 @@ and instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~
   let final_next =
     charge_next { walker with region = { walker.region with clauses = next_twins } }
   in
-  let body =
-    instrument_block { inner with defined = list_block_definitions bindings @ inner.defined } body
-  in
+  let body = instrument_block { inner with bound = at_body } body in
   let bound =
     charge_region inner ~origin
       (select_pure_items
@@ -2180,10 +2207,8 @@ let instrument_body walker (body : Mir.body) ~entry =
   let origin =
     match body.statements with first :: _ -> first.origin | [] -> walker.context.origin
   in
-  {
-    body with
-    statements = entry () @ pay walker ~origin @ instrument_statements walker body.statements;
-  }
+  Mir.with_statements body
+    (entry () @ pay walker ~origin @ instrument_statements walker body.statements)
 
 type lambda_site = { function_type : Types.function_type; site : Source.origin }
 
@@ -2318,7 +2343,7 @@ let instrument_lambda walker ~lambda { function_type; site } (body : Mir.body) =
           boundary = None;
           provided = [];
           capabilities = list_capabilities function_type.uses;
-          defined = body.parameters @ body.captures;
+          bound = Mir.Bound.at_entry body;
         }
       in
       let boundary, measure_entry = make_boundary lambda_walker body ~origin:site in
@@ -2477,7 +2502,7 @@ let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
           entry_values = List.map (declare_entry_value context code.body) code.body.parameters;
           boundary = None;
           capabilities = definition_capabilities lookups definition;
-          defined = code.body.parameters @ code.body.captures;
+          bound = Mir.Bound.at_entry code.body;
         }
       in
       let boundary, measure_entry =

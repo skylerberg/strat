@@ -27,16 +27,10 @@ let instrument_type (lookups : Context.lookups) ~path =
           is_bound_from_a_local = false;
         }
       in
-      let body : Mir.body =
-        {
-          parameters = [ 0 ];
-          captures = [];
-          locals = [| self |];
-          statements = [];
-          is_functional = false;
-          value_type = None;
-          modifies = [];
-        }
+      let return : Mir.statement = { kind = Jump (Return None); origin } in
+      let body =
+        Mir.make_body ~parameters:[ 0 ] ~captures:[] ~locals:[| self |] ~statements:[ return ]
+          ~is_functional:false ~value_type:None ~modifies:[]
       in
       let code : Mir.t = { body; lambdas = [||]; ghosts = [||]; ghost_functions = [||] } in
       let ghosts = Ghosts.create code in
@@ -83,5 +77,8 @@ let instrument_type (lookups : Context.lookups) ~path =
       in
       Some
         (Ghosts.finish ghosts
-           { code with body = { body with statements = context.entry @ nonnegative @ covered } })
+           {
+             code with
+             body = Mir.with_statements body (context.entry @ nonnegative @ covered @ [ return ]);
+           })
   | _ -> None
