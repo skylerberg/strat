@@ -871,6 +871,25 @@ let () =
             Parsed (Support.parse_file "app.main");
             Parsed (Support.parse_file "app.main/other");
           ]);
+  Harness.test
+    "moving a definition back from another file of its module recomputes no definition's part"
+    (fun () ->
+      expect_recomputed
+        (list_propagated
+           ~before:
+             [
+               ("app.main", "public fn caller() -> Int64 { callee(1) }\n");
+               ("app.main/other", "fn callee(x: Int64) -> Int64 { x + 1 }\n");
+             ]
+           ~after:[ ("app.main", callee_and_caller); ("app.main/other", "") ])
+        ~exactly:
+          [
+            Import_check (Support.parse_file "app.main");
+            Import_check (Support.parse_file "app.main/other");
+            Declared (Support.parse_module "app.main");
+            Parsed (Support.parse_file "app.main");
+            Parsed (Support.parse_file "app.main/other");
+          ]);
   Harness.test "an edit to a body recomputes no part of a caller" (fun () ->
       expect_untouched
         (list_propagated
