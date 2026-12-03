@@ -19,9 +19,7 @@ let substitute_target substitution (target : Mir.operand Mir.target) : Mir.opera
         }
   | Capability_method _ | Indirect _ -> target
 
-let maximum_depth = 8
-
-let rec of_named_at ~depth (context : Context.t) (named : Callees.named) metric =
+let rec of_named_at ~evaluating (context : Context.t) (named : Callees.named) metric =
   let is_candidate (clause : Callees.clause) =
     clause.cost.resource = Metric metric && clause.cost.holds_when = []
   in
@@ -32,14 +30,15 @@ let rec of_named_at ~depth (context : Context.t) (named : Callees.named) metric 
         match clause.cost.bound with
         | Order_of formula | At_most formula | Exactly formula -> formula
       in
-      if depth > maximum_depth || Written.reads_a_parameter formula then None
+      if List.exists (Path.equal named.path) evaluating || Written.reads_a_parameter formula then
+        None
       else
         let written = Written.parameterize { formula with parameters = [] } in
         let extras =
           List.map
             (function
               | Written.Callee_cost_term { metric; callee } ->
-                  of_term_at ~depth:(depth + 1) context metric callee
+                  of_term_at ~evaluating:(named.path :: evaluating) context metric callee
                     ~substitution:clause.substitution
                     ~provided:(fun _ _ -> None)
                     ~function_value:(fun _ -> None)
@@ -67,16 +66,17 @@ let rec of_named_at ~depth (context : Context.t) (named : Callees.named) metric 
                    (Model.of_term (Model.of_constant (Offset clause.owner)) Term.one))
           | At_most _ | Exactly _ -> Some value)
 
-and of_term_at ~depth (context : Context.t) metric target ~substitution ~provided ~function_value =
+and of_term_at ~evaluating (context : Context.t) metric target ~substitution ~provided
+    ~function_value =
   match Callees.resolve context.lookups (substitute_target substitution target) with
-  | Named named -> of_named_at ~depth context named metric
+  | Named named -> of_named_at ~evaluating context named metric
   | Bound_method { self_type; method_ } ->
       Some
         (Model.of_term Model.exact
            (Term.counter (Context.find_atom context (Bound_method { self_type; method_; metric }))))
   | Provider_method { capability; name } -> (
       match provided capability name with
-      | Some named -> of_named_at ~depth context named metric
+      | Some named -> of_named_at ~evaluating context named metric
       | None ->
           Some
             (Model.of_term Model.exact
@@ -86,7 +86,7 @@ and of_term_at ~depth (context : Context.t) metric target ~substitution ~provide
   | Function_value operand -> function_value operand
   | Intrinsic _ -> Some Model.nothing
 
-let of_named context named metric = of_named_at ~depth:0 context named metric
+let of_named context named metric = of_named_at ~evaluating:[] context named metric
 
 let of_term context metric target ~substitution ~provided ~function_value =
-  of_term_at ~depth:0 context metric target ~substitution ~provided ~function_value
+  of_term_at ~evaluating:[] context metric target ~substitution ~provided ~function_value

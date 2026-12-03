@@ -353,7 +353,9 @@ is resolved at the call:
 
 A term whose instantiated bound mentions a parameter has no value, and
 the pass asserts the check `CalleeCostUndefined` where the clause is
-used (U10). Inference guarantees that callee cost terms in a clause
+used (U10). So has a term whose bound reaches the same callee again
+through its own callee cost terms, such as `f` bounded by `time(g)` and
+`g` by `time(f)`: each would be defined through itself. Inference guarantees that callee cost terms in a clause
 occur only as factors of its summands, at most once in each, so the
 clause is multilinear in them. The pass reads the coefficient of each
 monomial by evaluating the clause's ghost function with each term set
