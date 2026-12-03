@@ -1,5 +1,6 @@
 use support.language
 use syntax
+use syntax.walk
 use type_checker.catalog_inference
 use type_checker.core
 use type_checker.interface
@@ -286,7 +287,12 @@ fn check_callee_costs(
 {
   for recorded in operands {
     if state.tables.elaborations.get(recorded.origin) is Some(Some(SpecificationCall(CalleeCost(metric, callee)))) {
-      if !is_callee_cost_defined(mut state, program, interface_table, metric, callee, clause) {
+      if clause == catalog_inference.CalleeCostClause.Potential && is_bound_method(state, callee) {
+        report(
+          mut state.diagnostics,
+          catalog_inference.InferenceDiagnostic.BoundMethodInPotential(origin: recorded.origin, operand: recorded.operand.copy()),
+        )
+      } else if !is_callee_cost_defined(mut state, program, interface_table, metric, callee, clause) {
         report(
           mut state.diagnostics,
           catalog_inference.InferenceDiagnostic.UndefinedCalleeCost(
@@ -297,6 +303,57 @@ fn check_callee_costs(
         )
       }
     }
+  }
+}
+
+fn collect_linear_operands(
+  value: syntax.Expression,
+  operands: List[interface.ElaboratedCostOperand],
+  nonlinear: mut List[interface.ElaboratedCostOperand],
+) -> List[interface.ElaboratedCostOperand] {
+  for recorded in operands {
+    if recorded.origin == value.id {
+      return [recorded.copy()]
+    }
+  }
+  match value.kind {
+    Binary(operator: Operation(Arithmetic(Add | Subtract)), left, right, ..) => {
+      var linear = collect_linear_operands(left, operands, mut nonlinear)
+      mut linear.append(collect_linear_operands(right, operands, mut nonlinear))
+      linear
+    }
+    Binary(operator: Operation(Arithmetic(Multiply)), left, right, ..) => {
+      var linear = collect_linear_operands(left, operands, mut nonlinear)
+      let right_operands = collect_linear_operands(right, operands, mut nonlinear)
+      for left_operand in linear {
+        if right_operands.any(fn(right_operand) {
+          right_operand.operand.cost_function == left_operand.operand.cost_function
+            && right_operand.operand.callee == left_operand.operand.callee
+        }) {
+          mut nonlinear.push(left_operand.copy())
+        }
+      }
+      mut linear.append_items(right_operands)
+      linear
+    }
+    Parenthesized(inner) | Prefix(operator: Negate, operand: inner) => collect_linear_operands(inner, operands, mut nonlinear)
+    _ => []
+  }
+}
+
+fn check_linear_operands(state: mut InferenceState, value: syntax.Expression, operands: List[interface.ElaboratedCostOperand]) {
+  var nonlinear: List[interface.ElaboratedCostOperand] = []
+  let linear = collect_linear_operands(value, operands, mut nonlinear)
+  for recorded in operands {
+    if !linear.any(fn(known) { known.origin == recorded.origin }) {
+      mut nonlinear.push(recorded.copy())
+    }
+  }
+  for recorded in nonlinear {
+    report(
+      mut state.diagnostics,
+      catalog_inference.InferenceDiagnostic.NonlinearCalleeCost(origin: recorded.origin, operand: recorded.operand.copy()),
+    )
   }
 }
 
@@ -311,13 +368,9 @@ fn check_potential_clause(
   uses Panic, RunForever
 {
   check_integer_clause(mut state, program, interface_table, env, value, subject)
-  check_callee_costs(
-    mut state,
-    program,
-    interface_table,
-    operands: read_cost_operands(state, interface_table, value),
-    clause: catalog_inference.CalleeCostClause.Potential,
-  )
+  let operands = read_cost_operands(state, interface_table, value)
+  check_callee_costs(mut state, program, interface_table, operands, clause: catalog_inference.CalleeCostClause.Potential)
+  check_linear_operands(mut state, value, operands)
 }
 
 fn check_cost_clause(state: mut InferenceState, program: names.Program, interface_table: interface.InterfaceTable, env: Env, cost_clause: syntax.CostClause)
@@ -326,6 +379,9 @@ fn check_cost_clause(state: mut InferenceState, program: names.Program, interfac
   check_resource(mut state, program, cost_clause.resource)
   match cost_clause.bound {
     BigO(bound_expr) | AtMost(bound_expr) | Exactly(bound_expr) => {
+      if cost_clause.is_amortized && !(cost_clause.resource is Metric(metric: Time)) {
+        report(mut state.diagnostics, catalog_inference.InferenceDiagnostic.AmortizedOtherResource(origin: bound_expr.id))
+      }
       let operands = read_cost_operands(state, interface_table, value: bound_expr)
       for recorded in operands {
         check_cost_operand(mut state.diagnostics, cost_clause, recorded)
@@ -345,6 +401,63 @@ fn check_cost_clause(state: mut InferenceState, program: names.Program, interfac
         operands,
         clause: catalog_inference.CalleeCostClause.CostBound,
       )
+      check_linear_operands(mut state, bound_expr, operands)
+    }
+  }
+}
+
+type BoundReads(mut_parameters: List[String], is_self_mut: Bool, reads_result: Bool, reads_mut: Bool)
+
+impl walk.Visitor for BoundReads {
+  fn visit_expression(mut self, expression: syntax.Expression) {
+    match expression.kind {
+      Name(name) => {
+        if name.text == "result" {
+          self.reads_result = true
+        }
+        if self.mut_parameters.contains(name.text) {
+          self.reads_mut = true
+        }
+      }
+      SelfValue => if self.is_self_mut {
+        self.reads_mut = true
+      }
+      _ => {}
+    }
+  }
+}
+
+fn read_bound_expression(bound: syntax.Bound) -> view syntax.Expression {
+  match bound {
+    BigO(value) | AtMost(value) | Exactly(value) => value
+  }
+}
+
+fn check_function_costs(state: mut InferenceState, clauses: List[syntax.Clause], mut_parameters: List[String], is_self_mut: Bool) {
+  var costs: List[syntax.CostClause] = []
+  for clause in clauses {
+    if clause.kind is Cost(clause: cost_clause) {
+      mut costs.push(cost_clause.copy())
+    }
+  }
+  for cost_clause in costs {
+    let bound = read_bound_expression(cost_clause.bound)
+    var reads = BoundReads(mut_parameters: mut_parameters.copy(), is_self_mut: is_self_mut, reads_result: false, reads_mut: false)
+    walk.walk_expression(mut reads, bound)
+    if reads.reads_result && reads.reads_mut {
+      report(mut state.diagnostics, catalog_inference.InferenceDiagnostic.ResultWithMutParameter(origin: bound.id))
+    }
+    if cost_clause.is_expected
+      && !costs.any(fn(plain) {
+        !plain.is_expected
+          && plain.resource is Metric(metric: plain_metric)
+          && cost_clause.resource is Metric(metric: expected_metric)
+          && plain_metric == expected_metric
+          && plain.is_amortized == cost_clause.is_amortized
+          && plain.bound is BigO(_)
+      })
+    {
+      report(mut state.diagnostics, catalog_inference.InferenceDiagnostic.ExpectedWithoutPlainBound(origin: bound.id))
     }
   }
 }
