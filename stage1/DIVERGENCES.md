@@ -44,13 +44,6 @@ do not want to pot them.
 | stage0 test | Divergence | Verdict |
 |---|---|---|
 | "a match on a type whose field failed to resolve reports nothing more" | A field of `Broken`'s variant `B` names an unknown type. stage1 then has no interface for `Broken`, and reports the arm `A` as `types.unknown_variant` after the resolver's `resolve.unknown_name`. stage0 reports only the unknown name. | Regression |
-| "code that builds a type that failed to parse reports nothing more" | `type Entry = { name: String }` does not parse. stage1 reports `Entry(name: …)` as `types.not_a_record`; stage0 reports nothing beyond the syntax error. | Regression |
-
-## Interfaces
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "a trait whose header did not parse satisfies every bound that names it" | stage1 reports `types.unsatisfied_bound` at a bound that names a trait whose header did not parse. | Regression |
 
 ## Core forms
 
@@ -114,6 +107,7 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
+| "a part with a syntax error is not checked, and the other definitions are" | stage1 stops after parsing a program with a syntax error, so it checks none of its definitions until the syntax errors are fixed. A later layer never handles a definition that the parser could not read. | Neutral |
 | "a bound that a literal local's default type fails and several of its types meet is one error that says to declare the local with a type" | stage1 reports the mismatch without the note that says where the literal local took its default type and that it should be declared with a type. | Regression |
 | "a bound that a literal local's default type fails is one error that says to declare the local with a type" | As above. | Regression |
 | "a literal local given its default type by a member read is one error, with a note, that says to declare the local with a type" | As above. | Regression |
@@ -226,5 +220,4 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a file with a syntax error reports no unused import" | stage1 reports `resolve.unused_import` in a file whose syntax error hides the import's use. | Regression |
-| "an import used only in a part the parser could not read is not unused" | As above. | Regression |
+| "impls rejected for different function type arguments have distinct keys" | stage1 stops after parsing a program with a syntax error, so it declares no definition of the file, and no impl has a key. | Neutral |
