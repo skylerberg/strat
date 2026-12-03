@@ -19,14 +19,10 @@ do not want to pot them.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a definition records where its syntax errors are" | stage0 parses each definition apart and stores its tree with spans relative to the definition's base, so that a moved definition keeps an equal tree and the database reuses what was computed from it. stage1 parses a file whole, with spans from the start of the file, and records no positions per definition. Without an incremental database nothing reads the relative positions. | Neutral |
+| "a definition records where its syntax errors are" | stage1 stops after parsing a file with a syntax error, so a definition's positions record no syntax errors. | Neutral |
 | "a missing body's syntax error is where the body starts" | As above. | Neutral |
-| "spans are relative to the definition" | As above. | Neutral |
-| "moving a definition changes nothing in its tree" | As above. | Neutral |
-| "interpolations are parsed with the definition's base" | As above. | Neutral |
-| "a definition's diagnostics are placed in the file by its base" | As above. | Neutral |
 | "moving a broken definition changes nothing in its tree" | As above. | Neutral |
-| "an example's diagnostics include those of the methods declared inside it" | As above: stage1 has no parse of one definition apart from its file. | Neutral |
+| "an example's diagnostics include those of the methods declared inside it" | stage1 has no parse of one definition apart from its file. | Neutral |
 | "a definition whose header did not parse keeps its keyword and name" | stage1's parser returns no tree for a file with a syntax error, so its tree holds no error nodes and records no broken parts. The pipeline stops after parsing, and no later pass reads a broken definition. | Neutral |
 | "a failed const keeps its name" | As above. | Neutral |
 | "a failed definition keeps its visibility" | As above. | Neutral |
