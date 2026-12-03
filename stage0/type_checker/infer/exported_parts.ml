@@ -70,40 +70,23 @@ let check_clauses (state : State.state) (name : Syntax.name) clauses =
           (list_hidden_names state id))
       (list_nodes_within state ~clauses:requires_and_costs)
 
-let list_pattern_fields (value : Syntax.expression) =
-  let fields = ref [] in
-  Syntax_walk.walk_expression
-    {
-      Syntax_walk.ignore_all with
-      pattern =
-        (fun (pattern : Syntax.pattern) ->
-          match pattern.kind with
-          | Variant { fields = Some written; _ } | Record written ->
-              List.iter
-                (fun (field : Syntax.pattern_field) ->
-                  match field.kind with
-                  | Named_field (name, _) -> fields := (field.id, name.text) :: !fields
-                  | Field { kind = Binding name; _ } -> fields := (field.id, name.text) :: !fields
-                  | Field _ | Rest -> ())
-                written
-          | _ -> ());
-    }
-    value;
-  List.rev !fields
+let list_destructured_fields (state : State.state) id =
+  let fields_of type_ fields =
+    match State.zonk state type_ with
+    | Types.Named { path; _ } when Path.equal path state.key.path -> List.map fst fields
+    | _ -> []
+  in
+  match state.tables.patterns.(id) with
+  | Some (Variant_pattern { type_; fields; _ } | Record_pattern { type_; fields }) ->
+      fields_of type_ fields
+  | Some (Binding_pattern _ | Constant_pattern _ | Literal_pattern _) | None -> []
 
 let check_potential_bound (state : State.state) (clause : Syntax.type_clause) =
-  (match clause.kind with
-  | Potential_bound value ->
-      List.iter
-        (fun (id, field) ->
-          State.report state (Field_in_potential_bound { at = Written id; field }))
-        (list_pattern_fields value)
-  | Type_invariant _ | Derives _ | Potential _ -> ());
   List.iter
     (fun id ->
-      Option.iter
+      List.iter
         (fun field -> State.report state (Field_in_potential_bound { at = Written id; field }))
-        (find_field_read state id);
+        (Option.to_list (find_field_read state id) @ list_destructured_fields state id);
       List.iter
         (fun hidden -> State.report state (Hidden_in_potential_bound { at = Written id; hidden }))
         (list_hidden_names state id))
