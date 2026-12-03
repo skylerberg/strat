@@ -49,7 +49,13 @@ type EscapingRoot =
 
 type Action =
   | Read(place: TrackedPlace)
-  | Move(place: TrackedPlace, move_type: types.Type, is_returned: Bool, is_captured: Bool)
+  | Move(
+      place: TrackedPlace,
+      move_type: types.Type,
+      is_returned: Bool,
+      is_captured: Bool,
+      is_inside_view: Bool,
+    )
   | MoveOutOfLent
   | Mutate(place: TrackedPlace, modified: List[TrackedPlace])
   | CallModifyingFunction(place: TrackedPlace)
@@ -339,35 +345,34 @@ fn find_held_root(builder: ActionsBuilder, place: mir.Place) -> Option[HeldRootM
   }
 }
 
+fn make_tracked_place(root: own PlaceRoot, projections: List[mir.Projection]) -> TrackedPlace {
+  var steps: List[PlaceStep] = []
+  for projection in projections {
+    match projection {
+      Field(name) => mut steps.push(PlaceStep.Field(name: name.copy()))
+      VariantField(..) => {}
+      Element(node, ..) => mut steps.push(PlaceStep.Element(node: node))
+      Range(node, ..) => mut steps.push(PlaceStep.Range(node: node))
+    }
+  }
+  TrackedPlace(root: own root, steps: own steps)
+}
+
 fn track_place(builder: ActionsBuilder, place: mir.Place) -> Option[TrackedPlace]
   uses Panic, RunForever
 {
   let resolved = resolve_alias(builder, place)
-  let base_root: Option[PlaceRoot] = match resolved.root {
-    Constant(constant, ..) => Some(PlaceRoot.Constant(constant))
-    Literal(..) => None
+  let root = match resolved.root {
+    Constant(constant, ..) => PlaceRoot.Constant(constant)
+    Literal(..) => return None
     Local(local) => match find_core_local(builder, local) {
-      Some(core_local) => Some(PlaceRoot.Local(local: own core_local))
+      Some(core_local) => PlaceRoot.Local(local: own core_local)
       None if mir.is_in_sequence(resolved) && lookup_local_info(builder, local).kind == mir.LocalKind.Temporary =>
-        Some(PlaceRoot.Temporary(local: local))
-      None => None
+        PlaceRoot.Temporary(local: local)
+      None => return None
     }
   }
-  match base_root {
-    None => None
-    Some(root) => {
-      var steps: List[PlaceStep] = []
-      for projection in resolved.projections {
-        match projection {
-          Field(name) => mut steps.push(PlaceStep.Field(name: name.copy()))
-          VariantField(..) => {}
-          Element(node, ..) => mut steps.push(PlaceStep.Element(node: node))
-          Range(node, ..) => mut steps.push(PlaceStep.Range(node: node))
-        }
-      }
-      Some(TrackedPlace(root: root.copy(), steps: own steps))
-    }
-  }
+  Some(make_tracked_place(own root, resolved.projections))
 }
 
 fn find_untracked_lent_part(builder: ActionsBuilder, place: mir.Place) -> Option[UInt64]
@@ -811,7 +816,9 @@ fn is_captured_place(builder: ActionsBuilder, place: TrackedPlace) -> Bool {
 }
 
 fn evaluate_use(
-  context: CheckContext,
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  program: names.Program,
   builder: mut ActionsBuilder,
   is_returned: Bool,
   use_entry: moves.Use,
@@ -820,7 +827,15 @@ fn evaluate_use(
 {
   match use_entry.operand {
     Some(Use(place, operand_type, origin) | Borrow(place, operand_type, origin, ..)) if use_entry.moves => {
-      match track_place(builder, place) {
+      let resolved = resolve_alias(builder, place)
+      let is_moved_inside_view = is_inside_view(mut context, interface_table, program, builder, place: resolved)
+      let moved = match track_place(builder, resolved), resolved.root {
+        Some(tracked), _ => Some(own tracked)
+        None, Local(local) if is_moved_inside_view && lookup_local_info(builder, local).kind == mir.LocalKind.Temporary =>
+          Some(make_tracked_place(PlaceRoot.Temporary(local: local), resolved.projections))
+        None, _ => None
+      }
+      match own moved {
         Some(tracked) => match tracked.root {
           Constant(_) if context.is_constant && use_entry.passed is None =>
             emit_action(mut builder, Action.Read(place: own tracked), origin)
@@ -833,13 +848,14 @@ fn evaluate_use(
                 move_type: operand_type.copy(),
                 is_returned: is_returned,
                 is_captured: captured,
+                is_inside_view: is_moved_inside_view,
               ),
               origin,
             )
           }
         }
         None => {
-          if find_untracked_lent_part(builder, place) is Some(_) {
+          if find_untracked_lent_part(builder, resolved) is Some(_) {
             emit_action(mut builder, Action.MoveOutOfLent, origin)
           }
         }
@@ -1501,7 +1517,9 @@ fn list_loans(
 }
 
 fn read_uses(
-  context: CheckContext,
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  program: names.Program,
   builder: mut ActionsBuilder,
   place_uses: List[moves.Use],
   all_returned: Bool,
@@ -1509,7 +1527,14 @@ fn read_uses(
   uses Panic, RunForever
 {
   for use_entry in place_uses {
-    evaluate_use(context, mut builder, is_returned: all_returned, use_entry: use_entry)
+    evaluate_use(
+      mut context,
+      interface_table,
+      program,
+      mut builder,
+      is_returned: all_returned,
+      use_entry: use_entry,
+    )
   }
 }
 
@@ -1558,7 +1583,7 @@ fn emit_statement(
   let pending_lend_loan = mut builder.pending_lend_loan.take()
   match statement.kind {
     ProvideStart(provided, ..) => {
-      read_uses(context, mut builder, place_uses, all_returned: false)
+      read_uses(mut context, interface_table, program, mut builder, place_uses, all_returned: false)
       for entry in provided {
         if entry.mode == language.Mode.Mut {
           borrow_mut_operand(mut context, interface_table, program, mut builder, entry.value)
@@ -1630,7 +1655,7 @@ fn emit_statement(
           match kind {
             Temporary => match value {
               Operand(Use(place, ..)) if builder.returned_temporaries.contains(local) && track_place(builder, place) is Some(_) => {
-                read_uses(context, mut builder, place_uses, all_returned: true)
+                read_uses(mut context, interface_table, program, mut builder, place_uses, all_returned: true)
                 let held = make_value_held(list_copy_views(mut context, interface_table, program, builder, place))
                 record_temporary_views(
                   mut context,
@@ -1646,7 +1671,7 @@ fn emit_statement(
               Operand(Borrow(..)) =>
                 Panic.crash("compiler bug in Ownership: a temporary assigned a borrow")
               _ => {
-                read_uses(context, mut builder, place_uses, all_returned: false)
+                read_uses(mut context, interface_table, program, mut builder, place_uses, all_returned: false)
                 let held = compute_rvalue_held(mut context, interface_table, program, builder, value)
                 record_temporary_views(
                   mut context,
@@ -1661,7 +1686,7 @@ fn emit_statement(
               }
             }
             Lent(_) => {
-              read_uses(context, mut builder, place_uses, all_returned: false)
+              read_uses(mut context, interface_table, program, mut builder, place_uses, all_returned: false)
               match value {
                 Operand(Borrow(place, ..)) =>
                   hold_place(mut builder, target, Held.Alias(place: place.copy()))
@@ -1669,7 +1694,7 @@ fn emit_statement(
               }
             }
             Source(local: core_local, ..) => {
-              read_uses(context, mut builder, place_uses: place_uses, all_returned: false)
+              read_uses(mut context, interface_table, program, mut builder, place_uses: place_uses, all_returned: false)
               let is_var = context.mutable_locals.contains(core_local)
               emit_bound_value(
                 mut context,
@@ -1685,7 +1710,7 @@ fn emit_statement(
             }
           }
         } else {
-          read_uses(context, mut builder, place_uses, all_returned: false)
+          read_uses(mut context, interface_table, program, mut builder, place_uses, all_returned: false)
           let resolved_target = resolve_alias(builder, place: target)
           let result = compute_rvalue_held(mut context, interface_table, program, builder, value)
           match track_place(builder, resolved_target) {
@@ -1716,7 +1741,7 @@ fn emit_statement(
         }
       }
       Call(destination, call: called) => {
-        read_uses(context, mut builder, place_uses, all_returned: false)
+        read_uses(mut context, interface_table, program, mut builder, place_uses, all_returned: false)
         emit_call(mut context, interface_table, program, mut builder, called, origin)
         match destination {
           Some(target) => {
@@ -1736,7 +1761,7 @@ fn emit_statement(
         }
       }
       Lend(part, call: called) => {
-        read_uses(context, mut builder, place_uses, all_returned: false)
+        read_uses(mut context, interface_table, program, mut builder, place_uses, all_returned: false)
         emit_call(mut context, interface_table, program, mut builder, called, origin)
         if !called.arguments.is_empty() {
           let first = called.arguments[0]
@@ -1781,7 +1806,7 @@ fn emit_statement(
         )
       }
       Assert(_) | Echo(_) =>
-        read_uses(context, mut builder, place_uses, all_returned: false)
+        read_uses(mut context, interface_table, program, mut builder, place_uses, all_returned: false)
       LoanStart(loan, borrowed, mode, duration) => {
         let loans = match mode, pending_lend_loan {
           Mut, Some(pending) if mir_operands_equal(borrowed, right: pending.receiver) => {
@@ -1928,7 +1953,7 @@ fn emit_return_value(
       Some(Use(place, ..)) => !is_temporary_place(builder, place)
       _ => false
     }
-    evaluate_use(context, mut builder, is_returned, use_entry)
+    evaluate_use(mut context, interface_table, program, mut builder, is_returned, use_entry)
   }
   match returned_value {
     Some(value) => match find_operand_type(value) {
@@ -1956,11 +1981,11 @@ fn emit_terminator(
   let origin = basic.terminator_origin
   let place_uses = moves.list_terminator_uses(moves_analysis, basic)
   match basic.terminator {
-    Branch(..) => read_uses(context, mut builder, place_uses, all_returned: false)
+    Branch(..) => read_uses(mut context, interface_table, program, mut builder, place_uses, all_returned: false)
     For(head) => {
       let part_place = mir.Place(root: mir.Root.Local(local: head.part), projections: [])
       match head.iteration {
-        Range(..) => read_uses(context, mut builder, place_uses, all_returned: false)
+        Range(..) => read_uses(mut context, interface_table, program, mut builder, place_uses, all_returned: false)
         Pull(cursor, ..) => {
           emit_pull(mut context, interface_table, program, mut builder, head.iteration, origin)
           let views = list_copy_views(mut context, interface_table, program, builder, place: cursor)
@@ -1978,7 +2003,14 @@ fn emit_terminator(
           _ => false
         }
         if !should_skip {
-          evaluate_use(context, mut builder, is_returned: false, use_entry: use_entry)
+          evaluate_use(
+            mut context,
+            interface_table,
+            program,
+            mut builder,
+            is_returned: false,
+            use_entry: use_entry,
+          )
         }
       }
       for place in list_lent_places(mut context, interface_table, program, builder, operand: part) {

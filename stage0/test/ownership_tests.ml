@@ -1127,6 +1127,32 @@ let () =
         "ownership.needs_owned")
 
 let () =
+  Harness.test "a match arm cannot move a part of a view into an owned `let`" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.part_of_a_view_yielded_by_a_match_arm
+        "ownership.not_owned" ~at:("code.graph", 1)
+        ~says:
+          "`code.graph` is part of a view, so it cannot be moved: its new owner would free it \
+           while the viewed value's owner still holds it.");
+  Harness.test "a part of a view that a call returns cannot be moved" (fun () ->
+      expect_one_diagnostic
+        (keep ^ Fixtures.Ownership.part_of_a_returned_view_moved)
+        "ownership.not_owned" ~at:("first(codes).items", 1));
+  Harness.test "a part of a view that a field of an owned record holds cannot be moved" (fun () ->
+      expect_one_diagnostic
+        (keep ^ Fixtures.Ownership.part_of_a_view_field_moved)
+        "ownership.not_owned" ~at:("entry.code.items", 1));
+  Harness.test "a part of an owned view cannot be returned" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.part_of_an_owned_view_returned
+        "ownership.needs_owned" ~at:("code.items", 1) ~says:"`code.items` is not owned here");
+  Harness.test "a part of a view bound from an owned scrutinee is reported as part of a view"
+    (fun () ->
+      expect_one_diagnostic
+        (keep ^ Fixtures.Ownership.part_of_a_view_bound_from_an_owned_scrutinee_moved)
+        "ownership.not_owned" ~at:("code.items", 1) ~says:"`code.items` is part of a view");
+  Harness.test "an owned field of a record that holds a view can be moved" (fun () ->
+      expect_fine (keep ^ Fixtures.Ownership.owned_field_of_a_record_holding_a_view_moved))
+
+let () =
   Harness.test "a `String` cannot be mutated while a view that its view's method returned is live"
     (fun () ->
       expect_one_diagnostic Fixtures.Ownership.string_mutated_while_its_trimmed_view_is_live
