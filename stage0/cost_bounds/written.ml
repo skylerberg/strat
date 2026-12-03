@@ -60,6 +60,53 @@ let map_values (formula : Mir.formula) transform =
   in
   map_block formula.value
 
+let list_operand_integers (operands : Mir.operand list) =
+  List.filter_map
+    (function
+      | Mir.Immediate { value = Integer value; _ } -> Some value
+      | Immediate _ | Use _ | Borrow _ | Take _ -> None)
+    operands
+
+let list_rvalue_operands : Mir.rvalue -> Mir.operand list = function
+  | Operand value | Not value | Convert { value; _ } | Copy value -> [ value ]
+  | Operation { operands; _ } | Array operands -> operands
+  | Compare { left; right; _ } | Specification (Identical (left, right)) -> [ left; right ]
+  | Construct { fields; _ } -> List.map snd fields
+  | Specification (Applied { arguments; _ } | Ghost_call { arguments; _ }) -> arguments
+  | Specification (Ghost_sum { elements; _ } | Seed_total elements) -> [ elements ]
+  | Specification (Map entries) -> List.concat_map (fun (key, value) -> [ key; value ]) entries
+  | Specification (Quantified { range = Over_range { start; stop; _ }; _ }) -> [ start; stop ]
+  | Is_variant _ | Lambda _ | Function_value _ | Value_parameter _
+  | Specification
+      ( Callee_cost _ | Result | Entry _ | Visited | Final_result | Ghost _
+      | Quantified { range = Over_type _; _ } ) ->
+      []
+
+let list_statement_operands (statement : Mir.statement) =
+  match statement.kind with
+  | Basic (Assign { value; _ }) -> list_rvalue_operands value
+  | Basic (Call { call; _ } | Lend { call; _ }) ->
+      List.map (fun (argument : Mir.argument) -> argument.value) call.arguments
+  | For { iteration = Range { start; stop; _ }; _ } -> [ start; stop ]
+  | Jump (Return (Some returned)) -> [ returned ]
+  | _ -> []
+
+let list_integers (formula : Mir.formula) =
+  let integers = ref (list_operand_integers (Option.to_list formula.value.value)) in
+  Mir.iter_formula
+    (fun statement ->
+      integers := !integers @ list_operand_integers (list_statement_operands statement))
+    formula;
+  !integers
+
+let list_code_integers (code : Mir.t) =
+  let integers = ref [] in
+  Mir.iter_run_code
+    (fun statement ->
+      integers := !integers @ list_operand_integers (list_statement_operands statement))
+    code;
+  !integers
+
 let parameterize (formula : Mir.formula) =
   let locals = Dynarray.of_array formula.locals in
   let added = ref [] in

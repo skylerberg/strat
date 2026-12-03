@@ -6,6 +6,74 @@ let list_choice_blocks = function
   | Conditional { condition; then_; else_; _ } -> [ condition; then_; else_ ]
   | Connective { left; right; _ } -> [ left; right ]
 
+let rec prune_block ~is_nested (block : Tree.block) : Tree.block =
+  let leaves =
+    match List.rev block.statements with
+    | { kind = Jump (Return _ | Cancel _); _ } :: _ -> true
+    | { kind = Jump Break; _ } :: _ -> not is_nested
+    | _ -> false
+  in
+  if leaves then { statements = []; value = None }
+  else { block with statements = List.map (prune_statement ~is_nested) block.statements }
+
+and prune_statement ~is_nested (statement : Tree.statement) : Tree.statement =
+  let prune = prune_block ~is_nested and prune_nested = prune_block ~is_nested:true in
+  let kind : Tree.statement_kind =
+    match statement.kind with
+    | Choose { target; choice = Conditional { condition; then_; else_ } } ->
+        Choose
+          {
+            target;
+            choice =
+              Conditional { condition = prune condition; then_ = prune then_; else_ = prune else_ };
+          }
+    | Choose { target; choice = Cases cases } ->
+        Choose
+          {
+            target;
+            choice =
+              Cases
+                (List.map
+                   (fun (case : Tree.case) ->
+                     {
+                       Tree.tests = prune case.tests;
+                       guard = Option.map prune case.guard;
+                       value = prune case.value;
+                     })
+                   cases);
+          }
+    | Choose { target; choice = Connective { connective; left; right } } ->
+        Choose
+          { target; choice = Connective { connective; left = prune left; right = prune right } }
+    | Assert_by_bit_vector bit_vector ->
+        Assert_by_bit_vector { bit_vector with code = prune bit_vector.code }
+    | While loop ->
+        While
+          {
+            loop with
+            condition = prune_nested loop.condition;
+            body = prune_nested loop.body;
+            failed = (prune { statements = loop.failed; value = None }).statements;
+          }
+    | For loop ->
+        For { loop with bindings = prune_nested loop.bindings; body = prune_nested loop.body }
+    | Fork fork -> Fork { fork with branches = List.map prune fork.branches }
+    | Provide provide -> Provide { provide with body = prune provide.body }
+    | Resume resume ->
+        Resume
+          {
+            resume with
+            exits =
+              List.map
+                (fun (exit : Tree.early_exit) -> { exit with resumed = prune exit.resumed })
+                resume.exits;
+          }
+    | (Basic _ | Yield _ | Jump _) as kind -> kind
+  in
+  { statement with kind }
+
+let prune_leaving_paths block = prune_block ~is_nested:false block
+
 let list_nested_blocks (statement : Tree.statement) : Tree.block list =
   match statement.kind with
   | Basic (Assign { value = Specification (Quantified { matches; body; _ }); _ }) ->

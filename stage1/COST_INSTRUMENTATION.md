@@ -165,11 +165,26 @@ Let `A = Σ_{m ≠ ε} max(C_m, 0)` and `B = C_ε`.
 
 | Clause | Budget | Goals |
 |---|---|---|
-| `O(g)` | `b = 2^17 * max(g, 0) + 2^16` | `AllChargesFit`: `A + max(B, 0) ≤ b` |
+| `O(g)` | `b = L * (2^17 * max(g, 0) + O_r)` | `AllChargesFit`: `A + max(B, 0) ≤ b` |
 | `<= e` | `e` | `NoConstantCharges`: `A ≤ 0`; `ExactChargesFit`: `B ≤ e` |
 | `== e` | `e` | `NoConstantCharges`: `A ≤ 0`; `ExactChargesEqual`: `B == e` |
 
 An amortized clause first adds `ΔΦ` over its boundary to its accounts.
+
+`L` is the definition's *literal scale*: the product of `1 + |c|` over
+the integer literals `c` with `|c| ≥ 2` in the definition's code and in
+the terms its charges and loop entries write, the formulas of the
+callee clauses it charges included. It is a constant of the definition's
+text, so a constant cost of any size, such as a loop of a million
+iterations, or a callee's `O(1000000 * n)`, fits a bound that leaves the
+constant out. A member of a recursion cycle has `L = 1`, so that its
+goal and the shape a call in the cycle charges are the same.
+
+`O_r` is the region's *offset*: `2^16` for a definition or a lambda,
+and `2^(16 − k)` for a loop `k` deep in its definition or lambda, at
+least 1. A region's offset exceeds a nested loop's, so a loop in the
+recursion cycle, charged its own shape, leaves the enclosing region room
+for its steps.
 
 ### Why the goals suffice
 
@@ -183,9 +198,10 @@ lowers the total, so the actual cost is at most `B + K^d * A`. The goal
 B + K^d * A = (A + B) + (K^d − 1) * A ≤ b + (K^d − 1) * b = K^d * b
 ```
 
-so the cost is `O(g)` with `Factor = K^d * 2^17` and
-`Offset = K^d * 2^16`. Atoms are values, so this holds for every value
-of them. For `<=` and `==`, `A ≤ 0` makes every monomial's coefficient
+so the cost is `O(g)` with `Factor = K^d * L * 2^17` and
+`Offset = K^d * L * O_r`. Atoms are values, so this holds for every
+value of them, and `L` is fixed by the definition's text, so it is no
+input. For `<=` and `==`, `A ≤ 0` makes every monomial's coefficient
 at most zero, so the actual cost is at most `B`.
 
 In a recursion cycle, let `K` and `d` cover every monomial except
@@ -193,7 +209,9 @@ In a recursion cycle, let `K` and `d` cover every monomial except
 `CycleFactor` times the shape at its arguments, and the induction
 hypothesis bounds its cost by `C` times that shape. Valuing
 `CycleFactor` as `C`, the same calculation bounds the cost by `C * b`,
-the hypothesis at the caller's arguments. The induction closes on two
+the hypothesis at the caller's arguments. Each member's shape has its
+own offset, and the call is charged the callee's shape, so a loop of the
+cycle and the definition around it need not share one. The induction closes on two
 conditions, which the pass enforces:
 - `CycleFactor` appears only in monomials of degree one: an in-cycle
   charge is the shape alone, and a lambda, whose time a callee
@@ -434,7 +452,7 @@ exactly, so under an `==` clause it is the check `ExactChargesEqual`.
 | An intrinsic | Its clauses in `intrinsic_contracts`, as any callee. An intrinsic whose cost a potential pays, such as `storage_set_capacity`, states an exact bound, so coins pay for it (R4). |
 | A capability method through a `provide` block | The provided `impl`'s clauses, in its constants |
 | A capability method through the definition's own provider | The method's declared clauses, with `time(K.method)` as an atom |
-| A function value passed as an argument: a lambda | The lambda's clauses, in its constants |
+| A function value passed as an argument: a lambda | The lambda's clause on the resource, the one it is checked against: a `<=` or `==` clause, stated by its function type or the default `<= 0` or `== 0` under an exact clause of the definition, is charged its limit; an `O` clause, or none, is charged in the lambda's constants. A lambda passed inside another lambda's body takes its stated limit only, since its defaults are the definition's. |
 | A function value passed as an argument: a named function | Its clauses |
 | A function value that is a parameter, or a capture of one | Its type's literal bound, or the atom `time(visit)` when the type states `O` or nothing |
 | A trait method of a type parameter `T` | Its trait's `<=` and `==` bounds on the resource, selected as a named function's, with `Self` and the trait's parameters bound to the call's types; the atom `time(T.method)` when the trait states only `O` or nothing |
@@ -613,8 +631,12 @@ around the loop is charged its count. A default `O(m * s)` clause of a
 measured loop is the potential `m * s`, refundable when the measure
 reads only variables defined before the loop, so a scan
 `while index < to && ... decreases to - index` is charged
-`(to − from) − (to − result)`. A default `== 0` clause is zero
-everywhere.
+`(to − from) − (to − result)`. Its measure drops only where an iteration
+ends, so at a `break` or `return` inside the body the iteration under
+way has not yet paid; such an exit refunds `(m − 1) * s`, one
+iteration's share less, and its goals and its charge read that refund. A
+`continue` returns to the head, and refunds `m * s`. A default `== 0`
+clause is zero everywhere.
 
 A refundable clause's value is returned exactly, so it may be negative,
 as credits are integers in Fistful: a potential such as
@@ -627,14 +649,14 @@ refundable one:
 
 | Shape | Goals, at a head and at a `break` or `return` | Charge to the enclosing region at an exit |
 |---|---|---|
-| `O(g)` | `A + max(B, 0) ≤ b`, with `b = 2^17 * (E⁺ − Φ⁺) + 2^16` | `E⁺ − Φ(exit)⁺` to `Factor(loop)`, 1 to `Offset(loop)` |
+| `O(g)` | `A + max(B, 0) ≤ b`, with `b = L * (2^17 * (E⁺ − Φ⁺) + O_r)` | `E⁺ − Φ(exit)⁺` to `Factor(loop)`, 1 to `Offset(loop)` |
 | `<= e` | `A ≤ 0`, `B + Φ⁺ ≤ E⁺` | `E⁺ − Φ(exit)⁺` to `ε` |
 | `== e` | `A ≤ 0`, `B + Φ⁺ == E⁺` | `E⁺ − Φ(exit)⁺` to `ε` |
 
 `A` and `B` are taken over the loop's accounts plus `measured − entry`,
 and every exit also charges `−(measured − entry)`. A loop in the
-recursion cycle charges `CycleFactor` times
-`2^17 * (E⁺ − Φ(exit)⁺) + 2^16` instead. At a normal exit the goals
+recursion cycle charges `CycleFactor` times its shape,
+`2^17 * (E⁺ − Φ(exit)⁺) + O_r`, instead, with `L = 1`. At a normal exit the goals
 follow from the invariant at the head where the loop stopped, so they
 are not asserted again.
 
@@ -650,7 +672,7 @@ cursor loop computes inside the loop statement.
 | Before the loop | Zero the loop's accounts. Measure `Φ(changed places)` into `entry` ghosts and into `measured` ghosts. Assign each default clause's scale, then `E` for each written and measured clause. |
 | The loop's invariant | Generated, with the changed places as arguments: `measured == Φ(changed places)`, and each clause's goals with `Φ(head)`. |
 | Start of each iteration | At the start of the body, add 1 to the exact `time` account of each `time` clause: `pay()`. The prover runs a `for` loop's bindings again to bind its variable on entry, at the head, and after each iteration, so the bindings carry no ghost code: their charges go at the start of the body with `pay()`. |
-| A `while` condition | Its charges go to a `pending` account. At the start of the body, add `pending` to the loop's accounts; in the loop's `failed` statements, add it to the enclosing region's, so the final test is outside the loop's cost. Before the condition, capture `Φ` of each refundable clause. The prover havocs at the loop's head only what the condition and the body change: `failed` runs once, after the loop, so the enclosing accounts that it adds to keep their values from before the loop. |
+| A `while` condition | Its charges go to a `pending` account. At the start of the body, add `pending` to the loop's accounts; in the loop's `failed` statements, add it to the enclosing region's, so the final test is outside the loop's cost. Before the condition, capture `Φ` of each refundable clause. The prover havocs at the loop's head only what an iteration that returns to the head changes: `failed` runs once, after the loop, and a path of the condition or the body that ends in a `return`, or in a `break` of the loop, never reaches the head, so the enclosing accounts that these add to keep their values from before the loop. |
 | A `for` loop's implicit calls | `count` and the collection's `element` are charged as calls: `count` to the enclosing region before the loop, `element` to the loop at the start of each iteration |
 | A `for` loop over a cursor | The call of `next` is charged as any call, at the start of the body. The prover runs it at the head, before the body, so its change in potential is `Φ(changed places)` at the start of the body minus `measured`, which holds their potential at the head. Its final call, which returns no element, is charged to the enclosing region after the loop in the same way, unless the loop left by `break`, which a `broke` ghost records. |
 | End of each iteration, and `continue` | Set `measured` to `Φ(changed places)`. |
@@ -686,8 +708,8 @@ function type states no clause on a resource that the enclosing
 definition counts gets the default `cost R O(1)` under an enclosing `O`
 clause, `cost R <= 0` under a `<=` clause, and `cost R == 0` under an
 `==` clause. A callee's use of a
-lambda's `time` is charged the lambda's stated exact limit when its type
-states one, and otherwise the lambda's own constants, which are fixed
+lambda's cost is charged the limit of the lambda's `<=` or `==` clause on
+the resource, and otherwise the lambda's own constants, which are fixed
 before the enclosing definition's (U6). A lambda's boundary is its
 `mut` and `own` parameters and the captured variables that it modifies,
 measured as a definition's are.

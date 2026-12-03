@@ -1001,7 +1001,9 @@ and read_while (symbolic_state : State.symbolic_state) run (loop : Mir.loop) con
       read_while_arguments = read_arguments run;
       while_clauses =
         Loops.keep_holding_clauses symbolic_state.environment symbolic_state.query loop.clauses;
-      changed = compute_changes symbolic_state.environment run symbolic_state [ condition; body ];
+      changed =
+        compute_changes symbolic_state.environment run symbolic_state
+          (List.map Mir.prune_leaving_paths [ condition; body ]);
       bind_parts = (fun symbolic_state -> bind_parts symbolic_state run);
       test = (fun head -> read_block head run condition);
       run_body =
@@ -1190,7 +1192,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
       compute_changed_in =
         (fun symbolic_state ->
           compute_changes ~also:iterated symbolic_state.environment run symbolic_state
-            [ loop_bindings; body ]);
+            (List.map Mir.prune_leaving_paths [ loop_bindings; body ]));
       run_body;
       bind_parts = (fun symbolic_state -> bind_parts symbolic_state run);
     }

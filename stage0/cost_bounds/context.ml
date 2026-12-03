@@ -17,6 +17,9 @@ type t = {
     ((Path.t * Mir.formula * Types.substitution) * Written.clause_function) list;
   mutable potential_functions : (Types.ty * (Model.monomial * int) list) list;
   mutable entry : Mir.statement list;
+  mutable literal_scale : Z.t;
+  mutable function_scales : (int * Z.t) list;
+  mutable scale : int option;
 }
 
 let create lookups ~definition ~ghosts ~origin =
@@ -32,6 +35,9 @@ let create lookups ~definition ~ghosts ~origin =
     clause_functions = [];
     potential_functions = [];
     entry = [];
+    literal_scale = Z.one;
+    function_scales = [];
+    scale = None;
   }
 
 let add_entry context statement = context.entry <- context.entry @ [ statement ]
@@ -50,6 +56,42 @@ let find_atom context atom =
       ghost
 
 let is_in_cycle context path = List.exists (Path.equal path) context.cycle
+
+let scale_of_integers integers =
+  List.fold_left
+    (fun scale value ->
+      let magnitude = Z.abs value in
+      if Z.geq magnitude (Z.of_int 2) then Z.mul scale (Z.succ magnitude) else scale)
+    Z.one integers
+
+let note_code_literals context code =
+  context.literal_scale <-
+    Z.mul context.literal_scale (scale_of_integers (Written.list_code_integers code))
+
+let note_literals context term =
+  let called =
+    List.filter_map
+      (fun function_ -> List.assoc_opt function_ context.function_scales)
+      (Term.list_calls term)
+  in
+  context.literal_scale <-
+    List.fold_left Z.mul
+      (Z.mul context.literal_scale (scale_of_integers (Term.list_integers term)))
+      called
+
+let find_scale context =
+  match context.scale with
+  | Some ghost -> ghost
+  | None ->
+      let ghost = Ghosts.declare_counter context.ghosts ~origin:context.origin in
+      context.scale <- Some ghost;
+      ghost
+
+let list_scale_entry context =
+  match context.scale with
+  | Some ghost ->
+      [ Ghosts.assign ~origin:context.origin ghost (Term.Integer context.literal_scale) ]
+  | None -> []
 
 let has_readable_fields context path =
   Option.is_none
@@ -98,4 +140,6 @@ let define_clause_function context ~path ~substitution (formula : Mir.formula) =
       in
       context.clause_functions <-
         context.clause_functions @ [ ((path, formula, substitution), defined) ];
+      context.function_scales <-
+        (function_, scale_of_integers (Written.list_integers formula)) :: context.function_scales;
       defined

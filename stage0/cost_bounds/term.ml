@@ -138,6 +138,16 @@ let rec list_ghosts term =
   | Ghost { ghost; _ } -> [ ghost ]
   | _ -> List.concat_map list_ghosts (list_children term)
 
+let rec list_integers term =
+  match term with
+  | Integer value | Read (Immediate { value = Integer value; _ }) -> [ value ]
+  | _ -> List.concat_map list_integers (list_children term)
+
+let rec list_calls term =
+  match term with
+  | Call { function_; arguments; _ } -> function_ :: List.concat_map list_calls arguments
+  | _ -> List.concat_map list_calls (list_children term)
+
 let rec reads is_wanted term =
   match term with
   | Read operand -> is_wanted operand

@@ -200,6 +200,7 @@ fn apply_selection(
               mut context.add_charged_atom(clause.id, ghost)
             }
           }
+          mut context.note_literals(entry.coefficient)
           let account = mut context.account(clause.id, entry.monomial, clause.origin)
           mut statements.push(add_to_ghost(origin, account, entry.coefficient))
         }
@@ -397,7 +398,7 @@ fn function_value_charge(context: mut Context, tree: mir.Tree, walker: Walker, m
   uses Panic
 {
   let local = match operand {
-    Use(place, ..) | Borrow(place, ..) if place.projections.is_empty() && place.root is Local(local) => local
+    Use(place, ..) | Borrow(place, ..) | Take(place, ..) if place.projections.is_empty() && place.root is Local(local) => local
     _ => return None
   }
   match find_definition_parameter(tree, walker, local) {
@@ -405,18 +406,6 @@ fn function_value_charge(context: mut Context, tree: mir.Tree, walker: Walker, m
       Some(Charge.exact(Term.counter(mut context.find_atom(Atom.FunctionValue(parameter: parameter, metric: metric)))))
     None => None
   }
-}
-
-fn stated_limit(function_type: types.FunctionType, metric: language.Metric) -> Option[Term] {
-  for stated in function_type.costs {
-    if stated.resource == types.Resource.Metric(metric: metric) && !stated.is_amortized && !stated.is_expected {
-      match stated.bound {
-        NoMoreThan(limit) | ExactlyCost(limit) => return Some(Term.Integer(value: limit.copy()))
-        OrderOf => {}
-      }
-    }
-  }
-  None
 }
 
 fn passed_function_charge(
@@ -430,11 +419,28 @@ fn passed_function_charge(
   uses Panic, RunForever
 {
   match argument.function_argument {
-    Some(LambdaExpression(body, lambda_type, ..)) => {
-      if lambda_type is Function(function_type) && stated_limit(function_type, metric) is Some(limit) {
-        return Some(Charge.exact(limit))
+    Some(LambdaExpression(body, origin, lambda_type)) => {
+      let constants = Charge.domination_constant(Owner.LambdaOf(definition: context.definition, body: body))
+      let Function(function_type) = lambda_type else {
+        return Some(own constants)
       }
-      Some(Charge.domination_constant(Owner.LambdaOf(definition: context.definition, body: body)))
+      let is_in_definition = walker.regions.get(0) is Some(first) && first.kind is DefinitionRegion
+      let definition_walker = walker.copy() with (
+        regions: match walker.regions.get(0) {
+          Some(first) => [first.copy()]
+          None => []
+        },
+      )
+      for clause in lambda_clauses(mut context, definition_walker, body, function_type, origin) {
+        let is_defined_here = clause.goal_kind == GoalKind.WrittenClause || (clause.goal_kind == GoalKind.DefaultLambdaClause && is_in_definition)
+        if clause.resource == core.Resource.Metric(metric: metric) && !clause.is_amortized && is_defined_here {
+          return match clause.shape {
+            AtMost(budget: Fixed(term)) | Exactly(budget: Fixed(term)) => Some(Charge.exact(term.copy()))
+            _ => Some(own constants)
+          }
+        }
+      }
+      Some(own constants)
     }
     Some(FunctionReference(function, ..)) =>
       named_time(lookups, mut context, resolve_named(lookups, function, no_instantiation(), types.no_substitution()), metric)
@@ -667,8 +673,43 @@ fn charge_own_bound(context: mut Context, clause: RegionClause, definition: name
   Selection.Charged(charge: Charge.exact(Term.counter(mut context.find_atom(atom))))
 }
 
+fn offset_at_depth(depth: UInt64) -> Term {
+  var offset: Int64 = 65536
+  var level: UInt64 = 0
+  while level < depth && offset > 1
+    decreases depth - level
+  {
+    offset = offset / 2
+    level += 1
+  }
+  Term.integer(offset)
+}
+
+fn order_shape(offset: Term, budget: Term) -> Term {
+  Term.add(Term.multiply(Term.integer(131072), budget), offset)
+}
+
 fn shape_of_cycle_member(growth: Term) -> Term {
-  Term.add(Term.multiply(Term.integer(131072), Term.at_least_zero(growth)), Term.integer(65536))
+  order_shape(offset_at_depth(0), Term.at_least_zero(growth))
+}
+
+fn loop_depth(walker: Walker) -> UInt64 {
+  var depth: UInt64 = 0
+  var index = walker.regions.length()
+  while index > 0
+    decreases index
+  {
+    index -= 1
+    if !(walker.regions[index].kind is LoopRegion(_)) {
+      return depth
+    }
+    depth += 1
+  }
+  depth
+}
+
+fn budget_scale(context: Context, is_cycle_member: Bool) -> Term {
+  if is_cycle_member { Term.one() } else { Term.counter(context.scale) }
 }
 
 fn select_for_named(
@@ -696,24 +737,37 @@ fn select_for_named(
     if !limits.is_empty() {
       return select_by_bounds(lookups, mut context, tree, walker, clause, named.copy() with (clauses: own limits), invocation, before_after)
     }
+    var order_clauses: List[CalleeClause] = []
     for candidate in named.clauses {
-      if matches_resource(clause, candidate) && candidate.clause.is_amortized == clause.is_amortized && candidate.clause.bound is OrderOf(_) {
-        let formula = bound_formula(candidate.clause.bound)
-        return match evaluate_callee_bound(lookups, mut context, tree, walker, candidate, formula, invocation) {
-          Some(growth) if growth.exact_value() is Some(value) =>
-            Selection.Charged(
-              charge: refund_potential(
-                clause,
-                candidate.clause.is_amortized,
-                before_after,
-                Charge.of_term(Monomial.of_constant(Constant.CycleFactor), shape_of_cycle_member(value)),
-              ),
-            )
-          _ => Selection.Fails(check: catalog_ghost.GeneratedCheck.CalleeCostUndefined)
-        }
+      if matches_resource(clause, candidate) && candidate.clause.bound is OrderOf(_) {
+        mut order_clauses.push(candidate.copy())
       }
     }
-    return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+    var matching: Option[CalleeClause] = match order_clauses.get(0) {
+      Some(first) => Some(first.copy())
+      None => None
+    }
+    for candidate in order_clauses {
+      if matching is Some(first) && first.clause.is_amortized != clause.is_amortized && candidate.clause.is_amortized == clause.is_amortized {
+        matching = Some(candidate.copy())
+      }
+    }
+    let Some(candidate) = matching else {
+      return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+    }
+    let formula = bound_formula(candidate.clause.bound)
+    return match evaluate_callee_bound(lookups, mut context, tree, walker, candidate, formula, invocation) {
+      Some(growth) if growth.exact_value() is Some(value) =>
+        Selection.Charged(
+          charge: refund_potential(
+            clause,
+            candidate.clause.is_amortized,
+            before_after,
+            Charge.of_term(Monomial.of_constant(Constant.CycleFactor), shape_of_cycle_member(value)),
+          ),
+        )
+      _ => Selection.Fails(check: catalog_ghost.GeneratedCheck.CalleeCostUndefined)
+    }
   }
   if callee_mentions_time_of(lookups, clause, named.definition) {
     let Some(metric) = metric_of(clause) else {

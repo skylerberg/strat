@@ -9,6 +9,8 @@ type clause_function = { function_ : int; read_parameters : int list; extras : e
 
 val parameterize : Mir.formula -> parameterized
 val reads_a_parameter : Mir.formula -> bool
+val list_integers : Mir.formula -> Z.t list
+val list_code_integers : Mir.t -> Z.t list
 val evaluate : clause_function -> base:Term.t list -> extras:Model.charge list -> Model.charge
 val substitute : Mir.formula -> (extra -> Mir.rvalue option) -> Mir.formula option
 

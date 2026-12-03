@@ -1,4 +1,5 @@
 val list_nested_blocks : Tree.statement -> Tree.block list
+val prune_leaving_paths : Tree.block -> Tree.block
 val iter_code : (Tree.statement -> unit) -> Tree.t -> unit
 val list_ghost_calls : Tree.ghost_function -> int list
 val iter_run_block : (Tree.statement -> unit) -> Tree.block -> unit

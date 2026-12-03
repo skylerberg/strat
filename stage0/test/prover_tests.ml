@@ -2270,6 +2270,8 @@ let () =
       expect_not_proven Fixtures.Prover.each_visiting_through_a_capturing_lambda "prover.cost");
   Harness.test "a quantifier over a costly body is not linear" (fun () ->
       expect_not_proven Fixtures.Prover.quantifier_over_a_spinning_body "prover.cost");
+  Harness.test "a loop's head keeps a variable that only a path that returns changes" (fun () ->
+      expect_proven Fixtures.Prover.loop_keeps_a_variable_changed_only_before_a_return);
   Harness.test "a loop's cost clause that is too small" (fun () ->
       expect_not_proven Fixtures.Prover.while_loop_with_a_small_cost_clause "prover.cost");
   Harness.test
