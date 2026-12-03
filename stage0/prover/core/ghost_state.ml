@@ -39,7 +39,9 @@ let define (symbolic_state : State.symbolic_state) symbol ~sorts ~result_sort ~s
     Facts.run_in_axiom_scope symbolic_state (List.map fst parameters) (fun inside ->
         let written_in =
           State.with_substitution inside
-            (Types.substitute_substitution inside.substitution substitution)
+            (Types.combine_substitutions
+               (Types.substitute_substitution inside.substitution substitution)
+               inside.substitution)
         in
         snd (read_with_arguments written_in body inputs))
   in

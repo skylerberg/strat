@@ -157,7 +157,10 @@ public type GhostFunction(
 A ghost function's formulas may be written in another definition, such
 as a callee's clause. `substitution` maps that definition's type
 parameters to this definition's types, and is empty for a formula of
-this definition.
+this definition. The prover reads the formulas under `substitution`
+and then under the substitution that the definition is proven under,
+such as a law's binding of `Self`, so a type parameter of this
+definition that `substitution` leaves unbound is still instantiated.
 
 A ghost function's formulas take its arguments as their parameters, by
 position, as a formula's parameters are bound wherever the prover reads
