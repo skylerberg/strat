@@ -1,0 +1,238 @@
+use mir.mir
+use support.language
+use type_checker.core
+use type_checker.types
+
+type Extra =
+  | ResultValue
+  | VisitedValue
+  | CalleeCostTerm(metric: language.Metric, callee: core.Target[mir.Operand])
+  | CallbackCostTerm(metric: language.Metric, function_value: mir.Operand)
+
+type Parameterized(formula: mir.Formula, extras: List[Extra])
+
+fn classify_specification(rvalue: mir.Rvalue) -> Option[Extra] {
+  match rvalue {
+    Specification(Result) => Some(Extra.ResultValue)
+    Specification(Visited) => Some(Extra.VisitedValue)
+    Specification(CalleeCost(metric, callee)) => Some(Extra.CalleeCostTerm(metric: metric, callee: callee.copy()))
+    Specification(Applied(specification_function: CallbackCost(metric), arguments, ..)) if arguments.length() == 1 =>
+      Some(Extra.CallbackCostTerm(metric: metric, function_value: arguments[0].copy()))
+    _ => None
+  }
+}
+
+fn map_formula_block(
+  block: mir.Block,
+  transform: (fn(UInt64, core.Origin, mir.Rvalue) -> mir.Rvalue modifies captures uses generic Granted),
+) -> mir.Block
+  uses generic Granted
+{
+  var statements: List[mir.Statement] = []
+  for statement in block.statements {
+    let kind = match statement.kind {
+      Basic(Assign(target, value)) if target.projections.is_empty() && target.root is Local(local) =>
+        mir.StatementKind.Basic(
+          basic: mir.Basic.Assign(
+            target: target.copy(),
+            value: transform(local, statement.origin, map_nested_rvalue(value, transform)),
+          ),
+        )
+      Choose(target, choice) => mir.StatementKind.Choose(target: target.copy(), choice: map_formula_choice(choice, transform))
+      _ => statement.kind.copy()
+    }
+    mut statements.push(mir.Statement(kind: own kind, origin: statement.origin.copy()))
+  }
+  mir.Block(statements: own statements, value: block.value.copy())
+}
+
+fn map_formula_choice(
+  choice: mir.Choice,
+  transform: (fn(UInt64, core.Origin, mir.Rvalue) -> mir.Rvalue modifies captures uses generic Granted),
+) -> mir.Choice
+  uses generic Granted
+{
+  match choice {
+    Conditional(condition, then_branch, else_branch) =>
+      mir.Choice.Conditional(
+        condition: map_formula_block(condition, transform),
+        then_branch: map_formula_block(then_branch, transform),
+        else_branch: map_formula_block(else_branch, transform),
+      )
+    Cases(cases) => {
+      var mapped: List[mir.Case] = []
+      for case in cases {
+        let guard = match case.guard {
+          Some(guard_block) => Some(map_formula_block(guard_block, transform))
+          None => None
+        }
+        mut mapped.push(
+          mir.Case(
+            tests: map_formula_block(case.tests, transform),
+            guard: own guard,
+            value: map_formula_block(case.value, transform),
+          ),
+        )
+      }
+      mir.Choice.Cases(cases: own mapped)
+    }
+    Connective(connective, left, right) =>
+      mir.Choice.Connective(
+        connective: connective,
+        left: map_formula_block(left, transform),
+        right: map_formula_block(right, transform),
+      )
+  }
+}
+
+fn map_nested_rvalue(
+  rvalue: mir.Rvalue,
+  transform: (fn(UInt64, core.Origin, mir.Rvalue) -> mir.Rvalue modifies captures uses generic Granted),
+) -> mir.Rvalue
+  uses generic Granted
+{
+  match rvalue {
+    Specification(Quantified(quantifier, range, parameter, matches, body)) =>
+      mir.Rvalue.Specification(
+        specification: mir.Specification.Quantified(
+          quantifier: quantifier,
+          range: range.copy(),
+          parameter: parameter,
+          matches: map_formula_block(matches, transform),
+          body: map_formula_block(body, transform),
+        ),
+      )
+    _ => rvalue.copy()
+  }
+}
+
+fn read_local_rvalue(local: UInt64, local_type: types.Type, origin: core.Origin) -> mir.Rvalue {
+  mir.Rvalue.Operand(value: mir.Operand.Use(place: make_local_place(local), operand_type: local_type.copy(), origin: origin.copy()))
+}
+
+fn parameterize(formula: mir.Formula) -> Parameterized {
+  var locals = formula.locals.copy()
+  var extras: List[Extra] = []
+  var parameters = formula.parameters.copy()
+  let value = map_formula_block(formula.value, fn(local, origin, rvalue) modifies locals, extras, parameters {
+    let value_type = locals[local].local_type.copy()
+    match classify_specification(rvalue) {
+      Some(extra) => {
+        let parameter = locals.length()
+        mut locals.push(make_temporary_info(origin, value_type))
+        mut extras.push(own extra)
+        mut parameters.push(parameter)
+        read_local_rvalue(parameter, value_type, origin)
+      }
+      None => match rvalue {
+        Specification(Entry(local: entered)) => read_local_rvalue(entered, value_type, origin)
+        _ => rvalue.copy()
+      }
+    }
+  })
+  Parameterized(
+    formula: formula.copy() with (locals: own locals, parameters: own parameters, value: own value),
+    extras: own extras,
+  )
+}
+
+fn reads_a_parameter(formula: mir.Formula) -> Bool {
+  var reads = false
+  mir.iter_formula_places(formula, fn(_, place) modifies reads {
+    if place.root is Local(local) && formula.parameters.contains(local) {
+      reads = true
+    }
+  })
+  reads
+}
+
+fn list_subsets(items: List[UInt64]) -> List[List[UInt64]] {
+  var subsets: List[List[UInt64]] = [[]]
+  for item in items {
+    var extended: List[List[UInt64]] = []
+    for subset in subsets {
+      var with_item = subset.copy()
+      mut with_item.push(item)
+      mut extended.push(own with_item)
+    }
+    mut subsets.append(own extended)
+  }
+  subsets
+}
+
+fn evaluate_clause_function(function: UInt64, base: List[Term], extras: List[Charge]) -> Charge
+  uses Panic
+{
+  var monomial_valued: List[UInt64] = []
+  for index in 0..extras.length() {
+    if extras[index].exact_value() is None {
+      mut monomial_valued.push(index)
+    }
+  }
+  let apply = fn(chosen: List[UInt64]) {
+    var arguments = base.copy()
+    for index in 0..extras.length() {
+      mut arguments.push(match extras[index].exact_value() {
+        Some(value) => own value
+        None => if chosen.contains(index) { Term.one() } else { Term.zero() }
+      })
+    }
+    Term.Call(function: function, arguments: own arguments, result_type: types.Type.Integer)
+  }
+  var total = Charge.nothing()
+  for subset in list_subsets(monomial_valued) {
+    var coefficient = Term.zero()
+    for chosen in list_subsets(subset) {
+      let term = apply(chosen)
+      coefficient = if (subset.length() - chosen.length()) % 2 == 0 {
+        Term.add(coefficient, term)
+      } else {
+        Term.subtract(coefficient, term)
+      }
+    }
+    var product = Charge.exact(Term.one())
+    for index in subset {
+      product = product.multiply(extras[index])
+    }
+    total = total.plus(product.scale(coefficient))
+  }
+  total
+}
+
+fn substitute_extras(formula: mir.Formula, replace: (fn(Extra) -> Option[mir.Rvalue] uses generic Granted)) -> Option[mir.Formula]
+  uses generic Granted
+{
+  var is_complete = true
+  let value = map_formula_block(formula.value, fn(_, origin, rvalue) modifies is_complete {
+    match classify_specification(rvalue) {
+      Some(extra) => match replace(extra) {
+        Some(replacement) => own replacement
+        None => {
+          is_complete = false
+          rvalue.copy()
+        }
+      }
+      None => match rvalue {
+        Specification(Entry(local: entered)) => read_local_rvalue(entered, formula.locals[entered].local_type, origin)
+        _ => rvalue.copy()
+      }
+    }
+  })
+  if is_complete {
+    Some(formula.copy() with (value: own value))
+  } else {
+    None
+  }
+}
+
+fn append_computation(formula: mut mir.Formula, local_type: types.Type, value: own mir.Rvalue) -> mir.Operand {
+  let local = formula.locals.length()
+  mut formula.locals.push(make_temporary_info(formula.origin, local_type))
+  mut formula.value.statements.push(
+    mir.Statement(
+      kind: mir.StatementKind.Basic(basic: mir.Basic.Assign(target: make_local_place(local), value: own value)),
+      origin: formula.origin.copy(),
+    ),
+  )
+  mir.Operand.Use(place: make_local_place(local), operand_type: local_type.copy(), origin: formula.origin.copy())
+}
