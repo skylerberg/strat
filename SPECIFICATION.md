@@ -2387,7 +2387,7 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
     for row in rows
       cost time O(
         rows.length() - visited.length()
-          + rows.model().sum(fn(cells) { cells.length() }) - visited.sum(fn(cells) { cells.length() }),
+          + rows.model().sum(fn(cells) { cells.length() }) - visited.sum(fn(cells) { cells.length() })
       )
     {
       for cell in row {

@@ -765,7 +765,7 @@ pass; the prover only relies on its meaning. Removed, in both compilers:
 
 | Compiler | Pass | Position |
 |---|---|---|
-| stage1 | The package `cost_bounds`, depending on `mir`, `type_checker`, and `support` | A pipeline pass between `lower_and_check_ownership` and the prover; it rewrites each tree in the `MirTable` |
+| stage1 | The module `mir.cost_bounds`, in the `mir` package, which depends on `type_checker` and `support` | The prover pass, after evaluation and before building the prover's context: it instruments the tree of each definition to be proven, and of each type's goals, and gives the prover the instrumented trees |
 | stage0 | The library `stage0/cost_bounds`, depending on the MIR, types, interface, and catalog libraries | The database's proof lookups instrument the tree of the definition being proven when the prover reads it. The pass reads callees' contracts, types' clauses, and call edges through the same tracked lookups, so they become dependencies of the proof. |
 
 The prover depends on neither. The pipeline depends on both.
