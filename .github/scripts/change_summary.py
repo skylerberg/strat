@@ -17,7 +17,8 @@ PARTS = [
     "Source",
     "Tests",
     "Fixtures",
-    "Standard library",
+    "Standard library source",
+    "Standard library tests",
     "Stage 1 source",
     "Stage 1 tests",
     "Documents",
@@ -65,6 +66,10 @@ class LineCount:
     added: int = 0
     removed: int = 0
 
+    @property
+    def churn(self) -> int:
+        return self.added + self.removed
+
     def add(self, other: "LineCount") -> None:
         self.added += other.added
         self.removed += other.removed
@@ -74,26 +79,34 @@ class LineCount:
 class OwnerRow:
     name: str
     note: str = ""
-    lines: LineCount = field(default_factory=LineCount)
+    source: LineCount = field(default_factory=LineCount)
+    tests: LineCount = field(default_factory=LineCount)
+
+    @property
+    def churn(self) -> int:
+        return self.source.churn + self.tests.churn
 
 
 def run(command: list[str], stdin: bytes | None = None) -> str:
     return subprocess.run(command, input=stdin, stdout=subprocess.PIPE, check=True).stdout.decode()
 
 
+def is_test_code(path: str) -> bool:
+    return path.startswith(("stage0/test/", "stage1/toolchain/probes/")) or path.endswith(".tests.truss")
+
+
 def find_part(path: str) -> str:
-    if path.startswith("stage1/"):
-        is_test_code = path.endswith(".tests.truss") or path.startswith("stage1/toolchain/probes/")
-        return "Stage 1 tests" if is_test_code else "Stage 1 source"
     if path.endswith(".md"):
         return "Documents"
     if path.startswith("stage0/test/"):
-        is_test_code = path.endswith((".ml", ".mli")) or posixpath.basename(path) == "dune"
-        return "Tests" if is_test_code else "Fixtures"
+        is_fixture = not path.endswith((".ml", ".mli")) and posixpath.basename(path) != "dune"
+        return "Fixtures" if is_fixture else "Tests"
     if path.startswith("stage0/"):
         return "Source"
     if path.startswith("standard/"):
-        return "Standard library"
+        return "Standard library tests" if is_test_code(path) else "Standard library source"
+    if path.startswith("stage1/"):
+        return "Stage 1 tests" if is_test_code(path) else "Stage 1 source"
     return "Other"
 
 
@@ -254,8 +267,12 @@ def format_net(count: LineCount) -> str:
     return f"{net:+d}" if net else "0"
 
 
+def format_counts(count: LineCount) -> str:
+    return f"{count.added} | {count.removed} | {format_net(count)}"
+
+
 def format_count_row(label: str, count: LineCount) -> str:
-    return f"| {label} | {count.added} | {count.removed} | {format_net(count)} |"
+    return f"| {label} | {format_counts(count)} |"
 
 
 def format_names(names: frozenset[str]) -> str:
@@ -268,7 +285,7 @@ def summarize_size(line_counts: list[tuple[str, LineCount]]) -> list[str]:
     for path, count in line_counts:
         by_part[find_part(path)].add(count)
         total.add(count)
-    changed_parts = [part for part in PARTS if by_part[part].added or by_part[part].removed]
+    changed_parts = [part for part in PARTS if by_part[part].churn]
     if not changed_parts:
         return ["## Size", "", "No lines changed."]
     lines = ["## Size", "", "| Part | Added | Removed | Net |", "|---|--:|--:|--:|"]
@@ -303,14 +320,20 @@ def summarize_owners(
         owner = find_owner(path, head_by_directory) or find_owner(path, base_by_directory)
         if owner is not None:
             name = renamed_to.get(owner.name, owner.name)
-            rows.setdefault(name, OwnerRow(name)).lines.add(count)
+            row = rows.setdefault(name, OwnerRow(name))
+            (row.tests if is_test_code(path) else row.source).add(count)
 
     if not rows:
         return []
-    lines = [f"## {heading}", "", f"| {column} | Added | Removed | Net |", "|---|--:|--:|--:|"]
-    for row in sorted(rows.values(), key=lambda row: (-(row.lines.added + row.lines.removed), row.name)):
+    lines = [
+        f"## {heading}",
+        "",
+        f"| {column} | Source added | Source removed | Source net | Tests added | Tests removed | Tests net |",
+        "|---|--:|--:|--:|--:|--:|--:|",
+    ]
+    for row in sorted(rows.values(), key=lambda row: (-row.churn, row.name)):
         label = f"`{row.name}` ({row.note})" if row.note else f"`{row.name}`"
-        lines.append(format_count_row(label, row.lines))
+        lines.append(f"| {label} | {format_counts(row.source)} | {format_counts(row.tests)} |")
     return lines
 
 
@@ -404,8 +427,9 @@ def write_into_description(pull_request: str, summary: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Summarize the lines that a change adds and removes, the stage0 libraries that it changes, "
-        "and the Truss packages that it changes, from the merge base of BASE and HEAD to HEAD."
+        description="Summarize the lines that a change adds and removes, and the stage0 libraries and Truss "
+        "packages that it changes with their source counted apart from their tests, from the merge base of BASE "
+        "and HEAD to HEAD."
     )
     parser.add_argument("base")
     parser.add_argument("head")
