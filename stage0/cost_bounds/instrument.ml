@@ -1672,6 +1672,64 @@ let enter_loop walker ~(loop : Mir.loop) ~blocks ~is_counted ~count =
 let start_iteration inner ~origin (frame : loop_frame) =
   pay inner ~origin @ [ Ghosts.add_to ~origin frame.iterations ~arguments:[] Term.one ]
 
+let map_choice_blocks map : Mir.choice -> Mir.choice = function
+  | Conditional { condition; then_; else_ } ->
+      Conditional { condition = map condition; then_ = map then_; else_ = map else_ }
+  | Cases cases ->
+      Cases
+        (List.map
+           (fun (case : Mir.case) ->
+             {
+               Mir.tests = map case.tests;
+               guard = Option.map map case.guard;
+               value = map case.value;
+             })
+           cases)
+  | Connective { connective; left; right } ->
+      Connective { connective; left = map left; right = map right }
+
+let rec insert_exit_goals ~goals ~is_nested (block : Mir.block) : Mir.block =
+  {
+    block with
+    statements = List.concat_map (insert_statement_goals ~goals ~is_nested) block.statements;
+  }
+
+and insert_statement_goals ~goals ~is_nested (statement : Mir.statement) : Mir.statement list =
+  let inside = insert_exit_goals ~goals ~is_nested in
+  let nested = insert_exit_goals ~goals ~is_nested:true in
+  let rebuilt (kind : Mir.statement_kind) = [ { statement with kind } ] in
+  match statement.kind with
+  | Jump Break when not is_nested -> goals @ [ statement ]
+  | Jump (Return _) -> goals @ [ statement ]
+  | Choose { target; choice } ->
+      rebuilt (Choose { target; choice = map_choice_blocks inside choice })
+  | Fork { fork; concurrent; branches } ->
+      rebuilt (Fork { fork; concurrent; branches = List.map inside branches })
+  | Provide provide -> rebuilt (Provide { provide with body = inside provide.body })
+  | Resume { winner; exits } ->
+      rebuilt
+        (Resume
+           {
+             winner;
+             exits =
+               List.map
+                 (fun (exit_ : Mir.early_exit) -> { exit_ with resumed = inside exit_.resumed })
+                 exits;
+           })
+  | While loop ->
+      rebuilt
+        (While
+           {
+             loop with
+             condition = nested loop.condition;
+             body = nested loop.body;
+             failed = (nested { statements = loop.failed; value = None }).statements;
+           })
+  | For loop -> rebuilt (For { loop with bindings = nested loop.bindings; body = nested loop.body })
+  | Basic _ | Assert_by_bit_vector _ | Yield _
+  | Jump (Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) ->
+      [ statement ]
+
 let finish_loop walker inner ~(statement : Mir.statement) ~(loop : Mir.loop) (frame : loop_frame)
     ~missing ~before_loop ~rebuilt =
   let origin = loop.origin in
@@ -1682,7 +1740,10 @@ let finish_loop walker inner ~(statement : Mir.statement) ~(loop : Mir.loop) (fr
         loop.clauses @ measured_invariants inner ~origin frame @ goal_invariants inner ~origin frame;
     }
   in
-  let kind : Mir.statement_kind = rebuilt loop in
+  let exit_goals =
+    insert_exit_goals ~goals:(loop_goal_statements inner ~origin frame) ~is_nested:false
+  in
+  let kind : Mir.statement_kind = rebuilt ~exit_goals loop in
   List.map (fun clause -> fail ~origin clause Loop_needs_cost_clause) missing
   @ zero_accounts ~origin inner.region.clauses
   @ [
@@ -1784,7 +1845,6 @@ and instrument_statement walker (statement : Mir.statement) : Mir.statement list
       match walker.region.kind with
       | Loop_region frame ->
           remeasure walker ~origin frame
-          @ loop_goal_statements walker ~origin frame
           @ [ Ghosts.assign ~origin frame.broke ~arguments:[] Term.one; statement ]
       | Definition_region | Lambda_region -> [ statement ])
   | Jump Continue -> (
@@ -1801,9 +1861,7 @@ and leave_for_return walker ~origin ~returned =
   let exits =
     List.concat_map
       (fun (at_loop, frame) ->
-        remeasure at_loop ~origin frame
-        @ loop_goal_statements at_loop ~origin frame
-        @ charge_loop_exit at_loop ~origin frame)
+        remeasure at_loop ~origin frame @ charge_loop_exit at_loop ~origin frame)
       loops
   in
   exits @ return_goals (function_walker walker) ~origin ~returned
@@ -1880,8 +1938,9 @@ and instrument_while walker statement ~loop ~condition ~body ~failed ~compared =
     transfer walker ~origin ~factor:Term.one enclosing_twins walker.region.clauses
     @ List.concat_map (instrument_statement walker) failed
   in
-  finish_loop walker inner ~statement ~loop frame ~missing ~before_loop:[] ~rebuilt:(fun loop ->
-      While { loop; condition; body; failed; compared })
+  finish_loop walker inner ~statement ~loop frame ~missing ~before_loop:[]
+    ~rebuilt:(fun ~exit_goals loop ->
+      While { loop; condition = exit_goals condition; body = exit_goals body; failed; compared })
 
 and instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~body =
   let origin = loop.origin in
@@ -1973,7 +2032,9 @@ and instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~
         next_twins walker.region.clauses
   in
   finish_loop walker inner ~statement ~loop frame ~missing ~before_loop:counting
-    ~rebuilt:(fun loop -> For { loop; iteration; part; elements; bindings; body })
+    ~rebuilt:(fun ~exit_goals loop ->
+      For
+        { loop; iteration; part; elements; bindings = exit_goals bindings; body = exit_goals body })
   @ match next_call with Some _ -> after_loop | None -> []
 
 let declare_entry_value (context : Context.t) (body : Mir.body) local =

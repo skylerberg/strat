@@ -411,9 +411,9 @@ calls in the loop choose again.
 | A `for` loop's implicit calls | `count` and the collection's `element` are charged as calls: `count` to the enclosing region before the loop, `element` to the loop at the start of each iteration |
 | A `for` loop over a cursor | The call of `next` is charged as any call, at the start of the body. The prover runs it at the head, before the body, so its change in potential is `Φ(changed places)` at the start of the body minus `measured`, which holds their potential at the head. Its final call, which returns no element, is charged to the enclosing region after the loop in the same way, unless the loop left by `break`, which a `broke` ghost records. |
 | End of each iteration, and `continue` | Set `measured` to `Φ(changed places)`. |
-| `break` | As at the end of an iteration, then assert the goals, then set `broke`. |
+| `break` | As at the end of an iteration, then assert the goals, then set `broke`. The goals are inserted when the loop is finished: a statement later in the body creates its account later in the walk, and on this path that account holds the charges of earlier iterations, so a goal emitted at the `break` would miss them. |
 | After the loop | Add the loop's charge to the enclosing region's accounts. |
-| `return` from inside the loop | As at the end of an iteration, assert the goals, and add the loop's charge to the enclosing region's accounts, then do the same for the next enclosing loop (U8, U15). |
+| `return` from inside the loop | As at the end of an iteration, add the loop's charge to the enclosing region's accounts, then do the same for the next enclosing loop (U8, U15). Each loop's goals are inserted before the `return` when that loop is finished, for the reason given for `break`, after the charges of the loops it encloses. |
 
 The loop's charge is its selected shape at its exit, in its own
 constants, minus `measured − entry`: an `O(g)` clause charges
