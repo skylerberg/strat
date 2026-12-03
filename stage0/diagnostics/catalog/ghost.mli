@@ -14,6 +14,8 @@ type generated_check =
   | Unbounded_intrinsic
   | Unknown_block_size
   | Untracked_call
+  | Upper_bound_only
+  | Waits_for_tasks
   | Callee_cost_undefined
   | Cycle_of_constants
   | Negative_potential

@@ -588,6 +588,11 @@ let is_call_of_target walker (target : Core.calls_target) (call : Mir.call) =
 let uses_capability (uses : Types.capability_set) capability =
   List.exists (Path.equal capability) (list_capabilities uses)
 
+let method_uses_capability (context : Context.t) ~owner ~name capability =
+  match Interface.Impls.read_signature context.lookups.interface (Path.Method { owner; name }) with
+  | Some signature -> uses_capability signature.uses capability
+  | None -> false
+
 let impl_uses_capability (context : Context.t) impl capability =
   match Interface.Definition.find_impl_interface context.lookups.interface impl with
   | Some interface ->
@@ -626,8 +631,20 @@ let select_calls_bound walker clause (named : Callees.named) invocation ~receive
 let select_calls walker clause (target : Core.calls_target) invocation =
   let call = invocation.call in
   let direct = if is_call_of_target walker target call then Term.one else Term.zero in
+  let is_through_unknown_value =
+    match (target, call.callee.target) with
+    | Function_parameter _, Indirect operand -> (
+        match operand with
+        | Use { place = { root = Local local; projections = [] }; _ }
+        | Borrow { place = { root = Local local; projections = [] }; _ }
+        | Take { place = { root = Local local; projections = [] }; _ } ->
+            Option.is_none (find_definition_parameter walker local)
+        | Use _ | Borrow _ | Take _ | Immediate _ -> true)
+    | _ -> false
+  in
   let reach =
     match (target, Callees.resolve walker.context.lookups call.callee.target) with
+    | Function_parameter _, _ when is_through_unknown_value -> Fails Unknown_function_value
     | Function_parameter parameter, resolved -> (
         let passed =
           List.filter_map
@@ -666,7 +683,27 @@ let select_calls walker clause (target : Core.calls_target) invocation =
             Fails Untracked_call)
     | (Capability capability | Capability_method (capability, _)), resolved -> (
         let method_ = match target with Capability_method (_, name) -> Some name | _ -> None in
-        if not (uses_capability call.callee.uses capability) then Charged Model.nothing
+        let provider_uses_capability used =
+          match find_provided walker used with
+          | Some (provided, _) -> impl_uses_capability walker.context provided.impl capability
+          | None -> false
+        in
+        let reaches_through_callee =
+          match resolved with
+          | Provider_method { capability = called; name } when not (Path.equal called capability)
+            -> (
+              match find_provided walker called with
+              | Some (provided, _) -> impl_uses_capability walker.context provided.impl capability
+              | None -> method_uses_capability walker.context ~owner:called ~name capability)
+          | _ -> false
+        in
+        let reaches_through_provider =
+          List.exists
+            (fun used -> (not (Path.equal used capability)) && provider_uses_capability used)
+            (list_capabilities call.callee.uses)
+        in
+        if reaches_through_callee || reaches_through_provider then Fails Untracked_call
+        else if not (uses_capability call.callee.uses capability) then Charged Model.nothing
         else
           match (find_provided walker capability, resolved) with
           | Some (provided, _), _ ->
@@ -695,7 +732,11 @@ let select_indirect walker clause operand =
           (fun (cost : Types.cost) -> cost.resource = Metric metric && not cost.amortized)
           function_type.costs
       with
-      | Some { bound = No_more_than limit | Exactly_cost limit; _ } ->
+      | Some { bound = Exactly_cost limit; _ } ->
+          Charged (Model.of_term Model.exact (Term.Integer limit))
+      | (Some { bound = No_more_than _ | Order_of; _ } | None) when is_exact_shape clause.shape ->
+          Fails Upper_bound_only
+      | Some { bound = No_more_than limit; _ } ->
           Charged (Model.of_term Model.exact (Term.Integer limit))
       | Some { bound = Order_of; _ } | None -> (
           match function_value_charge walker metric operand with
@@ -851,48 +892,81 @@ and select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
     | Some Time -> Model.of_term Model.exact Term.one
     | _ -> Model.nothing
   in
-  let field_charge projection project_term (field : Types.field) =
-    let projected =
-      List.map (project_argument ~self_type projection field.field_type) call.arguments
-    in
-    let values =
-      List.map2
-        (fun (_, is_projected) value -> if is_projected then project_term value field else value)
-        projected invocation.values
-    in
-    let field_call =
-      {
-        call with
-        callee =
-          {
-            call.callee with
-            target =
-              Trait_method
-                {
-                  trait;
-                  name;
-                  self_type = field.field_type;
-                  instantiation = { type_arguments = []; capability_arguments = [] };
-                  evidence = Bound;
-                };
-          };
-        arguments = List.map fst projected;
-      }
-    in
-    match (is_copy, projected, values) with
-    | true, [ (argument, _) ], [ value ] ->
-        select_copy ~expanding:(self_type :: expanding) walker clause ~origin:call.origin
-          argument.value value
-    | true, _, _ -> Fails Call_has_no_bound
-    | false, _, _ ->
-        select_call_at ~expanding:(self_type :: expanding) walker clause
-          { call = field_call; values; result = None }
-          ~before_after:None
+  let written_default ~variant (field : Types.field) =
+    match self_type with
+    | Named { path; _ } when Well_known.is Default trait.trait -> (
+        match Mir.read_defaults walker.context.lookups.mir path with
+        | Some { form = defaults; _ } ->
+            List.find_opt
+              (fun (default : Mir.code Mir.default) ->
+                default.variant = variant && String.equal default.name field.field_name)
+              defaults
+        | None -> None)
+    | _ -> None
   in
-  let charge_fields ~start projection project_term fields =
+  let default_charge (default : Mir.code Mir.default) =
+    let body = default.value.tree.body in
+    let evaluating =
+      { walker with body; lambdas = default.value.tree.lambdas; bound = Mir.Bound.at_entry body }
+    in
+    match
+      select_pure_items
+        (list_pure_charges evaluating ~is_conditional:false
+           { statements = body.statements; value = None })
+        ~start:Model.nothing clause
+    with
+    | Charged charge
+      when List.exists (fun (_, term) -> Term.reads (fun _ -> true) term) (Model.list_terms charge)
+      ->
+        Fails Call_has_no_bound
+    | selection -> selection
+  in
+  let field_charge ~variant projection project_term (field : Types.field) =
+    match written_default ~variant field with
+    | Some default -> default_charge default
+    | None -> (
+        let projected =
+          List.map (project_argument ~self_type projection field.field_type) call.arguments
+        in
+        let values =
+          List.map2
+            (fun (_, is_projected) value ->
+              if is_projected then project_term value field else value)
+            projected invocation.values
+        in
+        let field_call =
+          {
+            call with
+            callee =
+              {
+                call.callee with
+                target =
+                  Trait_method
+                    {
+                      trait;
+                      name;
+                      self_type = field.field_type;
+                      instantiation = { type_arguments = []; capability_arguments = [] };
+                      evidence = Bound;
+                    };
+              };
+            arguments = List.map fst projected;
+          }
+        in
+        match (is_copy, projected, values) with
+        | true, [ (argument, _) ], [ value ] ->
+            select_copy ~expanding:(self_type :: expanding) walker clause ~origin:call.origin
+              argument.value value
+        | true, _, _ -> Fails Call_has_no_bound
+        | false, _, _ ->
+            select_call_at ~expanding:(self_type :: expanding) walker clause
+              { call = field_call; values; result = None }
+              ~before_after:None)
+  in
+  let charge_fields ~start ~variant projection project_term fields =
     List.fold_left
       (fun total field ->
-        match (total, field_charge (projection field) project_term field) with
+        match (total, field_charge ~variant (projection field) project_term field) with
         | Fails check, _ | _, Fails check -> Fails check
         | Charged sum, Charged charge -> Charged (Model.plus sum charge))
       start fields
@@ -921,7 +995,7 @@ and select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
             | Record _, _ -> (
                 match Types.instantiate_fields type_interface arguments with
                 | Some fields ->
-                    charge_fields ~start:(Charged step)
+                    charge_fields ~start:(Charged step) ~variant:None
                       (fun (field : Types.field) -> Mir.Field field.field_name)
                       (fun value (field : Types.field) ->
                         Term.Field { value; field = field.field_name; type_ = field.field_type })
@@ -934,6 +1008,7 @@ and select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
                       (fun (variant : Types.variant) otherwise ->
                         let charge =
                           charge_fields ~start:(variant_start variant)
+                            ~variant:(Some variant.variant_name)
                             (fun (field : Types.field) ->
                               Mir.Variant_field
                                 { variant = variant.variant_name; field = field.field_name })
@@ -990,13 +1065,13 @@ and select_copy ~expanding walker clause ~origin (operand : Mir.operand) value =
             }
             ~before_after:None)
 
-let named_callee walker (call : Mir.call) =
+and named_callee walker (call : Mir.call) =
   match Callees.resolve walker.context.lookups call.callee.target with
   | Named named -> Some named
   | Provider_method { capability; name } -> provided_named walker capability name
   | Bound_method _ | By_fields _ | Function_value _ | Intrinsic _ -> None
 
-let potential_change ~site walker (call : Mir.call) ~destination =
+and potential_change ~site walker (call : Mir.call) ~destination =
   let change =
     match site with
     | After_call ->
@@ -1011,12 +1086,12 @@ let potential_change ~site walker (call : Mir.call) ~destination =
   in
   if Model.list_terms change = [] then None else Some change
 
-let select_invocation walker clause invocation ~before_after =
+and select_invocation walker clause invocation ~before_after =
   match clause.resource with
   | Metric _ -> select_call_at ~expanding:[] walker clause invocation ~before_after
   | Calls target -> select_calls walker clause target invocation
 
-let reprovide walker ~origin (call : Mir.call) =
+and reprovide walker ~origin (call : Mir.call) =
   let called =
     match call.callee.target with Capability_method { capability; _ } -> [ capability ] | _ -> []
   in
@@ -1027,7 +1102,7 @@ let reprovide walker ~origin (call : Mir.call) =
       | None -> Some (rechoose_provider walker ~origin capability))
     (List.sort_uniq Path.compare (called @ list_capabilities call.callee.uses))
 
-let charge_call ~site walker (call : Mir.call) ~destination =
+and charge_call ~site walker (call : Mir.call) ~destination =
   let origin = call.origin in
   let invocation = invocation_of walker call ~destination in
   let before_after =
@@ -1041,20 +1116,20 @@ let charge_call ~site walker (call : Mir.call) ~destination =
   in
   (snapshots, reprovide walker ~origin call @ emit walker ~origin selections)
 
-let read_value operand = Term.Read (Ghosts.read_operand operand)
+and read_value operand = Term.Read (Ghosts.read_operand operand)
 
-let call_charge walker (call : Mir.call) ~destination clause =
+and call_charge walker (call : Mir.call) ~destination clause =
   map_selection (Term.map_priors Fun.id)
     (select_invocation walker clause (invocation_of walker call ~destination) ~before_after:None)
 
-let operand_local : Mir.operand -> int option = function
+and operand_local : Mir.operand -> int option = function
   | Use { place = { root = Local local; _ }; _ }
   | Borrow { place = { root = Local local; _ }; _ }
   | Take { place = { root = Local local; _ }; _ } ->
       Some local
   | Use _ | Borrow _ | Take _ | Immediate _ -> None
 
-let rec rvalue_charge walker ~origin (rvalue : Mir.rvalue) =
+and rvalue_charge walker ~origin (rvalue : Mir.rvalue) =
   match rvalue with
   | Construct { variant; type_; _ } when is_indirect_variant walker.context type_ variant ->
       Some select_block_allocation
@@ -1795,6 +1870,29 @@ and insert_statement_goals ~goals ~is_nested (statement : Mir.statement) : Mir.s
   | Jump (Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) ->
       [ statement ]
 
+let defined_check ~origin ~keeps_visited (formula : Mir.formula) =
+  Written.substitute formula (function
+    | Callee_cost_term _ | Callback_cost_term _ ->
+        Some (Mir.Operand (Immediate { value = Integer Z.one; type_ = Types.Integer }))
+    | Visited_value -> if keeps_visited then Some (Mir.Specification Visited) else None
+    | Result_value -> None)
+  |> Fun.flip Option.bind (fun substituted ->
+      Written.extend substituted ~type_:Types.bool (fun ~compute value ->
+          compute Types.bool (Compare { comparison = Equal; left = value; right = value })))
+  |> Option.map (fun (checked : Mir.formula) ->
+      (checked, Mir.Generated { origin; check = Assertion }))
+
+let defined_invariants ~origin (loop : Mir.loop) =
+  List.filter_map
+    (fun (clause : Mir.loop_clause) ->
+      match clause with
+      | Cost { bound = Order_of amount | At_most amount | Exactly amount; _ } ->
+          Option.map
+            (fun (checked, reason) -> Mir.Invariant { clause = checked; arguments = []; reason })
+            (defined_check ~origin ~keeps_visited:true amount)
+      | Invariant _ | Decreases _ -> None)
+    loop.clauses
+
 let finish_loop walker inner ~(statement : Mir.statement) ~(loop : Mir.loop) (frame : loop_frame)
     ~missing ~before_loop ~rebuilt =
   let origin = loop.origin in
@@ -1802,7 +1900,9 @@ let finish_loop walker inner ~(statement : Mir.statement) ~(loop : Mir.loop) (fr
     {
       loop with
       clauses =
-        loop.clauses @ measured_invariants inner ~origin frame @ goal_invariants inner ~origin frame;
+        loop.clauses @ defined_invariants ~origin loop
+        @ measured_invariants inner ~origin frame
+        @ goal_invariants inner ~origin frame;
     }
   in
   let exit_goals = insert_exit_goals ~goals:(exit_goals inner ~origin frame) ~is_nested:false in
@@ -1930,12 +2030,13 @@ and instrument_statement walker (statement : Mir.statement) : Mir.statement list
   | Choose { target; choice } ->
       [ { statement with kind = Choose { target; choice = instrument_choice walker choice } } ]
   | Fork { fork; concurrent; branches } ->
-      [
-        {
-          statement with
-          kind = Fork { fork; concurrent; branches = List.map (instrument_block walker) branches };
-        };
-      ]
+      (if concurrent then wait_for_tasks walker ~origin else [])
+      @ [
+          {
+            statement with
+            kind = Fork { fork; concurrent; branches = List.map (instrument_block walker) branches };
+          };
+        ]
   | Provide { target; provided; can_use_tasks; body } ->
       let walker =
         {
@@ -1973,8 +2074,11 @@ and instrument_statement walker (statement : Mir.statement) : Mir.statement list
   | Jump jump -> List.rev (instrument_jump walker [] statement jump)
   | While { loop; condition; body; failed; compared } ->
       instrument_while walker statement ~loop ~condition ~body ~failed ~compared
+  | For { loop = { quantified = Some _; _ } as loop; iteration; part; elements; bindings; body } ->
+      instrument_quantifier_loop walker statement ~loop ~iteration ~part ~elements ~bindings ~body
   | For { loop; iteration; part; elements; bindings; body } ->
-      instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~body
+      (if loop.schedule = Concurrent then wait_for_tasks walker ~origin else [])
+      @ instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~body
 
 and return_goals walker ~origin ~returned =
   let exit_measurement =
@@ -2041,6 +2145,44 @@ and instrument_while walker statement ~loop ~condition ~body ~failed ~compared =
   finish_loop walker inner ~statement ~loop frame ~missing ~before_loop:[]
     ~rebuilt:(fun ~exit_goals loop ->
       While { loop; condition = exit_goals condition; body = exit_goals body; failed; compared })
+
+and wait_for_tasks walker ~origin =
+  charge_region walker ~origin (fun clause ->
+      if metric_of clause = Some Time then Fails Waits_for_tasks else Charged Model.nothing)
+
+and instrument_quantifier_loop walker statement ~loop ~iteration ~part ~elements ~bindings ~body =
+  match iteration with
+  | Pull _ -> [ statement ]
+  | Range { start; stop; inclusive } -> (
+      let charges =
+        charge_region walker ~origin:loop.origin
+          (quantifier_charge walker ~start ~stop ~inclusive ~parameter:part
+             ~blocks:[ bindings; body ])
+      in
+      match elements with
+      | Some (elements : Mir.elements) ->
+          let counted = instrument_block walker elements.count in
+          [
+            {
+              statement with
+              kind =
+                For
+                  {
+                    loop;
+                    iteration;
+                    part;
+                    elements =
+                      Some
+                        {
+                          elements with
+                          count = { counted with statements = counted.statements @ charges };
+                        };
+                    bindings;
+                    body;
+                  };
+            };
+          ]
+      | None -> charges @ [ statement ])
 
 and instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~body =
   let origin = loop.origin in
@@ -2207,8 +2349,9 @@ let instrument_body walker (body : Mir.body) ~entry =
   let origin =
     match body.statements with first :: _ -> first.origin | [] -> walker.context.origin
   in
-  Mir.with_statements body
-    (entry () @ pay walker ~origin @ instrument_statements walker body.statements)
+  let paid = pay walker ~origin in
+  let walked = instrument_statements walker body.statements in
+  Mir.with_statements body (entry () @ paid @ walked)
 
 type lambda_site = { function_type : Types.function_type; site : Source.origin }
 
@@ -2473,6 +2616,36 @@ let definition_capabilities (lookups : Context.lookups) definition =
   | Some signature -> list_capabilities signature.uses
   | None -> []
 
+let names_own_constants walker (formula : Mir.formula) =
+  List.exists
+    (function
+      | Written.Callee_cost_term { callee = Function { path; _ }; _ } ->
+          Path.equal path walker.context.definition || Context.is_in_cycle walker.context path
+      | Result_value | Visited_value | Callee_cost_term _ | Callback_cost_term _ -> false)
+    (Written.parameterize formula).extras
+
+let list_clause_checks walker =
+  List.concat_map
+    (fun clause ->
+      match budget_of clause with
+      | Written_budget formula ->
+          (if names_own_constants walker formula then
+             [ fail ~origin:clause.origin clause Cycle_of_constants ]
+           else [])
+          @ Option.to_list
+              (Option.map
+                 (fun (checked, reason) : Mir.statement ->
+                   {
+                     kind =
+                       Basic
+                         (Ghost_assert
+                            { condition = checked; by_bit_vector = false; arguments = []; reason });
+                     origin = clause.origin;
+                   })
+                 (defined_check ~origin:clause.origin ~keeps_visited:false formula))
+      | Fixed _ | Loop_potential _ | Remaining _ -> [])
+    walker.region.clauses
+
 let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
   let written = Callees.list_clauses lookups definition ~substitution:Types.no_substitution in
   let lambda_sites = list_lambda_sites code in
@@ -2517,6 +2690,7 @@ let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
             | None -> body)
           code.lambdas
       in
+      let clause_checks = list_clause_checks walker in
       let expected_checks =
         match written with
         | first :: _ ->
@@ -2527,6 +2701,6 @@ let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
       in
       let body =
         instrument_body walker code.body ~entry:(fun () ->
-            context.entry @ expected_checks @ measure_entry)
+            context.entry @ clause_checks @ expected_checks @ measure_entry)
       in
       Ghosts.finish ghosts { code with body; lambdas }

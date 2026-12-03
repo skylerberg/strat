@@ -361,6 +361,13 @@ charged.
 | For an amortized clause, declare `Φ_m(boundary at entry)` as ghosts, with the boundary values as their initial formulas | `ΔΦ` at return |
 | For each clause, declare the entry values of the parameters its budget reads | The budget is a function of the inputs, read at return |
 | Add 1 to the exact `time` account of every `time` clause | `pay()`: every call costs one step, a recursive call included (U13) |
+| Evaluate each clause's formula once, to a value it discards, with each callee or callback cost term read as 1 | The prover checks that each operation in the clause is defined, such as an index in bounds, under the definition's `requires`. A cost term occurs only as a factor, so reading it as 1 hides no operation; the prover reads no cost term. A clause that reads `result` has no value at entry and is not checked here. |
+| For a clause that names `time(g)` of the definition or of a member of its recursion cycle, `CycleOfConstants` | The bound would name its own constants (D4) |
+
+The pass makes every charge before it builds a goal that a charge can
+reach: it charges `pay()` before it walks the body, and it walks the
+body in program order. A goal lists the accounts that exist when it is
+built, so a charge made later would be missing from it.
 
 ### Statements
 
@@ -398,7 +405,10 @@ compile error in the pass until it states its rule.
 ### Executable quantifiers
 
 A quantifier over a range or a collection runs like a loop with no
-state: its body is pure, so it changes nothing that a later iteration
+state. In a body, lowering makes it a `for` loop marked as a quantifier,
+which the prover reads as a quantifier and not as a loop, so it never
+checks that loop's invariants; the pass charges it here and puts no
+ghost code inside it. A quantifier its body is pure, so it changes nothing that a later iteration
 reads. Every charge of its body counts: each call, selected as for any
 call, each rvalue, and each nested quantifier. Each element is charged
 one step plus those charges, so the quantifier charges
@@ -504,7 +514,46 @@ lambda that captures it, is the check `UntrackedCall`. Inside a
 `impl`, so it counts 0 toward the definition's provider, unless the
 `impl` uses the counted capability, which is `UntrackedCall`.
 
+A call may reach a counted capability's method in three ways, and each
+is `UntrackedCall` unless a bound states the count:
+
+| The callee | Reaches the counted method |
+|---|---|
+| Uses the counted capability | Directly |
+| Is a capability method whose declaration uses it | Through whichever implementation provides the method |
+| Uses another capability whose provider's `impl` uses it | Through that provider |
+
+Under a `calls` clause that counts a function parameter, a call through
+a function value that is not a parameter may be a call of the counted
+one, so it is `UnknownFunctionValue`.
+
+### Function values
+
+A call of a function parameter is charged its type's bound on the
+clause's metric, or its atom when the type states only an `O` bound or
+none. An exact clause counts the call only when the type states an `==`
+bound: a `<=` bound or an atom bounds the call from above, and the call
+may spend less, so it is `UpperBoundOnly`.
+
+### Derived methods
+
+A derived method is charged by its fields (D5). A derived `Default` gets
+a field with a written default by evaluating that default, so it charges
+the default's code in place of the field type's `Default`. The default's
+code is walked as its own body, and its charges may read none of its
+values; one that does is `CallHasNoBound`.
+
+### Waiting for tasks
+
+A `concurrent` block or a `concurrent for` loop waits for its tasks,
+which may take any time, so under a `time` clause it is `WaitsForTasks`.
+It charges no allocations and no calls.
+
 ### Loops
+
+A loop's written clause is also read once at each head as an invariant
+that always holds, with each cost term read as 1, so the prover checks
+that each operation in it is defined on entry and after each iteration.
 
 A loop is a region and a local recursive function, as in Fistful. Its
 `cost` clause states the potential of the loop's state at a head, as in
@@ -711,6 +760,8 @@ the construct that causes it.
 | `UnboundedIntrinsic` | The operation | An intrinsic whose cost is unbounded |
 | `UnknownBlockSize` | The allocation | A block counted by a `<=` or `==` bound on `allocated_bytes`, whose size is fixed only when the code is generated |
 | `UntrackedCall` | The call | A `calls` count that misses calls |
+| `UpperBoundOnly` | The call | An exact bound that counts a callback whose type states only an upper bound |
+| `WaitsForTasks` | The `concurrent` block or loop | A `time` bound over a wait for tasks, which may take any time |
 | `CalleeCostUndefined` | The clause's use | `time(g)` for a callee whose bound mentions a parameter |
 | `CycleOfConstants` | The charge | Constants that would have to be chosen before themselves |
 | `NegativePotential`, `PublishedBoundBelowPotential` | The type | Credits created from nothing, and a bound that hides potential |

@@ -92,6 +92,31 @@ fn impl_uses_capability(lookups: Lookups, impl_definition: names.DefinitionId, c
   })
 }
 
+fn method_uses_capability(
+  lookups: Lookups,
+  owner: names.DefinitionId,
+  name: String,
+  capability_definition: names.DefinitionId,
+) -> Bool
+  uses Panic, RunForever
+{
+  let table = lookups.call_context.interface_table
+  let program = lookups.call_context.program
+  match interface.read_signature(table, program, program.read_method(owner, name)) {
+    Ok(Some(signature)) => uses_capability(signature.used_capabilities, capability_definition)
+    Ok(None) | Err(_) => false
+  }
+}
+
+fn provider_uses_capability(lookups: Lookups, walker: Walker, used: names.DefinitionId, capability_definition: names.DefinitionId) -> Bool
+  uses Panic, RunForever
+{
+  match find_provided(walker, used) {
+    Some(known) => impl_uses_capability(lookups, known.provided.impl_definition, capability_definition)
+    None => false
+  }
+}
+
 fn read_contract_parameters(lookups: Lookups, definition: names.DefinitionId) -> List[mir.Parameter] {
   if lookups.call_context.mir_table.find_contract_part(definition) is Some(part) && part.contract is Some(contract) {
     return contract.parameters.copy()
@@ -154,6 +179,16 @@ fn select_parameter_calls(
   uses Panic, RunForever
 {
   let call = invocation.call
+  if call.callee.target is Indirect(function_value) {
+    let is_parameter = match function_value {
+      Use(place, ..) | Borrow(place, ..) | Take(place, ..) if place.projections.is_empty() && place.root is Local(local) =>
+        find_definition_parameter(tree, walker, local) is Some(_)
+      _ => false
+    }
+    if !is_parameter {
+      return Selection.Fails(check: catalog_ghost.GeneratedCheck.UnknownFunctionValue)
+    }
+  }
   var positions: List[UInt64] = []
   for position in 0..call.arguments.length() {
     let argument = call.arguments[position]
@@ -206,6 +241,21 @@ fn select_capability_calls(
   uses Panic, RunForever
 {
   let call = invocation.call
+  let resolved = resolve_callee(lookups, call.callee.target)
+  if resolved is ProviderMethod(capability_definition: called, name) && called != capability_definition {
+    let reaches = match find_provided(walker, called) {
+      Some(known) => impl_uses_capability(lookups, known.provided.impl_definition, capability_definition)
+      None => method_uses_capability(lookups, called, name, capability_definition)
+    }
+    if reaches {
+      return Selection.Fails(check: catalog_ghost.GeneratedCheck.UntrackedCall)
+    }
+  }
+  for used in list_capabilities(call.callee.used_capabilities) {
+    if used != capability_definition && provider_uses_capability(lookups, walker, used, capability_definition) {
+      return Selection.Fails(check: catalog_ghost.GeneratedCheck.UntrackedCall)
+    }
+  }
   if !uses_capability(call.callee.used_capabilities, capability_definition) {
     return Selection.Charged(charge: Charge.nothing())
   }
@@ -216,7 +266,7 @@ fn select_capability_calls(
       Selection.Charged(charge: Charge.nothing())
     }
   }
-  match resolve_callee(lookups, call.callee.target) {
+  match resolved {
     Named(named) =>
       select_calls_bound(
         lookups,
@@ -282,8 +332,21 @@ fn select_indirect(context: mut Context, tree: mir.Tree, walker: Walker, clause:
   let Function(function_type) = mir.extract_operand_type(operand) else {
     return Selection.Fails(check: catalog_ghost.GeneratedCheck.UnknownFunctionValue)
   }
-  if stated_limit(function_type, metric) is Some(limit) {
-    return Selection.Charged(charge: Charge.exact(limit))
+  for stated in function_type.costs {
+    if stated.resource == types.Resource.Metric(metric: metric) && !stated.is_amortized && !stated.is_expected {
+      match stated.bound {
+        ExactlyCost(limit) => return Selection.Charged(charge: Charge.exact(Term.Integer(value: limit.copy())))
+        NoMoreThan(limit) => return if clause.shape is Exactly(_) {
+          Selection.Fails(check: catalog_ghost.GeneratedCheck.UpperBoundOnly)
+        } else {
+          Selection.Charged(charge: Charge.exact(Term.Integer(value: limit.copy())))
+        }
+        OrderOf => {}
+      }
+    }
+  }
+  if clause.shape is Exactly(_) {
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.UpperBoundOnly)
   }
   match function_value_charge(mut context, tree, walker, metric, operand) {
     Some(charge) => Selection.Charged(charge: own charge)
@@ -474,6 +537,22 @@ fn project_value(value: Term, field: types.Field, variant: Option[String]) -> Te
   }
 }
 
+fn written_default_charge(lookups: Lookups, context: mut Context, walker: Walker, clause: RegionClause, code: mir.Code) -> Selection
+  uses Panic, RunForever
+{
+  let evaluating = walker.copy() with (body_index: None, bound: mir.bound_at_entry(code.tree.body))
+  let items = list_pure_charges(lookups, mir.Block(statements: code.tree.body.statements.copy(), value: None), false)
+  match select_pure_items(lookups, mut context, code.tree, evaluating, clause, items, Charge.nothing()) {
+    Charged(charge) =>
+      if charge.entries.any(fn(entry) { entry.coefficient.reads(fn(_) { true }) }) {
+        Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+      } else {
+        Selection.Charged(charge: own charge)
+      }
+    Fails(check) => Selection.Fails(check: check)
+  }
+}
+
 fn select_field(
   lookups: Lookups,
   context: mut Context,
@@ -490,6 +569,16 @@ fn select_field(
 ) -> Selection
   uses Panic, RunForever
 {
+  if names.is_well_known(well_known.Item.Default, trait_reference.trait_definition)
+    && self_type is Named(definition: type_definition, ..)
+    && lookups.call_context.mir_table.find_contract_part(type_definition) is Some(part)
+  {
+    for written in part.defaults {
+      if written.variant == variant && written.name == field.field_name {
+        return written_default_charge(lookups, mut context, walker, clause, written.value)
+      }
+    }
+  }
   let call = invocation.call
   let projection = match variant {
     Some(variant_name) => mir.Projection.VariantField(variant: variant_name.copy(), field: field.field_name.copy())

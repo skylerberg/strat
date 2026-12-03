@@ -143,8 +143,9 @@ let find_generated_check_code : Ghost.generated_check -> Diagnostic.Code.prover 
   | Exact_charges_equal | Loop_clause_holds | Default_loop_clause_holds
   | Default_lambda_clause_holds | Loop_needs_cost_clause | Call_has_no_bound
   | Unknown_function_value | Unbounded_intrinsic | Unknown_block_size | Untracked_call
-  | Callee_cost_undefined | Cycle_of_constants | Negative_potential
-  | Published_bound_below_potential | Expected_bound_averages | Quantifier_cost_varies ->
+  | Upper_bound_only | Waits_for_tasks | Callee_cost_undefined | Cycle_of_constants
+  | Negative_potential | Published_bound_below_potential | Expected_bound_averages
+  | Quantifier_cost_varies ->
       Cost
 
 let describe_generated_check : Ghost.generated_check -> string = function
@@ -177,6 +178,12 @@ let describe_generated_check : Ghost.generated_check -> string = function
   | Untracked_call ->
       "This call may reach the counted target in a way that no bound states, such as through a \
        lambda."
+  | Upper_bound_only ->
+      "Only an upper bound is known for the cost of this call, which may spend less, so no `==` \
+       bound can count it. State the cost with `<=`, or give the type of the function called an \
+       `==` bound."
+  | Waits_for_tasks ->
+      "This waits for its tasks, which may take any time, so no `time` bound can count it."
   | Callee_cost_undefined ->
       "The time of this callee has no value: its bound depends on its arguments."
   | Cycle_of_constants ->

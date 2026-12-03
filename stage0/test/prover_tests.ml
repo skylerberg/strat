@@ -4667,9 +4667,8 @@ let () =
             not
               (String.starts_with
                  ~prefix:
-                   "Only an upper bound is known for the `allocations` of this call, which may \
-                    spend less, so no `==` bound can count it. State the cost with `<=`, or give \
-                    the type of the function called an `==` bound."
+                   "Only an upper bound is known for the cost of this call, which may spend less, \
+                    so no `==` bound can count it."
                  actual)
           then Harness.fail "message %S" actual)
         [
