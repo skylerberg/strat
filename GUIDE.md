@@ -1687,10 +1687,12 @@ test "lambdas, capability parameters, and callback contracts" {
 
 `concurrent { ... }` runs each statement in the block as a task and joins at
 block exit; `let` bindings in branches stay in scope afterward.
-`concurrent for` runs each iteration as a task. Both require `uses Tasks`, and
-both enforce the ownership rules of [Chapter 2](#2-ownership-and-views),
-preventing data races (`error[ownership.data_race]` if one branch mutates a
-place another branch reads or mutates).
+`concurrent for` runs each iteration as a task. Both use `Tasks`, which the
+enclosing function declares with `uses` or a `provide` around them gives, as
+`tasks.SeededTasks` does in tests. Both enforce the ownership rules of
+[Chapter 2](#2-ownership-and-views), preventing data races
+(`error[ownership.data_race]` if one branch mutates a place another branch
+reads or mutates).
 
 Branches may use the enclosing function's capabilities and may exit early
 (`?`, `return`, `break`), which cancels all sibling tasks and waits for them to

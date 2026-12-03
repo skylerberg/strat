@@ -1202,8 +1202,8 @@ Rules: [Concurrency](SPECIFICATION.md#concurrency).
 
 Concurrency is doing several things whose order is not fixed, such as
 serving connections or waiting for a reply and a timer at once. Because
-behavior can depend on event order, concurrency is an effect: code that
-spawns concurrent branches declares `uses Tasks`.
+behavior can depend on event order, concurrency is an effect: spawning
+concurrent branches uses the `Tasks` capability.
 
 **A place that one branch mutates is used by no other branch.** The same
 disjointness rule that forbids `swap(mut first, second: mut first)` prevents a

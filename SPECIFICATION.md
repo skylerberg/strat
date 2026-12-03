@@ -2840,8 +2840,9 @@ fn profile(id: UserId) -> Result[Profile, DatabaseError]
 
 - A `concurrent` block runs each statement directly inside it, a *branch*, as
   a task, and ends when every task has ended. A `let` in a branch is in scope
-  after the block. A `concurrent for` runs each iteration as a task. The
-  enclosing function declares `uses Tasks`.
+  after the block. A `concurrent for` runs each iteration as a task. Both
+  use `Tasks`: the enclosing function declares it with `uses`, or a
+  `provide` around the block gives it.
 - **Branches cannot race.** Any branch may read any place, and a place that
   one branch mutates is used by no other branch. A call that passes a lambda
   with `modifies` mutates the variables that it lists, and two branches

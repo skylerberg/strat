@@ -481,11 +481,6 @@ static void truss_thread_signal_stack_install(void) {
   if (sigaltstack(&stack, NULL) != 0) free(stack.ss_sp);
 }
 
-static void truss_thread_attributes(pthread_attr_t *attributes) {
-  pthread_attr_init(attributes);
-  pthread_attr_setstacksize(attributes, truss_stack_size());
-}
-
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define TRUSS_ADDRESS_SANITIZER 1
@@ -919,7 +914,7 @@ static void truss_pool_start(void) {
   }
   if (count > TRUSS_MAXIMUM_WORKERS) count = TRUSS_MAXIMUM_WORKERS;
   pthread_attr_t attributes;
-  truss_thread_attributes(&attributes);
+  pthread_attr_init(&attributes);
   pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
   pthread_mutex_lock(&truss_spare_lock);
   while ((long)truss_pool_workers < count) {
@@ -1122,7 +1117,7 @@ static void truss_spare_ensure(void) {
     } else if (truss_spares < TRUSS_MAXIMUM_SPARES) {
       pthread_t thread;
       pthread_attr_t attributes;
-      truss_thread_attributes(&attributes);
+      pthread_attr_init(&attributes);
       pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
       if (pthread_create(&thread, &attributes, truss_spare_main, NULL) == 0) {
         truss_spares += 1;
