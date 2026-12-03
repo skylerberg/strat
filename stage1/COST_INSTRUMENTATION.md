@@ -658,6 +658,11 @@ The prover depends on neither. The pipeline depends on both.
 | `storage_set_capacity` | `cost time O(length)` | An exact bound |
 | `time(f)` of a callee with only an exact bound | No value | Its limit |
 | Callee cost terms in a clause | Anywhere a polynomial allows | Only as factors of summands, once in each |
+| `amortized` on a resource other than `time` | Allowed | Rejected (`types.amortized_other_resource`) |
+| A bound that reads `result` and a `mut` parameter | Allowed | Rejected (`types.result_with_mut_parameter`): the call is charged after it returns |
+| An expected bound without a plain `O` bound of the same kind | Allowed | Rejected (`types.expected_without_plain_bound`) |
+| A potential that names a type parameter's method | Rejected as an undefined callee cost | Rejected (`types.bound_method_in_potential`), since each caller chooses the method's constants |
+| A callee cost term that reaches itself through other terms | Unbounded recursion | No value |
 | Widening a function value to a type with cost clauses | Rejected by inference, which requires the value's clauses to imply the type's, and checked again by the prover | Rejected by inference only; a lambda is checked against the type it is passed as |
 
 ## Tests

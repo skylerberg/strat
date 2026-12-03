@@ -1359,11 +1359,16 @@ public fn load_configs(paths: List[files.Path]) -> Result[List[Config], ConfigEr
 - `O(f)` means the cost is at most `c * f + d` for every input, for some
   constants `c` and `d`. Their sum, `c + d`, is the bound's *domination
   constant*.
-- `time` counts abstract steps: each primitive operation and each call
-  counts as 1.
+- `time` counts abstract steps: each call counts 1, paid at the callee's
+  entry, each loop iteration counts 1, paid at its start, and an intrinsic
+  operation that walks a storage counts its length. Straight-line code
+  between two steps costs nothing more, since its length bounds it.
 - Omitted defaults count as constant reads: read-only defaults cost nothing,
   while copies for `mut`/`own` parameters or record fields count toward the
   caller's cost.
+- A bound that reads `result` cannot also read a `mut` parameter or a `mut`
+  `self` (`types.result_with_mut_parameter`): a call is charged by such a
+  bound after it returns, when the parameter has changed.
 
 A bound is an exact integer expression built from parameters, `self`,
 fields, pure methods, `result`, `+`, `*`, non-negative `/` and `-`, and:
@@ -1387,6 +1392,8 @@ argument-independent upper bound.
 | Operand other than a function parameter, a function, or a method | Rejected (`types.not_callable`) |
 | A bound naming a function, a method of a type, or a trait method of a type, unless the callee states a bound on the resource that has no `when` condition, is not `expected`, and mentions none of its parameters | Rejected (`types.undefined_callee_cost`) |
 | A `cost potential` clause naming a callee, unless the callee states an `O(...)` bound on the resource that has no `when` condition and is not `expected` | Rejected (`types.undefined_callee_cost`) |
+| A `cost potential` clause naming a trait method of a type parameter, whose constants each caller chooses | Rejected (`types.bound_method_in_potential`) |
+| A callee cost term that is not a factor of a summand of its bound or potential, or that appears twice in one product | Rejected (`types.nonlinear_callee_cost`), so each clause is linear in each callee's constants |
 | A public function's `requires` or `cost` naming a function that other packages cannot see | Rejected (`types.private_in_public`) |
 
 - `time(visit)` is a constant for `(fn(Item) cost time O(1))`, an unknown
@@ -1410,7 +1417,11 @@ argument-independent upper bound.
   `4 * time(Int64.compare)`.
 - A bound depending on parameters (such as `List`'s
   `O(self.length() * time(Element.compare))`) gives the callee cost term no
-  value, making any enclosing bound that mentions it unbounded.
+  value, making any enclosing bound that mentions it unbounded. So does a
+  bound that reaches the same callee again through its own callee cost
+  terms, as when `f` is bounded by `time(g)` and `g` by `time(f)`.
+- A callee whose bound on the resource is `<=` or `==` gives its callee
+  cost term the bound's limit.
 - `time(step)` in a bound stands for one amount that bounds every call of
   `step`, so `step` must state a bound on `time` that mentions none of its
   parameters, such as `cost time O(1)`. A named callee's term takes no type
@@ -1458,21 +1469,26 @@ fn List[Element].push(mut self, item: own Element)
   unchanged.
 - Types with `cost potential` (directly or in fields) cannot be `Plain`; a
   type parameter bounded by `Plain` has zero potential.
-- `cost amortized` applies only to `O(...)` bounds on `time`, `allocations`,
-  or `allocated_bytes` (never `calls`, `<=`, or `==`). It guarantees that
-  actual cost plus the net potential change of mutated, consumed, or
-  returned values is `O(f)`. A plain bound guarantees the same of actual
-  cost plus any increase in that potential.
+- `cost amortized` applies only to `O(...)` bounds on `time`
+  (`types.amortized_other_resource` on any other resource): potential is
+  counted in `time` only. It guarantees that actual cost plus the net
+  potential change of mutated, consumed, or returned values is `O(f)`. A
+  plain `time` bound guarantees the same of actual cost plus any increase
+  in that potential, so a plain constructor tells its callers the
+  potential of what it builds.
 - A function may state both a plain bound and an amortized bound on the same
   resource; callers use whichever kind matches their own clause. A caller
-  of a callee that states only the other kind counts that kind: an
-  amortized caller counts a plain bound unchanged, so an amortized bound
+  of a callee that states only the other kind counts that kind: a plain
+  bound already covers any increase in potential, so an amortized bound
   with the same growth as a plain bound adds nothing. A callee may state
-  several plain bounds on one resource; each holds, so a call counts the
-  least of them.
+  several bounds of one kind on one resource; each holds, so a call counts
+  the one whose growth at the call's arguments is least, when every growth
+  there has an exact value, and the first otherwise.
 - **A call counts its callee's bound**, evaluated with the call's arguments,
-  and never the potential that the callee changes, which that bound holds.
-  A call charged by an `O(...)` bound is charged in the domination
+  minus the change in the potential of the values the callee mutates,
+  consumes, or returns: all of the change for an amortized bound, and its
+  increase for a plain one. A call charged by an `O(...)` bound is charged
+  in the domination
   constants of that clause, so coins never pay for it. A credit
   `m * time(f)` pays for a call of `f` whose growth is at most `m`, if the
   call is charged by the clause that `time(f)` names. When `f` states both
@@ -1485,23 +1501,19 @@ fn List[Element].push(mut self, item: own Element)
   writing a field directly or through a `mut` call on it (which changes the
   `cost potential` of each value that holds the field), and intrinsic
   operations.
-- **Plain callers** of a callee with only an amortized bound also count,
-  once for each parameter that they lend or transfer to it, the potential
-  that the parameter held on entry: its type's `cost potential` where the
-  caller reads the type's fields, and otherwise its published bound. A
-  parameter whose type has neither cannot be counted, so the plain bound is
-  not proven. A value made in the function needs nothing more, so pushing
-  onto a freshly created empty list satisfies a plain bound. The potential
-  of a `List[Element]` includes its elements' potential, which no bound
-  states for a type parameter, so a plain bound that pushes onto a
-  parameter of that type is not proven: such a function states an
-  amortized bound.
+- **Plain callers** of a callee with only an amortized bound count the
+  bound minus the change in potential over the callee's boundary, so they
+  count the entry potential of what the callee spends: its type's
+  `cost potential` where the caller reads the type's fields, and otherwise
+  an abstract amount at least zero, capped by the published bound. Spending
+  potential that the caller cannot read is not proven under a plain bound:
+  such a function states an amortized bound.
 - **A capability method's bound** means what any bound means, checked in the
   `impl` with the provider as `self`. A `provide` block charges nothing,
   since the provider's potential was paid when it was constructed. A plain
-  caller of a capability method with only an amortized bound would count the
-  provider's entry potential, which it cannot read, so such a caller states
-  an amortized bound.
+  caller of a capability method with only an amortized bound counts the
+  change in the provider's potential, which it cannot read, so such a
+  caller states an amortized bound.
 - `cost potential <= expression` publishes an upper bound on the potential
   to packages that cannot read the type's fields. It reads no field
   (`types.field_in_potential_bound`) and names nothing that other packages
@@ -1558,7 +1570,8 @@ fn probe(count: UInt64) -> UInt64
   `allocated_bytes`, never to a loop's `cost`.
 - **An expected bound averages the function's plain bound** on the same
   resource, with the same `amortized`: the function must state a plain
-  `cost R O(h)`, preferably one that names `core.seed()`. Because the actual
+  `cost R O(h)` (`types.expected_without_plain_bound`), preferably one
+  that names `core.seed()`. Because the actual
   cost is `O(h)` for every seed, the average of `h` bounds the average cost.
 - **The average is taken by linearity.** `h` is expanded into a sum of
   products over `+`, `-`, `*`, and integer literals; any other subterm is a
@@ -1606,6 +1619,15 @@ fn for_each(items: List[Item], visit: (fn(Item) modifies captures uses generic G
   for a `mut` parameter accepts any function for that parameter.
 - Function-type cost bounds match only bounds of the same kind (plain with
   plain, amortized with amortized).
+- **A lambda is checked against each cost clause of its function type**,
+  since a callee relies on it; an `expected` clause is checked as the plain
+  clause of the same shape, which implies it. A lambda whose type states no
+  clause on a resource that the enclosing function counts must cost at most
+  a constant under an `O(...)` clause, and nothing under a `<=` or `==`
+  clause.
+- A call through a function value is charged the limit that its type's
+  `<=` or `==` bound states. A function parameter is otherwise charged its
+  `time(f)`, and any other function value has no bound.
 - Clauses written after a definition's return type belong to the definition,
   not the return type.
 - `requires` and `ensures` in a function type define a callback contract
@@ -2346,8 +2368,10 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
 - A loop's `cost` clause bounds the loop's cumulative cost before each
   iteration (before evaluating a `while` condition or calling `next()` on a
   cursor), at loop exit, and at any `break` (where the breaking iteration
-  counts as visited). Loop costs cannot be `amortized` and may reference
-  in-scope variables, `visited`, and range indices:
+  counts as visited). A loop's `cost` bounds its cost plus the change in
+  potential of the places it changes, so a call in the loop that spends
+  potential held before the loop is paid by that potential. Loop costs
+  may reference in-scope variables, `visited`, and range indices:
 
   ```truss
   fn sum_all(rows: List[List[Int64]]) -> Int64
@@ -2365,6 +2389,12 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
   }
   ```
 
+- **A loop without a `cost` clause** on a resource that the enclosing
+  function counts takes one by default if it is a `for` loop over a range
+  or a collection: `cost R O(n)`, where `n` is the number of iterations
+  started, under an `O(...)` clause, and `cost R == 0` under a `<=` or `==`
+  clause. Any other loop needs a `cost` clause on every resource that the
+  enclosing function counts.
 - **A loop's `cost` excludes the final terminating test,** whose cost is
   added after the loop:
 

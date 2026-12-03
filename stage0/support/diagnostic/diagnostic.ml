@@ -154,6 +154,7 @@ module Code = struct
     | Expected_without_plain_bound
     | Cost_of_other_resource
     | Undefined_callee_cost
+    | Bound_method_in_potential
     | Field_in_potential_bound
     | Not_assignable
     | Not_a_place
@@ -464,6 +465,7 @@ module Code = struct
     | Expected_without_plain_bound -> "expected_without_plain_bound"
     | Cost_of_other_resource -> "cost_of_other_resource"
     | Undefined_callee_cost -> "undefined_callee_cost"
+    | Bound_method_in_potential -> "bound_method_in_potential"
     | Field_in_potential_bound -> "field_in_potential_bound"
     | Not_assignable -> "not_assignable"
     | Not_a_place -> "not_a_place"

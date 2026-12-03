@@ -105,14 +105,17 @@ let is_callee_cost_defined state metric callee (clause : Catalog.Inference.calle
   | In_cost_bound ->
       is_bound_method state callee
       || states_bound ~satisfying:(fun bound -> not bound.mentions_parameter)
-  | In_potential ->
-      (not (is_bound_method state callee))
-      && states_bound ~satisfying:(fun bound -> bound.is_asymptotic)
+  | In_potential -> states_bound ~satisfying:(fun bound -> bound.is_asymptotic)
 
 let check_callee_costs (state : State.state) operands clause =
   List.iter
     (fun (operand : Interface.Elaborator.cost_operand) ->
       match state.tables.elaborations.(operand.written.id) with
+      | Some (Specification_call (Callee_cost { callee; _ }))
+        when clause = Catalog.Inference.In_potential && is_bound_method state callee ->
+          State.report state
+            (Bound_method_in_potential
+               { at = Written operand.written.id; operand = describe_operand operand })
       | Some (Specification_call (Callee_cost { metric; callee }))
         when not (is_callee_cost_defined state metric callee clause) ->
           State.report state

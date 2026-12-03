@@ -578,6 +578,12 @@ let describe : Inference.t -> Nodes.description = function
             @ callee @ say "` one."
       in
       make Undefined_callee_cost (Build.at origin) (say "`" @ quote_cost_operand operand @ reason)
+  | Bound_method_in_potential { at = origin; operand } ->
+      make Bound_method_in_potential (Build.at origin)
+        (say "`" @ quote_cost_operand operand
+        @ say
+            "` names a method of a type parameter, whose constants each caller chooses with its \
+             instantiation, and a potential is fixed by its type, so it cannot name them.")
   | Unbounded_time { clause; condition } ->
       let shown = Types.show_condition condition in
       make Unbounded_time (Build.at clause)

@@ -154,6 +154,7 @@ module Code : sig
     | Expected_without_plain_bound
     | Cost_of_other_resource
     | Undefined_callee_cost
+    | Bound_method_in_potential
     | Field_in_potential_bound
     | Not_assignable
     | Not_a_place

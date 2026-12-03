@@ -199,6 +199,7 @@ type t =
       operand : cost_operand;
       clause : callee_cost_clause;
     }
+  | Bound_method_in_potential of { at : Source.origin; operand : cost_operand }
   | Unbounded_time of { clause : Source.origin; condition : Types.condition }
   | Clause_never_holds of { at : Source.origin }
   | Constant_out_of_range of {
