@@ -132,15 +132,6 @@ and lower_concurrent_block state (region : Mir_drops.region) ~fork
                [ group; function_value; Lowered.make_local_place item ]))
         functions)
 
-and lower_branch (state : Lowering.state) (region : Mir_drops.region) ~fork
-    (branch : Mir.Graph.branch) =
-  let end_block = Emit_c.Ir_builder.allocate_block state.builder in
-  run_region state
-    (Mir_drops.make_region state ~enclosing:region ~ending:(fork, end_block))
-    ~entry:(branch.entry, 0);
-  Emit_c.Ir_builder.finish state.builder (Goto end_block);
-  Emit_c.Ir_builder.start state.builder end_block
-
 and resume_after_group state (region : Mir_drops.region) ~next
     ~(resumption : Mir.Graph.resumption option) =
   match (resumption, next) with
@@ -598,23 +589,8 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
       Mir_drops.claim state region after;
       lower_for_loop state region ~iteration ~part ~body ~loop;
       resume_after_group state region ~next:(Some after) ~resumption
-  | Fork { fork; concurrent = true; branches; join; resumption } ->
+  | Fork { fork; branches; join; resumption } ->
       lower_concurrent_block state region ~fork ~branches;
-      resume_after_group state region ~next:join ~resumption
-  | Fork { fork; concurrent = false; branches; join; resumption } ->
-      if Lowering.may_fork state && List.compare_length_with branches 1 > 0 then
-        Emit_c.Ir_builder.emit state.builder
-          (Fork
-             {
-               branches =
-                 List.map
-                   (fun branch ->
-                     Lowering.outline state ~parts:[] (fun () ->
-                         lower_branch state region ~fork branch;
-                         Emit_c.Ir_builder.finish state.builder (Return None)))
-                   branches;
-             })
-      else List.iter (lower_branch state region ~fork) branches;
       resume_after_group state region ~next:join ~resumption
   | Join { fork; _ } -> (
       match region.ending with
@@ -650,7 +626,6 @@ and lower_for_loop state (region : Mir_drops.region) ~(iteration : Mir.iteration
             }
           in
           Mir_loops.lower_for_each state ~schedule:(Spawned spawning) ~iteration ~each ~origin)
-  | Parallel -> Mir_loops.lower_for_each state ~schedule:Chunked ~iteration ~each ~origin
   | Language.Loop_mode.Sequential ->
       Mir_loops.lower_for_each state ~schedule:Sequential ~iteration ~each ~origin
 

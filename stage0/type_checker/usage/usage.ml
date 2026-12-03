@@ -190,7 +190,7 @@ let check_unreachable context (definition : Syntax.definition) =
         (fun written ->
           match written.kind with
           | For { body; _ } | While { body; _ } | Proof body -> check_block context body
-          | Parallel _ | Concurrent _ -> ()
+          | Concurrent _ -> ()
           | Let { else_ = Some block; _ } -> check_block context block
           | _ -> ());
     }

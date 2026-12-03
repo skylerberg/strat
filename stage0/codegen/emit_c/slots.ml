@@ -167,12 +167,6 @@ let describe_statement env ~local_type (statement : Lowered.statement) =
     | Echo { text; length; _ } ->
         collect_operands [ text; length ] ~reads ~addresses;
         (None, ([], []))
-    | Fork { branches } ->
-        collect_operands (List.map snd branches) ~reads ~addresses;
-        (None, ([], []))
-    | Fork_range { environment; first; last; _ } ->
-        collect_operands [ environment; first; last ] ~reads ~addresses;
-        (None, ([], []))
   in
   ( { mentioned = !addresses @ !reads; written },
     if receivers = [] && written_through = [] then None

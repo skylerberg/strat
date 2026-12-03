@@ -142,13 +142,12 @@ let describe : Resolve.t -> Nodes.description = function
            (Printf.sprintf
               "`%s` is already %s, and a name cannot shadow another. Choose another name." written
               (show_binding existing)))
-  | Shadowed_in_branch { branch; block; written } ->
+  | Shadowed_in_branch { branch; written } ->
       make Shadowed_name (Build.at branch)
         (say
            (Printf.sprintf
-              "Another branch of this `%s` block already binds `%s`, and a name cannot shadow \
-               another. Choose another name."
-              (match block with Parallel_block -> "parallel" | Concurrent_block -> "concurrent")
+              "Another branch of this `concurrent` block already binds `%s`, and a name cannot \
+               shadow another. Choose another name."
               written))
   | Prelude_definition { name; written } ->
       make Shadowed_name (Build.at name)

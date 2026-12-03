@@ -168,7 +168,6 @@ let show_construct = function
   | For_statement -> "A `for` loop"
   | While_statement -> "A `while` loop"
   | Concurrent_block -> "A `concurrent` block"
-  | Parallel_block -> "A `parallel` block"
 
 let show_integer_subject = function
   | Inference.Potential -> "A `potential`"
@@ -241,10 +240,7 @@ let value_reason =
    instead."
 
 let describe_restriction = function
-  | Inference.Parallel_branch ->
-      ("a `parallel` branch", "Parallel calls of one implementation could race.", true)
-  | Parallel_for -> ("a `parallel for`", "Parallel calls of one implementation could race.", true)
-  | Proof -> ("a proof", value_reason, true)
+  | Inference.Proof -> ("a proof", value_reason, true)
   | Specification -> ("a specification", value_reason, true)
   | Law -> ("a law", value_reason, true)
   | Quantifier_body -> ("a quantifier's body", value_reason, true)
@@ -835,7 +831,7 @@ let describe : Inference.t -> Nodes.description = function
         (say
            "This lambda modifies variables it captures, so it is passed only directly to a \
             parameter whose function type says `modifies captures`. A parameter of another type \
-            may be called from parallel branches, which would race on those variables.")
+            may be called from `concurrent` branches, which would race on those variables.")
   | Unlisted_modifying_capture { at = origin; name } ->
       make Unlisted_capture (Build.at origin)
         (say

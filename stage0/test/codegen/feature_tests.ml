@@ -223,21 +223,12 @@ let () =
         \  assert scanner.diagnostics[3] == \"def\"\n\
         \  assert scanner.diagnostics[4] == \"abc\"\n\
          }\n\n\
-         test \"nested disjoint fields and parallel reads alongside modifies\" {\n\
+         test \"nested disjoint fields alongside modifies\" {\n\
         \  var outer = Outer(inner: Inner(left: \"hi\".copy(), right: \"there\".copy()))\n\
         \  let right = outer.inner.right.substring(0, to: 5)\n\
         \  edit_left(mut outer)\n\
         \  assert outer.inner.left == \"hi!\"\n\
         \  assert right == \"there\"\n\
-        \  var scanner = Scanner(source: \"hello world\".copy(), diagnostics: [])\n\
-        \  let head = scanner.source.substring(0, to: 5)\n\
-        \  parallel {\n\
-        \    report(mut scanner, message: \"warn\")\n\
-        \    let total = scanner.source.length() + head.length()\n\
-        \  }\n\
-        \  assert total == 16\n\
-        \  assert scanner.diagnostics.length() == 1\n\
-        \  assert scanner.diagnostics[0] == \"warn\"\n\
          }\n"
         "test 0 passed\ntest 1 passed\n")
 

@@ -1821,9 +1821,6 @@ and build_statement_kind form env (written : Syntax.statement) : Core.statement_
       let condition = build_expression form env test in
       let clauses = build_loop_clauses form env clauses in
       While { condition; clauses; body = build_block form env body }
-  | Parallel body ->
-      let branches = List.map (build_statement form env) body.statements in
-      Parallel branches
   | Concurrent body ->
       let branches = List.map (build_statement form env) body.statements in
       Concurrent branches

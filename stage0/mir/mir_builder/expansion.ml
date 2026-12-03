@@ -192,7 +192,7 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
                  })
               origin;
             emit targets (after, []) rest
-        | Fork { fork; concurrent; branches } ->
+        | Fork { fork; branches } ->
             let resumption, rest = split_resumption rest in
             let join = take_fresh_number () in
             let branches =
@@ -212,7 +212,6 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
               (Fork
                  {
                    fork;
-                   concurrent;
                    branches;
                    join = Some join;
                    resumption = Option.map (expand_resumption targets ~next:join) resumption;

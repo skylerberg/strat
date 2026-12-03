@@ -792,8 +792,7 @@ and read_statement (symbolic_state : State.symbolic_state) run (statement : Mir.
   | Choose { target; choice } -> write_assignment run target (read_choice symbolic_state run choice)
   | Yield part -> read_yield symbolic_state run statement part
   | Jump jump -> read_jump symbolic_state run statement jump
-  | Fork { fork; concurrent; branches } ->
-      read_fork symbolic_state run statement.origin fork ~concurrent branches
+  | Fork { fork; branches } -> read_fork symbolic_state run statement.origin fork branches
   | Resume { winner; exits } -> read_resume symbolic_state run statement winner exits
   | While { loop; condition; body; failed; compared } ->
       read_while symbolic_state run statement loop condition body failed compared
@@ -925,8 +924,7 @@ and read_jump (symbolic_state : State.symbolic_state) run (statement : Mir.state
   | Todo -> record_todo symbolic_state statement.origin);
   None
 
-and read_fork (symbolic_state : State.symbolic_state) run origin fork ~concurrent
-    (branches : Mir.block list) =
+and read_fork (symbolic_state : State.symbolic_state) run origin fork (branches : Mir.block list) =
   let list_branch_changes (branch : Mir.block) at =
     compute_changes symbolic_state.environment run at [ branch ]
   in
@@ -959,7 +957,7 @@ and read_fork (symbolic_state : State.symbolic_state) run origin fork ~concurren
               None)
         exits )
   in
-  Forks.read symbolic_state origin ~concurrent
+  Forks.read symbolic_state origin
     (List.mapi
        (fun index (branch : Mir.block) : Forks.branch ->
          {
@@ -1108,7 +1106,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
                 Facts.assume forgotten (Logic.equal (count_of forgotten) (count_of exited)))
               count_kept_by_iterations;
             forgotten
-      | Sequential | Parallel -> Fun.id
+      | Sequential -> Fun.id
     in
     read_iteration run ~loop:loop.node ~havoc_other_iterations (fun () ->
         read_statements inside run (loop_bindings.statements @ body.statements))

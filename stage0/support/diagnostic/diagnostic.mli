@@ -93,7 +93,6 @@ module Code : sig
     | Misplaced_assert
     | Misplaced_proof
     | Misplaced_loop_exit
-    | Exits_parallel
     | Echo_in_specification
     | Reserved_specification_name
 
