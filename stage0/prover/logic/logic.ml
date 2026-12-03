@@ -30,17 +30,6 @@ module Symbol = struct
     | Range_of of Types.ty
     | Model of Types.ty
     | Slack of Types.ty
-    | Potential of Types.ty
-    | Potential_measure of Types.ty
-    | Block_bytes of { type_ : Types.ty; variant : string option }
-    | Callback_cost of { metric : Language.Metric.t; sort : sort }
-    | Callee_cost of { metric : Language.Metric.t; callee : Path.t }
-    | Method_cost of {
-        metric : Language.Metric.t;
-        method_ : Path.t;
-        trait_arguments : Types.argument list;
-        self_type : Types.ty;
-      }
     | Opaque_operation of {
         operation : Intrinsic.scalar;
         type_ : Types.ty;
@@ -49,7 +38,6 @@ module Symbol = struct
     | Bit_count of { count : Intrinsic.scalar; width : int }
     | System of Intrinsic.runtime
     | Libc_number of Libc.number
-    | Cost_most
     | Integer_log
     | Integer_power
 end
@@ -399,15 +387,6 @@ let rec show_symbol : symbol -> string = function
   | Range_of sequence -> "range_of." ^ Types.show sequence
   | Model ty -> "model." ^ Types.show ty
   | Slack ty -> "slack." ^ Types.show ty
-  | Potential ty -> "potential." ^ Types.show ty
-  | Potential_measure ty -> "potential.measure." ^ Types.show ty
-  | Block_bytes { type_; variant } -> "bytes." ^ Types.show type_ ^ "." ^ show_variant variant
-  | Callback_cost { metric; sort } -> Language.Metric.show metric ^ "." ^ show_sort sort
-  | Callee_cost { metric; callee } -> Language.Metric.show metric ^ ".callee." ^ Path.show callee
-  | Method_cost { metric; method_; trait_arguments; self_type } ->
-      Printf.sprintf "%s.method.%s%s[%s]" (Language.Metric.show metric) (Path.show method_)
-        (show_type_arguments trait_arguments)
-        (Types.show self_type)
   | Opaque_operation { operation; type_; _ } ->
       Printf.sprintf "operation.%s.%s"
         (Intrinsic.show_operation (Scalar operation))
@@ -416,7 +395,6 @@ let rec show_symbol : symbol -> string = function
       Printf.sprintf "bits.%s.%d" (Intrinsic.show_operation (Scalar count)) width
   | System operation -> "system." ^ Intrinsic.show_operation (Runtime operation)
   | Libc_number number -> "libc.number." ^ Libc.show_number number
-  | Cost_most -> "cost.most"
   | Integer_log -> "integer.log"
   | Integer_power -> "integer.power"
 
@@ -624,27 +602,6 @@ let rec linearize term =
     in
     (add_to sums, constant)
   and normalize_node = function
-    | Apply (Symbol.Cost_most, [ left; right ]) -> (
-        let left_sums, left_constant = linearize left
-        and right_sums, right_constant = linearize right in
-        match List.filter (fun part -> List.mem part right_sums) left_sums with
-        | [] ->
-            Apply
-              ( Symbol.Cost_most,
-                [
-                  combine_linear (left_sums, left_constant);
-                  combine_linear (right_sums, right_constant);
-                ] )
-        | common ->
-            let without_common sums = List.filter (fun part -> not (List.mem part common)) sums in
-            add
-              (combine_linear (common, Z.zero))
-              (Apply
-                 ( Symbol.Cost_most,
-                   [
-                     combine_linear (without_common left_sums, left_constant);
-                     combine_linear (without_common right_sums, right_constant);
-                   ] )))
     | (Forall _ | Exists _) as term -> term
     | term -> map_children normalize_linear term
   in

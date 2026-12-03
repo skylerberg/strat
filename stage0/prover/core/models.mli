@@ -29,9 +29,6 @@ val make_finite_function :
 val rank_model :
   State.environment -> Query.t -> Types.ty -> model:Types.ty -> impl:Path.t -> Logic.symbol -> unit
 
-val find_model_function :
-  State.environment -> Query.t -> Types.ty -> model:Types.ty -> (Logic.term -> Logic.term) option
-
 val find_model :
   State.environment -> Query.t -> Types.ty -> Logic.term -> element:Types.ty -> Logic.term option
 

@@ -134,34 +134,10 @@ let find_field_type (environment : State.environment) ty variant field =
   Option.bind (find_constructors environment ty) (fun shape ->
       Option.bind (List.assoc_opt variant shape) (List.assoc_opt field))
 
-let find_declared_fields (environment : State.environment) (declared : Types.ty) =
-  Option.map
-    (fun (interface, substitution) ->
-      match unpack_constructors ~erase_views:false interface substitution with
-      | Some constructors ->
-          List.concat_map
-            (fun (variant, fields) ->
-              List.map (fun (field, field_type) -> ((variant, field), field_type)) fields)
-            constructors
-      | None -> [])
-    (find_type_interface environment declared)
-
 let find_storage_element = function
   | Types.Named { path; arguments = [ Types.Type element ] }
     when Well_known.find_builtin_type path = Some Storage ->
       Some element
-  | _ -> None
-
-let find_storage_wrapper ?(visible_only = true) (environment : State.environment) (ty : Types.ty) =
-  let constructors =
-    if visible_only then find_constructors environment ty
-    else
-      Option.bind (find_type_interface environment ty) (fun (interface, substitution) ->
-          unpack_constructors interface substitution)
-  in
-  match constructors with
-  | Some [ (None, [ (field, field_type) ]) ] ->
-      Option.map (fun element -> (field, field_type, element)) (find_storage_element field_type)
   | _ -> None
 
 let sort_of (ty : Types.ty) : Logic.sort =

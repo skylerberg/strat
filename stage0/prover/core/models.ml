@@ -179,20 +179,12 @@ let find_model (environment : State.environment) (query : Query.t) (ty : Types.t
 
 let quantify_over (symbolic_state : State.symbolic_state) (quantifier : Language.Quantifier.t)
     (range : quantified_range) ~bind ~read =
-  let make ?count bound_symbol sort premise body_state bound_value =
-    let mark = Query.mark symbolic_state.query in
-    let body_state, (after, body_value), with_facts =
+  let make bound_symbol sort premise body_state bound_value =
+    let _, (_, body_value), with_facts =
       run_under_binder body_state bound_symbol sort premise (fun body_state ->
           read body_state bound_value)
     in
     let bound = [ (bound_symbol, sort) ] in
-    let symbolic_state =
-      match count with
-      | Some count when symbolic_state.makes_obligations ->
-          Counters.spend_quantifier symbolic_state ~count ~mark ~bound:bound_symbol
-            ~before:body_state ~after
-      | _ -> symbolic_state
-    in
     let term =
       match quantifier with
       | Forall -> Logic.forall (bound, Logic.( ==> ) premise body_value)
@@ -213,11 +205,7 @@ let quantify_over (symbolic_state : State.symbolic_state) (quantifier : Language
         inner each
   | Range_of_integers { low; high; inclusive; type_ } ->
       let inner = bind inner each type_ in
-      make
-        ~count:(Encoding.count_values type_ ~low ~high ~inclusive)
-        symbol Int
-        (Encoding.make_in_values type_ each ~low ~high ~inclusive)
-        inner each
+      make symbol Int (Encoding.make_in_values type_ each ~low ~high ~inclusive) inner each
 
 let rec make_value_term (symbolic_state : State.symbolic_state) (value : Types.value) =
   match value with

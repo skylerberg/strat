@@ -149,44 +149,6 @@ let merge ?value_type ~condition
         Locals.union (fun _ ty _ -> Some ty) types symbolic_state.types)
       Locals.empty paths
   in
-  let name_joined_coefficient coefficient =
-    match coefficient with
-    | Logic.Operation (Ite, _) when not (Logic.mentions first.bound coefficient) ->
-        let symbol = Facts.declare_fresh first "spent" Logic.Int in
-        Facts.define first symbol coefficient;
-        symbol
-    | _ -> coefficient
-  in
-  let name_coefficients expression =
-    Cost_bounds.Cost_expression.with_coefficients expression
-      (List.map name_joined_coefficient (Cost_bounds.Cost_expression.coefficients expression))
-  in
-  let spent =
-    List.map
-      (fun (counter, _) ->
-        let path_cost_on (symbolic_state : State.symbolic_state) =
-          Option.value
-            (List.assoc_opt counter symbolic_state.spent)
-            ~default:Cost_bounds.Path_cost.zero
-        in
-        let joined =
-          match List.rev paths with
-          | (_, last, _) :: earlier ->
-              List.fold_left
-                (fun later (on, symbolic_state, _) ->
-                  Cost_bounds.Path_cost.join ~when_true:(path_cost_on symbolic_state)
-                    ~when_false:later on)
-                (path_cost_on last) earlier
-          | [] -> Cost_bounds.Path_cost.zero
-        in
-        ( counter,
-          {
-            joined with
-            charged = name_coefficients joined.charged;
-            step_potential_change = name_coefficients joined.step_potential_change;
-          } ))
-      first.spent
-  in
   let value =
     let values =
       List.filter_map
@@ -205,7 +167,7 @@ let merge ?value_type ~condition
     | Some sort, Some values -> Some (define "part" sort values)
     | _ -> pick first
   in
-  ( State.join_state first ~condition ~locals ~types ~aliases ~lends ~spent
+  ( State.join_state first ~condition ~locals ~types ~aliases ~lends
       ~result:(merge_part (fun symbolic_state -> symbolic_state.result))
       ~final_result:(merge_part (fun symbolic_state -> symbolic_state.final_result)),
     value )

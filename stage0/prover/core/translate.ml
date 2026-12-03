@@ -224,7 +224,6 @@ let check_callback_contracts_against_the_trait (start : State.symbolic_state) ~p
 
 type case = {
   clauses : State.clauses;
-  costs : Cost_promises.promise list;
   bind_values : ?result:Logic.term option -> State.symbolic_state -> State.symbolic_state;
 }
 
@@ -450,18 +449,9 @@ let enter_function ~substitution ~condition ?ruled_out (lookups : Lookups.t) (so
   in
   let cases =
     List.map
-      (fun (clauses : State.clauses) ->
-        {
-          clauses;
-          costs =
-            Cost_promises.list_promises environment query clauses.callee
-              (bind_values clauses entry).locals clauses.costs ~inherited:clauses.inherited;
-          bind_values = bind_values clauses;
-        })
+      (fun (clauses : State.clauses) -> { clauses; bind_values = bind_values clauses })
       clause_sets
   in
-  let promised = List.concat_map (fun case -> case.costs) cases in
-  let start = Cost_promises.enter_definition start promised ~body:(Some mir.body) in
   check_capability_conditions_against_the_trait start source ~own ~inherited ~trait_requires;
   let start = assume_precondition start source ~own ~inherited ~trait_requires in
   check_callback_contracts_against_the_trait start ~parameters ~own ~inherited;
@@ -479,7 +469,6 @@ let enter_function ~substitution ~condition ?ruled_out (lookups : Lookups.t) (so
           (list_conditions ~substitution capability own.conditional_uses)
     | None -> start
   in
-  Cost_promises.check_promise_amounts start promised ~output;
   List.iter
     (fun (measure : Mir.formula) ->
       Validity.check_defined start ~holds_when:measure.holds_when measure)
@@ -543,27 +532,12 @@ let check_returned_values entered
         | None -> ())
     entered.parameters
 
-let check_return entered ({ symbolic_state; returned; return_origin } : State.function_exit) =
+let check_return entered ({ symbolic_state; return_origin; _ } : State.function_exit) =
   let lends = Option.is_some entered.start.lent_part_type in
   let exit_location = Facts.locate symbolic_state return_origin in
   check_ensures entered symbolic_state exit_location
     ~is_checked:(fun clause -> not (lends && Lending.holds_where_lent clause))
-    ~moment:(if lends then At_lend_end else At_return);
-  List.iter
-    (fun case ->
-      let inside = case.bind_values ~result:returned symbolic_state in
-      List.iter
-        (fun (promise : Cost_promises.promise) ->
-          Cost_promises.check_promise
-            ~cited:(promise.written_in.key, promise.clause.origin)
-            symbolic_state promise ~at:(State.at_entry inside) ~location:exit_location)
-        case.costs;
-      if not case.clauses.inherited then
-        List.iter
-          (Cost_promises.check_expected_promise symbolic_state ~at:(State.at_entry inside)
-             ~location:exit_location ~written_in:case.clauses.callee ~costs:case.clauses.costs)
-          case.clauses.expected_costs)
-    entered.cases
+    ~moment:(if lends then At_lend_end else At_return)
 
 let translate_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source : State.source)
     ~path =
@@ -790,7 +764,7 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
   let start = start_proof lookups source ~current:path in
   let failed_evaluations =
     match Mir.read_type_clauses lookups.mir path with
-    | Some { form = { invariants; potential; potential_bound; _ }; _ } ->
+    | Some { form = { invariants; _ }; _ } ->
         let ty =
           match Interface.Definition.find_interface lookups.interface path with
           | Some (Interface.Environment.Type_interface interface) ->
@@ -808,33 +782,7 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
               (fun (invariant : Mir.requirement) ->
                 let after, holds = Validity.read_specification at_value invariant.clause in
                 Facts.assume after holds)
-              invariants;
-            Option.iter
-              (fun (written : Mir.formula) ->
-                let read_cost_expression (formula : Mir.formula) =
-                  Potentials.read_cost_expression at_value.query
-                    (snd (Validity.read_specification at_value formula))
-                in
-                let potential = read_cost_expression written in
-                List.iter
-                  (fun goal ->
-                    Obligations.oblige at_value
-                      (Facts.locate at_value written.origin)
-                      (Negative_potential { type_ = ty })
-                      (Costs.read_potential_goal_formula goal))
-                  (Cost_bounds.nonnegative_potential_goals potential);
-                Option.iter
-                  (fun (bound : Mir.formula) ->
-                    List.iter
-                      (fun goal ->
-                        Obligations.oblige at_value
-                          (Facts.locate at_value bound.origin)
-                          (Published_bound_below_potential { type_ = ty })
-                          (Costs.read_potential_goal_formula goal))
-                      (Cost_bounds.published_bound_goals potential
-                         ~published_bound:(read_cost_expression bound)))
-                  potential_bound)
-              potential);
+              invariants);
         failed_evaluations
     | None -> []
   in

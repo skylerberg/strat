@@ -68,12 +68,6 @@ let make_deferred_under ~condition ?holds_when (symbolic_state : State.symbolic_
         make_obligation ~condition:(Logic.Boolean true) symbolic_state location obligation closed
     | None -> None
 
-let make_deferred ?holds_when (symbolic_state : State.symbolic_state) location obligation goal =
-  make_deferred_under ~condition:symbolic_state.condition ?holds_when symbolic_state location
-    obligation goal
-
-let emit_deferred query obligation = Query.add_obligation query obligation
-
 let is_in_law_proof (symbolic_state : State.symbolic_state) =
   Option.is_some symbolic_state.environment.proven_laws && not (Facts.is_home symbolic_state)
 

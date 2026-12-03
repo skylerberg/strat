@@ -284,53 +284,11 @@ let write_alternatives (symbolic_state : State.symbolic_state) run alternatives 
               | _ -> symbolic_state))
         symbolic_state alternatives
 
-let measure_enclosing_potentials (at : State.symbolic_state) run (place : Mir.place) =
-  snd
-    (List.fold_left
-       (fun (prefix, total) (projection : Mir.projection) ->
-         let base = { place with Mir.projections = prefix } in
-         ( prefix @ [ projection ],
-           match projection with
-           | Field _ | Variant_field _ ->
-               let ty = compute_place_type at run base in
-               if Potentials.has_declared_potential at.environment ty then
-                 Cost_bounds.Cost_expression.plus total
-                   (Potentials.evaluate_declared_potential at ty
-                      (read_resolved (State.without_obligations at) run base))
-               else total
-           | Element _ | Range _ -> total ))
-       ([], Cost_bounds.Cost_expression.zero)
-       place.Mir.projections)
-
-let record_enclosing_changes ~(before : State.symbolic_state) ~(after : State.symbolic_state) run
-    alternatives =
-  if not (Counters.counts_metric after) then after
-  else
-    List.fold_left
-      (fun recorded (condition, (place : Mir.place)) ->
-        match place.Mir.root with
-        | Local _ when place.Mir.projections <> [] ->
-            let weigh expression =
-              match condition with
-              | Logic.Boolean true -> expression
-              | _ ->
-                  Cost_bounds.Cost_expression.times expression
-                    (Logic.ite condition (Logic.int 1) (Logic.int 0))
-            in
-            Counters.record_potential_change recorded
-              ~before:
-                (weigh (measure_enclosing_potentials (State.restrict before condition) run place))
-              ~after:
-                (weigh (measure_enclosing_potentials (State.restrict after condition) run place))
-        | Local _ | Constant _ | Literal _ -> recorded)
-      after alternatives
-
 let write_through (symbolic_state : State.symbolic_state) run (place : Mir.place) ~check_element
     new_value =
-  let alternatives = resolve_aliases symbolic_state run place in
-  record_enclosing_changes ~before:symbolic_state
-    ~after:(write_alternatives symbolic_state run alternatives ~check_element new_value)
-    run alternatives
+  write_alternatives symbolic_state run
+    (resolve_aliases symbolic_state run place)
+    ~check_element new_value
 
 let check_changed_element (symbolic_state : State.symbolic_state) ~origin element_type element =
   Validity.check_valid symbolic_state
@@ -671,17 +629,7 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
         Logic.Is
           (Encoding.make_constructor_symbol ty (Some variant), read_place symbolic_state run place)
       )
-  | Copy copied_operand ->
-      let declared =
-        Encoding.substitute_declared_type symbolic_state (Mir.extract_operand_type copied_operand)
-      in
-      let term = translate_operand copied_operand in
-      let literal =
-        match copied_operand with
-        | Borrow { place = { root = Literal { value; _ }; projections = [] }; _ } -> Some value
-        | _ -> None
-      in
-      (Amounts.spend_copy ?literal symbolic_state ~declared term, term)
+  | Copy copied_operand -> (symbolic_state, translate_operand copied_operand)
   | Convert { conversion = Widen; value; converts_function_expression } ->
       Operations.check_widened location ~is_written:converts_function_expression
         (compute_operand_type symbolic_state value)
@@ -752,10 +700,9 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
       Values.apply_specification_function symbolic_state ~location function_ values
         ~unconverted:(List.map (Encoding.substitute_type symbolic_state) unconverted)
         ~types:(List.map (compute_operand_type symbolic_state) arguments)
-  | Specification (Callee_cost { metric; callee }) ->
-      ( symbolic_state,
-        Amounts.compute_callee_cost symbolic_state metric
-          (Callee.resolve symbolic_state callee ~is_lending:false ~uses:Types.no_capabilities) )
+  | Specification (Callee_cost _) ->
+      Facts.raise_bug "`%s` reads the cost of a callee, which only a cost clause names"
+        (Names.show_key symbolic_state.source.key)
   | Specification (Map entries) ->
       Values.apply_map_literal symbolic_state ~ty ~location
         (List.map
@@ -790,8 +737,8 @@ and translate_quantifier_value (symbolic_state : State.symbolic_state) run quant
     ~bind:(fun inner value ty -> State.bind inner (Locals.make_key run.infos parameter) ty value)
     ~read:(fun body_state _ ->
       let after_matches, matched = read_value body_state run matches in
-      let after, holds = read_value (State.restrict after_matches matched) run body in
-      ( State.copy_costs ~from:after body_state,
+      let _, holds = read_value (State.restrict after_matches matched) run body in
+      ( body_state,
         match quantifier with
         | Forall -> Logic.( ==> ) matched holds
         | Exists -> Logic.( &&& ) matched holds ))
@@ -1168,7 +1115,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
   let count_kept_by_iterations =
     Option.bind elements (fun (elements : Mir.elements) ->
         match find_lent_mode elements with
-        | Mut -> Some (fun at -> snd (read_value (State.stop_counting at) run elements.count))
+        | Mut -> Some (fun at -> snd (read_value at run elements.count))
         | Read | Own -> None)
   in
   let run_body inside element =
@@ -1250,9 +1197,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
             match (find_lent_mode elements, elements.element) with
             | Mut, _ -> None
             | (Read | Own), Sequence_element { place; _ } ->
-                Some
-                  (fun at ->
-                    read_place (State.without_obligations (State.stop_counting at)) run place)
+                Some (fun at -> read_place (State.without_obligations at) run place)
             | (Read | Own), From_call lent ->
                 Some
                   (fun at ->
@@ -1273,10 +1218,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
                               symbolic_state
                           | _ -> call symbolic_state rest)
                     in
-                    read_place
-                      (call (State.stop_counting at) after_bindings)
-                      run
-                      { root = Local lent; projections = [] }));
+                    read_place (call at after_bindings) run { root = Local lent; projections = [] }));
       bind_element;
       compute_changed_in =
         (fun symbolic_state ->
@@ -1286,8 +1228,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
       bind_parts = (fun symbolic_state -> bind_parts symbolic_state run);
     }
   in
-  let ended = Loops.run_for_loop symbolic_state for_loop in
-  if loop.schedule = Concurrent then Option.map Amounts.spend_wait_for_tasks ended else ended
+  Loops.run_for_loop symbolic_state for_loop
 
 and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.statement)
     (basic : Mir.basic) =
@@ -1502,7 +1443,7 @@ let read_formula (symbolic_state : State.symbolic_state) (formula : Mir.formula)
   in
   Facts.run_in_source symbolic_state (fun () ->
       match read_block inside run formula.value with
-      | Some (after, term) -> (State.copy_costs ~from:after symbolic_state, term)
+      | Some (_, term) -> (symbolic_state, term)
       | None when Types.equal formula.type_ Types.bool -> (symbolic_state, Logic.Boolean true)
       | None -> (symbolic_state, Encoding.arrive symbolic_state "unfinished" formula.type_))
 

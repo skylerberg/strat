@@ -86,9 +86,4 @@ let keep_holding (environment : State.environment) (query : Query.t) ~substituti
         clauses.requires;
     ensures = List.filter_map keep clauses.ensures;
     decreases = List.filter_map keep clauses.decreases;
-    costs =
-      List.filter_map
-        (fun (cost : Mir.cost) ->
-          Option.map (fun holds_when -> { cost with holds_when }) (decide cost.holds_when))
-        clauses.costs;
   }

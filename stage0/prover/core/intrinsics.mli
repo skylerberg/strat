@@ -1,6 +1,3 @@
-val keeps_potential : Intrinsic.operation -> bool
-val make_buffer_slack : Types.ty -> Logic.term -> Logic.term
-
 val havoc_modified_parts :
   State.symbolic_state -> Types.ty -> Logic.term -> Types.modified list -> Logic.term option
 
@@ -38,7 +35,6 @@ val apply_range :
   high:Logic.term option ->
   State.symbolic_state * Logic.term * Logic.term * Logic.term
 
-val make_buffer_capacity : Types.ty -> Logic.term -> Logic.term
 val make_buffer_model : Language.Builtin_type.t -> Types.ty -> Logic.term -> Logic.term
 val measure_type : Types.ty -> Types.function_type
 val make_sequence_sum : Types.ty -> Logic.term -> Logic.term -> Logic.term

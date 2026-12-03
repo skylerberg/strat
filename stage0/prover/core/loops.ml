@@ -1,4 +1,3 @@
-type loop_start = { costs : Loop_costs.t; preserved : Kernel.preserved_validity }
 type read_arguments = State.symbolic_state -> Mir.operand list -> Logic.term list
 
 type while_loop = {
@@ -100,50 +99,25 @@ let assume_invariants ~(read_arguments : read_arguments) (symbolic_state : State
 let start_loop ~read_arguments (symbolic_state : State.symbolic_state) ~entry clauses ~changed
     ~bind_parts ~prepare_head =
   check_loop_clauses ~read_arguments entry clauses ~moment:On_entry;
-  let costs = Loop_costs.enter symbolic_state ~entry clauses ~changed in
   let havocked, preserved = Kernel.havoc symbolic_state changed in
-  let head, iterations, prepared = prepare_head (bind_parts havocked) costs in
-  let head = Loop_costs.enter_head head costs ~iterations in
+  let head, prepared = prepare_head (bind_parts havocked) in
   assume_invariants ~read_arguments head clauses;
-  ({ costs; preserved }, head, iterations, prepared)
+  (preserved, head, prepared)
 
 let finish_loop ?(with_through = Fun.id) ?(check_end = ignore) ?(finish_normal = Option.some)
-    ?counted ?(restore_for_scope = false) ~read_arguments (symbolic_state : State.symbolic_state)
-    ~at clauses measure (start : loop_start) ~head ~(inside : State.symbolic_state) ~iterations
-    ~iteration_bounds ~most ~ends ~breaks ~make_normal_exit =
+    ?(restore_for_scope = false) ~read_arguments (symbolic_state : State.symbolic_state) ~at clauses
+    measure preserved ~ends ~breaks ~make_normal_exit =
   let location = Facts.locate symbolic_state at in
-  Loop_costs.check_iterations at head start.costs ~iterations ~iteration_bounds ~inside
-    ~ends:(List.map with_through ends) ~breaks:(List.map with_through breaks);
   List.iter
     (fun (end_ : State.symbolic_state) ->
       let through = with_through end_ in
       check_loop_clauses ~read_arguments through clauses ~moment:After_iteration;
-      Kernel.check_preserved_validity end_ location start.preserved;
+      Kernel.check_preserved_validity end_ location preserved;
       Termination.check_loop_measure through location measure;
       check_end end_)
     ends;
-  let leave ~clause_at exit_state ~iterations ~count =
-    match count with
-    | Some (since, count) ->
-        Loop_costs.leave_counted symbolic_state.query ~clause_at exit_state start.costs ~iterations
-          ~most ~count ~since
-    | None -> Loop_costs.leave ~clause_at exit_state start.costs ~iterations ~most
-  in
-  let normal_count = Option.map (fun (since, count, _) -> (since, count)) counted
-  and break_count = Option.map (fun (since, _, count) -> (since, count)) counted in
-  let normal =
-    Option.bind (make_normal_exit ()) (fun exit_state ->
-        finish_normal (leave ~clause_at:head exit_state ~iterations ~count:normal_count))
-  in
-  let next_iterations = Option.map (fun count -> Logic.add count (Logic.int 1)) iterations in
-  let left =
-    List.map
-      (fun exit_state ->
-        let left_at = with_through exit_state in
-        leave ~clause_at:left_at left_at ~iterations:next_iterations ~count:break_count)
-      breaks
-  in
-  let exits = Option.to_list normal @ left in
+  let normal = Option.bind (make_normal_exit ()) finish_normal in
+  let exits = Option.to_list normal @ List.map with_through breaks in
   if restore_for_scope then Kernel.leave_loop_scope ~outer:symbolic_state exits
   else Kernel.join_states exits
 
@@ -283,16 +257,10 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
   let entry_measure =
     match find_measured entry with Some [ measured ] -> Some measured | _ -> None
   in
-  let most =
-    Option.map
-      (fun measured -> Logic.at_least_zero (Logic.add measured (Logic.int 1)))
-      entry_measure
-    |> Option.to_list
-  in
-  let start, head, iterations, (before, count) =
+  let preserved, head, before =
     start_loop ~read_arguments:for_loop.read_for_arguments symbolic_state ~entry clauses
       ~changed:(for_loop.compute_changed_in symbolic_state) ~bind_parts:for_loop.bind_parts
-      ~prepare_head:(fun head _ ->
+      ~prepare_head:(fun head ->
         let before = declare_visited head element_type in
         let count = Models.make_sequence_length element_type before in
         let with_visited_head = State.with_visited head (Some before) in
@@ -305,9 +273,8 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
             assume_visited_is_a_prefix head ~element:element_type ~visited:before ~entry_model
               ~model
         | _ -> ());
-        (with_visited_head, Some count, (before, count)))
+        (with_visited_head, before))
   in
-  let ended_mark = Query.mark symbolic_state.query in
   let cursor = cursor_access.read head in
   let after, pulled =
     match
@@ -347,19 +314,16 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
     let now = cursor_access.read after in
     let advanced, end_write = cursor_access.write target now in
     end_write advanced;
-    State.copy_costs ~from:after advanced
+    advanced
   in
   let inside =
-    State.with_visited
-      (Loop_costs.spend_step (advance (State.restrict head has_another)))
-      symbolic_state.visited
+    State.with_visited (advance (State.restrict head has_another)) symbolic_state.visited
   in
   let ends, breaks = for_loop.run_body inside element in
   finish_loop ~read_arguments:for_loop.read_for_arguments symbolic_state ~at:for_loop.for_at clauses
     (Termination.read_loop_measure clauses ~head)
-    start ~head ~inside ~iterations ~iteration_bounds:most ~most ~ends ~breaks
+    preserved ~ends ~breaks
     ~with_through:(fun exit_state -> State.with_visited exit_state (Some through))
-    ~counted:(ended_mark, count, Models.make_sequence_length element_type through)
     ~restore_for_scope:true
     ~make_normal_exit:(fun () ->
       Some
@@ -386,10 +350,10 @@ let prove_range_loop (symbolic_state : State.symbolic_state) (for_loop : for_loo
          (Some (Intrinsics.make_empty_sequence symbolic_state element)))
       low
   in
-  let start, head, iterations, (before, step_count, index) =
+  let preserved, head, (before, step_count, index) =
     start_loop ~read_arguments:for_loop.read_for_arguments symbolic_state ~entry clauses
       ~changed:(for_loop.compute_changed_in symbolic_state) ~bind_parts:for_loop.bind_parts
-      ~prepare_head:(fun head _ ->
+      ~prepare_head:(fun head ->
         let step_count = Facts.declare_fresh head "iterations" Logic.Int in
         Facts.assume head
           Logic.(less_equal (int 0) step_count &&& less_equal step_count (at_least_zero count));
@@ -415,7 +379,6 @@ let prove_range_loop (symbolic_state : State.symbolic_state) (for_loop : for_loo
           for_loop.element_call;
         let index = Encoding.offset_value ranged ~low step_count in
         ( for_loop.bind_element (State.with_visited head (Some before)) index,
-          Some step_count,
           (before, step_count, index) ))
   in
   let make_element_count_invariant (at : State.symbolic_state) =
@@ -431,13 +394,11 @@ let prove_range_loop (symbolic_state : State.symbolic_state) (for_loop : for_loo
          | None -> Encoding.arrive inside "element" element
        else index)
   in
-  let inside = Loop_costs.spend_step (State.with_visited inside symbolic_state.visited) in
+  let inside = State.with_visited inside symbolic_state.visited in
   let ends, breaks = for_loop.run_body inside index in
   finish_loop ~read_arguments:for_loop.read_for_arguments symbolic_state ~at:for_loop.for_at clauses
     (Termination.read_loop_measure clauses ~head)
-    start ~head ~inside ~iterations ~iteration_bounds:[ count ]
-    ~most:[ Logic.at_least_zero count ]
-    ~ends ~breaks
+    preserved ~ends ~breaks
     ~with_through:(fun exit_state ->
       for_loop.bind_element
         (State.with_visited exit_state (Some through))
@@ -460,21 +421,18 @@ let run_for_loop (symbolic_state : State.symbolic_state) (for_loop : for_loop) =
 
 let run_while_loop (symbolic_state : State.symbolic_state) (loop : while_loop) =
   let clauses = loop.while_clauses in
-  let start, head, iterations, () =
+  let preserved, head, () =
     start_loop ~read_arguments:loop.read_while_arguments symbolic_state ~entry:symbolic_state
-      clauses ~changed:loop.changed ~bind_parts:loop.bind_parts ~prepare_head:(fun head costs ->
-        (head, Loop_costs.declare_iterations head costs, ()))
+      clauses ~changed:loop.changed ~bind_parts:loop.bind_parts ~prepare_head:(fun head ->
+        (head, ()))
   in
   let tested = loop.test head in
   let entered =
-    Option.map
-      (fun (at_condition, holds) -> Loop_costs.spend_step (State.restrict at_condition holds))
-      tested
+    Option.map (fun (at_condition, holds) -> State.restrict at_condition holds) tested
   in
   let ends, breaks =
     match entered with Some entered -> loop.run_body entered | None -> ([], [])
   in
-  let inside = Option.value entered ~default:(State.restrict head (Logic.Boolean false)) in
   let measure =
     Termination.read_loop_measure
       ?implicit:(Termination.make_comparison_measure head loop.measure_operands)
@@ -482,23 +440,8 @@ let run_while_loop (symbolic_state : State.symbolic_state) (loop : while_loop) =
   in
   Termination.require_measure head (Facts.locate head loop.while_at) ~loop:"a `while` loop"
     ~is_measured:(Option.is_some measure);
-  let iteration_bounds =
-    match
-      ( Option.map
-          (fun (measure : Termination.loop_measure) ->
-            (measure.at_head, measure.read symbolic_state))
-          measure,
-        iterations )
-    with
-    | Some ([ at_head ], [ on_entry ]), Some iterations ->
-        assume_measure_progress head ~iterations ~on_entry ~at_head;
-        [ Logic.add on_entry (Logic.int 1) ]
-    | _ -> []
-  in
   finish_loop ~read_arguments:loop.read_while_arguments symbolic_state ~at:loop.while_at clauses
-    measure start ~head ~inside ~iterations ~iteration_bounds
-    ~most:(List.map Logic.at_least_zero iteration_bounds)
-    ~ends ~breaks ~finish_normal:loop.on_failure ~make_normal_exit:(fun () ->
+    measure preserved ~ends ~breaks ~finish_normal:loop.on_failure ~make_normal_exit:(fun () ->
       Option.map
         (fun (at_condition, holds) -> State.restrict at_condition (Logic.not_ holds))
         tested)

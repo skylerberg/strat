@@ -57,8 +57,6 @@ let find_clauses (lookups : Lookups.t) path callee =
         requires = contract.requires;
         ensures = contract.ensures;
         decreases = contract.decreases;
-        costs = List.filter (fun (cost : Mir.cost) -> not cost.expected) contract.costs;
-        expected_costs = List.filter (fun (cost : Mir.cost) -> cost.expected) contract.costs;
         callbacks = contract.callbacks;
         inherited = false;
         bindings = Types.no_substitution;
@@ -270,10 +268,6 @@ let list_added_clauses (environment : State.environment) (path : Path.t) =
                   (fun (clause : Mir.formula) ->
                     { clause with holds_when = clause.holds_when @ holds_when })
                   clauses.ensures;
-              costs =
-                List.map
-                  (fun (cost : Mir.cost) -> { cost with holds_when = cost.holds_when @ holds_when })
-                  clauses.costs;
             },
             bind_method_parameters environment ~declared:restating_method ~written:path substitution
           ))
@@ -367,11 +361,6 @@ let find_method_contract (environment : State.environment) (trait : Types.trait_
       | Some (Written _, _) -> find_function_contract environment path
       | Some (Inherited _, _) | None -> find_declared_contract path)
   | Bound -> find_declared_contract declaration
-
-let find_integer_literal (formula : Mir.formula) =
-  match formula.value with
-  | { statements = []; value = Some (Immediate { value = Integer number; _ }) } -> Some number
-  | _ -> None
 
 let mentions_specification (formula : Mir.formula) is_one =
   let mentions = ref false in

@@ -28,9 +28,6 @@ let parts_overlap (first : State.changed_part) (second : State.changed_part) =
 
 let assume_an_outcome (symbolic_state : State.symbolic_state) (left : State.symbolic_state) parts
     outcomes =
-  let amounts =
-    List.map (fun (counter, _) -> (counter, Facts.declare_fresh left "spent" Logic.Int)) left.spent
-  in
   let describe (at : State.symbolic_state) =
     Logic.conjunction
       (List.filter_map
@@ -38,13 +35,7 @@ let assume_an_outcome (symbolic_state : State.symbolic_state) (left : State.symb
            match (Encoding.find_changed_part left part, Encoding.find_changed_part at part) with
            | Some (_, value), Some (_, value_at) -> Some (Logic.equal value value_at)
            | _ -> None)
-         parts
-      @ List.map
-          (fun (counter, amount) ->
-            Logic.equal amount
-              (Cost_bounds.Cost_expression.exact
-                 (Counters.find_cost_since at ~entry:symbolic_state counter).charged))
-          amounts)
+         parts)
   in
   Facts.assume left
     (Logic.disjunction
@@ -52,23 +43,7 @@ let assume_an_outcome (symbolic_state : State.symbolic_state) (left : State.symb
        :: List.map
             (fun (at : State.symbolic_state) -> Logic.( &&& ) at.condition (describe at))
             outcomes));
-  State.set_costs left
-    (List.map
-       (fun (counter, path_cost) ->
-         let most =
-           List.fold_left
-             (fun most at ->
-               Cost_bounds.Path_cost.most most
-                 (Counters.find_cost_since at ~entry:symbolic_state counter))
-             Cost_bounds.Path_cost.zero outcomes
-         in
-         let fork_cost =
-           match List.assoc_opt counter amounts with
-           | Some amount -> Costs.with_charged_exact most amount
-           | None -> most
-         in
-         (counter, Cost_bounds.Path_cost.append path_cost fork_cost))
-       left.spent)
+  left
 
 let leave_other_branches (symbolic_state : State.symbolic_state) others exit =
   let _, left_early = Facts.suppose exit.exited "cancel" in
@@ -105,5 +80,4 @@ let read (symbolic_state : State.symbolic_state) origin ~concurrent branches =
            List.map (leave_other_branches symbolic_state (other_branches index)) outcomes.exits)
          alone)
   in
-  let joined = Kernel.join_states (Option.to_list ended @ left) in
-  if concurrent then Option.map Amounts.spend_wait_for_tasks joined else joined
+  Kernel.join_states (Option.to_list ended @ left)

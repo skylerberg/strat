@@ -45,14 +45,6 @@ let describe_value = function
   | Self_value -> [ Text "`self`" ]
   | Compiler_local -> [ Text "a local that the compiler introduces" ]
 
-let describe_changed_part { Prover.root; fields } =
-  let suffix = String.concat "" (List.map (fun field -> "." ^ field) fields) in
-  match root with
-  | Named name -> [ Description.Text (Printf.sprintf "`%s%s`" name suffix) ]
-  | Self_value -> [ Text (Printf.sprintf "`self%s`" suffix) ]
-  | Quoted quoted -> [ Text "`"; quote_in quoted; Text (suffix ^ "`") ]
-  | Temporary | Compiler_local -> describe_value root
-
 let describe_invariant_moment = function
   | Prover.When_lend_ends -> say "when the lend of this part ends"
   | When_passed call -> Text "when it is passed to " :: describe_call call
@@ -80,10 +72,6 @@ let show_requirement = function
   | Elements_read -> "have the elements it reads"
   | Ends_with_zero -> "end with a zero, which it reads up to"
   | Element_at_index -> "have an element at its index"
-
-let describe_difference = function
-  | Prover.Upper_bound -> ("more than", "allows")
-  | Exact -> ("more or less than", "states")
 
 let name_dependency { Prover.kind; path; _ } =
   match kind with Reads -> Path.show path | Calls | Uses -> show_callee path
@@ -114,14 +102,11 @@ let describe_constant_cycle ~cyclic ({ Prover.kind; path; omitted } as dependenc
         (name_dependency dependency) cyclic_name consequence
 
 let describe_circular_proof = function
-  | Prover.Circular_clause { clause; type_; dependency } ->
-      let clause, verb =
-        match clause with
-        | Invariant_clause -> ("invariant", "proven")
-        | Potential_clause -> ("potential", "defined")
-      in
-      Printf.sprintf "%s, whose proof depends on the %s of `%s`, so the %s would be %s from itself."
-        (describe_dependency dependency) clause (Types.show type_) clause verb
+  | Prover.Circular_invariant { type_; dependency } ->
+      Printf.sprintf
+        "%s, whose proof depends on the invariant of `%s`, so the invariant would be proven from \
+         itself."
+        (describe_dependency dependency) (Types.show type_)
   | Circular_contract { cyclic; dependency } when Path.equal dependency.path cyclic ->
       Printf.sprintf "%s in its own contract, so the contract would be proven from itself."
         (describe_dependency dependency)
@@ -151,94 +136,6 @@ let describe_circular_proof = function
         "This assumes the laws of `%s` for `%s`, whose proof depends on this one, so a law would \
          be proven from itself."
         (Types.show_trait trait) (Types.show type_)
-
-let describe_unbounded = function
-  | Prover.Unstated_costs { metric; callees; editable; counts_units } ->
-      let metric = Language.Metric.show metric in
-      let quote_callees callees =
-        join_with_and
-          (List.map
-             (fun callee -> [ Description.Text (Printf.sprintf "`%s`" (show_callee callee)) ])
-             callees)
-      in
-      let clause = Printf.sprintf "`cost %s`" metric in
-      let example = if counts_units then Printf.sprintf ", such as `cost %s O(1)`" metric else "" in
-      let advice =
-        let recipients =
-          match editable with
-          | [ _ ] -> quote_callees editable
-          | _ when List.length editable = List.length callees -> [ Text "each" ]
-          | _ -> quote_callees editable @ [ Text " each" ]
-        in
-        if editable = [] then []
-        else
-          (Description.Text " Give " :: recipients)
-          @ [ Text (Printf.sprintf " a %s clause%s." clause example) ]
-      in
-      (Description.Text "This loop calls " :: quote_callees callees)
-      @ Text
-          (Printf.sprintf ", which %s no %s, so the prover cannot bound the cost of an iteration."
-             (match callees with [ _ ] -> "states" | _ -> "state")
-             clause)
-        :: advice
-  | Changing_cost { is_amortized; call; values } -> (
-      let cost, dependency =
-        if is_amortized then ("amortized cost", "the potential of ") else ("cost", "")
-      in
-      match values with
-      | [] ->
-          [
-            Text (Printf.sprintf "The prover cannot bound the %s of `" cost);
-            quote_in call;
-            Text
-              "` by the values this loop does not mutate, so it cannot count the loop's cost: give \
-               the loop a `cost` clause.";
-          ]
-      | values ->
-          Description.Text (Printf.sprintf "The %s of `" cost)
-          :: quote_in call
-          :: Text ("` depends on " ^ dependency)
-          :: join_with_and (List.map describe_changed_part values)
-          @ [
-              Text
-                ", which this loop changes, so the prover cannot bound the cost of an iteration by \
-                 the values the loop does not mutate. Give the loop a `cost` clause.";
-            ])
-  | Unbounded_iteration ->
-      say
-        "The prover cannot bound the cost of one iteration of this loop by the values the loop \
-         does not mutate, so it cannot count the loop's cost: give the loop a `cost` clause."
-
-let describe_cost_goal : Prover.cost_goal -> _ = function
-  | Constant_charges_fit ->
-      say
-        " The calls charged by their `O` bounds may grow faster than this bound. A credit in coins \
-         cannot pay for them; a potential written in their callees' constants, as `time(f)`, can."
-  | No_constant_charges ->
-      say " An exact bound cannot count a call that is charged by its `O` bound."
-  | Readable_potential ->
-      say
-        " A plain bound that counts a callee with only an amortized bound also counts the \
-         potential that each parameter lent to it held on entry, and this function cannot read \
-         that potential."
-  | All_charges_fit | Exact_charges_fit | Exact_charges_equal -> []
-
-let describe_promise = function
-  | Prover.Own_promise { counting; clause } ->
-      let difference, verb = describe_difference counting in
-      [
-        Description.Text (Printf.sprintf "The function may spend %s `" difference);
-        quote_in clause;
-        Text (Printf.sprintf "` %s before it returns here." verb);
-      ]
-  | Inherited_promise { counting; promiser; clause } ->
-      let difference, verb = describe_difference counting in
-      [
-        Text
-          (Printf.sprintf "The method may spend %s `%s`'s `" difference (Path.show_name promiser));
-        quote_in clause;
-        Text (Printf.sprintf "` %s before it returns here." verb);
-      ]
 
 let find_generated_check_code : Ghost.generated_check -> Diagnostic.Code.prover = function
   | Assertion -> Assertion
@@ -375,16 +272,6 @@ let describe_obligation = function
       @ Description.Text (Printf.sprintf " may use `%s` where `" shown)
         :: join " && " (List.map (fun part -> [ quote_in part ]) condition)
       @ [ Text (Printf.sprintf "` holds, which the function's `uses %s unless` rules out." shown) ]
-  | Upper_bound_in_exact_cost { metric; call } ->
-      Description.Text
-        (Printf.sprintf "Only an upper bound is known for the `%s` of "
-           (Language.Metric.show metric))
-      :: describe_call call
-      @ [
-          Text
-            ", which may spend less, so no `==` bound can count it. State the cost with `<=`, or \
-             give the type of the function called an `==` bound.";
-        ]
   | Out_of_bounds { at } -> tick at @ [ Text " may not be within the collection." ]
   | Intrinsic_requirement { at; requirement } ->
       tick at @ [ Text (Printf.sprintf " may not %s." (show_requirement requirement)) ]
@@ -409,36 +296,10 @@ let describe_obligation = function
             " may not hold of a result of this lambda, and the type of the parameter it is passed \
              for promises it.";
         ]
-  | Lambda_cost { counting; type_ } ->
-      let difference, verb = describe_difference counting in
-      say
-        (Printf.sprintf "This lambda may spend %s its type, `%s`, %s." difference (Types.show type_)
-           verb)
-  | Lambda_call_above_bound { metric } ->
-      say
-        (Printf.sprintf
-           "The prover cannot show that a call of this lambda %s than the bound it found for every \
-            call, which a cost here relies on."
-           (match metric with
-           | Time -> "takes no more time"
-           | Allocations -> "makes no more allocations"
-           | Allocated_bytes -> "allocates no more bytes"))
   | Callback_precondition { clause; call; name } ->
       tick clause
       @ (Description.Text " may not hold for " :: describe_call call)
       @ [ Text (Printf.sprintf " through `%s`." name) ]
-  | Loop_cost_clause { clause; moment } ->
-      [
-        Text "The loop's `";
-        quote_in clause;
-        Text (Printf.sprintf "` may not hold %s." (show_moment moment));
-      ]
-  | Iteration_above_inferred_bound ->
-      say
-        "The prover cannot show that this iteration of the loop costs no more than the \
-         per-iteration bound it inferred from the values the loop does not mutate: give the loop a \
-         `cost` clause."
-  | Unbounded_iteration_cost unbounded -> describe_unbounded unbounded
   | Visited_out_of_order ->
       say
         "This loop names `visited`, and the `next` of its cursor may not give the values of the \
@@ -482,39 +343,6 @@ let describe_obligation = function
         ^ " may not return: its code, or a function it calls, may run out of memory. `cost \
            allocations == 0` is stated for it, and a call through a bound, or of a function value, \
            takes that clause to mean that the function returns.")
-  | Cost_promise { promise; unstated; goal } -> (
-      describe_promise promise @ describe_cost_goal goal
-      @
-      match unstated with
-      | [] -> []
-      | unstated ->
-          Description.Text " The prover has no bound for the cost of "
-          :: join_with_and
-               (List.map
-                  (fun (method_, self_type) ->
-                    [
-                      Description.Text
-                        (Printf.sprintf "`%s` of `%s`" (show_callee method_) (Types.show self_type));
-                    ])
-                  unstated)
-          @ [ Description.Text ", which the cost here depends on." ])
-  | Expected_cost_promise { clause; plain = Some plain } ->
-      [
-        Description.Text "The average over the seed of `";
-        quote_in plain;
-        Text "` may exceed `";
-        quote_in clause;
-        Text
-          "`. A theorem called in a `proof` block bounds `core.seed_total` of the plain bound with \
-           `core.seed()` replaced by the lambda's parameter.";
-      ]
-  | Expected_cost_promise { clause; plain = None } ->
-      tick clause
-      @ [
-          Text
-            " averages the function's plain `O(...)` bound on the same resource over the seed, and \
-             the function states none.";
-        ]
   | Impl_precondition { clause } ->
       tick clause
       @ [
@@ -604,20 +432,6 @@ let describe_obligation = function
            (match case with
            | Some { value; variant } -> Printf.sprintf " where `%s` is `%s`" value variant
            | None -> ""))
-  | Negative_potential { type_ } ->
-      say
-        (Printf.sprintf
-           "A part of the potential of `%s` may be below zero for a value that meets its \
-            invariants. Each part must be at least zero: the coins, and the credits in each \
-            callee's constants."
-           (Types.show type_))
-  | Published_bound_below_potential { type_ } ->
-      say
-        (Printf.sprintf
-           "The published bound on the potential of `%s` may be below its potential for a value \
-            that meets its invariants. Each part of the bound must be at least the same part of \
-            the potential."
-           (Types.show type_))
   | May_alias { first; second } ->
       [
         Text "`";
@@ -684,11 +498,7 @@ let find_code : Prover.obligation -> Diagnostic.Code.prover = function
   | Trait_callback_requires _ | Impl_capability_condition _ | Function_requirement _ ->
       Requires
   | Precondition_may_use _ | Uses_where_ruled_out _ -> Capability_condition
-  | Upper_bound_in_exact_cost _ | Lambda_cost _ | Lambda_call_above_bound _ | Loop_cost_clause _
-  | May_not_return_under_no_allocation _ | Iteration_above_inferred_bound
-  | Unbounded_iteration_cost _ | Cost_promise _ | Expected_cost_promise _ | Negative_potential _
-  | Published_bound_below_potential _ ->
-      Cost
+  | May_not_return_under_no_allocation _ -> Cost
   | Out_of_bounds _ -> Out_of_bounds
   | Invariant_may_fail _ | Preserved_invariant _ | Loop_invariant _ | Visited_out_of_order
   | Element_count_changes ->
@@ -779,15 +589,7 @@ let advise_other_ways : Diagnostic.Code.prover -> _ = function
   | _ -> []
 
 let show_construct = function
-  | Prover.Potential_of_elements -> "the potential of a collection's elements"
-  | Metric_of_non_trait_method metric ->
-      Printf.sprintf "the %s of a function that is not a trait's method"
-        (Language.Metric.show metric)
-  | Callee_cost_in_recursion_cycle metric ->
-      Printf.sprintf "the %s of a function in the recursion cycle that is being checked"
-        (Language.Metric.show metric)
-  | Calls_target -> "this `calls` target"
-  | Unsolved_size -> "an unsolved size"
+  | Prover.Unsolved_size -> "an unsolved size"
   | Elements_of type_ -> Printf.sprintf "the elements of `%s`" (Types.show type_)
   | Sequence_elements -> "the elements of a sequence"
   | Function_value_costs -> "a function value's costs"

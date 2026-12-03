@@ -165,7 +165,7 @@ let run_lambda_body ?(enter = Fun.id) ?is_ghost (symbolic_state : State.symbolic
          (fun (exit_ : State.function_exit) -> (exit_.symbolic_state, exit_.returned))
          exits.returns)
   with
-  | Some (returned, Some term) -> Some (State.copy_costs ~from:returned symbolic_state, term)
+  | Some (_, Some term) -> Some (symbolic_state, term)
   | Some (_, None) | None -> None
 
 let run_tree_body (symbolic_state : State.symbolic_state) ~lambdas body ~type_ =
@@ -261,7 +261,7 @@ let find_lambda_definition (symbolic_state : State.symbolic_state)
         run_lambda_body
           ~enter:(fun inside -> bind_parameters inside written.code entries)
           (State.without_obligations
-             (State.with_bound (State.with_result (State.stop_counting supposed) None) bound_names))
+             (State.with_bound (State.with_result supposed None) bound_names))
           ~lambdas:written.lambdas written.code
           ~type_:(Encoding.substitute_type symbolic_state function_type.output)
       with Facts.Unsupported _ -> None
@@ -354,8 +354,8 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
       (Callbacks.find_logic_link function_type term)
   in
   let fast_definition =
-    if (not symbolic_state.makes_obligations) && symbolic_state.spent = [] && states_application
-    then find_lambda_definition symbolic_state function_type written ~stated
+    if (not symbolic_state.makes_obligations) && states_application then
+      find_lambda_definition symbolic_state function_type written ~stated
     else None
   in
   match fast_definition with
@@ -370,7 +370,6 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
       List.iter
         (fun (_, required) -> Facts.assume inside required)
         (Callbacks.read_requires stated arguments);
-      let counters, inside = Counters.enter_lambda inside function_type written.code in
       let modified_captures =
         List.filter_map
           (fun capture ->
@@ -424,7 +423,6 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
         (symbolic_state.environment.run_body body_state ~lambdas:written.lambdas written.code)
           .returns
       in
-      let exits = List.map (fun (exit_ : State.function_exit) -> exit_.symbolic_state) returns in
       let ended =
         List.map
           (fun (exit_ : State.function_exit) -> (exit_.symbolic_state, exit_.returned))
@@ -471,28 +469,18 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
                 (Callbacks.read_ensures stated ~entries:arguments ~exits:exit_values ~result))
             result)
         ended;
-      let inferred_bounds =
-        Counters.check_lambda_exits symbolic_state.query counters exits location ~type_:ty
-          ~mark:body
-      in
       let end_ = Query.mark symbolic_state.query in
       let shown = Query.list_facts_since symbolic_state.query body in
       let execution = { called; arguments; start; end_; premises; shown; ended } in
-      let captures = list_captured_locals written in
       let term =
         let defined =
-          if states_application && (symbolic_state.makes_obligations || symbolic_state.spent <> [])
-          then find_lambda_definition symbolic_state function_type written ~stated
+          if states_application && symbolic_state.makes_obligations then
+            find_lambda_definition symbolic_state function_type written ~stated
           else None
         in
         match defined with
-        | Some term
-          when not
-                 (symbolic_state.makes_obligations
-                 && Counters.has_another_cost symbolic_state.query term ~captures
-                      ~bounds:inferred_bounds) ->
-            term
-        | Some _ | None ->
+        | Some term -> term
+        | None ->
             let term = Encoding.arrive symbolic_state "lambda" ty in
             let mode = if states_application then Application else Relation read_exits in
             if modified_captures = [] then
@@ -500,7 +488,6 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
             term
       in
       if states_application then link_logic_value term;
-      Counters.note_lambda symbolic_state counters term ~captures ~bounds:inferred_bounds;
       (symbolic_state, term)
 
 let translate_lambda (symbolic_state : State.symbolic_state) ~(site : Invocation.site)

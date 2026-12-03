@@ -423,24 +423,6 @@ let replace_element (symbolic_state : State.symbolic_state) element ~before ~aft
            &&& not_ (equal (Symbol limit) index)
            ==> equal (at after (Symbol limit)) (at before (Symbol limit))) ))
 
-let keeps_potential : Intrinsic.operation -> bool = function
-  | Scalar _
-  | Buffer
-      ( Storage_swap | Compare_bytes | Find_byte | Storage_length | Storage_at | Storage_capacity
-      | Storage_range | Storage_as | Storage_model | Array_model | Storage_address )
-  | Runtime
-      ( Crash | Handle_from | Handle_descriptor | Run_test | Report_tests_to | Live_blocks
-      | Seed_part | Environment_entry | Coroutine_resume | Coroutine_suspend | Shared_key
-      | System_is_os _ | System_is_architecture _ | Libc_number _ ) ->
-      true
-  | Buffer
-      ( Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen
-      | Storage_shorten | Storage_push | Storage_pop | Storage_insert | Storage_remove
-      | Storage_from_array | Array_from_storage )
-  | Runtime (Handle_release | Coroutine_start | Tasks_spawn | Shared_new | Shared_update | Libc _)
-    ->
-      false
-
 let make_buffer_slack (ty : Types.ty) term = Logic.Apply (Logic.Symbol.Slack ty, [ term ])
 
 let find_sequence_element (symbolic_state : State.symbolic_state) (sequence : Types.ty) =

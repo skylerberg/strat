@@ -2,10 +2,8 @@ type quoted = { key : Path.key; origin : Source.origin }
 type location = Node of Source.origin | Whole_definition
 type call = { at : location; callee : Path.t option }
 type returning = This_method | Named_function of Path.t | This_lambda
-type counting = Upper_bound | Exact
 type moment = On_entry | After_iteration | Where_left
 type value = Named of string | Quoted of quoted | Temporary | Self_value | Compiler_local
-type changed_part = { root : value; fields : string list }
 
 type invariant_moment =
   | When_lend_ends
@@ -49,39 +47,15 @@ type higher_order_recursion =
 type dependency_kind = Reads | Calls | Uses
 type omitted = Omitted_field of string | Omitted_argument of string
 type dependency = { kind : dependency_kind; path : Path.t; omitted : omitted option }
-type type_clause = Invariant_clause | Potential_clause
 
 type circular_proof =
-  | Circular_clause of { clause : type_clause; type_ : Types.ty; dependency : dependency }
+  | Circular_invariant of { type_ : Types.ty; dependency : dependency }
   | Circular_contract of { cyclic : Path.t; dependency : dependency }
   | Circular_inherited_contract of { cyclic : Path.t; dependency : dependency }
   | Circular_instance of { type_ : Types.ty; dependency : Path.t; cyclic : Path.t }
   | Circular_laws of { trait : Types.trait_reference; type_ : Types.ty }
 
-type unbounded =
-  | Unstated_costs of {
-      metric : Language.Metric.t;
-      callees : Path.t list;
-      editable : Path.t list;
-      counts_units : bool;
-    }
-  | Changing_cost of { is_amortized : bool; call : quoted; values : changed_part list }
-  | Unbounded_iteration
-
 type postcondition_moment = At_return | Where_lent | At_lend_end
-
-type promise =
-  | Own_promise of { counting : counting; clause : quoted }
-  | Inherited_promise of { counting : counting; promiser : Path.t; clause : quoted }
-
-type cost_goal =
-  | Constant_charges_fit
-  | All_charges_fit
-  | No_constant_charges
-  | Exact_charges_fit
-  | Exact_charges_equal
-  | Readable_potential
-
 type function_value = Named_function of Path.t | Callback_parameter of string
 type function_use = Passed_for_parameter | Used_as_value of Types.ty
 
@@ -108,19 +82,13 @@ type obligation =
   | Precondition_may_use of { capability : Types.capability; clause : quoted; call : call }
   | Unmeasured_loop_where_ruled_out of { condition : quoted list }
   | Uses_where_ruled_out of { capability : Types.capability; call : call; condition : quoted list }
-  | Upper_bound_in_exact_cost of { metric : Language.Metric.t; call : call }
   | Out_of_bounds of { at : quoted }
   | Intrinsic_requirement of { at : quoted; requirement : requirement }
   | Invariant_may_fail of { type_ : Types.ty; moment : invariant_moment }
   | Preserved_invariant of { type_ : Types.ty; value : value }
   | Loop_invariant of { clause : quoted; moment : moment }
   | Lambda_promise of { promise : quoted }
-  | Lambda_cost of { counting : counting; type_ : Types.ty }
-  | Lambda_call_above_bound of { metric : Language.Metric.t }
   | Callback_precondition of { clause : quoted; call : call; name : string }
-  | Loop_cost_clause of { clause : quoted; moment : moment }
-  | Iteration_above_inferred_bound
-  | Unbounded_iteration_cost of unbounded
   | Visited_out_of_order
   | Loop_measure_may_not_decrease
   | Element_count_changes
@@ -133,8 +101,6 @@ type obligation =
   | Not_a_scalar_value of { at : quoted }
   | Unreachable_reached
   | May_not_return_under_no_allocation of returning
-  | Cost_promise of { promise : promise; unstated : (Path.t * Types.ty) list; goal : cost_goal }
-  | Expected_cost_promise of { clause : quoted; plain : quoted option }
   | Impl_precondition of { clause : quoted }
   | Trait_precondition of { clause : quoted }
   | Impl_callback_requires of { parameter : string; clause : quoted }
@@ -149,8 +115,6 @@ type obligation =
       for_type : Types.ty;
       case : law_case option;
     }
-  | Negative_potential of { type_ : Types.ty }
-  | Published_bound_below_potential of { type_ : Types.ty }
   | May_alias of { first : quoted; second : quoted }
   | Function_requirement of { function_ : function_value; use : function_use; clause : quoted }
   | Callback_promise of { promise : quoted; unpromised : unpromised }
@@ -158,10 +122,6 @@ type obligation =
   | Generated_check_may_fail of { check : Ghost.generated_check; moment : moment option }
 
 type construct =
-  | Potential_of_elements
-  | Metric_of_non_trait_method of Language.Metric.t
-  | Callee_cost_in_recursion_cycle of Language.Metric.t
-  | Calls_target
   | Unsolved_size
   | Elements_of of Types.ty
   | Sequence_elements

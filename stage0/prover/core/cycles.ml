@@ -201,23 +201,19 @@ let list_circular_clauses (symbolic_state : State.symbolic_state) ~type_ =
       mir = symbolic_state.environment.lookups.mir;
     }
   in
-  let make_proof clause dependency : Catalog.Prover.circular_proof =
-    Circular_clause { clause; type_; dependency }
+  let make_proof dependency : Catalog.Prover.circular_proof =
+    Circular_invariant { type_; dependency }
   in
   if has_proof_cycle symbolic_state.environment then
-    list_circular_dependencies symbolic_state.environment ~make_proof:(make_proof Invariant_clause)
+    list_circular_dependencies symbolic_state.environment ~make_proof
       (Call_edges.list_invariant_dependencies lookups symbolic_state.environment.node)
-    @ list_circular_dependencies symbolic_state.environment
-        ~make_proof:(make_proof Potential_clause)
-        (Call_edges.list_potential_dependencies lookups symbolic_state.environment.node)
     @ list_circular_instance_uses symbolic_state lookups
   else []
 
 let has_circular_clause lookups group member =
   List.exists
     (fun (dependency : Call_edges.dependency) -> List.exists (Path.equal dependency.path) group)
-    (Call_edges.list_invariant_dependencies lookups member
-    @ Call_edges.list_potential_dependencies lookups member)
+    (Call_edges.list_invariant_dependencies lookups member)
 
 let list_circular_contracts (symbolic_state : State.symbolic_state) =
   if not (has_proof_cycle symbolic_state.environment) then []

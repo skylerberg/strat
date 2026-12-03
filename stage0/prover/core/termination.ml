@@ -383,7 +383,7 @@ let make_comparison_measure (head : State.symbolic_state) measure_operands =
   | Some (comparison, read_operands) when head.terminates ->
       Some
         (fun (at : State.symbolic_state) ->
-          let left, right = read_operands (State.without_obligations (State.stop_counting at)) in
+          let left, right = read_operands (State.without_obligations at) in
           let distance from into = Logic.subtract into from in
           let through distance = Logic.add distance (Logic.int 1) in
           match (comparison : Language.Comparison.t) with

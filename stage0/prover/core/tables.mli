@@ -7,10 +7,8 @@ type stated =
   | Array_length of Logic.symbol
   | Ranked_model of Logic.symbol
   | Ranked_elements of Types.ty
-  | Method_cost_bound of Logic.symbol
   | Law_of of Types.trait_reference * Types.ty * string
   | Law_of_smaller_values of Types.trait_reference * Types.ty * string
-  | Potential_of of Logic.term
   | Sum_measure of Logic.term
 
 module Symbol_table : Hashtbl.S with type key = Logic.symbol

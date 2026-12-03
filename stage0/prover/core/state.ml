@@ -7,8 +7,6 @@ type clauses = {
   requires : Mir.requirement list;
   ensures : Mir.formula list;
   decreases : Mir.formula list;
-  costs : Mir.cost list;
-  expected_costs : Mir.cost list;
   callbacks : (int * Mir.callback) list;
   inherited : bool;
   bindings : Types.substitution;
@@ -75,8 +73,6 @@ and symbolic_state = {
   substitution : Types.substitution;
   visited : Logic.term option;
   final_result : Logic.term option;
-  spent : (Costs.counter * Cost_bounds.Path_cost.t) list;
-  conditional_counters : Costs.counter list;
   aliases : (Logic.term * Mir.place) list Locals.t;
   lends : (Logic.term * (symbolic_state -> Logic.term -> symbolic_state)) list Locals.t;
   callbacks : (Logic.term * (Types.function_type * known_function)) list;
@@ -169,8 +165,6 @@ let make_empty_state ?(substitution = Types.no_substitution) ?(is_ghost = false)
     aliases = Locals.empty;
     lends = Locals.empty;
     callbacks = [];
-    spent = [];
-    conditional_counters = [];
     available;
     provided = [];
     validating = [];
@@ -195,8 +189,6 @@ let enter_top_level ?(bound = []) (symbolic_state : symbolic_state) =
     makes_obligations = false;
     aliases = Locals.empty;
     lends = Locals.empty;
-    spent = [];
-    conditional_counters = [];
     available = Types.no_capabilities;
     provided = [];
     obligation_condition = [];
@@ -351,20 +343,6 @@ let drop_locals (symbolic_state : symbolic_state) keys =
 let bind_callback (symbolic_state : symbolic_state) term function_type known =
   { symbolic_state with callbacks = (term, (function_type, known)) :: symbolic_state.callbacks }
 
-let set_costs ?conditional_counters (symbolic_state : symbolic_state) spent =
-  {
-    symbolic_state with
-    spent;
-    conditional_counters =
-      Option.value conditional_counters ~default:symbolic_state.conditional_counters;
-  }
-
-let stop_counting (symbolic_state : symbolic_state) =
-  { symbolic_state with spent = []; conditional_counters = [] }
-
-let copy_costs ~(from : symbolic_state) (symbolic_state : symbolic_state) =
-  { symbolic_state with spent = from.spent; conditional_counters = from.conditional_counters }
-
 let run_providing (symbolic_state : symbolic_state) provided run =
   let pop (inside : symbolic_state) = { inside with provided = symbolic_state.provided } in
   run ~pop { symbolic_state with provided = provided :: symbolic_state.provided }
@@ -375,8 +353,6 @@ let run_as_specification ?is_ghost ?holds_when (symbolic_state : symbolic_state)
       {
         symbolic_state with
         is_ghost = Option.value is_ghost ~default:symbolic_state.is_ghost;
-        spent = [];
-        conditional_counters = [];
         available = Types.no_capabilities;
         provided = [];
         obligation_condition = Option.value holds_when ~default:symbolic_state.obligation_condition;
@@ -385,8 +361,6 @@ let run_as_specification ?is_ghost ?holds_when (symbolic_state : symbolic_state)
   ( {
       after with
       is_ghost = symbolic_state.is_ghost;
-      spent = symbolic_state.spent;
-      conditional_counters = symbolic_state.conditional_counters;
       available = symbolic_state.available;
       provided = symbolic_state.provided;
       obligation_condition = symbolic_state.obligation_condition;
@@ -424,6 +398,6 @@ let with_ghost_functions (symbolic_state : symbolic_state) ghost_functions =
 
 let with_substitution symbolic_state substitution = { symbolic_state with substitution }
 
-let join_state (first : symbolic_state) ~condition ~locals ~types ~aliases ~lends ~spent ~result
+let join_state (first : symbolic_state) ~condition ~locals ~types ~aliases ~lends ~result
     ~final_result =
-  { first with condition; locals; types; aliases; lends; spent; result; final_result }
+  { first with condition; locals; types; aliases; lends; result; final_result }

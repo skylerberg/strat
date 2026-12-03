@@ -373,10 +373,6 @@ let apply_construct (symbolic_state : State.symbolic_state) (site : Invocation.s
   let ty = Encoding.substitute_type symbolic_state site.type_ in
   if Types.equal ty Types.unit then (symbolic_state, Logic.Apply (Logic.Symbol.Unit, []))
   else
-    let symbolic_state =
-      Counters.spend symbolic_state
-        (Amounts.compute_construction_amount symbolic_state.environment ty variant)
-    in
     match Encoding.find_constructors symbolic_state.environment ty with
     | Some shape ->
         let shaped = match List.assoc_opt variant shape with Some fields -> fields | None -> [] in
@@ -389,12 +385,6 @@ let apply_construct (symbolic_state : State.symbolic_state) (site : Invocation.s
           Logic.Apply (Encoding.make_constructor_symbol ty variant, List.map read_field_value shaped)
         in
         check_built symbolic_state site ty built;
-        let symbolic_state =
-          if Counters.counts_metric symbolic_state then
-            Counters.record_potential_change symbolic_state ~before:Cost_bounds.Cost_expression.zero
-              ~after:(Potentials.evaluate_declared_potential symbolic_state ty built)
-          else symbolic_state
-        in
         (symbolic_state, built)
     | None -> (symbolic_state, Encoding.arrive symbolic_state "built" ty)
 
@@ -471,8 +461,9 @@ let apply_specification_function (symbolic_state : State.symbolic_state) ~locati
       (symbolic_state, log)
   | Power, [ base; exponent ], _, _ ->
       (symbolic_state, Operations.make_power symbolic_state base exponent)
-  | Callback_cost metric, [ function_term ], _, [ function_type ] ->
-      (symbolic_state, Amounts.read_callback_cost symbolic_state metric function_type function_term)
+  | Callback_cost _, _, _, _ ->
+      Facts.raise_bug "`%s` reads the cost of a callback, which only a cost clause names"
+        (Names.show_key symbolic_state.source.key)
   | Callback_ensures, _, _, Types.Function function_type :: _ ->
       (symbolic_state, Callbacks.apply_callback_ensures function_type values)
   | _ -> Facts.raise_unsupported location Specification_function

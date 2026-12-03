@@ -7,8 +7,6 @@ type clauses = {
   requires : Mir.requirement list;
   ensures : Mir.formula list;
   decreases : Mir.formula list;
-  costs : Mir.cost list;
-  expected_costs : Mir.cost list;
   callbacks : (int * Mir.callback) list;
   inherited : bool;
   bindings : Types.substitution;
@@ -75,8 +73,6 @@ and symbolic_state = private {
   substitution : Types.substitution;
   visited : Logic.term option;
   final_result : Logic.term option;
-  spent : (Costs.counter * Cost_bounds.Path_cost.t) list;
-  conditional_counters : Costs.counter list;
   aliases : (Logic.term * Mir.place) list Locals.t;
   lends : (Logic.term * (symbolic_state -> Logic.term -> symbolic_state)) list Locals.t;
   callbacks : (Logic.term * (Types.function_type * known_function)) list;
@@ -214,15 +210,6 @@ val drop_locals : symbolic_state -> Locals.key list -> symbolic_state
 val bind_callback :
   symbolic_state -> Logic.term -> Types.function_type -> known_function -> symbolic_state
 
-val set_costs :
-  ?conditional_counters:Costs.counter list ->
-  symbolic_state ->
-  (Costs.counter * Cost_bounds.Path_cost.t) list ->
-  symbolic_state
-
-val stop_counting : symbolic_state -> symbolic_state
-val copy_costs : from:symbolic_state -> symbolic_state -> symbolic_state
-
 val run_providing :
   symbolic_state ->
   Mir.provided list ->
@@ -256,7 +243,6 @@ val join_state :
   types:Types.ty Locals.t ->
   aliases:(Logic.term * Mir.place) list Locals.t ->
   lends:(Logic.term * (symbolic_state -> Logic.term -> symbolic_state)) list Locals.t ->
-  spent:(Costs.counter * Cost_bounds.Path_cost.t) list ->
   result:Logic.term option ->
   final_result:Logic.term option ->
   symbolic_state

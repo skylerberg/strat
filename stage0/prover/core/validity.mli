@@ -11,14 +11,8 @@ val read_specification :
   State.symbolic_state * Logic.term
 
 val check_defined : State.symbolic_state -> holds_when:Types.condition -> Mir.formula -> unit
-
-val make_type_state :
-  State.symbolic_state -> State.source -> Types.ty -> Logic.term -> State.symbolic_state
-
-val find_type_clauses : State.environment -> Types.ty -> (State.source * Mir.type_clauses) option
 val list_invariants : Mir.loop_clause list -> (Mir.formula * Mir.operand list) list
 val has_invariants : State.environment -> Types.ty -> bool
-val find_invariants : State.environment -> Types.ty -> (State.source * Mir.formula list) option
 
 val make_validity :
   State.symbolic_state ->

@@ -135,7 +135,6 @@ type call = {
   required : Logic.term;
   result_type : Types.ty;
   may_abort : bool;
-  is_recursive : bool;
 }
 
 type logic_application = {
@@ -320,11 +319,6 @@ let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~appli
     None
     (Contracts.list_clause_sets call.contract)
 
-let spend (call : call) ~(before : State.symbolic_state) ~(after : State.symbolic_state) ~result =
-  Amounts.spend_contract_call ~before ~after call.site call.callee call.definition call.contract
-    call.values ~is_recursive:call.is_recursive ~bind_state:(fun clauses ->
-      State.with_result (read_entry_state call.definition call.values after clauses) (Some result))
-
 let end_lend (call : call) ~applied ~result ~where_lent (ended : State.symbolic_state) final =
   let havoc =
     havoc_mut ended
@@ -345,7 +339,6 @@ let end_lend (call : call) ~applied ~result ~where_lent (ended : State.symbolic_
         (assume_ensures call ~after:(enter after) ~changed ~applied ~result ~final:(Some final)
            (fun clause -> not (Lending.holds_where_lent clause))))
     (enter_instantiation call.at_call call.definition);
-  let after = spend call ~before:ended ~after ~result in
   havoc.end_writes after;
   after
 
@@ -383,7 +376,6 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
       required;
       result_type = Encoding.substitute_type symbolic_state site.type_;
       may_abort = Callee.may_abort symbolic_state.environment definition;
-      is_recursive = Option.is_some recursive_callee;
     }
   in
   let is_unspecified_application = call.may_abort && symbolic_state.is_ghost in
@@ -437,7 +429,6 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
                ~where_lent:(List.filter (fun (position, _) -> position <> 0) changed));
       }
   | (`Lends | `Returns), _ ->
-      let after = spend call ~before:symbolic_state ~after ~result in
       havoc.end_writes after;
       { symbolic_state = after; result = returned; end_lend = None }
 
@@ -452,11 +443,10 @@ let havoc_whole_arguments symbolic_state values =
 let call_definition_without_a_contract (symbolic_state : State.symbolic_state) location
     (callee : Callee.t) (definition : Callee.definition) (values : State.passed list) ~result_type =
   let list_modified = Contracts.list_modified_parts symbolic_state.environment definition.path in
-  let havoc_and_spend symbolic_state =
+  let havoc_arguments symbolic_state =
     let havoc = havoc_mut symbolic_state values ~list_modified in
-    let symbolic_state = Amounts.spend_call_without_a_contract havoc.after callee values in
-    havoc.end_writes symbolic_state;
-    symbolic_state
+    havoc.end_writes havoc.after;
+    havoc.after
   in
   match callee.is_lending with
   | true ->
@@ -470,10 +460,10 @@ let call_definition_without_a_contract (symbolic_state : State.symbolic_state) l
               (fun ended final ->
                 Validity.check_valid ended location result_type final ~deep:true
                   ~moment:When_lend_ends;
-                havoc_and_spend ended);
+                havoc_arguments ended);
         }
   | false ->
-      let symbolic_state = havoc_and_spend symbolic_state in
+      let symbolic_state = havoc_arguments symbolic_state in
       Without_contract (Some (symbolic_state, Encoding.arrive symbolic_state "result" result_type))
 
 let find_compiler_given_result (symbolic_state : State.symbolic_state)
@@ -511,7 +501,6 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
     | Some (Types.Function function_type, called) -> (function_type, called)
     | Some _ | None -> Facts.raise_bug "a call through a value that is not a function"
   in
-  let location = Facts.locate symbolic_state site.origin in
   let inputs = List.filter (fun (passed : State.passed) -> not passed.is_lent_capture) values in
   let entries = List.map (fun (passed : State.passed) -> passed.term) inputs in
   let is_defined = Callbacks.oblige_requires symbolic_state site called entries in
@@ -537,9 +526,6 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
     Validity.assume_valid
       (State.restrict_unless_proven symbolic_state is_defined)
       result_type result;
-  let symbolic_state =
-    Amounts.spend_indirect_call ~after:symbolic_state ~location function_type called values
-  in
   if not is_unspecified_application then
     Callbacks.assume_returned
       (State.restrict_unless_proven symbolic_state is_defined)
@@ -556,7 +542,7 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
   (symbolic_state, result)
 
 let call_intrinsic (symbolic_state : State.symbolic_state) ~(site : Invocation.site) operation
-    type_arguments (values : State.passed list) ~result_type ~declared_result_type =
+    type_arguments (values : State.passed list) ~result_type =
   let havoc =
     match (operation : Intrinsic.operation) with
     | Buffer Storage_at -> { after = symbolic_state; written = []; end_writes = ignore }
@@ -571,10 +557,6 @@ let call_intrinsic (symbolic_state : State.symbolic_state) ~(site : Invocation.s
   in
   let result =
     Intrinsics.translate_intrinsic symbolic_state ~site operation types values ~changed result_type
-  in
-  let symbolic_state =
-    Amounts.spend_intrinsic symbolic_state operation values ~changed:(List.rev havoc.written)
-      ~result_type:declared_result_type ~result
   in
   havoc.end_writes symbolic_state;
   (symbolic_state, result)
@@ -622,9 +604,7 @@ let apply_lend (symbolic_state : State.symbolic_state) (site : Invocation.site) 
           (Some (call_function_value symbolic_state site ~through values ~result_type))
     | Intrinsic { operation; type_arguments } ->
         Without_contract
-          (Some
-             (call_intrinsic symbolic_state ~site operation type_arguments values ~result_type
-                ~declared_result_type))
+          (Some (call_intrinsic symbolic_state ~site operation type_arguments values ~result_type))
   in
   match modelled with
   | By_contract applied -> Some applied

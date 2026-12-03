@@ -25,15 +25,6 @@ val oblige :
 
 type deferred
 
-val make_deferred :
-  ?holds_when:Types.condition ->
-  State.symbolic_state ->
-  Obligation.location ->
-  Catalog.Prover.obligation ->
-  Logic.term ->
-  deferred option
-
-val emit_deferred : Query.t -> deferred -> unit
 val is_in_law_proof : State.symbolic_state -> bool
 
 val oblige_isolated :

@@ -56,8 +56,6 @@ val list_restated_clauses :
 val find_method_contract :
   State.environment -> Types.trait_reference -> string -> Types.evidence -> State.contract option
 
-val find_integer_literal : Mir.formula -> Z.t option
-val mentions_specification : Mir.formula -> (Mir.specification -> bool) -> bool
 val mentions_result : Mir.formula -> bool
 val mentions_visited : Mir.formula -> bool
 val mentions_final_result : Mir.formula -> bool

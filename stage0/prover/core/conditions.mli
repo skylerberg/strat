@@ -26,7 +26,5 @@ val decide :
 val holds_here :
   State.environment -> Query.t -> ?substitution:Types.substitution -> Types.condition -> bool
 
-val find_obligation_condition : decision -> Types.condition option
-
 val keep_holding :
   State.environment -> Query.t -> substitution:Types.substitution -> State.clauses -> State.clauses

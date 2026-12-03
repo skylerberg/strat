@@ -266,7 +266,21 @@ compile error in the pass until it states its rule.
 | `Construct` of any other type, `Array`, `Compare`, `Not`, `IsVariant`, `Convert`, `Operand`, `FunctionValue`, `Lambda`, `ValueParameter` | 0 | 0 | 0 |
 | `Copy` of a text or element literal | 1 | 1 when not empty | The text's length, or the elements' size, under an exact clause; 1 unit under `O` |
 | `Copy` of any other value | The charge of a call of the type's `copy`; see "Calls" | The same | The same |
-| `Specification` | Never in a body; a compiler bug | | |
+| `Convert(Widen)` of a function value to a type whose cost clauses the value's type does not state | The check `FunctionValueCostsWidened` | | |
+| `Specification(Quantified)` over a range or collection | See "Executable quantifiers" | | |
+| Any other `Specification` | Never in a body; a compiler bug | | |
+
+### Executable quantifiers
+
+A quantifier over a range or a collection runs like a loop with no
+state: its body is pure, so it changes nothing that a later iteration
+reads. Its body's charges are selected as for any call, among plain
+bounds only, since a pure body passes nothing to a callee whose
+potential could change. Each element is charged one step plus those
+charges, so the quantifier charges `count * (1 + charge)` to its region,
+where `count` is the size of its range. A charge that reads the bound
+variable or a local that the body assigns differs between elements, and
+is the check `QuantifierCostVaries`.
 
 ### Calls
 
@@ -504,6 +518,8 @@ the construct that causes it.
 | `CycleOfConstants` | The charge | Constants that would have to be chosen before themselves |
 | `NegativePotential`, `PublishedBoundBelowPotential` | The type | Credits created from nothing, and a bound that hides potential |
 | `ExpectedBoundAverages` | Entry | An expected bound that the plain bound does not average to |
+| `QuantifierCostVaries` | The quantifier | A quantifier whose elements cost differently, which `count` times one element's cost does not bound |
+| `FunctionValueCostsWidened` | The conversion | A function value given cost clauses that nothing proves of it |
 
 ## Soundness
 
@@ -581,7 +597,11 @@ Outside the pass:
 
 The prover reads no `cost` clause, no loop `cost` clause, no potential,
 and no `Specification.CalleeCost`; a `CalleeCost` that reaches it is a
-compiler bug. Removed, in both compilers:
+compiler bug. One fact of the specification logic stays: a function type
+or trait method that states `cost allocations == 0` returns, so a
+specification may use its `ensures`, and the prover obliges that a
+definition that may abort does not state it. The clause is proven by the
+pass; the prover only relies on its meaning. Removed, in both compilers:
 
 | Responsibility | Where it was |
 |---|---|

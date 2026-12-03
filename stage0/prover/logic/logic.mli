@@ -30,17 +30,6 @@ module Symbol : sig
     | Range_of of Types.ty
     | Model of Types.ty
     | Slack of Types.ty
-    | Potential of Types.ty
-    | Potential_measure of Types.ty
-    | Block_bytes of { type_ : Types.ty; variant : string option }
-    | Callback_cost of { metric : Language.Metric.t; sort : sort }
-    | Callee_cost of { metric : Language.Metric.t; callee : Path.t }
-    | Method_cost of {
-        metric : Language.Metric.t;
-        method_ : Path.t;
-        trait_arguments : Types.argument list;
-        self_type : Types.ty;
-      }
     | Opaque_operation of {
         operation : Intrinsic.scalar;
         type_ : Types.ty;
@@ -49,7 +38,6 @@ module Symbol : sig
     | Bit_count of { count : Intrinsic.scalar; width : int }
     | System of Intrinsic.runtime
     | Libc_number of Libc.number
-    | Cost_most
     | Integer_log
     | Integer_power
 end

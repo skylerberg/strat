@@ -8,7 +8,7 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Discriminant ty -> Some ([ Encoding.sort_of ty ], Int)
   | From_discriminant ty -> Some ([ Int ], Encoding.sort_of ty)
   | Valid ty | Hidden_invariants ty -> Some ([ Encoding.sort_of ty ], Bool)
-  | Rank ty | Capacity ty | Slack ty | Potential ty -> Some ([ Encoding.sort_of ty ], Int)
+  | Rank ty | Capacity ty | Slack ty -> Some ([ Encoding.sort_of ty ], Int)
   | Model (Named { arguments = [ Type element ]; _ } as ty) ->
       Some ([ Encoding.sort_of ty ], Encoding.sort_of (Encoding.make_sequence_type element))
   | Function { callee; type_arguments = [ Type element ] }
@@ -17,16 +17,14 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Function { callee; type_arguments = [ Type element ] }
     when Path.equal callee (Well_known.make_method_path Sequence_sum) ->
       Some ([ Encoding.sort_of (Encoding.make_sequence_type element); Function_sort 1 ], Int)
-  | Callback_cost { sort; _ } -> Some ([ sort ], Int)
   | Bit_count _ | Integer_log -> Some ([ Int ], Int)
   | Integer_power -> Some ([ Int; Int ], Int)
-  | Potential_measure _ -> Some ([], Function_sort 1)
   | Literal { type_; _ } -> Some ([], Encoding.sort_of type_)
-  | Block_bytes _ | Method_cost _ | Callee_cost _ | Libc_number _ | Generic_value _ -> Some ([], Int)
+  | Libc_number _ | Generic_value _ -> Some ([], Int)
   | System _ -> Some ([], Bool)
   | Model _ | Variable _ | Function _ | Limited _ | Can_call _ | Function_value _ | Constant _
   | Evaluated_assertion _ | Named_term _ | Lambda _ | Lifted _ | Unspecified _ | Constructor _
-  | Field _ | Unit | Range_of _ | Opaque_operation _ | Cost_most ->
+  | Field _ | Unit | Range_of _ | Opaque_operation _ ->
       None
 
 let list_discriminant_axioms (environment : State.environment) ty =
@@ -112,5 +110,4 @@ let list_axioms (environment : State.environment) : Logic.symbol -> Logic.term l
           if other = runtime then None
           else Some Logic.(not_ (Symbol symbol &&& Symbol (Logic.Symbol.System other))))
         alternatives
-  | Block_bytes _ as symbol -> [ Logic.less_equal (Logic.int 1) (Logic.Symbol symbol) ]
   | _ -> []
