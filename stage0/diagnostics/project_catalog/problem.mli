@@ -15,7 +15,7 @@ type manifest =
   | Not_a_number of string
   | Unknown_capability of string
   | Not_a_package_name of string
-  | Unquoted_owned_name of string
+  | Unquoted_dotted_name of string
   | Inline_table_dependency of string
   | Text_dependency of string
   | Number_dependency
@@ -37,7 +37,7 @@ type manifest =
   | Neither_table
 
 type lock =
-  | Not_a_registry_name of string
+  | Not_a_package_name of string
   | Version_major_mismatch of { written : string; major : int }
   | Not_a_version of string
   | Not_a_hash of string
@@ -97,9 +97,8 @@ type t =
   | Nested_project_setting of project_setting
   | Standard_name
   | Name_in_use of { name : Path.package; manifest : string }
-  | Owner_named_like of { name : string; other : Path.package }
+  | Package_name_prefix of { prefix : Path.package; name : Path.package }
   | Not_a_module_name of string
-  | Not_a_project_package of Path.package
   | No_path_package of { name : Path.package; directory : string }
   | Misnamed_path_package of { name : Path.package; directory : string; found : Path.package }
   | Self_dependency of Path.package
@@ -120,7 +119,6 @@ type t =
   | Unregistered_package of Path.package
   | Unregistered_version of { name : Path.package; version : version }
   | Unpublished_dependency of Path.package
-  | Ownerless_name of { name : string }
   | Major_mismatch of { name : Path.package; major : int; next : Path.package }
   | Release_not_newer of { name : Path.package; newest : version }
   | Unfinished_code of { unfinished : unfinished; location : located }

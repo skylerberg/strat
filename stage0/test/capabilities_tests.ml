@@ -272,8 +272,8 @@ let () =
           ]
       in
       let packages =
-        Support.with_dependencies packages { owner = None; name = "app" }
-          [ { package = { owner = None; name = "clock_library" }; capabilities = [] } ]
+        Support.with_dependencies packages [ "app" ]
+          [ { package = [ "clock_library" ]; capabilities = [] } ]
       in
       match Support.list_codes (check packages (Support.parse_file "app.main")) with
       | [ "capabilities.not_granted" ] -> ()
@@ -282,8 +282,8 @@ let () =
 let () =
   let with_grant files granted =
     let packages =
-      Support.with_dependencies (Support.setup files) { owner = None; name = "app" }
-        [ { package = { owner = None; name = "clock_library" }; capabilities = granted } ]
+      Support.with_dependencies (Support.setup files) [ "app" ]
+        [ { package = [ "clock_library" ]; capabilities = granted } ]
     in
     Support.list_codes (check packages (Support.parse_file "app.main"))
   in
@@ -321,7 +321,7 @@ let list_codes_with_grants files grants =
   let packages =
     Support.with_dependencies
       (Support.setup ~dependencies:[ ("plugins", "framework") ] files)
-      { owner = None; name = "app" }
+      [ "app" ]
       (List.map (fun (package, capabilities) -> { Manifest.package; capabilities }) grants)
   in
   (packages, Support.list_codes (check packages (Support.parse_file "app.main")))
@@ -340,35 +340,31 @@ let () =
   Harness.test "a function value of a dependency's function can use only the granted capabilities"
     (fun () ->
       expect_codes ~expected:[ "capabilities.not_granted" ]
-        (list_codes_with_grants [ value; time ] [ ({ owner = None; name = "clock_library" }, []) ]));
+        (list_codes_with_grants [ value; time ] [ ([ "clock_library" ], []) ]));
   Harness.test "a function value of a dependency's function can use a granted capability" (fun () ->
       expect_codes ~expected:[]
         (list_codes_with_grants [ value; time ]
-           [ ({ owner = None; name = "clock_library" }, [ Grant.Prelude "Clock" ]) ]));
+           [ ([ "clock_library" ], [ Grant.Prelude "Clock" ]) ]));
   let bound = ("app.main", Fixtures.Capabilities.bound) in
   Harness.test
     "an impl of a dependency that satisfies a bound can use only the granted capabilities"
     (fun () ->
       expect_codes ~expected:[ "capabilities.not_granted" ]
         (list_codes_with_grants [ bound; sources; timers ]
-           [
-             ({ owner = None; name = "framework" }, [ Grant.Prelude "Clock" ]);
-             ({ owner = None; name = "plugins" }, []);
-           ]));
+           [ ([ "framework" ], [ Grant.Prelude "Clock" ]); ([ "plugins" ], []) ]));
   Harness.test "an impl of a dependency that satisfies a bound can use a granted capability"
     (fun () ->
       expect_codes ~expected:[]
         (list_codes_with_grants [ bound; sources; timers ]
            [
-             ({ owner = None; name = "framework" }, [ Grant.Prelude "Clock" ]);
-             ({ owner = None; name = "plugins" }, [ Grant.Prelude "Clock" ]);
+             ([ "framework" ], [ Grant.Prelude "Clock" ]); ([ "plugins" ], [ Grant.Prelude "Clock" ]);
            ]))
 
 let ledger = ("store.ledger", Fixtures.Capabilities.ledger_ledger)
 let pays = ("app.main", Fixtures.Capabilities.pays)
 
 let list_problems packages =
-  let app : Path.package = { owner = None; name = "app" } in
+  let app : Path.package = [ "app" ] in
   let database = Support.make_database packages in
   Database.list_manifest_problems database app
 
@@ -377,43 +373,37 @@ let () =
       expect_codes ~expected:[]
         (list_codes_with_grants [ pays; ledger ]
            [
-             ( { owner = None; name = "store" },
-               [ Grant.Full_path { module_names = [ "store"; "ledger" ]; name = "Ledger" } ] );
+             ( [ "store" ],
+               [ Grant.Full_path { module_path = [ "store"; "ledger" ]; name = "Ledger" } ] );
            ]));
   Harness.test "a capability's name alone grants only one of the prelude" (fun () ->
       let packages, actual =
-        list_codes_with_grants [ pays; ledger ]
-          [ ({ owner = None; name = "store" }, [ Grant.Prelude "Ledger" ]) ]
+        list_codes_with_grants [ pays; ledger ] [ ([ "store" ], [ Grant.Prelude "Ledger" ]) ]
       in
       expect_codes ~expected:[ "capabilities.not_granted" ] (packages, actual);
       match list_problems packages with
-      | [
-       Not_a_capability
-         { dependency = { Path.owner = None; name = "store" }; capability = Prelude "Ledger" };
-      ] ->
-          ()
+      | [ Not_a_capability { dependency = [ "store" ]; capability = Prelude "Ledger" } ] -> ()
       | _ -> Harness.fail "the grant is not reported");
   Harness.test "a grant covers only the capabilities it names" (fun () ->
       expect_codes ~expected:[ "capabilities.not_granted" ]
-        (list_codes_with_grants [ pays; ledger ]
-           [ ({ Path.owner = None; name = "store" }, [ Grant.Prelude "Clock" ]) ]))
+        (list_codes_with_grants [ pays; ledger ] [ ([ "store" ], [ Grant.Prelude "Clock" ]) ]))
 
 let () =
   Harness.test "a dependency that nothing in the package names is reported" (fun () ->
       let packages, _ =
         list_codes_with_grants
           [ ("app.main", Fixtures.Capabilities.function_returning_one); time ]
-          [ ({ Path.owner = None; name = "clock_library" }, []) ]
+          [ ([ "clock_library" ], []) ]
       in
       match list_problems packages with
-      | [ Unused_dependency { Path.owner = None; name = "clock_library" } ] -> ()
+      | [ Unused_dependency [ "clock_library" ] ] -> ()
       | _ -> Harness.fail "not reported");
   Harness.test "a dependency named in a path is used" (fun () ->
       let ((packages, _) as checked) =
         list_codes_with_grants [ pays; ledger ]
           [
-            ( { Path.owner = None; name = "store" },
-              [ Grant.Full_path { module_names = [ "store"; "ledger" ]; name = "Ledger" } ] );
+            ( [ "store" ],
+              [ Grant.Full_path { module_path = [ "store"; "ledger" ]; name = "Ledger" } ] );
           ]
       in
       expect_codes ~expected:[] checked;
@@ -425,7 +415,7 @@ let () =
             ("app.main", Fixtures.Capabilities.call_of_doubled);
             ("shapes.sizes", Fixtures.Capabilities.doubled_trait_for_int64);
           ]
-          [ ({ Path.owner = None; name = "shapes" }, []) ]
+          [ ([ "shapes" ], []) ]
       in
       expect_codes ~expected:[] (packages, actual);
       if list_problems packages <> [] then Harness.fail "reported");
@@ -434,22 +424,21 @@ let () =
       let packages, actual =
         list_codes_with_grants
           [ ("app.main", Fixtures.Capabilities.package_of_every_kind_of_definition); time ]
-          [ ({ Path.owner = None; name = "clock_library" }, []) ]
+          [ ([ "clock_library" ], []) ]
       in
       expect_codes ~expected:[] (packages, actual);
       match list_problems packages with
-      | [ Unused_dependency { Path.owner = None; name = "clock_library" } ] -> ()
+      | [ Unused_dependency [ "clock_library" ] ] -> ()
       | _ -> Harness.fail "not reported");
   Harness.test "an unused dependency is not reported for a package with an error" (fun () ->
       let packages, _ =
         list_codes_with_grants
           [ ("app.main", Fixtures.Infer.body_returning_bool_as_int64); time ]
-          [ ({ Path.owner = None; name = "clock_library" }, []) ]
+          [ ([ "clock_library" ], []) ]
       in
       if list_problems packages <> [] then Harness.fail "reported");
   Harness.test "a dependency that only a test uses is left out of the code's packages" (fun () ->
-      let shapes : Path.package = { owner = None; name = "shapes" }
-      and limits : Path.package = { owner = None; name = "limits" } in
+      let shapes : Path.package = [ "shapes" ] and limits : Path.package = [ "limits" ] in
       let packages, actual =
         list_codes_with_grants
           [
@@ -461,9 +450,7 @@ let () =
       in
       expect_codes ~expected:[] (packages, actual);
       if list_problems packages <> [] then Harness.fail "a dependency is reported unused";
-      match
-        Database.find_code_packages (Support.make_database packages) { owner = None; name = "app" }
-      with
+      match Database.find_code_packages (Support.make_database packages) [ "app" ] with
       | Some code_packages when List.mem shapes code_packages && not (List.mem limits code_packages)
         ->
           ()

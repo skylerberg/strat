@@ -7,16 +7,13 @@ let main = {|fn main(arguments: List[String]) -> ExitCode {
 |}
 
 let run ~name =
-  let directory_name =
+  let path =
     match Manifest.parse_name name with
-    | Some package -> package.name
+    | Some package -> List.hd (List.rev package)
     | None ->
-        Outcome.raise_cannot_run
-          "`%s` is not a package's name, which is a lower_snake_case name, such as `weather`, or \
-           an owner and a name, such as `acme.weather`."
-          name
+        Outcome.raise_cannot_run "%s"
+          (Project_catalog.describe_manifest_problem (Not_a_package_name name))
   in
-  let path = directory_name in
   if Sys.file_exists path then
     Outcome.raise_cannot_run "%s already exists." (Shown_path.show_path path);
   (try Sys.mkdir path 0o755

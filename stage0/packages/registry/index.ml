@@ -5,8 +5,7 @@ let variable = "TRUSS_REGISTRY"
 let find_current_registry () =
   match Sys.getenv_opt variable with Some root when root <> "" -> Some { root } | _ -> None
 
-let make_package_directory registry name =
-  List.fold_left Filename.concat registry.root (Path.list_package_parts name)
+let make_package_directory registry name = Filename.concat registry.root (Path.show_package name)
 
 let make_versions_path registry name =
   Filename.concat (make_package_directory registry name) "versions"

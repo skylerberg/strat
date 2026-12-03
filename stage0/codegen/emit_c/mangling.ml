@@ -21,9 +21,9 @@ let mangle_bracketed ~close mangle = function
   | [] -> ""
   | elements -> marker "Of" ^ String.concat (marker "And") (List.map mangle elements) ^ marker close
 
-let mangle_module ({ package = { owner; name }; modules } : Path.module_) =
-  (match owner with Some owner -> mangle_text owner ^ marker "Owns" | None -> "")
-  ^ String.concat separator (List.map mangle_text (name :: modules))
+let mangle_module ({ package; modules } : Path.module_) =
+  String.concat separator
+    (String.concat (marker "Dot") (List.map mangle_text package) :: List.map mangle_text modules)
 
 let mangle_named module_ name = mangle_module module_ ^ separator ^ mangle_text name
 

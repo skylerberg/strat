@@ -6,7 +6,7 @@ let usage =
    every stage, or stops a commit before its rename. A compiler bug that the workspace logs counts \
    as a failure of the edit. With no file, it edits the corpus beside it."
 
-let example : Path.module_ = { package = { owner = None; name = "example" }; modules = [] }
+let example : Path.module_ = { package = [ "example" ]; modules = [] }
 let standard_package_database = lazy (Workspace.For_testing.load_standard_package_database ())
 
 let solver =
@@ -238,7 +238,8 @@ let corpus = "stage0/tools/database_fuzz/corpus"
 let write_project root files =
   File_system.write
     (Filename.concat root "truss.toml")
-    (Printf.sprintf "[package]\nname = \"%s\"\ntruss = \"0.1\"\n" example.package.name);
+    (Printf.sprintf "[package]\nname = \"%s\"\ntruss = \"0.1\"\n"
+       (Path.show_package example.package));
   List.iter
     (fun file -> File_system.write (Filename.concat root (file.name ^ ".truss")) file.text)
     files

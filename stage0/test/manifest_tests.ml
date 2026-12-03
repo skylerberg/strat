@@ -31,13 +31,13 @@ let () =
        package =
          Some
            {
-             name = { Path.owner = None; name = "weather" };
+             name = [ "weather" ];
              truss = Some "0.1";
              dependencies =
                [
-                 { package = { Path.owner = None; name = "forecast" }; capabilities = [] };
+                 { package = [ "forecast" ]; capabilities = [] };
                  {
-                   package = { Path.owner = Some "truss"; name = "postgres" };
+                   package = [ "truss"; "postgres" ];
                    capabilities =
                      [
                        Grant.Prelude "NetworkClient"; Grant.Prelude "Handles"; Grant.Prelude "Clock";
@@ -58,7 +58,7 @@ let () =
       match Manifest.parse manifest with
       | { package = None; paths = []; time_limit_seconds = Some 10; x86_64_level = Some V2 } -> ()
       | _ -> Harness.fail "read differently");
-  Harness.test "[paths] gives each path package's directory, an owned name in quotes" (fun () ->
+  Harness.test "[paths] gives each path package's directory, a dotted name in quotes" (fun () ->
       match
         Manifest.parse
           "[project]\n\n\
@@ -70,11 +70,8 @@ let () =
        package = None;
        paths =
          [
-           { package = { Path.owner = None; name = "lexer" }; directory = "../toolchain/lexer" };
-           {
-             package = { Path.owner = Some "acme"; name = "geometry" };
-             directory = "vendor/geometry";
-           };
+           { package = [ "lexer" ]; directory = "../toolchain/lexer" };
+           { package = [ "acme"; "geometry" ]; directory = "vendor/geometry" };
          ];
        _;
       } ->
@@ -94,7 +91,7 @@ let () =
       let both = "[project]\n[package]\nname = \"a\"\n" in
       if not (Manifest.has_project_table both) then Harness.fail "not a project";
       (match Manifest.parse both with
-      | { package = Some { name = { Path.owner = None; name = "a" }; _ }; _ } -> ()
+      | { package = Some { name = [ "a" ]; _ }; _ } -> ()
       | _ -> Harness.fail "read differently");
       expect_malformed_at 1 "# nothing\n";
       expect_malformed_at 2 "[project]\n[dependencies]\njson = []\n");
@@ -136,17 +133,40 @@ let () =
       expect_malformed_at 2 "\n[package]\ntruss = \"0.1\"\n");
   Harness.test "a line that is not key = value is malformed, at its line" (fun () ->
       expect_malformed_at 5 "[package]\nname = \"a\"\n\n[dependencies]\njson\n");
-  Harness.test "a name is one lower_snake_case part or an owner and a name" (fun () ->
+  Harness.test "a name is one or more lower_snake_case parts joined by dots" (fun () ->
       List.iter
         (fun name -> if not (Manifest.is_valid_name name) then Harness.fail "%s is refused" name)
-        [ "weather"; "weather_report"; "acme.geometry"; "acme.geometry_v2" ];
+        [ "weather"; "weather_report"; "acme.geometry"; "acme.geometry_v2"; "a.b.c" ];
       List.iter
         (fun name -> if Manifest.is_valid_name name then Harness.fail "%s is accepted" name)
-        [ ""; "Weather"; "a.b.c"; "a:b"; ".b"; "a."; "a__b"; "9a"; "a-b" ]);
+        [ ""; "Weather"; "a.B.c"; "a:b"; ".b"; "a."; "a..b"; "a__b"; "9a"; "a-b" ]);
+  Harness.test "a manifest reads names of three parts" (fun () ->
+      match
+        Manifest.parse
+          "[package]\n\
+           name = \"acme.climate.weather\"\n\
+           [dependencies]\n\
+           \"acme.climate.units\" = []\n"
+      with
+      | {
+       package =
+         Some
+           {
+             name = [ "acme"; "climate"; "weather" ];
+             dependencies = [ { package = [ "acme"; "climate"; "units" ]; capabilities = [] } ];
+             _;
+           };
+       _;
+      } ->
+          ()
+      | _ -> Harness.fail "read differently");
   Harness.test "a package's name that is not one is malformed, at its line" (fun () ->
       expect_malformed_at 2 "[package]\nname = \"Weather\"\n");
-  Harness.test "a dependency's name with an owner is written in quotes" (fun () ->
-      expect_malformed_at 4 "[package]\nname = \"a\"\n[dependencies]\ntruss.json = []\n");
+  Harness.test "a dependency's dotted name is written in quotes" (fun () ->
+      expect_malformed_with 4 {|`"truss.json"`|}
+        "[package]\nname = \"a\"\n[dependencies]\ntruss.json = []\n";
+      expect_malformed_with 4 {|`"acme.climate.units"`|}
+        "[package]\nname = \"a\"\n[dependencies]\nacme.climate.units = []\n");
   Harness.test "a version, as other languages' manifests have, is malformed, with the replacement"
     (fun () ->
       (match Manifest.parse "[package]\nname = \"a\"\nversion = \"1.0\"\n" with
@@ -190,7 +210,7 @@ let () =
              dependencies =
                [
                  {
-                   package = { Path.owner = None; name = "http" };
+                   package = [ "http" ];
                    capabilities = [ Grant.Prelude "NetworkClient"; Grant.Prelude "Clock" ];
                  };
                ];
@@ -209,11 +229,8 @@ let () =
        package =
          Some
            {
-             name = { Path.owner = None; name = "a" };
-             dependencies =
-               [
-                 { package = { Path.owner = None; name = "b" }; capabilities = [ Prelude "Clock" ] };
-               ];
+             name = [ "a" ];
+             dependencies = [ { package = [ "b" ]; capabilities = [ Prelude "Clock" ] } ];
              _;
            };
        _;
@@ -244,7 +261,7 @@ let () =
          [test]\n\
          time_limit = 3\n"
       in
-      let added = Manifest.add_dependency text { Path.owner = Some "acme"; name = "geometry" } in
+      let added = Manifest.add_dependency text [ "acme"; "geometry" ] in
       if
         added
         <> "[package]\n\
@@ -260,26 +277,16 @@ let () =
       match Manifest.parse added with
       | {
        package =
-         Some
-           {
-             dependencies =
-               [
-                 _; { package = { Path.owner = Some "acme"; name = "geometry" }; capabilities = [] };
-               ];
-             _;
-           };
+         Some { dependencies = [ _; { package = [ "acme"; "geometry" ]; capabilities = [] } ]; _ };
        _;
       } ->
           ()
       | _ -> Harness.fail "read differently");
   Harness.test "a dependency is added to a manifest with no dependencies, in a table of its own"
     (fun () ->
-      let added =
-        Manifest.add_dependency "[package]\nname = \"a\"" { Path.owner = None; name = "json" }
-      in
+      let added = Manifest.add_dependency "[package]\nname = \"a\"" [ "json" ] in
       if added <> "[package]\nname = \"a\"\n\n[dependencies]\njson = []\n" then
         Harness.fail "wrote %S" added);
   Harness.test "a dependency a manifest already lists is not added again" (fun () ->
       let text = "[package]\nname = \"a\"\n[dependencies]\njson = [\"Clock\"]\n" in
-      if Manifest.add_dependency text { Path.owner = None; name = "json" } <> text then
-        Harness.fail "changed")
+      if Manifest.add_dependency text [ "json" ] <> text then Harness.fail "changed")

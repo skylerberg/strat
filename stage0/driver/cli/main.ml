@@ -350,7 +350,8 @@ let publish =
 
 let new_ =
   let name = Cmdliner.Arg.(required & pos 0 (some string) None & info [] ~docv:"NAME") in
-  make_command "new" ~doc:"Create a package in a directory named $(i,NAME)."
+  make_command "new"
+    ~doc:"Create the package $(i,NAME) in a directory named after the last part of $(i,NAME)."
     (make_client_term
        Cmdliner.Term.(const (fun name () -> Outcome.Exit (New_command.run ~name)) $ name))
 

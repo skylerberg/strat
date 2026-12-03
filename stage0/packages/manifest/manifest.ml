@@ -17,8 +17,7 @@ let raise_malformed line problem = raise (Malformed { line; problem })
 
 let parse_name text =
   match Path.parse_package text with
-  | Some package when List.for_all Path.is_lower_snake_case (Path.list_package_parts package) ->
-      Some package
+  | Some package when List.for_all Path.is_lower_snake_case package -> Some package
   | _ -> None
 
 let is_valid_name text = parse_name text <> None
@@ -209,8 +208,8 @@ let read_key_package (entry : entry) =
     | Some package -> package
     | None -> raise_malformed entry.line (Not_a_package_name entry.key)
   in
-  if (not entry.quoted) && package.owner <> None then
-    raise_malformed entry.line (Unquoted_owned_name entry.key);
+  if (not entry.quoted) && List.compare_length_with package 1 > 0 then
+    raise_malformed entry.line (Unquoted_dotted_name entry.key);
   package
 
 let parse_dependency (entry : entry) : dependency =
@@ -328,7 +327,8 @@ let find_dependency_entry (table : table) package =
 let add_dependency text (package : Path.package) =
   let name = Path.show_package package in
   let entry =
-    Printf.sprintf "%s = []" (if package.owner <> None then Printf.sprintf "%S" name else name)
+    Printf.sprintf "%s = []"
+      (if List.compare_length_with package 1 > 0 then Printf.sprintf "%S" name else name)
   in
   match find_dependencies_table text with
   | Some table when find_dependency_entry table package <> None -> text
