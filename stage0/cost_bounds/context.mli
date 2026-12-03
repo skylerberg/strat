@@ -22,6 +22,7 @@ type t = {
 val create : lookups -> definition:Path.t -> ghosts:Ghosts.t -> origin:Source.origin -> t
 val find_atom : t -> Model.atom -> int
 val is_in_cycle : t -> Path.t -> bool
+val has_readable_fields : t -> Path.t -> bool
 val decide : t -> assuming:Types.condition -> Types.condition -> bool
 
 val define_clause_function :

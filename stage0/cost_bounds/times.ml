@@ -98,7 +98,9 @@ and of_fields_at ~evaluating (context : Context.t) metric ~(trait : Types.trait_
   in
   match (Types.find_builtin self_type, self_type) with
   | Some builtin, _ -> if Language.Builtin_type.is_scalar builtin then Some step else None
-  | None, Types.Named { path; arguments } when not (List.exists (Path.equal path) evaluating) -> (
+  | None, Types.Named { path; arguments }
+    when (not (List.exists (Path.equal path) evaluating))
+         && Context.has_readable_fields context path -> (
       let evaluating = path :: evaluating in
       let of_field (field : Types.field) =
         of_term_at ~evaluating context metric

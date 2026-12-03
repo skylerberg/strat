@@ -118,13 +118,7 @@ and measure_named (context : Context.t) ~visiting ty path arguments =
   | Some (Type_interface type_interface) -> (
       let substitution = Types.make_substitution type_interface.type_generics arguments in
       let clauses = read_type_clauses context path in
-      let readable =
-        Option.is_none
-          (Interface.Definition.find_hidden_field_boundary interface
-             ~from:(Path.locate_module context.definition)
-             path)
-      in
-      if readable then
+      if Context.has_readable_fields context path then
         measure_readable context ~visiting ty ~path ~substitution ~type_interface ~arguments
           ~clauses
       else

@@ -51,6 +51,12 @@ let find_atom context atom =
 
 let is_in_cycle context path = List.exists (Path.equal path) context.cycle
 
+let has_readable_fields context path =
+  Option.is_none
+    (Interface.Definition.find_hidden_field_boundary context.lookups.interface
+       ~from:(Path.locate_module context.definition)
+       path)
+
 let decide context ~assuming condition =
   match condition with
   | [] -> true

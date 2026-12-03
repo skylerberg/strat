@@ -1031,6 +1031,8 @@ and select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
     | Some _ -> Fails Call_has_no_bound
     | None -> (
         match self_type with
+        | Named { path; _ } when not (Context.has_readable_fields walker.context path) ->
+            Fails Call_has_no_bound
         | Named { path; arguments } -> (
             match Interface.Definition.find_interface walker.context.lookups.interface path with
             | Some (Type_interface type_interface) -> (
