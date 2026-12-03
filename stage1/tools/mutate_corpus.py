@@ -14,7 +14,7 @@ snippets = [
     "\"unterminated", "\"\"\"", "0x", "1e", "1_", "08", "0X1F", "12u8", "3.f", ".5", "1.", "fooBar",
     "Foo_Bar", "_name", "name_", "a__b", "\u00e9t\u00e9", "fn f(self) {", "fn ( {", "type T = ", "{", "}",
     "(", ")", "[", "]", "match x { 1 => a, 2 => b }", "x is !y", "a < b < c", "a && b || c", "a & b | c",
-    "1 << 2 + 3", "-forall x in s => x", "items[..2,]", "items[1..,2]", "for i in 0.. {", "let x = {",
+    "1 << 2 + 3", "-forall item in items => item", "items[..2,]", "items[1..,2]", "for i in 0.. {", "let x = {",
 ]
 
 
