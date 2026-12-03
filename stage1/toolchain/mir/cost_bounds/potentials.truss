@@ -1,0 +1,386 @@
+use mir.catalog_ghost
+use mir.mir
+use standard_library.intrinsic
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type DefinedThroughItself(measured_type: types.Type)
+
+fn define_abstract_potential(context: mut Context, measured_type: types.Type, upper: Option[Term]) -> UInt64
+  uses Panic
+{
+  let origin = context.origin.copy()
+  let parameter_types = [measured_type.copy()]
+  let result = Term.Result(result_type: types.Type.Integer)
+  var postconditions = [
+    compile_term(
+      origin,
+      parameter_types,
+      types.bool_type(),
+      Term.Compare(comparison: language.Comparison.GreaterEqual, left: result.copy(), right: Term.zero()),
+    ),
+  ]
+  if upper is Some(bound) {
+    mut postconditions.push(
+      compile_term(
+        origin,
+        parameter_types,
+        types.bool_type(),
+        Term.Compare(comparison: language.Comparison.LessEqual, left: result.copy(), right: Term.at_least_zero(bound)),
+      ),
+    )
+  }
+  mut context.ghosts.define(
+    parameter_types,
+    types.Type.Integer,
+    mir.GhostDefinition.Abstract(
+      postconditions: own postconditions,
+      witness: compile_term(origin, parameter_types, types.Type.Integer, Term.zero()),
+      reason: generated_reason(origin, catalog_ghost.GeneratedCheck.Assertion),
+    ),
+  )
+}
+
+fn define_potential_sum(context: mut Context, measured_type: types.Type, terms: List[Term]) -> UInt64
+  uses Panic
+{
+  let parameter_types = [measured_type.copy()]
+  let body = compile_term(context.origin, parameter_types, types.Type.Integer, Term.sum(terms))
+  mut context.ghosts.define(parameter_types, types.Type.Integer, mir.GhostDefinition.Defined(body: own body))
+}
+
+fn evaluate_written_clause(
+  lookups: Lookups,
+  context: mut Context,
+  written_in: names.DefinitionId,
+  substitution: types.Substitution,
+  formula: mir.Formula,
+  base: List[Term],
+  provided: List[core.Provided] = [],
+) -> Option[Charge]
+  uses Panic, RunForever
+{
+  let defined = mut context.define_clause_function(written_in, substitution, formula)
+  var extras: List[Charge] = []
+  for extra in defined.extras {
+    let value = match extra {
+      CalleeCostTerm(metric, callee) => term_time(mut context, lookups, metric, callee, substitution, provided)
+      ResultValue | VisitedValue | CallbackCostTerm(..) => None
+    }
+    match own value {
+      Some(charge) => mut extras.push(own charge)
+      None => return None
+    }
+  }
+  Some(evaluate_clause_function(defined.function, base, extras))
+}
+
+fn find_part(parts: List[PotentialPart], monomial: Monomial) -> Option[UInt64] {
+  for part in parts {
+    if part.monomial == monomial {
+      return Some(part.function)
+    }
+  }
+  None
+}
+
+fn add_monomial(monomials: mut List[Monomial], monomial: Monomial) {
+  if !monomials.contains(monomial) {
+    mut monomials.push(monomial.copy())
+  }
+}
+
+fn read_storage_term(buffer: intrinsic.Buffer, element: types.Type, storage: Term) -> Term {
+  Term.Intrinsic(
+    operation: intrinsic.Operation.Buffer(buffer: buffer),
+    type_arguments: [types.Argument.Type(value: element.copy())],
+    arguments: [storage.copy()],
+    result_type: types.make_builtin(language.BuiltinType.UInt64),
+  )
+}
+
+fn measure_type(
+  lookups: Lookups,
+  context: mut Context,
+  visiting: List[types.Type],
+  value_type: types.Type,
+) -> Result[List[PotentialPart], DefinedThroughItself]
+  uses Panic, RunForever
+{
+  if types.is_view(value_type) {
+    return Ok([])
+  }
+  let measured_type = types.erase_views(value_type)
+  for known in context.measured_types {
+    if known.measured_type == measured_type {
+      return Ok(known.parts.copy())
+    }
+  }
+  if visiting.contains(measured_type) {
+    return Err(DefinedThroughItself(measured_type: own measured_type))
+  }
+  var nested = visiting.copy()
+  mut nested.push(measured_type.copy())
+  let parts = match compute_potential_parts(lookups, mut context, nested, measured_type) {
+    Ok(computed) => own computed
+    Err(reached) if reached.measured_type == measured_type =>
+      [PotentialPart(monomial: Monomial.exact(), function: define_abstract_potential(mut context, measured_type, None))]
+    Err(other) => return Err(own other)
+  }
+  mut context.measured_types.push(MeasuredType(measured_type: measured_type.copy(), parts: parts.copy()))
+  Ok(own parts)
+}
+
+fn is_plain_type(lookups: Lookups, context: Context, value_type: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  match interface.is_plain(lookups.call_context.interface_table, lookups.call_context.program, context.bounds, value_type) {
+    Ok(is_plain) => is_plain
+    Err(_) => false
+  }
+}
+
+fn compute_potential_parts(
+  lookups: Lookups,
+  context: mut Context,
+  visiting: List[types.Type],
+  measured_type: types.Type,
+) -> Result[List[PotentialPart], DefinedThroughItself]
+  uses Panic, RunForever
+{
+  match measured_type {
+    Function(_) | Never | Integer | Variable(_) | Hole | Error(_) => Ok([])
+    Parameter(_) | Projection(..) =>
+      if is_plain_type(lookups, context, measured_type) {
+        Ok([])
+      } else {
+        Ok([PotentialPart(monomial: Monomial.exact(), function: define_abstract_potential(mut context, measured_type, None))])
+      }
+    Named(definition, arguments) => match names.find_builtin_type(definition) {
+      Some(Storage) if arguments.length() == 1 && arguments[0] is Type(value: element) =>
+        measure_elements(lookups, mut context, visiting, measured_type, element, has_slack: true)
+      Some(Array) if arguments.length() == 2 && arguments[0] is Type(value: element) =>
+        measure_elements(lookups, mut context, visiting, measured_type, element, has_slack: false)
+      Some(_) => Ok([])
+      None =>
+        if is_plain_type(lookups, context, measured_type) {
+          Ok([])
+        } else {
+          measure_named(lookups, mut context, visiting, measured_type, definition, arguments)
+        }
+    }
+  }
+}
+
+fn measure_elements(
+  lookups: Lookups,
+  context: mut Context,
+  visiting: List[types.Type],
+  measured_type: types.Type,
+  element: types.Type,
+  has_slack: Bool,
+) -> Result[List[PotentialPart], DefinedThroughItself]
+  uses Panic, RunForever
+{
+  let elements = measure_type(lookups, mut context, visiting, element)?
+  let storage = Term.Parameter(index: 0)
+  let slack = Term.at_least_zero(
+    Term.subtract(
+      Term.multiply(Term.integer(2), read_storage_term(intrinsic.Buffer.StorageLength, element, storage)),
+      read_storage_term(intrinsic.Buffer.StorageCapacity, element, storage),
+    ),
+  )
+  var monomials: List[Monomial] = []
+  for part in elements {
+    add_monomial(mut monomials, part.monomial)
+  }
+  if has_slack {
+    add_monomial(mut monomials, Monomial.exact())
+  }
+  var parts: List[PotentialPart] = []
+  for monomial in monomials {
+    var terms: List[Term] = []
+    if has_slack && monomial.is_exact() {
+      mut terms.push(slack.copy())
+    }
+    if find_part(elements, monomial) is Some(function) {
+      mut terms.push(Term.Sum(function: function, elements: storage.copy()))
+    }
+    mut parts.push(PotentialPart(monomial: monomial.copy(), function: define_potential_sum(mut context, measured_type, terms)))
+  }
+  Ok(own parts)
+}
+
+fn measure_named(
+  lookups: Lookups,
+  context: mut Context,
+  visiting: List[types.Type],
+  measured_type: types.Type,
+  definition: names.DefinitionId,
+  arguments: List[types.Argument],
+) -> Result[List[PotentialPart], DefinedThroughItself]
+  uses Panic, RunForever
+{
+  let table = lookups.call_context.interface_table
+  let program = lookups.call_context.program
+  let Some(type_interface) = interface.find_type_interface(table, definition) else {
+    return Ok([])
+  }
+  let substitution = types.make_substitution(type_interface.type_generics, arguments)
+  let clauses = lookups.call_context.find_type_clauses(definition)
+  let is_readable = interface.find_hidden_field_boundary(table, program, program.locate_module(context.definition), definition) is None
+  if is_readable {
+    return measure_readable(lookups, mut context, visiting, measured_type, definition, substitution, type_interface, arguments)
+  }
+  let published = match clauses {
+    Some(type_clauses) => match type_clauses.potential_bound {
+      Some(bound) => evaluate_written_clause(lookups, mut context, definition, substitution, bound, base: [Term.Parameter(index: 0)])
+      None => None
+    }
+    None => None
+  }
+  match own published {
+    Some(bound) => {
+      var parts: List[PotentialPart] = []
+      for entry in bound.entries {
+        mut parts.push(
+          PotentialPart(
+            monomial: entry.monomial.copy(),
+            function: define_abstract_potential(mut context, measured_type, Some(entry.coefficient.copy())),
+          ),
+        )
+      }
+      Ok(own parts)
+    }
+    None => Ok([PotentialPart(monomial: Monomial.exact(), function: define_abstract_potential(mut context, measured_type, None))])
+  }
+}
+
+type PotentialTerm(monomial: Monomial, term: Term)
+
+fn measure_fields(
+  lookups: Lookups,
+  context: mut Context,
+  visiting: List[types.Type],
+  fields: List[types.Field],
+  variant: Option[String],
+) -> Result[List[PotentialTerm], DefinedThroughItself]
+  uses Panic, RunForever
+{
+  var terms: List[PotentialTerm] = []
+  let self_term = Term.Parameter(index: 0)
+  for field in fields {
+    let field_value = match variant {
+      Some(variant_name) =>
+        Term.VariantField(
+          value: self_term.copy(),
+          variant: variant_name.copy(),
+          field: field.field_name.copy(),
+          field_type: field.field_type.copy(),
+        )
+      None => Term.Field(value: self_term.copy(), field: field.field_name.copy(), field_type: field.field_type.copy())
+    }
+    for part in measure_type(lookups, mut context, visiting, field.field_type)? {
+      let measured = Term.Call(function: part.function, arguments: [field_value.copy()], result_type: types.Type.Integer)
+      let term = match variant {
+        Some(variant_name) =>
+          Term.choose(Term.IsVariant(value: self_term.copy(), variant: variant_name.copy()), measured, Term.zero())
+        None => own measured
+      }
+      mut terms.push(PotentialTerm(monomial: part.monomial.copy(), term: own term))
+    }
+  }
+  Ok(own terms)
+}
+
+fn measure_readable(
+  lookups: Lookups,
+  context: mut Context,
+  visiting: List[types.Type],
+  measured_type: types.Type,
+  definition: names.DefinitionId,
+  substitution: types.Substitution,
+  type_interface: types.TypeInterface,
+  arguments: List[types.Argument],
+) -> Result[List[PotentialPart], DefinedThroughItself]
+  uses Panic, RunForever
+{
+  var terms: List[PotentialTerm] = []
+  let self_term = Term.Parameter(index: 0)
+  if lookups.call_context.find_type_clauses(definition) is Some(type_clauses) && type_clauses.potential is Some(potential) {
+    match evaluate_written_clause(lookups, mut context, definition, substitution, potential, base: [self_term.copy()]) {
+      Some(charge) => {
+        for entry in charge.entries {
+          mut terms.push(PotentialTerm(monomial: entry.monomial.copy(), term: entry.coefficient.copy()))
+        }
+      }
+      None => {
+        let abstract = define_abstract_potential(mut context, measured_type, None)
+        mut terms.push(
+          PotentialTerm(
+            monomial: Monomial.exact(),
+            term: Term.Call(function: abstract, arguments: [self_term.copy()], result_type: types.Type.Integer),
+          ),
+        )
+      }
+    }
+  }
+  match type_interface.shape {
+    Record(_) => if types.instantiate_fields(type_interface, arguments) is Some(fields) {
+      mut terms.append(measure_fields(lookups, mut context, visiting, fields, None)?)
+    }
+    Sum(_) => if types.instantiate_variants(type_interface, arguments) is Some(variants) {
+      for variant in variants {
+        if variant.fields is Some(fields) {
+          mut terms.append(measure_fields(lookups, mut context, visiting, fields, Some(variant.variant_name.copy()))?)
+        }
+      }
+    }
+    TodoType | BuiltinType(_) => {}
+  }
+  var monomials: List[Monomial] = []
+  for entry in terms {
+    add_monomial(mut monomials, entry.monomial)
+  }
+  var parts: List[PotentialPart] = []
+  for monomial in monomials {
+    var summed: List[Term] = []
+    for entry in terms {
+      if entry.monomial == monomial {
+        mut summed.push(entry.term.copy())
+      }
+    }
+    mut parts.push(PotentialPart(monomial: monomial.copy(), function: define_potential_sum(mut context, measured_type, summed)))
+  }
+  Ok(own parts)
+}
+
+fn measure_potential(lookups: Lookups, context: mut Context, value_type: types.Type) -> List[PotentialPart]
+  uses Panic, RunForever
+{
+  match measure_type(lookups, mut context, [], value_type) {
+    Ok(parts) => own parts
+    Err(_) => Panic.crash("Cost bounds: a type defined through itself escaped its own measurement")
+  }
+}
+
+fn potential_of(lookups: Lookups, context: mut Context, value_type: types.Type, value: Term) -> Charge
+  uses Panic, RunForever
+{
+  var total = Charge.nothing()
+  for part in measure_potential(lookups, mut context, value_type) {
+    total = total.plus(
+      Charge.of_term(part.monomial, Term.Call(function: part.function, arguments: [value.copy()], result_type: types.Type.Integer)),
+    )
+  }
+  total
+}
+
+fn holds_potential(lookups: Lookups, context: mut Context, value_type: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  !measure_potential(lookups, mut context, value_type).is_empty()
+}
