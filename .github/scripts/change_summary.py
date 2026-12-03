@@ -4,8 +4,11 @@ import json
 import posixpath
 import re
 import subprocess
+import tomllib
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import ClassVar, Generic, TypeVar
 
 SECTION_BEGIN = "<!-- change summary -->"
 SECTION_END = "<!-- /change summary -->"
@@ -32,6 +35,31 @@ class Library:
     dependencies: frozenset[str]
 
 
+@dataclass(frozen=True)
+class Package:
+    includes_subdirectories: ClassVar[bool] = True
+    name: str
+    directory: str
+    grants: dict[str, frozenset[str]]
+
+
+Owner = TypeVar("Owner", Library, Package)
+
+
+@dataclass(frozen=True)
+class Comparison(Generic[Owner]):
+    base: dict[str, Owner]
+    head: dict[str, Owner]
+    former_names: dict[str, str]
+
+    @property
+    def renamed_to(self) -> dict[str, str]:
+        return {former: name for name, former in self.former_names.items()}
+
+    def predecessor(self, name: str) -> Owner | None:
+        return self.base.get(self.former_names.get(name, name))
+
+
 @dataclass
 class LineCount:
     added: int = 0
@@ -43,7 +71,7 @@ class LineCount:
 
 
 @dataclass
-class LibraryRow:
+class OwnerRow:
     name: str
     note: str = ""
     lines: LineCount = field(default_factory=LineCount)
@@ -83,7 +111,7 @@ def list_line_counts(merge_base: str, head: str) -> list[tuple[str, LineCount]]:
 
 
 def list_renamed_files(merge_base: str, head: str) -> list[tuple[str, str]]:
-    name_status = run(["git", "diff", "--name-status", "-z", "-M", merge_base, head, "--", "stage0"])
+    name_status = run(["git", "diff", "--name-status", "-z", "-M", merge_base, head])
     fields = name_status.split("\0")
     renamed = []
     index = 0
@@ -94,6 +122,11 @@ def list_renamed_files(merge_base: str, head: str) -> list[tuple[str, str]]:
         else:
             index += 2
     return renamed
+
+
+def list_files_named(revision: str, file_name: str) -> list[str]:
+    tree = run(["git", "ls-tree", "-r", "-z", "--name-only", revision])
+    return [path for path in filter(None, tree.split("\0")) if posixpath.basename(path) == file_name]
 
 
 def parse_dune(text: str) -> list:
@@ -118,11 +151,8 @@ def read_dependency(entry) -> str | None:
 
 
 def read_libraries(revision: str) -> dict[str, Library]:
-    tree = run(["git", "ls-tree", "-r", "-z", "--name-only", revision, "--", "stage0"])
     libraries = {}
-    for path in filter(None, tree.split("\0")):
-        if posixpath.basename(path) != "dune":
-            continue
+    for path in list_files_named(revision, "dune"):
         dune_file = parse_dune(run(["git", "show", f"{revision}:{path}"]))
         stanzas = [stanza for stanza in dune_file if isinstance(stanza, list) and stanza]
         includes_subdirectories = any(
@@ -143,11 +173,29 @@ def read_libraries(revision: str) -> dict[str, Library]:
     return libraries
 
 
-def index_by_directory(libraries: dict[str, Library]) -> dict[str, Library]:
-    return {library.directory: library for library in libraries.values()}
+def read_packages(revision: str) -> dict[str, Package]:
+    packages = {}
+    for path in list_files_named(revision, "truss.toml"):
+        manifest = tomllib.loads(run(["git", "show", f"{revision}:{path}"]))
+        if "package" not in manifest:
+            continue
+        package = Package(
+            name=manifest["package"]["name"],
+            directory=posixpath.dirname(path),
+            grants={
+                dependency: frozenset(capabilities)
+                for dependency, capabilities in manifest.get("dependencies", {}).items()
+            },
+        )
+        packages[package.name] = package
+    return packages
 
 
-def find_owner(path: str, by_directory: dict[str, Library]) -> Library | None:
+def index_by_directory(owners: dict[str, Owner]) -> dict[str, Owner]:
+    return {owner.directory: owner for owner in owners.values()}
+
+
+def find_owner(path: str, by_directory: dict[str, Owner]) -> Owner | None:
     directory = posixpath.dirname(path)
     if directory in by_directory:
         return by_directory[directory]
@@ -157,6 +205,48 @@ def find_owner(path: str, by_directory: dict[str, Library]) -> Library | None:
             enclosing = by_directory[directory]
             return enclosing if enclosing.includes_subdirectories else None
     return None
+
+
+def find_former_names(
+    base_owners: dict[str, Owner],
+    head_owners: dict[str, Owner],
+    renamed_files: list[tuple[str, str]],
+) -> dict[str, str]:
+    names_only_in_head = head_owners.keys() - base_owners.keys()
+    names_only_in_base = base_owners.keys() - head_owners.keys()
+    base_by_directory = index_by_directory(base_owners)
+    head_by_directory = index_by_directory(head_owners)
+    evidence: Counter[tuple[str, str]] = Counter()
+    for name in names_only_in_head:
+        predecessor = base_by_directory.get(head_owners[name].directory)
+        if predecessor is not None and predecessor.name in names_only_in_base:
+            evidence[(name, predecessor.name)] += 1
+    for old_path, new_path in renamed_files:
+        successor = find_owner(new_path, head_by_directory)
+        predecessor = find_owner(old_path, base_by_directory)
+        if (
+            successor is not None
+            and predecessor is not None
+            and successor.name in names_only_in_head
+            and predecessor.name in names_only_in_base
+        ):
+            evidence[(successor.name, predecessor.name)] += 1
+    former_names: dict[str, str] = {}
+    for (name, former), _ in evidence.most_common():
+        if name not in former_names and former not in former_names.values():
+            former_names[name] = former
+    return former_names
+
+
+def compare(
+    read: Callable[[str], dict[str, Owner]],
+    merge_base: str,
+    head: str,
+    renamed_files: list[tuple[str, str]],
+) -> Comparison[Owner]:
+    base_owners = read(merge_base)
+    head_owners = read(head)
+    return Comparison(base_owners, head_owners, find_former_names(base_owners, head_owners, renamed_files))
 
 
 def format_net(count: LineCount) -> str:
@@ -188,97 +278,109 @@ def summarize_size(line_counts: list[tuple[str, LineCount]]) -> list[str]:
     return lines
 
 
-def pair_renamed_libraries(
-    base_libraries: dict[str, Library],
-    head_libraries: dict[str, Library],
-    renamed_files: list[tuple[str, str]],
-) -> dict[str, str]:
-    names_only_in_head = head_libraries.keys() - base_libraries.keys()
-    names_only_in_base = base_libraries.keys() - head_libraries.keys()
-    base_by_directory = index_by_directory(base_libraries)
-    head_by_directory = index_by_directory(head_libraries)
-    evidence: Counter[tuple[str, str]] = Counter()
-    for name in names_only_in_head:
-        predecessor = base_by_directory.get(head_libraries[name].directory)
-        if predecessor is not None and predecessor.name in names_only_in_base:
-            evidence[(name, predecessor.name)] += 1
-    for old_path, new_path in renamed_files:
-        successor = find_owner(new_path, head_by_directory)
-        predecessor = find_owner(old_path, base_by_directory)
-        if (
-            successor is not None
-            and predecessor is not None
-            and successor.name in names_only_in_head
-            and predecessor.name in names_only_in_base
-        ):
-            evidence[(successor.name, predecessor.name)] += 1
-    former_names: dict[str, str] = {}
-    for (name, former), _ in evidence.most_common():
-        if name not in former_names and former not in former_names.values():
-            former_names[name] = former
-    return former_names
-
-
-def summarize_libraries(
+def summarize_owners(
+    heading: str,
+    column: str,
     line_counts: list[tuple[str, LineCount]],
-    base_libraries: dict[str, Library],
-    head_libraries: dict[str, Library],
-    former_names: dict[str, str],
+    owners: Comparison[Owner],
 ) -> list[str]:
-    names_only_in_head = head_libraries.keys() - base_libraries.keys()
-    names_only_in_base = base_libraries.keys() - head_libraries.keys()
-    base_by_directory = index_by_directory(base_libraries)
-    head_by_directory = index_by_directory(head_libraries)
-    renamed_to = {former: name for name, former in former_names.items()}
-    new_names = names_only_in_head - former_names.keys()
+    names_only_in_head = owners.head.keys() - owners.base.keys()
+    names_only_in_base = owners.base.keys() - owners.head.keys()
+    base_by_directory = index_by_directory(owners.base)
+    head_by_directory = index_by_directory(owners.head)
+    renamed_to = owners.renamed_to
+    new_names = names_only_in_head - owners.former_names.keys()
     removed_names = names_only_in_base - renamed_to.keys()
 
-    rows = {name: LibraryRow(name, "new") for name in new_names}
-    rows |= {name: LibraryRow(name, "removed") for name in removed_names}
-    rows |= {name: LibraryRow(name, f"renamed from `{former}`") for name, former in former_names.items()}
-    for name in head_libraries.keys() & base_libraries.keys():
-        if head_libraries[name].directory != base_libraries[name].directory:
-            rows[name] = LibraryRow(name, f"moved from `{base_libraries[name].directory}`")
+    rows = {name: OwnerRow(name, "new") for name in new_names}
+    rows |= {name: OwnerRow(name, "removed") for name in removed_names}
+    rows |= {name: OwnerRow(name, f"renamed from `{former}`") for name, former in owners.former_names.items()}
+    for name in owners.head.keys() & owners.base.keys():
+        if owners.head[name].directory != owners.base[name].directory:
+            rows[name] = OwnerRow(name, f"moved from `{owners.base[name].directory}`")
 
     for path, count in line_counts:
         owner = find_owner(path, head_by_directory) or find_owner(path, base_by_directory)
         if owner is not None:
             name = renamed_to.get(owner.name, owner.name)
-            rows.setdefault(name, LibraryRow(name)).lines.add(count)
+            rows.setdefault(name, OwnerRow(name)).lines.add(count)
 
-    lines = []
-    if rows:
-        lines += ["## Libraries", "", "| Library | Added | Removed | Net |", "|---|--:|--:|--:|"]
-        for row in sorted(rows.values(), key=lambda row: (-(row.lines.added + row.lines.removed), row.name)):
-            label = f"`{row.name}` ({row.note})" if row.note else f"`{row.name}`"
-            lines.append(format_count_row(label, row.lines))
-
-    dependency_rows = []
-    for name in sorted(head_libraries):
-        base_name = former_names.get(name, name)
-        before = base_libraries[base_name].dependencies if base_name in base_libraries else frozenset()
-        after = head_libraries[name].dependencies
-        if before != after:
-            dependency_rows.append(f"| `{name}` | {format_names(after - before)} | {format_names(before - after)} |")
-    if dependency_rows:
-        if lines:
-            lines.append("")
-        lines += ["## Library dependencies", "", "| Library | Added | Removed |", "|---|---|---|"]
-        lines += dependency_rows
+    if not rows:
+        return []
+    lines = [f"## {heading}", "", f"| {column} | Added | Removed | Net |", "|---|--:|--:|--:|"]
+    for row in sorted(rows.values(), key=lambda row: (-(row.lines.added + row.lines.removed), row.name)):
+        label = f"`{row.name}` ({row.note})" if row.note else f"`{row.name}`"
+        lines.append(format_count_row(label, row.lines))
     return lines
+
+
+def summarize_library_dependencies(libraries: Comparison[Library]) -> list[str]:
+    renamed_to = libraries.renamed_to
+    rows = []
+    for name, library in sorted(libraries.head.items()):
+        predecessor = libraries.predecessor(name)
+        before = (
+            frozenset(renamed_to.get(dependency, dependency) for dependency in predecessor.dependencies)
+            if predecessor is not None
+            else frozenset()
+        )
+        after = library.dependencies
+        if before != after:
+            rows.append(f"| `{name}` | {format_names(after - before)} | {format_names(before - after)} |")
+    if not rows:
+        return []
+    return ["## Library dependencies", "", "| Library | Added | Removed |", "|---|---|---|", *rows]
+
+
+def summarize_package_dependencies(packages: Comparison[Package]) -> list[str]:
+    renamed_to = packages.renamed_to
+    no_capabilities: frozenset[str] = frozenset()
+    rows = []
+    for name, package in sorted(packages.head.items()):
+        predecessor = packages.predecessor(name)
+        before = (
+            {renamed_to.get(dependency, dependency): grants for dependency, grants in predecessor.grants.items()}
+            if predecessor is not None
+            else {}
+        )
+        after = package.grants
+        for dependency in sorted(before.keys() | after.keys()):
+            granted = after.get(dependency, no_capabilities) - before.get(dependency, no_capabilities)
+            revoked = before.get(dependency, no_capabilities) - after.get(dependency, no_capabilities)
+            if dependency not in before:
+                label = f"`{dependency}` (new)"
+            elif dependency not in after:
+                label = f"`{dependency}` (removed)"
+            elif granted or revoked:
+                label = f"`{dependency}`"
+            else:
+                continue
+            rows.append(f"| `{name}` | {label} | {format_names(granted)} | {format_names(revoked)} |")
+    if not rows:
+        return []
+    return [
+        "## Package dependencies",
+        "",
+        "| Package | Dependency | Granted | Revoked |",
+        "|---|---|---|---|",
+        *rows,
+    ]
 
 
 def summarize(base: str, head: str) -> str:
     merge_base = run(["git", "merge-base", base, head]).strip()
     line_counts = list_line_counts(merge_base, head)
-    base_libraries = read_libraries(merge_base)
-    head_libraries = read_libraries(head)
-    former_names = pair_renamed_libraries(base_libraries, head_libraries, list_renamed_files(merge_base, head))
-    lines = summarize_size(line_counts)
-    library_lines = summarize_libraries(line_counts, base_libraries, head_libraries, former_names)
-    if library_lines:
-        lines += [""] + library_lines
-    return "\n".join(lines)
+    renamed_files = list_renamed_files(merge_base, head)
+    libraries = compare(read_libraries, merge_base, head, renamed_files)
+    packages = compare(read_packages, merge_base, head, renamed_files)
+    sections = [
+        summarize_size(line_counts),
+        summarize_owners("Libraries", "Library", line_counts, libraries),
+        summarize_library_dependencies(libraries),
+        summarize_owners("Packages", "Package", line_counts, packages),
+        summarize_package_dependencies(packages),
+    ]
+    return "\n\n".join("\n".join(section) for section in sections if section)
 
 
 def splice(body: str, section: str) -> str:
@@ -302,8 +404,8 @@ def write_into_description(pull_request: str, summary: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Summarize the lines and the stage0 libraries that a change adds and removes, "
-        "from the merge base of BASE and HEAD to HEAD."
+        description="Summarize the lines that a change adds and removes, the stage0 libraries that it changes, "
+        "and the Truss packages that it changes, from the merge base of BASE and HEAD to HEAD."
     )
     parser.add_argument("base")
     parser.add_argument("head")
