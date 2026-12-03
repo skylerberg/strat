@@ -89,10 +89,12 @@ let map_children transform term =
   | Not negated -> Not (transform negated)
   | Connective (connective, left, right) -> Connective (connective, transform left, transform right)
 
-let rec shift_parameters offset term =
+let rec map_parameters transform term =
   match term with
-  | Parameter index -> Parameter (index + offset)
-  | _ -> map_children (shift_parameters offset) term
+  | Parameter index -> transform index
+  | _ -> map_children (map_parameters transform) term
+
+let shift_parameters offset term = map_parameters (fun index -> Parameter (index + offset)) term
 
 let list_children term =
   let children = ref [] in

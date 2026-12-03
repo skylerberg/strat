@@ -782,7 +782,14 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
               (fun (invariant : Mir.requirement) ->
                 let after, holds = Validity.read_specification at_value invariant.clause in
                 Facts.assume after holds)
-              invariants);
+              invariants;
+            Option.iter
+              (fun ({ form = code; _ } : Mir.t Mir.sourced) ->
+                ignore
+                  (Reader.read_body
+                     (Ghost_state.enter ~obliges_witnesses:true at_value code)
+                     ~lambdas:code.lambdas code.body))
+              (Mir.read_code lookups.mir path));
         failed_evaluations
     | None -> []
   in

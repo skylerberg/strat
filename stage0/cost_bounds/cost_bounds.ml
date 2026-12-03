@@ -6,3 +6,4 @@ type lookups = Context.lookups = {
 }
 
 let instrument = Instrument.instrument
+let instrument_type = Type_goals.instrument_type

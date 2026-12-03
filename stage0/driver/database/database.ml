@@ -1239,8 +1239,7 @@ module For_testing = struct
       read_body_part =
         (fun requested ->
           match mir.read_body_part requested with
-          | Body code when requested = key ->
-              Body (Mir_builder.For_testing.make_code (rewrite code.tree))
+          | Body code when requested = key -> Body (Mir_builder.make_code (rewrite code.tree))
           | part -> part);
     }
 

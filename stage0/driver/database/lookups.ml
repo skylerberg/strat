@@ -321,7 +321,11 @@ let instrument_costs (database : Tracker.t) recorder (key : Names.key) (lookups 
       | Body code ->
           Mir.Body
             { code with tree = Cost_bounds.instrument cost_lookups ~definition:key.path code.tree }
-      | part -> part)
+      | No_code -> (
+          match Cost_bounds.instrument_type cost_lookups ~path:key.path with
+          | Some tree -> Mir.Body (Mir_builder.make_code tree)
+          | None -> No_code)
+      | Initializer _ as part -> part)
   in
   {
     lookups with

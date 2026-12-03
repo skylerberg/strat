@@ -37,6 +37,7 @@ val choose : condition:t -> t -> t -> t
 val counter : int -> t
 val node_of_origin : Source.origin -> Mir.node
 val shift_parameters : int -> t -> t
+val map_parameters : (int -> t) -> t -> t
 val mentions_parameter : (int -> bool) -> t -> bool
 
 val compile :

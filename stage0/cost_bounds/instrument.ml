@@ -742,11 +742,50 @@ let select_atom walker clause atom_of =
            (Term.counter (Context.find_atom walker.context (atom_of metric))))
   | None -> Charged Model.nothing
 
-let select_call walker clause (call : Mir.call) ~destination_index ~before_after =
+let derived_trait (lookups : Context.lookups) path =
+  match path with
+  | Path.Method { owner = impl; _ } -> (
+      match Interface.Definition.find_impl_interface lookups.interface impl with
+      | Some { for_type = Named { path = type_path; _ }; implements; _ } -> (
+          match Interface.Definition.find_interface lookups.interface type_path with
+          | Some (Type_interface { derives; _ })
+            when List.exists (Path.equal implements.trait) derives ->
+              Some implements
+          | Some _ | None -> None)
+      | Some _ | None -> None)
+  | _ -> None
+
+let maximum_derived_depth = 8
+
+let project_argument ~self_type projection field_type (argument : Mir.argument) =
+  if Types.equal (Types.erase_views (Mir.extract_operand_type argument.value)) self_type then
+    match argument.value with
+    | Use { place; origin; _ } | Borrow { place; origin; _ } | Take { place; origin; _ } ->
+        ( {
+            argument with
+            value =
+              Use
+                {
+                  place = { place with projections = place.projections @ [ projection ] };
+                  type_ = field_type;
+                  origin;
+                };
+          },
+          true )
+    | Immediate _ -> (argument, false)
+  else (argument, false)
+
+let rec select_call_at ~depth walker clause (call : Mir.call) ~destination_index ~before_after =
   let arguments_count = List.length call.arguments in
   match Callees.resolve walker.context.lookups call.callee.target with
-  | Named named ->
-      select_for_named walker clause named ~call ~destination_index ~arguments_count ~before_after
+  | Named named -> (
+      match (derived_trait walker.context.lookups named.path, call.callee.target) with
+      | Some trait, Trait_method { name; self_type; _ } ->
+          select_derived ~depth walker clause call ~trait ~name
+            ~self_type:(Types.erase_views self_type)
+      | _ ->
+          select_for_named walker clause named ~call ~destination_index ~arguments_count
+            ~before_after)
   | Bound_method { self_type; method_ } ->
       select_atom walker clause (fun metric -> Bound_method { self_type; method_; metric })
   | Provider_method { capability; name } -> (
@@ -762,15 +801,130 @@ let select_call walker clause (call : Mir.call) ~destination_index ~before_after
       select_intrinsic clause operation
         (List.map (fun (argument : Mir.argument) -> argument.value) call.arguments)
 
+and select_derived ~depth walker clause (call : Mir.call) ~trait ~name ~self_type =
+  let step =
+    match metric_of clause with
+    | Some Time -> Model.of_term Model.exact Term.one
+    | _ -> Model.nothing
+  in
+  let field_charge projection project_term (field : Types.field) =
+    let projected =
+      List.map (project_argument ~self_type projection field.field_type) call.arguments
+    in
+    let field_call =
+      {
+        call with
+        callee =
+          {
+            call.callee with
+            target =
+              Trait_method
+                {
+                  trait;
+                  name;
+                  self_type = field.field_type;
+                  instantiation = { type_arguments = []; capability_arguments = [] };
+                  evidence = Bound;
+                };
+          };
+        arguments = List.map fst projected;
+      }
+    in
+    match
+      select_call_at ~depth:(depth + 1) walker clause field_call ~destination_index:None
+        ~before_after:None
+    with
+    | Fails check -> Fails check
+    | Charged charge ->
+        Charged
+          (Model.map_coefficients
+             (Term.map_parameters (fun index ->
+                  match List.nth_opt projected index with
+                  | Some (_, true) -> project_term (Term.Parameter index) field
+                  | Some (_, false) | None -> Term.Parameter index))
+             charge)
+  in
+  let charge_fields projection project_term fields =
+    List.fold_left
+      (fun total field ->
+        match (total, field_charge (projection field) project_term field) with
+        | Fails check, _ | _, Fails check -> Fails check
+        | Charged sum, Charged charge -> Charged (Model.plus sum charge))
+      (Charged step) fields
+  in
+  let self_index =
+    List.find_index
+      (fun (argument : Mir.argument) ->
+        Types.equal (Types.erase_views (Mir.extract_operand_type argument.value)) self_type)
+      call.arguments
+  in
+  if depth > maximum_derived_depth then Fails Call_has_no_bound
+  else
+    match self_type with
+    | Named { path; arguments } -> (
+        match Interface.Definition.find_interface walker.context.lookups.interface path with
+        | Some (Type_interface type_interface) -> (
+            match (type_interface.shape, self_index) with
+            | Record _, _ -> (
+                match Types.instantiate_fields type_interface arguments with
+                | Some fields ->
+                    charge_fields
+                      (fun (field : Types.field) -> Mir.Field field.field_name)
+                      (fun value (field : Types.field) ->
+                        Term.Field { value; field = field.field_name; type_ = field.field_type })
+                      fields
+                | None -> Fails Call_has_no_bound)
+            | Sum _, Some self_index -> (
+                match Types.instantiate_variants type_interface arguments with
+                | Some variants ->
+                    List.fold_right
+                      (fun (variant : Types.variant) otherwise ->
+                        let charge =
+                          charge_fields
+                            (fun (field : Types.field) ->
+                              Mir.Variant_field
+                                { variant = variant.variant_name; field = field.field_name })
+                            (fun value (field : Types.field) ->
+                              Term.Variant_field
+                                {
+                                  value;
+                                  variant = variant.variant_name;
+                                  field = field.field_name;
+                                  type_ = field.field_type;
+                                })
+                            (Option.value variant.fields ~default:[])
+                        in
+                        match (charge, otherwise) with
+                        | Fails check, _ | _, Fails check -> Fails check
+                        | Charged charge, Charged otherwise ->
+                            Charged
+                              (Model.choose
+                                 ~condition:
+                                   (Term.Is_variant
+                                      {
+                                        value = Term.Parameter self_index;
+                                        variant = variant.variant_name;
+                                      })
+                                 charge otherwise))
+                      variants (Charged step)
+                | None -> Fails Call_has_no_bound)
+            | (Sum _ | Todo_type | Builtin_type _), _ -> Fails Call_has_no_bound)
+        | Some _ | None -> Fails Call_has_no_bound)
+    | _ -> Fails Call_has_no_bound
+
+let select_call walker clause call ~destination_index ~before_after =
+  select_call_at ~depth:0 walker clause call ~destination_index ~before_after
+
 let charge_call walker (call : Mir.call) ~destination =
   match Callees.resolve walker.context.lookups call.callee.target with
-  | Named named -> charge_named_call walker call named ~destination
+  | Named named when Option.is_none (derived_trait walker.context.lookups named.path) ->
+      charge_named_call walker call named ~destination
   | Provider_method { capability; name } when Option.is_some (provided_named walker capability name)
     ->
       charge_named_call walker call
         (Option.get (provided_named walker capability name))
         ~destination
-  | Bound_method _ | Provider_method _ | Function_value _ | Intrinsic _ ->
+  | Named _ | Bound_method _ | Provider_method _ | Function_value _ | Intrinsic _ ->
       let arguments =
         List.map
           (fun (argument : Mir.argument) -> Ghosts.read_operand argument.value)
@@ -799,6 +953,96 @@ let is_indirect_variant (context : Context.t) (ty : Types.ty) variant =
       | _ -> false)
   | _ -> false
 
+let copy_target self_type : Mir.operand Mir.target =
+  Trait_method
+    {
+      trait = { trait = Well_known.make_path Copyable; trait_arguments = []; associated = [] };
+      name = "copy";
+      self_type;
+      instantiation = { type_arguments = []; capability_arguments = [] };
+      evidence = Bound;
+    }
+
+let is_plain walker ty =
+  Interface.Impls.is_plain walker.context.lookups.interface ~list_bounds:walker.context.bounds ty
+
+let charge_literal_copy walker ~origin (literal : Language.Literal.t) =
+  let is_empty = match literal with Text "" | Elements [] -> true | _ -> false in
+  let blocks = if is_empty then Term.zero else Term.one in
+  charge_region walker ~origin ~arguments:[] (fun clause ->
+      match (metric_of clause, clause.shape, literal) with
+      | Some Time, _, _ -> Charged (Model.of_term Model.exact Term.one)
+      | Some Allocations, _, _ | Some Allocated_bytes, Order _, _ ->
+          Charged (Model.of_term Model.exact blocks)
+      | Some Allocated_bytes, (At_most _ | Exactly _), Text text ->
+          Charged (Model.of_term Model.exact (Term.integer (String.length text)))
+      | Some Allocated_bytes, (At_most _ | Exactly _), _ -> Fails Unbounded_intrinsic
+      | None, _, _ -> Charged Model.nothing)
+
+let charge_storage_copy walker ~origin operand element =
+  let length =
+    Term.Intrinsic
+      {
+        operation = Buffer Storage_length;
+        type_arguments = [ Type element ];
+        arguments = [ Term.Parameter 0 ];
+        type_ = Types.make_builtin UInt64;
+      }
+  in
+  let element_copy metric =
+    if is_plain walker element then Some Model.nothing
+    else
+      Times.of_term walker.context metric (copy_target element) ~substitution:Types.no_substitution
+        ~provided:(provided_named walker) ~function_value:(fun _ -> None)
+  in
+  charge_region walker ~origin
+    ~arguments:[ Ghosts.read_operand operand ]
+    (fun clause ->
+      match metric_of clause with
+      | None -> Charged Model.nothing
+      | Some metric -> (
+          match (element_copy metric, metric, clause.shape) with
+          | None, _, _ -> Fails Call_has_no_bound
+          | Some _, Allocated_bytes, (At_most _ | Exactly _) -> Fails Unbounded_intrinsic
+          | Some per_element, _, _ ->
+              let per_element =
+                match metric with
+                | Time -> Model.plus (Model.of_term Model.exact Term.one) per_element
+                | Allocations | Allocated_bytes -> per_element
+              in
+              Charged
+                (Model.plus (Model.of_term Model.exact Term.one) (Model.scale length per_element))))
+
+let charge_copy walker ~origin (operand : Mir.operand) =
+  let copied_type = Types.erase_views (Mir.extract_operand_type operand) in
+  match operand with
+  | Use { place = { root = Literal { value; _ }; projections = [] }; _ }
+  | Borrow { place = { root = Literal { value; _ }; projections = [] }; _ } ->
+      charge_literal_copy walker ~origin value
+  | _ when is_plain walker copied_type -> []
+  | _ -> (
+      match copied_type with
+      | Named { path; arguments = [ Type element ] }
+        when Well_known.find_builtin_type path = Some Storage ->
+          charge_storage_copy walker ~origin operand element
+      | _ ->
+          let call : Mir.call =
+            {
+              callee = { target = copy_target copied_type; uses = Types.no_capabilities };
+              arguments =
+                [ { mode = Read; value = operand; function_ = None; is_lent_capture = false } ];
+              node = Term.node_of_origin origin;
+              origin;
+            }
+          in
+          charge_region walker ~origin
+            ~arguments:[ Ghosts.read_operand operand ]
+            (fun clause ->
+              match clause.resource with
+              | Metric _ ->
+                  select_call walker clause call ~destination_index:None ~before_after:None
+              | Calls _ -> Charged Model.nothing))
+
 let charge_rvalue walker ~origin (rvalue : Mir.rvalue) =
   match rvalue with
   | Construct { variant; type_; _ } when is_indirect_variant walker.context type_ variant ->
@@ -809,7 +1053,8 @@ let charge_rvalue walker ~origin (rvalue : Mir.rvalue) =
   | Operation { operation; operands; _ } ->
       charge_region walker ~origin ~arguments:(List.map Ghosts.read_operand operands) (fun clause ->
           select_intrinsic clause (Scalar operation) operands)
-  | Copy _ | Construct _ | Operand _ | Compare _ | Not _ | Array _ | Is_variant _ | Convert _
+  | Copy operand -> charge_copy walker ~origin operand
+  | Construct _ | Operand _ | Compare _ | Not _ | Array _ | Is_variant _ | Convert _
   | Function_value _ | Lambda _ | Value_parameter _ | Specification _ ->
       []
 

@@ -6,3 +6,4 @@ type lookups = Context.lookups = {
 }
 
 val instrument : lookups -> definition:Path.t -> Mir.t -> Mir.t
+val instrument_type : lookups -> path:Path.t -> Mir.t option
