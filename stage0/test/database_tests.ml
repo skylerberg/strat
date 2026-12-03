@@ -1605,6 +1605,51 @@ let () =
       let evaluated = Lowered.Item.make_constant (make_main_path "four") in
       if not (List.mem (Database.For_testing.identify_item evaluated) observed.collected) then
         Harness.fail "%s is not collected" (Lowered.Item.to_string evaluated));
+  let point = Lowered.Item.make_constant (make_main_path "point") in
+  let make_point_program ~fields ~arguments =
+    [
+      ( "app.main",
+        Printf.sprintf
+          "use standard.core\n\n\
+           type Pair(first: UInt64%s)\n\n\
+           let point: Pair = Pair(first: core.seed().point%s)\n"
+          fields arguments );
+    ]
+  in
+  let lower_after_edit after =
+    let before = make_point_program ~fields:"" ~arguments:"" in
+    let database = Support.make_database (Support.setup before) in
+    let read_lookups () =
+      match Database.find_lowered_lookups database [ app ] with
+      | Ok lookups -> lookups
+      | Error message -> Harness.fail "%s" message
+    in
+    let lookups = read_lookups () in
+    lookups.record_evaluation point Computed_at_start;
+    ignore (lookups.list_linked Development [ point ]);
+    Database.update database (list_changes ~before ~after);
+    read_lookups ()
+  in
+  Harness.test
+    "an edit to the text of a constant computed when the program starts lowers its initializer \
+     again before a build reads it" (fun () ->
+      let lookups = lower_after_edit (make_point_program ~fields:"" ~arguments:" ") in
+      match lookups.find_lowered (Initializer point) with
+      | Some (Ok (Compiled _)) -> ()
+      | Some (Ok (Folded _ | Evaluate _) | Error _) | None ->
+          Harness.fail "the initializer of %s is not lowered to code" (Lowered.Item.to_string point));
+  Harness.test
+    "listing the linked items after a field is added to the type of a constant computed when the \
+     program starts reaches no item through the constant's outdated evaluation" (fun () ->
+      let lookups =
+        lower_after_edit
+          (make_point_program ~fields:", second: UInt64" ~arguments:", second: core.seed().scale")
+      in
+      match lookups.list_linked Development [ point ] with
+      | [ Evaluated { item; _ } ] when Lowered.Item.equal item point -> ()
+      | linked ->
+          Harness.fail "listed %d items, not %s alone as an item to evaluate" (List.length linked)
+            (Lowered.Item.to_string point));
   Harness.test "removing a test collects the items that only it reached" (fun () ->
       let make_program tests =
         [
