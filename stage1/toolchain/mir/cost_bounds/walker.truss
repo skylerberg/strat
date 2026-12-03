@@ -1,0 +1,777 @@
+use mir.catalog_ghost
+use mir.mir
+use support.language
+use support.path
+use type_checker.core
+use type_checker.names
+use type_checker.types
+
+type Budget =
+  | WrittenBudget(formula: mir.Formula)
+  | Iterations(ghost: UInt64)
+  | Fixed(term: Term)
+
+type Shape =
+  | Order(budget: Budget)
+  | AtMost(budget: Budget)
+  | Exactly(budget: Budget)
+
+type GoalKind =
+  | WrittenClause
+  | DefaultLoopClause
+  | DefaultLambdaClause
+  derives Equal
+
+type RegionClause(
+  id: UInt64,
+  resource: core.Resource,
+  shape: Shape,
+  is_amortized: Bool,
+  holds_when: List[types.BoundCondition],
+  owner: Owner,
+  origin: core.Origin,
+  written_in: names.DefinitionId,
+  substitution: types.Substitution,
+  goal_kind: GoalKind,
+)
+
+type Part(value: Option[mir.Operand], provider: Option[names.DefinitionId], part_type: types.Type)
+
+type GhostEntry(monomial: Monomial, ghost: UInt64)
+
+type LoopFrame(
+  parts: List[Part],
+  entry_potential: List[GhostEntry],
+  measured: List[GhostEntry],
+  iterations: UInt64,
+  broke: UInt64,
+  count: Option[UInt64],
+  is_in_cycle: Bool,
+)
+
+type RegionKind =
+  | DefinitionRegion
+  | LambdaRegion
+  | LoopRegion(frame: LoopFrame)
+
+type Region(clauses: List[RegionClause], kind: RegionKind)
+
+type Boundary(entry: List[GhostEntry], exit: List[GhostEntry], mutated: List[UInt64])
+
+type ProvidedValue(provided: core.Provided, value: mir.Operand)
+
+type Walker(
+  body_index: Option[UInt64],
+  regions: List[Region],
+  provided: List[ProvidedValue],
+  entry_values: List[Term],
+  boundary: Option[Boundary],
+  capabilities: List[names.DefinitionId],
+)
+
+type Selection =
+  | Charged(charge: Charge)
+  | Fails(check: catalog_ghost.GeneratedCheck)
+
+type MeasuredParts(charge: Charge, arguments: List[mir.Operand])
+
+type Snapshot(ghosts: List[GhostEntry], statements: List[mir.Statement])
+
+type BoundaryParts(before: List[Part], after: List[Part])
+
+fn read_lambda(tree: mir.Tree, lambda: UInt64) -> view mir.Body
+  uses Panic
+{
+  match tree.lambdas.get(lambda) {
+    Some(body) => body
+    None => Panic.crash("Cost bounds: lambda ${lambda} is not one of its tree's ${tree.lambdas.length()} lambdas")
+  }
+}
+
+fn current_body(tree: mir.Tree, walker: Walker) -> view mir.Body
+  uses Panic
+{
+  match walker.body_index {
+    Some(index) => read_lambda(tree, index)
+    None => tree.body
+  }
+}
+
+fn innermost_region(walker: Walker) -> view Region
+  uses Panic
+{
+  walker.regions[walker.regions.length() - 1]
+}
+
+fn use_local(body: mir.Body, local: UInt64, origin: core.Origin) -> mir.Operand
+  uses Panic
+{
+  mir.Operand.Use(place: make_local_place(local), operand_type: read_local(body.locals, local).local_type.copy(), origin: origin.copy())
+}
+
+fn fail_clause(origin: core.Origin, clause: RegionClause, check: catalog_ghost.GeneratedCheck) -> mir.Statement
+  uses Panic
+{
+  assert_goal(origin, check, clause.holds_when, [], Term.Boolean(value: false))
+}
+
+fn metric_of(clause: RegionClause) -> Option[language.Metric] {
+  match clause.resource {
+    Metric(metric) => Some(metric)
+    Calls(_) => None
+  }
+}
+
+fn is_exact_shape(shape: Shape) -> Bool {
+  match shape {
+    Order(_) => false
+    AtMost(_) | Exactly(_) => true
+  }
+}
+
+fn reaches_definition(
+  lookups: Lookups,
+  context: Context,
+  package: path.Package,
+  visited: List[names.DefinitionId],
+  from: names.DefinitionId,
+) -> Bool
+  uses Panic
+{
+  if from == context.definition {
+    return true
+  }
+  if visited.contains(from) || lookups.call_context.program.locate_package(from) != package {
+    return false
+  }
+  var nested = visited.copy()
+  mut nested.push(from)
+  match lookups.callees.get(from) {
+    Some(callees) => callees.any(fn(callee) { reaches_definition(lookups, context, package, nested, callee) })
+    None => false
+  }
+}
+
+fn names_a_constant_chosen_later(lookups: Lookups, context: Context, charge: Charge) -> Bool
+  uses Panic
+{
+  let package = lookups.call_context.program.locate_package(context.definition)
+  for entry in charge.entries {
+    for owner in entry.monomial.list_owners() {
+      if owner is ClauseOf(definition, ..)
+        && (context.is_in_cycle(definition) || reaches_definition(lookups, context, package, [], definition))
+      {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn apply_selection(
+  lookups: Lookups,
+  context: mut Context,
+  clause: RegionClause,
+  origin: core.Origin,
+  arguments: List[mir.Operand],
+  selection: Selection,
+) -> List[mir.Statement]
+  uses Panic
+{
+  match selection {
+    Fails(check) => [fail_clause(origin, clause, check)]
+    Charged(charge) =>
+      if names_a_constant_chosen_later(lookups, context, charge) {
+        [fail_clause(origin, clause, catalog_ghost.GeneratedCheck.CycleOfConstants)]
+      } else {
+        var statements: List[mir.Statement] = []
+        for entry in charge.entries {
+          let account = mut context.account(clause.id, entry.monomial, clause.origin)
+          mut statements.push(add_to_ghost(origin, account, arguments, entry.coefficient))
+        }
+        statements
+      }
+  }
+}
+
+fn charge_region(
+  lookups: Lookups,
+  context: mut Context,
+  walker: Walker,
+  origin: core.Origin,
+  arguments: List[mir.Operand],
+  select: (fn(mut Context, RegionClause) -> Selection uses generic Granted),
+) -> List[mir.Statement]
+  uses Panic, generic Granted
+{
+  var statements: List[mir.Statement] = []
+  for clause in innermost_region(walker).clauses {
+    let selection = select(mut context, clause)
+    mut statements.append(apply_selection(lookups, mut context, clause, origin, arguments, selection))
+  }
+  statements
+}
+
+fn charge_steps(lookups: Lookups, context: mut Context, walker: Walker, origin: core.Origin) -> List[mir.Statement]
+  uses Panic
+{
+  charge_region(lookups, mut context, walker, origin, [], fn(_, clause) {
+    if metric_of(clause) == Some(language.Metric.Time) {
+      Selection.Charged(charge: Charge.exact(Term.one()))
+    } else {
+      Selection.Charged(charge: Charge.nothing())
+    }
+  })
+}
+
+fn find_provided(walker: Walker, capability_definition: names.DefinitionId) -> Option[ProvidedValue] {
+  for known in walker.provided {
+    if known.provided.capability_definition == capability_definition {
+      return Some(known.copy())
+    }
+  }
+  None
+}
+
+fn list_provided(walker: Walker) -> List[core.Provided] {
+  var provided: List[core.Provided] = []
+  for known in walker.provided {
+    mut provided.push(known.provided.copy())
+  }
+  provided
+}
+
+fn provider_ghost(context: mut Context, capability_definition: names.DefinitionId) -> UInt64
+  uses Panic
+{
+  mut context.find_atom(Atom.ProviderPotential(capability_definition: capability_definition))
+}
+
+fn rechoose_provider(context: mut Context, origin: core.Origin, capability_definition: names.DefinitionId) -> mir.Statement
+  uses Panic
+{
+  let ghost = provider_ghost(mut context, capability_definition)
+  choose_ghost(
+    origin,
+    ghost,
+    arguments: [],
+    condition: Term.Compare(comparison: language.Comparison.GreaterEqual, left: Term.counter(ghost), right: Term.zero()),
+    witness: Term.zero(),
+    check: catalog_ghost.GeneratedCheck.Assertion,
+  )
+}
+
+fn list_capabilities(capabilities: types.CapabilitySet) -> List[names.DefinitionId] {
+  var definitions: List[names.DefinitionId] = []
+  for capability_use in types.list_uses(capabilities) {
+    if capability_use.base is Capability(definition) && !definitions.contains(definition) {
+      mut definitions.push(definition)
+    }
+  }
+  definitions
+}
+
+fn measure_parts(lookups: Lookups, context: mut Context, parts: List[Part]) -> MeasuredParts
+  uses Panic, RunForever
+{
+  var charge = Charge.nothing()
+  var arguments: List[mir.Operand] = []
+  for part in parts {
+    match part.value {
+      Some(operand) => {
+        let index = arguments.length()
+        mut arguments.push(operand.copy())
+        charge = charge.plus(potential_of(lookups, mut context, part.part_type, Term.Parameter(index: index)))
+      }
+      None => if part.provider is Some(capability_definition) {
+        charge = charge.plus(Charge.exact(Term.counter(provider_ghost(mut context, capability_definition))))
+      }
+    }
+  }
+  MeasuredParts(charge: own charge, arguments: own arguments)
+}
+
+fn ghost_charge(entries: List[GhostEntry]) -> Charge
+  uses Panic
+{
+  var total = Charge.nothing()
+  for entry in entries {
+    total = total.plus(Charge.of_term(entry.monomial, Term.counter(entry.ghost)))
+  }
+  total
+}
+
+fn snapshot(lookups: Lookups, context: mut Context, origin: core.Origin, parts: List[Part]) -> Snapshot
+  uses Panic, RunForever
+{
+  let measured = measure_parts(lookups, mut context, parts)
+  var ghosts: List[GhostEntry] = []
+  var statements: List[mir.Statement] = []
+  for entry in measured.charge.entries {
+    let ghost = mut context.ghosts.declare_counter(origin)
+    mut ghosts.push(GhostEntry(monomial: entry.monomial.copy(), ghost: ghost))
+    mut statements.push(assign_ghost(origin, ghost, measured.arguments, entry.coefficient))
+  }
+  Snapshot(ghosts: own ghosts, statements: own statements)
+}
+
+fn evaluate_written(
+  context: mut Context,
+  written_in: names.DefinitionId,
+  substitution: types.Substitution,
+  formula: mir.Formula,
+  base: List[Term],
+  resolve_extra: (fn(mut Context, Extra) -> Option[Charge] uses generic Granted),
+) -> Option[Charge]
+  uses Panic, generic Granted
+{
+  let defined = mut context.define_clause_function(written_in, substitution, formula)
+  var extras: List[Charge] = []
+  for extra in defined.extras {
+    match resolve_extra(mut context, extra) {
+      Some(charge) => mut extras.push(own charge)
+      None => return None
+    }
+  }
+  Some(evaluate_clause_function(defined.function, base, extras))
+}
+
+fn find_definition_parameter(tree: mir.Tree, walker: Walker, local: UInt64) -> Option[UInt64]
+  uses Panic
+{
+  let body = current_body(tree, walker)
+  if walker.body_index is None {
+    for index in 0..body.parameters.length() {
+      if body.parameters[index] == local {
+        return Some(index)
+      }
+    }
+  }
+  let Source(local: source, ..) = read_local(body.locals, local).kind else {
+    return None
+  }
+  for index in 0..tree.body.parameters.length() {
+    if read_local(tree.body.locals, tree.body.parameters[index]).kind is Source(local: parameter_source, ..) && parameter_source == source {
+      return Some(index)
+    }
+  }
+  None
+}
+
+fn function_value_charge(context: mut Context, tree: mir.Tree, walker: Walker, metric: language.Metric, operand: mir.Operand) -> Option[Charge]
+  uses Panic
+{
+  let local = match operand {
+    Use(place, ..) | Borrow(place, ..) if place.projections.is_empty() && place.root is Local(local) => local
+    _ => return None
+  }
+  match find_definition_parameter(tree, walker, local) {
+    Some(parameter) =>
+      Some(Charge.exact(Term.counter(mut context.find_atom(Atom.FunctionValue(parameter: parameter, metric: metric)))))
+    None => None
+  }
+}
+
+fn stated_limit(function_type: types.FunctionType, metric: language.Metric) -> Option[Term] {
+  for stated in function_type.costs {
+    if stated.resource == types.Resource.Metric(metric: metric) && !stated.is_amortized && !stated.is_expected {
+      match stated.bound {
+        NoMoreThan(limit) | ExactlyCost(limit) => return Some(Term.Integer(value: limit.copy()))
+        OrderOf => {}
+      }
+    }
+  }
+  None
+}
+
+fn passed_function_charge(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  metric: language.Metric,
+  argument: mir.Argument,
+) -> Option[Charge]
+  uses Panic, RunForever
+{
+  match argument.function_argument {
+    Some(LambdaExpression(body, lambda_type, ..)) => {
+      if lambda_type is Function(function_type) && stated_limit(function_type, metric) is Some(limit) {
+        return Some(Charge.exact(limit))
+      }
+      Some(Charge.domination_constant(Owner.LambdaOf(definition: context.definition, body: body)))
+    }
+    Some(FunctionReference(function, ..)) =>
+      named_time(lookups, mut context, resolve_named(lookups, function, no_instantiation(), types.no_substitution()), metric)
+    None => function_value_charge(mut context, tree, walker, metric, argument.value)
+  }
+}
+
+fn resolve_callee_extra(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  call: mir.Call,
+  formula: mir.Formula,
+  substitution: types.Substitution,
+  destination_index: Option[UInt64],
+  extra: Extra,
+) -> Option[Charge]
+  uses Panic, RunForever
+{
+  match extra {
+    ResultValue => match destination_index {
+      Some(index) => Some(Charge.exact(Term.Parameter(index: index)))
+      None => None
+    }
+    VisitedValue => None
+    CalleeCostTerm(metric, callee) => term_time(mut context, lookups, metric, callee, substitution, list_provided(walker))
+    CallbackCostTerm(metric, function_value) => {
+      let local = match function_value {
+        Use(place, ..) if place.projections.is_empty() && place.root is Local(local) => local
+        _ => return None
+      }
+      for position in 0..formula.parameters.length() {
+        if formula.parameters[position] == local {
+          return match call.arguments.get(position) {
+            Some(argument) => passed_function_charge(lookups, mut context, tree, walker, metric, argument)
+            None => None
+          }
+        }
+      }
+      None
+    }
+  }
+}
+
+fn refund_potential(clause: RegionClause, is_amortized: Bool, before_after: Option[Charge], charge: Charge) -> Charge
+  uses Panic
+{
+  match before_after {
+    Some(change) if clause.resource == core.Resource.Metric(metric: language.Metric.Time) => {
+      let counted = if is_amortized {
+        change.copy()
+      } else {
+        change.map_coefficients(fn(coefficient) { Term.at_least_zero(coefficient) })
+      }
+      charge.plus(counted.negate())
+    }
+    _ => charge.copy()
+  }
+}
+
+fn bound_formula(bound: mir.Bound) -> view mir.Formula {
+  match bound {
+    OrderOf(formula) | AtMost(formula) | Exactly(formula) => formula
+  }
+}
+
+fn list_argument_terms(count: UInt64) -> List[Term] {
+  var terms: List[Term] = []
+  for index in 0..count {
+    mut terms.push(Term.Parameter(index: index))
+  }
+  terms
+}
+
+fn evaluate_callee_bound(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  candidate: CalleeClause,
+  formula: mir.Formula,
+  call: mir.Call,
+  destination_index: Option[UInt64],
+) -> Option[Charge]
+  uses Panic, RunForever
+{
+  evaluate_written(
+    mut context,
+    candidate.written_in,
+    candidate.substitution,
+    formula,
+    list_argument_terms(call.arguments.length()),
+    fn(resolving: mut Context, extra: Extra) {
+      resolve_callee_extra(lookups, mut resolving, tree, walker, call, formula, candidate.substitution, destination_index, extra)
+    },
+  )
+}
+
+fn order_charge(owner: Owner, growth: Charge) -> Charge
+  uses Panic
+{
+  growth.map_coefficients(fn(coefficient) { Term.at_least_zero(coefficient) })
+    .multiply_by_monomial(Monomial.of_constant(Constant.Factor(owner: owner.copy())))
+    .plus(Charge.of_term(Monomial.of_constant(Constant.Offset(owner: owner.copy())), Term.one()))
+}
+
+fn charge_of_bound(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  clause: RegionClause,
+  candidate: CalleeClause,
+  call: mir.Call,
+  destination_index: Option[UInt64],
+  before_after: Option[Charge],
+) -> Selection
+  uses Panic, RunForever
+{
+  let formula = bound_formula(candidate.clause.bound)
+  match candidate.clause.bound {
+    OrderOf(_) => match clause.shape {
+      Order(_) => match evaluate_callee_bound(lookups, mut context, tree, walker, candidate, formula, call, destination_index) {
+        Some(growth) =>
+          Selection.Charged(
+            charge: refund_potential(clause, candidate.clause.is_amortized, before_after, order_charge(candidate.owner, growth)),
+          )
+        None => Selection.Fails(check: catalog_ghost.GeneratedCheck.CalleeCostUndefined)
+      }
+      AtMost(_) | Exactly(_) => Selection.Fails(check: catalog_ghost.GeneratedCheck.NoConstantCharges)
+    }
+    AtMost(_) if clause.shape is Exactly(_) => Selection.Fails(check: catalog_ghost.GeneratedCheck.ExactChargesEqual)
+    AtMost(_) | Exactly(_) => match evaluate_callee_bound(lookups, mut context, tree, walker, candidate, formula, call, destination_index) {
+      Some(limit) => Selection.Charged(charge: own limit)
+      None => Selection.Fails(check: catalog_ghost.GeneratedCheck.CalleeCostUndefined)
+    }
+  }
+}
+
+fn matches_resource(clause: RegionClause, candidate: CalleeClause) -> Bool {
+  match clause.resource {
+    Metric(metric) => candidate.clause.resource == core.Resource.Metric(metric: metric)
+    Calls(_) => false
+  }
+}
+
+fn list_candidates(lookups: Lookups, context: Context, clause: RegionClause, named: NamedCallee) -> List[CalleeClause]
+  uses Panic, RunForever
+{
+  var applying: List[CalleeClause] = []
+  for candidate in named.clauses {
+    if matches_resource(clause, candidate) && context.decide(lookups, clause.holds_when, candidate.clause.holds_when) {
+      mut applying.push(candidate.copy())
+    }
+  }
+  var preferred: List[CalleeClause] = []
+  var fallback: List[CalleeClause] = []
+  for candidate in applying {
+    let is_preferred = if is_exact_shape(clause.shape) {
+      match candidate.clause.bound {
+        Exactly(_) => true
+        AtMost(_) => clause.shape is AtMost(_)
+        OrderOf(_) => false
+      }
+    } else {
+      candidate.clause.is_amortized == clause.is_amortized
+    }
+    let is_fallback = if is_exact_shape(clause.shape) {
+      candidate.clause.bound is AtMost(_)
+    } else {
+      true
+    }
+    if is_preferred {
+      mut preferred.push(candidate.copy())
+    } else if is_fallback {
+      mut fallback.push(candidate.copy())
+    }
+  }
+  if preferred.is_empty() { own fallback } else { own preferred }
+}
+
+type ValuedSelection(selection: Selection, value: Term)
+
+fn select_least(
+  context: mut Context,
+  candidates: List[CalleeClause],
+  charge: (fn(mut Context, CalleeClause) -> Selection uses generic Granted),
+  growth: (fn(mut Context, CalleeClause) -> Option[Term] uses generic Granted),
+) -> Selection
+  uses Panic, generic Granted
+{
+  if candidates.is_empty() {
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+  }
+  if candidates.length() == 1 {
+    return charge(mut context, candidates[0])
+  }
+  var valued: List[ValuedSelection] = []
+  for candidate in candidates {
+    let Some(value) = growth(mut context, candidate) else {
+      return charge(mut context, candidates[0])
+    }
+    let selection = charge(mut context, candidate)
+    if selection is Fails(_) {
+      return charge(mut context, candidates[0])
+    }
+    mut valued.push(ValuedSelection(selection: own selection, value: own value))
+  }
+  var chosen = valued[0].copy()
+  for index in 1..valued.length() {
+    let other = valued[index]
+    if chosen.selection is Charged(charge: chosen_charge) && other.selection is Charged(charge: other_charge) {
+      let condition = Term.Compare(comparison: language.Comparison.LessEqual, left: chosen.value.copy(), right: other.value.copy())
+      chosen = ValuedSelection(
+        selection: Selection.Charged(charge: Charge.choose(condition, chosen_charge, other_charge)),
+        value: Term.choose(condition, chosen.value, other.value),
+      )
+    }
+  }
+  own chosen.selection
+}
+
+fn callee_mentions_time_of(clause: RegionClause, named: NamedCallee) -> Bool
+  uses Panic
+{
+  let formula = match clause.shape {
+    Order(WrittenBudget(formula)) | AtMost(WrittenBudget(formula)) | Exactly(WrittenBudget(formula)) => formula.copy()
+    _ => return false
+  }
+  for extra in parameterize(formula).extras {
+    if extra is CalleeCostTerm(callee: Function(callee: definition, ..), ..) && definition == named.definition {
+      return true
+    }
+  }
+  false
+}
+
+fn shape_of_cycle_member(growth: Term) -> Term {
+  Term.add(Term.multiply(Term.integer(131072), Term.at_least_zero(growth)), Term.integer(65536))
+}
+
+fn select_for_named(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  clause: RegionClause,
+  named: NamedCallee,
+  call: mir.Call,
+  destination_index: Option[UInt64],
+  before_after: Option[Charge],
+) -> Selection
+  uses Panic, RunForever
+{
+  if context.is_in_cycle(named.definition) {
+    if innermost_region(walker).kind is LambdaRegion {
+      return Selection.Fails(check: catalog_ghost.GeneratedCheck.CycleOfConstants)
+    }
+    for candidate in named.clauses {
+      if matches_resource(clause, candidate) && candidate.clause.is_amortized == clause.is_amortized && candidate.clause.bound is OrderOf(_) {
+        let formula = bound_formula(candidate.clause.bound)
+        return match evaluate_callee_bound(lookups, mut context, tree, walker, candidate, formula, call, destination_index) {
+          Some(growth) if growth.exact_value() is Some(value) =>
+            Selection.Charged(
+              charge: refund_potential(
+                clause,
+                candidate.clause.is_amortized,
+                before_after,
+                Charge.of_term(Monomial.of_constant(Constant.CycleFactor), shape_of_cycle_member(value)),
+              ),
+            )
+          _ => Selection.Fails(check: catalog_ghost.GeneratedCheck.CalleeCostUndefined)
+        }
+      }
+    }
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+  }
+  if callee_mentions_time_of(clause, named) {
+    let Some(metric) = metric_of(clause) else {
+      return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+    }
+    for candidate in named.clauses {
+      if candidate.clause.resource == core.Resource.Metric(metric: metric) && candidate.clause.holds_when.is_empty() {
+        let atom = Atom.OwnBound(clause: clause.owner.copy(), callee: named.definition)
+        return Selection.Charged(
+          charge: refund_potential(
+            clause,
+            candidate.clause.is_amortized,
+            before_after,
+            Charge.exact(Term.counter(mut context.find_atom(atom))),
+          ),
+        )
+      }
+    }
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
+  }
+  select_least(
+    mut context,
+    list_candidates(lookups, context, clause, named),
+    fn(charging: mut Context, candidate: CalleeClause) {
+      charge_of_bound(lookups, mut charging, tree, walker, clause, candidate, call, destination_index, before_after)
+    },
+    fn(valuing: mut Context, candidate: CalleeClause) {
+      match evaluate_callee_bound(lookups, mut valuing, tree, walker, candidate, bound_formula(candidate.clause.bound), call, destination_index) {
+        Some(growth) => growth.exact_value()
+        None => None
+      }
+    },
+  )
+}
+
+fn reads_result(named: NamedCallee) -> Bool
+  uses Panic
+{
+  for candidate in named.clauses {
+    for extra in parameterize(bound_formula(candidate.clause.bound)).extras {
+      if extra is ResultValue {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn find_place_type(tree: mir.Tree, walker: Walker, place: mir.Place) -> types.Type
+  uses Panic
+{
+  match place.root {
+    Local(local) => read_local(current_body(tree, walker).locals, local).local_type.copy()
+    Constant(..) | Literal(..) => types.Type.Integer
+  }
+}
+
+fn boundary_parts(tree: mir.Tree, walker: Walker, call: mir.Call, destination: Option[mir.Place]) -> BoundaryParts
+  uses Panic
+{
+  var before: List[Part] = []
+  var after: List[Part] = []
+  for argument in call.arguments {
+    let part = Part(
+      value: Some(read_operand(argument.value)),
+      provider: None,
+      part_type: mir.extract_operand_type(argument.value),
+    )
+    match argument.mode {
+      Mut => {
+        mut before.push(part.copy())
+        mut after.push(own part)
+      }
+      Own => mut before.push(own part)
+      Read => {}
+    }
+  }
+  for capability_definition in list_capabilities(call.callee.used_capabilities) {
+    let part = match find_provided(walker, capability_definition) {
+      Some(known) =>
+        Part(value: Some(read_operand(known.value)), provider: None, part_type: mir.extract_operand_type(known.value))
+      None => Part(value: None, provider: Some(capability_definition), part_type: types.Type.Integer)
+    }
+    mut before.push(part.copy())
+    mut after.push(own part)
+  }
+  if destination is Some(place) {
+    let place_type = find_place_type(tree, walker, place)
+    mut after.push(
+      Part(
+        value: Some(mir.Operand.Use(place: place.copy(), operand_type: place_type.copy(), origin: call.origin.copy())),
+        provider: None,
+        part_type: own place_type,
+      ),
+    )
+  }
+  BoundaryParts(before: own before, after: own after)
+}
