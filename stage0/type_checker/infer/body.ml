@@ -186,7 +186,14 @@ let check_function_contract state (written : Syntax.signature) (signature : Type
     { constant_expression with specification = signature.specification_only }
     written.parameters signature;
   check_callback_contracts state env written.parameters signature;
-  check_clauses state env ~uses:signature.uses written.clauses
+  check_clauses state env ~uses:signature.uses written.clauses;
+  Clauses.check_function_costs state written.clauses
+    ~mut_parameters:
+      (List.filter_map
+         (fun (parameter : Types.parameter_info) ->
+           if parameter.mode = Mut then Some parameter.name else None)
+         signature.parameters)
+    ~is_self_mut:(classify_self_mode signature = Mut)
 
 let make_bit_vector_check state : Core_walk.visit =
   let check_names (value : Core.expression) =

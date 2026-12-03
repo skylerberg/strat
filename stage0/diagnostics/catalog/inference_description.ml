@@ -533,6 +533,27 @@ let describe : Inference.t -> Nodes.description = function
         @ say
             "` is an upper bound on one call, and a call may spend less, so an exact amount that \
              names it would be false for that call. State this bound with `<=` or `O(...)`.")
+  | Amortized_other_resource { at = origin } ->
+      make Amortized_other_resource (Build.at origin)
+        (say
+           "`amortized` applies only to `time`: a potential counts in time, so another resource \
+            has no potential to amortize against.")
+  | Nonlinear_callee_cost { at = origin; operand } ->
+      make Nonlinear_callee_cost (Build.at origin)
+        (say "`" @ quote_cost_operand operand
+        @ say
+            "` may appear in a bound only as a factor of a summand, and once in each, so the bound \
+             is linear in each callee's constants.")
+  | Result_with_mut_parameter { at = origin } ->
+      make Result_with_mut_parameter (Build.at origin)
+        (say
+           "A bound that reads `result` is charged after the call returns, when a `mut` parameter \
+            has changed, so it cannot also read a `mut` parameter.")
+  | Expected_without_plain_bound { at = origin } ->
+      make Expected_without_plain_bound (Build.at origin)
+        (say
+           "An expected bound averages a plain `O(...)` bound on the same resource with the same \
+            `amortized`, which this function does not state.")
   | Undefined_callee_cost { at = origin; operand; clause } ->
       let metric = Language.Metric.show operand.cost_function in
       let callee = quote_cost_callee operand.callee in

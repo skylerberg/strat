@@ -105,7 +105,9 @@ let is_callee_cost_defined state metric callee (clause : Catalog.Inference.calle
   | In_cost_bound ->
       is_bound_method state callee
       || states_bound ~satisfying:(fun bound -> not bound.mentions_parameter)
-  | In_potential -> states_bound ~satisfying:(fun bound -> bound.is_asymptotic)
+  | In_potential ->
+      (not (is_bound_method state callee))
+      && states_bound ~satisfying:(fun bound -> bound.is_asymptotic)
 
 let check_callee_costs (state : State.state) operands clause =
   List.iter
@@ -119,20 +121,117 @@ let check_callee_costs (state : State.state) operands clause =
       | _ -> ())
     operands
 
+let is_same_callee (first : Interface.Elaborator.cost_operand)
+    (second : Interface.Elaborator.cost_operand) =
+  first.metric = second.metric
+  &&
+  match (first.callee, second.callee) with
+  | Named first, Named second -> String.equal first.text second.text
+  | Method { method_ = first; _ }, Method { method_ = second; _ } ->
+      String.equal first.text second.text
+  | (Named _ | Method _ | Not_a_callee), _ -> false
+
+let check_linear_operands state (value : Syntax.expression)
+    (operands : Interface.Elaborator.cost_operand list) =
+  let report (operand : Interface.Elaborator.cost_operand) =
+    State.report state
+      (Nonlinear_callee_cost { at = Written operand.written.id; operand = describe_operand operand })
+  in
+  let rec collect (value : Syntax.expression) =
+    match
+      List.find_opt
+        (fun (operand : Interface.Elaborator.cost_operand) -> operand.written.id = value.id)
+        operands
+    with
+    | Some operand -> [ operand ]
+    | None -> (
+        match value.kind with
+        | Binary { operator = Operation (Arithmetic (Add | Subtract)); left; right; _ } ->
+            collect left @ collect right
+        | Binary { operator = Operation (Arithmetic Multiply); left; right; _ } ->
+            let left_operands = collect left in
+            let right_operands = collect right in
+            List.iter
+              (fun operand ->
+                if List.exists (is_same_callee operand) right_operands then report operand)
+              left_operands;
+            left_operands @ right_operands
+        | Parenthesized inner | Prefix (Negate, inner) -> collect inner
+        | _ -> [])
+  in
+  let linear = collect value in
+  List.iter
+    (fun (operand : Interface.Elaborator.cost_operand) ->
+      if
+        not
+          (List.exists
+             (fun (known : Interface.Elaborator.cost_operand) ->
+               known.written.id = operand.written.id)
+             linear)
+      then report operand)
+    operands
+
+let read_bound_expression : Syntax.bound -> Syntax.expression = function
+  | Big_o bound | At_most bound | Exactly bound -> bound
+
 let check_cost state env (cost : Syntax.cost) =
   check_resource state cost.resource;
-  match cost.bound with
-  | Big_o bound | At_most bound | Exactly bound ->
-      let operands = Interface.Elaborator.list_cost_operands (State.read_context state) bound in
-      List.iter (check_cost_operand state cost) operands;
-      check_integer state env bound ~subject:Cost_bound;
-      check_callee_costs state operands In_cost_bound
+  let bound = read_bound_expression cost.bound in
+  if cost.amortized && cost.resource <> Metric Time then
+    State.report state (Amortized_other_resource { at = Written bound.id });
+  let operands = Interface.Elaborator.list_cost_operands (State.read_context state) bound in
+  List.iter (check_cost_operand state cost) operands;
+  check_integer state env bound ~subject:Cost_bound;
+  check_callee_costs state operands In_cost_bound;
+  check_linear_operands state bound operands
 
 let check_potential state env value ~subject =
   check_integer state env value ~subject;
-  check_callee_costs state
-    (Interface.Elaborator.list_cost_operands (State.read_context state) value)
-    In_potential
+  let operands = Interface.Elaborator.list_cost_operands (State.read_context state) value in
+  check_callee_costs state operands In_potential;
+  check_linear_operands state value operands
+
+let reads_name (value : Syntax.expression) ~is_wanted =
+  let reads = ref false in
+  Syntax_walk.walk_expression
+    (Syntax_walk.make_expression_visitor (fun (expression : Syntax.expression) ->
+         if is_wanted expression then reads := true))
+    value;
+  !reads
+
+let check_function_costs state (clauses : Syntax.clause list) ~mut_parameters ~is_self_mut =
+  let costs =
+    List.filter_map
+      (fun (clause : Syntax.clause) -> match clause.kind with Cost cost -> Some cost | _ -> None)
+      clauses
+  in
+  List.iter
+    (fun (cost : Syntax.cost) ->
+      let bound = read_bound_expression cost.bound in
+      let reads_result =
+        reads_name bound ~is_wanted:(fun expression ->
+            match expression.kind with Name { text = "result"; _ } -> true | _ -> false)
+      in
+      let reads_mut =
+        reads_name bound ~is_wanted:(fun expression ->
+            match expression.kind with
+            | Name name -> List.mem name.text mut_parameters
+            | Self_value -> is_self_mut
+            | _ -> false)
+      in
+      if reads_result && reads_mut then
+        State.report state (Result_with_mut_parameter { at = Written bound.id });
+      if
+        cost.expected
+        && not
+             (List.exists
+                (fun (plain : Syntax.cost) ->
+                  (not plain.expected) && plain.resource = cost.resource
+                  && plain.amortized = cost.amortized
+                  && match plain.bound with Big_o _ -> true | At_most _ | Exactly _ -> false)
+                costs)
+      then State.report state (Expected_without_plain_bound { at = Written bound.id }))
+    costs
 
 let check_time_terminates state (clause : Syntax.clause) ~uses =
   match Types.find_unless (Built_in Run_forever) uses with

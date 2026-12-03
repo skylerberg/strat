@@ -981,7 +981,7 @@ let mentions_parameter context (value : Syntax.expression) =
       name =
         (fun name ->
           match find_target context name with
-          | Some (Local _ | Result_value | Old | Final) -> mentions := true
+          | Some (Local _ | Value_parameter _ | Result_value | Old | Final) -> mentions := true
           | _ -> ());
     }
     value;

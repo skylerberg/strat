@@ -190,6 +190,10 @@ type t =
     }
   | Cost_of_calls of { at : Source.origin; operand : cost_operand }
   | Upper_bound_in_exact_bound of { at : Source.origin; operand : cost_operand }
+  | Amortized_other_resource of { at : Source.origin }
+  | Nonlinear_callee_cost of { at : Source.origin; operand : cost_operand }
+  | Result_with_mut_parameter of { at : Source.origin }
+  | Expected_without_plain_bound of { at : Source.origin }
   | Undefined_callee_cost of {
       at : Source.origin;
       operand : cost_operand;

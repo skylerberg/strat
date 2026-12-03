@@ -148,6 +148,10 @@ module Code = struct
     | Unused_value
     | Unbounded_time
     | Upper_bound_in_exact_bound
+    | Amortized_other_resource
+    | Nonlinear_callee_cost
+    | Result_with_mut_parameter
+    | Expected_without_plain_bound
     | Cost_of_other_resource
     | Undefined_callee_cost
     | Field_in_potential_bound
@@ -454,6 +458,10 @@ module Code = struct
     | Unused_value -> "unused_value"
     | Unbounded_time -> "unbounded_time"
     | Upper_bound_in_exact_bound -> "upper_bound_in_exact_bound"
+    | Amortized_other_resource -> "amortized_other_resource"
+    | Nonlinear_callee_cost -> "nonlinear_callee_cost"
+    | Result_with_mut_parameter -> "result_with_mut_parameter"
+    | Expected_without_plain_bound -> "expected_without_plain_bound"
     | Cost_of_other_resource -> "cost_of_other_resource"
     | Undefined_callee_cost -> "undefined_callee_cost"
     | Field_in_potential_bound -> "field_in_potential_bound"

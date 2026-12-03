@@ -474,8 +474,8 @@ let describe : Interface.t -> Nodes.description = function
       make Derives_inferred (Build.at origin)
         (say "Whether " @ tick written
         @ say
-            " holds for this type is derived from its fields, which are visible. Only an opaque \
-             type declares it.")
+            " holds for this type is derived from its fields, since no other package can name the \
+             type with its fields hidden. Only a public opaque type declares it.")
   | Field_not_derivable { at = origin; written } ->
       make Cannot_derive (Build.at origin)
         (say "A field of this type is not " @ tick written @ say ", so the type cannot be.")

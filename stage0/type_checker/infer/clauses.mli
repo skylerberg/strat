@@ -13,3 +13,6 @@ val check_time_terminates : State.state -> Syntax.clause -> uses:Types.capabilit
 
 val check_under_condition :
   State.state -> id:Syntax.id -> Syntax.condition -> (unit -> unit) -> unit
+
+val check_function_costs :
+  State.state -> Syntax.clause list -> mut_parameters:string list -> is_self_mut:bool -> unit
