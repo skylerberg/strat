@@ -5,7 +5,7 @@ type clause = {
   owner : Model.owner;
 }
 
-type named = { path : Path.t; clauses : clause list; signature : Types.signature option }
+type named = { path : Path.t; clauses : clause list }
 
 type t =
   | Named of named
@@ -65,13 +65,12 @@ let list_clauses (lookups : Context.lookups) path ~substitution =
     (own @ inherited @ added)
 
 let resolve_named (lookups : Context.lookups) path instantiation ~fixed =
-  let signature = Interface.Impls.read_signature lookups.interface path in
   let substitution =
-    match signature with
+    match Interface.Impls.read_signature lookups.interface path with
     | Some signature -> Types.bind_generics signature instantiation ~fixed
     | None -> fixed
   in
-  { path; clauses = list_clauses lookups path ~substitution; signature }
+  { path; clauses = list_clauses lookups path ~substitution }
 
 let is_derived_impl (lookups : Context.lookups) impl =
   match Interface.Definition.find_impl_interface lookups.interface impl with

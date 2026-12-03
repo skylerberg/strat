@@ -5,7 +5,7 @@ type clause = {
   owner : Model.owner;
 }
 
-type named = { path : Path.t; clauses : clause list; signature : Types.signature option }
+type named = { path : Path.t; clauses : clause list }
 
 type t =
   | Named of named
