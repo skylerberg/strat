@@ -117,15 +117,12 @@ type passed_place = {
   write : symbolic_state -> Logic.term -> symbolic_state * (symbolic_state -> unit);
 }
 
-type passed_root = { root : Locals.key; declared_root_type : Types.ty }
-
 type passed = {
   position : int;
   mode : Language.Mode.t;
   origin : Source.origin option;
   passed_place : passed_place option;
   type_ : Types.ty;
-  roots : passed_root list;
   term : Logic.term;
   is_lent_capture : bool;
 }

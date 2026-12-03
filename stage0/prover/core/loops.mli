@@ -18,7 +18,6 @@ type iterable =
   | Over_cursor of {
       cursor : State.passed_place;
       cursor_type : Types.ty;
-      cursor_roots : State.passed_root list;
       next : Callee.t;
       next_origin : Source.origin;
     }

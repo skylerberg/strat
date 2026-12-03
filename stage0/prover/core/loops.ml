@@ -18,7 +18,6 @@ type iterable =
   | Over_cursor of {
       cursor : State.passed_place;
       cursor_type : Types.ty;
-      cursor_roots : State.passed_root list;
       next : Callee.t;
       next_origin : Source.origin;
     }
@@ -227,7 +226,7 @@ let oblige_next_gives_the_model (after : State.symbolic_state) location ~element
   | _ -> ()
 
 let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_state)
-    (cursor_access : State.passed_place) (next : Callee.t) ~cursor_type ~cursor_roots ~next_origin =
+    (cursor_access : State.passed_place) (next : Callee.t) ~cursor_type ~next_origin =
   let location = Facts.locate symbolic_state for_loop.for_at in
   let clauses = for_loop.for_clauses in
   ignore (cursor_access.read symbolic_state);
@@ -286,7 +285,6 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
             origin = Some next_origin;
             passed_place = Some cursor_access;
             type_ = cursor_type;
-            roots = cursor_roots;
             term = cursor;
             is_lent_capture = false;
           };
@@ -416,8 +414,8 @@ let run_for_loop (symbolic_state : State.symbolic_state) (for_loop : for_loop) =
   match for_loop.iterable with
   | Over_range { low; high; inclusive } ->
       prove_range_loop symbolic_state for_loop ~low ~high ~inclusive
-  | Over_cursor { cursor; cursor_type; cursor_roots; next; next_origin } ->
-      prove_cursor_loop ~for_loop symbolic_state cursor next ~cursor_type ~cursor_roots ~next_origin
+  | Over_cursor { cursor; cursor_type; next; next_origin } ->
+      prove_cursor_loop ~for_loop symbolic_state cursor next ~cursor_type ~next_origin
 
 let run_while_loop (symbolic_state : State.symbolic_state) (loop : while_loop) =
   let clauses = loop.while_clauses in

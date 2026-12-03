@@ -465,33 +465,6 @@ let find_argument_place run (mode : Language.Mode.t) (value : Mir.operand) =
   | Mut, Borrow { place; _ } -> Some (make_passed_place run place)
   | Mut, (Use _ | Take _ | Immediate _) | (Read | Own), _ -> None
 
-let list_place_roots (symbolic_state : State.symbolic_state) run (place : Mir.place) =
-  List.fold_left
-    (fun roots (_, (resolved : Mir.place)) ->
-      match resolved.Mir.root with
-      | Local local ->
-          let root = Locals.make_key run.infos local in
-          if List.exists (fun (listed : State.passed_root) -> listed.root = root) roots then roots
-          else
-            roots
-            @ [
-                {
-                  State.root;
-                  declared_root_type =
-                    Encoding.substitute_declared_type symbolic_state run.infos.(local).type_;
-                };
-              ]
-      | Constant _ | Literal _ -> roots)
-    []
-    (resolve_aliases symbolic_state run place)
-
-let list_argument_roots (symbolic_state : State.symbolic_state) run (mode : Language.Mode.t)
-    (value : Mir.operand) =
-  match (mode, value) with
-  | Mut, Borrow { place; _ } | Own, (Take { place; _ } | Use { place; _ }) ->
-      list_place_roots symbolic_state run place
-  | Mut, (Use _ | Take _ | Immediate _) | Own, (Borrow _ | Immediate _) | Read, _ -> []
-
 let evaluate_call_values (symbolic_state : State.symbolic_state) run ~at (callee : Callee.t)
     (arguments : Mir.argument list) =
   Lambdas.make_passed_values symbolic_state ~at callee
@@ -514,7 +487,6 @@ let evaluate_call_values (symbolic_state : State.symbolic_state) run ~at (callee
                  origin = find_operand_origin value;
                  passed_place = find_argument_place run mode value;
                  type_ = compute_operand_type symbolic_state value;
-                 roots = list_argument_roots symbolic_state run mode value;
                  term =
                    State.reading_callback symbolic_state (fun reading ->
                        read_operand reading run value);
@@ -1163,7 +1135,6 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
           {
             cursor = make_passed_place run cursor;
             cursor_type = compute_place_type symbolic_state run cursor;
-            cursor_roots = list_place_roots symbolic_state run cursor;
             next = resolve_callee symbolic_state next ~is_lending:false;
             next_origin;
           }
