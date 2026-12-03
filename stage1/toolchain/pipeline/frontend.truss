@@ -125,23 +125,33 @@ fn report_import_diagnostics(
   }
 }
 
+public type SyntaxErrors(diagnostics: List[Reported], sources: List[SourceFile])
+
+type ParsedPackages(
+  program: names.Program,
+  file_count: UInt64,
+  parsed_by_file: Map[path.FilePath, resolve.ParsedFile],
+  package_grants: List[interface.PackageGrantEntry],
+  syntax_errors: SyntaxErrors,
+)
+
 type DeclaredPackages(
   program: names.Program,
   package_grants: List[interface.PackageGrantEntry],
-  reported: List[Reported],
   derive_diagnostics: List[resolve.DeriveDiagnosticEntry],
 )
 
-fn declare_packages(
+fn parse_packages(
   all_packages: List[project.Package],
   checked_packages: Set[path.Package],
   report_progress: (fn(Progress) uses generic Granted),
-) -> DeclaredPackages
+) -> ParsedPackages
   uses Panic, RunForever, generic Granted
 {
-  var reported: List[Reported] = []
   var program = names.Program.empty()
   var parsed_by_file: Map[path.FilePath, resolve.ParsedFile] = Map.with_capacity(64)
+  var syntax_diagnostics: List[Reported] = []
+  var unparsed_sources: List[SourceFile] = []
 
   let intrinsic_module = well_known.intrinsic_module()
   mut program.symbols.add_module(intrinsic_module.copy())
@@ -170,7 +180,7 @@ fn declare_packages(
     }
     mut program.insert_dependencies(pkg.name.copy(), own dependency_names)
 
-    let report_package = is_in_package_set(checked_packages, pkg.name)
+    let is_visible_to_checked = is_in_package_set(checked_packages, pkg.name) || pkg.name == path.standard_package()
     for pkg_file in pkg.files {
       report_progress(Progress.Step(activity: "parsing", completed: parsed_count, total: file_count))
       parsed_count = parsed_count.saturating_add(1)
@@ -178,18 +188,20 @@ fn declare_packages(
       let display_source = source.Source.decode(pkg_file.path, pkg_file.bytes)
       let lex_input = display_source.copy()
       let lexed = lexer.lex(own lex_input)
-      if report_package {
-        for item in lexed.diagnostics {
-          mut reported.push(Reported(pass: Pass.Lexing, file: pkg_file.file.copy(), diagnostic: item.copy()))
-        }
-      }
       let parsed = parser.parse(own lexed.lexed, own lexed.source, lexed.diagnostics)
-      if report_package {
-        for item in parsed.diagnostics {
-          mut reported.push(Reported(pass: Pass.Parsing, file: pkg_file.file.copy(), diagnostic: item.copy()))
+      let Some(syntax_file) = own parsed.file else {
+        if is_visible_to_checked {
+          for item in lexed.diagnostics {
+            mut syntax_diagnostics.push(Reported(pass: Pass.Lexing, file: pkg_file.file.copy(), diagnostic: item.copy()))
+          }
+          for item in parsed.diagnostics {
+            mut syntax_diagnostics.push(Reported(pass: Pass.Parsing, file: pkg_file.file.copy(), diagnostic: item.copy()))
+          }
+          mut unparsed_sources.push(SourceFile(file: pkg_file.file.copy(), file_source: own display_source))
         }
+        continue
       }
-      for entry in resolve.list_entries(parsed.file) {
+      for entry in resolve.list_entries(syntax_file) {
         if program.symbols.find_entry(pkg_file.file.module_path, entry.name) is None {
           mut program.symbols.insert_entry(pkg_file.file.module_path, entry.name, entry.copy())
         }
@@ -199,12 +211,30 @@ fn declare_packages(
         resolve.ParsedFile(
           file_path: pkg_file.file.copy(),
           file_source: own display_source,
-          syntax_file: own parsed.file,
+          own syntax_file,
         ),
       )
     }
   }
+  ParsedPackages(
+    own program,
+    file_count,
+    own parsed_by_file,
+    own package_grants,
+    syntax_errors: SyntaxErrors(diagnostics: own syntax_diagnostics, sources: own unparsed_sources),
+  )
+}
 
+fn declare_parsed(
+  parsed: own ParsedPackages,
+  all_packages: List[project.Package],
+  checked_packages: Set[path.Package],
+  report_progress: (fn(Progress) uses generic Granted),
+) -> DeclaredPackages
+  uses Panic, generic Granted
+{
+  var program = own parsed.program
+  var parsed_by_file = own parsed.parsed_by_file
   var declared_count: UInt64 = 0
   var derive_diagnostics: List[resolve.DeriveDiagnosticEntry] = []
   var impls: List[names.ImplRegistration] = []
@@ -213,12 +243,12 @@ fn declare_packages(
     let report_package = is_in_package_set(checked_packages, pkg.name)
     let visible_packages = names.list_visible_packages(program, pkg.name)
     for module_sources in project.list_module_files(pkg) {
-      report_progress(Progress.Step(activity: "declaring", completed: declared_count, total: file_count))
+      report_progress(Progress.Step(activity: "declaring", completed: declared_count, total: parsed.file_count))
       declared_count = declared_count.saturating_add(module_sources.files.length())
       var parsed_files: List[resolve.ParsedFile] = []
       for pkg_file in module_sources.files {
         match mut parsed_by_file.take(pkg_file.file) {
-          Some(parsed) => mut parsed_files.push(own parsed)
+          Some(parsed_file) => mut parsed_files.push(own parsed_file)
           None => {}
         }
       }
@@ -236,7 +266,7 @@ fn declare_packages(
     }
   }
   mut program.finish_declarations(impls, law_proofs)
-  DeclaredPackages(own program, own package_grants, own reported, own derive_diagnostics)
+  DeclaredPackages(own program, package_grants: own parsed.package_grants, own derive_diagnostics)
 }
 
 public fn declare_program(
@@ -245,7 +275,9 @@ public fn declare_program(
 ) -> names.Program
   uses Panic, RunForever, generic Granted
 {
-  let declared = declare_packages(all_packages, checked_packages: Set.with_capacity(0), report_progress: report_progress)
+  let checked_packages: Set[path.Package] = Set.with_capacity(0)
+  let parsed = parse_packages(all_packages, checked_packages, report_progress)
+  let declared = declare_parsed(own parsed, all_packages, checked_packages, report_progress)
   report_progress(Progress.StageEnded)
   own declared.program
 }
@@ -271,14 +303,19 @@ public fn check_frontend(
   all_packages: List[project.Package],
   target_packages: List[path.Package],
   report_progress: (fn(Progress) uses generic Granted),
-) -> FrontendOutput
+) -> Result[FrontendOutput, SyntaxErrors]
   uses Panic, RunForever, generic Granted
 {
   let checked_packages = collect_checked_packages(all_packages, target_packages)
-  let declared = declare_packages(all_packages, checked_packages, report_progress)
+  let parsed = parse_packages(all_packages, checked_packages, report_progress)
+  if !parsed.syntax_errors.diagnostics.is_empty() {
+    report_progress(Progress.StageEnded)
+    return Err(own parsed.syntax_errors)
+  }
+  let declared = declare_parsed(own parsed, all_packages, checked_packages, report_progress)
   let program = own declared.program
   let package_grants = own declared.package_grants
-  var reported = own declared.reported
+  var reported: List[Reported] = []
   let derive_diagnostics = own declared.derive_diagnostics
 
   let all_ids = program.list_ids()
@@ -399,13 +436,15 @@ public fn check_frontend(
   }
 
   report_progress(Progress.StageEnded)
-  FrontendOutput(
-    own program,
-    own resolutions,
-    own interface_table,
-    own inferences,
-    own checked_ids,
-    diagnostics: own reported,
-    own problems,
+  Ok(
+    FrontendOutput(
+      own program,
+      own resolutions,
+      own interface_table,
+      own inferences,
+      own checked_ids,
+      diagnostics: own reported,
+      own problems,
+    ),
   )
 }
