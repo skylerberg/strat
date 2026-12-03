@@ -730,6 +730,7 @@ let fixes_cost : Types.cost_bound -> bool = function
   | Order_of -> false
 
 let select_indirect walker clause operand =
+  let is_equality = match clause.shape with Exactly _ -> true | Order _ | At_most _ -> false in
   match (metric_of clause, Mir.extract_operand_type operand) with
   | Some metric, Types.Function function_type -> (
       match
@@ -739,9 +740,9 @@ let select_indirect walker clause operand =
           function_type.costs
       with
       | Some { bound = (Exactly_cost limit | No_more_than limit) as bound; _ }
-        when fixes_cost bound || not (is_exact_shape clause.shape) ->
+        when fixes_cost bound || not is_equality ->
           Charged (Model.of_term Model.exact (Term.Integer limit))
-      | (Some _ | None) when is_exact_shape clause.shape -> Fails Upper_bound_only
+      | (Some _ | None) when is_equality -> Fails Upper_bound_only
       | Some _ | None -> (
           match function_value_charge walker metric operand with
           | Some charge -> Charged charge

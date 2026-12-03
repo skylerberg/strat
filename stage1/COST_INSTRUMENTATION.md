@@ -534,7 +534,7 @@ one, so it is `UnknownFunctionValue`.
 A call of a function parameter is charged its type's bound on the
 clause's metric, or its atom when the type states only an `O` bound or
 none. An expected bound is an average, not a bound on one call, so it is
-never charged. An exact clause counts the call only when the type fixes
+never charged. An `==` clause counts the call only when the type fixes
 its cost: an `==` bound, or `<= 0`, since no cost is negative. Any other
 `<=` bound or an atom bounds the call from above, and the call may spend
 less, so it is `UpperBoundOnly`.
@@ -770,7 +770,7 @@ query, as it keeps every fact that names no symbol.
 | `UnboundedIntrinsic` | The operation | An intrinsic whose cost is unbounded |
 | `UnknownBlockSize` | The allocation | A block counted by a `<=` or `==` bound on `allocated_bytes`, whose size is fixed only when the code is generated |
 | `UntrackedCall` | The call | A `calls` count that misses calls |
-| `UpperBoundOnly` | The call | An exact bound that counts a callback whose type states only an upper bound |
+| `UpperBoundOnly` | The call | An `==` bound that counts a callback whose type states only an upper bound |
 | `WaitsForTasks` | The `concurrent` block or loop | A `time` bound over a wait for tasks, which may take any time |
 | `CalleeCostUndefined` | The clause's use | `time(g)` for a callee whose bound mentions a parameter |
 | `CycleOfConstants` | The charge | Constants that would have to be chosen before themselves |
