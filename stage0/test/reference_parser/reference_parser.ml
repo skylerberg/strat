@@ -1,140 +1,186 @@
 type entry = (Lexing.lexbuf -> Truss.token) -> Lexing.lexbuf -> unit
 
-let token_of_kind (kind : Token.kind) : Truss.token option =
-  match kind with
-  | Upper _ -> Some UPPER
-  | Lower _ -> Some LOWER
-  | Underscore -> Some UNDERSCORE
-  | Integer _ -> Some INTEGER
-  | Float _ -> Some FLOAT
-  | String { tag = None; _ } -> Some STRING
-  | String { tag = Some _; _ } -> Some TAGGED
-  | Newline -> Some NEWLINE
-  | End_of_file -> Some EOF
-  | Reserved _ | Foreign _ -> None
-  | Keyword keyword ->
-      Some
-        (match keyword with
-        | Assert -> ASSERT
-        | Break -> BREAK
-        | Capability -> CAPABILITY
-        | Concurrent -> CONCURRENT
-        | Continue -> CONTINUE
-        | Cost -> COST
-        | Decreases -> DECREASES
-        | Derives -> DERIVES
-        | Echo -> ECHO
-        | Else -> ELSE
-        | Ensures -> ENSURES
-        | Exists -> EXISTS
-        | False -> FALSE
-        | Fn -> FN
-        | For -> FOR
-        | Forall -> FORALL
-        | If -> IF
-        | Impl -> IMPL
-        | In -> IN
-        | Indirect -> INDIRECT
-        | Internal -> INTERNAL
-        | Invariant -> INVARIANT
-        | Is -> IS
-        | Law -> LAW
-        | Lends -> LENDS
-        | Let -> LET
-        | Match -> MATCH
-        | Modifies -> MODIFIES
-        | Mut -> MUT
-        | Opaque -> OPAQUE
-        | Own -> OWN
-        | Parallel -> PARALLEL
-        | Proof -> PROOF
-        | Provide -> PROVIDE
-        | Public -> PUBLIC
-        | Requires -> REQUIRES
-        | Return -> RETURN
-        | Self_value -> SELF
-        | Self_type -> SELF_TYPE
-        | Test -> TEST
-        | Theorem -> THEOREM
-        | Todo -> TODO
-        | Trait -> TRAIT
-        | True -> TRUE
-        | Type -> TYPE
-        | Unless -> UNLESS
-        | Unreachable -> UNREACHABLE
-        | Use -> USE
-        | Uses -> USES
-        | Var -> VAR
-        | View -> VIEW
-        | When -> WHEN
-        | While -> WHILE
-        | With -> WITH)
-  | Punctuation punctuation ->
-      Some
-        (match punctuation with
-        | Open Paren -> LPAREN
-        | Close Paren -> RPAREN
-        | Open Square -> LBRACKET
-        | Close Square -> RBRACKET
-        | Open Curly -> LBRACE
-        | Close Curly -> RBRACE
-        | Comma -> COMMA
-        | Colon -> COLON
-        | Dot -> DOT
-        | Dot_dot -> DOTDOT
-        | Dot_dot_equal -> DOTDOTEQ
-        | Arrow -> ARROW
-        | Fat_arrow -> FATARROW
-        | Question -> QUESTION
-        | Bar -> BAR
-        | Equal -> EQ
-        | Plus_equal -> PLUSEQ
-        | Minus_equal -> MINUSEQ
-        | Star_equal -> STAREQ
-        | Slash_equal -> SLASHEQ
-        | Percent_equal -> PERCENTEQ
-        | Ampersand_equal -> AMPEQ
-        | Bar_equal -> BAREQ
-        | Caret_equal -> CARETEQ
-        | Shift_left_equal -> SHLEQ
-        | Shift_right_equal -> SHREQ
-        | Plus -> PLUS
-        | Minus -> MINUS
-        | Star -> STAR
-        | Slash -> SLASH
-        | Percent -> PERCENT
-        | Equal_equal -> EQEQ
-        | Not_equal -> NEQ
-        | Less -> LT
-        | Less_equal -> LE
-        | Greater -> GT
-        | Greater_equal -> GE
-        | And_and -> ANDAND
-        | Or_or -> OROR
-        | Implies -> IMPLIES
-        | Bang -> BANG
-        | Ampersand -> AMP
-        | Caret -> CARET
-        | Tilde -> TILDE
-        | Shift_left -> SHL
-        | Shift_right -> SHR)
+exception No_terminal of Source.span
 
-let accepts parse_entry (tokens : Token.t list) =
-  let converted = List.filter_map (fun (written : Token.t) -> token_of_kind written.kind) tokens in
-  if List.compare_lengths converted tokens <> 0 then false
-  else
-    let remaining = ref converted in
-    let read_next_token _ =
-      match !remaining with
-      | token :: rest ->
-          remaining := rest;
-          token
-      | [] -> Truss.EOF
-    in
-    match parse_entry read_next_token (Lexing.from_string "") with
-    | () -> true
-    | exception Truss.Error -> false
+let contextual_keywords : (string * Truss.token) list =
+  [
+    ("amortized", AMORTIZED);
+    ("expected", EXPECTED);
+    ("time", TIME);
+    ("allocations", ALLOCATIONS);
+    ("allocated_bytes", ALLOCATED_BYTES);
+    ("calls", CALLS);
+    ("O", BIG_O);
+    ("potential", POTENTIAL);
+    ("by", BY);
+    ("bit_vector", BIT_VECTOR);
+    ("evaluation", EVALUATION);
+    ("tuple", TUPLE);
+    ("generic", GENERIC);
+  ]
 
+let convert_name text ~(otherwise : Truss.token) =
+  Option.value (List.assoc_opt text contextual_keywords) ~default:otherwise
+
+let convert_keyword : Token.keyword -> Truss.token = function
+  | Assert -> ASSERT
+  | Break -> BREAK
+  | Capability -> CAPABILITY
+  | Concurrent -> CONCURRENT
+  | Continue -> CONTINUE
+  | Cost -> COST
+  | Decreases -> DECREASES
+  | Derives -> DERIVES
+  | Echo -> ECHO
+  | Else -> ELSE
+  | Ensures -> ENSURES
+  | Exists -> EXISTS
+  | False -> FALSE
+  | Fn -> FN
+  | For -> FOR
+  | Forall -> FORALL
+  | If -> IF
+  | Impl -> IMPL
+  | In -> IN
+  | Indirect -> INDIRECT
+  | Internal -> INTERNAL
+  | Invariant -> INVARIANT
+  | Is -> IS
+  | Law -> LAW
+  | Lends -> LENDS
+  | Let -> LET
+  | Match -> MATCH
+  | Modifies -> MODIFIES
+  | Mut -> MUT
+  | Opaque -> OPAQUE
+  | Own -> OWN
+  | Parallel -> PARALLEL
+  | Proof -> PROOF
+  | Provide -> PROVIDE
+  | Public -> PUBLIC
+  | Requires -> REQUIRES
+  | Return -> RETURN
+  | Self_value -> SELF
+  | Self_type -> SELF_TYPE
+  | Test -> TEST
+  | Theorem -> THEOREM
+  | Todo -> TODO
+  | Trait -> TRAIT
+  | True -> TRUE
+  | Type -> TYPE
+  | Unless -> UNLESS
+  | Unreachable -> UNREACHABLE
+  | Use -> USE
+  | Uses -> USES
+  | Var -> VAR
+  | View -> VIEW
+  | When -> WHEN
+  | While -> WHILE
+  | With -> WITH
+
+let convert_punctuation : Token.punctuation -> Truss.token = function
+  | Open Paren -> LPAREN
+  | Close Paren -> RPAREN
+  | Open Square -> LBRACKET
+  | Close Square -> RBRACKET
+  | Open Curly -> LBRACE
+  | Close Curly -> RBRACE
+  | Comma -> COMMA
+  | Colon -> COLON
+  | Dot -> DOT
+  | Dot_dot -> DOTDOT
+  | Dot_dot_equal -> DOTDOTEQ
+  | Arrow -> ARROW
+  | Fat_arrow -> FATARROW
+  | Question -> QUESTION
+  | Bar -> BAR
+  | Equal -> EQ
+  | Plus_equal -> PLUSEQ
+  | Minus_equal -> MINUSEQ
+  | Star_equal -> STAREQ
+  | Slash_equal -> SLASHEQ
+  | Percent_equal -> PERCENTEQ
+  | Ampersand_equal -> AMPEQ
+  | Bar_equal -> BAREQ
+  | Caret_equal -> CARETEQ
+  | Shift_left_equal -> SHLEQ
+  | Shift_right_equal -> SHREQ
+  | Plus -> PLUS
+  | Minus -> MINUS
+  | Star -> STAR
+  | Slash -> SLASH
+  | Percent -> PERCENT
+  | Equal_equal -> EQEQ
+  | Not_equal -> NEQ
+  | Less -> LT
+  | Less_equal -> LE
+  | Greater -> GT
+  | Greater_equal -> GE
+  | And_and -> ANDAND
+  | Or_or -> OROR
+  | Implies -> IMPLIES
+  | Bang -> BANG
+  | Ampersand -> AMP
+  | Caret -> CARET
+  | Tilde -> TILDE
+  | Shift_left -> SHL
+  | Shift_right -> SHR
+
+let rec prepend_terminals (written : Token.t) terminals =
+  let prepend (terminal : Truss.token) = (terminal, written.span) :: terminals in
+  match written.kind with
+  | Upper text -> prepend (convert_name text ~otherwise:UPPER)
+  | Lower text -> prepend (convert_name text ~otherwise:LOWER)
+  | Underscore -> prepend UNDERSCORE
+  | Integer _ -> prepend INTEGER
+  | Float _ -> prepend FLOAT
+  | String literal when literal.rest = [||] ->
+      prepend (if Option.is_none literal.tag then STRING else TAGGED)
+  | String literal ->
+      let prepend_interpolation (index, terminals) (inner : Token.interpolation) =
+        let terminals =
+          if index = 0 then terminals else (Truss.STRING_MIDDLE, written.span) :: terminals
+        in
+        ( index + 1,
+          Array.fold_left
+            (fun terminals (inner_token : Token.t) ->
+              if inner_token.kind = End_of_file then terminals
+              else prepend_terminals inner_token terminals)
+            terminals inner.tokens )
+      in
+      let _, terminals =
+        Array.fold_left prepend_interpolation
+          (0, prepend (if Option.is_none literal.tag then STRING_HEAD else TAGGED_HEAD))
+          (Token.list_interpolations literal)
+      in
+      (Truss.STRING_TAIL, written.span) :: terminals
+  | Newline -> prepend NEWLINE
+  | End_of_file -> prepend EOF
+  | Keyword keyword -> prepend (convert_keyword keyword)
+  | Punctuation punctuation -> prepend (convert_punctuation punctuation)
+  | Reserved _ | Foreign _ -> raise (No_terminal written.span)
+
+let find_rejection parse_entry (tokens : Token.t list) =
+  match
+    List.rev
+      (List.fold_left (fun terminals written -> prepend_terminals written terminals) [] tokens)
+  with
+  | exception No_terminal span -> Some span
+  | terminals -> (
+      let remaining = ref terminals and last_span = ref (Source.make_zero_width 0) in
+      let read_next_terminal _ =
+        match !remaining with
+        | (terminal, span) :: rest ->
+            remaining := rest;
+            last_span := span;
+            terminal
+        | [] -> Truss.EOF
+      in
+      match parse_entry read_next_terminal (Lexing.from_string "") with
+      | () -> None
+      | exception Truss.Error -> Some !last_span)
+
+let accepts parse_entry tokens = Option.is_none (find_rejection parse_entry tokens)
 let parse_file = Truss.file
 
 let conflicts_resolved_by_precedence =
