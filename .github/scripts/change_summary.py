@@ -80,11 +80,6 @@ class OwnerRow:
     name: str
     note: str = ""
     source: LineCount = field(default_factory=LineCount)
-    tests: LineCount = field(default_factory=LineCount)
-
-    @property
-    def churn(self) -> int:
-        return self.source.churn + self.tests.churn
 
 
 def run(command: list[str], stdin: bytes | None = None) -> str:
@@ -267,12 +262,8 @@ def format_net(count: LineCount) -> str:
     return f"{net:+d}" if net else "0"
 
 
-def format_counts(count: LineCount) -> str:
-    return f"{count.added} | {count.removed} | {format_net(count)}"
-
-
 def format_count_row(label: str, count: LineCount) -> str:
-    return f"| {label} | {format_counts(count)} |"
+    return f"| {label} | {count.added} | {count.removed} | {format_net(count)} |"
 
 
 def format_names(names: frozenset[str]) -> str:
@@ -317,23 +308,24 @@ def summarize_owners(
             rows[name] = OwnerRow(name, f"moved from `{owners.base[name].directory}`")
 
     for path, count in line_counts:
+        if is_test_code(path):
+            continue
         owner = find_owner(path, head_by_directory) or find_owner(path, base_by_directory)
         if owner is not None:
             name = renamed_to.get(owner.name, owner.name)
-            row = rows.setdefault(name, OwnerRow(name))
-            (row.tests if is_test_code(path) else row.source).add(count)
+            rows.setdefault(name, OwnerRow(name)).source.add(count)
 
     if not rows:
         return []
     lines = [
         f"## {heading}",
         "",
-        f"| {column} | Source added | Source removed | Source net | Tests added | Tests removed | Tests net |",
-        "|---|--:|--:|--:|--:|--:|--:|",
+        f"| {column} | Source added | Source removed | Source net |",
+        "|---|--:|--:|--:|",
     ]
-    for row in sorted(rows.values(), key=lambda row: (-row.churn, row.name)):
+    for row in sorted(rows.values(), key=lambda row: (-row.source.churn, row.name)):
         label = f"`{row.name}` ({row.note})" if row.note else f"`{row.name}`"
-        lines.append(f"| {label} | {format_counts(row.source)} | {format_counts(row.tests)} |")
+        lines.append(format_count_row(label, row.source))
     return lines
 
 
@@ -427,9 +419,9 @@ def write_into_description(pull_request: str, summary: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Summarize the lines that a change adds and removes, and the stage0 libraries and Truss "
-        "packages that it changes with their source counted apart from their tests, from the merge base of BASE "
-        "and HEAD to HEAD."
+        description="Summarize the lines that a change adds and removes, and the source lines, not counting "
+        "tests, that it changes in each stage0 library and Truss package, from the merge base of BASE and HEAD to "
+        "HEAD."
     )
     parser.add_argument("base")
     parser.add_argument("head")
