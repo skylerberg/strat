@@ -27,6 +27,17 @@ do not want to pot them.
 | "a definition's diagnostics are placed in the file by its base" | As above. | Neutral |
 | "moving a broken definition changes nothing in its tree" | As above. | Neutral |
 | "an example's diagnostics include those of the methods declared inside it" | As above: stage1 has no parse of one definition apart from its file. | Neutral |
+| "a definition whose header did not parse keeps its keyword and name" | stage1's parser returns no tree for a file with a syntax error, so its tree holds no error nodes and records no broken parts. The pipeline stops after parsing, and no later pass reads a broken definition. | Neutral |
+| "a failed const keeps its name" | As above. | Neutral |
+| "a failed definition keeps its visibility" | As above. | Neutral |
+| "a function without a body keeps its signature" | As above. | Neutral |
+| "a definition whose header was read again has an id of its own" | As above. | Neutral |
+| "a lexer error in a method is recorded in the method alone" | As above. | Neutral |
+| "a syntax error at the end of a body lies in the body" | As above. | Neutral |
+| "a failed clause at the end lies in the signature" | As above. | Neutral |
+| "a field and an update that do not parse are errors in the tree" | As above. stage1 tests that each is one error. | Neutral |
+| "indenting a method changes neither its tree nor its diagnostics" | As above. stage1 tests that indenting moves no diagnostic within the method. | Neutral |
+| "a trailing lambda followed by more of its line" | stage0 reports `parser.trailing_lambda` and then `parser.unexpected_token` at the rest of the line. stage1 drops the statement at the trailing lambda and reports only `parser.trailing_lambda`. The rest of the line is valid once the lambda is passed as an argument. | Enhancement |
 
 ## Patterns
 
