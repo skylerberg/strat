@@ -36,9 +36,7 @@ let evaluate_clause (context : Context.t) ~path ~substitution (formula : Mir.for
     List.map
       (function
         | Written.Callee_cost_term { metric; callee } ->
-            Times.of_term context metric callee ~substitution
-              ~provided:(fun _ _ -> None)
-              ~function_value:(fun _ -> None)
+            Times.of_term context metric callee ~substitution ~provided:(fun _ _ -> None)
         | Result_value | Visited_value | Callback_cost_term _ -> None)
       written.extras
   in

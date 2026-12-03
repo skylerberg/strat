@@ -39,9 +39,7 @@ let rec of_named_at ~evaluating (context : Context.t) (named : Callees.named) me
             (function
               | Written.Callee_cost_term { metric; callee } ->
                   of_term_at ~evaluating:(named.path :: evaluating) context metric callee
-                    ~substitution:clause.substitution
-                    ~provided:(fun _ _ -> None)
-                    ~function_value:(fun _ -> None)
+                    ~substitution:clause.substitution ~provided:(fun _ _ -> None)
               | Result_value | Visited_value | Callback_cost_term _ -> None)
             written.extras
         in
@@ -66,8 +64,7 @@ let rec of_named_at ~evaluating (context : Context.t) (named : Callees.named) me
                    (Model.of_term (Model.of_constant (Offset clause.owner)) Term.one))
           | At_most _ | Exactly _ -> Some value)
 
-and of_term_at ~evaluating (context : Context.t) metric target ~substitution ~provided
-    ~function_value =
+and of_term_at ~evaluating (context : Context.t) metric target ~substitution ~provided =
   match Callees.resolve context.lookups (substitute_target substitution target) with
   | Named named -> of_named_at ~evaluating context named metric
   | Bound_method { self_type; method_ } ->
@@ -83,11 +80,11 @@ and of_term_at ~evaluating (context : Context.t) metric target ~substitution ~pr
                (Term.counter
                   (Context.find_atom context
                      (Provider_method { capability; method_ = name; metric })))))
-  | Function_value operand -> function_value operand
+  | Function_value _ -> None
   | By_fields _ -> None
   | Intrinsic _ -> Some Model.nothing
 
 let of_named context named metric = of_named_at ~evaluating:[] context named metric
 
-let of_term context metric target ~substitution ~provided ~function_value =
-  of_term_at ~evaluating:[] context metric target ~substitution ~provided ~function_value
+let of_term context metric target ~substitution ~provided =
+  of_term_at ~evaluating:[] context metric target ~substitution ~provided

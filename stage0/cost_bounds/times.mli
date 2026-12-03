@@ -6,5 +6,4 @@ val of_term :
   Mir.operand Mir.target ->
   substitution:Types.substitution ->
   provided:(Path.t -> string -> Callees.named option) ->
-  function_value:(Mir.operand -> Model.charge option) ->
   Model.charge option

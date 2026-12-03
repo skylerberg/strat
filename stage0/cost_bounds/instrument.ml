@@ -250,7 +250,6 @@ let resolve_callee_extra walker ~(call : Mir.call) ~(formula : Mir.formula) ~sub
   | Visited_value -> None
   | Callee_cost_term { metric; callee } ->
       Times.of_term walker.context metric callee ~substitution ~provided:(provided_named walker)
-        ~function_value:(fun operand -> function_value_charge walker metric operand)
   | Callback_cost_term { metric; function_value } -> (
       match function_value with
       | Use { place = { root = Local local; projections = [] }; _ } -> (
@@ -846,7 +845,7 @@ let select_storage_copy walker clause element =
     if is_plain walker element then Some Model.nothing
     else
       Times.of_term walker.context metric (copy_target element) ~substitution:Types.no_substitution
-        ~provided:(provided_named walker) ~function_value:(fun _ -> None)
+        ~provided:(provided_named walker)
   in
   match metric_of clause with
   | None -> Charged Model.nothing
@@ -1312,8 +1311,7 @@ let budget_term walker clause site =
                          (Own_bound { clause = clause.owner; callee = path }))))
           | Callee_cost_term { metric; callee } ->
               Times.of_term walker.context metric callee ~substitution:clause.substitution
-                ~provided:(provided_named walker) ~function_value:(fun operand ->
-                  function_value_charge walker metric operand)
+                ~provided:(provided_named walker)
           | Callback_cost_term { metric; function_value } ->
               callback_atom walker clause formula metric function_value)
         defined.extras
