@@ -429,6 +429,7 @@ exactly, so under an `==` clause it is the check `ExactChargesEqual`.
 |---|---|
 | A named function or method | Its clauses on the resource, with its parameters bound to the call's arguments |
 | A derived method, or the `copy` of a type that is `Copyable` by its fields | One step, plus the same method on each field, where a field's `copy` is charged as a `Copy` of the field; a copy of an indirect variant also allocates its block, as its `Construct` does. A scalar's method is the one step. A type that the expansion reaches again is defined through itself and has no bound, a check that fails. `time(T.method)` of such a method, as a caller values it, is the same sum over the type's fields, the largest over a sum type's variants; it has no value when a field's has none, as for a storage, whose copy costs its length, or when the expansion reaches the type again. |
+| `Copy` of a view, or of a `Plain` value | Nothing: a copy of a view views the same value. The copied type is the copy's result, so a view nested in it, as in `List[view String]`, stays a view. |
 | `Copy` of a storage | One step, plus `length` steps, plus a call of the element's `copy` for each element. At most one allocation, so an `==` bound on `allocations` cannot count it; `capacity` units of `allocated_bytes` under `O`, and the check `UnknownBlockSize` under `<=` or `==` |
 | An intrinsic | Its clauses in `intrinsic_contracts`, as any callee. An intrinsic whose cost a potential pays, such as `storage_set_capacity`, states an exact bound, so coins pay for it (R4). |
 | A capability method through a `provide` block | The provided `impl`'s clauses, in its constants |
@@ -712,9 +713,12 @@ enclosing loop, for each clause of the definition:
 The pass reads the definition's recursion cycle from the call edges,
 extended with an edge from each definition to the owner of each monomial
 of each potential it measures. A call of a member of the cycle is
-charged, for each clause, `CycleFactor` times the shape of the callee's
-matching `O` clause at the call's arguments, minus `ΔΦ` for an amortized
-one. A callee with no matching `O` clause is `CallHasNoBound`. A monomial
+charged, for each clause, the callee's `<=` and `==` bounds on the
+resource when it states any, selected as any callee's: such a bound hides
+no constant, and the induction proves it with the cycle's other clauses.
+Otherwise the call is charged `CycleFactor` times the shape of the
+callee's matching `O` clause at the call's arguments, minus `ΔΦ` for an
+amortized one. A callee with neither is `CallHasNoBound`. A monomial
 that names a constant of a member of the cycle is the check
 `CycleOfConstants`, asserted where the charge is made; a potential
 written in the constants of a function that raises it is such a cycle

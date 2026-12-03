@@ -100,7 +100,7 @@ let rec resolve (lookups : Context.lookups) (target : Mir.operand Mir.target) =
             {
               trait;
               name;
-              self_type = Types.erase_views self_type;
+              self_type = Types.strip_view self_type;
               derived = Some (Path.Method { owner = impl; name });
             }
       | Impl { impl; substitution } | Derived_for_view { viewed = impl; substitution } ->
@@ -109,7 +109,7 @@ let rec resolve (lookups : Context.lookups) (target : Mir.operand Mir.target) =
                (Path.Method { owner = impl; name })
                instantiation ~fixed:substitution)
       | Bound -> (
-          match Types.erase_views self_type with
+          match Types.strip_view self_type with
           | Parameter _ | Projection _ ->
               let trait_generics =
                 (Interface.Definition.read_trait_interface lookups.interface trait.trait)

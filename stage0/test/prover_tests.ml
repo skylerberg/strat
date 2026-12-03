@@ -2283,6 +2283,10 @@ let () =
       expect_proven Fixtures.Prover.potential_of_an_unsigned_field);
   Harness.test "the time of a derived method is one step and its fields' times" (fun () ->
       expect_proven Fixtures.Prover.time_of_a_derived_method);
+  Harness.test "a call in the recursion cycle is charged its callee's exact limit" (fun () ->
+      expect_proven Fixtures.Prover.recursion_under_an_exact_bound);
+  Harness.test "a copy of a view copies no value" (fun () ->
+      expect_proven Fixtures.Prover.copy_of_a_view_under_an_exact_bound);
   Harness.test "calls of a capability's method are counted" (fun () ->
       expect_proven Fixtures.Prover.meter_ticks_counted);
   Harness.test

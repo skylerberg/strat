@@ -483,8 +483,13 @@ let select_by_bounds walker clause (named : Callees.named) invocation ~before_af
   in
   select_least candidates ~charge ~growth
 
+let states_limit clause (candidate : Callees.clause) =
+  matches_resource clause candidate
+  && match candidate.cost.bound with At_most _ | Exactly _ -> true | Order_of _ -> false
+
 let select_for_named walker clause (named : Callees.named) invocation ~before_after =
   if Context.is_in_cycle walker.context named.path then
+    let limits = List.filter (states_limit clause) named.clauses in
     let matching =
       List.find_opt
         (fun (candidate : Callees.clause) ->
@@ -493,9 +498,11 @@ let select_for_named walker clause (named : Callees.named) invocation ~before_af
           && match candidate.cost.bound with Order_of _ -> true | _ -> false)
         named.clauses
     in
-    match (matching, walker.region.kind) with
-    | _, Lambda_region -> Fails Cycle_of_constants
-    | Some candidate, _ -> (
+    match (walker.region.kind, limits, matching) with
+    | Lambda_region, _, _ -> Fails Cycle_of_constants
+    | _, _ :: _, _ ->
+        select_by_bounds walker clause { named with clauses = limits } invocation ~before_after
+    | _, [], Some candidate -> (
         let growth =
           match candidate.cost.bound with
           | Order_of growth -> evaluate_at walker candidate invocation growth
@@ -509,7 +516,7 @@ let select_for_named walker clause (named : Callees.named) invocation ~before_af
             Charged
               (refund_potential clause ~is_amortized:candidate.cost.amortized ~before_after charge)
         | None -> Fails Callee_cost_undefined)
-    | None, _ -> Fails Call_has_no_bound
+    | _, [], None -> Fails Call_has_no_bound
   else if callee_mentions_time_of walker clause named.path then
     match metric_of clause with
     | Some metric -> (
@@ -806,7 +813,7 @@ let select_atom walker clause atom_of =
   | None -> Charged Model.nothing
 
 let project_argument ~self_type projection field_type (argument : Mir.argument) =
-  if Types.equal (Types.erase_views (Mir.extract_operand_type argument.value)) self_type then
+  if Types.equal (Types.strip_view (Mir.extract_operand_type argument.value)) self_type then
     match argument.value with
     | Use { place; origin; _ } | Borrow { place; origin; _ } | Take { place; origin; _ } ->
         ( {
@@ -847,6 +854,8 @@ let copy_target self_type : Mir.operand Mir.target =
 let is_plain walker ty =
   Interface.Impls.is_plain walker.context.lookups.interface ~list_bounds:walker.context.bounds ty
 
+let copies_plainly walker ty = Types.is_view ty || is_plain walker ty
+
 let select_block_allocation clause =
   match (metric_of clause, clause.shape) with
   | Some Allocations, _ | Some Allocated_bytes, Order _ ->
@@ -865,7 +874,7 @@ let select_literal_copy clause (literal : Language.Literal.t) =
 let select_storage_copy walker clause element value =
   let length = read_storage Storage_length element value in
   let element_copy metric =
-    if is_plain walker element then Some Model.nothing
+    if copies_plainly walker element then Some Model.nothing
     else
       Times.of_term walker.context metric (copy_target element) ~substitution:Types.no_substitution
         ~provided:(provided_named walker)
@@ -898,11 +907,7 @@ let rec select_call_at ~expanding walker clause invocation ~before_after =
   | By_fields { trait; name; self_type; _ } ->
       select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
   | Bound_method { self_type; declared } -> (
-      let states_limit (candidate : Callees.clause) =
-        matches_resource clause candidate
-        && match candidate.cost.bound with At_most _ | Exactly _ -> true | Order_of _ -> false
-      in
-      match List.filter states_limit declared.clauses with
+      match List.filter (states_limit clause) declared.clauses with
       | [] ->
           select_atom walker clause (fun metric ->
               Bound_method { self_type; method_ = declared.path; metric })
@@ -990,7 +995,7 @@ and select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
         match (is_copy, projected, values) with
         | true, [ (argument, _) ], [ value ] ->
             select_copy ~expanding:(self_type :: expanding) walker clause ~origin:call.origin
-              argument.value value
+              ~copied_type:field.field_type argument.value value
         | true, _, _ -> Fails Call_has_no_bound
         | false, _, _ ->
             select_call_at ~expanding:(self_type :: expanding) walker clause
@@ -1014,7 +1019,7 @@ and select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
   let self_value =
     List.find_map
       (fun ((argument : Mir.argument), value) ->
-        if Types.equal (Types.erase_views (Mir.extract_operand_type argument.value)) self_type then
+        if Types.equal (Types.strip_view (Mir.extract_operand_type argument.value)) self_type then
           Some value
         else None)
       (List.combine call.arguments invocation.values)
@@ -1075,13 +1080,12 @@ and select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
             | Some _ | None -> Fails Call_has_no_bound)
         | _ -> Fails Call_has_no_bound)
 
-and select_copy ~expanding walker clause ~origin (operand : Mir.operand) value =
-  let copied_type = Types.erase_views (Mir.extract_operand_type operand) in
+and select_copy ~expanding walker clause ~origin ~copied_type (operand : Mir.operand) value =
   match operand with
   | Use { place = { root = Literal { value = literal; _ }; projections = [] }; _ }
   | Borrow { place = { root = Literal { value = literal; _ }; projections = [] }; _ } ->
       select_literal_copy clause literal
-  | _ when is_plain walker copied_type -> Charged Model.nothing
+  | _ when copies_plainly walker copied_type -> Charged Model.nothing
   | _ -> (
       match (copied_type, clause.resource) with
       | Named { path; arguments = [ Type element ] }, _
@@ -1167,7 +1171,12 @@ and operand_local : Mir.operand -> int option = function
       Some local
   | Use _ | Borrow _ | Take _ | Immediate _ -> None
 
-and rvalue_charge walker ~origin (rvalue : Mir.rvalue) =
+and copy_result_type walker (target : Mir.place) (operand : Mir.operand) =
+  match target with
+  | { root = Local local; projections = [] } -> walker.body.locals.(local).type_
+  | _ -> Types.strip_view (Mir.extract_operand_type operand)
+
+and rvalue_charge walker ~origin ~(target : Mir.place) (rvalue : Mir.rvalue) =
   match rvalue with
   | Construct { variant; type_; _ } when is_indirect_variant walker.context type_ variant ->
       Some select_block_allocation
@@ -1175,7 +1184,10 @@ and rvalue_charge walker ~origin (rvalue : Mir.rvalue) =
       Some (fun clause -> select_intrinsic clause (Scalar operation) (List.map read_value operands))
   | Copy operand ->
       Some
-        (fun clause -> select_copy ~expanding:[] walker clause ~origin operand (read_value operand))
+        (fun clause ->
+          select_copy ~expanding:[] walker clause ~origin
+            ~copied_type:(copy_result_type walker target operand)
+            operand (read_value operand))
   | Specification
       (Quantified { range = Over_range { start; stop; inclusive }; parameter; matches; body; _ }) ->
       Some (quantifier_charge walker ~start ~stop ~inclusive ~parameter ~blocks:[ matches; body ])
@@ -1191,10 +1203,10 @@ and pure_statement_charges walker ~is_conditional (statement : Mir.statement) =
   | Basic (Call { call; destination }) -> [ (call_charge walker call ~destination, is_conditional) ]
   | Basic (Lend { call; part }) ->
       [ (call_charge walker call ~destination:(Some (make_place part)), is_conditional) ]
-  | Basic (Assign { value; _ }) ->
+  | Basic (Assign { target; value }) ->
       List.map
         (fun select -> (select, is_conditional))
-        (Option.to_list (rvalue_charge walker ~origin:statement.origin value))
+        (Option.to_list (rvalue_charge walker ~origin:statement.origin ~target value))
   | Choose { choice = Conditional { condition; then_; else_ }; _ } ->
       list_pure_charges walker ~is_conditional condition
       @ list_pure_charges walker ~is_conditional:true then_
@@ -1263,8 +1275,8 @@ and select_pure_items items ~start clause =
           else Charged (Model.plus sum charge))
     (Charged start) items
 
-let charge_rvalue walker ~origin (rvalue : Mir.rvalue) =
-  match rvalue_charge walker ~origin rvalue with
+let charge_rvalue walker ~origin ~target (rvalue : Mir.rvalue) =
+  match rvalue_charge walker ~origin ~target rvalue with
   | Some select -> charge_region walker ~origin select
   | None -> []
 
@@ -2054,7 +2066,7 @@ and instrument_choice walker : Mir.choice -> Mir.choice =
 and instrument_statement walker (statement : Mir.statement) : Mir.statement list =
   let origin = statement.origin in
   match statement.kind with
-  | Basic (Assign { value; _ }) -> charge_rvalue walker ~origin value @ [ statement ]
+  | Basic (Assign { target; value }) -> charge_rvalue walker ~origin ~target value @ [ statement ]
   | Basic (Call { destination; call }) ->
       let before, after = charge_call ~site:After_call walker call ~destination in
       before @ [ statement ] @ after
