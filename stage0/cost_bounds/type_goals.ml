@@ -32,7 +32,7 @@ let instrument_type (lookups : Context.lookups) ~path =
           parameters = [ 0 ];
           captures = [];
           locals = [| self |];
-          code = { statements = []; value = None };
+          statements = [];
           is_functional = false;
           value_type = None;
           modifies = [];
@@ -83,12 +83,5 @@ let instrument_type (lookups : Context.lookups) ~path =
       in
       Some
         (Ghosts.finish ghosts
-           {
-             code with
-             body =
-               {
-                 body with
-                 code = { statements = context.entry @ nonnegative @ covered; value = None };
-               };
-           })
+           { code with body = { body with statements = context.entry @ nonnegative @ covered } })
   | _ -> None

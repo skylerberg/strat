@@ -265,7 +265,7 @@ and body = {
   parameters : local list;
   captures : local list;
   locals : local_info array;
-  code : block;
+  statements : statement list;
   is_functional : bool;
   value_type : Types.ty option;
   modifies : Types.modified list;

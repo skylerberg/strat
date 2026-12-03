@@ -585,7 +585,7 @@ let rec body_may_abort (lookups : lookups) instance ~lambdas (body : Mir.body) ~
     body_may_abort lookups instance ~lambdas lambdas.(index) ~may_abort
   in
   let aborts = ref false in
-  Mir.iter_run_block
+  Mir.iter_run_statements
     (fun statement ->
       if
         is_abort_site lookups instance statement
@@ -605,7 +605,7 @@ let rec body_may_abort (lookups : lookups) instance ~lambdas (body : Mir.body) ~
               call.arguments
         | _ -> false
       then aborts := true)
-    body.code;
+    body.statements;
   !aborts
 
 let has_abort_site (lookups : lookups) path =

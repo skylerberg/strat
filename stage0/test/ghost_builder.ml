@@ -17,19 +17,12 @@ let make_local_info kind type_ origin : Mir.local_info =
   { kind; type_; origin; has_several_bindings = false; is_bound_from_a_local = false }
 
 let find_first_origin (code : Mir.t) =
-  match code.body.code.statements with
+  match code.body.statements with
   | first :: _ -> first.origin
   | [] -> failwith "a body with no statement"
 
 let prepend statements (code : Mir.t) =
-  {
-    code with
-    body =
-      {
-        code.body with
-        code = { code.body.code with statements = statements @ code.body.code.statements };
-      };
-  }
+  { code with body = { code.body with statements = statements @ code.body.statements } }
 
 type parameter_key = Read_local of Mir.local_kind | Position of int
 
@@ -232,7 +225,7 @@ let is_return (statement : Mir.statement) =
   match statement.kind with Jump (Return _) -> true | _ -> false
 
 let find_statement is_wanted (code : Mir.t) =
-  match List.find_opt is_wanted code.body.code.statements with
+  match List.find_opt is_wanted code.body.statements with
   | Some statement -> statement
   | None -> failwith "the body has no such statement"
 
@@ -247,14 +240,7 @@ let rewrite_first is_wanted rewrite (code : Mir.t) =
     | statement :: rest -> statement :: replace rest
     | [] -> failwith "the body has no such statement"
   in
-  {
-    code with
-    body =
-      {
-        code.body with
-        code = { code.body.code with statements = replace code.body.code.statements };
-      };
-  }
+  { code with body = { code.body with statements = replace code.body.statements } }
 
 let append (block : Mir.block) statements =
   { block with statements = block.statements @ statements }

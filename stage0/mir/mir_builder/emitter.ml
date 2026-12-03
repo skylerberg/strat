@@ -666,7 +666,7 @@ let finish ?(captures = []) ?(is_functional = false) ?value_type ?(modifies = []
     parameters;
     captures;
     locals = collect_locals builder;
-    code = { statements = statements builder; value = None };
+    statements = statements builder;
     is_functional;
     value_type;
     modifies;

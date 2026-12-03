@@ -331,7 +331,7 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
   (match
      emit
        { break_ = None; continue_ = None; loop_provides = 0; task_provides = []; provides = 0 }
-       (entry, []) body.code.statements
+       (entry, []) body.statements
    with
   | None -> ()
   | Some _ -> raise_bug "a body whose end control reaches");

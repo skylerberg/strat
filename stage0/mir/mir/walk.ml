@@ -138,6 +138,10 @@ let visit_statement_places visit (statement : Tree.statement) =
       ()
 
 let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
+  visit_statements ~on_locals ~on_value visit block.statements;
+  Option.iter on_value block.value
+
+and visit_statements ~on_locals ~on_value visit statements =
   List.iter
     (fun (statement : Tree.statement) ->
       visit statement;
@@ -156,8 +160,7 @@ let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
       | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _ ->
           ());
       List.iter (visit_block ~on_locals ~on_value visit) (list_nested_blocks statement))
-    block.statements;
-  Option.iter on_value block.value
+    statements
 
 and visit_formula ~on_locals ~on_value visit (formula : Tree.formula) =
   on_locals formula.locals;
@@ -177,7 +180,7 @@ and visit_loop ~on_locals ~on_value visit (loop : Tree.loop) =
 
 and visit_body ~on_locals ~on_value visit (body : Tree.body) =
   on_locals body.locals;
-  visit_block ~on_locals ~on_value visit body.code
+  visit_statements ~on_locals ~on_value visit body.statements
 
 and visit_ghost_function ~on_locals ~on_value visit (ghost_function : Tree.ghost_function) =
   match ghost_function.definition with
@@ -212,16 +215,18 @@ let list_ghost_calls ghost_function =
     ghost_function;
   List.rev !callees
 
-let rec iter_run_block visit (block : Tree.block) =
+let rec iter_run_statements visit statements =
   List.iter
     (fun (statement : Tree.statement) ->
       visit statement;
       List.iter (iter_run_block visit) (list_nested_blocks statement))
-    block.statements
+    statements
+
+and iter_run_block visit (block : Tree.block) = iter_run_statements visit block.statements
 
 let iter_run_bodies visit (body : Tree.body) lambdas =
-  iter_run_block visit body.code;
-  Array.iter (fun (lambda : Tree.body) -> iter_run_block visit lambda.code) lambdas
+  iter_run_statements visit body.statements;
+  Array.iter (fun (lambda : Tree.body) -> iter_run_statements visit lambda.statements) lambdas
 
 let iter_run_code visit (code : Tree.t) = iter_run_bodies visit code.body code.lambdas
 
@@ -281,7 +286,7 @@ let classify_changed_part (changed : changed) =
 let list_parameter_arguments (call : Tree.call) =
   List.filter (fun (argument : Tree.argument) -> not argument.is_lent_capture) call.arguments
 
-let list_changed_places ~list_modified (blocks : Tree.block list) =
+let list_changed_places ~list_modified (statements : Tree.statement list) =
   let changed = ref [] in
   let note origin place = changed := { origin; place; is_elements = false } :: !changed in
   let note_passed origin callee position place =
@@ -315,7 +320,7 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
       call.arguments
   in
   let note_local origin local = note origin { Tree.root = Local local; projections = [] } in
-  let rec visit (block : Tree.block) =
+  let rec visit statements =
     List.iter
       (fun (statement : Tree.statement) ->
         let origin = statement.origin in
@@ -345,10 +350,12 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
         | Yield (Use _ | Take _ | Immediate _)
         | Jump (Return _ | Break | Continue | Unreachable | Written_unreachable | Todo) ->
             ());
-        List.iter visit (list_nested_blocks statement))
-      block.statements
+        List.iter
+          (fun (nested : Tree.block) -> visit nested.statements)
+          (list_nested_blocks statement))
+      statements
   in
-  List.iter visit blocks;
+  visit statements;
   List.rev !changed
 
 let find_callee (statement : Tree.statement) : Tree.callee option =

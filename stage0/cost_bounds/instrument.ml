@@ -1113,7 +1113,9 @@ and quantifier_charge walker ~start ~stop ~inclusive ~parameter ~blocks =
            match changed.place.root with
            | Local local -> Some local
            | Constant _ | Literal _ -> None)
-         (Mir.list_changed_places ~list_modified:(fun _ _ -> None) blocks)
+         (Mir.list_changed_places
+            ~list_modified:(fun _ _ -> None)
+            (List.concat_map (fun (block : Mir.block) -> block.statements) blocks))
   in
   let items = List.concat_map (list_pure_charges walker ~is_conditional:false) blocks in
   let size = Term.subtract (read_value stop) (read_value start) in
@@ -1512,7 +1514,9 @@ let list_changed_locals (blocks : Mir.block list) =
   List.filter_map
     (fun (changed : Mir.changed) ->
       match changed.place.root with Local local -> Some local | Constant _ | Literal _ -> None)
-    (Mir.list_changed_places ~list_modified:(fun _ _ -> None) blocks)
+    (Mir.list_changed_places
+       ~list_modified:(fun _ _ -> None)
+       (List.concat_map (fun (block : Mir.block) -> block.statements) blocks))
 
 let changed_parts walker (blocks : Mir.block list) ~cursor ~origin =
   List.filter_map
@@ -1833,14 +1837,17 @@ let list_block_definitions (block : Mir.block) =
   List.concat_map list_defined_locals block.statements
 
 let rec instrument_block walker (block : Mir.block) : Mir.block =
+  { block with statements = instrument_statements walker block.statements }
+
+and instrument_statements walker statements =
   let _, instrumented =
     List.fold_left
       (fun (walker, instrumented) statement ->
         ( { walker with defined = list_defined_locals statement @ walker.defined },
           List.rev_append (instrument_statement walker statement) instrumented ))
-      (walker, []) block.statements
+      (walker, []) statements
   in
-  { block with statements = List.rev instrumented }
+  List.rev instrumented
 
 and instrument_choice walker : Mir.choice -> Mir.choice = function
   | Conditional { condition; then_; else_ } ->
@@ -2173,17 +2180,11 @@ let parameter_mode (body : Mir.body) local : Language.Mode.t =
 
 let instrument_body walker (body : Mir.body) ~entry =
   let origin =
-    match body.code.statements with first :: _ -> first.origin | [] -> walker.context.origin
+    match body.statements with first :: _ -> first.origin | [] -> walker.context.origin
   in
-  let instrumented = instrument_block walker body.code in
-  let end_goals = return_goals walker ~origin ~returned:body.code.value in
   {
     body with
-    code =
-      {
-        instrumented with
-        statements = entry () @ pay walker ~origin @ instrumented.statements @ end_goals;
-      };
+    statements = entry () @ pay walker ~origin @ instrument_statements walker body.statements;
   }
 
 type lambda_site = { function_type : Types.function_type; site : Source.origin }
@@ -2191,7 +2192,7 @@ type lambda_site = { function_type : Types.function_type; site : Source.origin }
 let list_lambda_sites (code : Mir.t) =
   let sites = ref [] in
   let visit (body : Mir.body) =
-    Mir.iter_run_block
+    Mir.iter_run_statements
       (fun (statement : Mir.statement) ->
         match statement.kind with
         | Basic (Call { call; _ } | Lend { call; _ }) ->
@@ -2215,7 +2216,7 @@ let list_lambda_sites (code : Mir.t) =
                 sites := (lambda, { function_type; site = statement.origin }) :: !sites
             | _ -> ())
         | _ -> ())
-      body.code
+      body.statements
   in
   visit code.body;
   Array.iter visit code.lambdas;

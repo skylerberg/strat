@@ -411,7 +411,7 @@ let compute_changes ?(also = []) (environment : State.environment) run
               (Call_edges.list_callee_modified_parts
                  ~read_signature:(Contracts.read_signature environment)
                  environment.lookups.interface symbolic_state.substitution)
-            blocks)
+            (List.concat_map (fun (block : Mir.block) -> block.statements) blocks))
       @ List.concat_map list_parts also
       @ List.map
           (fun ghost : State.changed_part ->
@@ -1375,7 +1375,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
                                  symbolic_state.substitution call.callee.target)
                                 .target
                           | _ -> None)
-                        (List.rev code.body.code.statements);
+                        (List.rev code.body.statements);
                   };
               })
         holds;
@@ -1424,15 +1424,17 @@ let read_formula (symbolic_state : State.symbolic_state) (formula : Mir.formula)
 let read_body (start : State.symbolic_state) ~(lambdas : Mir.body array) (body : Mir.body) =
   let run = make_run ~locals:body.locals ~lambdas in
   let start = State.enter_body start in
-  let rec list_returned_locals (block : Mir.block) =
+  let rec list_returned_locals statements =
     List.concat_map
       (fun (statement : Mir.statement) ->
         (match statement.kind with
           | Resume { exits; _ } ->
               List.filter_map (fun (exit : Mir.early_exit) -> exit.returned) exits
           | _ -> [])
-        @ List.concat_map list_returned_locals (Mir.list_nested_blocks statement))
-      block.statements
+        @ List.concat_map
+            (fun (nested : Mir.block) -> list_returned_locals nested.statements)
+            (Mir.list_nested_blocks statement))
+      statements
   in
   let start =
     List.fold_left
@@ -1440,9 +1442,10 @@ let read_body (start : State.symbolic_state) ~(lambdas : Mir.body array) (body :
         let ty = Encoding.substitute_type symbolic_state body.locals.(local).type_ in
         State.bind symbolic_state (Locals.make_key run.infos local) ty
           (Encoding.arrive symbolic_state "returned" ty))
-      start (list_returned_locals body.code)
+      start
+      (list_returned_locals body.statements)
   in
-  match collect_exits run (fun () -> read_statements start run body.code.statements) with
+  match collect_exits run (fun () -> read_statements start run body.statements) with
   | Some _, _ -> Facts.raise_bug "a body whose end control reaches"
   | None, exits ->
       List.fold_left

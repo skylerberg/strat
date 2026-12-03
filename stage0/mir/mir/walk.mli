@@ -2,6 +2,7 @@ val list_nested_blocks : Tree.statement -> Tree.block list
 val iter_code : (Tree.statement -> unit) -> Tree.t -> unit
 val list_ghost_calls : Tree.ghost_function -> int list
 val iter_run_block : (Tree.statement -> unit) -> Tree.block -> unit
+val iter_run_statements : (Tree.statement -> unit) -> Tree.statement list -> unit
 val iter_run_code : (Tree.statement -> unit) -> Tree.t -> unit
 val iter_run_nested : (Tree.statement -> unit) -> Tree.nested_tree -> unit
 val list_assigned_ghosts : Tree.block list -> int list
@@ -21,7 +22,7 @@ val list_parameter_arguments : Tree.call -> Tree.argument list
 
 val list_changed_places :
   list_modified:(Tree.callee -> int -> Types.modified list option) ->
-  Tree.block list ->
+  Tree.statement list ->
   changed list
 
 val find_callee : Tree.statement -> Tree.callee option

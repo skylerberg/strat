@@ -828,17 +828,18 @@ let join_branch_results ends =
   in
   (joined_state, value)
 
-let rec walk_block walk state (block : Mir.block) =
-  let state =
-    List.fold_left
-      (fun state statement ->
-        match state with
-        | Some state -> walk_statement walk state statement
-        | None ->
-            ignore (walk_statement walk empty_state statement);
-            None)
-      (Some state) block.statements
-  in
+let rec walk_statements walk state statements =
+  List.fold_left
+    (fun state statement ->
+      match state with
+      | Some state -> walk_statement walk state statement
+      | None ->
+          ignore (walk_statement walk empty_state statement);
+          None)
+    (Some state) statements
+
+and walk_block walk state (block : Mir.block) =
+  let state = walk_statements walk state block.statements in
   ( state,
     match (state, block.value) with Some state, Some value -> relate_operand state value | _ -> []
   )
@@ -888,7 +889,7 @@ and walk_lambda walk state body (captures : Mir.capture list) =
       start
       (List.mapi (fun position local -> (position, local)) lambda.parameters)
   in
-  ignore (walk_block walk start lambda.code)
+  ignore (walk_statements walk start lambda.statements)
 
 and walk_nested_code walk state (code : Mir.nested_tree) =
   let nested =
@@ -922,7 +923,7 @@ and walk_nested_code walk state (code : Mir.nested_tree) =
         | Temporary | Lent _ -> start)
       empty_state code.body.parameters
   in
-  ignore (walk_block nested start code.body.code)
+  ignore (walk_statements nested start code.body.statements)
 
 and walk_statement walk state (statement : Mir.statement) =
   let origin = Call_edges.locate_call statement in
@@ -996,9 +997,7 @@ and walk_statement walk state (statement : Mir.statement) =
       in
       let when_true, when_false = walk_condition walk looping condition in
       Option.iter (fun tested -> ignore (walk_block walk tested body)) when_true;
-      Option.iter
-        (fun tested -> ignore (walk_block walk tested { statements = failed; value = None }))
-        when_false;
+      Option.iter (fun tested -> ignore (walk_statements walk tested failed)) when_false;
       Some looping
   | Choose { target; choice = Connective { connective; left; right } } -> (
       let when_true, when_false = walk_connective walk state connective left right in
@@ -1130,7 +1129,7 @@ let list_sites (lookups : Call_edges.lookups) ~instance (code : Mir.t) =
       empty_state
       (List.mapi (fun position local -> (position, local)) code.body.parameters)
   in
-  ignore (walk_block walk start code.body.code);
+  ignore (walk_statements walk start code.body.statements);
   iter_called_statements
     (fun statement ->
       let origin = Call_edges.locate_call statement in

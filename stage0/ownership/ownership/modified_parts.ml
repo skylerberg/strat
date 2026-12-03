@@ -74,7 +74,7 @@ let check_body (context : Context.context) ~function_ ~(modifies : Types.modifie
                (Call_edges.list_callee_modified_parts
                   ~read_signature:(Interface.Impls.read_signature interface)
                   interface Types.no_substitution)
-             [ body.code ])
+             body.statements)
       in
       let reported = ref [] in
       List.iter

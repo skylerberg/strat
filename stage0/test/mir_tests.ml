@@ -469,7 +469,7 @@ let () =
         List.filter_map
           (fun (statement : Mir.statement) ->
             match statement.kind with While { body; _ } -> Some body | _ -> None)
-          built.body.code.statements
+          built.body.statements
       in
       (match loops with
       | [ body ] ->
@@ -490,8 +490,6 @@ let () =
                  body.statements)
           then Harness.fail "the loop's body holds no `if` that a `break` leaves"
       | loops -> Harness.fail "the body's code holds %d loops" (List.length loops));
-      if built.body.code.value <> None then
-        Harness.fail "control reaches the end of the body's code";
       if
         not
           (List.exists
