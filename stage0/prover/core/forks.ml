@@ -76,10 +76,9 @@ let leave_other_branches (symbolic_state : State.symbolic_state) others exit =
     (Kernel.forget_changes left_early (List.concat_map fst others))
     others
 
-let read (symbolic_state : State.symbolic_state) origin ~concurrent branches =
-  if concurrent then
-    Obligations.check_ruled_out_uses symbolic_state origin
-      (Types.make_capability_set [ Capability (Well_known.make_path Tasks) ]);
+let read (symbolic_state : State.symbolic_state) origin branches =
+  Obligations.check_ruled_out_uses symbolic_state origin
+    (Types.make_capability_set [ Capability (Well_known.make_path Tasks) ]);
   let alone = List.map (read_alone symbolic_state) branches in
   let ended = read_end_of_every_branch symbolic_state branches alone in
   let with_outcomes = List.combine branches alone in
@@ -92,4 +91,4 @@ let read (symbolic_state : State.symbolic_state) origin ~concurrent branches =
          alone)
   in
   let joined = Kernel.join_states (Option.to_list ended @ left) in
-  if concurrent then Option.map Amounts.spend_wait_for_tasks joined else joined
+  Option.map Amounts.spend_wait_for_tasks joined

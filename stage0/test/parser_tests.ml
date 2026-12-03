@@ -225,7 +225,7 @@ let () =
   Harness.test "nested blocks without expressions count toward the limit" (fun () ->
       let text =
         "fn f() {\n"
-        ^ String.concat "" (List.init 300 (fun _ -> "parallel {\n"))
+        ^ String.concat "" (List.init 300 (fun _ -> "concurrent {\n"))
         ^ String.concat "" (List.init 300 (fun _ -> "}\n"))
         ^ "}"
       in
@@ -792,8 +792,6 @@ let () =
         "(while (< low high) (invariant (<= high length)) (decreases (- high low) 1) (block todo))";
       Parse_support.expect_statement "for (index, element) in mut scores.enumerate() {}"
         "(for (record index element) (mut (call (. scores enumerate))) (block))";
-      Parse_support.expect_statement "parallel for player in mut players {}"
-        "(parallel-for player (mut players) (block))";
       Parse_support.expect_statement "concurrent for message in receiver.messages() {}"
         "(concurrent-for message (call (. receiver messages)) (block))";
       Parse_support.expect_statement "for index: UInt8 in 0..10 {}"
@@ -803,8 +801,8 @@ let () =
   Harness.test "a tuple pattern is a list of patterns after let, var, and for" (fun () ->
       Parse_support.expect_statement "for name, count in counts {}"
         "(for (tuple name count) counts (block))";
-      Parse_support.expect_statement "parallel for _, player in mut players {}"
-        "(parallel-for (tuple _ player) (mut players) (block))";
+      Parse_support.expect_statement "concurrent for _, player in mut players {}"
+        "(concurrent-for (tuple _ player) (mut players) (block))";
       Parse_support.expect_statement "let low, high = span" "(let (tuple low high) span)";
       Parse_support.expect_statement "var low, Some(high) = span else { return }"
         "(var (tuple low (Some high)) span (else (block (return))))");
@@ -818,9 +816,7 @@ let () =
   Harness.test "a loop has at most one decreases" (fun () ->
       Parse_support.expect_body_error "while a\n  decreases b\n  decreases c\n{}"
         ~code:Repeated_clause ~at:"decreases c");
-  Harness.test "parallel, concurrent, and proof" (fun () ->
-      Parse_support.expect_statement "parallel {\n  let a = 1\n  let b = 2\n}"
-        "(parallel (block (let a 1) (let b 2)))";
+  Harness.test "concurrent and proof" (fun () ->
       Parse_support.expect_statement "concurrent {\n  let a = f()\n  g()\n}"
         "(concurrent (block (let a (call f)) (call g)))";
       Parse_support.expect_statement "proof {\n  lemma()\n}" "(proof (block (call lemma)))");

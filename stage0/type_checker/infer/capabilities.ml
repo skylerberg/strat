@@ -39,11 +39,6 @@ let find_implemented_capability scope : Types.capability option =
 let make_restricted_scope ?enclosing ~allowed restriction =
   make_scope ~allowed (Restricted { restriction; enclosing })
 
-let make_parallel_scope ~enclosing restriction =
-  make_restricted_scope ~enclosing
-    ~allowed:(Types.make_capability_set [ Built_in Panic; Built_in Run_forever ])
-    restriction
-
 let make_no_capabilities_scope restriction =
   make_restricted_scope ~allowed:Types.no_capabilities restriction
 
@@ -310,10 +305,6 @@ and check_block checking scope (body : Core.block) =
 
 and check_statement checking scope (statement : Core.statement) =
   match statement.kind with
-  | Parallel branches ->
-      List.iter
-        (check_statement checking (make_parallel_scope ~enclosing:scope Parallel_branch))
-        branches
   | Concurrent branches ->
       use_capabilities checking scope statement.origin ~subject:Concurrent_block
         (Types.make_capability_set [ tasks ]);
@@ -344,7 +335,6 @@ and check_statement checking scope (statement : Core.statement) =
       check_loop_clauses checking clauses;
       check_block checking
         (match mode with
-        | Parallel -> make_parallel_scope ~enclosing:scope Parallel_for
         | Sequential -> scope
         | Concurrent ->
             use_capabilities checking scope statement.origin ~subject:Concurrent_for_loop

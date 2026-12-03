@@ -92,12 +92,8 @@ type problem =
   | Chain_too_long of { limit : int }
   | Misspelled_cost_word of { category : cost_word; words : string list; found : string }
   | Echo_in_specification
-  | Try_in_parallel
-  | Return_in_parallel
   | Loop_exit_outside_loop of loop_exit
   | Loop_exit_across_lambda of loop_exit
-  | Break_in_parallel_for
-  | Loop_exit_from_parallel_branch of loop_exit
   | Misplaced_callback_requires
   | Misplaced_callback_ensures
   | Misplaced_proof

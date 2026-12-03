@@ -45,10 +45,9 @@ type action =
 
 type position = { block : Mir.Graph.block; index : int }
 type step = { action : action; origin : Source.origin }
-type fork_join_block = { schedule : Language.Loop_mode.t; branches : position list list }
+type fork_join_block = { branches : position list list }
 
 type fork_join_loop = {
-  schedule : Language.Loop_mode.t;
   body : position list;
   pattern_locals : Mir.source_local list;
   temporaries : Mir.local list;
@@ -1005,10 +1004,9 @@ let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
     Array.to_list body.blocks
     |> List.filter_map (fun (basic : Mir.Graph.basic_block) ->
         match basic.terminator with
-        | Fork { concurrent; branches; _ } ->
+        | Fork { branches; _ } ->
             Some
               {
-                schedule = (if concurrent then Concurrent else Parallel);
                 branches =
                   List.map
                     (fun (branch : Mir.Graph.branch) -> list_positions branch.blocks)
@@ -1020,11 +1018,9 @@ let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
     Array.to_list (Array.mapi (fun block basic -> (block, basic)) body.blocks)
     |> List.filter_map (fun (loop_block, (basic : Mir.Graph.basic_block)) ->
         match basic.terminator with
-        | For { body = inside; blocks; loop = { schedule = Parallel | Concurrent; _ } as loop; _ }
-          ->
+        | For { body = inside; blocks; loop = { schedule = Concurrent; _ }; _ } ->
             Some
               {
-                schedule = loop.schedule;
                 body =
                   List.filter
                     (fun position ->

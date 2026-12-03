@@ -17,7 +17,7 @@ let begins_expression = function
   | _ -> false
 
 let begins_statement = function
-  | Token.Keyword (Let | Var | For | While | Parallel | Concurrent | Proof | Assert) -> true
+  | Token.Keyword (Let | Var | For | While | Concurrent | Proof | Assert) -> true
   | kind -> begins_expression kind
 
 let ends_statement = function

@@ -211,7 +211,7 @@ let walk_statement_children visit (statement : Syntax.statement) =
       visit.expression condition;
       List.iter (walk_loop_clause visit) clauses;
       walk_block visit body
-  | Parallel body | Concurrent body | Proof body -> walk_block visit body
+  | Concurrent body | Proof body -> walk_block visit body
   | Statement_error -> ()
 
 let walk_constant visit = function

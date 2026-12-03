@@ -143,15 +143,9 @@ let () =
     (fun () ->
       expect_with_each_thread_count ~expected:"total 2000\n"
         (tally ^ Fixtures.Concurrent.nested_task_groups));
-  Codegen_support.test
-    "on threads, each run of a concurrent for and of a parallel for has its own drop flags"
-    (fun () ->
-      expect_threaded ~expected:"total 3000\nparallel total 2000\n"
+  Codegen_support.test "on threads, each run of a concurrent for has its own drop flags" (fun () ->
+      expect_threaded ~expected:"total 3000\n"
         (tally ^ Fixtures.Concurrent.loops_with_drop_flags_run_repeatedly));
-  Codegen_support.test "on threads, tasks run parallel blocks and loops with any number of threads"
-    (fun () ->
-      expect_with_each_thread_count ~expected:"total 40064\n"
-        (tally ^ Fixtures.Concurrent.parallel_fib));
   Codegen_support.test
     "on threads, a task that leaves its thread in a coroutine resumes with any number of threads"
     (fun () ->
@@ -214,3 +208,118 @@ let () =
       expect_with_each_thread_count
         ~expected:"ended by SIGTERM, ended by SIGTERM\nended by signal 13, ended by signal 13\n"
         Fixtures.Concurrent.children_signalling_themselves_from_tasks)
+
+let () =
+  Codegen_support.test
+    "a coroutine runs when resumed, switches back when it suspends, and ends when it returns"
+    (fun () ->
+      let work : Ground.function_type =
+        {
+          parameters = [ (Read, Codegen_support.uint64) ];
+          result = Codegen_support.unit;
+          uses = [];
+        }
+      in
+      let environment =
+        [
+          ( "count",
+            Lowered.Pointer
+              { target = Codegen_support.value Codegen_support.int32; writable = true } );
+        ]
+      in
+      let count = Codegen_support.at ~projections:[ Deref; Field "count"; Deref ] 2 in
+      let add amount = Lowered.Assign (count, Binary (Add, Copy count, amount)) in
+      let coroutine =
+        Codegen_support.function_ ~parameters:[ 0; 1; 4 ] ~environment
+          [
+            Codegen_support.local ~name:"environment" (Raw (Nullable_pointer Opaque));
+            Codegen_support.local ~name:"item" (Codegen_support.value Codegen_support.uint64);
+            Codegen_support.local (Pointer { target = Environment 0; writable = false });
+            Codegen_support.local (Codegen_support.value Codegen_support.int32);
+            Codegen_support.local ~name:"capabilities" Convention.capabilities;
+          ]
+          [
+            Codegen_support.block
+              [
+                Assign (Codegen_support.at 2, Use (Codegen_support.copy 0));
+                Assign (Codegen_support.at 3, Convert (Codegen_support.copy 1, Integer Int32));
+                add (Codegen_support.copy 3);
+                Call { target = Intrinsic Coroutine_suspend; arguments = []; result = Discarded };
+                add (Codegen_support.constant_int32 10);
+              ]
+              (Return None);
+          ]
+      in
+      let resume into : Lowered.statement =
+        Call
+          {
+            target = Intrinsic Coroutine_resume;
+            arguments = [ Codegen_support.copy 3 ];
+            result = Returned (Codegen_support.at into);
+          }
+      in
+      let add_amount amount =
+        Lowered.Assign (Codegen_support.at 6, Binary (Add, Codegen_support.copy 6, amount))
+      in
+      Codegen_support.expect_status 112
+        [
+          Codegen_support.entry ~nested:[ coroutine ]
+            [
+              Codegen_support.local ~name:"count" (Codegen_support.value Codegen_support.int32);
+              Codegen_support.local (Environment 0);
+              Codegen_support.local (Codegen_support.value (Function work));
+              Codegen_support.local (Codegen_support.value Codegen_support.uint64);
+              Codegen_support.local (Raw Bool);
+              Codegen_support.local (Raw Bool);
+              Codegen_support.local (Codegen_support.value Codegen_support.int32);
+              Codegen_support.local (Codegen_support.value Codegen_support.int32);
+              Codegen_support.local (Codegen_support.value Codegen_support.int32);
+            ]
+            [
+              Codegen_support.block
+                [
+                  Assign (Codegen_support.at 0, Use (Codegen_support.constant_int32 0));
+                  Assign
+                    ( Codegen_support.at ~projections:[ Field "count" ] 1,
+                      Use (Address { place = Codegen_support.at 0; writable = true }) );
+                  Assign
+                    ( Codegen_support.at 2,
+                      Function_value
+                        {
+                          code = Nested 0;
+                          environment =
+                            Some (Address { place = Codegen_support.at 1; writable = false });
+                        } );
+                  Call
+                    {
+                      target = Intrinsic Coroutine_start;
+                      arguments =
+                        [
+                          Copy (Builtin_records.Function_value.project_code (Codegen_support.at 2));
+                          Copy
+                            (Builtin_records.Function_value.project_environment
+                               (Codegen_support.at 2));
+                          Constant (Integer (UInt64, Z.one));
+                        ];
+                      result = Returned (Codegen_support.at 3);
+                    };
+                  resume 4;
+                  Assign (Codegen_support.at 6, Use (Codegen_support.copy 0));
+                  resume 5;
+                  Assign (Codegen_support.at 7, Convert (Codegen_support.copy 4, Integer Int32));
+                  Assign (Codegen_support.at 8, Convert (Codegen_support.copy 5, Integer Int32));
+                  Assign
+                    ( Codegen_support.at 7,
+                      Binary (Multiply, Codegen_support.copy 7, Codegen_support.constant_int32 100)
+                    );
+                  Assign
+                    ( Codegen_support.at 8,
+                      Binary (Multiply, Codegen_support.copy 8, Codegen_support.constant_int32 50)
+                    );
+                  add_amount (Codegen_support.copy 0);
+                  add_amount (Codegen_support.copy 7);
+                  add_amount (Codegen_support.copy 8);
+                ]
+                (Return (Some (Codegen_support.copy 6)));
+            ];
+        ])

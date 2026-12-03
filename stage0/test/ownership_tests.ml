@@ -558,12 +558,13 @@ let () =
 
 let () =
   Harness.test
-    "one branch of a `parallel` block cannot mutate the place that another branch's view views"
+    "one branch of a `concurrent` block cannot mutate the place that another branch's view views"
     (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.parallel_branch_mutating_a_viewed_list
+      expect_one_diagnostic
+        Fixtures.Ownership.concurrent_branch_mutating_a_place_another_branch_views
         "ownership.data_race");
-  Harness.test "two branches of a `parallel` block can read through views of one place" (fun () ->
-      expect_fine Fixtures.Ownership.parallel_branches_reading_one_view)
+  Harness.test "two branches of a `concurrent` block can read through views of one place" (fun () ->
+      expect_fine Fixtures.Ownership.concurrent_branches_reading_one_view)
 
 let () =
   let make = Fixtures.Ownership.make in
@@ -646,12 +647,6 @@ let () =
      `Array`" (fun () ->
       expect_one_diagnostic ~says:"Only a `List` or an `Array`"
         (pair ^ Fixtures.Ownership.concurrent_for_changing_elements_of_a_pair)
-        "ownership.data_race");
-  Harness.test
-    "a `parallel for` cannot change the elements of a collection that is not a `List` or an `Array`"
-    (fun () ->
-      expect_one_diagnostic ~says:"`parallel for`"
-        (pair ^ Fixtures.Ownership.parallel_for_changing_elements_of_a_pair)
         "ownership.data_race");
   Harness.test "a `concurrent for` can mutate the elements of a `List`" (fun () ->
       expect_fine (pair ^ Fixtures.Ownership.concurrent_for_mutating_rows));
@@ -936,10 +931,7 @@ let () =
       expect_one_diagnostic Fixtures.Ownership.associated_type_that_grows_its_type
         "types.recursion_limit" ~says:"needs more than 64 nested types");
   Harness.test "a lending method can lend from a `return` inside a loop" (fun () ->
-      expect_fine Fixtures.Ownership.bag_lending_from_a_loop);
-  Harness.test "a `parallel` branch cannot mutate a place that another branch uses" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.parallel_branches_bumping_and_reading
-        "ownership.data_race")
+      expect_fine Fixtures.Ownership.bag_lending_from_a_loop)
 
 let () =
   let bag = "type Bag(items: List[Int64])\n\n" in
@@ -965,15 +957,16 @@ let () =
   Harness.test "a loop body cannot pass `mut` the collection that the loop iterates over" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.loop_pushing_onto_its_list
         "ownership.mutated_while_viewed");
-  Harness.test "a `parallel for` cannot pass `mut` a place from outside the loop" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.parallel_for_pushing_onto_an_outer_list
+  Harness.test "a `concurrent for` cannot pass `mut` a place from outside the loop" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.concurrent_for_pushing_onto_an_outer_list
         "ownership.data_race");
-  Harness.test "a `parallel for` cannot assign a place from outside the loop, even inside a branch"
+  Harness.test
+    "a `concurrent for` cannot assign a place from outside the loop, even inside a branch"
     (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.parallel_for_assigning_an_outer_var
+      expect_one_diagnostic Fixtures.Ownership.concurrent_for_assigning_an_outer_var
         "ownership.data_race");
-  Harness.test "a `parallel for` can mutate its own element and locals" (fun () ->
-      expect_fine Fixtures.Ownership.parallel_for_mutating_its_element_and_locals);
+  Harness.test "a `concurrent for` can mutate its own element and locals" (fun () ->
+      expect_fine Fixtures.Ownership.concurrent_for_mutating_its_element_and_locals);
   Harness.test "a call cannot take a view of a place that another argument moves" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.call_viewing_and_moving_one_list
         "ownership.mutated_while_viewed");
@@ -1304,10 +1297,10 @@ let () =
     (fun () ->
       let actual = count_disjoint_obligations Fixtures.Ownership.two_mut_ranges_of_one_list in
       if actual <> 1 then Harness.fail "%d obligations" actual);
-  Harness.test "`parallel` branches that mutate two elements produce one `Disjoint` obligation"
+  Harness.test "`concurrent` branches that mutate two elements produce one `Disjoint` obligation"
     (fun () ->
       let actual =
-        count_disjoint_obligations Fixtures.Ownership.parallel_branches_assigning_two_elements
+        count_disjoint_obligations Fixtures.Ownership.concurrent_branches_assigning_two_elements
       in
       if actual <> 1 then Harness.fail "%d obligations" actual);
   Harness.test
@@ -1991,13 +1984,15 @@ let () =
           }\n")
         "ownership.conflicting_loan");
   Harness.test
-    "parallel branches allow reading unmodified fields alongside modifies and reject races"
+    "concurrent branches allow reading unmodified fields alongside modifies and reject races"
     (fun () ->
       expect_fine
         (scanner
-       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
+       ^ "fn check(scanner: mut Scanner) -> UInt64\n\
+         \  uses Tasks\n\
+          {\n\
          \  let word = scanner.source.substring(0, to: 3)\n\
-         \  parallel {\n\
+         \  concurrent {\n\
          \    report(mut scanner, message: \"bad\")\n\
          \    let a = read_text(scanner.source)\n\
          \    let b = word.length()\n\
@@ -2006,8 +2001,10 @@ let () =
           }\n");
       expect_one_diagnostic
         (scanner
-       ^ "fn check(scanner: mut Scanner) {\n\
-         \  parallel {\n\
+       ^ "fn check(scanner: mut Scanner)\n\
+         \  uses Tasks\n\
+          {\n\
+         \  concurrent {\n\
          \    report(mut scanner, message: \"bad\")\n\
          \    mut scanner.source.push_byte(33)\n\
          \  }\n\
@@ -2015,8 +2012,10 @@ let () =
         "ownership.data_race";
       Support.expect_codes ~check
         (scanner
-       ^ "fn check(scanner: mut Scanner) {\n\
-         \  parallel {\n\
+       ^ "fn check(scanner: mut Scanner)\n\
+         \  uses Tasks\n\
+          {\n\
+         \  concurrent {\n\
          \    report(mut scanner, message: \"bad\")\n\
          \    bump(mut scanner)\n\
          \  }\n\
@@ -2024,8 +2023,10 @@ let () =
         [ "ownership.data_race"; "ownership.data_race" ];
       expect_one_diagnostic
         (scanner
-       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
-         \  parallel {\n\
+       ^ "fn check(scanner: mut Scanner) -> UInt64\n\
+         \  uses Tasks\n\
+          {\n\
+         \  concurrent {\n\
          \    report(mut scanner, message: \"bad\")\n\
          \    let n = scanner.diagnostics.length()\n\
          \  }\n\
@@ -2034,8 +2035,10 @@ let () =
         "ownership.data_race";
       expect_one_diagnostic
         (scanner
-       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
-         \  parallel {\n\
+       ^ "fn check(scanner: mut Scanner) -> UInt64\n\
+         \  uses Tasks\n\
+          {\n\
+         \  concurrent {\n\
          \    report(mut scanner, message: \"bad\")\n\
          \    let n = read_whole(scanner)\n\
          \  }\n\
@@ -2242,9 +2245,7 @@ let () =
       Support.expect_codes ~check
         Fixtures.Ownership.capture_modifying_function_called_in_two_branches
         [ "ownership.data_race"; "ownership.data_race" ]);
-  Harness.test "a parallel for cannot call a function that may modify its captures" (fun () ->
-      expect_one_diagnostic ~says:"whose type says that it may modify its captures"
-        Fixtures.Ownership.capture_modifying_function_called_in_a_parallel_for "ownership.data_race";
+  Harness.test "a concurrent for cannot call a function that may modify its captures" (fun () ->
       expect_one_diagnostic ~says:"whose type says that it may modify its captures"
         Fixtures.Ownership.capture_modifying_function_called_in_a_concurrent_for
         "ownership.data_race");

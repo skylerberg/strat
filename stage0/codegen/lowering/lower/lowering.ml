@@ -44,7 +44,7 @@ type spawn_loop = {
   element : Ground.ty;
 }
 
-type schedule = Sequential | Chunked | Spawned of spawn_loop
+type schedule = Sequential | Spawned of spawn_loop
 type result_slot = Through of Lowered.local | Returned_in of Lowered.local | No_result
 
 type state = {
@@ -81,8 +81,6 @@ let enter_item context ~item (code : Definitions.code) =
     Option.map (fun _ : Lowered.site -> { definition = code.definition; offset = 0 }) code.written
   in
   enter context ~builder:(Emit_c.Ir_builder.create ?site context.env ~item) (make_frame code)
-
-let may_fork state = state.frame.exit = None
 
 let allocate_local state ?name ty : Lowered.place =
   Lowered.make_local_place (Emit_c.Ir_builder.allocate_local state.builder ?name ty)

@@ -1426,22 +1426,19 @@ and lower_statement builder (node : Core.statement) =
               | _ -> ())
           | None -> ()
           end
-      | Parallel branches | Concurrent branches ->
-          let concurrent = match node.kind with Concurrent _ -> true | _ -> false in
+      | Concurrent branches ->
           let branches =
             List.mapi
               (fun index (branch : Core.statement) ->
                 Emitter.build_block builder (fun () ->
-                    if concurrent then
-                      Emitter.run_in_task builder
-                        (Mir.Branch { fork = node.id; index })
-                        (fun () -> lower_statement builder branch)
-                    else lower_statement builder branch;
+                    Emitter.run_in_task builder
+                      (Mir.Branch { fork = node.id; index })
+                      (fun () -> lower_statement builder branch);
                     if Emitter.reaches builder then Some Emitter.unit_value else None))
               branches
           in
           Emitter.start_group builder node.id origin;
-          Emitter.emit builder (Fork { fork = node.id; concurrent; branches }) origin;
+          Emitter.emit builder (Fork { fork = node.id; branches }) origin;
           Emitter.resume_group builder node.id origin;
           if List.exists (fun (branch : Mir.block) -> branch.value = None) branches then
             Emitter.jump builder Unreachable origin

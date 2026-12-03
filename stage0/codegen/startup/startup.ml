@@ -821,43 +821,9 @@ static void truss_descriptors_poll(const int32_t *descriptors, size_t count) {
   free(waited);
 }
 
-struct truss_branch {
-  void (*run)(void *environment);
-  void *environment;
-};
-
-struct truss_worker;
-
-struct truss_job {
-  void (*run)(void *environment);
-  void *environment;
-  _Atomic(struct truss_worker *) thief;
-  atomic_int done;
-};
-
-#define TRUSS_QUEUE 256
 #define TRUSS_MAXIMUM_WORKERS 256
 #define TRUSS_MAXIMUM_SPARES 256
-#define TRUSS_GRAINS_PER_WORKER 8
 
-struct truss_worker {
-  _Alignas(64) _Atomic(int64_t) top;
-  _Alignas(64) _Atomic(int64_t) bottom;
-  uint64_t random;
-  _Alignas(64) _Atomic(struct truss_job *) jobs[TRUSS_QUEUE];
-  _Alignas(64) atomic_size_t joiners;
-  pthread_mutex_t join_lock;
-  pthread_cond_t join_wake;
-};
-
-static struct truss_worker truss_workers[TRUSS_MAXIMUM_WORKERS + TRUSS_MAXIMUM_SPARES];
-static atomic_size_t truss_worker_count;
-static _Thread_local struct truss_worker *truss_self;
-
-__attribute__((noinline)) static struct truss_worker *truss_worker_self(void) {
-  __asm__ __volatile__("");
-  return truss_self;
-}
 static uint32_t truss_requested_workers;
 static size_t truss_pool_workers = 1;
 static pthread_once_t truss_pool_once = PTHREAD_ONCE_INIT;
@@ -873,91 +839,11 @@ static void truss_task_run(struct truss_task *task);
 static atomic_int truss_blocked;
 static void truss_spare_ensure(void);
 
-static int truss_offer(struct truss_worker *worker, struct truss_job *job) {
-  int64_t bottom = atomic_load_explicit(&worker->bottom, memory_order_relaxed);
-  int64_t top = atomic_load_explicit(&worker->top, memory_order_acquire);
-  if (bottom - top >= TRUSS_QUEUE) return 0;
-  atomic_store_explicit(&worker->jobs[bottom % TRUSS_QUEUE], job, memory_order_relaxed);
-  atomic_store(&worker->bottom, bottom + 1);
-  return 1;
-}
-
-static struct truss_job *truss_take_back(struct truss_worker *worker) {
-  int64_t bottom = atomic_load_explicit(&worker->bottom, memory_order_relaxed) - 1;
-  atomic_store_explicit(&worker->bottom, bottom, memory_order_relaxed);
-  atomic_thread_fence(memory_order_seq_cst);
-  int64_t top = atomic_load_explicit(&worker->top, memory_order_relaxed);
-  struct truss_job *job = NULL;
-  if (top <= bottom) {
-    job = atomic_load_explicit(&worker->jobs[bottom % TRUSS_QUEUE], memory_order_relaxed);
-    if (top == bottom) {
-      if (!atomic_compare_exchange_strong_explicit(&worker->top, &top, top + 1, memory_order_seq_cst,
-                                                   memory_order_relaxed))
-        job = NULL;
-      atomic_store_explicit(&worker->bottom, bottom + 1, memory_order_relaxed);
-    }
-  } else {
-    atomic_store_explicit(&worker->bottom, bottom + 1, memory_order_relaxed);
-  }
-  return job;
-}
-
-static struct truss_job *truss_steal(struct truss_worker *victim) {
-  int64_t top = atomic_load_explicit(&victim->top, memory_order_acquire);
-  atomic_thread_fence(memory_order_seq_cst);
-  int64_t bottom = atomic_load_explicit(&victim->bottom, memory_order_acquire);
-  if (top >= bottom) return NULL;
-  struct truss_job *job = atomic_load_explicit(&victim->jobs[top % TRUSS_QUEUE], memory_order_relaxed);
-  if (!atomic_compare_exchange_strong_explicit(&victim->top, &top, top + 1, memory_order_seq_cst,
-                                               memory_order_relaxed))
-    return NULL;
-  return job;
-}
-
-static struct truss_job *truss_find(struct truss_worker *self) {
-  size_t count = atomic_load(&truss_worker_count);
-  self->random = self->random * 6364136223846793005ULL + 1442695040888963407ULL;
-  size_t start = (size_t)(self->random >> 33) % count;
-  for (size_t offset = 0; offset < count; offset++) {
-    struct truss_worker *victim = &truss_workers[(start + offset) % count];
-    if (victim == self) continue;
-    struct truss_job *job = truss_steal(victim);
-    if (job != NULL) return job;
-  }
-  return NULL;
-}
-
-static int truss_has_job(struct truss_worker *worker) {
-  return atomic_load(&worker->top) < atomic_load(&worker->bottom);
-}
-
-static int truss_any_job(void) {
-  size_t count = atomic_load(&truss_worker_count);
-  for (size_t index = 0; index < count; index++)
-    if (truss_has_job(&truss_workers[index])) return 1;
-  return 0;
-}
-
-static void truss_wake(int everyone) {
+static void truss_wake(void) {
   if (atomic_load(&truss_idle_runners) == 0) return;
   pthread_mutex_lock(&truss_pool_lock);
-  if (everyone) pthread_cond_broadcast(&truss_pool_wake);
-  else pthread_cond_signal(&truss_pool_wake);
+  pthread_cond_broadcast(&truss_pool_wake);
   pthread_mutex_unlock(&truss_pool_lock);
-}
-
-static void truss_wake_joiners(struct truss_worker *worker) {
-  if (atomic_load(&worker->joiners) == 0) return;
-  pthread_mutex_lock(&worker->join_lock);
-  pthread_cond_broadcast(&worker->join_wake);
-  pthread_mutex_unlock(&worker->join_lock);
-}
-
-static void truss_run_stolen(struct truss_worker *self, struct truss_job *job) {
-  atomic_store_explicit(&job->thief, self, memory_order_release);
-  job->run(job->environment);
-  atomic_store(&job->done, 1);
-  truss_wake_joiners(self);
 }
 
 static void truss_rest(unsigned idle) {
@@ -975,48 +861,10 @@ static void truss_rest(unsigned idle) {
 static void truss_sleep(atomic_int *done) {
   pthread_mutex_lock(&truss_pool_lock);
   atomic_fetch_add(&truss_idle_runners, 1);
-  if (!(done != NULL && atomic_load(done)) && !truss_any_job() && atomic_load(&truss_run_count) == 0)
+  if (!(done != NULL && atomic_load(done)) && atomic_load(&truss_run_count) == 0)
     pthread_cond_wait(&truss_pool_wake, &truss_pool_lock);
   atomic_fetch_sub(&truss_idle_runners, 1);
   pthread_mutex_unlock(&truss_pool_lock);
-}
-
-static pthread_once_t truss_join_locks_once = PTHREAD_ONCE_INIT;
-
-static void truss_join_locks_start(void) {
-  for (size_t index = 0; index < TRUSS_MAXIMUM_WORKERS + TRUSS_MAXIMUM_SPARES; index++) {
-    pthread_mutex_init(&truss_workers[index].join_lock, NULL);
-    pthread_cond_init(&truss_workers[index].join_wake, NULL);
-  }
-}
-
-static void truss_sleep_on_thief(struct truss_worker *thief, atomic_int *done) {
-  pthread_once(&truss_join_locks_once, truss_join_locks_start);
-  atomic_fetch_add(&truss_blocked, 1);
-  truss_spare_ensure();
-  pthread_mutex_lock(&thief->join_lock);
-  atomic_fetch_add(&thief->joiners, 1);
-  if (!atomic_load(done) && !truss_has_job(thief)) pthread_cond_wait(&thief->join_wake, &thief->join_lock);
-  atomic_fetch_sub(&thief->joiners, 1);
-  pthread_mutex_unlock(&thief->join_lock);
-  atomic_fetch_sub(&truss_blocked, 1);
-}
-
-static void truss_join(struct truss_worker *self, struct truss_job *job) {
-  unsigned idle = 0;
-  while (!atomic_load_explicit(&job->done, memory_order_acquire)) {
-    struct truss_worker *thief = atomic_load_explicit(&job->thief, memory_order_acquire);
-    struct truss_job *descendant = thief == NULL ? NULL : truss_steal(thief);
-    if (descendant != NULL) {
-      truss_run_stolen(self, descendant);
-      idle = 0;
-    } else if (++idle < 40 || thief == NULL) {
-      truss_rest(idle);
-    } else {
-      truss_sleep_on_thief(thief, &job->done);
-      idle = 0;
-    }
-  }
 }
 
 static void truss_runner_signals(void) {
@@ -1030,16 +878,12 @@ static void truss_runner_signals(void) {
   pthread_sigmask(SIG_SETMASK, &all, NULL);
 }
 
-static void truss_run_until(struct truss_worker *self, atomic_int *done) {
+static void truss_run_until(atomic_int *done) {
   unsigned idle = 0;
   while (done == NULL || !atomic_load(done)) {
     struct truss_task *task = truss_run_pop();
-    struct truss_job *job = task == NULL ? truss_find(self) : NULL;
     if (task != NULL) {
       truss_task_run(task);
-      idle = 0;
-    } else if (job != NULL) {
-      truss_run_stolen(self, job);
       idle = 0;
     } else if (++idle < 40) {
       truss_rest(idle);
@@ -1051,11 +895,10 @@ static void truss_run_until(struct truss_worker *self, atomic_int *done) {
 }
 
 static void *truss_worker_main(void *argument) {
-  struct truss_worker *self = argument;
-  truss_self = self;
+  (void)argument;
   truss_runner_signals();
   truss_thread_signal_stack_install();
-  truss_run_until(self, NULL);
+  truss_run_until(NULL);
   return NULL;
 }
 
@@ -1080,104 +923,12 @@ static void truss_pool_start(void) {
   pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
   pthread_mutex_lock(&truss_spare_lock);
   while ((long)truss_pool_workers < count) {
-    size_t index = atomic_load(&truss_worker_count);
-    truss_workers[index].random = (uint64_t)index + 1;
     pthread_t thread;
-    if (pthread_create(&thread, &attributes, truss_worker_main, &truss_workers[index]) != 0) break;
-    atomic_store(&truss_worker_count, index + 1);
+    if (pthread_create(&thread, &attributes, truss_worker_main, NULL) != 0) break;
     truss_pool_workers += 1;
   }
   pthread_mutex_unlock(&truss_spare_lock);
   pthread_attr_destroy(&attributes);
-}
-
-static void truss_fork(struct truss_worker *self, struct truss_branch first, struct truss_branch second) {
-  struct truss_job job;
-  job.run = second.run;
-  job.environment = second.environment;
-  atomic_init(&job.thief, NULL);
-  atomic_init(&job.done, 0);
-  if (!truss_offer(self, &job)) {
-    first.run(first.environment);
-    second.run(second.environment);
-    return;
-  }
-  truss_wake(0);
-  truss_wake_joiners(self);
-  first.run(first.environment);
-  struct truss_job *back = truss_take_back(self);
-  if (back == &job) second.run(second.environment);
-  else if (back == NULL) truss_join(self, &job);
-  else truss_runtime_compiler_bug();
-}
-
-struct truss_branches {
-  const struct truss_branch *branches;
-  uint64_t count;
-};
-
-static void truss_branches_run(void *argument) {
-  const struct truss_branches *all = argument;
-  if (all->count == 1) {
-    all->branches[0].run(all->branches[0].environment);
-    return;
-  }
-  struct truss_branches low = {all->branches, all->count / 2};
-  struct truss_branches high = {all->branches + low.count, all->count - low.count};
-  truss_fork(truss_worker_self(), (struct truss_branch){truss_branches_run, &low},
-             (struct truss_branch){truss_branches_run, &high});
-}
-
-void truss_runtime_parallel(const struct truss_branch *branches, uint64_t count) {
-  if (count == 0) truss_runtime_compiler_bug();
-  pthread_once(&truss_pool_once, truss_pool_start);
-  if (truss_pool_workers == 1) {
-    for (uint64_t index = 0; index < count; index++) branches[index].run(branches[index].environment);
-    return;
-  }
-  struct truss_branches all = {branches, count};
-  truss_branches_run(&all);
-}
-
-struct truss_range {
-  void (*body)(void *environment, uint64_t first, uint64_t last);
-  void *environment;
-  uint64_t first;
-  uint64_t last;
-  uint64_t grain;
-};
-
-static void truss_range_run(void *argument) {
-  struct truss_range range = *(const struct truss_range *)argument;
-  struct truss_worker *self = truss_worker_self();
-  for (;;) {
-    if (range.last - range.first >= range.grain && !truss_has_job(self)) {
-      struct truss_range low = range;
-      struct truss_range high = range;
-      low.last = range.first + (range.last - range.first) / 2;
-      high.first = low.last + 1;
-      truss_fork(self, (struct truss_branch){truss_range_run, &low},
-                 (struct truss_branch){truss_range_run, &high});
-      return;
-    }
-    uint64_t last = range.last - range.first < range.grain ? range.last : range.first + range.grain - 1;
-    range.body(range.environment, range.first, last);
-    if (last == range.last) return;
-    range.first = last + 1;
-  }
-}
-
-void truss_runtime_parallel_range(void (*body)(void *environment, uint64_t first, uint64_t last),
-                              void *environment, uint64_t first, uint64_t last) {
-  if (first > last) truss_runtime_compiler_bug();
-  pthread_once(&truss_pool_once, truss_pool_start);
-  if (truss_pool_workers == 1) {
-    body(environment, first, last);
-    return;
-  }
-  struct truss_range whole = {body, environment, first, last,
-                              (last - first) / (TRUSS_GRAINS_PER_WORKER * truss_pool_workers) + 1};
-  truss_range_run(&whole);
 }
 
 struct truss_wait_slot;
@@ -1250,7 +1001,7 @@ static void truss_run_push(struct truss_task *task) {
   truss_run_last = task;
   atomic_fetch_add(&truss_run_count, 1);
   pthread_mutex_unlock(&truss_run_lock);
-  truss_wake(1);
+  truss_wake();
   truss_spare_ensure();
 }
 
@@ -1336,7 +1087,7 @@ static int truss_spares_busy;
 static int truss_spares_called;
 
 static void *truss_spare_main(void *argument) {
-  truss_self = argument;
+  (void)argument;
   truss_runner_signals();
   truss_thread_signal_stack_install();
   for (;;) {
@@ -1369,16 +1120,14 @@ static void truss_spare_ensure(void) {
       truss_spares_called += 1;
       pthread_cond_signal(&truss_spare_wake);
     } else if (truss_spares < TRUSS_MAXIMUM_SPARES) {
-      size_t index = atomic_load(&truss_worker_count);
       pthread_t thread;
       pthread_attr_t attributes;
       truss_thread_attributes(&attributes);
       pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-      if (pthread_create(&thread, &attributes, truss_spare_main, &truss_workers[index]) == 0) {
-        atomic_store(&truss_worker_count, index + 1);
+      if (pthread_create(&thread, &attributes, truss_spare_main, NULL) == 0) {
         truss_spares += 1;
         truss_spares_busy += 1;
-      } else if (index == 1) {
+      } else if (truss_pool_workers + (size_t)truss_spares == 1) {
         truss_out_of_memory();
       }
       pthread_attr_destroy(&attributes);
@@ -2104,7 +1853,7 @@ static void truss_root_run(void *argument, uint64_t item, void *capabilities) {
   (void)capabilities;
   root->code(root->environment, item, 0);
   atomic_store(&root->ended, 1);
-  truss_wake(1);
+  truss_wake();
 }
 
 void truss_runtime_main(void (*code)(void *environment, uint64_t item, void *capabilities), void *environment,
@@ -2112,11 +1861,9 @@ void truss_runtime_main(void (*code)(void *environment, uint64_t item, void *cap
   truss_install_signal_dispositions();
   if (!truss_runtime_seed_is_forbidden) truss_seed_draw();
   truss_requested_workers = requested_workers;
-  truss_self = &truss_workers[0];
-  atomic_store(&truss_worker_count, 1);
   struct truss_root root = {code, environment, 0};
   truss_task_run(truss_task_new(truss_group_new(NULL), truss_root_run, &root, 0));
-  truss_run_until(&truss_workers[0], &root.ended);
+  truss_run_until(&root.ended);
 }
 
 static void truss_wake_one(uint64_t key) {

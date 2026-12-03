@@ -451,7 +451,7 @@ let rec diverges ~is_never (written : Syntax.statement) =
   match written.kind with
   | Expression value | Let { value; _ } | Assignment { value; _ } -> is_never value
   | While { condition = { kind = True; _ }; body; _ } -> not (Syntax_walk.contains_break body)
-  | Parallel body | Concurrent body -> List.exists (diverges ~is_never) body.statements
+  | Concurrent body -> List.exists (diverges ~is_never) body.statements
   | _ -> false
 
 let declare state (name : Syntax.name) type_ ~binding ~mode =

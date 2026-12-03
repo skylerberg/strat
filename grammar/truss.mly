@@ -3,7 +3,7 @@
 
 %token ASSERT BREAK CAPABILITY CONCURRENT CONTINUE COST DECREASES DERIVES ECHO ELSE
 %token ENSURES EXISTS FALSE FN FOR FORALL IF IMPL IN INDIRECT INTERNAL INVARIANT IS LAW LENDS
-%token LET MATCH MODIFIES MUT OPAQUE OWN PARALLEL PROOF PROVIDE PUBLIC REQUIRES RETURN
+%token LET MATCH MODIFIES MUT OPAQUE OWN PROOF PROVIDE PUBLIC REQUIRES RETURN
 %token SELF SELF_TYPE TEST THEOREM TODO TRAIT TRUE TYPE UNLESS UNREACHABLE USE USES
 %token VAR VIEW WHEN WHILE WITH
 
@@ -413,8 +413,6 @@ statement:
   | expression assignment_operator expression { () }
   | FOR binding_pattern IN expression list(loop_clause) newline_opt block { () }
   | WHILE expression list(loop_clause) newline_opt block { () }
-  | PARALLEL block { () }
-  | PARALLEL FOR binding_pattern IN expression list(loop_clause) newline_opt block { () }
   | CONCURRENT block { () }
   | CONCURRENT FOR binding_pattern IN expression list(loop_clause) newline_opt block { () }
   | PROOF block { () }

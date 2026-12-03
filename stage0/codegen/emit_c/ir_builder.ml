@@ -384,9 +384,6 @@ let list_statement_written_or_addressed : Lowered.statement -> Lowered.local lis
       list_operands_addressed (left :: right :: (Option.to_list reported @ Option.to_list trace))
   | Drop place | Free_block { place; _ } -> list_place_written_or_addressed place
   | Echo { text; length; _ } -> list_operands_addressed [ text; length ]
-  | Fork { branches } -> list_operands_addressed (List.map snd branches)
-  | Fork_range { environment; first; last; _ } ->
-      list_operands_addressed [ environment; first; last ]
 
 let list_terminator_addressed : Lowered.terminator -> Lowered.local list = function
   | Goto _ | Unreachable -> []

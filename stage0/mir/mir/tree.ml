@@ -237,7 +237,7 @@ and statement_kind =
       bindings : block;
       body : block;
     }
-  | Fork of { fork : node; concurrent : bool; branches : block list }
+  | Fork of { fork : node; branches : block list }
   | Provide of { target : place; provided : provided list; can_use_tasks : bool; body : block }
   | Resume of { winner : local; exits : early_exit list }
   | Yield of operand

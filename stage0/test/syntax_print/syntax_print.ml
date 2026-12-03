@@ -314,10 +314,7 @@ and show_statement (statement : Syntax.statement) =
       make_form (show_assignment operator) [ show_expression target; show_expression value ]
   | For { mode; pattern = bound; annotation; iterable; clauses; body } ->
       make_form
-        (match mode with
-        | Sequential -> "for"
-        | Parallel -> "parallel-for"
-        | Concurrent -> "concurrent-for")
+        (match mode with Sequential -> "for" | Concurrent -> "concurrent-for")
         ([
            show_pattern bound;
            show_optional (fun type_ -> ": " ^ show_type_expression type_) annotation;
@@ -328,7 +325,6 @@ and show_statement (statement : Syntax.statement) =
   | While { condition; clauses; body } ->
       make_form "while"
         ((show_expression condition :: list show_loop_clause clauses) @ [ show_block body ])
-  | Parallel body -> make_form "parallel" [ show_block body ]
   | Concurrent body -> make_form "concurrent" [ show_block body ]
   | Proof body -> make_form "proof" [ show_block body ]
   | Assert { value; by } ->

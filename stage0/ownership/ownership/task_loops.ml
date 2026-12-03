@@ -17,7 +17,7 @@ let check context (mir : Mir.Graph.t) =
           match block.terminator with
           | For
               {
-                loop = { schedule = (Parallel | Concurrent) as schedule; origin; _ };
+                loop = { schedule = Concurrent; origin; _ };
                 iteration;
                 part;
                 elements;
@@ -28,14 +28,10 @@ let check context (mir : Mir.Graph.t) =
               | Some { element = From_call lent; _ } when body.locals.(lent).kind = Lent Mut ->
                   Context.report context
                     (Lent_element_race
-                       {
-                         at = origin;
-                         schedule;
-                         collection = find_collection_type body ~inside lent;
-                       })
+                       { at = origin; collection = find_collection_type body ~inside lent })
               | Some { element = From_call _ | Sequence_element _; _ } | None -> ());
-              match (schedule, iteration) with
-              | Concurrent, Pull _ when Context.is_view context body.locals.(part).type_ ->
+              match iteration with
+              | Pull _ when Context.is_view context body.locals.(part).type_ ->
                   Context.report context
                     (Pulled_view
                        { at = block.terminator_origin; element = body.locals.(part).type_ })

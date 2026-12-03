@@ -174,10 +174,8 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
           Hooks.check state env test Types.bool);
       List.iter (check_loop_clause state env) clauses;
       check_loop_body state env body
-  | Parallel body | Concurrent body ->
-      let concurrent = match written.kind with Concurrent _ -> true | _ -> false in
-      State.reject_in_formula state env (Written written.id)
-        (if concurrent then Concurrent_block else Parallel_block);
+  | Concurrent body ->
+      State.reject_in_formula state env (Written written.id) Concurrent_block;
       List.iter
         (fun (branch : Syntax.statement) ->
           Solver.run_in_statement state env (Written branch.id) (fun () ->

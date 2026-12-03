@@ -6,9 +6,4 @@ type branch = {
   list_changed_parts : State.symbolic_state -> State.changed_part list;
 }
 
-val read :
-  State.symbolic_state ->
-  Source.origin ->
-  concurrent:bool ->
-  branch list ->
-  State.symbolic_state option
+val read : State.symbolic_state -> Source.origin -> branch list -> State.symbolic_state option

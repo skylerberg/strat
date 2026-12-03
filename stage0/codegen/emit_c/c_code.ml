@@ -346,30 +346,6 @@ let render_statement (emission : Emission.t) fc (statement : Lowered.statement) 
             (render_runtime_call "truss_runtime_free"
                [ C_values.render_block_pointer emission text sum variant ])
       | _ -> C_runtime.raise_bug "a block of a place that is not a sum type")
-  | Fork { branches } ->
-      let render_branch (nested, environment) =
-        Text "{ &" ++ Name (Nested_function nested) ++ Text ", (void *)"
-        ++ render_required environment ~description:"an environment"
-        ++ Text " }"
-      in
-      render_line (Text "{")
-      ++ render_line
-           (Text
-              (Printf.sprintf "  const struct truss_branch branches[%d] = { " (List.length branches))
-           ++ C_text.join ", " (List.map render_branch branches)
-           ++ Text " };")
-      ++ render_line
-           (Text (Printf.sprintf "  truss_runtime_parallel(branches, %d);" (List.length branches)))
-      ++ render_line (Text "}")
-  | Fork_range { body; environment; first; last } ->
-      render_call_statement
-        (render_runtime_call "truss_runtime_parallel_range"
-           [
-             Text "&" ++ Name (Nested_function body);
-             Text "(void *)" ++ render_required environment ~description:"an operand";
-             render_required first ~description:"an operand";
-             render_required last ~description:"an operand";
-           ])
 
 let unreachable = "TRUSS_UNREACHABLE();"
 

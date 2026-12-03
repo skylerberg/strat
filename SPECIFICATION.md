@@ -19,7 +19,6 @@ gives the reasons for these rules.
 - [Expressions](#expressions): [Operators](#operators), [Integers](#integers), [Floats](#floats)
 - [Failure](#failure)
 - [Capabilities](#capabilities): [Standard capabilities](#standard-capabilities), [Handles](#handles), [main](#main)
-- [Parallelism](#parallelism)
 - [Concurrency](#concurrency): [Shared state](#shared-state)
 - [Strings](#strings): [Tagged templates](#tagged-templates)
 - [Traits and laws](#traits-and-laws): [Implementations](#implementations), [Associated types](#associated-types), [Associated capability sets](#associated-capability-sets), [Equality](#equality), [Deriving](#deriving), [Method lookup](#method-lookup)
@@ -114,15 +113,15 @@ Reserved everywhere:
 ```text
 assert break capability concurrent continue cost decreases derives echo else
 ensures exists false fn for forall if impl in indirect internal invariant is law
-lends let match modifies mut opaque own parallel proof provide public requires
-return self Self test theorem todo trait true type unless unreachable use uses
-var view when while with
+lends let match modifies mut opaque own proof provide public requires return
+self Self test theorem todo trait true type unless unreachable use uses var
+view when while with
 ```
 
 Reserved for later use, and an error if written:
 
 ```text
-as async await const defer extern loop macro static unsafe where
+as async await const defer extern loop macro parallel static unsafe where
 ```
 
 These words are not reserved. Each has its meaning only where this table
@@ -298,10 +297,9 @@ end a statement and the token after it can begin one, outside `(` and `[`:
      number or string literal, `(`, `[`, `{`, `-`, `!`, `~`, a reserved word,
      or one of the keywords `assert`, `break`, `capability`, `concurrent`,
      `continue`, `echo`, `exists`, `false`, `fn`, `for`, `forall`, `if`,
-     `impl`, `internal`, `law`, `let`, `match`, `mut`, `own`, `parallel`,
-     `proof`, `provide`, `public`, `return`, `self`, `Self`, `test`,
-     `theorem`, `todo`, `trait`, `true`, `type`, `unreachable`, `use`, `var`,
-     `while`.
+     `impl`, `internal`, `law`, `let`, `match`, `mut`, `own`, `proof`,
+     `provide`, `public`, `return`, `self`, `Self`, `test`, `theorem`,
+     `todo`, `trait`, `true`, `type`, `unreachable`, `use`, `var`, `while`.
 3. Several line feeds in a row produce at most one `NEWLINE`.
 4. At the end of the file, a `NEWLINE` follows the last token if it can end a
    statement.
@@ -1174,10 +1172,9 @@ fn Reader.start_word(mut self) -> UInt64
   prior value. A call reads each `mut` parameter as a whole and mutates only
   its listed parts. Views of disjoint unmodified parts remain live across the
   call, may be passed as read-only sibling arguments, and may be read in
-  another `parallel` or `concurrent` branch. Because the callee may still
-  read unlisted parts, those parts must remain initialized at the call and
-  cannot be passed `mut` as sibling arguments or mutated in a sibling
-  `parallel` or `concurrent` branch.
+  another `concurrent` branch. Because the callee may still read unlisted
+  parts, those parts must remain initialized at the call and cannot be passed
+  `mut` as sibling arguments or mutated in a sibling `concurrent` branch.
 - **Any `mut` parameter omitted from `modifies` (or when `modifies` is
   absent) may change completely.**
 - **The body may mutate only the listed parts.** Assignments, `mut`
@@ -1220,8 +1217,7 @@ fn serve(listener: mut Listener)
   terminating functions, and capability parameters propagate it
   ([Capability parameters](#capability-parameters)).
 - `RunForever` has no methods and cannot be implemented by `provide`. A
-  `parallel` branch or quantifier may diverge only if its enclosing function
-  may.
+  quantifier may diverge only if its enclosing function may.
 - A function with unconditional `RunForever` cannot state a `cost time`
   clause. With `RunForever unless C`, any `cost time` clause must have a
   `when` condition implying `C`.
@@ -1574,16 +1570,16 @@ fn for_each(items: List[Item], visit: (fn(Item) modifies captures uses generic G
   alias. Generic code cannot tell that a value of a type parameter may modify
   its captures. Calling the function, or passing it to a parameter whose type
   says `modifies captures`, changes the variables it captured, so:
-  - two branches of a `parallel` or `concurrent` block cannot both call it or
-    pass it on, and the body of a `parallel for` or `concurrent for` cannot
-    ([Parallelism](#parallelism)), which prevents a data race on those
+  - two branches of a `concurrent` block cannot both call it or pass it on,
+    and the body of a `concurrent for` cannot
+    ([Concurrency](#concurrency)), which prevents a data race on those
     variables;
   - a lambda that calls it or passes it on lists it in its `modifies`, and
     cannot assign it.
 - **A function calls the functions it receives with `modifies captures`
   sequentially, one at a time.** Two such functions may modify the same
-  variables, so two branches of a `parallel` or `concurrent` block cannot
-  call or pass on two different ones either. In exchange, one call may take
+  variables, so two branches of a `concurrent` block cannot call or pass on
+  two different ones either. In exchange, one call may take
   several arguments that modify the same variables: two lambdas that list
   the same variable, or one function passed through two parameters.
 - A function whose parameter's type says `modifies captures` is an ordinary
@@ -1921,8 +1917,6 @@ statement = "let" binding_pattern "=" expression [ "else" block ]
           | expression [ assignment_operator expression ]
           | "for" binding_pattern "in" expression { loop_clause } block
           | "while" expression { loop_clause } block
-          | "parallel" block
-          | "parallel" "for" binding_pattern "in" expression { loop_clause } block
           | "concurrent" block
           | "concurrent" "for" binding_pattern "in" expression { loop_clause } block
           | "proof" block
@@ -2168,8 +2162,8 @@ for_each(scores, fn(score) modifies highest { highest = max(highest, score) })
   argument of the call may use or view them, except another lambda that
   lists them too or a function passed to a parameter whose type says
   `modifies captures`; no other variable that the lambda captures may view
-  them; and no other branch of a `parallel` or `concurrent` block may use them
-  while the call runs. Such a lambda cannot be bound, stored,
+  them; and no other branch of a `concurrent` block may use them while the
+  call runs. Such a lambda cannot be bound, stored,
   or returned.
 - Inside the lambda, a listed variable is lent `mut` as a `mut` parameter is:
   the lambda may move out of it, and reinitializes it before it returns.
@@ -2728,39 +2722,6 @@ fn main(arguments: List[String]) -> ExitCode
 a real implementation, and the runtime provides those real implementations
 and nothing else. The program ends when `main` returns or panics.
 
-## Parallelism
-
-```truss
-fn total_score(players: List[Player]) -> Int64
-  cost time O(players.length())
-{
-  let halves = players.split_at(players.length() / 2)
-  parallel {
-    let left = sum_scores(halves.first)
-    let right = sum_scores(halves.second)
-  }
-  left.saturating_add(right)
-}
-```
-
-- A `parallel` block runs each statement directly inside it, a *branch*, at
-  the same time, and ends when all have ended. A `let` in a branch is in
-  scope after the block.
-- **Branches cannot race.** Any branch may read any place, and a place that
-  one branch mutates is used by no other branch. A call that passes a lambda
-  with `modifies` mutates the variables that it lists, and two branches
-  cannot both call or pass on one function that may modify its captures
-  ([Function types](#function-types)).
-- A branch uses no capability except `Panic` and `RunForever`, and only when
-  the enclosing function has it, so a function containing `parallel` stays
-  pure.
-- A branch cannot exit the block with `return`, `break`, `continue`, or `?`.
-- A `parallel` block has the result of running its branches in order, and
-  its `time` is the sum of theirs.
-- `parallel for` runs a loop's iterations at the same time, by the same
-  rules. Its body mutates only its own element and its own variables, and
-  may use `continue`.
-
 ## Concurrency
 
 ```truss
@@ -2775,11 +2736,17 @@ fn profile(id: UserId) -> Result[Profile, DatabaseError]
 }
 ```
 
-- A `concurrent` block runs each branch as a task, and ends when every task
-  has ended. A `concurrent for` runs each iteration as a task. The enclosing
-  function declares `uses Tasks`.
-- Branches follow the rules of `parallel` branches, except that they may use
-  the capabilities of the code around them and may exit the block.
+- A `concurrent` block runs each statement directly inside it, a *branch*, as
+  a task, and ends when every task has ended. A `let` in a branch is in scope
+  after the block. A `concurrent for` runs each iteration as a task. The
+  enclosing function declares `uses Tasks`.
+- **Branches cannot race.** Any branch may read any place, and a place that
+  one branch mutates is used by no other branch. A call that passes a lambda
+  with `modifies` mutates the variables that it lists, and two branches
+  cannot both call or pass on one function that may modify its captures
+  ([Function types](#function-types)). The body of a `concurrent for`
+  mutates only its own element and its own variables.
+- Branches use the capabilities of the code around them.
 - **A branch that exits the block with `?`, `return`, or `break` cancels the
   other branches,** waits for them to end, and then exits. A branch that has
   not started does not start, and the first branch to exit decides where
@@ -2796,13 +2763,13 @@ fn profile(id: UserId) -> Result[Profile, DatabaseError]
 - A function waiting on another task (including any `concurrent` block or
   `concurrent for`) cannot state a `cost time` clause.
 
-Iterations of `parallel for` and `concurrent for` execute concurrently, and
-a `concurrent for` iteration may continue running after the loop advances.
+Iterations of a `concurrent for` execute concurrently, and an iteration may
+continue running after the loop advances.
 
 - Read-only element iteration views elements for the entire loop on any
   collection.
-- **Only `List` and `Array` support `mut` element iteration in `parallel for`
-  and `concurrent for`.**
+- **Only `List` and `Array` support `mut` element iteration in
+  `concurrent for`.**
 - **`concurrent for` over a cursor requires non-view (`Storable`) elements.**
 
 ### Shared state

@@ -184,11 +184,6 @@ let () =
   Harness.test "a name bound in a match arm is in scope in its guard and body" (fun () ->
       expect_binding_reference Fixtures.Resolve.arm_binding_read_in_its_guard ~use:("value", 3)
         ~binding:("value", 1));
-  Harness.test "a let in a parallel branch is in scope after the block" (fun () ->
-      expect_binding_reference Fixtures.Resolve.parallel_lets_read_after_the_block ~use:("left", 2)
-        ~binding:("left", 1));
-  Harness.test "a let in a parallel branch is not in scope in another branch" (fun () ->
-      expect_one_diagnostic Fixtures.Resolve.parallel_let_read_by_a_sibling "resolve.unknown_name");
   Harness.test "a let in a concurrent branch is in scope after the block, and in no other branch"
     (fun () ->
       expect_binding_reference Fixtures.Resolve.concurrent_lets_read_after_the_block
@@ -682,8 +677,6 @@ let () =
       | reported -> Harness.fail "found [%s]" (String.concat "; " (list_codes reported)));
   Harness.test "an element of a field is a place" (fun () ->
       expect_no_diagnostics [ ("app.main", Fixtures.Resolve.mut_element_of_a_field) ]);
-  Harness.test "two parallel branches cannot bind one name" (fun () ->
-      expect_one_diagnostic Fixtures.Resolve.parallel_lets_of_one_name "resolve.shadowed_name");
   Harness.test "two concurrent branches cannot bind one name" (fun () ->
       expect_one_diagnostic Fixtures.Resolve.concurrent_lets_of_one_name "resolve.shadowed_name");
   List.iter

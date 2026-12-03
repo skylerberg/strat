@@ -11,7 +11,6 @@ type binding =
   | Prelude_name
 
 type associated = Associated_type | Associated_capability_set
-type branching_block = Parallel_block | Concurrent_block
 
 type t =
   | Unknown of { name : Source.origin; written : string; expected : expected }
@@ -54,7 +53,7 @@ type t =
   | Null of { name : Source.origin; written : string }
   | Not_generic of { value : Source.origin; function_ : string }
   | Shadowed of { name : Source.origin; written : string; existing : binding }
-  | Shadowed_in_branch of { branch : Source.origin; block : branching_block; written : string }
+  | Shadowed_in_branch of { branch : Source.origin; written : string }
   | Prelude_definition of { name : Source.origin; written : string }
   | Alternative_bindings of { alternative : Source.origin; first : string list; this : string list }
   | Unconstrained_capability_parameter of { name : Source.origin; written : string }
