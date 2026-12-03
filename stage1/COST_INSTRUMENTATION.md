@@ -1,342 +1,635 @@
 # Cost instrumentation
 
-This document designs cost checking as a transformation of MIR. A pass,
-`cost_bounds.instrument`, inserts ghost code into each body after its
-MIR is lowered and its ownership is checked:
-- ghost counters;
-- their updates at each construct;
+Cost checking is one MIR-to-MIR pass, `cost_bounds.instrument`. It runs
+after a definition's MIR is lowered and its ownership is checked, and it
+inserts ghost code into the definition's tree:
+- ghost counters, and a charge to them at each construct that costs;
+- ghosts that hold potentials and the values of inputs;
 - invariants on loops;
-- assertions of the domination goals.
+- assertions of each cost clause's goals.
 
-The prover verifies the instrumented MIR as it verifies any code, and
-knows nothing of costs. This is the tick translation of Mével, Jourdan,
-and Pottier: the program logic stays unchanged, and soundness is a lemma
-about the translation.
+The prover verifies the instrumented tree as it verifies any code. It
+reads no cost clause and holds no cost rule. This is the tick
+translation of Mével, Jourdan, and Pottier: the program logic is
+unchanged, and soundness is a lemma about the translation.
 
-The ghost code is designed in `stage1/GHOST_STATE.md` on the branch
-`ghost-state`, which this design depends on and which comes first. The
-model of [COST_BOUNDS.md](COST_BOUNDS.md) stays: domination constants,
-cost expressions, potential in callee constants, and the domination
-goals. What changes is where each rule lives, and how potential is
-counted.
+This document is the specification of the pass. SPECIFICATION.md states
+the rules for users; "Language changes" lists what this design changes
+there. Ghost state is specified in `GHOST_STATE.md`.
 
 ## Sources
 
 | Source | What this design takes from it |
 |---|---|
-| Mével, Jourdan, Pottier, *Time Credits and Time Receipts in Iris* (ESOP 2019) | The tick translation: a program transformation inserts `tick` into the program, and the unchanged program logic verifies the result. Soundness is a lemma about the translation, apart from the logic. |
-| Charguéraud, Pottier, *Union-Find with Time Credits* (JAR 2017) | `pay()` at the start of every function body and loop body; loops encoded as recursion; every operation keeps `Φ + advertised ≥ Φ' + actual`. |
-| Guéneau, Charguéraud, Pottier, *A Fistful of Dollars* (ESOP 2018) | A loop is checked as a recursive function with its own specification. A function's constants are chosen after its callees', so the order of constants is well-founded. |
-| Carbonneaux, Hoffmann, Shao, *Compositional Certified Resource Bounds* (PLDI 2015) | Potential as a function of the program state, for imperative code. Cost rules are local; their side conditions are proved separately by an ordinary verifier. A call is analyzed from the callee's summary alone. |
-| Haslbeck, Nipkow, *Hoare Logics for Time Bounds* (TACAS 2018) | Verification condition generators for the potential-based logic and for separation logic with time credits, both sound and complete. |
-| Hoffmann, Das, Weng, *Towards Automatic Resource Bound Analysis for OCaml* (POPL 2017) | Rule A:App: a call consumes exactly its arguments' potential and returns the result's; nothing else in the context takes part. |
+| Mével, Jourdan, Pottier, *Time Credits and Time Receipts in Iris* (ESOP 2019) | The tick translation: a transformation inserts `tick`, and the unchanged logic verifies the result. Soundness is a lemma about the translation. |
+| Charguéraud, Pottier, *Verifying the Correctness and Amortized Complexity of a Union-Find Implementation* (JAR 2017) | `pay()` at the start of every function body and loop iteration. Potential is a function of a value, hidden behind the type's abstraction. Every operation keeps `Φ + advertised ≥ Φ' + actual`. |
+| Guéneau, Charguéraud, Pottier, *A Fistful of Dollars* (ESOP 2018) | Domination: `O(g)` means `c * g + d` for constants fixed per definition. A definition's constants are chosen after its callees'. A loop is a local recursive function with its own specification. The recursion cycle is checked by the substitution method against a fixed shape. |
+| Carbonneaux, Hoffmann, Shao, *Compositional Certified Resource Bounds* (PLDI 2015) | Potential as a function of program state. A call is analyzed from the callee's summary alone. Cost rules are local; their side conditions are discharged by an ordinary verifier. |
+| Hoffmann, Das, Weng, *Towards Automatic Resource Bound Analysis for OCaml* (POPL 2017) | Rule A:App: a call consumes its arguments' potential and returns its result's; nothing else in the context takes part. |
+| Haslbeck, Nipkow, *Hoare Logics for Time Bounds* (TACAS 2018) | Verification conditions for the potential method, discharged by an ordinary verifier. |
 
-## Why
+## The model
 
-The bug hunt on the branch `potential-ownership` found two bugs in
-`cost_bounds`, R10 and U11, and most of the rest in the cost code of the
-prover's core:
+### Resources
 
-| Cause | Bugs |
+| Resource | What it counts |
 |---|---|
-| The core tracks which parameter a potential came from, and every construct that moves a value without the tracking leaks it | U4, U5, U6, U7, U12, U14, U16, U17, R7, R16, R17 |
-| The core has a cost version of the verifier's own loop, join, and fork rules | R1, R2, R5, R6, R13, R14, R15, U8, U15 |
-| The core decides what `time(f)` means and when it is charged | U1, U10, R8, R11, R18 |
+| `time` | Steps: one for each call, paid at the callee's entry; one for each loop iteration, paid at its start; and the length of the storage that a linear intrinsic operation walks. Straight-line code between two steps costs nothing more, since its length bounds it. |
+| `allocations` | Heap blocks: one for each construction of an indirect variant, each non-empty text or element literal that is copied, and each block that a callee's bound counts |
+| `allocated_bytes` | The bytes of those blocks. Under an `O` clause each block counts one unit, since its size is a constant of its type. Under `<=` or `==` it counts the block's size. |
+| `calls(target)` | Calls that reach `target`: a function parameter, a capability method, or a capability |
 
-Under this design, cost semantics is one MIR-to-MIR pass, with one rule
-for each construct and no solver. It is tested by the ghost code it
-inserts, which can be printed. Loops, joins, and forks of ghost counters
-go through the prover's rules for locals. Potential is measured on
-values at call boundaries and at the function's boundary, so nothing
-tracks it. The prover never imports the pass, so no cost rule can leak
-back into it.
+### Bounds
 
-## Where the pass runs
-
-| Compiler | Position |
+| Clause | Guarantee, for every input |
 |---|---|
-| stage1 | A pipeline pass between `lower_and_check_ownership` and the prover. It rewrites each body's tree in the `call_edges.MirTable`. |
-| stage0 | A database fact, the instrumented body, computed from the body's MIR and what it reads through tracked views. The prover reads it in place of `body_mir`. |
+| `cost R O(g)` | `actual ≤ c * max(g, 0) + d`, for constants `c, d ≥ 0` of the clause |
+| `cost R <= e` | `actual ≤ e` |
+| `cost R == e` | `actual == e` |
+| `cost amortized time O(g)` | `actual + Φ(after) − Φ(before) ≤ c * max(g, 0) + d`, over the definition's boundary |
+| `cost expected R O(f)` | The average of `actual` over every seed is at most `c * max(f, 0) + d`, with the constants of the definition's plain bound on `R` |
 
-`cost_bounds` leaves the prover:
+`c` and `d` are the clause's *domination constants*, its `Factor` and
+`Offset`. No caller learns their values.
 
-| Compiler | Before | After | Depends on |
-|---|---|---|---|
-| stage1 | the module `prover/cost_bounds` | the package `cost_bounds` | `mir`, `type_checker`, `support` |
-| stage0 | the library `stage0/prover/cost_bounds` | the library `stage0/cost_bounds` | the MIR, types, and catalog libraries |
+### Owners, monomials, and atoms
 
-The pipeline depends on both the pass and the prover. The prover depends
-on neither the pass nor any cost rule. The cost descriptions of the
-prover's catalog move to the catalog of generated checks, which
-`GHOST_STATE.md` defines: one check for each domination goal, each
-potential goal, a loop's clause, a cycle of constants, and a loop that
-needs a clause.
+An *owner* holds domination constants:
 
-### What the pass reads
+| Owner | Constants |
+|---|---|
+| A clause of a named function or method | `Factor` and `Offset` of each `O` clause |
+| A lambda of a definition | `Factor` and `Offset` of each `O` clause it is checked against |
+| A loop of a definition | `Factor` and `Offset` of each `O` clause it has |
+| The recursion cycle of a definition | `CycleFactor` |
 
-| Input | stage1 | stage0 |
+A *monomial* is a product of constants of owners that are fixed before
+the definition being checked. The empty monomial `ε` is the exact part.
+
+An *atom* is a value that the definition's bound may name but cannot
+bound: an input that no constant of the definition can absorb.
+
+| Atom | Value |
+|---|---|
+| `time(visit)` for a function-value parameter whose type states an `O` bound or none | The domination constant of whatever function the caller passes |
+| `time(K.method)` for a capability method reached through the definition's own provider | The domination constant of the caller's provider's method |
+| `time(T.method)` for a trait method of a type parameter `T` | The domination constant of the instantiation's method |
+| `time(g)` that a clause of the definition names, for a callee `g` whose bound mentions no parameter | `g`'s charge as that clause selects it; one atom for each clause, since a plain and an amortized clause select different bounds |
+
+An atom is a ghost that the pass chooses at entry, with the condition
+that it is at least zero and the witness zero. A charge is therefore a
+sum, over monomials, of a coefficient times the monomial, and a
+coefficient is a value that may mention atoms.
+
+The distinction is what makes domination sound. The constants of an
+owner fixed earlier are bounded by one `K` that is chosen before the
+definition's own constants, so the definition's constants absorb them.
+An atom is an input: callers choose it, so no constant of the definition
+bounds it, and a bound covers it only by naming it. A charge in a
+function value's constants is therefore never absorbed into a constant
+bound (U18).
+
+### Potential
+
+A potential counts in `time` only. Every value `v` of type `T` has a
+potential `Φ_T(v) = Σ_m Φ_{T,m}(v) * m`, one coefficient for each
+monomial `m`.
+
+| Type | `Φ_{T,m}` |
+|---|---|
+| A view, a function value, `Plain`, or a type with no potential clause anywhere in its fields | Zero, and no ghost function |
+| A type parameter not bounded by `Plain` | Abstract, with `ensures result >= 0`, for `m = ε` only: the whole potential as a value, since its monomials are its instantiation's |
+| `intrinsic.Storage[E]` | Defined: for `ε`, the slack `max(2 * length − capacity, 0)` plus the sum of `Φ_{E,ε}` over the elements; for any other `m`, the sum of `Φ_{E,m}` over the elements |
+| `Array[E, n]` | Defined: the sum of `Φ_{E,m}` over the elements |
+| A record or variant type whose fields the measuring package reads | Defined: the coefficient of `m` in the type's `cost potential` clause, plus `Φ_{F,m}` of each field |
+| Any other type that holds potential | Abstract, with `ensures result >= 0`, and `ensures result <= ` the coefficient of `m` in the type's published bound when it publishes one |
+| A type whose potential is defined through itself | Abstract, as above: a ghost function calls only earlier functions |
+
+A package reads a type's potential exactly when it reads the type's
+fields, decided by the predicate that checks a field access, so the two
+can never disagree (U11).
+
+An abstract potential is sound because it is constrained only by facts
+of the real one: a proof that holds for every function meeting those
+facts holds for the real one. A generic callee's guarantee holds for
+every `Φ_T` at least zero, so a caller may use it with its own
+instantiation's potential.
+
+### The boundary
+
+The boundary of a callee is the set of values whose potential its
+amortized guarantee covers. One function computes it from the callee's
+signature, and both the callee's own goals and every caller's charge use
+it, so the two cannot disagree.
+
+| Part | Before the call | After the call |
 |---|---|---|
-| The body's MIR and contract | The `MirTable` | The body and contract facts |
-| A callee's contract: its cost clauses and their formulas | The `MirTable` | The callee's contract fact, through a tracked view |
-| A type's clauses: its potential and published bound | The `MirTable` | The type's clauses, through a tracked view |
-| A definition's recursion group | Call edges | Call edges |
-| Whether a package reads a type's fields | The program's declarations | The same, through a tracked view |
+| A `mut` parameter | its potential | its potential |
+| An `own` parameter | its potential | none: the callee consumed it |
+| A read-only parameter | none | none: the callee cannot change it |
+| The result | none | its potential |
+| The provider of each capability that the callee uses | its potential | its potential |
+| A captured variable that a lambda modifies | its potential | its potential |
 
-In stage0, an edit to any of these instruments its dependents again. The
-set is the one that call edges already records for a proof's
-dependencies: callees' contracts and the clauses of the types that a
-body uses.
+`ΔΦ = Φ(after) − Φ(before)`, coefficient by coefficient.
 
-## Ghost code
+The potential of the definition's own provider of a capability `K` has
+no MIR value. The pass keeps it in a ghost, `provider(K)`, chosen at
+least zero at entry and chosen again, at least zero, after every call
+that lends that provider. A provider bound in a `provide` block is a
+value of the body, and its potential is measured as any value's.
 
-### Counters
+### Domination goals
 
-Each cost clause of the function, and each loop `cost` clause, owns one
-vector of ghosts of type `Integer`, each starting at zero. The vector has one counter for
-the exact part and one for each monomial of domination constants that
-the pass charges to the clause. A clause has its own vector because
-charge selection and callee cost atoms depend on the clause: a `<=`
-clause selects a callee's at-most bound, and only the clause that names
-`time(g)` charges calls of `g` to that atom.
+A clause's accounts hold, for each monomial `m`, its coefficient `C_m`.
+Let `A = Σ_{m ≠ ε} max(C_m, 0)` and `B = C_ε`.
 
-Each rule below adds to the vectors in scope for its resource. For each
-clause of the function, that is the vector of the innermost enclosing
-loop with a `cost` clause on the resource, or else the clause's own
-vector.
+| Clause | Budget | Goals |
+|---|---|---|
+| `O(g)` | `b = 2^17 * max(g, 0) + 2^16` | `ConstantChargesFit`: `A ≤ b`; `AllChargesFit`: `A + B ≤ b` |
+| `<= e` | `e` | `NoConstantCharges`: `A ≤ 0`; `ExactChargesFit`: `B ≤ e` |
+| `== e` | `e` | `NoConstantCharges`: `A ≤ 0`; `ExactChargesEqual`: `B == e` |
 
-### Rules
+An amortized clause first adds `ΔΦ` over its boundary to its accounts.
 
-| Construct | Ghost code |
+### Why the goals suffice
+
+Let `K ≥ 1` bound every constant of an owner fixed earlier that the
+accounts mention, and `d` the highest degree of their monomials. Each
+monomial lies between `0` and `K^d`, and a negative coefficient only
+lowers the total, so the actual cost is at most `B + K^d * A`. If
+`A ≤ b` and `A + B ≤ b`, then
+
+```text
+B + K^d * A = (A + B) + (K^d − 1) * A ≤ b + (K^d − 1) * b = K^d * b
+```
+
+so the cost is `O(g)` with `Factor = K^d * 2^17` and
+`Offset = K^d * 2^16`. Atoms are values, so this holds for every value
+of them. For `<=` and `==`, `A ≤ 0` makes every monomial's coefficient
+at most zero, so the actual cost is at most `B`.
+
+In a recursion cycle, let `K` and `d` cover every monomial except
+`CycleFactor`, and `C = max(1, K^d)`. A call in the cycle is charged
+`CycleFactor` times the shape at its arguments, and the induction
+hypothesis bounds its cost by `C` times that shape. Valuing
+`CycleFactor` as `C`, the same calculation bounds the cost by `C * b`,
+the hypothesis at the caller's arguments. The induction closes on two
+conditions, which the pass enforces:
+- `CycleFactor` appears only in monomials of degree one: an in-cycle
+  charge is the shape alone, and a lambda, whose time a callee
+  multiplies, makes no call in the cycle.
+- No monomial names a constant of a member of the cycle (D4, U3).
+
+A loop that makes a call in the cycle, directly or through a nested
+loop, is itself a member of the cycle: a loop is a local recursive
+function. Its own constants would otherwise absorb `CycleFactor`, which
+is valued after them. Its goals are checked as any member's, and its
+exit is charged `CycleFactor` times its shape, so the same induction
+covers it.
+
+## Data model
+
+| Type | Meaning |
 |---|---|
-| Body entry | Every counter starts at zero, its initial value; add 1 to the exact time counter: `pay()`. This charges every call one step, recursive calls included (U13). |
-| Loop iteration | Add 1 to the exact time counter at the start of the loop's body: `pay()` |
-| Construction, intrinsic, copy | After the statement, add the construct's own cost to the exact counter, from the cost model's table, which moves from the prover to the pass |
-| Call of a callee outside the recursion cycle | See "Calls" below |
-| Call inside the recursion cycle | Before the call, add the cycle shape at the arguments to the `CycleFactor` counter; for an amortized shape, subtract `ΔΦ` as for any call |
-| Call of a function value | Its type's bound in the constants of the value, which is a parameter or a lambda of this body |
-| Return | Assert each clause's goals over its counters, each with its own generated check |
-| Join, early exit | Nothing: the prover's joins merge ghosts |
-| Concurrent fork | Nothing: the prover composes the branches' ghost updates in order, so each branch's charges add to the same counters |
-| `provide` | Nothing is charged. Calls inside see the provided place as the provider. |
+| `Owner` | `ClauseOf(definition, clause)`, `LambdaOf(definition, body)`, `LoopOf(definition, node)`, `Cycle` |
+| `Constant` | `Factor(owner)`, `Offset(owner)`, `CycleFactor` |
+| `Monomial` | A sorted list of constants; the empty list is `ε` |
+| `Atom` | `FunctionValue(parameter, resource)`, `ProviderMethod(capability, method, resource)`, `TypeParameterMethod(parameter, method, resource)`, `OwnBound(clause, callee)` |
+| `Shape` | `Order(budget)`, `AtMost(limit)`, `Exactly(limit)`, each a formula |
+| `Clause` | resource, shape, `is_amortized`, condition, owner, origin, and `is_default` |
+| `Region` | a function body, a lambda body, or a loop, with its clauses, its boundary, and its enclosing region |
+| `Account` | for one clause, a ghost for each monomial charged to it, created when first charged; each starts at zero |
+| `Charge` | a list of a monomial and a coefficient formula |
+
+A region's clauses are fixed before its code is instrumented. Every
+construct charges the innermost region, and a region charges its
+enclosing region only at its exits. Each clause of the region selects
+its own charge from a construct, so a clause never sees a charge chosen
+for another (R11).
+
+## Ghost MIR additions
+
+Three additions to ghost MIR, each free of cost semantics, in both
+compilers:
+
+| Addition | Semantics | Why it is needed |
+|---|---|---|
+| `arguments` on `GhostAssign`, `GhostChoose`, `GhostAssert`, and a generated `Invariant` | Operands of the enclosing body, read where the statement or the loop head is, bound in order to the formula's parameters. With no arguments, parameters bind to the locals they name, as now. | A formula cannot read the body's temporaries, and a call's arguments and a loop's cursor are often temporaries |
+| `Specification.GhostSum(function, elements)` | The sum of a ghost function over the elements of a storage or an array | A storage's potential is the sum of its elements' potentials |
+| A ghost function's `substitution` | Maps the type parameters of the definition that wrote its formula to this definition's types | A callee's clause is written over the callee's type parameters |
+
+## Instrumentation
+
+The pass instruments every definition that states a cost clause, every
+lambda and loop inside it, and every type that states a potential. A
+definition with no cost clause gets no counters; its calls are not
+charged.
+
+### Body entry
+
+| Ghost code | Reason |
+|---|---|
+| Declare one ghost for each atom that a clause names, chosen at least zero | The definition is checked for every value of its inputs |
+| Declare `provider(K)` for each capability `K` that the definition uses, chosen at least zero | Its provider has no MIR value |
+| For an amortized clause, declare `Φ_m(boundary at entry)` as ghosts, with the boundary values as their initial formulas | `ΔΦ` at return |
+| For each clause, declare the entry values of the parameters its budget reads | The budget is a function of the inputs, read at return |
+| Add 1 to the exact `time` account of every `time` clause | `pay()`: every call costs one step, a recursive call included (U13) |
+
+### Statements
+
+The match over statement kinds has no wildcard arm, so a new kind is a
+compile error in the pass until it states its rule.
+
+| Statement | Ghost code |
+|---|---|
+| `Assign` | The rvalue's charge, from "Rvalues" |
+| `Call`, `Lend` | The call's charge, from "Calls" |
+| `Choose` | Nothing; its blocks are instrumented, and the prover joins their accounts |
+| `While` | See "Loops" |
+| `For` | See "Loops" |
+| `Fork` | Nothing; the prover composes the branches' ghost updates in order, so each branch's charges add |
+| `Provide` | Nothing; calls inside lend the provided value as the provider |
+| `Resume`, `Yield` | Nothing |
+| `Jump(Return)` | Exit every enclosing loop, innermost first, then assert the definition's goals; see "Returns" |
+| `Jump(Break)`, `Jump(Continue)` | See "Loops" |
+| `Jump(Cancel)`, `Jump(Unreachable)`, `Jump(WrittenUnreachable)`, `Jump(Todo)` | Nothing |
+| `Live`, `Dead`, `LoanStart`, `LoanEnd`, `Assert`, `Echo`, `AssertByBitVector` | Nothing |
+| `GhostAssert`, `GhostAssign`, `GhostChoose`, `Proof`, `EvaluatedAssert` | Nothing; specification code costs nothing |
+
+### Rvalues
+
+| Rvalue | `time` | `allocations` | `allocated_bytes` |
+|---|---|---|---|
+| `Operation` | By `Intrinsic.classify_cost`: zero when constant; the length of the storage at its operand when linear; when unbounded, a check that fails | By `classify_cost` | By `classify_cost` |
+| `Construct` of an indirect variant | 0 | 1 | 1 unit, or the block's size under an exact clause |
+| `Construct` of any other type, `Array`, `Compare`, `Not`, `IsVariant`, `Convert`, `Operand`, `FunctionValue`, `Lambda`, `ValueParameter` | 0 | 0 | 0 |
+| `Copy` of a text or element literal | 1 | 1 when not empty | The text's length, or the elements' size, under an exact clause; 1 unit under `O` |
+| `Copy` of any other value | The charge of a call of the type's `copy`; see "Calls" | The same | The same |
+| `Specification` | Never in a body; a compiler bug | | |
 
 ### Calls
 
-For each clause, `charge_call` selects the least of the callee's bounds
-that bound its actual cost, for the clause's resource and shape. It now
-receives the clause's shape, so that an exact clause is never charged a
-callee's `O` bound when the callee states an at-most bound (R10). Before
-the call, the pass adds the selected charge, evaluated with the
-arguments as they are then:
+#### The target
 
-- An `O` bound adds `max(growth, 0)` to its `Factor` counter and 1 to
-  its `Offset` counter. The growth is the callee's clause formula, copied
-  with its parameters bound to the call's arguments.
-- A `<=` bound adds its limit. Under an `==` clause, it adds a ghost
-  chosen between zero and the limit, with witness zero, so that the
-  clause never counts the limit as exact.
-- An `==` bound adds its limit.
-- An amortized bound also subtracts `ΔΦ` over the callee's boundary. The
-  pass measures the boundary's potentials into ghosts before the
-  call, and subtracts the difference after it.
-- When the clause names `time(g)` and the callee is `g`, the call adds 1
-  to the atom counter of `g` instead, in that clause's vector only (R11),
-  and still subtracts `ΔΦ` when `g`'s bound is amortized (U1).
-
-### Potential at the boundaries
-
-The callee's guarantee is the potential method: an amortized bound means
-`actual + ΔΦ ≤ bound` over the callee's boundary values, and a plain
-bound means `actual ≤ bound`. So the callee's actual cost is at most
-`bound − ΔΦ`, and every caller is charged that amount, whether the
-caller's own bound is plain or amortized.
-
-| Part of a callee's boundary | Measured before the call | Measured after the call |
-|---|---|---|
-| A `mut` argument | its potential | its potential |
-| An `own` argument | its potential | none: the callee consumed it |
-| The result | none | its potential |
-| The provider of each capability that the callee uses | its potential | its potential |
-
-At each return, a plain clause asserts its goals over its counters. An
-amortized clause first adds `ΔΦ` over the function's own boundary:
-`Φ(mut parameters now) + Φ(result) − Φ(parameters at entry)`. The pass
-measures the parameters' potential at entry into ghosts, as their initial values.
-
-This needs no record of where potential went. A value moved into a local,
-aliased by a `match mut`, captured by a lambda, or passed `own` is
-measured where a callee receives it, whatever its path to the call
-(U4, U5, U6, U7, U16, U17). A construction, a field write, a drop, or a
-view changes nothing by itself: the function's own boundary measures
-the result (U12, R7, R16, R17).
-
-It is sound from the callees' guarantees alone. The sum of the calls'
-charges and the function's own steps bounds its actual cost on every
-path. A plain clause bounds that sum; an amortized clause bounds it plus
-the function's own `ΔΦ`. When the same values pass through several
-calls, the `ΔΦ` terms cancel, so the prover can relate the calls'
-charges to the boundary.
-
-### Potential of a value
-
-The pass writes, for each type it measures and each monomial, a ghost
-function from a value of the type to its coefficient:
-
-| Type | Ghost function |
+| Target | Charged by |
 |---|---|
-| A view | None: the potential is zero |
-| A type parameter bounded by `Plain` | None: the potential is zero |
-| Another type parameter | Abstract, with `ensures result >= 0` and witness zero |
-| A type whose fields the function's package cannot read | Abstract, with `ensures result >= 0` and, when the type publishes a bound, `ensures result <= the published bound`. The witness is zero. |
-| A storage | Defined: its slack, by the built-in model, plus the sum of its elements' potentials |
-| Another record or variant type | Defined: its own `cost potential` clause, plus the potential of each field |
+| A named function or method | Its clauses on the resource, with its parameters bound to the call's arguments |
+| A derived method | One step, plus a call of the same method on each field; a derived method of a type defined through itself has no bound, a check that fails |
+| `Copy` of a storage | One step, plus `length` steps, plus a call of the element's `copy` for each element; one allocation when the length is not zero |
+| An intrinsic | Its clauses in `intrinsic_contracts`, as any callee. An intrinsic whose cost a potential pays, such as `storage_set_capacity`, states an exact bound, so coins pay for it (R4). |
+| A capability method through a `provide` block | The provided `impl`'s clauses, in its constants |
+| A capability method through the definition's own provider | The method's declared clauses, with `time(K.method)` as an atom |
+| A function value passed as an argument: a lambda | The lambda's clauses, in its constants |
+| A function value passed as an argument: a named function | Its clauses |
+| A function value that is a parameter, or a capture of one | Its type's literal bound, or the atom `time(visit)` when the type states `O` or nothing |
+| Any other function value | Unknown: a check that fails |
+| A member of the definition's recursion cycle | See "Recursion" |
 
-A ghost function is the same symbol at every call in the body, so the
-potential of an unchanged value cancels between two measurements, even
-when the function cannot read it.
+#### Selecting a bound
 
-A clause that names callee cost terms must be a polynomial in them. The
-pass checks that on the clause's MIR. It then reads the coefficient of
-each monomial by copying the clause with each `time(f)` replaced by 0 or
-1, and combining the copies by inclusion–exclusion. The atom `time(g)`
-stands for `g`'s domination constant under its `O` clause, and for the
-limit under a `<=` or `==` clause (R8). An atom is resolved under the
-call's instantiation: if `g`'s instantiated bound mentions a parameter,
-the atom has no value, and the pass rejects the term at the use (U10).
+For each clause of the region, the pass selects one of the callee's
+bounds on the clause's resource. The candidates depend on the clause:
+
+| Region's clause | Candidates, in order of preference |
+|---|---|
+| `O`, plain | The callee's plain bounds; if none, its amortized bounds |
+| `O`, amortized | The callee's amortized bounds; if none, its plain bounds |
+| `<=` | The callee's `<=` and `==` bounds |
+| `==` | The callee's `==` bounds; if none, its `<=` bounds |
+
+A callee's `expected` bounds are never candidates. Among the candidates
+of the first group that has any, the charge is the one with the least
+growth at the call's arguments, the first stated on a tie, so a call
+counts the least of its callee's bounds (R5, R10). A bound with a
+`when` condition is a candidate where its condition holds. The pass
+writes the choice as a conditional charge, so each account's increment
+is one formula. Where no candidate's condition holds, or there is no
+candidate, the pass asserts the negation of the region clause's
+condition with the check `CallHasNoBound`, so an exact clause never
+counts an `O` callee and an unbounded call fails at the call.
+
+#### The charge of a selected bound
+
+| Selected bound | Charge, with the callee's parameters bound to the arguments before the call |
+|---|---|
+| `O(g)` | `max(g, 0)` to `Factor(owner)`, and 1 to `Offset(owner)` |
+| `<= e` under a `<=` clause, `== e` | `e` to `ε` |
+| `<= e` under an `==` clause | A ghost chosen between 0 and `e`, so an exact clause never counts a limit as exact |
+| Amortized `O(g)` | As `O(g)`, minus `ΔΦ` over the callee's boundary |
+| Any bound of `g`, under a clause that names `time(g)` | The atom `time(g)` to `ε`, minus `ΔΦ` when the selected bound is amortized (U1, R11) |
+
+A callee's clause becomes a ghost function: its parameters stay
+positional, and the pass rewrites each read of `result`, of `old(...)`,
+and of a callee cost term into an added parameter. The ghost function
+carries the call's substitution. A callee cost term in a callee's clause
+is resolved at the call:
+
+| Term in the callee's clause | Value at the call |
+|---|---|
+| `time(f)` for a function parameter `f` | The charge of the function passed for `f`: a lambda's or named function's constants, or the caller's own atom |
+| `time(T.method)` for a type parameter `T` | The instantiation's method: its constants, its exact limit (R8), or the caller's own atom when the instantiation is the caller's type parameter |
+| `time(g)` for a named callee | `g`'s constants, or its exact limit (R8) |
+
+A term whose instantiated bound mentions a parameter has no value, and
+the pass asserts the check `CalleeCostUndefined` where the clause is
+used (U10). Inference guarantees that callee cost terms in a clause
+occur only as factors of its summands, at most once in each, so the
+clause is multilinear in them. The pass reads the coefficient of each
+monomial by evaluating the clause's ghost function with each term set
+to 0 or 1 and combining the values by inclusion and exclusion.
+
+#### Potential at a call
+
+When the selected bound is amortized, the pass measures the callee's
+boundary with the call's arguments before the call, into ghosts, and
+again after it, and subtracts the difference from each monomial's
+account. After any call that lends the definition's own provider, the
+pass chooses `provider(K)` again, at least zero.
+
+#### `calls`
+
+A call counts 1 toward `calls(target)` when it is a call of the target.
+For each of the callee's own targets that receives the region's target,
+such as the callee's parameter that the region passes its target to,
+the call counts the callee's selected `calls` bound on that receiving
+target; the bounds of different receiving targets add. A call that may
+reach the target in a way that no bound states, such as through a
+lambda that captures it, is the check `UntrackedCall`. Inside a
+`provide` block, a call of the provided capability reaches the provided
+`impl`, so it counts 0 toward the definition's provider, unless the
+`impl` uses the counted capability, which is `UntrackedCall`.
 
 ### Loops
 
-A loop with a `cost` clause is a local recursive function whose
-specification is the clause, as in Fistful.
+A loop is a region. It is a local recursive function, as in Fistful,
+whose guarantee is amortized over the places it changes: the places that
+`list_changed_places` lists for its condition and body, the function
+that the prover's loop rule havocs, and the `provider(K)` ghosts that
+calls in the loop choose again.
+
+#### A loop's clauses
+
+| Loop | Clauses |
+|---|---|
+| A loop with a `cost` clause on the resource | Its clauses |
+| A `for` loop over a range or a collection, with no clause on a resource that the enclosing region counts | Default clauses: `cost R O(n)` when the enclosing region has an `O` clause on `R`, and `cost R == 0` when it has a `<=` or `==` clause on `R`, where `n` is the number of iterations started |
+| Any other loop with no clause on a resource that the enclosing region counts | The check `LoopNeedsCostClause`, asserted before the loop (D2) |
+
+#### Ghost code
 
 | Place | Ghost code |
 |---|---|
-| Before the loop | Assign the clause's counters zero |
-| The loop's clauses | A ghost invariant: the clause's goals over its counters, against its budget at the head, which is the cost of the loop so far |
-| Every way out of the loop: the normal exit, a `break`, a `return` from inside it | Assert the goals at the exit's values, then add the clause's charge to the enclosing vectors: its `Factor` and `Offset` counters for an `O` clause, its limit for a `<=` clause |
-| Inside the loop | Charges go to the clause's counters, not to the enclosing vectors |
+| Before the loop | Zero the loop's accounts. Measure `Φ(changed places)` into `entry` ghosts and into `measured` ghosts. |
+| The loop's invariant | Generated, with the changed places as arguments: `measured == Φ(changed places)`, and the clause's goals over its accounts plus `measured − entry`, against the budget at the head. |
+| Start of each iteration | Add 1 to the exact `time` account of each `time` clause: `pay()`. |
+| A `while` condition | Its charges go to a `pending` account. At the start of the body, add `pending` to the loop's accounts; in the loop's `failed` statements, add it to the enclosing region's, so the final test is outside the loop's cost. |
+| A `for` loop's implicit calls | `count` and the collection's `element` are charged as calls: `count` to the enclosing region before the loop, `element` to the loop at the start of each iteration |
+| A `for` loop over a cursor | The call of `next` is charged as any call, at the start of the body, with `measured` as the cursor's potential before it. Its final call, which returns no element, is charged to the enclosing region after the loop, unless the loop left by `break`, which a `broke` ghost records. |
+| End of each iteration, and `continue` | Set `measured` to `Φ(changed places)`. |
+| `break` | As at the end of an iteration, then assert the goals, then set `broke`. |
+| After the loop | Add the loop's charge to the enclosing region's accounts. |
+| `return` from inside the loop | As at the end of an iteration, assert the goals, and add the loop's charge to the enclosing region's accounts, then do the same for the next enclosing loop (U8, U15). |
 
-The prover's loop rule preserves the invariant, so the clause bounds
-the loop's whole cost, which is what SPECIFICATION.md says it does (R1,
-R2, R5, R6, R14, R15). A `return` from inside the loop is one of its
-exits, so the loop's cost reaches the function's goals (U8, U15).
+The loop's charge is its selected shape at its exit, in its own
+constants, minus `measured − entry`: an `O(g)` clause charges
+`max(g, 0)` to `Factor(loop)` and 1 to `Offset(loop)`, and an exact
+clause its limit to `ε`. A loop in the recursion cycle charges
+`CycleFactor` times `2^17 * max(g, 0) + 2^16` instead.
 
-A loop without a clause charges the enclosing vectors directly. The
-prover havocs their values at the head, so the pass records each
-counter's value before the loop in a ghost, and adds an invariant:
+Over one iteration, a call's `−ΔΦ` and the change it makes to
+`Φ(changed places)` cancel, so the goals over `accounts + measured −
+entry` grow by the iteration's steps, its callees' bounds, and the
+potential that the loop's own steps add. The invariant
+`measured == Φ(changed places)` carries that sum across the havoc at the
+head. A changed place that holds no value at a measurement, because the
+loop moved it out or because it is local to an iteration, is measured as
+whatever term the prover holds for it; the same term is used in the
+loop's goals and in its charge, and potential is at least zero, so the
+guarantee stays an upper bound.
 
-| Loop | Ghost invariant |
-|---|---|
-| A counted loop whose per-iteration charges do not mention a value that the loop changes | Each counter's change since entry equals the iteration index times the per-iteration charge. This is exact, so the exit needs no constants of its own. |
-| A loop with a `decreases` measure, whose per-iteration charges are at least zero and do not mention a value that the loop changes | Each counter's change since entry is at most the measure's decrease since entry times the per-iteration charge, since each iteration decreases the measure by at least one |
-| Any other loop that charges a counter | None. The pass asserts `false` at the loop, with a check that asks for a `cost` clause, which is then the right advice (D2). |
+The invariant is the clause itself, checked against its budget at every
+head, so a loop clause bounds the loop's whole cost (R1, R2). The
+prover's loop rule proves it inductive, with the loop's written
+invariants as hypotheses (R6). Charges are made once, at the call that
+incurs them, so an iteration is never counted twice (R14, R15).
 
 ### Lambdas
 
-A lambda with a stated bound is instrumented as a function, with its own
-counters and goals, and its call is charged that bound. A lambda without
-one is open: see the open questions.
+A lambda is a region, checked as a function against the clauses of the
+function type it is passed as. A call in the definition's recursion
+cycle inside a lambda is `CycleOfConstants`, since a callee may multiply
+the lambda's time by a constant of its own. A lambda whose function type states no
+clause on a resource that the enclosing definition counts gets the
+default `cost R O(1)` under an enclosing `O` clause and `cost R == 0`
+under an exact one. A call of the lambda, or a callee's use of its
+`time`, is charged in the lambda's own constants, which are fixed before
+the enclosing definition's (U6). A lambda's boundary includes the
+captured variables that it modifies.
+
+### Returns
+
+At each `Jump(Return)` and at the end of the body, after exiting every
+enclosing loop, for each clause of the definition:
+
+1. For an amortized clause, add `Φ(boundary now) − Φ(boundary at entry)`
+   to the accounts, with the returned value as the result.
+2. Evaluate the budget: the clause's ghost function with the entry
+   values of the parameters, the returned value as `result`, and the
+   atoms.
+3. Assert each goal of the clause under its condition, each with its own
+   generated check.
+
+### Recursion
+
+The pass reads the definition's recursion cycle from the call edges,
+extended with an edge from each definition to the owner of each monomial
+of each potential it measures. A call of a member of the cycle is
+charged, for each clause, `CycleFactor` times the shape of the callee's
+matching `O` clause at the call's arguments, minus `ΔΦ` for an amortized
+one. A callee with no matching `O` clause is `CallHasNoBound`. A monomial
+that names a constant of a member of the cycle is the check
+`CycleOfConstants`, asserted where the charge is made; a potential
+written in the constants of a function that raises it is such a cycle
+(U3), and so is a bound that names its own function's time (D4).
 
 ### Types
 
-For each type with a potential, the pass emits a ghost body that the
-prover verifies once. Its parameter is a value of the type that meets
-the type's invariants, and it asserts:
+For each type with a potential, the pass emits a ghost tree that the
+prover proves once. Its parameter is a value of the type that meets the
+type's invariants. It asserts:
 
-| Assertion | Check |
+| Goal | Check |
 |---|---|
-| Each coefficient of the type's own potential is at least zero | `NegativePotential` |
-| Each coefficient of the published bound is at least the coefficient of the whole potential: the type's own clause and its fields' (U9) | `PublishedBoundBelowPotential` |
+| Each coefficient of the type's whole potential, its own clause and its fields', is at least zero | `NegativePotential` |
+| Each coefficient of the published bound is at least that coefficient of the whole potential (U9) | `PublishedBoundBelowPotential` |
 
-A published bound reads the type's public methods through their
-contracts, not their proofs of cost. Call edges list the published bound
-apart from the potential, as a dependency on those contracts, which is
-not a cycle in the proof (R9).
+The published bound reads the type's methods through their contracts,
+which is a dependency on contracts, not on proofs, so it is no cycle
+(R9).
 
-### Order of constants
+### Expected costs
 
-The pass builds the graph of constants: an edge from `f` to `g` when
-`f`'s charges, or a potential that `f` changes, name `g`'s constants. No
-choice of constants satisfies a cycle in that graph (U3), so the pass
-asserts `false` at the term that closes the cycle, with its own check. A
-callee cost term that names a member of the function's recursion cycle
-is the shortest such cycle, so it is rejected this way, not reported as
-unsupported (D4).
+For each `cost expected R O(f)`, the pass asserts at entry, with the
+check `ExpectedBoundAverages`:
 
-## What leaves the prover
+```text
+core.seed_total(fn(s) { h[core.seed() := s] }) <= f * core.seed_count()
+```
 
-| Responsibility | From | To |
+where `h` is the growth of the definition's plain `O` bound on `R` with
+the same `amortized`, preferring one that names `core.seed()`. The
+prover encodes `core.seed_total` by linearity: it expands its body into
+a sum of products and moves each factor that does not name the seed
+outside the total. That is a fact about sums, which any specification
+that uses `seed_total` gets.
+
+## Generated checks
+
+Each check is a `GhostAssert` whose reason names it, at the origin of
+the construct that causes it.
+
+| Check | Where | Failure it prevents |
 |---|---|---|
-| Which parameters a call spends, and when potential changes | `list_lent_parameters`, `record_potential_change`, the write-back in `write_through_place`, constructions in `values.truss` | Removed: potential is measured at boundaries |
-| The potential of a value | `potentials.truss` | The pass, as ghost functions |
-| The cost of each construct | `compute_intrinsic_amount`, `compute_construction_amount`, `spend_copy`, `spend_loop_step`, `spend_wait_for_tasks`, `spend_quantifier` | The pass |
-| Reading cost clauses into bounds | `costs.truss`, `CostCounter`, `CostResource`, `CostCounting`, `Charge`, `SpentEntry` | The pass |
-| A call's charge, `calls` reach, function values | `compute_callee_amount`, `charge_matching_costs`, `reach_capability_through`, `compute_function_value_amount` | The pass |
-| Callee cost terms | `compute_callee_cost`, `find_order_clause`, `compute_method_cost`, `query.callee_cost_values`, `query.own_bound_atoms` | The pass |
-| Loops, joins, forks, lambdas, quantifiers of costs | `loop_costs.truss`, the cost parts of `kernel.truss` and `forks.truss`, `check_lambda_exits`, `spend_quantifier` | The prover's rules for ghosts |
-| Bounding cost expressions | `find_cost_bound`, `rewrite_choices_as_most` | Removed |
-| Cost promises and their goals | `cost_promises.truss`, `list_domination_formulas` | The pass, as ghost assertions |
-| Expected costs | `check_expected_promise` | The pass |
-| Cost state | `SymbolicState.spent`, `conditional_counters`, the cost fields of `Query` | Ghost locals |
-| Reading `cost` clauses, loop `cost` clauses, and `time(f)` | Throughout the core | Nowhere in the prover |
+| `ConstantChargesFit`, `AllChargesFit` | A return, for an `O` clause | A bound that the function's cost exceeds |
+| `NoConstantCharges`, `ExactChargesFit`, `ExactChargesEqual` | A return, for an exact clause | An exact bound that depends on a hidden constant, or that the cost exceeds |
+| `LoopClauseHolds` | A loop head and each exit | A loop clause that the loop's cost exceeds |
+| `DefaultLoopClauseHolds`, `DefaultLambdaClauseHolds` | The same, for a default clause | A loop or lambda that costs more than the default; the message asks for a clause |
+| `LoopNeedsCostClause` | Before the loop | A loop whose cost no clause states |
+| `CallHasNoBound` | The call | A call that the clause cannot count |
+| `UnknownFunctionValue` | The call | A call of a function value whose cost nothing states |
+| `UnboundedIntrinsic` | The operation | An intrinsic whose cost is unbounded |
+| `UntrackedCall` | The call | A `calls` count that misses calls |
+| `CalleeCostUndefined` | The clause's use | `time(g)` for a callee whose bound mentions a parameter |
+| `CycleOfConstants` | The charge | Constants that would have to be chosen before themselves |
+| `NegativePotential`, `PublishedBoundBelowPotential` | The type | Credits created from nothing, and a bound that hides potential |
+| `ExpectedBoundAverages` | Entry | An expected bound that the plain bound does not average to |
 
 ## Soundness
 
-The argument has two parts, as the tick translation's does:
+**Adequacy of the instrumentation.** For every region and every path
+through it, the actual cost of the path on each resource is at most the
+value of each clause's accounts at the end of the path, valued with the
+real constants of the owners fixed earlier and with the real values of
+the atoms. The proof is by induction on the path:
 
-1. **Adequacy of the instrumentation.** On every path of the original
-   body, the actual cost is at most the counters' value under the
-   function's constants. The proof is by induction on the path, from
-   the rules above and the callees' guarantees.
-2. **The goals.** The asserted goals imply the stated bound once the
-   function's constants are chosen after its callees'. This is
-   COST_BOUNDS.md's "Why the goals suffice", unchanged.
+| Construct | Why the accounts stay an upper bound |
+|---|---|
+| Body entry, iteration start | `pay()` adds the step it pays for |
+| An rvalue | The table adds at least its cost |
+| A call with a selected bound | The callee's guarantee bounds its cost by the charge: `bound` for a plain bound, `bound − ΔΦ` for an amortized one, measured over the boundary that the callee's own goals used |
+| A call in the cycle | The induction hypothesis, valued with `CycleFactor = C` |
+| A call with no bound, an unknown function value, an unbounded intrinsic | The assertion fails wherever the call is reachable, so no proof exists |
+| `Choose`, `Fork`, joins | The prover's rules for ghosts: each path keeps its own updates |
+| A loop | The loop's guarantee, proved by its invariant, bounds its cost by its charge; the final test is charged to the enclosing region |
+| Specification code | Erased at run time; it costs nothing |
 
-The prover's soundness is used as it is, as Iris's is.
+**The goals.** At each return the goals imply the clause by "Why the
+goals suffice". The prover's soundness is used as it is.
+
+Potential is a function of values, never a record of where a value came
+from. A value moved into a local, aliased by `match mut`, captured by a
+lambda, passed `own`, copied, or constructed is measured where a
+boundary receives it, whatever its path to that point (U4, U5, U6, U7,
+U12, U14, U16, U17, R7, R16, R17). A view holds no potential, by the
+table of potentials.
+
+## Why each bug cannot occur
+
+| Bug | Rule that rules it out |
+|---|---|
+| U1 | A clause that names `time(g)` charges the atom and still subtracts `ΔΦ` for an amortized selection |
+| U3, D4 | `CycleOfConstants` over the call edges extended with potential edges |
+| U4, U5, U6, U7, U12, U14, U16, U17 | Potential measured at boundaries, by one boundary function |
+| U8, U15 | A `return` exits each enclosing loop, asserting its goals and charging its exit |
+| U9 | The published bound is checked against the whole potential |
+| U10 | `CalleeCostUndefined` where the instantiated bound mentions a parameter |
+| U11 | Potential is readable by the predicate that checks field access |
+| U13 | `pay()` at every body entry |
+| U18 | A function value's or unknown provider's constant is an atom, which no constant absorbs |
+| R1, R2, R6 | A loop is a region whose clause is its invariant |
+| R3 | Potential counts in `time` only |
+| R4 | Intrinsics are charged by their contracts, and `storage_set_capacity` states an exact bound |
+| R5, R10 | Least growth among the candidates of the first group; exact clauses select only exact bounds |
+| R7, R16, R17 | Potential is a function of values |
+| R8 | `time(g)` of an exactly bounded callee is its limit |
+| R9 | The type's goals read contracts |
+| R11 | Each clause selects its own charge |
+| R12 | Decided: a `List` parameter's potential is hidden from other packages, and no published bound can cover a generic element's potential, so a plain bound over a `List` parameter from another package is not provable; such a function states an amortized bound. The bug hunt's test states the opposite and is replaced. |
+| R13, R14, R15 | Charges are made once, where incurred; the `pending` account places the final test |
+| D2 | `LoopNeedsCostClause` is asserted only for a loop with no clause |
+| D3 | Every failure is a generated check at its cause, with no inferred notes |
+| D5 | A derived method is charged by its fields |
+
+Outside the pass:
+
+| Bug | Fix |
+|---|---|
+| U2 | Inference: `mentions_parameter` includes value generics |
+| X1 | Inference: `read_form_evidence` handles `Solution.BuiltIn` |
+| A1 | Inference: a public clause's `time(T.method)` names a visible type |
+| A2 | Inference: a published bound reads no field, through a pattern either |
+| A3 | Inference: a potential names no trait method of a type parameter |
+| D1 | Inference's message for `derives_inferred` on an internal opaque type |
+| D6 | The stage1 parser spans the whole clause |
+| T1 | The stale parser test |
+| Multilinearity | Inference: a callee cost term occurs only as a factor of a summand of a bound or potential, at most once in each |
+| `amortized` | Inference: `amortized` only on `time` |
+| R19 | Solver limits, unchanged |
+
+## What leaves the prover
+
+The prover reads no `cost` clause, no loop `cost` clause, no potential,
+and no `Specification.CalleeCost`; a `CalleeCost` that reaches it is a
+compiler bug. Removed, in both compilers:
+
+| Responsibility | Where it was |
+|---|---|
+| Counters, their state, and charges | `costs`, `counters`, `amounts`, `SymbolicState.spent`, the cost fields of `Query` |
+| Potentials and spendable parameters | `potentials`, `list_lent_parameters`, the write-back's potential change |
+| Loops, joins, forks, and lambdas of costs | `loop_costs`, the cost parts of `kernel`, `forks`, `lambdas`, `loops` |
+| Promises, goals, expected costs | `cost_promises`, `check_expected_promise` |
+| Callee cost terms | `compute_callee_cost`, `compute_method_cost`, `callee_cost_values`, `own_bound_atoms` |
+| The cost algebra | the module or library `cost_bounds` inside the prover |
+| Cost diagnostics | the prover catalog's cost obligations and notes |
+
+## Where the pass runs
+
+| Compiler | Pass | Position |
+|---|---|---|
+| stage1 | The package `cost_bounds`, depending on `mir`, `type_checker`, and `support` | A pipeline pass between `lower_and_check_ownership` and the prover; it rewrites each tree in the `MirTable` |
+| stage0 | The library `stage0/cost_bounds`, depending on the MIR, types, and catalog libraries | A database fact, the instrumented tree, computed from the body's MIR and, through tracked views, the contracts of its callees, the clauses of the types it measures, and its recursion cycle; the prover reads it in place of the body's MIR |
+
+The prover depends on neither. The pipeline depends on both.
+
+## Language changes
+
+| Rule | Before | Now |
+|---|---|---|
+| `time` | Each primitive operation and each call counts 1 | Each call and each loop iteration counts 1, and a linear intrinsic its length |
+| `amortized` | On `time`, `allocations`, `allocated_bytes` | On `time` only |
+| Potential | Counted in every metric | Counted in `time` only |
+| A plain bound | Covers actual cost plus any increase in potential | Covers actual cost |
+| What a plain caller of an amortized callee counts | The bound plus the entry potential of each lent parameter | The bound minus `ΔΦ` over the callee's boundary |
+| A loop's `cost` clause | Bounds the loop's cost; cannot be `amortized` | Bounds the loop's cost plus the change in potential of the places it changes |
+| A loop with no `cost` clause | Inferred | A `for` loop over a range or collection gets `O(iterations)` or `== 0`; any other loop in a bounded function needs a clause |
+| A lambda's cost | Inferred | The clauses of its function type, else `O(1)` or `== 0` |
+| A call of a function value that is neither a parameter nor passed directly | Inferred where possible | Rejected |
+| Several bounds of a callee | The least | The least growth at the arguments within the preferred group |
+| `storage_set_capacity` | `cost time O(length)` | An exact bound |
+| `time(f)` of a callee with only an exact bound | No value | Its limit |
+| Callee cost terms in a clause | Anywhere a polynomial allows | Only as factors of summands, once in each |
 
 ## Tests
 
-| Level | Tests | Runs |
-|---|---|---|
-| The pass, one rule | A body in, and the ghost statements that the rule inserts out, such as "a call of an `O(n)` callee adds `max(n, 0)` to its `Factor` counter before the call" | stage0's suites; stage1's `truss test -C stage1/toolchain/cost_bounds`, with MIR built in the test |
-| Programs | The bug hunt's tests: each states the behavior the design requires, and fails now | `prover_tests` in stage0, the probes in stage1 |
+Each test states one claim of this document, in both compilers.
 
-Printing an instrumented body shows what cost checking asks the prover
-to prove, which is the first step in reading a failure.
-
-## Bugs this does not address
-
-| Bug | Where it is fixed |
+| Level | Example claims |
 |---|---|
-| U2: `mentions_parameter` ignores value generics | Inference |
-| X1: `time(Element.copy)` crashes stage1 | Inference |
-| A1, A2, A3: invalid clauses accepted | Inference |
-| R3: one potential in every metric | A decision: the pass writes one ghost function for each type, metric, and monomial, so it supports a potential per metric, or one in time only |
-| U18: nested closures and providers | Open: a function value's cost must not depend on state that its calls change, and no rule states that yet |
-| R4: a contracted intrinsic's slack | The cost model charges `storage_set_capacity` exactly, and the boundary measures the storage's slack |
-| R19: solver step limits | Unchanged |
+| The pass, one rule | "a call of an `O(n)` callee adds `max(n, 0)` to its `Factor` account and 1 to its `Offset` account before the call"; "a `while` condition's charges reach the enclosing region when the condition fails"; "a `return` inside a loop asserts the loop's goals" |
+| Selection | "an exact clause selects the callee's `<=` bound over its `O` bound"; "a plain clause selects the least growth among the callee's plain bounds" |
+| Potential | "an amortized call subtracts the change in its `mut` argument's potential"; "a view's potential is zero" |
+| Programs | The bug hunt's tests, each stating what this design requires, with R12's replaced |
 
-## Open questions
-
-1. Whether a potential is per metric or in time only (R3).
-2. Whether loops without a clause get synthesized invariants, or every
-   loop with charges needs a clause, as in Fistful.
-3. How a lambda without a stated bound is charged where its cost is
-   counted. Either the prover gains a general bound over a body's exits
-   for a ghost result, or such a lambda needs a stated bound.
-4. How a function value whose captures its callee cannot see is charged,
-   and how a provider in a function generic over the capability is
-   charged (U18).
-5. How expected costs are stated as counters.
-
-## Order of work
-
-1. Ghost state, from `GHOST_STATE.md`, as its own pull request.
-2. Move `cost_bounds` out of the prover, and write the pass rule by rule,
-   with its tests.
-3. Run the pass between ownership and the prover, and remove from the
-   prover everything that the table "What leaves the prover" lists.
-4. Make the bug hunt's tests pass.
-
-Each step lands in stage0 first, then in stage1 from these documents,
-for the reasons `GHOST_STATE.md` gives: stage0's whole-program tests run
-here, and the integration is where the bugs were.
+Printing an instrumented tree shows what cost checking asks the prover
+to prove, which is the first step in reading a failure.

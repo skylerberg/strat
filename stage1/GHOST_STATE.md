@@ -96,12 +96,19 @@ public type Basic =
     duration: LoanDuration,
   )
   | LoanEnd(loans: List[UInt64])
-  | GhostAssert(condition: Formula, is_by_bit_vector: Bool, reason: GhostReason)
-  | GhostAssign(ghost: UInt64, value: Formula)
-  | GhostChoose(ghost: UInt64, condition: Formula, witness: Formula, reason: GhostReason)
+  | GhostAssert(condition: Formula, is_by_bit_vector: Bool, arguments: List[Operand], reason: GhostReason)
+  | GhostAssign(ghost: UInt64, value: Formula, arguments: List[Operand])
+  | GhostChoose(ghost: UInt64, condition: Formula, witness: Formula, arguments: List[Operand], reason: GhostReason)
   | Proof(code: NestedTree)
   | EvaluatedAssert(code: NestedTree)
 ```
+
+A ghost statement's `arguments` are operands of the enclosing body,
+read where the statement is and bound, in order, to its formulas'
+parameters. A formula cannot otherwise read the body's temporaries, and
+the values that ghost code measures, such as a call's arguments, are
+often temporaries. With no arguments, a formula's parameters bind to the
+locals that they name, as for a written formula.
 
 `GhostChoose`'s condition reads the ghost's new value as
 `Specification.Ghost(ghost)`. The prover obliges the condition with the
@@ -115,13 +122,14 @@ amount between zero and a limit".
 
 ```truss
 public type LoopClause =
-  | Invariant(clause: Formula, reason: GhostReason)
+  | Invariant(clause: Formula, arguments: List[Operand], reason: GhostReason)
   | Decreases(measures: List[Formula])
   | Cost(clause: Cost)
 ```
 
-A written invariant has the reason `Written`, and a generated one the
-reason of its check; one constructor serves both. Either is obliged on
+A written invariant has the reason `Written` and no arguments, and a
+generated one the reason of its check; one constructor serves both. A
+generated invariant's arguments are read at the loop's head. Either is obliged on
 entry and at the end of every iteration, and assumed at the head. A
 ghost that the loop's body assigns is a changed part of the loop, so the
 prover havocs it at the head.
@@ -137,8 +145,14 @@ public type GhostFunction(
   parameters: List[types.Type],
   result_type: types.Type,
   definition: GhostDefinition,
+  substitution: types.Substitution,
 )
 ```
+
+A ghost function's formulas may be written in another definition, such
+as a callee's clause. `substitution` maps that definition's type
+parameters to this definition's types, and is empty for a formula of
+this definition.
 
 A ghost function's formulas take its arguments as their parameters, by
 position, as a formula's parameters are bound wherever the prover reads
@@ -155,7 +169,12 @@ that check guards the producer, and it runs in every compilation.
 
 A function's symbol is the same at every call in the definition, so
 equal arguments give equal results, and `f(v) - f(v)` is zero.
-Recursion, which a potential over a recursive type needs, is later work.
+
+`Specification.GhostSum(function, elements)` is the sum of the ghost
+function over the elements of `elements`, a storage or an array. The
+prover encodes it with its sum over a sequence, applied to the elements'
+model.
+No ghost function recurses: a potential over a type defined through itself is abstract, as COST_INSTRUMENTATION.md states.
 
 ### Forks
 
