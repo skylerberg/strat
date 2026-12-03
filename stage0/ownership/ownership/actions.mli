@@ -20,7 +20,13 @@ type escaping_root = Owned_by_method of Place.root | Other_parameter of Place.ro
 
 type action =
   | Read of Place.t
-  | Move of { place : Place.t; type_ : Types.ty; is_returned : bool; is_captured : bool }
+  | Move of {
+      place : Place.t;
+      type_ : Types.ty;
+      is_returned : bool;
+      is_captured : bool;
+      is_inside_view : bool;
+    }
   | Move_out_of_lent
   | Mutate of { place : Place.t; modified : Place.t list }
   | Call_modifying_function of Place.t

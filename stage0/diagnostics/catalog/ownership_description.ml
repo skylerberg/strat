@@ -413,7 +413,9 @@ let describe : Ownership.t -> Nodes.description = function
         (code_of (show_place place)
         @ [
             Text
-              (Printf.sprintf " is %s, so it cannot be moved. Copy it instead."
+              (Printf.sprintf
+                 " is %s, so it cannot be moved: its new owner would free it while the viewed \
+                  value's owner still holds it. Copy it instead."
                  (if place.steps = [] then "a view" else "part of a view"));
           ])
   | Needs_own_keyword { at = origin; place } ->

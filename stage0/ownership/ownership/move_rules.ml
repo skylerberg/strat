@@ -4,19 +4,23 @@ end))
 
 type verdict = Moves | Reads | Refused of Catalog.Ownership.t
 
-let decide_move context (place : Place.t) ~origin ~type_ ~is_returned ~is_captured : verdict =
+let decide_move context (place : Place.t) ~origin ~type_ ~is_returned ~is_captured ~is_inside_view :
+    verdict =
   let shown = Context.find_place context place in
   let root_mode : Language.Mode.t =
-    if is_captured then Read else Context.classify_binding_mode context place.root
+    if is_captured || is_inside_view then Read else Context.classify_binding_mode context place.root
   in
   let views_literal = (not is_captured) && Context.views_literal context place.root in
+  let owned_scrutinee =
+    if is_inside_view then None else Context.find_owned_scrutinee context place.root
+  in
   if Context.find_place_without_keyword context origin = Some Mut then
     Refused (Needs_lent_mut { at = origin; place = shown })
   else if is_returned && root_mode <> Own then
     if Context.is_view context type_ then Reads
     else
       Refused
-        (match Context.find_owned_scrutinee context place.root with
+        (match owned_scrutinee with
         | Some scrutinee -> Returned_view_of_scrutinee { at = origin; place = shown; scrutinee }
         | None -> Returned_unowned { at = origin; place = shown; views_literal })
   else if List.exists (function Place.Element _ | Range _ -> true | Field _ -> false) place.steps
@@ -31,7 +35,7 @@ let decide_move context (place : Place.t) ~origin ~type_ ~is_returned ~is_captur
     | Read, _ when views_literal -> Refused (Moved_literal_view { at = origin; place = shown })
     | Read, _ ->
         Refused
-          (match Context.find_owned_scrutinee context place.root with
+          (match owned_scrutinee with
           | Some scrutinee -> Moved_view_of_scrutinee { at = origin; place = shown; scrutinee }
           | None -> Moved_view { at = origin; place = shown })
     | (Own | Mut), _ when Context.find_place_without_keyword context origin = Some Own ->

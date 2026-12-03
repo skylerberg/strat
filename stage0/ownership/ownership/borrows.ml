@@ -206,11 +206,11 @@ let check_body context (actions : Actions.t) moves =
       | Mutate { place; modified } ->
           if not (check_use here place) then check_mutations here modified ~verb:Be_passed_mut
       | Assign place -> check_mutations here [ place ] ~verb:Be_assigned
-      | Move { place; type_; is_returned; is_captured } -> (
+      | Move { place; type_; is_returned; is_captured; is_inside_view } -> (
           ignore (check_use here place);
           match
             Move_rules.decide_move context place ~origin:here.origin ~type_ ~is_returned
-              ~is_captured
+              ~is_captured ~is_inside_view
           with
           | Moves -> check_mutations here [ place ] ~verb:Be_moved
           | Reads -> ()
@@ -438,11 +438,11 @@ let check_body context (actions : Actions.t) moves =
                 mutations := (part, here.origin) :: !mutations)
               modified
         | Assign place -> mutations := (place, here.origin) :: !mutations
-        | Move { place; type_; is_returned; is_captured } -> (
+        | Move { place; type_; is_returned; is_captured; is_inside_view } -> (
             uses := place :: !uses;
             match
               Move_rules.decide_move context place ~origin:here.origin ~type_ ~is_returned
-                ~is_captured
+                ~is_captured ~is_inside_view
             with
             | Moves -> mutations := (place, here.origin) :: !mutations
             | Reads | Refused _ -> ())

@@ -23,7 +23,13 @@ type escaping_root = Owned_by_method of Place.root | Other_parameter of Place.ro
 
 type action =
   | Read of Place.t
-  | Move of { place : Place.t; type_ : Types.ty; is_returned : bool; is_captured : bool }
+  | Move of {
+      place : Place.t;
+      type_ : Types.ty;
+      is_returned : bool;
+      is_captured : bool;
+      is_inside_view : bool;
+    }
   | Move_out_of_lent
   | Mutate of { place : Place.t; modified : Place.t list }
   | Call_modifying_function of Place.t
@@ -142,31 +148,31 @@ let find_held_root builder (place : Mir.place) =
   | Local local -> Option.map (fun held -> (local, held)) (Hashtbl.find_opt builder.held local)
   | Constant _ | Literal _ -> None
 
+let make_place (root : Place.root) (projections : Mir.projection list) : Place.t =
+  List.fold_left
+    (fun (place : Place.t) (projection : Mir.projection) ->
+      match projection with
+      | Field field -> { place with steps = place.steps @ [ Field field ] }
+      | Variant_field _ -> place
+      | Element { node; _ } -> { place with steps = place.steps @ [ Element node ] }
+      | Range { node; _ } -> { place with steps = place.steps @ [ Range node ] })
+    { root; steps = [] } projections
+
 let track_place builder (place : Mir.place) : Place.t option =
   let place = resolve_alias builder place in
-  let base =
+  let root =
     match place.root with
-    | Constant { path; _ } -> Some { Place.root = Constant path; steps = [] }
+    | Constant { path; _ } -> Some (Place.Constant path)
     | Literal _ -> None
     | Local local -> (
-        match (find_core_local builder local, Hashtbl.find_opt builder.held local) with
-        | Some local, _ -> Some { Place.root = Local local; steps = [] }
-        | None, _
-          when Mir.is_in_sequence place && (lookup_local_info builder local).kind = Temporary ->
-            Some { Place.root = Temporary local; steps = [] }
-        | None, _ -> None)
+        match find_core_local builder local with
+        | Some local -> Some (Place.Local local)
+        | None when Mir.is_in_sequence place && (lookup_local_info builder local).kind = Temporary
+          ->
+            Some (Place.Temporary local)
+        | None -> None)
   in
-  Option.map
-    (fun (base : Place.t) ->
-      List.fold_left
-        (fun (place : Place.t) (projection : Mir.projection) ->
-          match projection with
-          | Field field -> { place with steps = place.steps @ [ Field field ] }
-          | Variant_field _ -> place
-          | Element { node; _ } -> { place with steps = place.steps @ [ Element node ] }
-          | Range { node; _ } -> { place with steps = place.steps @ [ Range node ] })
-        base place.projections)
-    base
+  Option.map (fun root -> make_place root place.projections) root
 
 let find_untracked_lent_part builder (place : Mir.place) =
   match find_held_root builder place with Some (local, Lent_part _) -> Some local | _ -> None
@@ -356,15 +362,29 @@ let evaluate builder ~is_returned (use : Moves.use) =
   in
   match use.operand with
   | Some (Use { place; type_; origin; _ } | Borrow { place; type_; origin; _ }) when use.moves -> (
-      match track_place builder place with
-      | Some ({ root = Constant _; _ } as tracked)
+      let place = resolve_alias builder place in
+      let is_inside_view = is_inside_view builder place in
+      let emit_move tracked =
+        emit builder
+          (Move
+             {
+               place = tracked;
+               type_;
+               is_returned;
+               is_captured = is_captured builder tracked;
+               is_inside_view;
+             })
+          origin
+      in
+      match (track_place builder place, place.root) with
+      | Some ({ root = Constant _; _ } as tracked), _
         when builder.context.is_constant && Option.is_none use.passed ->
           emit builder (Read tracked) origin
-      | Some tracked ->
-          emit builder
-            (Move { place = tracked; type_; is_returned; is_captured = is_captured builder tracked })
-            origin
-      | None ->
+      | Some tracked, _ -> emit_move tracked
+      | None, Local local when is_inside_view && (lookup_local_info builder local).kind = Temporary
+        ->
+          emit_move (make_place (Temporary local) place.projections)
+      | None, _ ->
           if Option.is_some (find_untracked_lent_part builder place) then
             emit builder Move_out_of_lent origin)
   | Some (Use { place; origin; _ } | Take { place; origin; _ }) -> read place origin
