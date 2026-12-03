@@ -1,0 +1,180 @@
+use mir.mir
+use standard_library.intrinsic
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type CalleeClause(
+  clause: mir.Cost,
+  substitution: types.Substitution,
+  written_in: names.DefinitionId,
+  owner: Owner,
+)
+
+type NamedCallee(definition: names.DefinitionId, clauses: List[CalleeClause])
+
+type ResolvedCallee =
+  | Named(named: NamedCallee)
+  | BoundMethod(self_type: types.Type, trait_definition: names.DefinitionId, name: String)
+  | ByFields(trait_reference: types.TraitReference, name: String, self_type: types.Type)
+  | ProviderMethod(capability_definition: names.DefinitionId, name: String)
+  | FunctionValue(operand: mir.Operand)
+  | Intrinsic(operation: intrinsic.Operation)
+
+fn read_costs(lookups: Lookups, definition: names.DefinitionId, is_expected: Bool) -> List[mir.Cost] {
+  var costs: List[mir.Cost] = []
+  if lookups.call_context.mir_table.find_contract_part(definition) is Some(part) && part.contract is Some(contract) {
+    for written_cost in contract.costs {
+      if written_cost.is_expected == is_expected {
+        mut costs.push(written_cost.copy())
+      }
+    }
+  }
+  costs
+}
+
+fn add_written_clauses(
+  written: mut List[CalleeClause],
+  definition: names.DefinitionId,
+  costs: List[mir.Cost],
+  written_in: names.DefinitionId,
+  substitution: types.Substitution,
+  extra_condition: List[types.BoundCondition],
+) {
+  for written_cost in costs {
+    var conditioned = written_cost.copy()
+    mut conditioned.holds_when.append_items(extra_condition)
+    mut written.push(
+      CalleeClause(
+        clause: own conditioned,
+        substitution: substitution.copy(),
+        written_in: written_in,
+        owner: Owner.ClauseOf(definition: definition, clause: written.length()),
+      ),
+    )
+  }
+}
+
+fn list_callee_clauses(lookups: Lookups, definition: names.DefinitionId, substitution: types.Substitution) -> List[CalleeClause]
+  uses Panic
+{
+  let table = lookups.call_context.interface_table
+  let program = lookups.call_context.program
+  var written: List[CalleeClause] = []
+  add_written_clauses(mut written, definition, read_costs(lookups, definition, is_expected: false), definition, substitution, [])
+  if interface.find_implemented_method(table, program, definition) is Some(implemented) {
+    add_written_clauses(
+      mut written,
+      definition,
+      read_costs(lookups, implemented.declaration, is_expected: false),
+      implemented.declaration,
+      types.substitute_substitution(
+        outer: substitution,
+        inner: interface.bind_method_parameters(
+          table,
+          declared: implemented.declaration,
+          written: definition,
+          substitution: implemented.implementation.substitution,
+        ),
+      ),
+      [],
+    )
+  }
+  for added in interface.list_added_clauses(table, program, definition) {
+    add_written_clauses(
+      mut written,
+      definition,
+      read_costs(lookups, added.restating_method, is_expected: false),
+      added.restating_method,
+      types.substitute_substitution(
+        outer: substitution,
+        inner: interface.bind_method_parameters(
+          table,
+          declared: added.restating_method,
+          written: definition,
+          substitution: added.substitution,
+        ),
+      ),
+      added.holds_when,
+    )
+  }
+  written
+}
+
+fn resolve_named(
+  lookups: Lookups,
+  definition: names.DefinitionId,
+  instantiation: types.Instantiation,
+  fixed: types.Substitution,
+) -> NamedCallee
+  uses Panic, RunForever
+{
+  let substitution = match interface.read_signature(lookups.call_context.interface_table, lookups.call_context.program, definition) {
+    Ok(Some(signature)) => types.bind_generics(signature, instantiation, fixed)
+    Ok(None) | Err(_) => fixed.copy()
+  }
+  NamedCallee(definition: definition, clauses: list_callee_clauses(lookups, definition, substitution))
+}
+
+fn is_derived_impl(lookups: Lookups, impl_definition: names.DefinitionId) -> Bool {
+  let table = lookups.call_context.interface_table
+  match interface.find_impl_interface(table, impl_definition) {
+    Some(impl_interface) => match impl_interface.for_type {
+      Named(definition, ..) => match interface.find_type_interface(table, definition) {
+        Some(type_interface) => type_interface.derives_traits.contains(impl_interface.implements.trait_definition)
+        None => false
+      }
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn no_instantiation() -> types.Instantiation {
+  types.Instantiation(type_arguments: [], capability_arguments: [])
+}
+
+fn resolve_callee(lookups: Lookups, target: core.Target[mir.Operand]) -> ResolvedCallee
+  uses Panic, RunForever
+{
+  let table = lookups.call_context.interface_table
+  let program = lookups.call_context.program
+  match target {
+    Function(callee, instantiation) =>
+      ResolvedCallee.Named(named: resolve_named(lookups, callee, instantiation, types.no_substitution()))
+    TraitMethod(trait_reference, name, self_type, instantiation, evidence) =>
+      match interface.resolve_evidence(table, program, types.no_substitution(), self_type, trait_reference, evidence) {
+        Ok(Impl(impl_definition, ..) | DerivedForView(viewed_impl: impl_definition, ..)) if is_derived_impl(lookups, impl_definition) =>
+          ResolvedCallee.ByFields(trait_reference: trait_reference.copy(), name: name.copy(), self_type: types.erase_views(self_type))
+        Ok(Impl(impl_definition, substitution) | DerivedForView(viewed_impl: impl_definition, substitution)) =>
+          ResolvedCallee.Named(
+            named: resolve_named(lookups, program.read_method(impl_definition, name), instantiation, fixed: substitution),
+          )
+        Ok(Bound) => match types.erase_views(self_type) {
+          Parameter(_) | Projection(..) =>
+            ResolvedCallee.BoundMethod(
+              self_type: self_type.copy(),
+              trait_definition: trait_reference.trait_definition,
+              name: name.copy(),
+            )
+          built_in => ResolvedCallee.ByFields(trait_reference: trait_reference.copy(), name: name.copy(), self_type: own built_in)
+        }
+        Err(_) => Panic.crash("Cost bounds: a trait method whose evidence inference did not resolve")
+      }
+    CapabilityMethod(capability_definition, name) =>
+      ResolvedCallee.ProviderMethod(capability_definition: capability_definition, name: name.copy())
+    Intrinsic(operation, type_arguments) => match program.find_intrinsic_contract(operation) {
+      Some(contract) =>
+        resolve_callee(
+          lookups,
+          core.Target.Function(
+            callee: contract,
+            instantiation: types.Instantiation(type_arguments: type_arguments.copy(), capability_arguments: []),
+          ),
+        )
+      None => ResolvedCallee.Intrinsic(operation: operation.copy())
+    }
+    Indirect(value) => ResolvedCallee.FunctionValue(operand: value.copy())
+  }
+}
