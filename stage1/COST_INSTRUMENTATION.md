@@ -22,13 +22,24 @@ there. Ghost state is specified in `GHOST_STATE.md`.
 | Source | What this design takes from it |
 |---|---|
 | Mével, Jourdan, Pottier, *Time Credits and Time Receipts in Iris* (ESOP 2019) | The tick translation: a transformation inserts `tick`, and the unchanged logic verifies the result. Soundness is a lemma about the translation. |
-| Charguéraud, Pottier, *Verifying the Correctness and Amortized Complexity of a Union-Find Implementation* (JAR 2017) | `pay()` at the start of every function body and loop iteration. Potential is a function of a value, hidden behind the type's abstraction. Every operation keeps `Φ + advertised ≥ Φ' + actual`. |
-| Guéneau, Charguéraud, Pottier, *A Fistful of Dollars* (ESOP 2018) | Domination: `O(g)` means `c * g + d` for constants fixed per definition. A definition's constants are chosen after its callees'. A loop is a local recursive function with its own specification. The recursion cycle is checked by the substitution method against a fixed shape. |
-| Carbonneaux, Hoffmann, Shao, *Compositional Certified Resource Bounds* (PLDI 2015) | Potential as a function of program state. A call is analyzed from the callee's summary alone. Cost rules are local; their side conditions are discharged by an ordinary verifier. |
+| Charguéraud, Pottier, *Verifying the Correctness and Amortized Complexity of a Union-Find Implementation* (JAR 2017) | `pay()` at the start of every function body and loop iteration. Potential is a function of a value, hidden behind the type's abstraction. Every operation keeps `Φ + advertised ≥ Φ' + actual`. A loop's invariant holds the credits for the rest of the loop, and the credits left when it ends return to the code after it. |
+| Guéneau, Charguéraud, Pottier, *A Fistful of Dollars* (ESOP 2018) | Domination: `O(g)` hides a cost function, `c * g + d` for constants fixed per definition, which callers use only through that shape. A definition's constants are chosen after its callees'. A loop is a local recursive function, specified by the state it starts from. The recursion cycle is checked by the substitution method. |
+| Carbonneaux, Hoffmann, Shao, *Compositional Certified Resource Bounds* (PLDI 2015) | Potential as a function of program state, stated at each loop head: a loop's `cost` clause is that potential. A call is analyzed from the callee's summary alone. Cost rules are local; their side conditions are discharged by an ordinary verifier. |
 | Hoffmann, Das, Weng, *Towards Automatic Resource Bound Analysis for OCaml* (POPL 2017) | Rule A:App: a call consumes its arguments' potential and returns its result's; nothing else in the context takes part. |
-| Haslbeck, Nipkow, *Hoare Logics for Time Bounds* (TACAS 2018) | Verification conditions for the potential method, discharged by an ordinary verifier. |
+| Haslbeck, Nipkow, *Hoare Logics for Time Bounds* (TACAS 2018) | Verification conditions for the potential method, discharged by an ordinary verifier. The `while` rule: the potential at the head pays for the body and the potential at the next head, `Φ(s) ≥ cost(body) + Φ(s')`. |
 | Leino, Rümmer, *A Polymorphic Intermediate Verification Language: Design and Logical Encoding* (TACAS 2010), and Dafny's `old@L` | A front end reads a value at an earlier point, Dafny's `old@L(e)`, Why3's `e at L`, by copying it into a snapshot variable at that point. A variable declared without a value starts arbitrary, so the snapshot needs no initial value. |
 | Johnsson, *Lambda Lifting* (FPCA 1985) | A lifted function's parameters are the free variables of its body, computed from the body, not listed by hand. |
+
+## Departures from the sources
+
+Every rule of this design follows a source above, except these:
+
+| Rule | The sources | This design | Why |
+|---|---|---|---|
+| The constants of an `O` clause | They exist: a person chooses them (Fistful, Isabelle), a solver finds them (a linear program in automatic amortized analysis, counterexample-guided search in resource-guided synthesis), or the user writes them | The language fixes them: a clause's coefficients must stay within `2^17 * max(g, 0) + 2^16` | One proof for each definition, with no search. Sound by "Why the goals suffice", but incomplete: a definition whose constants are larger is rejected. Truss's integers are bounded, so a loop over an integer type narrower than 17 bits counts as constant. |
+| Expected costs | The expected runtime calculus and expected potential compute an expectation through each random choice | The average, over every seed, of the definition's plain bound that names the seed | It reuses the plain bound's proof; a definition must state its cost for each seed |
+| A `for` loop's refund | The credits left at a loop's exit return to the code after it, stated over the loop's final state | A clause that reads the loop's variable or `visited` gets no refund | The prover's loop rule binds those names only at the loop's heads; the code after the loop cannot read them |
+| Potential | Every resource may hold potential | Only `time` holds potential | Decided: allocations are counted as a worst case |
 
 ## The model
 
@@ -45,20 +56,16 @@ there. Ghost state is specified in `GHOST_STATE.md`.
 
 | Clause | Guarantee, for every input |
 |---|---|
-| `cost R O(g)` | `actual ≤ c * max(g, 0) + d`, for constants `c, d ≥ 0` of the clause; for `time`, `actual + max(ΔΦ, 0)` over the definition's boundary |
-| `cost R <= e` | `actual ≤ e`; for `time`, `actual + max(ΔΦ, 0) ≤ e` |
-| `cost R == e` | `actual == e`; for `time`, `actual + max(ΔΦ, 0) == e` |
+| `cost R O(g)` | `actual ≤ c * max(g, 0) + d`, for constants `c, d ≥ 0` of the clause |
+| `cost R <= e` | `actual ≤ e` |
+| `cost R == e` | `actual == e` |
 | `cost amortized time O(g)` | `actual + Φ(after) − Φ(before) ≤ c * max(g, 0) + d`, over the definition's boundary |
 | `cost expected R O(f)` | The average of `actual` over every seed is at most `c * max(f, 0) + d`, with the constants of the definition's plain bound on `R` |
 
 `c` and `d` are the clause's *domination constants*, its `Factor` and
-`Offset`. No caller learns their values. A plain `time` bound covers
-the potential that the definition leaves in its boundary beyond what it
-received, so a plain constructor tells its callers the potential of
-what it builds: a caller charges `bound − max(ΔΦ, 0)`, and the
-potential it then spends through amortized calls cancels against it.
-`max` is taken coefficient by coefficient, which bounds the maximum of
-the total since every monomial is at least zero.
+`Offset`. No caller learns their values. A plain bound is a worst case:
+it says nothing of potential. A definition that leaves potential for its
+callers to spend states an amortized bound, which counts that potential.
 
 ### Owners, monomials, and atoms
 
@@ -392,7 +399,6 @@ counts an `O` callee and an unbounded call fails at the call.
 |---|---|
 | `O(g)` | `max(g, 0)` to `Factor(owner)`, and 1 to `Offset(owner)` |
 | `<= e` under a `<=` clause, `== e` | `e` to `ε` |
-| Any plain bound, under a `time` clause | The charge above, minus `max(ΔΦ, 0)` over the callee's boundary, coefficient by coefficient |
 | `<= e` under an `==` clause | A ghost chosen between 0 and `e`, so an exact clause never counts a limit as exact |
 | Amortized `O(g)` | As `O(g)`, minus `ΔΦ` over the callee's boundary |
 | Any bound of `g`, under a clause that names `time(g)` | The atom `time(g)` to `ε`, minus `ΔΦ` when the selected bound is amortized (U1, R11) |
@@ -421,9 +427,11 @@ to 0 or 1 and combining the values by inclusion and exclusion.
 
 #### Potential at a call
 
-The pass measures the callee's boundary before the call, through
-`Prior`, and after it, through `Read`, and subtracts the difference, or
-for a plain bound its increase, from each `time` account. After any call that lends the definition's own provider, the
+When the selected bound is amortized, the pass measures the callee's
+boundary before the call, through `Prior`, and after it, through `Read`,
+and subtracts the difference from each `time` account. A plain bound is
+charged as stated: the potential the callee leaves is counted where the
+caller's own boundary or loop measures it. After any call that lends the definition's own provider, the
 pass chooses `provider(K)` again, at least zero.
 
 #### `calls`
@@ -441,57 +449,89 @@ lambda that captures it, is the check `UntrackedCall`. Inside a
 
 ### Loops
 
-A loop is a region. It is a local recursive function, as in Fistful,
-whose guarantee is amortized over the places it changes: the places that
-`list_changed_places` lists for its condition and body, the function
-that the prover's loop rule havocs, and the `provider(K)` ghosts that
-calls in the loop choose again.
+A loop is a region and a local recursive function, as in Fistful. Its
+`cost` clause states the potential of the loop's state at a head, as in
+the quantitative Hoare logic of Carbonneaux, Hoffmann, and Shao: at each
+head, before a `while` condition is evaluated or a cursor's `next` is
+called, the clause bounds the cost of the rest of the loop. The code
+around the loop pays the clause's value on entry, and gets back what the
+loop leaves unspent when it ends, as the credits left in a loop's
+invariant return to the code after it in a proof with time credits.
+
+The loop's guarantee is amortized over the places it changes: those that
+`list_changed_places` lists for its condition and body and that are
+defined at its entry, a cursor loop's cursor, and the `provider(K)`
+ghosts that calls in the loop choose again.
 
 #### A loop's clauses
 
 | Loop | Clauses |
 |---|---|
 | A loop with a `cost` clause on the resource | Its clauses |
-| A `for` loop over a range or a collection, with no clause on a resource that the enclosing region counts | Default clauses: `cost R O(n)` when the enclosing region has an `O` clause on `R`, and `cost R == 0` when it has a `<=` or `==` clause on `R`, where `n` is the number of iterations started |
+| A `for` loop over a range or a collection, with no clause on a resource that the enclosing region counts | Default clauses: `cost R O(n)` when the enclosing region has an `O` clause on `R`, and `cost R == 0` when it has a `<=` or `==` clause on `R`, where `n` is the loop's count and the potential at a head is `n` minus the iterations started |
 | Any other loop with no clause on a resource that the enclosing region counts | The check `LoopNeedsCostClause`, asserted before the loop (D2) |
+
+#### The clause's value
+
+`Φ` is the clause's value at a point, and `E` its value on entry.
+
+| Point | Value | Inputs |
+|---|---|---|
+| Entry | `E`, assigned to a ghost before the loop | Each variable defined before the loop, at its value there; a range loop's variable as the range's start; `visited` as `Sequence.empty()` |
+| A head | `Φ(head)`, in the loop's invariant | Bound by the prover's loop rule: a range loop's variable as the next index, `visited` as the values of prior iterations |
+| An exit | `Φ(exit)`, the refund | Defined for a *refundable* clause, one that reads only variables defined before the loop. A `while` loop's normal exit takes the value at the head where its condition failed, captured at the start of each evaluation of the condition, since the condition may change the clause's inputs. Any other exit takes the value where it leaves. Zero for a clause that is not refundable. |
+
+A default `O(n)` clause has `E = n` and `Φ(head) = n − iterations`, and
+is not refundable, so the code around the loop is charged its count. A
+default `== 0` clause is zero everywhere. With `E⁺ = max(E, 0)` and
+`Φ⁺ = max(Φ, 0)`:
+
+| Shape | Goals, at a head and at a `break` or `return` | Charge to the enclosing region at an exit |
+|---|---|---|
+| `O(g)` | `A ≤ b` and `A + B ≤ b`, with `b = 2^17 * (E⁺ − Φ⁺) + 2^16` | `E⁺ − Φ(exit)⁺` to `Factor(loop)`, 1 to `Offset(loop)` |
+| `<= e` | `A ≤ 0`, `B + Φ⁺ ≤ E⁺` | `E⁺ − Φ(exit)⁺` to `ε` |
+| `== e` | `A ≤ 0`, `B + Φ⁺ == E⁺` | `E⁺ − Φ(exit)⁺` to `ε` |
+
+`A` and `B` are taken over the loop's accounts plus `measured − entry`,
+and every exit also charges `−(measured − entry)`. A loop in the
+recursion cycle charges `CycleFactor` times
+`2^17 * (E⁺ − Φ(exit)⁺) + 2^16` instead. At a normal exit the goals
+follow from the invariant at the head where the loop stopped, so they
+are not asserted again.
+
+The charge is made at the exits, not on entry: every path through the
+loop leaves by an exit, and the accounts are sums, so the two are
+equal. At an exit the charge can read a default clause's count, which a
+cursor loop computes inside the loop statement.
 
 #### Ghost code
 
 | Place | Ghost code |
 |---|---|
-| Before the loop | Zero the loop's accounts. Measure `Φ(changed places)` into `entry` ghosts and into `measured` ghosts. The changed places are those the loop changes that are defined at its entry, and a cursor loop's cursor. |
-| The loop's invariant | Generated, with the changed places as arguments: `measured == Φ(changed places)`, and the clause's goals over its accounts plus `measured − entry`, against the budget at the head. |
+| Before the loop | Zero the loop's accounts. Measure `Φ(changed places)` into `entry` ghosts and into `measured` ghosts. Assign `E` for each written clause. |
+| The loop's invariant | Generated, with the changed places as arguments: `measured == Φ(changed places)`, and each clause's goals with `Φ(head)`. |
 | Start of each iteration | At the start of the body, add 1 to the exact `time` account of each `time` clause: `pay()`. The prover runs a `for` loop's bindings again to bind its variable on entry, at the head, and after each iteration, so the bindings carry no ghost code: their charges go at the start of the body with `pay()`. |
-| A `while` condition | Its charges go to a `pending` account. At the start of the body, add `pending` to the loop's accounts; in the loop's `failed` statements, add it to the enclosing region's, so the final test is outside the loop's cost. |
+| A `while` condition | Its charges go to a `pending` account. At the start of the body, add `pending` to the loop's accounts; in the loop's `failed` statements, add it to the enclosing region's, so the final test is outside the loop's cost. Before the condition, capture `Φ` of each refundable clause. |
 | A `for` loop's implicit calls | `count` and the collection's `element` are charged as calls: `count` to the enclosing region before the loop, `element` to the loop at the start of each iteration |
 | A `for` loop over a cursor | The call of `next` is charged as any call, at the start of the body. The prover runs it at the head, before the body, so its change in potential is `Φ(changed places)` at the start of the body minus `measured`, which holds their potential at the head. Its final call, which returns no element, is charged to the enclosing region after the loop in the same way, unless the loop left by `break`, which a `broke` ghost records. |
 | End of each iteration, and `continue` | Set `measured` to `Φ(changed places)`. |
-| `break` | As at the end of an iteration, then assert the goals, then set `broke`. The goals are inserted when the loop is finished: a statement later in the body creates its account later in the walk, and on this path that account holds the charges of earlier iterations, so a goal emitted at the `break` would miss them. |
-| After the loop | Add the loop's charge to the enclosing region's accounts. |
-| `return` from inside the loop | As at the end of an iteration, add the loop's charge to the enclosing region's accounts, then do the same for the next enclosing loop (U8, U15). Each loop's goals are inserted before the `return` when that loop is finished, for the reason given for `break`, after the charges of the loops it encloses. |
-
-The loop's charge is its selected shape at its exit, in its own
-constants, minus `measured − entry`: an `O(g)` clause charges
-`max(g, 0)` to `Factor(loop)` and 1 to `Offset(loop)`, and an exact
-clause its limit to `ε`. A loop in the recursion cycle charges
-`CycleFactor` times `2^17 * max(g, 0) + 2^16` instead.
+| `break` | As at the end of an iteration, then assert the goals with `Φ(exit)`, then set `broke`. The goals are inserted when the loop is finished: a statement later in the body creates its account later in the walk, and on this path that account holds the charges of earlier iterations, so a goal emitted at the `break` would miss them. |
+| After the loop | Charge the enclosing region. |
+| `return` from inside the loop | As at the end of an iteration, charge the enclosing region, then do the same for the next enclosing loop (U8, U15). Each loop's goals are inserted before the `return` when that loop is finished, for the reason given for `break`, after the charges of the loops it encloses. |
 
 Over one iteration, a call's `−ΔΦ` and the change it makes to
 `Φ(changed places)` cancel, so the goals over `accounts + measured −
 entry` grow by the iteration's steps, its callees' bounds, and the
 potential that the loop's own steps add. The invariant
 `measured == Φ(changed places)` carries that sum across the havoc at the
-head. A changed place that holds no value at a measurement, because the
-loop moved it out or because it is local to an iteration, is measured as
-whatever term the prover holds for it; the same term is used in the
-loop's goals and in its charge, and potential is at least zero, so the
-guarantee stays an upper bound.
+head.
 
-The invariant is the clause itself, checked against its budget at every
-head, so a loop clause bounds the loop's whole cost (R1, R2). The
-prover's loop rule proves it inductive, with the loop's written
-invariants as hypotheses (R6). Charges are made once, at the call that
-incurs them, so an iteration is never counted twice (R14, R15).
+The invariant states, at every head, that the cost so far plus the
+potential left is at most what entry paid, which is the `while` rule of
+the quantitative Hoare logic (R1, R2). The prover's loop rule proves it
+inductive, with the loop's written invariants as hypotheses (R6).
+Charges are made once, at the call that incurs them, so an iteration is
+never counted twice (R14, R15).
 
 ### Lambdas
 
@@ -516,10 +556,8 @@ measured as a definition's are.
 At each `Jump(Return)` and at the end of the body, after exiting every
 enclosing loop, for each clause of the definition:
 
-1. For a `time` clause, add `Φ(boundary now) − Φ(boundary at entry)` to
-   the accounts if the clause is amortized, and its positive part,
-   coefficient by coefficient, if it is plain, with the returned value as
-   the result.
+1. For an amortized clause, add `Φ(boundary now) − Φ(boundary at entry)`
+   to the accounts, with the returned value as the result.
 2. Evaluate the budget: the clause's ghost function with the entry
    values of the parameters, the returned value as `result`, and the
    atoms.
@@ -612,7 +650,7 @@ the atoms. The proof is by induction on the path:
 | A call in the cycle | The induction hypothesis, valued with `CycleFactor = C` |
 | A call with no bound, an unknown function value, an unbounded intrinsic | The assertion fails wherever the call is reachable, so no proof exists |
 | `Choose`, `Fork`, joins | The prover's rules for ghosts: each path keeps its own updates |
-| A loop | The loop's guarantee, proved by its invariant, bounds its cost by its charge; the final test is charged to the enclosing region |
+| A loop | The invariant bounds the cost so far by `E` less the potential left at the head; an exit's goals bound it by `E` less the refund, which is the loop's charge; the final test is charged to the enclosing region |
 | Specification code | Erased at run time; it costs nothing |
 
 **The goals.** At each return the goals imply the clause by "Why the
@@ -642,7 +680,8 @@ table of potentials.
 | U11 | Potential is readable by the predicate that checks field access |
 | U13 | `pay()` at every body entry |
 | U18 | A function value's or unknown provider's constant is an atom, which no constant absorbs |
-| R1, R2, R6 | A loop is a region whose clause is its invariant |
+| R1, R2, R6 | A loop is a region whose clause is the potential in its invariant |
+| A loop's clause read where its inputs have no value | The clause is read on entry, at heads by the prover's loop rule, and at an exit only when it reads variables defined before the loop |
 | R3 | Potential counts in `time` only |
 | R4 | Intrinsics are charged by their contracts, and `storage_set_capacity` states an exact bound |
 | R5, R10 | Least growth among the candidates of the first group; exact clauses select only exact bounds |
@@ -709,7 +748,8 @@ The prover depends on neither. The pipeline depends on both.
 | `amortized` | On `time`, `allocations`, `allocated_bytes` | On `time` only |
 | Potential | Counted in every metric | Counted in `time` only |
 | What a plain caller of an amortized callee counts | The bound plus the entry potential of each lent parameter | The bound minus `ΔΦ` over the callee's boundary, which counts the entry potential of what the callee spends |
-| A loop's `cost` clause | Bounds the loop's cost; cannot be `amortized` | Bounds the loop's cost plus the change in potential of the places it changes |
+| A loop's `cost` clause | Bounds the loop's cost so far at each head; cannot be `amortized` | The potential of the loop's state: at each head, it bounds the cost of the rest of the loop plus the change in potential of the places it changes. The code around the loop pays its value on entry and gets back its value at the exit when it reads only variables defined before the loop. |
+| A plain `time` bound | Covered the increase in potential of the definition's boundary | A worst case, saying nothing of potential |
 | A loop with no `cost` clause | Inferred | A `for` loop over a range or collection gets `O(iterations)` or `== 0`; any other loop in a bounded function needs a clause |
 | A lambda's cost | Inferred | The clauses of its function type, else `O(1)` or `== 0` |
 | A call of a function value that is neither a parameter nor passed directly | Inferred where possible | Rejected |

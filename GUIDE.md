@@ -1831,12 +1831,14 @@ its parameters.
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
 | `cost amortized time O(1)` | Amortized bound (as on `List.push`) |
 
-Without a loop `cost` clause, the prover multiplies the loop's iteration bound
-by a single-iteration bound. Add a loop `cost` clause (stating cumulative cost
-so far, verified on entry, per iteration, and on exit) when that estimate is
-too loose (such as halving loops) or varies per iteration (nested loops over
-`visited`). Loop `cost` clauses are never `amortized`; inside a `cost
-amortized` function, loop clauses bill calls at their amortized costs.
+A `for` loop over a range or a collection without a `cost` clause costs a
+constant amount for each element; any other loop in a function with a cost
+bound needs a clause. A loop `cost` clause states, at each head, what the rest
+of the loop costs: the code around the loop pays its value on entry and gets
+back what is left at the exit. Write one when the default is too loose (such
+as halving loops) or iterations differ in cost (nested loops over `visited`).
+Loop `cost` clauses are never `amortized`; inside a `cost amortized` function,
+loop clauses bill calls at their amortized costs.
 
 ```truss
 fn halvings(value: UInt64) -> UInt64
@@ -1847,7 +1849,7 @@ fn halvings(value: UInt64) -> UInt64
   while remaining > 0
     invariant count + remaining <= value
     decreases remaining
-    cost time O(log(value) - log(remaining))
+    cost time O(log(remaining))
   {
     remaining = remaining / 2
     count += 1
@@ -1860,7 +1862,10 @@ fn count_cells(rows: List[List[Int64]]) -> UInt64
 {
   var count: UInt64 = 0
   for row in rows
-    cost time O(visited.length() + visited.sum(fn(cells) { cells.length() }))
+    cost time O(
+      rows.length() - visited.length()
+        + rows.model().sum(fn(cells) { cells.length() }) - visited.sum(fn(cells) { cells.length() }),
+    )
   {
     for _ in row {
       count = count.saturating_add(1)

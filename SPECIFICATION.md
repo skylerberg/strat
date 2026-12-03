@@ -1428,9 +1428,7 @@ argument-independent upper bound.
   arguments: it names the callee's own clause.
 - A trait method with its own generic or capability parameters supplies a
   callee cost term only when its bound is an integer literal.
-- `time(...)` is undefined for an `impl` method that may diverge. A
-  method's bound holds any increase in the potential of the values it
-  mutates or returns, so `time(...)` covers that increase.
+- `time(...)` is undefined for an `impl` method that may diverge.
   `allocations(...)` and `allocated_bytes(...)` are undefined when the
   `impl` states no bound on that resource.
 - A function with an `==` cost bound may call a callback only if the
@@ -1473,21 +1471,18 @@ fn List[Element].push(mut self, item: own Element)
   (`types.amortized_other_resource` on any other resource): potential is
   counted in `time` only. It guarantees that actual cost plus the net
   potential change of mutated, consumed, or returned values is `O(f)`. A
-  plain `time` bound guarantees the same of actual cost plus any increase
-  in that potential, so a plain constructor tells its callers the
-  potential of what it builds.
+  plain bound is a worst case: it bounds the actual cost and says nothing
+  of potential, so a function that leaves potential for its callers to
+  spend states an amortized bound.
 - A function may state both a plain bound and an amortized bound on the same
   resource; callers use whichever kind matches their own clause. A caller
-  of a callee that states only the other kind counts that kind: a plain
-  bound already covers any increase in potential, so an amortized bound
-  with the same growth as a plain bound adds nothing. A callee may state
+  of a callee that states only the other kind counts that kind. A callee may state
   several bounds of one kind on one resource; each holds, so a call counts
   the one whose growth at the call's arguments is least, when every growth
   there has an exact value, and the first otherwise.
 - **A call counts its callee's bound**, evaluated with the call's arguments,
-  minus the change in the potential of the values the callee mutates,
-  consumes, or returns: all of the change for an amortized bound, and its
-  increase for a plain one. A call charged by an `O(...)` bound is charged
+  and for an amortized bound minus the change in the potential of the
+  values the callee mutates, consumes, or returns. A call charged by an `O(...)` bound is charged
   in the domination
   constants of that clause, so coins never pay for it. A credit
   `m * time(f)` pays for a call of `f` whose growth is at most `m`, if the
@@ -2365,13 +2360,21 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
   initial model, so `visited` equals the full model at loop exit. If a
   loop's clauses mention `visited`, the loop verifies that `next()` pops the
   head of `model()` and returns `None` only when `model()` is empty.
-- A loop's `cost` clause bounds the loop's cumulative cost before each
-  iteration (before evaluating a `while` condition or calling `next()` on a
-  cursor), at loop exit, and at any `break` (where the breaking iteration
-  counts as visited). A loop's `cost` bounds its cost plus the change in
-  potential of the places it changes, so a call in the loop that spends
-  potential held before the loop is paid by that potential. Loop costs
-  may reference in-scope variables, `visited`, and range indices:
+- A loop's `cost` clause is the potential of the loop's state at each
+  head, before a `while` condition is evaluated or a cursor's `next()` is
+  called: there it bounds the cost of the rest of the loop, plus the change
+  in potential of the places the loop changes, so a call in the loop that
+  spends potential held before the loop is paid by that potential. A value
+  below zero counts as zero.
+- The code around a loop pays the clause's value on entry, where `visited`
+  is empty and a range loop's variable is the range's start. When the loop
+  ends, by its condition, a `break`, or a `return`, the code around it
+  gets back the clause's value there if the clause reads only variables
+  defined before the loop; a `while` loop that ends by its condition gets
+  back the value at the head where the condition failed. At a `break` or a
+  `return`, the cost so far plus the value given back is at most what
+  entry paid. Loop costs may reference in-scope variables, `visited`, and
+  range indices:
 
   ```truss
   fn sum_all(rows: List[List[Int64]]) -> Int64
@@ -2379,7 +2382,10 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
   {
     var total = 0
     for row in rows
-      cost time O(visited.length() + visited.sum(fn(cells) { cells.length() }))
+      cost time O(
+        rows.length() - visited.length()
+          + rows.model().sum(fn(cells) { cells.length() }) - visited.sum(fn(cells) { cells.length() }),
+      )
     {
       for cell in row {
         total = total.saturating_add(cell)
@@ -2391,8 +2397,8 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
 
 - **A loop without a `cost` clause** on a resource that the enclosing
   function counts takes one by default if it is a `for` loop over a range
-  or a collection: `cost R O(n)`, where `n` is the number of iterations
-  started, under an `O(...)` clause, and `cost R == 0` under a `<=` or `==`
+  or a collection: `cost R O(n)`, where `n` is the loop's count, paid on
+  entry, under an `O(...)` clause, and `cost R == 0` under a `<=` or `==`
   clause. Any other loop needs a `cost` clause on every resource that the
   enclosing function counts.
 - **A loop's `cost` excludes the final terminating test,** whose cost is
@@ -2413,7 +2419,7 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
     while Random.next() % 2 == 0 && heads < limit
       invariant heads <= limit
       decreases limit - heads
-      cost calls(Random.next) == heads
+      cost calls(Random.next) == limit - heads
     {
       heads = heads + 1
     }
