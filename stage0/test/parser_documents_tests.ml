@@ -140,6 +140,9 @@ let rejected_by_both =
     ( "a constraint on an `impl`'s trait",
       "impl A[Item = B] for C {}\n",
       "parser.misplaced_constraint" );
+    ( "`return` as an `unless` condition",
+      "fn f()\n  uses Panic unless return\n{}\n",
+      "parser.needs_parentheses" );
     ( "a value in a `when` condition",
       "fn f() requires true when n > 0 {}\n",
       "parser.misplaced_condition" );

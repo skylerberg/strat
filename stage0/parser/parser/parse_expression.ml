@@ -329,7 +329,7 @@ and parse_capability_reference cursor : Syntax.capability_reference =
         let parameter = Atoms.make_name cursor (Cursor.take cursor) in
         Cursor.advance cursor;
         Associated_capabilities (parameter, Atoms.parse_upper_name cursor Associated_capability_set)
-    | Lower "generic", Upper _, _ ->
+    | word, Upper _, _ when Contextual_keyword.of_token word = Some Generic ->
         Cursor.advance cursor;
         Generic_capability (Atoms.parse_upper_name cursor Capability_parameter_name)
     | _ -> Capability_path (parse_path_type cursor)
@@ -342,14 +342,21 @@ and parse_capability_list cursor =
 and parse_capability_uses cursor =
   Cursor.parse_separated cursor ~separator:Comma (fun cursor : Syntax.capability_use ->
       let capability = parse_capability_reference cursor in
-      if Cursor.accept_keyword cursor Unless then
+      if Cursor.accept_keyword cursor Unless then (
         let atoms = parse_condition_atoms cursor in
         let bounds =
           List.filter_map (function `Bound bound -> Some bound | `Value _ -> None) atoms
         and values =
           List.filter_map (function `Value value -> Some value | `Bound _ -> None) atoms
         in
-        { capability; unless = bounds; unless_values = values }
+        List.iter
+          (fun (value : Syntax.expression) ->
+            match value.kind with
+            | Return _ | Echo _ ->
+                Cursor.report cursor (Cursor.read_file_span cursor value.id) Lowest_operand
+            | _ -> ())
+          values;
+        { capability; unless = bounds; unless_values = values })
       else { capability; unless = []; unless_values = [] })
 
 and parse_condition_after cursor (keyword : Token.keyword) =
@@ -553,7 +560,7 @@ and parse_expression ?(open_range = false) cursor =
       | { kind = Punctuation Question; _ } when coalescing_follows cursor ->
           parse_coalescing cursor start
       | { kind = Punctuation Question; _ } as question -> (
-          match conditional_follows (Cursor.peek_ahead cursor 1) with
+          match conditional_follows cursor with
           | true ->
               Cursor.advance cursor;
               parse_conditional cursor start question
@@ -798,7 +805,7 @@ and parse_postfix cursor : Syntax.expression =
         Cursor.advance cursor;
         with_postfixes (parse_turbofish cursor start)
     | Punctuation Question when coalescing_follows cursor -> value
-    | Punctuation Question when not (conditional_follows (Cursor.peek_ahead cursor 1)) ->
+    | Punctuation Question when not (conditional_follows cursor) ->
         Cursor.advance cursor;
         with_postfixes (Atoms.make_expression_node cursor start (Try value))
     | Keyword With ->
@@ -814,9 +821,19 @@ and parse_postfix cursor : Syntax.expression =
   in
   with_postfixes ~chain_length:0 (parse_primary cursor)
 
-and conditional_follows = function
+and conditional_follows cursor =
+  match Cursor.peek_ahead cursor 1 with
   | Punctuation (Open _ | Minus | Dot_dot | Dot_dot_equal) -> false
-  | kind -> Atoms.begins_expression kind
+  | kind -> Atoms.begins_expression kind && Option.is_none (find_proof_method cursor ~offset:1)
+
+and find_proof_method cursor ~offset : Language.Proof_method.t option =
+  match
+    ( Contextual_keyword.of_token (Cursor.peek_ahead cursor offset),
+      Contextual_keyword.of_token (Cursor.peek_ahead cursor (offset + 1)) )
+  with
+  | Some By, Some Bit_vector -> Some Bit_vector
+  | Some By, Some Evaluation -> Some Evaluation
+  | _ -> None
 
 and parse_conditional cursor start question =
   ignore (parse_expression cursor);
@@ -1313,15 +1330,7 @@ and parse_statement cursor : Syntax.statement =
   | Keyword Assert ->
       Cursor.advance cursor;
       let value = parse_expression cursor in
-      let by : Language.Proof_method.t option =
-        match
-          ( Contextual_keyword.of_token (Cursor.peek_kind cursor),
-            Contextual_keyword.of_token (Cursor.peek_ahead cursor 1) )
-        with
-        | Some By, Some Bit_vector -> Some Bit_vector
-        | Some By, Some Evaluation -> Some Evaluation
-        | _ -> None
-      in
+      let by = find_proof_method cursor ~offset:0 in
       if Option.is_some by then begin
         Cursor.advance cursor;
         Cursor.advance cursor

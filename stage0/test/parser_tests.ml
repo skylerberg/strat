@@ -557,6 +557,16 @@ let () =
         "fn f(count: Int64)\n  uses Panic unless Int64.minimum <= count && count < 10\n{}"
         "(fn f ((count: Int64)) (uses (unless Panic (<= (. Int64 minimum) count) (< count 10))) \
          (block))");
+  Harness.test "return is not a condition after unless" (fun () ->
+      Parse_support.expect_error "fn f()\n  uses Panic unless return\n{}" ~code:Needs_parentheses
+        ~at:"return");
+  Harness.test "echo after unless needs parentheses, as an operand of && does" (fun () ->
+      let _, diagnostics =
+        Parse_support.parse "fn f(ready: Bool)\n  uses Panic unless echo ready\n{}"
+      in
+      Harness.expect_strings
+        ~expected:[ "parser.needs_parentheses"; "parser.echo_in_specification" ]
+        (Support.list_codes diagnostics));
   Harness.test "a when condition takes no condition on values" (fun () ->
       Parse_support.expect_error "fn f(count: Int64) -> Int64\n  ensures true when count < 10\n{}"
         ~code:Misplaced_condition ~at:"count < 10");
