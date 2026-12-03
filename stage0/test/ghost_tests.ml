@@ -66,6 +66,7 @@ let count_iterations ~invariant code =
              (Invariant
                 {
                   clause = formula (invariant (Ghost_builder.Ghost counter));
+                  arguments = [];
                   reason = Ghost_builder.generated origin;
                 });
       ])

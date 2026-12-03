@@ -247,6 +247,7 @@ val guard_requires : symbolic_state -> Path.t -> symbolic_state
 val with_definition_entry : symbolic_state -> definition_entry -> symbolic_state
 val with_lent_part_type : symbolic_state -> Types.ty -> symbolic_state
 val with_ghost_functions : symbolic_state -> Logic.symbol array -> symbolic_state
+val with_substitution : symbolic_state -> Types.substitution -> symbolic_state
 
 val join_state :
   symbolic_state ->

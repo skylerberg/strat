@@ -167,14 +167,17 @@ let declare_ghost ?(initial = 0) (code : Mir.t) =
   ({ code with ghosts = Array.append code.ghosts [| declaration |] }, Array.length code.ghosts)
 
 let assign ghost (value : Mir.formula) : Mir.statement =
-  { kind = Basic (Ghost_assign { ghost; value }); origin = value.origin }
+  { kind = Basic (Ghost_assign { ghost; value; arguments = [] }); origin = value.origin }
 
 let choose ghost ~(condition : Mir.formula) ~witness reason : Mir.statement =
-  { kind = Basic (Ghost_choose { ghost; condition; witness; reason }); origin = condition.origin }
+  {
+    kind = Basic (Ghost_choose { ghost; condition; witness; arguments = []; reason });
+    origin = condition.origin;
+  }
 
 let assert_ (condition : Mir.formula) reason : Mir.statement =
   {
-    kind = Basic (Ghost_assert { condition; by_bit_vector = false; reason });
+    kind = Basic (Ghost_assert { condition; by_bit_vector = false; arguments = []; reason });
     origin = condition.origin;
   }
 
@@ -183,7 +186,8 @@ let define_ghost_function ?(parameter_types = [ Types.Integer ]) ?(result_type =
   ( {
       code with
       ghost_functions =
-        Array.append code.ghost_functions [| { parameter_types; result_type; definition } |];
+        Array.append code.ghost_functions
+          [| { parameter_types; result_type; definition; substitution = Types.no_substitution } |];
     },
     Array.length code.ghost_functions )
 

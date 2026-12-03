@@ -11,6 +11,7 @@ type stated =
   | Law_of of Types.trait_reference * Types.ty * string
   | Law_of_smaller_values of Types.trait_reference * Types.ty * string
   | Potential_of of Logic.term
+  | Sum_measure of Logic.term
 
 module Symbol_table : Hashtbl.S with type key = Logic.symbol
 module Term_table : Hashtbl.S with type key = Logic.term

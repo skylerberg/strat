@@ -28,7 +28,7 @@ let list_nested_blocks (statement : Tree.statement) : Tree.block list =
               | Convert _ | Copy _ | Function_value _ | Lambda _ | Value_parameter _
               | Specification
                   ( Result | Entry _ | Visited | Final_result | Identical _ | Applied _
-                  | Callee_cost _ | Map _ | Ghost_call _ | Ghost _ ) );
+                  | Callee_cost _ | Map _ | Ghost_call _ | Ghost _ | Ghost_sum _ ) );
             _;
           }
       | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _
@@ -77,6 +77,7 @@ let visit_rvalue visit origin (rvalue : Tree.rvalue) =
   | Specification (Applied { arguments; _ } | Ghost_call { arguments; _ }) ->
       List.iter visit_operand arguments
   | Specification (Callee_cost { callee; _ }) -> visit_target visit callee
+  | Specification (Ghost_sum { elements; _ }) -> visit_operand elements
   | Specification (Map entries) ->
       List.iter
         (fun (key, value) ->
@@ -124,13 +125,15 @@ let visit_statement_places visit (statement : Tree.statement) =
           | Sequence_element { place; _ } -> visit_place place
           | From_call _ -> ())
         elements
+  | Basic
+      (Ghost_assert { arguments; _ } | Ghost_assign { arguments; _ } | Ghost_choose { arguments; _ })
+    ->
+      List.iter visit_operand arguments
   | Yield part -> visit_operand part
   | Jump (Return returned) -> Option.iter visit_operand returned
   | Jump (Cancel { returned; _ }) -> Option.iter (fun (value, _) -> visit_operand value) returned
   | Jump (Break | Continue | Unreachable | Written_unreachable | Todo)
-  | Basic
-      ( Live _ | Dead _ | Loan_end _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _
-      | Evaluated_assert _ )
+  | Basic (Live _ | Dead _ | Loan_end _ | Proof _ | Evaluated_assert _)
   | While _ | Fork _ | Resume _ ->
       ()
 
@@ -164,7 +167,9 @@ and visit_formula ~on_locals ~on_value visit (formula : Tree.formula) =
 and visit_loop ~on_locals ~on_value visit (loop : Tree.loop) =
   List.iter
     (function
-      | Tree.Invariant { clause; _ } -> visit_formula ~on_locals ~on_value visit clause
+      | Tree.Invariant { clause; arguments; _ } ->
+          List.iter on_value arguments;
+          visit_formula ~on_locals ~on_value visit clause
       | Decreases measures -> List.iter (visit_formula ~on_locals ~on_value visit) measures
       | Cost { bound = Order_of amount | At_most amount | Exactly amount; _ } ->
           visit_formula ~on_locals ~on_value visit amount)

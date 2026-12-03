@@ -30,13 +30,18 @@ let reject_fresh_values (symbolic_state : State.symbolic_state) mark (formula : 
 let make_parameters (symbolic_state : State.symbolic_state) sorts =
   List.map (fun sort -> (Query.make_fresh_name symbolic_state.query "ghost_parameter", sort)) sorts
 
-let define (symbolic_state : State.symbolic_state) symbol ~sorts ~result_sort (body : Mir.formula) =
+let define (symbolic_state : State.symbolic_state) symbol ~sorts ~result_sort ~substitution
+    (body : Mir.formula) =
   let parameters = make_parameters symbolic_state sorts in
   let inputs = List.map (fun (parameter, _) -> Logic.Symbol parameter) parameters in
   let mark = Query.mark symbolic_state.query in
   let defined, facts =
     Facts.run_in_axiom_scope symbolic_state (List.map fst parameters) (fun inside ->
-        snd (read_with_arguments inside body inputs))
+        let written_in =
+          State.with_substitution inside
+            (Types.substitute_substitution inside.substitution substitution)
+        in
+        snd (read_with_arguments written_in body inputs))
   in
   reject_fresh_values symbolic_state mark body defined;
   match facts with
@@ -120,7 +125,8 @@ let enter ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir
         Encoding.sort_of (Encoding.substitute_type inside ghost_function.result_type)
       in
       match ghost_function.definition with
-      | Defined body -> define inside symbol ~sorts ~result_sort body
+      | Defined body ->
+          define inside symbol ~sorts ~result_sort ~substitution:ghost_function.substitution body
       | Abstract { ensures; witness; reason } ->
           if obliges_witnesses then oblige_witness inside ~types ~ensures ~witness ~reason;
           assume_ensures inside symbol ~types ~sorts ~result_sort ~ensures)

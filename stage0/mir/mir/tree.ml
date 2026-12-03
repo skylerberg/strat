@@ -136,6 +136,7 @@ and specification =
     }
   | Ghost_call of { function_ : int; arguments : operand list }
   | Ghost of int
+  | Ghost_sum of { function_ : int; elements : operand }
 
 and case = { tests : block; guard : block option; value : block }
 
@@ -167,7 +168,7 @@ and cost = {
 }
 
 and loop_clause =
-  | Invariant of { clause : formula; reason : ghost_reason }
+  | Invariant of { clause : formula; arguments : operand list; reason : ghost_reason }
   | Decreases of formula list
   | Cost of cost
 
@@ -212,9 +213,20 @@ and basic =
       duration : loan_duration;
     }
   | Loan_end of int list
-  | Ghost_assert of { condition : formula; by_bit_vector : bool; reason : ghost_reason }
-  | Ghost_assign of { ghost : local; value : formula }
-  | Ghost_choose of { ghost : local; condition : formula; witness : formula; reason : ghost_reason }
+  | Ghost_assert of {
+      condition : formula;
+      by_bit_vector : bool;
+      arguments : operand list;
+      reason : ghost_reason;
+    }
+  | Ghost_assign of { ghost : local; value : formula; arguments : operand list }
+  | Ghost_choose of {
+      ghost : local;
+      condition : formula;
+      witness : formula;
+      arguments : operand list;
+      reason : ghost_reason;
+    }
   | Proof of nested_tree
   | Evaluated_assert of nested_tree
 
@@ -270,6 +282,7 @@ and ghost_function = {
   parameter_types : Types.ty list;
   result_type : Types.ty;
   definition : ghost_definition;
+  substitution : Types.substitution;
 }
 
 and ghost_declaration = { ghost_type : Types.ty; initial : formula }

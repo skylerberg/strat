@@ -154,9 +154,10 @@ let note_place (symbolic_state : State.symbolic_state) ~node ~origin value =
     end
   end
 
-let read_specification ?holds_when (symbolic_state : State.symbolic_state) (formula : Mir.formula) =
+let read_specification ?holds_when ?(arguments = []) (symbolic_state : State.symbolic_state)
+    (formula : Mir.formula) =
   State.run_as_specification ?holds_when symbolic_state (fun specification ->
-      symbolic_state.environment.read_formula specification formula ~arguments:[])
+      symbolic_state.environment.read_formula specification formula ~arguments)
 
 let check_defined (symbolic_state : State.symbolic_state) ~holds_when (formula : Mir.formula) =
   ignore (read_specification ~holds_when symbolic_state formula)
@@ -201,7 +202,9 @@ let find_type_clauses (environment : State.environment) ty =
 
 let list_invariants (clauses : Mir.loop_clause list) =
   List.filter_map
-    (function Mir.Invariant { clause; _ } -> Some clause | Decreases _ | Cost _ -> None)
+    (function
+      | Mir.Invariant { clause; arguments; _ } -> Some (clause, arguments)
+      | Decreases _ | Cost _ -> None)
     clauses
 
 let find_invariants (environment : State.environment) (ty : Types.ty) =

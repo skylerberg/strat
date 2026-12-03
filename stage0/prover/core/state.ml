@@ -422,6 +422,8 @@ let with_lent_part_type (symbolic_state : symbolic_state) ty =
 let with_ghost_functions (symbolic_state : symbolic_state) ghost_functions =
   { symbolic_state with ghost_functions }
 
+let with_substitution symbolic_state substitution = { symbolic_state with substitution }
+
 let join_state (first : symbolic_state) ~condition ~locals ~types ~aliases ~lends ~spent ~result
     ~final_result =
   { first with condition; locals; types; aliases; lends; spent; result; final_result }

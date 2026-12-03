@@ -1,5 +1,8 @@
+type read_arguments = State.symbolic_state -> Mir.operand list -> Logic.term list
+
 type while_loop = {
   while_at : Source.origin;
+  read_while_arguments : read_arguments;
   while_clauses : Mir.loop_clause list;
   changed : State.changed_part list;
   bind_parts : State.symbolic_state -> State.symbolic_state;
@@ -22,6 +25,7 @@ type iterable =
 
 type for_loop = {
   for_at : Source.origin;
+  read_for_arguments : read_arguments;
   for_clauses : Mir.loop_clause list;
   iterable : iterable;
   element_type : Types.ty;

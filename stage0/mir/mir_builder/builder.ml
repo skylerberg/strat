@@ -1474,6 +1474,7 @@ and lower_statement builder (node : Core.statement) =
                   {
                     condition = lower_attached_formula builder value;
                     by_bit_vector = Option.is_some by;
+                    arguments = [];
                     reason = Written;
                   }))
             origin
@@ -1824,7 +1825,7 @@ and lower_loop_clauses builder (clauses : Core.loop_clause Core.conditional list
       let lower_formula written = { (lower_attached_formula builder written) with holds_when } in
       match clause with
       | Core.Invariant invariant ->
-          Mir.Invariant { clause = lower_formula invariant; reason = Written }
+          Mir.Invariant { clause = lower_formula invariant; arguments = []; reason = Written }
       | Decreases measures -> Decreases (List.map lower_formula measures)
       | Cost { origin; amortized; expected; resource; bound = written } ->
           Cost { origin; amortized; expected; resource; bound = lower_bound written; holds_when })

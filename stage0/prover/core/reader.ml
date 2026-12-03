@@ -384,6 +384,47 @@ let read_ghost (symbolic_state : State.symbolic_state) ghost =
 let bind_ghost (symbolic_state : State.symbolic_state) ghost term =
   State.bind symbolic_state (Ghost ghost) (find_ghost_type symbolic_state ghost) term
 
+let find_ghost_function (symbolic_state : State.symbolic_state) function_ =
+  if function_ >= Array.length symbolic_state.ghost_functions then
+    Facts.raise_bug "`%s` reads ghost function %d, which its tree does not define"
+      (Names.show_key symbolic_state.source.key)
+      function_;
+  symbolic_state.ghost_functions.(function_)
+
+let find_elements_builtin (elements_type : Types.ty) =
+  match Encoding.find_storage_element elements_type with
+  | Some element -> (Language.Builtin_type.Storage, element)
+  | None -> (
+      match elements_type with
+      | Types.Named { path; arguments = [ Types.Type element; Types.Value _ ] }
+        when Well_known.find_builtin_type path = Some Language.Builtin_type.Array ->
+          (Language.Builtin_type.Array, element)
+      | _ -> Facts.raise_bug "a ghost sum over a value that is neither a storage nor an array")
+
+let read_ghost_sum (symbolic_state : State.symbolic_state) function_ (elements : Mir.operand) term =
+  let ghost_function = find_ghost_function symbolic_state function_ in
+  let builtin, element =
+    find_elements_builtin
+      (Encoding.substitute_type symbolic_state (Mir.extract_operand_type elements))
+  in
+  let element_sort = Encoding.sort_of element in
+  let parameter = Query.make_variable "parameter" ~numbers:[ 0 ] in
+  let applied = Logic.Apply (ghost_function, [ Logic.Symbol parameter ]) in
+  let measure_type = Intrinsics.measure_type element in
+  let measure =
+    Facts.declare_value_symbol symbolic_state
+      (Logic.Symbol.Lambda { sorts = [ element_sort ]; definition = applied })
+      (Encoding.sort_of (Types.Function measure_type))
+  in
+  Query.run_once symbolic_state.query (Sum_measure measure) (fun () ->
+      Facts.add_theorem symbolic_state ~because:(Defines measure)
+        (Logic.forall
+           ( [ (parameter, element_sort) ],
+             Logic.equal
+               (Callbacks.apply_function measure_type measure [ Logic.Symbol parameter ])
+               applied )));
+  Intrinsics.make_sequence_sum element (Intrinsics.make_buffer_model builtin element term) measure
+
 let compute_changes ?(also = []) (environment : State.environment) run
     (symbolic_state : State.symbolic_state) (blocks : Mir.block list) =
   let list_parts (place : Mir.place) =
@@ -443,6 +484,9 @@ let read_operand (symbolic_state : State.symbolic_state) run (operand : Mir.oper
           | Some format -> Logic.make_float_literal format number
           | None -> Facts.raise_unsupported Whole_definition Float_literal_without_type)
       | Boolean truth -> Logic.Boolean truth)
+
+let read_arguments run (symbolic_state : State.symbolic_state) arguments =
+  List.map (read_operand symbolic_state run) arguments
 
 let compute_operand_type (symbolic_state : State.symbolic_state) operand =
   Encoding.substitute_type symbolic_state (Mir.extract_operand_type operand)
@@ -733,14 +777,12 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
       in
       translate_quantifier_value symbolic_state run quantifier range ~parameter ~matches ~body
   | Specification (Ghost_call { function_; arguments }) ->
-      if function_ >= Array.length symbolic_state.ghost_functions then
-        Facts.raise_bug "`%s` calls ghost function %d, which its tree does not define"
-          (Names.show_key symbolic_state.source.key)
-          function_;
       ( symbolic_state,
         Logic.Apply
-          (symbolic_state.ghost_functions.(function_), List.map translate_operand arguments) )
+          (find_ghost_function symbolic_state function_, List.map translate_operand arguments) )
   | Specification (Ghost ghost) -> (symbolic_state, read_ghost symbolic_state ghost)
+  | Specification (Ghost_sum { function_; elements }) ->
+      (symbolic_state, read_ghost_sum symbolic_state function_ elements (translate_operand elements))
 
 and translate_quantifier_value (symbolic_state : State.symbolic_state) run quantifier range
     ~parameter ~(matches : Mir.block) ~(body : Mir.block) =
@@ -1039,6 +1081,7 @@ and read_while (symbolic_state : State.symbolic_state) run (statement : Mir.stat
   Loops.run_while_loop symbolic_state
     {
       while_at = loop.origin;
+      read_while_arguments = read_arguments run;
       while_clauses =
         Loops.keep_holding_clauses symbolic_state.environment symbolic_state.query loop.clauses;
       changed =
@@ -1183,6 +1226,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
   let for_loop =
     {
       Loops.for_at = loop.origin;
+      read_for_arguments = read_arguments run;
       for_clauses =
         Loops.keep_holding_clauses symbolic_state.environment symbolic_state.query loop.clauses;
       iterable;
@@ -1325,8 +1369,12 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
       Assertions.check_assertion symbolic_state ~origin:statement.origin ~bit_vector:None
         (read_operand symbolic_state run condition);
       Some symbolic_state
-  | Ghost_assert { condition; by_bit_vector; reason } ->
-      let symbolic_state, term = Validity.read_specification symbolic_state condition in
+  | Ghost_assert { condition; by_bit_vector; arguments; reason } ->
+      let symbolic_state, term =
+        Validity.read_specification
+          ~arguments:(read_arguments run symbolic_state arguments)
+          symbolic_state condition
+      in
       let list_named () =
         List.map
           (fun parameter ->
@@ -1351,13 +1399,20 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
            else None)
         term;
       Some symbolic_state
-  | Ghost_assign { ghost; value } ->
-      let symbolic_state, term = Validity.read_specification symbolic_state value in
+  | Ghost_assign { ghost; value; arguments } ->
+      let symbolic_state, term =
+        Validity.read_specification
+          ~arguments:(read_arguments run symbolic_state arguments)
+          symbolic_state value
+      in
       Some (bind_ghost symbolic_state ghost term)
-  | Ghost_choose { ghost; condition; witness; reason } ->
-      let symbolic_state, witnessed = Validity.read_specification symbolic_state witness in
+  | Ghost_choose { ghost; condition; witness; arguments; reason } ->
+      let arguments = read_arguments run symbolic_state arguments in
+      let symbolic_state, witnessed =
+        Validity.read_specification ~arguments symbolic_state witness
+      in
       let _, holds_of_witness =
-        Validity.read_specification (bind_ghost symbolic_state ghost witnessed) condition
+        Validity.read_specification ~arguments (bind_ghost symbolic_state ghost witnessed) condition
       in
       Obligations.oblige_ghost_check symbolic_state reason ~moment:None
         ~written:
@@ -1368,7 +1423,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
         bind_ghost symbolic_state ghost
           (Encoding.arrive symbolic_state "chosen" (find_ghost_type symbolic_state ghost))
       in
-      let after, holds = Validity.read_specification chosen condition in
+      let after, holds = Validity.read_specification ~arguments chosen condition in
       Facts.assume after holds;
       Some after
   | Proof code ->
