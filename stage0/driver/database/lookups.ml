@@ -300,6 +300,41 @@ let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Loo
     find_run = memoize (find_run database recorder interface);
   }
 
+let list_callees (database : Tracker.t) recorder path =
+  Option.value ~default:[]
+    (Tracker.find_value database recorder Facts.callees (Path.locate_package path)
+       ~id:(Ids.of_path path))
+
+let instrument_costs (database : Tracker.t) recorder (key : Names.key) (lookups : Prover.Lookups.t)
+    : Prover.Lookups.t =
+  let cost_lookups : Cost_bounds.lookups =
+    {
+      interface = lookups.interface;
+      mir = lookups.mir;
+      list_recursion_group = lookups.list_recursion_group;
+      list_callees = Structural_key.memoize (list_callees database recorder);
+    }
+  in
+  let instrumented =
+    lazy
+      (match lookups.mir.read_body_part key with
+      | Body code ->
+          Mir.Body
+            { code with tree = Cost_bounds.instrument cost_lookups ~definition:key.path code.tree }
+      | part -> part)
+  in
+  {
+    lookups with
+    mir =
+      {
+        lookups.mir with
+        read_body_part =
+          (fun requested ->
+            if requested = key then Lazy.force instrumented
+            else lookups.mir.read_body_part requested);
+      };
+  }
+
 let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
     Package_checks.Lookups.t =
   let body_kind = Kind.rank_stage Check_body in

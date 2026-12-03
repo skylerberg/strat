@@ -139,9 +139,55 @@ let describe_circular_proof = function
 
 let find_generated_check_code : Ghost.generated_check -> Diagnostic.Code.prover = function
   | Assertion -> Assertion
+  | Constant_charges_fit | All_charges_fit | No_constant_charges | Exact_charges_fit
+  | Exact_charges_equal | Loop_clause_holds | Default_loop_clause_holds
+  | Default_lambda_clause_holds | Loop_needs_cost_clause | Call_has_no_bound
+  | Unknown_function_value | Unbounded_intrinsic | Untracked_call | Callee_cost_undefined
+  | Cycle_of_constants | Negative_potential | Published_bound_below_potential
+  | Expected_bound_averages | Quantifier_cost_varies | Function_value_costs_widened ->
+      Cost
 
 let describe_generated_check : Ghost.generated_check -> string = function
   | Assertion -> "This generated assertion may not hold."
+  | Constant_charges_fit ->
+      "The calls that this bound counts in their callees' hidden constants may exceed it."
+  | All_charges_fit | Exact_charges_fit -> "The cost may exceed this bound."
+  | No_constant_charges ->
+      "An exact bound cannot count a cost in a callee's hidden constants, which this function \
+       incurs."
+  | Exact_charges_equal -> "The cost may differ from this exact bound."
+  | Loop_clause_holds -> "The loop's cost may exceed its `cost` clause."
+  | Default_loop_clause_holds ->
+      "This loop has no `cost` clause, so each iteration must cost at most a constant, which it \
+       may not. Give the loop a `cost` clause."
+  | Default_lambda_clause_holds ->
+      "The function type this lambda is passed as states no cost, so the lambda must cost at most \
+       a constant, which it may not. Pass a named function with a `cost` clause."
+  | Loop_needs_cost_clause ->
+      "Give this loop a `cost` clause: the enclosing bound counts its cost, and only a `for` loop \
+       over a range or a collection has one by default."
+  | Call_has_no_bound -> "This call states no bound that the enclosing `cost` clause can count."
+  | Unknown_function_value ->
+      "Nothing states the cost of this function value: it is neither a parameter nor passed \
+       directly."
+  | Unbounded_intrinsic -> "The cost of this operation is unbounded."
+  | Untracked_call ->
+      "This call may reach the counted target in a way that no bound states, such as through a \
+       lambda."
+  | Callee_cost_undefined ->
+      "The time of this callee has no value: its bound depends on its arguments."
+  | Cycle_of_constants ->
+      "This charge names constants that would have to be chosen before themselves."
+  | Negative_potential -> "A part of this potential may be negative."
+  | Published_bound_below_potential ->
+      "A part of this published bound may be below the same part of the potential."
+  | Expected_bound_averages ->
+      "The average over every seed of the plain bound may exceed this expected bound."
+  | Quantifier_cost_varies ->
+      "The cost of this quantifier's body depends on the element, so it cannot be counted once for \
+       each element."
+  | Function_value_costs_widened ->
+      "This conversion gives a function value `cost` clauses that its type does not state."
 
 let describe_obligation = function
   | Prover.Assertion_may_fail { clause } -> tick clause @ [ Text " may not hold." ]

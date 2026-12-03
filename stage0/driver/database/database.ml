@@ -1212,7 +1212,9 @@ module For_testing = struct
       (fun (left, _) (right, _) -> compare (left.span, left.code) (right.span, right.code))
       (List.concat_map
          (fun (key : Names.key) ->
-           match Prover.prove lookups key with
+           match
+             Prover.prove (Lookups.instrument_costs database Tracker.untracked key lookups) key
+           with
            | proof ->
                List.map
                  (fun (site, input) ->
@@ -1246,7 +1248,10 @@ module For_testing = struct
     drain_packages database ~through:last_checking_stage [ key.module_.package ];
     let lookups = make_proof_lookups database in
     let proof =
-      Prover.prove { lookups with mir = rewrite_body_part lookups.mir key ~rewrite } key
+      Prover.prove
+        (Lookups.instrument_costs database Tracker.untracked key
+           { lookups with mir = rewrite_body_part lookups.mir key ~rewrite })
+        key
     in
     let solve requests =
       List.map
@@ -1284,7 +1289,13 @@ module For_testing = struct
 
   let find_proof proofs key : Prover.proof outcome option =
     match find_proof proofs.database key with
-    | Some (Value ()) -> Some (Value (Prover.prove (make_proof_lookups proofs.database) key))
+    | Some (Value ()) ->
+        Some
+          (Value
+             (Prover.prove
+                (Lookups.instrument_costs proofs.database Tracker.untracked key
+                   (make_proof_lookups proofs.database))
+                key))
     | Some Failed -> Some Failed
     | Some Blocked -> Some Blocked
     | None -> None

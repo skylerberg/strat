@@ -1,1 +1,22 @@
-type generated_check = Assertion
+type generated_check =
+  | Assertion
+  | Constant_charges_fit
+  | All_charges_fit
+  | No_constant_charges
+  | Exact_charges_fit
+  | Exact_charges_equal
+  | Loop_clause_holds
+  | Default_loop_clause_holds
+  | Default_lambda_clause_holds
+  | Loop_needs_cost_clause
+  | Call_has_no_bound
+  | Unknown_function_value
+  | Unbounded_intrinsic
+  | Untracked_call
+  | Callee_cost_undefined
+  | Cycle_of_constants
+  | Negative_potential
+  | Published_bound_below_potential
+  | Expected_bound_averages
+  | Quantifier_cost_varies
+  | Function_value_costs_widened

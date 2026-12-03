@@ -3,6 +3,8 @@ type t =
   | Boolean of bool
   | Ghost of { ghost : int; type_ : Types.ty }
   | Parameter of int
+  | Result of Types.ty
+  | Visited of Types.ty
   | Field of { value : t; field : string; type_ : Types.ty }
   | Variant_field of { value : t; variant : string; field : string; type_ : Types.ty }
   | Is_variant of { value : t; variant : string }
@@ -35,6 +37,9 @@ val conjunction : t list -> t
 val implies : t -> t -> t
 val choose : condition:t -> t -> t -> t
 val counter : int -> t
+val node_of_origin : Source.origin -> Mir.node
+val shift_parameters : int -> t -> t
+val mentions_parameter : (int -> bool) -> t -> bool
 
 val compile :
   origin:Source.origin -> parameter_types:Types.ty list -> type_:Types.ty -> t -> Mir.formula

@@ -3,6 +3,8 @@ type t =
   | Boolean of bool
   | Ghost of { ghost : int; type_ : Types.ty }
   | Parameter of int
+  | Result of Types.ty
+  | Visited of Types.ty
   | Field of { value : t; field : string; type_ : Types.ty }
   | Variant_field of { value : t; variant : string; field : string; type_ : Types.ty }
   | Is_variant of { value : t; variant : string }
@@ -70,6 +72,49 @@ let choose ~condition then_ else_ =
   | _ -> If { condition; then_; else_; type_ = Types.Integer }
 
 let counter ghost = Ghost { ghost; type_ = Types.Integer }
+
+let map_children transform term =
+  match term with
+  | Integer _ | Boolean _ | Ghost _ | Parameter _ | Result _ | Visited _ -> term
+  | Field { value; field; type_ } -> Field { value = transform value; field; type_ }
+  | Variant_field { value; variant; field; type_ } ->
+      Variant_field { value = transform value; variant; field; type_ }
+  | Is_variant { value; variant } -> Is_variant { value = transform value; variant }
+  | Call { function_; arguments; type_ } ->
+      Call { function_; arguments = List.map transform arguments; type_ }
+  | Sum { function_; elements } -> Sum { function_; elements = transform elements }
+  | Intrinsic { operation; type_arguments; arguments; type_ } ->
+      Intrinsic { operation; type_arguments; arguments = List.map transform arguments; type_ }
+  | Add (left, right) -> Add (transform left, transform right)
+  | Subtract (left, right) -> Subtract (transform left, transform right)
+  | Multiply (left, right) -> Multiply (transform left, transform right)
+  | Max (left, right) -> Max (transform left, transform right)
+  | If { condition; then_; else_; type_ } ->
+      If
+        { condition = transform condition; then_ = transform then_; else_ = transform else_; type_ }
+  | Compare (comparison, left, right) -> Compare (comparison, transform left, transform right)
+  | Not negated -> Not (transform negated)
+  | Connective (connective, left, right) -> Connective (connective, transform left, transform right)
+
+let rec shift_parameters offset term =
+  match term with
+  | Parameter index -> Parameter (index + offset)
+  | _ -> map_children (shift_parameters offset) term
+
+let list_children term =
+  let children = ref [] in
+  ignore
+    (map_children
+       (fun child ->
+         children := child :: !children;
+         child)
+       term);
+  List.rev !children
+
+let rec mentions_parameter is_wanted term =
+  match term with
+  | Parameter index -> is_wanted index
+  | _ -> List.exists (mentions_parameter is_wanted) (list_children term)
 
 type builder = { origin : Source.origin; locals : Mir.local_info Dynarray.t; parameter_count : int }
 
@@ -139,6 +184,8 @@ let rec compile_into builder emit term : Mir.operand =
         Compiler_bug.raise_bug ~stage:"cost_bounds"
           "a ghost term reads a parameter that its formula does not take";
       use builder index (Dynarray.get builder.locals index).type_
+  | Result type_ -> compute type_ (Specification Result)
+  | Visited type_ -> compute type_ (Specification Visited)
   | Field { value; field; type_ } -> project value (Field field) type_
   | Variant_field { value; variant; field; type_ } ->
       project value (Variant_field { variant; field }) type_

@@ -44,12 +44,8 @@ let list_owners monomial =
 type atom =
   | Function_value of { parameter : int; metric : Language.Metric.t }
   | Provider_method of { capability : Path.t; method_ : string; metric : Language.Metric.t }
-  | Type_parameter_method of {
-      parameter : Types.parameter;
-      method_ : Path.t;
-      metric : Language.Metric.t;
-    }
-  | Own_bound of { clause : int; callee : Path.t }
+  | Bound_method of { self_type : Types.ty; method_ : Path.t; metric : Language.Metric.t }
+  | Own_bound of { clause : owner; callee : Path.t }
 
 let equal_atoms first second =
   match (first, second) with
@@ -59,13 +55,13 @@ let equal_atoms first second =
       Path.equal first.capability second.capability
       && String.equal first.method_ second.method_
       && first.metric = second.metric
-  | Type_parameter_method first, Type_parameter_method second ->
-      first.parameter = second.parameter
+  | Bound_method first, Bound_method second ->
+      Types.equal first.self_type second.self_type
       && Path.equal first.method_ second.method_
       && first.metric = second.metric
   | Own_bound first, Own_bound second ->
-      first.clause = second.clause && Path.equal first.callee second.callee
-  | (Function_value _ | Provider_method _ | Type_parameter_method _ | Own_bound _), _ -> false
+      compare_owners first.clause second.clause = 0 && Path.equal first.callee second.callee
+  | (Function_value _ | Provider_method _ | Bound_method _ | Own_bound _), _ -> false
 
 type charge = (monomial * Term.t) list
 
@@ -118,3 +114,22 @@ let domination_constant owner =
   plus
     (of_term (of_constant (Factor owner)) Term.one)
     (of_term (of_constant (Offset owner)) Term.one)
+
+let multiply first second =
+  List.fold_left
+    (fun total (first_monomial, first_term) ->
+      List.fold_left
+        (fun total (second_monomial, second_term) ->
+          plus total
+            (of_term (times first_monomial second_monomial) (Term.multiply first_term second_term)))
+        total second)
+    nothing first
+
+let map_coefficients transform charge =
+  List.map (fun (monomial, term) -> (monomial, transform term)) charge
+
+let exact_value charge =
+  match charge with
+  | [] -> Some Term.zero
+  | [ (monomial, term) ] when is_exact monomial -> Some term
+  | _ -> None

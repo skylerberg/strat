@@ -1,0 +1,99 @@
+type clause = {
+  cost : Mir.cost;
+  substitution : Types.substitution;
+  written_in : Path.t;
+  owner : Model.owner;
+}
+
+type named = { path : Path.t; clauses : clause list; signature : Types.signature option }
+
+type t =
+  | Named of named
+  | Bound_method of { self_type : Types.ty; method_ : Path.t }
+  | Provider_method of { capability : Path.t; name : string }
+  | Function_value of Mir.operand
+  | Intrinsic of Intrinsic.operation
+
+let read_costs (context : Context.t) path =
+  match Mir.read_contract context.lookups.mir path with
+  | Some { form; _ } -> List.filter (fun (cost : Mir.cost) -> not cost.expected) form.costs
+  | None -> []
+
+let list_clauses (context : Context.t) path ~substitution =
+  let interface = context.lookups.interface in
+  let written ~written_in ~substitution ~extra_condition costs =
+    List.map
+      (fun (cost : Mir.cost) ->
+        ({ cost with holds_when = cost.holds_when @ extra_condition }, substitution, written_in))
+      costs
+  in
+  let own = written ~written_in:path ~substitution ~extra_condition:[] (read_costs context path) in
+  let inherited =
+    match Interface.Impls.find_implemented_method interface path with
+    | Some implemented ->
+        written ~written_in:implemented.declaration
+          ~substitution:
+            (Types.substitute_substitution substitution
+               (Interface.Impls.bind_method_parameters interface ~declared:implemented.declaration
+                  ~written:path implemented.implementation.substitution))
+          ~extra_condition:[]
+          (read_costs context implemented.declaration)
+    | None -> []
+  in
+  let added =
+    List.concat_map
+      (fun ({ restating_method; substitution = restated; holds_when } :
+             Interface.Impls.added_clauses) ->
+        written ~written_in:restating_method
+          ~substitution:
+            (Types.substitute_substitution substitution
+               (Interface.Impls.bind_method_parameters interface ~declared:restating_method
+                  ~written:path restated))
+          ~extra_condition:holds_when
+          (read_costs context restating_method))
+      (Interface.Impls.list_added_clauses interface path)
+  in
+  List.mapi
+    (fun index (cost, substitution, written_in) ->
+      {
+        cost;
+        substitution;
+        written_in;
+        owner = Model.Clause_of { definition = path; clause = index };
+      })
+    (own @ inherited @ added)
+
+let resolve_named (context : Context.t) path instantiation ~fixed =
+  let signature = Interface.Impls.read_signature context.lookups.interface path in
+  let substitution =
+    match signature with
+    | Some signature -> Types.bind_generics signature instantiation ~fixed
+    | None -> fixed
+  in
+  { path; clauses = list_clauses context path ~substitution; signature }
+
+let rec resolve (context : Context.t) (target : Mir.operand Mir.target) =
+  match target with
+  | Function { path; instantiation } ->
+      Named (resolve_named context path instantiation ~fixed:Types.no_substitution)
+  | Trait_method { trait; name; self_type; instantiation; evidence } -> (
+      match
+        Interface.Impls.resolve_evidence context.lookups.interface Types.no_substitution ~self_type
+          ~trait evidence
+      with
+      | Impl { impl; substitution } | Derived_for_view { viewed = impl; substitution } ->
+          Named
+            (resolve_named context
+               (Path.Method { owner = impl; name })
+               instantiation ~fixed:substitution)
+      | Bound -> Bound_method { self_type; method_ = Path.Method { owner = trait.trait; name } })
+  | Capability_method { capability; name } -> Provider_method { capability; name }
+  | Intrinsic { operation; type_arguments } when Intrinsic.has_contract operation ->
+      resolve context
+        (Function
+           {
+             path = Intrinsic.make_contract_path operation;
+             instantiation = { type_arguments; capability_arguments = [] };
+           })
+  | Intrinsic { operation; _ } -> Intrinsic operation
+  | Indirect operand -> Function_value operand

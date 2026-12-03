@@ -1,0 +1,19 @@
+type clause = {
+  cost : Mir.cost;
+  substitution : Types.substitution;
+  written_in : Path.t;
+  owner : Model.owner;
+}
+
+type named = { path : Path.t; clauses : clause list; signature : Types.signature option }
+
+type t =
+  | Named of named
+  | Bound_method of { self_type : Types.ty; method_ : Path.t }
+  | Provider_method of { capability : Path.t; name : string }
+  | Function_value of Mir.operand
+  | Intrinsic of Intrinsic.operation
+
+val list_clauses : Context.t -> Path.t -> substitution:Types.substitution -> clause list
+val resolve : Context.t -> Mir.operand Mir.target -> t
+val resolve_named : Context.t -> Path.t -> Types.instantiation -> fixed:Types.substitution -> named

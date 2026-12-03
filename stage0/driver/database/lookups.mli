@@ -19,3 +19,6 @@ val read_source : Tracker.t -> Tracker.recorder -> Path.file -> Source.t
 val make_lowering : Tracker.t -> Tracker.recorder -> Lowering.Lookups.t
 val make_proof : Tracker.t -> Tracker.recorder -> Prover.Lookups.t
 val make_ownership : Tracker.t -> Tracker.recorder -> Ownership.Lookups.t
+
+val instrument_costs :
+  Tracker.t -> Tracker.recorder -> Names.key -> Prover.Lookups.t -> Prover.Lookups.t

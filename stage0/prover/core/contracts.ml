@@ -199,35 +199,14 @@ let select_precondition_clauses (contract : State.contract) =
 let list_clause_sets (contract : State.contract) =
   (contract.callee_clauses :: Option.to_list contract.trait_clauses) @ contract.restated_clauses
 
-let bind_method_parameters (environment : State.environment) ~declared ~written substitution =
-  let lookups = environment.lookups.interface in
-  match
-    ( Interface.Definition.find_declared_signature lookups declared,
-      Interface.Definition.find_declared_signature lookups written )
-  with
-  | Some declared, Some written ->
-      let capability_renaming =
-        Types.make_capability_substitution declared.capability_parameters
-          (Types.list_capability_arguments written.capability_parameters)
-      in
-      let renaming =
-        if List.length declared.generics = List.length written.generics then
-          Types.combine_substitutions
-            (Types.make_substitution declared.generics
-               (Types.list_generic_arguments written.generics))
-            capability_renaming
-        else capability_renaming
-      in
-      Types.combine_substitutions substitution renaming
-  | _ -> substitution
-
 let find_inherited_clauses (environment : State.environment) (path : Path.t) =
   Option.bind (Interface.Impls.find_implemented_method environment.lookups.interface path)
     (fun (implemented : Interface.Impls.implemented_method) ->
       Option.map
         (fun (clauses : State.clauses) ->
           ( { clauses with inherited = true },
-            bind_method_parameters environment ~declared:implemented.declaration ~written:path
+            Interface.Impls.bind_method_parameters environment.lookups.interface
+              ~declared:implemented.declaration ~written:path
               implemented.implementation.substitution ))
         (find_callee_clauses environment implemented.declaration))
 
@@ -252,8 +231,8 @@ let list_added_clauses (environment : State.environment) (path : Path.t) =
                     { clause with holds_when = clause.holds_when @ holds_when })
                   clauses.ensures;
             },
-            bind_method_parameters environment ~declared:restating_method ~written:path substitution
-          ))
+            Interface.Impls.bind_method_parameters environment.lookups.interface
+              ~declared:restating_method ~written:path substitution ))
         (find_callee_clauses environment restating_method))
     (Interface.Impls.list_added_clauses environment.lookups.interface path)
 

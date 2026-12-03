@@ -17,12 +17,8 @@ val list_owners : monomial -> owner list
 type atom =
   | Function_value of { parameter : int; metric : Language.Metric.t }
   | Provider_method of { capability : Path.t; method_ : string; metric : Language.Metric.t }
-  | Type_parameter_method of {
-      parameter : Types.parameter;
-      method_ : Path.t;
-      metric : Language.Metric.t;
-    }
-  | Own_bound of { clause : int; callee : Path.t }
+  | Bound_method of { self_type : Types.ty; method_ : Path.t; metric : Language.Metric.t }
+  | Own_bound of { clause : owner; callee : Path.t }
 
 val equal_atoms : atom -> atom -> bool
 
@@ -35,5 +31,8 @@ val scale : Term.t -> charge -> charge
 val multiply_by_monomial : monomial -> charge -> charge
 val choose : condition:Term.t -> charge -> charge -> charge
 val negate : charge -> charge
+val multiply : charge -> charge -> charge
+val map_coefficients : (Term.t -> Term.t) -> charge -> charge
+val exact_value : charge -> Term.t option
 val list_terms : charge -> (monomial * Term.t) list
 val domination_constant : owner -> charge

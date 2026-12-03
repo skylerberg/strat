@@ -780,7 +780,12 @@ let translate_row (database : Tracker.t) (row : Store.definition) =
       note = (fun marker target id name -> notes := (marker, target, id, name) :: !notes);
     }
   in
-  match Prover.prove (Lookups.make_proof database recorder) (Declarations.decode_key row.key) with
+  let key = Declarations.decode_key row.key in
+  match
+    Prover.prove
+      (Lookups.instrument_costs database recorder key (Lookups.make_proof database recorder))
+      key
+  with
   | proof -> Ok { proof = Some proof; notes = List.rev !notes }
   | exception Tracker.Reads_failed_fact -> Ok { proof = None; notes = List.rev !notes }
   | exception ((Compiler_bug.Bug _ | Interface.Properties.Recursion_limit _) as raised) ->
