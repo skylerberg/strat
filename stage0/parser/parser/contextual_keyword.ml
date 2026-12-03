@@ -9,6 +9,8 @@ type t =
   | Bit_vector
   | Evaluation
   | Captures
+  | Tuple
+  | Generic
 
 let spellings =
   ("amortized", Amortized) :: ("expected", Expected)
@@ -21,6 +23,8 @@ let spellings =
       ("bit_vector", Bit_vector);
       ("evaluation", Evaluation);
       ("captures", Captures);
+      ("tuple", Tuple);
+      ("generic", Generic);
     ]
 
 let spell word = fst (List.find (fun (_, candidate) -> candidate = word) spellings)

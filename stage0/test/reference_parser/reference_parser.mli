@@ -2,6 +2,7 @@ type entry
 
 val parse_file : entry
 val accepts : entry -> Token.t list -> bool
+val find_rejection : entry -> Token.t list -> Source.span option
 val conflicts_resolved_by_precedence : int
 
 module Snippet : sig

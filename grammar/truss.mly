@@ -1,10 +1,14 @@
-%token UPPER LOWER UNDERSCORE INTEGER FLOAT STRING TAGGED NEWLINE EOF
+%token UPPER LOWER UNDERSCORE INTEGER FLOAT NEWLINE EOF
+%token STRING TAGGED STRING_HEAD TAGGED_HEAD STRING_MIDDLE STRING_TAIL
 
 %token ASSERT BREAK CAPABILITY CONCURRENT CONTINUE COST DECREASES DERIVES ECHO ELSE
 %token ENSURES EXISTS FALSE FN FOR FORALL IF IMPL IN INDIRECT INTERNAL INVARIANT IS LAW LENDS
 %token LET MATCH MODIFIES MUT OPAQUE OWN PARALLEL PROOF PROVIDE PUBLIC REQUIRES RETURN
 %token SELF SELF_TYPE TEST THEOREM TODO TRAIT TRUE TYPE UNLESS UNREACHABLE USE USES
 %token VAR VIEW WHEN WHILE WITH
+
+%token AMORTIZED EXPECTED TIME ALLOCATIONS ALLOCATED_BYTES CALLS BIG_O POTENTIAL
+%token BY BIT_VECTOR EVALUATION TUPLE GENERIC
 
 %token LPAREN RPAREN LBRACKET RBRACKET LBRACE RBRACE COMMA COLON
 %token DOT DOTDOT DOTDOTEQ ARROW FATARROW QUESTION BAR
@@ -15,7 +19,7 @@
 %nonassoc if_without_else
 %nonassoc ELSE
 %nonassoc return_without_value
-%nonassoc LBRACE LOWER
+%nonassoc LBRACE BY
 
 %start <unit> file
 
@@ -44,8 +48,33 @@ newline_separated1(X):
   | X { () }
   | X NEWLINE newline_separated1(X) { () }
 
+lower_name:
+  | LOWER { () }
+  | AMORTIZED { () }
+  | EXPECTED { () }
+  | TIME { () }
+  | ALLOCATIONS { () }
+  | ALLOCATED_BYTES { () }
+  | CALLS { () }
+  | POTENTIAL { () }
+  | BY { () }
+  | BIT_VECTOR { () }
+  | EVALUATION { () }
+  | TUPLE { () }
+  | GENERIC { () }
+
+upper_name:
+  | UPPER { () }
+  | BIG_O { () }
+
 file:
-  | list(top_item) EOF { () }
+  | list(use_line) list(definition_line) EOF { () }
+
+use_line:
+  | use_declaration NEWLINE { () }
+
+definition_line:
+  | definition NEWLINE { () }
 
 snippet_use:
   | use_declaration EOF { () }
@@ -54,29 +83,25 @@ snippet_definition:
   | definition EOF { () }
 
 snippet_signature:
-  | visibility_opt FN function_name generics_opt parameters result_opt list(clause) EOF { () }
+  | visibility_opt function_signature EOF { () }
 
 snippet_statement:
   | statement EOF { () }
-
-top_item:
-  | use_declaration NEWLINE { () }
-  | definition NEWLINE { () }
 
 use_declaration:
   | USE module_path { () }
 
 module_path:
-  | LOWER { () }
-  | module_path DOT LOWER { () }
+  | lower_name { () }
+  | module_path DOT lower_name { () }
 
 qualified_upper:
-  | UPPER { () }
-  | module_path DOT UPPER { () }
+  | upper_name { () }
+  | module_path DOT upper_name { () }
 
 definition:
   | visibility_opt function_definition { () }
-  | visibility_opt type_definition { () }
+  | type_visibility_opt type_definition { () }
   | visibility_opt trait_definition { () }
   | impl_definition { () }
   | visibility_opt capability_definition { () }
@@ -88,17 +113,19 @@ definition:
 visibility_opt:
   | { () }
   | PUBLIC { () }
-  | PUBLIC OPAQUE { () }
   | INTERNAL { () }
   | INTERNAL OPAQUE { () }
 
-function_definition:
-  | FN function_name generics_opt parameters result_opt list(clause)
-    newline_opt block { () }
+type_visibility_opt:
+  | visibility_opt { () }
+  | PUBLIC OPAQUE { () }
 
-function_name:
-  | LOWER { () }
-  | type_head DOT LOWER { () }
+function_definition:
+  | function_signature newline_opt block { () }
+
+function_signature:
+  | FN lower_name generics_opt parameters result_opt list(clause) { () }
+  | FN type_head DOT lower_name generics_opt method_parameters result_opt list(clause) { () }
 
 type_head:
   | qualified_upper generics_opt { () }
@@ -106,9 +133,16 @@ type_head:
 parameters:
   | LPAREN comma_list(parameter) RPAREN { () }
 
-parameter:
+method_parameters:
+  | parameters { () }
+  | LPAREN self_parameter RPAREN { () }
+  | LPAREN self_parameter COMMA comma_list(parameter) RPAREN { () }
+
+self_parameter:
   | mode_opt SELF { () }
-  | LOWER COLON mode_opt type_expression default_opt { () }
+
+parameter:
+  | lower_name COLON mode_opt parameter_type default_opt { () }
 
 default_opt:
   | { () }
@@ -122,10 +156,13 @@ mode_opt:
 result_opt:
   | { () }
   | ARROW type_expression { () }
-  | LENDS mode_opt type_expression { () }
+  | LENDS MUT type_expression { () }
 
-signature:
-  | FN LOWER generics_opt parameters result_opt list(clause) { () }
+method_signature:
+  | FN lower_name generics_opt method_parameters result_opt list(clause) { () }
+
+capability_signature:
+  | FN lower_name generics_opt parameters result_opt list(clause) { () }
 
 clause:
   | USES separated_nonempty_list(COMMA, capability_use) { () }
@@ -133,67 +170,73 @@ clause:
   | ENSURES expression when_opt { () }
   | DECREASES separated_nonempty_list(COMMA, expression) when_opt { () }
   | MODIFIES separated_nonempty_list(COMMA, expression) { () }
-  | COST cost when_opt { () }
+  | COST cost(expression) when_opt { () }
 
 capability_use:
   | capability_reference { () }
   | capability_reference UNLESS separated_nonempty_list(ANDAND, unless_atom) { () }
 
 unless_atom:
-  | UPPER COLON bound_list { () }
+  | upper_name COLON bound_list { () }
   | SELF_TYPE COLON bound_list { () }
   | comparison { () }
+  | bitwise { () }
 
 when_opt:
   | { () }
-  | WHEN condition { () }
-
-condition:
-  | separated_nonempty_list(ANDAND, bound_condition) { () }
+  | WHEN separated_nonempty_list(ANDAND, bound_condition) { () }
 
 bound_condition:
-  | type_expression COLON bound_list { () }
+  | bound_subject COLON bound_list { () }
+
+bound_subject:
+  | upper_name { () }
+  | upper_name type_arguments { () }
+  | upper_name DOT upper_name { () }
+  | SELF_TYPE { () }
+  | SELF_TYPE DOT upper_name { () }
 
 capability_list:
   | separated_nonempty_list(COMMA, capability_reference) { () }
 
 capability_reference:
   | path_type { () }
-  | SELF_TYPE DOT UPPER { () }
-  | UPPER DOT UPPER { () }
-  | LOWER UPPER { () }
+  | SELF_TYPE DOT upper_name { () }
+  | upper_name DOT upper_name { () }
+  | GENERIC upper_name { () }
 
-cost:
-  | LOWER cost_after_word { () }
+cost(amount):
+  | resource bound(amount) { () }
+  | AMORTIZED metric big_o(amount) { () }
+  | AMORTIZED EXPECTED metric big_o(amount) { () }
+  | EXPECTED metric big_o(amount) { () }
 
-cost_after_word:
-  | marked_bound { () }
-  | LPAREN call_target RPAREN bound { () }
-  | LOWER cost_after_second_word { () }
+resource:
+  | metric { () }
+  | CALLS LPAREN call_target RPAREN { () }
 
-cost_after_second_word:
-  | { () }
-  | marked_bound { () }
-  | LOWER { () }
-  | LPAREN call_target RPAREN bound { () }
+metric:
+  | TIME { () }
+  | ALLOCATIONS { () }
+  | ALLOCATED_BYTES { () }
+
+bound(amount):
+  | big_o(amount) { () }
+  | LE amount { () }
+  | EQEQ amount { () }
+
+big_o(amount):
+  | BIG_O LPAREN amount RPAREN { () }
 
 call_target:
-  | LOWER { () }
+  | lower_name { () }
   | path_type { () }
-  | path_type DOT LOWER { () }
-
-bound:
-  | marked_bound { () }
-  | LOWER { () }
-
-marked_bound:
-  | UPPER LPAREN expression RPAREN { () }
-  | LE expression { () }
-  | EQEQ expression { () }
+  | path_type DOT lower_name { () }
 
 type_definition:
-  | TYPE UPPER generics_opt type_body list(type_clause) { () }
-  | LOWER TYPE UPPER generics_opt type_body list(type_clause) { () }
+  | TYPE upper_name generics_opt type_body list(type_clause) { () }
+  | TUPLE TYPE upper_name generics_opt LPAREN field COMMA comma_list1(field) RPAREN
+    list(type_clause) { () }
 
 type_body:
   | fields { () }
@@ -204,31 +247,38 @@ fields:
   | LPAREN comma_list(field) RPAREN { () }
 
 field:
-  | LOWER COLON type_expression default_opt { () }
+  | lower_name COLON type_expression default_opt { () }
 
 variants:
   | separated_nonempty_list(BAR, variant) { () }
   | BAR separated_nonempty_list(BAR, variant) { () }
 
 variant:
-  | UPPER { () }
-  | UPPER fields { () }
-  | INDIRECT UPPER { () }
-  | INDIRECT UPPER fields { () }
+  | upper_name { () }
+  | upper_name fields { () }
+  | INDIRECT upper_name { () }
+  | INDIRECT upper_name fields { () }
 
 type_clause:
   | INVARIANT expression { () }
   | DERIVES separated_nonempty_list(COMMA, path_type) { () }
-  | COST LOWER expression { () }
-  | COST LOWER LE expression { () }
+  | COST POTENTIAL expression { () }
+  | COST POTENTIAL LE expression { () }
 
 type_expression:
+  | plain_type { () }
+  | LPAREN function_type nonempty_list(function_type_clause) RPAREN { () }
+
+parameter_type:
+  | plain_type { () }
+  | LPAREN function_type nonempty_list(callback_clause) RPAREN { () }
+
+plain_type:
   | path_type { () }
   | SELF_TYPE { () }
-  | SELF_TYPE DOT UPPER { () }
-  | UPPER DOT UPPER { () }
+  | SELF_TYPE DOT upper_name { () }
+  | upper_name DOT upper_name { () }
   | function_type { () }
-  | LPAREN function_type nonempty_list(function_type_clause) RPAREN { () }
   | VIEW type_expression { () }
 
 path_type:
@@ -241,8 +291,8 @@ type_arguments:
 type_argument:
   | type_expression { () }
   | INTEGER { () }
-  | LOWER { () }
-  | UPPER EQ type_expression { () }
+  | lower_name { () }
+  | upper_name EQ type_expression { () }
 
 function_type:
   | FN LPAREN comma_list(function_type_parameter) RPAREN { () }
@@ -252,12 +302,15 @@ function_type_parameter:
   | type_expression { () }
   | MUT type_expression { () }
   | OWN type_expression { () }
-  | LOWER COLON mode_opt type_expression { () }
+  | lower_name COLON mode_opt type_expression { () }
 
 function_type_clause:
   | USES capability_list { () }
-  | COST cost { () }
+  | COST cost(INTEGER) { () }
   | MODIFIES separated_nonempty_list(COMMA, expression) { () }
+
+callback_clause:
+  | function_type_clause { () }
   | REQUIRES expression { () }
   | ENSURES expression { () }
 
@@ -266,15 +319,34 @@ generics_opt:
   | LBRACKET comma_list1(generic_parameter) RBRACKET { () }
 
 generic_parameter:
-  | UPPER { () }
-  | UPPER COLON bound_list { () }
-  | LOWER COLON type_expression { () }
+  | upper_name { () }
+  | upper_name COLON bound_list { () }
+  | lower_name COLON type_expression { () }
 
 bound_list:
   | separated_nonempty_list(PLUS, path_type) { () }
 
+implemented_trait:
+  | qualified_upper { () }
+  | qualified_upper LBRACKET comma_list1(trait_argument) RBRACKET { () }
+
+trait_argument:
+  | INTEGER { () }
+  | lower_name { () }
+  | trait_argument_type { () }
+
+nested_trait_argument:
+  | trait_argument { () }
+  | upper_name EQ trait_argument_type { () }
+
+trait_argument_type:
+  | qualified_upper { () }
+  | qualified_upper LBRACKET comma_list1(nested_trait_argument) RBRACKET { () }
+  | SELF_TYPE { () }
+  | VIEW trait_argument_type { () }
+
 trait_definition:
-  | TRAIT UPPER generics_opt supertraits_opt newline_opt LBRACE trait_members RBRACE { () }
+  | TRAIT upper_name generics_opt supertraits_opt newline_opt LBRACE trait_members RBRACE { () }
 
 supertraits_opt:
   | { () }
@@ -287,52 +359,51 @@ trait_members:
 trait_members1:
   | trait_member { () }
   | trait_member NEWLINE trait_members1 { () }
-  | signature { () }
-  | signature NEWLINE trait_members1 { () }
-  | signature NEWLINE block { () }
-  | signature NEWLINE block NEWLINE trait_members1 { () }
+  | method_signature { () }
+  | method_signature NEWLINE trait_members1 { () }
+  | method_signature NEWLINE block { () }
+  | method_signature NEWLINE block NEWLINE trait_members1 { () }
 
 trait_member:
-  | signature block { () }
-  | TYPE UPPER { () }
-  | TYPE UPPER COLON bound_list { () }
-  | CAPABILITY UPPER { () }
-  | LAW LOWER parameters list(law_requires) newline_opt block { () }
+  | method_signature block { () }
+  | TYPE upper_name { () }
+  | TYPE upper_name COLON bound_list { () }
+  | CAPABILITY upper_name { () }
+  | LAW lower_name parameters list(law_requires) newline_opt block { () }
 
 law_requires:
   | REQUIRES expression { () }
 
 impl_definition:
-  | IMPL path_type FOR type_head option(impl_uses) newline_opt
-    LBRACE newline_separated(impl_item) RBRACE { () }
+  | IMPL implemented_trait FOR type_head option(uses_capabilities) newline_opt
+    LBRACE newline_separated(impl_member) RBRACE { () }
 
-impl_uses:
+uses_capabilities:
   | USES capability_list { () }
 
-impl_item:
-  | signature newline_opt block { () }
-  | TYPE UPPER EQ type_expression { () }
-  | CAPABILITY UPPER EQ separated_nonempty_list(COMMA, capability_use) { () }
+impl_member:
+  | method_signature newline_opt block { () }
+  | TYPE upper_name EQ type_expression { () }
+  | CAPABILITY upper_name EQ separated_nonempty_list(COMMA, capability_use) { () }
 
 capability_definition:
-  | CAPABILITY UPPER newline_opt LBRACE newline_separated(signature) RBRACE { () }
+  | CAPABILITY upper_name newline_opt LBRACE newline_separated(capability_signature) RBRACE { () }
 
 constant:
   | LET constant_name COLON type_expression EQ expression { () }
 
 constant_name:
-  | LOWER { () }
-  | type_head DOT LOWER { () }
+  | lower_name { () }
+  | type_head DOT lower_name { () }
 
 test_definition:
-  | TEST STRING newline_opt block { () }
-  | TEST STRING USES capability_list newline_opt block { () }
+  | TEST STRING option(uses_capabilities) newline_opt block { () }
 
 theorem_definition:
-  | THEOREM LOWER generics_opt parameters list(clause) newline_opt block { () }
+  | THEOREM lower_name generics_opt parameters list(clause) newline_opt block { () }
 
 law_proof:
-  | PROOF path_type DOT LOWER FOR type_head newline_opt block { () }
+  | PROOF implemented_trait DOT lower_name FOR type_head newline_opt block { () }
 
 block:
   | LBRACE newline_separated(statement) RBRACE { () }
@@ -350,7 +421,11 @@ statement:
   | CONCURRENT FOR binding_pattern IN expression list(loop_clause) newline_opt block { () }
   | PROOF block { () }
   | ASSERT expression { () }
-  | ASSERT expression LOWER LOWER { () }
+  | ASSERT expression BY proof_method { () }
+
+proof_method:
+  | BIT_VECTOR { () }
+  | EVALUATION { () }
 
 binding_pattern:
   | pattern annotation_opt { () }
@@ -372,7 +447,7 @@ assignment_operator:
 loop_clause:
   | INVARIANT expression when_opt { () }
   | DECREASES separated_nonempty_list(COMMA, expression) when_opt { () }
-  | COST cost when_opt { () }
+  | COST resource bound(expression) when_opt { () }
 
 expression:
   | ECHO expression { () }
@@ -402,7 +477,7 @@ quantifier:
 
 binder:
   | pattern IN expression { () }
-  | LOWER COLON type_expression { () }
+  | lower_name COLON type_expression { () }
 
 logical:
   | comparison { () }
@@ -492,11 +567,21 @@ prefix_other:
   | postfix { () }
 
 postfix:
+  | name_path { () }
+  | postfix_other { () }
+
+name_path:
+  | lower_name { () }
+  | name_path DOT lower_name { () }
+
+postfix_other:
   | primary { () }
-  | postfix DOT LOWER { () }
-  | postfix DOT UPPER { () }
-  | postfix DOT ENSURES { () }
-  | postfix DOT TAGGED { () }
+  | name_path DOT tagged_string { () }
+  | name_path DOT upper_name { () }
+  | name_path DOT ENSURES { () }
+  | postfix_other DOT lower_name { () }
+  | postfix_other DOT upper_name { () }
+  | postfix_other DOT ENSURES { () }
   | postfix LBRACKET brackets RBRACKET { () }
   | postfix LPAREN comma_list(argument) RPAREN { () }
   | postfix QUESTION { () }
@@ -511,23 +596,23 @@ brackets:
 
 bracket_item:
   | expression { () }
-  | UPPER EQ type_expression { () }
+  | upper_name EQ type_expression { () }
   | VIEW type_expression { () }
 
 argument:
   | expression { () }
-  | LOWER COLON expression { () }
+  | lower_name COLON expression { () }
 
 update:
   | expression { () }
-  | expression COLON expression { () }
+  | name_path COLON expression { () }
 
 primary:
-  | INTEGER { () } | FLOAT { () } | STRING { () } | TAGGED { () }
+  | INTEGER { () } | FLOAT { () } | STRING { () } | tagged_string { () }
+  | STRING_HEAD interpolations { () }
   | TRUE { () } | FALSE { () } | TODO { () } | UNREACHABLE { () }
   | BREAK { () } | CONTINUE { () } | SELF { () } | SELF_TYPE { () }
-  | LOWER { () }
-  | UPPER { () }
+  | upper_name { () }
   | LPAREN expression RPAREN { () }
   | LBRACKET comma_list(expression) RBRACKET { () }
   | LBRACKET COLON RBRACKET { () }
@@ -537,6 +622,14 @@ primary:
   | match_expression { () }
   | provide_expression { () }
   | block { () }
+
+tagged_string:
+  | TAGGED { () }
+  | TAGGED_HEAD interpolations { () }
+
+interpolations:
+  | expression STRING_TAIL { () }
+  | expression STRING_MIDDLE interpolations { () }
 
 map_entries:
   | map_entry { () }
@@ -552,7 +645,7 @@ lambda:
     newline_opt block { () }
 
 lambda_modified:
-  | LOWER { () }
+  | lower_name { () }
   | SELF { () }
 
 lambda_parameter:
@@ -578,21 +671,17 @@ guard_opt:
 provide_expression:
   | PROVIDE separated_nonempty_list(COMMA, expression) newline_opt block { () }
 
-tagged_string:
-  | TAGGED { () }
-  | module_path DOT TAGGED { () }
-
 pattern:
   | separated_nonempty_list(BAR, pattern_primary) { () }
 
 pattern_primary:
   | UNDERSCORE { () }
-  | LOWER { () }
+  | lower_name { () }
   | range_end { () }
   | range_end DOTDOT range_end { () }
   | range_end DOTDOTEQ range_end { () }
-  | UPPER { () }
-  | UPPER pattern_fields { () }
+  | upper_name { () }
+  | upper_name pattern_fields { () }
   | pattern_fields { () }
 
 range_end:
@@ -600,8 +689,8 @@ range_end:
   | constant_reference { () }
 
 constant_reference:
-  | module_path DOT LOWER { () }
-  | qualified_upper DOT LOWER { () }
+  | module_path DOT lower_name { () }
+  | qualified_upper DOT lower_name { () }
 
 literal_pattern:
   | INTEGER { () }
@@ -609,12 +698,18 @@ literal_pattern:
   | TRUE { () }
   | FALSE { () }
   | STRING { () }
-  | tagged_string { () }
+  | TAGGED { () }
+  | module_path DOT TAGGED { () }
 
 pattern_fields:
   | LPAREN comma_list(pattern_field) RPAREN { () }
+  | LPAREN pattern_fields_ending_in_rest RPAREN { () }
+
+pattern_fields_ending_in_rest:
+  | DOTDOT { () }
+  | DOTDOT COMMA { () }
+  | pattern_field COMMA pattern_fields_ending_in_rest { () }
 
 pattern_field:
-  | LOWER COLON pattern { () }
+  | lower_name COLON pattern { () }
   | pattern { () }
-  | DOTDOT { () }

@@ -442,7 +442,9 @@ let parse_top_level cursor ~parse_function =
         parse_named Intended_function
           ~parse_name:(fun () -> parse_definition_name cursor)
           ~make_written_name:Fun.id ~parse:(parse_function cursor)
-    | Lower "tuple" when Cursor.peek_ahead cursor 1 = Keyword Type ->
+    | word
+      when Contextual_keyword.of_token word = Some Tuple
+           && Cursor.peek_ahead cursor 1 = Keyword Type ->
         parse_type (Some (Cursor.take cursor).span)
     | Lower written when Cursor.peek_ahead cursor 1 = Keyword Type ->
         let word = (Cursor.take cursor).span in

@@ -9,6 +9,8 @@ type t =
   | Bit_vector
   | Evaluation
   | Captures
+  | Tuple
+  | Generic
 
 val spellings : (string * t) list
 val of_token : Token.kind -> t option

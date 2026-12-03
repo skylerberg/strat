@@ -757,16 +757,25 @@ type linked = {
   is_unit_stale : bool;
 }
 
+let require_settled ~stage ~unit =
+  Printf.sprintf " AND NOT EXISTS (SELECT 1 FROM main.stale s WHERE s.stage = %s AND s.id = %s)"
+    stage unit
+
+let require_settled_source = require_settled ~stage:"e.source_kind" ~unit:"e.source"
+
 let list_linked store graph ~profile ~unit_kind ~roots =
   Sql.list_rows store.sql
-    "WITH RECURSIVE down(node) AS (SELECT value FROM json_each(?4) UNION SELECT e.target FROM down \
-     CROSS JOIN main.lowered l ON l.item = down.node CROSS JOIN main.edge e ON e.source_kind = \
-     CASE WHEN l.is_evaluated = 1 THEN ?6 ELSE ?2 END AND e.source = down.node AND e.target_kind = \
-     ?1 WHERE (e.markers & ?3) != 0) SELECT down.node, i.key, l.sites, u.state, u.text_hash, \
-     l.is_evaluated = 1 AND EXISTS (SELECT 1 FROM main.stale s WHERE s.stage = ?6 AND s.id = \
-     down.node), EXISTS (SELECT 1 FROM main.stale s WHERE s.stage = ?7 AND s.id = down.node) FROM \
-     down CROSS JOIN main.item i ON i.id = down.node LEFT JOIN main.lowered l ON l.item = \
-     down.node LEFT JOIN main.unit u ON u.item = down.node AND u.profile = ?5"
+    (Printf.sprintf
+       "WITH RECURSIVE down(node) AS (SELECT value FROM json_each(?4) UNION SELECT e.target FROM \
+        down CROSS JOIN main.lowered l ON l.item = down.node CROSS JOIN main.edge e ON \
+        e.source_kind = CASE WHEN l.is_evaluated = 1 THEN ?6 ELSE ?2 END AND e.source = down.node \
+        AND e.target_kind = ?1 WHERE (e.markers & ?3) != 0%s) SELECT down.node, i.key, l.sites, \
+        u.state, u.text_hash, l.is_evaluated = 1 AND EXISTS (SELECT 1 FROM main.stale s WHERE \
+        s.stage = ?6 AND s.id = down.node), EXISTS (SELECT 1 FROM main.stale s WHERE s.stage = ?7 \
+        AND s.id = down.node) FROM down CROSS JOIN main.item i ON i.id = down.node LEFT JOIN \
+        main.lowered l ON l.item = down.node LEFT JOIN main.unit u ON u.item = down.node AND \
+        u.profile = ?5"
+       require_settled_source)
     [
       Integer graph.item_kind;
       Integer graph.lower_kind;
@@ -789,10 +798,6 @@ let list_linked store graph ~profile ~unit_kind ~roots =
       })
 
 type followed_edges = Every_edge | Settled_edges of { packages : string list option }
-
-let require_settled ~stage ~unit =
-  Printf.sprintf " AND NOT EXISTS (SELECT 1 FROM main.stale s WHERE s.stage = %s AND s.id = %s)"
-    stage unit
 
 let show_rooting_stages graph =
   String.concat ", " (List.map (fun (stage, _) -> string_of_int stage) graph.rooting_stages)
@@ -818,9 +823,7 @@ let select_settled_roots graph ~schema ~packages ~parameter =
 
 let is_item_live store graph ~item ~over =
   let reference_condition =
-    match over with
-    | Every_edge -> ""
-    | Settled_edges _ -> require_settled ~stage:"?3" ~unit:"e.source"
+    match over with Every_edge -> "" | Settled_edges _ -> require_settled_source
   in
   let has_root_in node schema =
     let root_condition, packages =
@@ -840,7 +843,7 @@ let is_item_live store graph ~item ~over =
     Sql.find_row store.sql
       (Printf.sprintf
          "SELECT e.source FROM main.edge e WHERE e.target_kind = ?1 AND e.target = ?2 AND e.name = \
-          '' AND e.source_kind = ?3 AND e.source >= ?4 AND (e.markers & ?5) != 0%s ORDER BY \
+          '' AND e.source_kind IN (?3, ?6) AND e.source >= ?4 AND (e.markers & ?5) != 0%s ORDER BY \
           e.source LIMIT 1"
          reference_condition)
       [
@@ -849,6 +852,7 @@ let is_item_live store graph ~item ~over =
         Integer graph.lower_kind;
         Integer from;
         Integer graph.references;
+        Integer graph.evaluate_kind;
       ] (fun row -> Sql.read_integer row 0)
   in
   let visited = Hashtbl.create 16 in

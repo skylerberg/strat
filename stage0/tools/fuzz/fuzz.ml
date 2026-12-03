@@ -139,71 +139,32 @@ let judge : Diagnostic.Code.t -> verdict = function
       | Conditional_operator | Let_mut | Address_of | Closure_bars | Brace_record | Turbofish
       | Trailing_lambda | As_conversion | Elif | Angle_brackets | Qualified_variant | Macro_call
       | Tuple | Power_operator | Short_declaration | Pipe_operator | Lambda_result_type
-      | Impl_parameters | Null_coalescing | Misplaced_condition ) ->
+      | Impl_parameters | Null_coalescing | Misplaced_condition | Use_after_definition
+      | Misplaced_opaque | Misplaced_tuple | Misplaced_visibility | Misplaced_self
+      | Lends_without_mut | Loop_cost_bound | Amortized_bound | Expected_bound
+      | Function_type_cost_bound | Misplaced_callback_contract | Misplaced_function_type
+      | Misplaced_associated_type | Misplaced_constraint | Cost_word | Misplaced_potential
+      | Interpolation_not_allowed ) ->
       Grammar_rejects
-  | Parser (Cost_word | Misplaced_potential | Interpolation_not_allowed) -> Unknown
+  | Lexer
+      ( Line_break_in_interpolation | Empty_interpolation | Interpolation_too_deep
+      | Unterminated_string ) ->
+      Unknown
   | Parser
-      ( Use_after_definition | Let_else_brace | Nesting_too_deep | Misplaced_opaque
-      | Misplaced_tuple | Misplaced_visibility | Misplaced_self | Lends_without_mut
-      | Repeated_clause | Loop_cost_bound | Amortized_bound | Expected_bound
-      | Function_type_cost_bound | Function_type_names | Misplaced_callback_contract
-      | Misplaced_function_type | Misplaced_associated_type | Misplaced_constraint
-      | Misplaced_assert | Misplaced_proof | Misplaced_loop_exit | Exits_parallel
-      | Echo_in_specification | Reserved_specification_name | Potential_bound_without_potential )
+      ( Let_else_brace | Nesting_too_deep | Repeated_clause | Function_type_names | Misplaced_assert
+      | Misplaced_proof | Misplaced_loop_exit | Exits_parallel | Echo_in_specification
+      | Reserved_specification_name | Potential_bound_without_potential )
   | Lexer _ | Resolve _ | Package _ | Prover _ | Capabilities _ | Ownership _ | Usage _ | Patterns _
   | Types _ | Too_many_diagnostics ->
       Grammar_accepts
 
 let check_parsers_agree text =
   let tokens, _, diagnostics = parse text in
-  let interpolations =
-    Array.to_list tokens
-    |> List.concat_map (fun (token : Token.t) ->
-        match token.kind with
-        | String literal ->
-            List.map
-              (fun (inner : Token.interpolation) -> inner.span)
-              (Array.to_list (Token.list_interpolations literal))
-        | _ -> [])
-  in
-  let is_inside_interpolation (span : Source.span) =
-    List.exists
-      (fun (inner : Source.span) -> inner.start <= span.start && span.start < inner.stop)
-      interpolations
-  in
-  let is_in_cost_clause offset =
-    let rec look_back index =
-      if index < 0 then false
-      else
-        let token = tokens.(index) in
-        if token.span.start > offset then look_back (index - 1)
-        else
-          match token.kind with
-          | Keyword Cost -> true
-          | Keyword (Uses | Requires | Ensures | Decreases | Modifies | Invariant | Derives)
-          | Punctuation (Open Curly)
-          | Newline ->
-              false
-          | _ -> look_back (index - 1)
-    in
-    look_back (Array.length tokens - 1)
-  in
-  let verdicts =
-    List.filter_map
-      (fun (diagnostic : Diagnostic.t) ->
-        if is_inside_interpolation diagnostic.span then None
-        else if is_in_cost_clause diagnostic.span.start then Some Unknown
-        else Some (judge diagnostic.code))
-      diagnostics
-  in
+  let verdicts = List.map (fun (diagnostic : Diagnostic.t) -> judge diagnostic.code) diagnostics in
   let all = Array.to_list tokens in
   if
     (not (List.mem Unknown verdicts))
-    && not
-         (List.exists
-            (fun (token : Token.t) ->
-              token.span.start = token.span.stop && token.kind <> End_of_file)
-            all)
+    && not (List.exists (fun (token : Token.t) -> token.is_inserted_closer) all)
   then
     let parser_rejects = List.mem Grammar_rejects verdicts
     and reference_rejects = not (Reference_parser.accepts Reference_parser.parse_file all) in
