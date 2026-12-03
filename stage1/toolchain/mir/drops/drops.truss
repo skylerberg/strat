@@ -18,9 +18,11 @@ public type Elaborated(
   drop_flags: List[UInt64],
 )
 
+type DropFlag(path: moves.PlacePath, local: UInt64)
+
 type BodyFacts(
   analysis: moves.Analysis,
-  flags: Map[moves.PlacePath, UInt64],
+  flags: List[DropFlag],
   taken_elements: List[mir.Place],
   parameters: List[UInt64],
   drops_parameters: Bool,
@@ -34,10 +36,21 @@ type BlockRewriter(
   rebuilt_block: UInt64,
   current_piece: UInt64,
   statements: List[mir.GraphStatement],
+  unflagged_paths: Set[moves.PlacePath],
 )
 
 fn make_local_place(local: UInt64) -> mir.Place {
   mir.Place(root: mir.Root.Local(local: local), projections: [])
+}
+
+fn make_temporary_info(local_type: types.Type, origin: core.Origin) -> mir.LocalInfo {
+  mir.LocalInfo(
+    kind: mir.LocalKind.Temporary,
+    local_type: local_type.copy(),
+    origin: origin,
+    has_several_bindings: false,
+    is_bound_from_a_local: false,
+  )
 }
 
 fn read_bool_local(local: UInt64, origin: core.Origin) -> mir.Operand {
@@ -108,18 +121,6 @@ fn list_taken_elements(analysis: moves.Analysis, body: mir.GraphBody) -> List[mi
   taken
 }
 
-fn is_jump_target(body: mir.GraphBody, block: UInt64) -> Bool
-  uses Panic
-{
-  let successors = mir.make_block_successors(body)
-  for source in 0..body.blocks.length() {
-    if successors.list(source, body.blocks[source].terminator).contains(block) {
-      return true
-    }
-  }
-  false
-}
-
 fn find_variant_fields(variants: List[SumVariant], variant: String) -> List[String]
   uses Panic
 {
@@ -149,37 +150,13 @@ fn list_moved_variants(inside: List[moves.PlacePath], depth: UInt64) -> List[Str
   variant_names
 }
 
-fn has_certainly_moved_field(
-  facts: BodyFacts,
-  state: moves.State,
-  inside: List[moves.PlacePath],
-  depth: UInt64,
-  variant: String,
-) -> Bool {
-  for inner in inside {
-    if depth < inner.projections.length() {
-      match inner.projections[depth] {
-        VariantField(variant: inner_variant, ..) => {
-          if inner_variant == variant
-            && moves.find_status(facts.analysis, state, path: inner) == Some(moves.Status.Empty)
-          {
-            return true
-          }
-        }
-        Field(_) => {}
-      }
+fn BodyFacts.find_flag(self, path: moves.PlacePath) -> Option[UInt64] {
+  for flag in self.flags {
+    if flag.path == path {
+      return Some(flag.local)
     }
   }
-  false
-}
-
-fn BodyFacts.lookup_flag(self, path: moves.PlacePath) -> UInt64
-  uses Panic
-{
-  match self.flags.get(path) {
-    Some(flag) => flag
-    None => Panic.crash("compiler bug in drop elaboration: local ${path.local}, which may hold nothing, has no flag")
-  }
+  None
 }
 
 fn BodyFacts.is_taken_element(self, target: mir.Place) -> Bool {
@@ -206,15 +183,7 @@ fn add_pieces(members: List[UInt64], pieces: Map[UInt64, List[UInt64]]) -> List[
 
 fn BlockRewriter.allocate_temporary(mut self, local_type: types.Type, origin: core.Origin) -> UInt64 {
   let local = self.locals.length()
-  mut self.locals.push(
-    mir.LocalInfo(
-      kind: mir.LocalKind.Temporary,
-      local_type: local_type.copy(),
-      origin: origin,
-      has_several_bindings: false,
-      is_bound_from_a_local: false,
-    ),
-  )
+  mut self.locals.push(make_temporary_info(local_type, origin))
   local
 }
 
@@ -258,11 +227,12 @@ fn BlockRewriter.write_changed_flags(
   before: moves.State,
   after: moves.State,
   origin: core.Origin,
-)
-  uses Panic
-{
-  for change in moves.list_changed(facts.analysis, before, after) {
-    mut self.write_flag(facts.lookup_flag(change.path), holds: change.holds, origin: origin)
+) {
+  for flag in facts.flags {
+    let status = moves.find_status(facts.analysis, after, flag.path)
+    if moves.find_status(facts.analysis, before, flag.path) != status {
+      mut self.write_flag(flag.local, holds: status == Some(moves.Status.Holds), origin: origin)
+    }
   }
 }
 
@@ -303,18 +273,23 @@ fn BlockRewriter.drop_path(
     }
     Some(Empty) => {}
     Some(Holds) => mut self.drop_held(facts, state, path, origin, classify)
-    Some(Maybe) => {
-      let flag = facts.lookup_flag(path)
-      let inside = mut self.allocate_piece(origin)
-      let after = mut self.allocate_piece(origin)
-      mut self.finish(
-        mir.Terminator.Branch(condition: read_bool_local(flag, origin), yes: inside, no: after),
-        origin,
-      )
-      mut self.start(inside)
-      mut self.drop_held(facts, state, path, origin, classify)
-      mut self.finish(mir.Terminator.Goto(target: after), origin)
-      mut self.start(after)
+    Some(Maybe) => match facts.find_flag(path) {
+      Some(flag) => {
+        let inside = mut self.allocate_piece(origin)
+        let after = mut self.allocate_piece(origin)
+        mut self.finish(
+          mir.Terminator.Branch(condition: read_bool_local(flag, origin), yes: inside, no: after),
+          origin,
+        )
+        mut self.start(inside)
+        mut self.drop_held(facts, state, path, origin, classify)
+        mut self.finish(mir.Terminator.Goto(target: after), origin)
+        mut self.start(after)
+      }
+      None => {
+        mut self.unflagged_paths.insert(path.copy())
+        mut self.drop_held(facts, state, path, origin, classify)
+      }
     }
   }
 }
@@ -362,30 +337,10 @@ fn BlockRewriter.drop_parts(
       }
     }
     Sum(variants) => {
-      let depth = path.projections.length()
-      let inside = moves.list_inside(facts.analysis, path)
-      let variant_names = list_moved_variants(inside, depth)
-      if variant_names.is_empty() {
-        mut self.emit_drop(path.to_place(), origin)
-        return
-      }
-      if variant_names.length() == 1
-        && has_certainly_moved_field(facts, state, inside, depth, variant: variant_names[0])
-      {
-        mut self.drop_open_variant(
-          facts,
-          state,
-          path,
-          variants,
-          variant: variant_names[0],
-          origin: origin,
-          classify: classify,
-        )
-        return
-      }
       let place = path.to_place()
       let after = mut self.allocate_piece(origin)
-      for variant in variant_names {
+      let inside = moves.list_inside(facts.analysis, path)
+      for variant in list_moved_variants(inside, depth: path.projections.length()) {
         let holds_variant = mut self.allocate_temporary(types.bool_type(), origin)
         mut self.emit_assignment(
           make_local_place(holds_variant),
@@ -578,31 +533,6 @@ fn BlockRewriter.rewrite_statement(
   }
 }
 
-fn BlockRewriter.return_dropping_parameters(
-  mut self,
-  facts: BodyFacts,
-  state: moves.State,
-  returned: Option[mir.Operand],
-  origin: core.Origin,
-  classify: (fn(moves.PlacePath) -> Droppable uses generic Granted),
-) -> mir.Terminator
-  uses Panic, RunForever, generic Granted
-{
-  let value = match returned {
-    Some(operand) if facts.reads_owned_parameter(operand) => {
-      let operand_type = mir.extract_operand_type(operand)
-      let held = mut self.allocate_temporary(operand_type, origin)
-      mut self.emit_assignment(make_local_place(held), mir.Rvalue.Operand(value: operand.copy()), origin)
-      Some(mir.Operand.Use(place: make_local_place(held), operand_type: operand_type.copy(), origin: origin))
-    }
-    _ => returned.copy()
-  }
-  for parameter in facts.parameters {
-    mut self.drop_local(facts, state, local: parameter, origin: origin, classify: classify)
-  }
-  mir.Terminator.Return(value: own value)
-}
-
 fn BlockRewriter.rebuild_block(
   mut self,
   facts: BodyFacts,
@@ -619,17 +549,13 @@ fn BlockRewriter.rebuild_block(
   let basic = body.blocks[block]
   self.rebuilt_block = block
   self.current_piece = block
-  if block == 0 {
-    for path in moves.list_held_at_entry(facts.analysis) {
-      let origin = read_local_info(body, path.local).origin
-      mut self.write_flag(facts.lookup_flag(path), holds: true, origin: origin)
+  var state = moves.copy_entry_state(facts.analysis, block)
+  for flag in facts.flags {
+    let is_held_at_entry = block == 0 && moves.find_status(facts.analysis, state, flag.path) == Some(moves.Status.Holds)
+    if is_held_at_entry || moves.list_given_on_entry(facts.analysis, block).contains(flag.path) {
+      mut self.write_flag(flag.local, holds: true, origin: read_local_info(body, flag.path.local).origin)
     }
   }
-  for path in moves.list_given_on_entry(facts.analysis, block) {
-    let origin = read_local_info(body, path.local).origin
-    mut self.write_flag(facts.lookup_flag(path), holds: true, origin: origin)
-  }
-  var state = moves.copy_entry_state(facts.analysis, block)
   for statement in basic.statements {
     let before = moves.copy_state(state)
     var moved = moves.copy_state(state)
@@ -641,20 +567,24 @@ fn BlockRewriter.rebuild_block(
   let before_terminator = moves.copy_state(state)
   moves.apply_terminator_moves(facts.analysis, mut state, basic)
   mut self.write_changed_flags(facts, before: before_terminator, after: state, origin: basic.terminator_origin)
-  let terminator = match basic.terminator {
-    Return(returned) if facts.drops_parameters => mut self.return_dropping_parameters(
-      facts,
-      state,
-      returned,
-      basic.terminator_origin,
-      classify,
-    )
-    _ => basic.terminator.copy()
+  match basic.terminator {
+    Return(returned) if facts.drops_parameters => {
+      match returned {
+        Some(value) if facts.reads_owned_parameter(value) => Panic.crash(
+          "compiler bug in drop elaboration: a returned value reads a parameter that the return drops",
+        )
+        _ => {}
+      }
+      for parameter in facts.parameters {
+        mut self.drop_local(facts, state, local: parameter, origin: basic.terminator_origin, classify: classify)
+      }
+    }
+    _ => {}
   }
   if self.current_piece != block {
     mut self.terminator_pieces.insert(block, self.current_piece)
   }
-  mut self.finish(own terminator, basic.terminator_origin)
+  mut self.finish(basic.terminator.copy(), basic.terminator_origin)
 }
 
 fn place_pieces_in_terminator(
@@ -696,24 +626,45 @@ fn place_pieces_in_terminator(
   }
 }
 
-fn place_pieces(
-  blocks: List[mir.BasicBlock],
-  pieces: Map[UInt64, List[UInt64]],
-  terminator_pieces: Map[UInt64, UInt64],
-) -> List[Option[mir.BasicBlock]] {
-  var placed: List[Option[mir.BasicBlock]] = List.with_capacity(blocks.length())
-  for basic in blocks {
+fn BlockRewriter.place_pieces(self) -> List[Option[mir.BasicBlock]] {
+  var placed: List[Option[mir.BasicBlock]] = List.with_capacity(self.blocks.length())
+  for basic in self.blocks {
     mut placed.push(
       Some(
         mir.BasicBlock(
           statements: basic.statements.copy(),
-          terminator: place_pieces_in_terminator(basic.terminator, pieces, terminator_pieces),
+          terminator: place_pieces_in_terminator(basic.terminator, self.pieces, self.terminator_pieces),
           terminator_origin: basic.terminator_origin,
         ),
       ),
     )
   }
   placed
+}
+
+fn rewrite_blocks(
+  facts: BodyFacts,
+  body: mir.GraphBody,
+  locals: own List[mir.LocalInfo],
+  classify: (fn(moves.PlacePath) -> Droppable uses generic Granted),
+  needs_drop: (fn(types.Type) -> Bool uses generic Granted),
+) -> BlockRewriter
+  uses Panic, RunForever, generic Granted
+{
+  var rewriter = BlockRewriter(
+    blocks: body.blocks.copy(),
+    locals: own locals,
+    pieces: [:],
+    terminator_pieces: [:],
+    rebuilt_block: 0,
+    current_piece: 0,
+    statements: [],
+    unflagged_paths: [],
+  )
+  for block in 0..body.blocks.length() {
+    mut rewriter.rebuild_block(facts, body, block, classify, needs_drop)
+  }
+  rewriter
 }
 
 public fn elaborate(
@@ -725,59 +676,50 @@ public fn elaborate(
 ) -> Elaborated
   uses Panic, RunForever, generic Granted
 {
-  let ended = end_body_parts(body)
   let analysis = moves.analyse_with(
-    ended,
+    body,
     tracks: fn(path) { !(classify(path) is NoDrop) },
     find_passed: find_passed,
     is_moving: fn(_) { true },
   )
-  var rewriter = BlockRewriter(
-    blocks: ended.blocks.copy(),
-    locals: ended.locals.copy(),
-    pieces: [:],
-    terminator_pieces: [:],
-    rebuilt_block: 0,
-    current_piece: 0,
-    statements: [],
-  )
-  var flags: Map[moves.PlacePath, UInt64] = [:]
-  var drop_flags: List[UInt64] = []
-  for path in moves.list_flagged(analysis) {
-    let origin = read_local_info(ended, path.local).origin
-    let flag = mut rewriter.allocate_temporary(types.bool_type(), origin)
-    mut flags.insert(path.copy(), flag)
-    mut drop_flags.push(flag)
-  }
-  if !moves.list_held_at_entry(analysis).is_empty() && is_jump_target(ended, block: 0) {
-    Panic.crash(
-      "compiler bug in drop elaboration: the entry block, where the flags of entry locals are set, is a jump target",
-    )
-  }
   var owned_locals: List[UInt64] = []
-  for local in 0..ended.locals.length() {
+  for local in 0..body.locals.length() {
     if moves.owns(analysis, local) {
       mut owned_locals.push(local)
     }
   }
-  let taken_elements = list_taken_elements(analysis, ended)
-  let facts = BodyFacts(
+  let taken_elements = list_taken_elements(analysis, body)
+  var facts = BodyFacts(
     analysis: own analysis,
-    flags: own flags,
+    flags: [],
     taken_elements: own taken_elements,
-    parameters: ended.parameters.copy(),
+    parameters: body.parameters.copy(),
     drops_parameters: drops_parameters,
   )
-  for block in 0..ended.blocks.length() {
-    mut rewriter.rebuild_block(facts, ended, block, classify, needs_drop)
+  let survey = rewrite_blocks(facts, body, body.locals.copy(), classify, needs_drop)
+  var flagged_paths: List[moves.PlacePath] = []
+  for path in survey.unflagged_paths {
+    mut flagged_paths.push(path.copy())
   }
-  let placed = place_pieces(rewriter.blocks, rewriter.pieces, rewriter.terminator_pieces)
+  mut flagged_paths.sort()
+  var locals = body.locals.copy()
+  var drop_flags: List[UInt64] = []
+  for path in flagged_paths {
+    let flag = locals.length()
+    mut locals.push(make_temporary_info(types.bool_type(), read_local_info(body, path.local).origin))
+    mut facts.flags.push(DropFlag(path: path.copy(), local: flag))
+    mut drop_flags.push(flag)
+  }
+  let rewriter = rewrite_blocks(facts, body, own locals, classify, needs_drop)
+  if !rewriter.unflagged_paths.is_empty() {
+    Panic.crash("compiler bug in drop elaboration: a path that may hold a value is dropped with no flag")
+  }
   Elaborated(
     body: mir.GraphBody(
-      parameters: ended.parameters.copy(),
-      captures: ended.captures.copy(),
-      locals: own rewriter.locals,
-      blocks: mir.canonicalize(own placed),
+      parameters: body.parameters.copy(),
+      captures: body.captures.copy(),
+      locals: rewriter.locals.copy(),
+      blocks: mir.canonicalize(rewriter.place_pieces()),
     ),
     owned_locals: own owned_locals,
     drop_flags: own drop_flags,
