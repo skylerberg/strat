@@ -206,13 +206,58 @@ covers it.
 | `Clause` | resource, shape, `is_amortized`, condition, owner, origin, and `is_default` |
 | `Region` | a function body, a lambda body, or a loop, with its clauses, its boundary, and its enclosing region |
 | `Account` | for one clause, a ghost for each monomial charged to it, created when first charged; each starts at zero |
-| `Charge` | a list of a monomial and a coefficient formula |
+| `Charge` | a list of a monomial and a coefficient term |
+| `Term` | An integer or Boolean expression over ghosts, the clauses' ghost functions, and the values it reads: `Read(v)` and `Prior(v)` in a ghost statement, `Measured` in a potential's ghost function |
 
 A region's clauses are fixed before its code is instrumented. Every
 construct charges the innermost region, and a region charges its
 enclosing region only at its exits. Each clause of the region selects
 its own charge from a construct, so a clause never sees a charge chosen
 for another (R11).
+
+### Reading the body's values
+
+A ghost statement reads values of the body it is in, and the prover
+reads each of them where the statement runs. A value read where it is
+not set is a compiler bug, and a value read after a call has changed it
+is a wrong charge, so the model makes neither expressible:
+
+| Term | Value |
+|---|---|
+| `Read(v)` | The operand `v` where the statement runs |
+| `Prior(v)` | At a call, the operand `v` as it was just before the call |
+| `Measured` | In a potential's ghost function, the value whose potential it is |
+
+A term names the values it reads; nothing else lists them. The pass
+derives a ghost statement's arguments from its term, one for each
+distinct operand that the term reads, so a statement reads exactly the
+values its term uses, and no positional parameter can point at the
+wrong one.
+
+Each site offers only the values that are set where its statements go:
+
+| Site | Values offered |
+|---|---|
+| A call | `Prior` of each argument; `Read` of the result and of the values measured after the call |
+| An rvalue | `Read` of its operands, before the assignment |
+| An executable quantifier | `Read` of its range's bounds; `Read` of its body's operands only inside the check that no charge reads one (`QuantifierCostVaries`), so none reaches the statement |
+| A loop | `Read` of the places it measures, each defined at the loop's entry |
+| A return | `Read` of the returned value and of the `mut` parameters |
+
+A call's charge that reads no value after the call goes before the
+call, where `Prior(v)` reads `v`. A charge that reads the result, or the
+potential after the call, goes after the call, and the pass first copies
+each value that it reads through `Prior` into a ghost before the call: a
+`mut` argument has changed, and an `own` argument is gone, after the
+call. So a callee's bound is always evaluated at the arguments it was
+called with.
+
+The pass tracks the locals defined at each point of its walk: the
+parameters and captures, and each local that a statement of the current
+or an enclosing block defined before that point. A loop measures only
+the places it changes that are defined at its entry. A local introduced
+inside the loop starts each iteration anew, so it carries no potential
+from one iteration to the next, and it is not set at the loop's head.
 
 ## Ghost MIR additions
 
@@ -221,7 +266,7 @@ compilers:
 
 | Addition | Semantics | Why it is needed |
 |---|---|---|
-| `arguments` on `GhostAssign`, `GhostChoose`, `GhostAssert`, and a generated `Invariant` | Operands of the enclosing body, read where the statement or the loop head is, bound in order to the formula's parameters. With no arguments, parameters bind to the locals they name, as now. | A formula cannot read the body's temporaries, and a call's arguments and a loop's cursor are often temporaries |
+| `arguments` on `GhostAssign`, `GhostChoose`, `GhostAssert`, and a generated `Invariant` | Operands of the enclosing body, read where the statement or the loop head is, bound in order to the formula's parameters. With no arguments, parameters bind to the locals they name, as now. The pass derives them from the statement's term. | A formula cannot read the body's temporaries, and a call's arguments and a loop's cursor are often temporaries |
 | `Specification.GhostSum(function, elements)` | The sum of a ghost function over the elements of a storage or an array | A storage's potential is the sum of its elements' potentials |
 | A ghost function's `substitution` | Maps the type parameters of the definition that wrote its formula to this definition's types | A callee's clause is written over the callee's type parameters |
 
@@ -365,10 +410,11 @@ to 0 or 1 and combining the values by inclusion and exclusion.
 
 #### Potential at a call
 
-When the selected bound is amortized, the pass measures the callee's
-boundary with the call's arguments before the call, into ghosts, and
-again after it, and subtracts the difference from each monomial's
-account. After any call that lends the definition's own provider, the
+The pass measures the callee's boundary before the call, through
+`Prior`, and after it, through `Read`, and subtracts the difference, or
+for a plain bound its increase, from each `time` account. A charge that
+measures potential reads values after the call, so it goes after the
+call with its `Prior` values copied into ghosts before it. After any call that lends the definition's own provider, the
 pass chooses `provider(K)` again, at least zero.
 
 #### `calls`
@@ -404,7 +450,7 @@ calls in the loop choose again.
 
 | Place | Ghost code |
 |---|---|
-| Before the loop | Zero the loop's accounts. Measure `Φ(changed places)` into `entry` ghosts and into `measured` ghosts. |
+| Before the loop | Zero the loop's accounts. Measure `Φ(changed places)` into `entry` ghosts and into `measured` ghosts. The changed places are those the loop changes that are defined at its entry, and a cursor loop's cursor. |
 | The loop's invariant | Generated, with the changed places as arguments: `measured == Φ(changed places)`, and the clause's goals over its accounts plus `measured − entry`, against the budget at the head. |
 | Start of each iteration | Add 1 to the exact `time` account of each `time` clause: `pay()`. |
 | A `while` condition | Its charges go to a `pending` account. At the start of the body, add `pending` to the loop's accounts; in the loop's `failed` statements, add it to the enclosing region's, so the final test is outside the loop's cost. |
@@ -578,6 +624,9 @@ table of potentials.
 | U3, D4 | `CycleOfConstants` over the call edges extended with potential edges |
 | U4, U5, U6, U7, U12, U14, U16, U17 | Potential measured at boundaries, by one boundary function |
 | U8, U15 | A `return` exits each enclosing loop, asserting its goals and charging its exit |
+| A ghost statement reads a value not set where it runs | A statement's arguments are the values its term reads, and each site offers only values set where its statements go |
+| A charge after a call reads an argument that the call changed or moved | The charge reads each argument through `Prior`, copied into a ghost before the call |
+| A loop measures a local that exists only in one iteration | A loop measures only the places it changes that are defined at its entry |
 | U9 | The published bound is checked against the whole potential |
 | U10 | `CalleeCostUndefined` where the instantiated bound mentions a parameter |
 | U11 | Potential is readable by the predicate that checks field access |
