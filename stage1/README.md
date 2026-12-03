@@ -55,9 +55,9 @@ value through such a helper takes quadratic time. Update in place instead:
 |---|---|
 | `fn f(x: T, ...) -> T` that copies `x` to change it, called as `x = f(x, ...)` | `fn f(x: mut T, ...)`, or `fn f(x: own T, ...) -> T` that returns `own x with (...)` |
 | A map value copied out, changed, and inserted again | `mut map.get_or_insert(key, default: ...).push(...)` |
-| `var e = xs[i].copy()`, changed, then `xs[i] = own e` | `mut xs[i].push(...)` |
-| A list rebuilt to drop elements | `mut xs.retain(...)` |
-| A list rebuilt to insert one element | `mut xs.insert_at(i, item: ...)` |
+| `var item = items[i].copy()`, changed, then `items[i] = own item` | `mut items[i].push(...)` |
+| A list rebuilt to drop elements | `mut items.retain(...)` |
+| A list rebuilt to insert one element | `mut items.insert_at(i, item: ...)` |
 | `let saved = s.f.copy()`, then `s.f = []` | `let saved = own s.f`, then `s.f = []` |
 | A visited list copied into each recursive call | A `mut` list, pushed before the call and popped after it |
 | A lookup that returns a copy of a table's entry | `-> view T`, or `-> Option[view T]` |
