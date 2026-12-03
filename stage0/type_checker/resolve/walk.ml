@@ -153,9 +153,7 @@ let report_unknown state (name : Syntax.name) ~expected =
 let find_module_item state text = state.lookups.symbols.find_entry state.key.module_ text
 
 let is_package_root state text =
-  List.exists
-    (fun package -> List.hd (Path.list_package_parts package) = text)
-    (Lazy.force state.visible_packages)
+  List.exists (fun package -> List.hd package = text) (Lazy.force state.visible_packages)
 
 let note_import_use state text =
   let names = lookup_current_names state in

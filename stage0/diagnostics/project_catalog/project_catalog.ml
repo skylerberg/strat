@@ -6,8 +6,7 @@ let show_version ((major, minor, patch) : Problem.version) =
 let show = Path.show_package
 
 let name_expected =
-  "a `lower_snake_case` name, or an owner and a name joined by `.`, such as `weather` or \
-   `acme.geometry`"
+  "one or more `lower_snake_case` parts joined by `.`, such as `weather` or `acme.geometry`"
 
 let describe_manifest_problem : Problem.manifest -> string = function
   | Unexpected_character character -> Printf.sprintf "`%c` cannot be written here." character
@@ -32,7 +31,7 @@ let describe_manifest_problem : Problem.manifest -> string = function
         written
   | Not_a_package_name key ->
       Printf.sprintf "`%s` is not a package's name, which is %s." key name_expected
-  | Unquoted_owned_name key -> Printf.sprintf "A name with `.` is written in quotes: `\"%s\"`." key
+  | Unquoted_dotted_name key -> Printf.sprintf "A name with `.` is written in quotes: `\"%s\"`." key
   | Inline_table_dependency key ->
       Printf.sprintf
         "A dependency's entry is the list of capabilities it is granted, as in `%s = []`. A \
@@ -84,9 +83,8 @@ let describe_manifest_problem : Problem.manifest -> string = function
   | Neither_table -> "A manifest has a `[package]` table, a `[project]` table, or both."
 
 let describe_lock_problem : Problem.lock -> string = function
-  | Not_a_registry_name written ->
-      Printf.sprintf
-        "`%s` is not a registry package's name, which is an owner and a name joined by `.`." written
+  | Not_a_package_name written ->
+      Printf.sprintf "`%s` is not a package's name, which is %s." written name_expected
   | Version_major_mismatch { written; major } ->
       Printf.sprintf
         "A version of `%s` starts with %d, the number at the end of its name, or 1 for a name \
@@ -198,20 +196,17 @@ let describe : Problem.t -> string = function
   | Standard_name -> "The package name `standard` is the standard library's."
   | Name_in_use { name; manifest } ->
       Printf.sprintf "The package name `%s` is already used by %s." (show name) manifest
-  | Owner_named_like { name; other } ->
+  | Package_name_prefix { prefix; name } ->
       Printf.sprintf
-        "The package name `%s` is the owner in `%s`, so a path that starts with it could be read \
-         two ways. Give one of them another name."
-        name (show other)
+        "The package name `%s` is a prefix of the package name `%s`, so a module path that starts \
+         with `%s` would be ambiguous: it could name a module of either package. Give one of them \
+         another name."
+        (show prefix) (show name) (show name)
   | Not_a_module_name name ->
       Printf.sprintf
         "The directory is the module `%s`, and a module's name is lower_snake_case, such as \
          `forecast` or `hourly_rain`. The directory's files are left out of the package."
         name
-  | Not_a_project_package name ->
-      Printf.sprintf
-        "`%s` is not a package of this project, and `[paths]` gives no directory for it."
-        (show name)
   | No_path_package { name; directory } ->
       Printf.sprintf "No package's manifest is in %s, the directory that `[paths]` gives `%s`."
         directory (show name)
@@ -249,10 +244,6 @@ let describe : Problem.t -> string = function
         "`%s` is a package of this project, and its files are not those of a version the registry \
          holds. A package is published with registry packages only, so publish `%s` first."
         (show name) (show name)
-  | Ownerless_name { name } ->
-      Printf.sprintf
-        "`%s` has no owner in its name, which a published package's has, such as `acme.%s`." name
-        name
   | Major_mismatch { name; major; next } ->
       Printf.sprintf
         "A version of `%s` starts with %d, the number at the end of its name, or 1 for a name \

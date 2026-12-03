@@ -11,8 +11,8 @@ let resolve_capability (names : Names.lookups) ~package (capability : Grant.capa
   in
   match capability with
   | Prelude name -> find_visible_capability Grant.prelude_capability_module name
-  | Full_path { module_names; name } ->
-      Option.bind (names.split_module module_names) (fun module_ ->
+  | Full_path { module_path; name } ->
+      Option.bind (names.split_module module_path) (fun module_ ->
           find_visible_capability module_ name)
 
 let resolve_grant names ~package capabilities : Environment.grant =

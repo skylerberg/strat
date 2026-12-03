@@ -13,8 +13,8 @@ let parse text =
 let show (major, minor, patch) = Printf.sprintf "%d.%d.%d" major minor patch
 let compare : t -> t -> int = Stdlib.compare
 
-let find_major_suffix (package : Path.package) =
-  match String.split_last ~sep:"_v" package.name with
+let find_major_suffix package =
+  match String.split_last ~sep:"_v" (Path.show_package package) with
   | Some (base, digits) when digits <> "" && String.for_all Char.Ascii.is_digit digits -> (
       match int_of_string_opt digits with
       | Some major when major >= 2 -> Some (base, major)
@@ -24,6 +24,8 @@ let find_major_suffix (package : Path.package) =
 let parse_major package =
   match find_major_suffix package with Some (_, major) -> major | None -> 1
 
-let make_next_major_name (package : Path.package) =
-  let base, major = Option.value (find_major_suffix package) ~default:(package.name, 1) in
-  { package with name = Printf.sprintf "%s_v%d" base (major + 1) }
+let make_next_major_name package =
+  let base, major =
+    Option.value (find_major_suffix package) ~default:(Path.show_package package, 1)
+  in
+  String.split_on_char '.' (Printf.sprintf "%s_v%d" base (major + 1))

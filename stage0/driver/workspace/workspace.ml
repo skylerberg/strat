@@ -809,22 +809,8 @@ let plan_lock snapshot ~set ~all =
           let manifests =
             List.map snd (snapshot.project.project_layout.packages @ snapshot.project.path_packages)
           in
-          let is_local name =
-            List.exists (fun (package : Manifest.package) -> package.name = name) manifests
-          in
           let selected, problems =
-            Registry.Selection.choose ~lock
-              ~roots:
-                (List.concat_map
-                   (fun (package : Manifest.package) ->
-                     List.filter_map
-                       (fun (dependency : Manifest.dependency) ->
-                         match Path.list_package_parts dependency.package with
-                         | [ _; _ ] -> Some (package.name, dependency.package)
-                         | _ -> None)
-                       package.dependencies)
-                   manifests)
-              ~is_local ~load:load_published
+            Registry.Selection.choose ~lock ~local_packages:manifests ~load:load_published
           in
           if problems <> [] then
             Error (List.map (fun problem -> Project_catalog.Problem.Selection problem) problems)

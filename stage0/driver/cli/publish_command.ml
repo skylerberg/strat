@@ -112,7 +112,6 @@ let run ~version =
   let version = Upgrade_command.read_version version in
   let snapshot, packages = Command_packages.load_current () in
   let name = Command_packages.require_one packages in
-  if name.owner = None then Outcome.raise_problems [ Ownerless_name { name = name.name } ];
   let major, _, _ = version and name_major = Registry.Version.parse_major name in
   if major <> name_major then
     Outcome.raise_problems

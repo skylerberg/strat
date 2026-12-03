@@ -22,8 +22,7 @@ val read_manifest_and_record :
 
 val choose :
   lock:Lock.t ->
-  roots:(Path.package * Path.package) list ->
-  is_local:(Path.package -> bool) ->
+  local_packages:Manifest.package list ->
   load:
     (Path.package ->
     Version.t ->

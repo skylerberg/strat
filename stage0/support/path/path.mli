@@ -1,6 +1,5 @@
-type package = { owner : string option; name : string }
+type package = string list
 
-val list_package_parts : package -> string list
 val show_package : package -> string
 val compare_package : package -> package -> int
 val is_lower_snake_case : string -> bool

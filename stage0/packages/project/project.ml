@@ -219,9 +219,6 @@ type selection = {
 }
 
 let select_packages (files : files) (packages : Manifest.package list) =
-  let is_named name =
-    List.exists (fun (package : Manifest.package) -> package.name = name) packages
-  in
   let problems = ref [] in
   let lock_problem problem = problems := { file = lock_file; line = None; problem } :: !problems in
   let written_text = files.find_text Project lock_file in
@@ -249,17 +246,7 @@ let select_packages (files : files) (packages : Manifest.package list) =
   let selected, selection_problems =
     Registry.Selection.choose
       ~lock:(Option.value ~default:[] written)
-      ~roots:
-        (List.concat_map
-           (fun (package : Manifest.package) ->
-             List.filter_map
-               (fun (dependency : Manifest.dependency) ->
-                 match dependency.package.owner with
-                 | Some _ -> Some (package.name, dependency.package)
-                 | None -> None)
-               package.dependencies)
-           packages)
-      ~is_local:is_named ~load
+      ~local_packages:packages ~load
   in
   let missing = List.sort_uniq compare !missing in
   let is_build_fetched = missing = [] in
@@ -369,6 +356,12 @@ let make_cycle_problem ((place : place), cycle) =
       | cycle -> Dependency_cycle cycle);
   }
 
+let rec is_proper_prefix (prefix : Path.package) (name : Path.package) =
+  match (prefix, name) with
+  | [], _ :: _ -> true
+  | part :: prefix, other :: name -> part = other && is_proper_prefix prefix name
+  | _ -> false
+
 let list_problems (project_layout : layout) ~path_packages (chosen : selection) =
   let packages = project_layout.packages @ path_packages in
   let problems = ref [] in
@@ -378,35 +371,40 @@ let list_problems (project_layout : layout) ~path_packages (chosen : selection) 
   in
   List.iter
     (fun (directory, (package : Manifest.package)) ->
-      (match package.truss with
+      match package.truss with
       | None ->
           report_problem directory (Missing_truss_version { toolchain = Manifest.truss_version })
       | Some version when not (Manifest.toolchain_builds version) ->
           report_problem directory
             (Project_toolchain
                { name = package.name; truss = version; toolchain = Manifest.truss_version })
-      | Some _ -> ());
-      (match package.name with
-      | { owner = None; name } ->
-          List.iter
-            (fun (other : Path.package) ->
-              if other.owner = Some name then
-                report_problem directory (Owner_named_like { name; other }))
-            (List.sort_uniq Path.compare_package
-               (List.map (fun (_, (package : Manifest.package)) -> package.name) packages
-               @ List.concat_map
-                   (fun (_, (package : Manifest.package)) ->
-                     List.map
-                       (fun (dependency : Manifest.dependency) -> dependency.package)
-                       package.dependencies)
-                   packages))
-      | { owner = Some _; _ } -> ());
-      List.iter
-        (fun (dependency : Manifest.dependency) ->
-          if dependency.package.owner = None && find_named dependency.package = None then
-            report_problem directory (Not_a_project_package dependency.package))
-        package.dependencies)
+      | Some _ -> ())
     packages;
+  let build_manifests =
+    List.map snd packages
+    @ List.map (fun (selected : Registry.Selection.package) -> selected.manifest) chosen.selected
+  in
+  let names =
+    List.sort_uniq Path.compare_package
+      (List.concat_map
+         (fun (package : Manifest.package) ->
+           package.name
+           :: List.map
+                (fun (dependency : Manifest.dependency) -> dependency.package)
+                package.dependencies)
+         build_manifests)
+  in
+  List.iter
+    (fun prefix ->
+      List.iter
+        (fun name ->
+          if is_proper_prefix prefix name then
+            let problem : Project_catalog.Problem.t = Package_name_prefix { prefix; name } in
+            match (find_named prefix, find_named name) with
+            | Some (directory, _), _ | None, Some (directory, _) -> report_problem directory problem
+            | None, None -> problems := { file = lock_file; line = None; problem } :: !problems)
+        names)
+    names;
   project_layout.problems @ chosen.lock_problems @ List.rev !problems
 
 let resolve_path_packages ~lay_out_root (project_layout : layout) =

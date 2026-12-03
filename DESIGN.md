@@ -1754,9 +1754,10 @@ and `opaque`, the homes of methods and `impl`s, grants, and versions.
 | A project lists no members. | A member list is one more file every agent adding a package must edit, creating merge conflicts (*parallel agents*). |
 | A dependency names a package, never a path to it. | Moving a directory breaks no dependency. |
 | The project's manifest gives the directory of each package outside the project in `[paths]`, relative to the manifest. | A build holds one package of each name, so a package's directory is a fact about the build. Written once, it cannot differ between two packages that depend on it, and moving the package changes one line. |
-| A path package's dependencies are packages of the project or of its `[paths]`. | The build reads only the directories that the project's manifest names, so no package enters the build unnamed. |
+| A dependency that neither the project nor its `[paths]` provides is a registry package, whatever its name. | Where a package comes from is a fact about the build, so moving a package between the registry and the project renames nothing. The build reads only the directories that the project's manifest names and the versions that the lock file names, so no package enters the build unnamed. |
 | A project's package replaces the registry's package of the same name. | Lets a project patch a dependency locally before an upstream fix ships, with the patch visible in review. |
-| A registry package is named `owner.name`. | Combats typosquatting and LLM-hallucinated package names by showing the publisher in every import path. |
+| A package's name is one or more parts joined by `.`, such as `acme.graphics.geometry`. | Related packages can share a prefix, and a path still starts with its package's whole name. |
+| No package name in a build is a proper prefix of another. | Every module path then names at most one package. With the packages `a.b` and `a.b.c`, the path `a.b.c.d` would be ambiguous: it could be the module `c.d` of `a.b` or the module `d` of `a.b.c`. |
 
 ### Versions
 

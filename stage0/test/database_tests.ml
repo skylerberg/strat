@@ -1,4 +1,4 @@
-let app : Path.package = { owner = None; name = "app" }
+let app : Path.package = [ "app" ]
 let make_main_path name = Support.make_top_path "app.main" name
 let make_key path : Names.key = { module_ = Support.parse_module "app.main"; path; ordinal = 0 }
 let make_main_key name = make_key (make_main_path name)
@@ -857,6 +857,25 @@ let () =
                ("app.main", "public fn caller() -> Int64 { callee(1) }\n");
                ("app.main/other", "fn callee(x: Int64) -> Int64 { x + 1 }\n");
              ])
+        ~exactly:
+          [
+            Import_check (Support.parse_file "app.main");
+            Import_check (Support.parse_file "app.main/other");
+            Declared (Support.parse_module "app.main");
+            Parsed (Support.parse_file "app.main");
+            Parsed (Support.parse_file "app.main/other");
+          ]);
+  Harness.test
+    "moving a definition back from another file of its module recomputes no definition's part"
+    (fun () ->
+      expect_recomputed
+        (list_propagated
+           ~before:
+             [
+               ("app.main", "public fn caller() -> Int64 { callee(1) }\n");
+               ("app.main/other", "fn callee(x: Int64) -> Int64 { x + 1 }\n");
+             ]
+           ~after:[ ("app.main", callee_and_caller); ("app.main/other", "") ])
         ~exactly:
           [
             Import_check (Support.parse_file "app.main");
@@ -2871,7 +2890,7 @@ let () =
                  Harness.fail "the propagated database differs from a cold build in %s"
                    (show_differences differences));
              (match (Database.list_manifest_problems hot app, is_reported) with
-             | [], false | [ Unused_dependency { owner = None; name = "lib" } ], true -> ()
+             | [], false | [ Unused_dependency [ "lib" ] ], true -> ()
              | problems, _ -> Harness.fail "reported %d problems" (List.length problems));
              after)
            tool_user
@@ -2995,7 +3014,7 @@ let () =
           steps_as_package steps_as_project);
   Harness.test "a package database records the diagnostics of its package, and none when it checks"
     (fun () ->
-      let lib : Path.package = { owner = None; name = "lib" } in
+      let lib : Path.package = [ "lib" ] in
       let list_recorded_diagnostics files =
         Database.list_dependency_diagnostics (Database.create ~loaded:[ load_package files ] []) lib
       in
@@ -3009,7 +3028,7 @@ let () =
   Harness.test
     "a package build runs its check on the package's diagnostics before it saves the file"
     (fun () ->
-      let lib : Path.package = { owner = None; name = "lib" } in
+      let lib : Path.package = [ "lib" ] in
       let path = Filename.concat (Harness.make_scratch_directory "package") "package.sqlite" in
       let reject database =
         match Database.list_dependency_diagnostics database lib with
@@ -3470,7 +3489,9 @@ let () =
       let database = Support.make_database packages in
       let unused =
         List.filter_map
-          (function Database.Unused_dependency dep -> Some dep.name | Not_a_capability _ -> None)
+          (function
+            | Database.Unused_dependency dependency -> Some (Path.show_package dependency)
+            | Not_a_capability _ -> None)
           (Database.list_manifest_problems database app)
       in
       let expected_unused = List.filteri (fun index _ -> index mod 2 = 1) dependency_names in

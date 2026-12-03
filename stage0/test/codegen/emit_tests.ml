@@ -589,13 +589,14 @@ let () =
   let expect_distinct ~reason left right =
     if left = right then Codegen_support.fail "%s give one symbol, %s" reason left
   in
-  Codegen_support.test "a symbol marks a package's owner apart from its modules" (fun () ->
-      Codegen_support.expect_string ~expected:"truss_acme_Owns_geometry__vector__length"
-        (render_function_symbol { owner = Some "acme"; name = "geometry" } [ "vector" ]);
-      expect_distinct ~reason:"a package with an owner and a module of the same names"
-        (render_function_symbol { owner = Some "acme"; name = "geometry" } [ "vector" ])
-        (render_function_symbol { owner = None; name = "acme" } [ "geometry"; "vector" ]));
-  let example_package : Path.package = { owner = None; name = "example" } in
+  Codegen_support.test "a symbol marks the parts of a package's name apart from its modules"
+    (fun () ->
+      Codegen_support.expect_string ~expected:"truss_acme_Dot_graphics_Dot_geometry__vector__length"
+        (render_function_symbol [ "acme"; "graphics"; "geometry" ] [ "vector" ]);
+      expect_distinct ~reason:"a package of two parts and a package of one with a module"
+        (render_function_symbol [ "acme"; "geometry" ] [ "vector" ])
+        (render_function_symbol [ "acme" ] [ "geometry"; "vector" ]));
+  let example_package : Path.package = [ "example" ] in
   Codegen_support.test "a symbol escapes a module name that is not a C identifier" (fun () ->
       let symbol = render_function_symbol ~name:"twice" example_package [ "my-dir" ] in
       Codegen_support.expect_string ~expected:"truss_example__my_X2ddir__twice" symbol;
@@ -671,8 +672,8 @@ let () =
              Ground.no_instantiation)
       in
       expect_distinct ~reason:"`a = b.c` and `ab = c` of an impl's trait"
-        (render_impl ("a", { owner = None; name = "b" }))
-        (render_impl ("ab", { owner = None; name = "" })));
+        (render_impl ("a", [ "b" ]))
+        (render_impl ("ab", [ "" ])));
   Codegen_support.test "a long symbol keeps its start and ends with a hash" (fun () ->
       let make_long_symbol name =
         Emit_c.make_symbol (Codegen_support.code_item (String.make 300 name))

@@ -349,14 +349,11 @@ type module_declarations = {
 
 let list_entries (file : Syntax.file) = list_file_entries file.definitions
 
-let extract_last_name (module_ : Path.module_) =
-  match List.rev (Path.list_module_parts module_) with last :: _ -> last | [] -> ""
-
 let list_imports ~visible_packages (file : Syntax.file) =
   List.map
     (fun (item : Syntax.path Syntax.item) ->
       let module_ = Scope.resolve_used_module ~visible_packages item.value in
-      { name = extract_last_name module_; module_; base = item.base; stop = item.stop })
+      { name = item.value.last.text; module_; base = item.base; stop = item.stop })
     file.uses
 
 let is_first (written : written) = written.declaration.key.ordinal = 0
