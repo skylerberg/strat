@@ -3,6 +3,7 @@ use codegen.ground
 use codegen.lowered
 use codegen.memory_layout
 use codegen.storage
+use mir.drops
 use mir.mir
 use mir.moves
 use standard.math
@@ -29,7 +30,7 @@ public type VariantFields(variant: Option[String], fields: List[NamedGroundField
 
 public type NamedGroundField(name: String, field_type: ground.Type)
 
-public type BuiltBodyFrame(frame_id: UInt64, move_analysis: moves.Analysis)
+public type BuiltBodyFrame(frame_id: UInt64, owned_locals: List[UInt64])
 
 type SequenceKind =
   | Buffer(buffer: lowered.Place, element: ground.Type)
@@ -814,6 +815,53 @@ fn find_move_path_type(
   Some(own current)
 }
 
+fn list_typed_field_names(fields: List[memory_layout.FieldShape]) -> List[String] {
+  var names: List[String] = []
+  for field in fields {
+    match field.member {
+      Typed(_) => mut names.push(field.name.copy())
+      Raw(_) => {}
+    }
+  }
+  names
+}
+
+fn classify_drop(
+  context: LoweringContext,
+  substitution: types.Substitution,
+  cache: DropAndCopyCache,
+  layout_env: memory_layout.LayoutEnvironment,
+  body: mir.GraphBody,
+  place_path: moves.PlacePath,
+) -> drops.Droppable
+  uses Panic, RunForever
+{
+  if place_path.local >= body.locals.length() {
+    return drops.Droppable.NoDrop
+  }
+  let root_type = ground_type_in(context, substitution, body.locals[place_path.local].local_type)
+  let path_type = match find_move_path_type(layout_env, root_type, place_path.projections) {
+    Some(found) => found
+    None => return drops.Droppable.NoDrop
+  }
+  if is_trivial_type_readonly(cache, layout_env, path_type) {
+    return drops.Droppable.NoDrop
+  }
+  match layout_env.compute_shape(path_type) {
+    Record(fields) => drops.Droppable.Record(fields: list_typed_field_names(fields))
+    Sum(variants) => {
+      var sum_variants: List[drops.SumVariant] = List.with_capacity(variants.length())
+      for variant in variants {
+        mut sum_variants.push(
+          drops.SumVariant(name: variant.name.copy(), fields: list_typed_field_names(variant.fields)),
+        )
+      }
+      drops.Droppable.Sum(variants: own sum_variants)
+    }
+    Scalar(_) | Array(..) | ViewOf(_) => drops.Droppable.Whole
+  }
+}
+
 public fn make_body_frame(
   context: LoweringContext,
   state: mut LoweringState,
@@ -824,26 +872,20 @@ public fn make_body_frame(
   returns_into: Option[lowered.Place] = None,
   passed_modes: Option[List[language.Mode]] = None,
   caller_site: Option[lowered.Operand] = None,
+  drops_parameters: Bool,
   lambdas: List[mir.GraphBody],
   body: mir.GraphBody,
 ) -> BuiltBodyFrame
   uses Panic, RunForever
 {
-  let move_analysis = moves.analyse_with(
+  let elaborated = drops.elaborate(
     body,
-    tracks: fn(place_path) {
-      if place_path.local >= body.locals.length() {
-        return false
-      }
-      let root_type = ground_type_in(
-        context,
-        state.frame.code.substitution,
-        body.locals[place_path.local].local_type,
-      )
-      match find_move_path_type(layout_env, root_type, place_path.projections) {
-        Some(path_type) => !is_trivial_type_readonly(cache, layout_env, path_type)
-        None => false
-      }
+    classify: fn(place_path) {
+      classify_drop(context, state.frame.code.substitution, cache, layout_env, body, place_path)
+    },
+    needs_drop: fn(value_type) {
+      let grounded = ground_type_in(context, state.frame.code.substitution, value_type)
+      !is_trivial_type_readonly(cache, layout_env, grounded)
     },
     find_passed: fn(local) {
       match passed_modes {
@@ -854,49 +896,42 @@ public fn make_body_frame(
         None => None
       }
     },
-    is_moving: fn(_) { true },
+    drops_parameters: drops_parameters,
   )
   var returned: List[UInt64] = []
-  for block in body.blocks {
+  for block in elaborated.body.blocks {
     match block.terminator {
       Return(Some(Use(place, ..))) if place.projections.is_empty() => match place.root {
-        Local(local) if local < body.locals.length() && body.locals[local].kind == mir.LocalKind.Temporary =>
+        Local(local) if local < elaborated.body.locals.length() && elaborated.body.locals[local].kind == mir.LocalKind.Temporary =>
           mut returned.push(local)
         _ => {}
       }
       _ => {}
     }
   }
-  var flags: List[FlagBinding] = []
-  for flagged_path in moves.list_flagged(move_analysis) {
+  var places: Map[UInt64, lowered.Place] = Map.with_capacity(32)
+  for flag in elaborated.drop_flags {
     let flag_local = mut builder.allocate_local(
-      lowered.Type.Raw(scalar: memory_layout.Scalar.Bool),
+      lowered.Type.Value(type_value: ground.make_builtin(language.BuiltinType.Bool)),
       is_zeroed: true,
     )
-    mut flags.push(
-      FlagBinding(path: own flagged_path, place: lowered.make_local_place(flag_local)),
-    )
+    mut places.insert(flag, lowered.make_local_place(flag_local))
   }
-  let entry_move_state = moves.copy_entry_state(move_analysis, block: 0)
   let frame_id = state.mir_frames.length()
   mut state.mir_frames.push(
     MirFrame(
-      body: body.copy(),
+      body: elaborated.body.copy(),
       lambdas: lambdas.copy(),
-      places: Map.with_capacity(32),
+      places: own places,
       owner_scope: owner_scope,
       returns_into: returns_into.copy(),
       provides: [],
       returned: own returned,
-      taken: [],
-      flags: own flags,
-      move_state: own entry_move_state,
-      move_state_at_return: None,
       current_block: 0,
       caller_site: caller_site.copy(),
     ),
   )
-  BuiltBodyFrame(frame_id: frame_id, move_analysis: own move_analysis)
+  BuiltBodyFrame(frame_id: frame_id, owned_locals: elaborated.owned_locals.copy())
 }
 
 public fn make_field_projection(variant: Option[String], field: String) -> lowered.Projection {
@@ -928,21 +963,6 @@ public fn lower_owned_place(
       written,
     )
   }
-}
-
-public fn take_mir_place(
-  context: LoweringContext,
-  state: mut LoweringState,
-  cache: mut DropAndCopyCache,
-  layout_env: mut memory_layout.LayoutEnvironment,
-  builder: mut emit_c.IrBuilder,
-  written: mir.Place,
-) -> lowered.Place
-  uses Panic, RunForever
-{
-  let frame_id = require_mir_frame_id(state)
-  mut state.mir_frames[frame_id].taken.push(written.copy())
-  lower_owned_place(context, mut state, mut cache, mut layout_env, mut builder, written)
 }
 
 public fn compute_operand_type(
@@ -993,19 +1013,8 @@ public fn lower_mir_operand(
   match operand {
     Immediate(value, ..) =>
       lower_mir_constant(mut layout_env, operand_type, value)
-    Use(place, ..) => {
+    Use(place, ..) | Take(place, ..) => {
       let lowered_place = lower_owned_place(
-        context,
-        mut state,
-        mut cache,
-        mut layout_env,
-        mut builder,
-        place,
-      )
-      make_owned_operand(mut state, mut cache, layout_env, lowered_place, operand_type)
-    }
-    Take(place, ..) => {
-      let lowered_place = take_mir_place(
         context,
         mut state,
         mut cache,
@@ -1041,7 +1050,7 @@ public fn lower_mir_operand_place(
       mut builder,
       place,
     )
-    Use(place: written, ..) => {
+    Use(place: written, ..) | Take(place: written, ..) => {
       let is_temp_local = match written.root {
         Local(local) if written.projections.is_empty() =>
           lookup_local_info(state, local).kind == mir.LocalKind.Temporary
@@ -1070,20 +1079,6 @@ public fn lower_mir_operand_place(
         )
         held
       }
-    }
-    Take(place, ..) => {
-      let held = allocate_temporary(mut state, mut cache, layout_env, mut builder, operand_type)
-      let source = take_mir_place(context, mut state, mut cache, mut layout_env, mut builder, place)
-      take_value(
-        mut state,
-        mut cache,
-        mut layout_env,
-        mut builder,
-        place: source,
-        type_value: operand_type,
-        destination: held,
-      )
-      held
     }
     Immediate(value: Unit, ..) => allocate_temporary(
       mut state,
@@ -1129,7 +1124,7 @@ public fn write_mir_operand(
         ),
       )
     }
-    Use(place, ..) => {
+    Use(place, ..) | Take(place, ..) => {
       let source = lower_owned_place(
         context,
         mut state,
@@ -1138,18 +1133,6 @@ public fn write_mir_operand(
         mut builder,
         place,
       )
-      take_value(
-        mut state,
-        mut cache,
-        mut layout_env,
-        mut builder,
-        place: source,
-        type_value: operand_type,
-        destination: destination,
-      )
-    }
-    Take(place, ..) => {
-      let source = take_mir_place(context, mut state, mut cache, mut layout_env, mut builder, place)
       take_value(
         mut state,
         mut cache,
@@ -1243,33 +1226,6 @@ public fn compute_target_type(
   match value {
     Operand(operand) => compute_operand_type(context, state, operand)
     _ => compute_mir_place_type(context, mut state, mut cache, mut layout_env, mut builder, target)
-  }
-}
-
-fn operand_reads_local(operand: mir.Operand, local: UInt64) -> Bool {
-  match operand {
-    Use(place, ..) | Borrow(place, ..) | Take(place, ..) => match place.root {
-      Local(root_local) => root_local == local
-      Constant(..) | Literal(..) => false
-    }
-    Immediate(..) => false
-  }
-}
-
-public fn rvalue_reads_local(value: mir.Rvalue, local: UInt64) -> Bool {
-  match value {
-    Operand(operand) | Not(operand) | Copy(operand) | Convert(value: operand, ..) =>
-      operand_reads_local(operand, local)
-    Operation(operands, ..) | Array(operands) =>
-      operands.any(fn(operand) { operand_reads_local(operand, local) })
-    Compare(left, right, ..) =>
-      operand_reads_local(left, local) || operand_reads_local(right, local)
-    Construct(fields, ..) => fields.any(fn(field) { operand_reads_local(field.value, local) })
-    IsVariant(place, ..) => match place.root {
-      Local(root_local) => root_local == local
-      Constant(..) | Literal(..) => false
-    }
-    FunctionValue(..) | Lambda(..) | ValueParameter(_) | Specification(_) => false
   }
 }
 
