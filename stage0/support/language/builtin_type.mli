@@ -22,4 +22,5 @@ type t =
 
 val all : t list
 val show : t -> string
+val is_scalar : t -> bool
 val find_scalar_literal : t -> string -> int option

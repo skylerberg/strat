@@ -90,7 +90,7 @@ bound: an input that no constant of the definition can absorb.
 | `time(visit)` for a function-value parameter whose type states an `O` bound or none | The domination constant of whatever function the caller passes |
 | `time(K.method)` for a capability method reached through the definition's own provider | The domination constant of the caller's provider's method |
 | `time(T.method)` for a trait method of a type parameter `T`, whose trait states an `O` bound or none first | The domination constant of the instantiation's method. When the trait first states a `<=` or `==` bound, `time(T.method)` is that limit, as `time(g)` is for a named callee. |
-| `time(g)` that a clause of the definition names, for a callee `g` whose bound mentions no parameter | `g`'s charge as that clause selects it; one atom for each clause, since a plain and an amortized clause select different bounds |
+| `time(g)` that a clause of the definition names, for a callee `g` whose bound mentions no parameter | `g`'s charge as that clause selects it; one atom for each clause, since a plain and an amortized clause select different bounds. The term names the callee it resolves to: a function, an `impl`'s method that a trait method of a concrete type reaches, or a derived `impl`'s method. A call that resolves to the same callee is charged the atom. |
 
 An atom is a ghost that the pass chooses at entry, at least one for a
 `time` atom and at least zero for any other, with the floor as its
@@ -428,7 +428,7 @@ exactly, so under an `==` clause it is the check `ExactChargesEqual`.
 | Target | Charged by |
 |---|---|
 | A named function or method | Its clauses on the resource, with its parameters bound to the call's arguments |
-| A derived method, or the `copy` of a type that is `Copyable` by its fields | One step, plus the same method on each field, where a field's `copy` is charged as a `Copy` of the field; a copy of an indirect variant also allocates its block, as its `Construct` does. A type that the expansion reaches again is defined through itself and has no bound, a check that fails |
+| A derived method, or the `copy` of a type that is `Copyable` by its fields | One step, plus the same method on each field, where a field's `copy` is charged as a `Copy` of the field; a copy of an indirect variant also allocates its block, as its `Construct` does. A scalar's method is the one step. A type that the expansion reaches again is defined through itself and has no bound, a check that fails. `time(T.method)` of such a method, as a caller values it, is the same sum over the type's fields, the largest over a sum type's variants; it has no value when a field's has none, as for a storage, whose copy costs its length, or when the expansion reaches the type again. |
 | `Copy` of a storage | One step, plus `length` steps, plus a call of the element's `copy` for each element. At most one allocation, so an `==` bound on `allocations` cannot count it; `capacity` units of `allocated_bytes` under `O`, and the check `UnknownBlockSize` under `<=` or `==` |
 | An intrinsic | Its clauses in `intrinsic_contracts`, as any callee. An intrinsic whose cost a potential pays, such as `storage_set_capacity`, states an exact bound, so coins pay for it (R4). |
 | A capability method through a `provide` block | The provided `impl`'s clauses, in its constants |
@@ -903,6 +903,7 @@ The prover depends on neither. The pipeline depends on both.
 | Several bounds of a callee | The least | The least growth at the arguments within the preferred group |
 | `storage_set_capacity` | `cost time O(length)` | An exact bound |
 | `time(f)` of a callee with only an exact bound | No value | Its limit |
+| `time(T.method)` of a derived method or a scalar's method | Rejected as undefined | One step and its fields' times |
 | Callee cost terms in a clause | Anywhere a polynomial allows | Only as factors of summands, once in each |
 | `amortized` on a resource other than `time` | Allowed | Rejected (`types.amortized_other_resource`) |
 | A bound that reads `result` and a `mut` parameter | Allowed | Rejected (`types.result_with_mut_parameter`): the call is charged after it returns |

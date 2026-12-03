@@ -2281,6 +2281,8 @@ let () =
       expect_proven Fixtures.Prover.type_parameter_method_under_its_trait_limit);
   Harness.test "a type's potential reads its fields within their types' ranges" (fun () ->
       expect_proven Fixtures.Prover.potential_of_an_unsigned_field);
+  Harness.test "the time of a derived method is one step and its fields' times" (fun () ->
+      expect_proven Fixtures.Prover.time_of_a_derived_method);
   Harness.test "calls of a capability's method are counted" (fun () ->
       expect_proven Fixtures.Prover.meter_ticks_counted);
   Harness.test

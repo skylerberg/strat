@@ -10,7 +10,12 @@ type named = { path : Path.t; clauses : clause list }
 type t =
   | Named of named
   | Bound_method of { self_type : Types.ty; declared : named }
-  | By_fields of { trait : Types.trait_reference; name : string; self_type : Types.ty }
+  | By_fields of {
+      trait : Types.trait_reference;
+      name : string;
+      self_type : Types.ty;
+      derived : Path.t option;
+    }
   | Provider_method of { capability : Path.t; name : string }
   | Function_value of Mir.operand
   | Intrinsic of Intrinsic.operation
@@ -91,7 +96,13 @@ let rec resolve (lookups : Context.lookups) (target : Mir.operand Mir.target) =
       with
       | (Impl { impl; _ } | Derived_for_view { viewed = impl; _ }) when is_derived_impl lookups impl
         ->
-          By_fields { trait; name; self_type = Types.erase_views self_type }
+          By_fields
+            {
+              trait;
+              name;
+              self_type = Types.erase_views self_type;
+              derived = Some (Path.Method { owner = impl; name });
+            }
       | Impl { impl; substitution } | Derived_for_view { viewed = impl; substitution } ->
           Named
             (resolve_named lookups
@@ -113,7 +124,7 @@ let rec resolve (lookups : Context.lookups) (target : Mir.operand Mir.target) =
                       instantiation
                       ~fixed:(Types.make_trait_substitution trait_generics ~self:self_type trait);
                 }
-          | built_in -> By_fields { trait; name; self_type = built_in }))
+          | built_in -> By_fields { trait; name; self_type = built_in; derived = None }))
   | Capability_method { capability; name } -> Provider_method { capability; name }
   | Intrinsic { operation; type_arguments } when Intrinsic.has_contract operation ->
       resolve lookups
@@ -124,6 +135,12 @@ let rec resolve (lookups : Context.lookups) (target : Mir.operand Mir.target) =
            })
   | Intrinsic { operation; _ } -> Intrinsic operation
   | Indirect operand -> Function_value operand
+
+let find_named_path lookups target =
+  match resolve lookups target with
+  | Named named -> Some named.path
+  | By_fields { derived; _ } -> derived
+  | Bound_method _ | Provider_method _ | Function_value _ | Intrinsic _ -> None
 
 let list_expected (lookups : Context.lookups) path =
   match Mir.read_contract lookups.mir path with

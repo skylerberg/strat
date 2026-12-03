@@ -30,6 +30,7 @@ val plus : charge -> charge -> charge
 val scale : Term.t -> charge -> charge
 val multiply_by_monomial : monomial -> charge -> charge
 val choose : condition:Term.t -> charge -> charge -> charge
+val maximum : charge -> charge -> charge
 val negate : charge -> charge
 val multiply : charge -> charge -> charge
 val map_coefficients : (Term.t -> Term.t) -> charge -> charge

@@ -440,18 +440,33 @@ let select_least candidates ~charge ~growth =
                      | _ -> (selection, value))
                    (first_selection, first_value) rest))
 
-let callee_mentions_time_of clause (named : Callees.named) =
+let find_term_callee (context : Context.t) ~substitution callee =
+  Callees.find_named_path context.lookups (Times.substitute_target substitution callee)
+
+let callee_mentions_time_of walker clause path =
   match clause.shape with
   | Order (Written_budget formula | Loop_potential { formula; _ })
   | At_most (Written_budget formula | Loop_potential { formula; _ })
   | Exactly (Written_budget formula | Loop_potential { formula; _ }) ->
       List.exists
         (function
-          | Written.Callee_cost_term { callee = Function { path; _ }; _ } ->
-              Path.equal path named.path
+          | Written.Callee_cost_term { callee; _ } ->
+              Option.equal Path.equal
+                (find_term_callee walker.context ~substitution:clause.substitution callee)
+                (Some path)
           | _ -> false)
         (Written.parameterize formula).extras
   | _ -> false
+
+let charge_own_bound walker clause path =
+  match metric_of clause with
+  | Some metric ->
+      Charged
+        (Model.of_term Model.exact
+           (Term.counter
+              (Context.find_atom walker.context
+                 (Own_bound { clause = clause.owner; callee = path; metric }))))
+  | None -> Fails Call_has_no_bound
 
 let shape_of_cycle_member growth =
   Term.add (Term.multiply (Term.integer 131072) (Term.at_least_zero growth)) (Term.integer 65536)
@@ -495,7 +510,7 @@ let select_for_named walker clause (named : Callees.named) invocation ~before_af
               (refund_potential clause ~is_amortized:candidate.cost.amortized ~before_after charge)
         | None -> Fails Callee_cost_undefined)
     | None, _ -> Fails Call_has_no_bound
-  else if callee_mentions_time_of clause named then
+  else if callee_mentions_time_of walker clause named.path then
     match metric_of clause with
     | Some metric -> (
         match
@@ -878,7 +893,9 @@ let select_storage_copy walker clause element value =
 let rec select_call_at ~expanding walker clause invocation ~before_after =
   match Callees.resolve walker.context.lookups invocation.call.callee.target with
   | Named named -> select_for_named walker clause named invocation ~before_after
-  | By_fields { trait; name; self_type } ->
+  | By_fields { derived = Some path; _ } when callee_mentions_time_of walker clause path ->
+      charge_own_bound walker clause path
+  | By_fields { trait; name; self_type; _ } ->
       select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
   | Bound_method { self_type; declared } -> (
       let states_limit (candidate : Callees.clause) =
@@ -1004,55 +1021,59 @@ and select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
   in
   if List.exists (Types.equal self_type) expanding then Fails Call_has_no_bound
   else
-    match self_type with
-    | Named { path; arguments } -> (
-        match Interface.Definition.find_interface walker.context.lookups.interface path with
-        | Some (Type_interface type_interface) -> (
-            match (type_interface.shape, self_value) with
-            | Record _, _ -> (
-                match Types.instantiate_fields type_interface arguments with
-                | Some fields ->
-                    charge_fields ~start:(Charged step) ~variant:None
-                      (fun (field : Types.field) -> Mir.Field field.field_name)
-                      (fun value (field : Types.field) ->
-                        Term.Field { value; field = field.field_name; type_ = field.field_type })
-                      fields
-                | None -> Fails Call_has_no_bound)
-            | Sum _, Some self_value -> (
-                match Types.instantiate_variants type_interface arguments with
-                | Some variants ->
-                    List.fold_right
-                      (fun (variant : Types.variant) otherwise ->
-                        let charge =
-                          charge_fields ~start:(variant_start variant)
-                            ~variant:(Some variant.variant_name)
-                            (fun (field : Types.field) ->
-                              Mir.Variant_field
-                                { variant = variant.variant_name; field = field.field_name })
-                            (fun value (field : Types.field) ->
-                              Term.Variant_field
-                                {
-                                  value;
-                                  variant = variant.variant_name;
-                                  field = field.field_name;
-                                  type_ = field.field_type;
-                                })
-                            (Option.value variant.fields ~default:[])
-                        in
-                        match (charge, otherwise) with
-                        | Fails check, _ | _, Fails check -> Fails check
-                        | Charged charge, Charged otherwise ->
-                            Charged
-                              (Model.choose
-                                 ~condition:
-                                   (Term.Is_variant
-                                      { value = self_value; variant = variant.variant_name })
-                                 charge otherwise))
-                      variants (Charged step)
-                | None -> Fails Call_has_no_bound)
-            | (Sum _ | Todo_type | Builtin_type _), _ -> Fails Call_has_no_bound)
-        | Some _ | None -> Fails Call_has_no_bound)
-    | _ -> Fails Call_has_no_bound
+    match Types.find_builtin self_type with
+    | Some builtin when Language.Builtin_type.is_scalar builtin -> Charged step
+    | Some _ -> Fails Call_has_no_bound
+    | None -> (
+        match self_type with
+        | Named { path; arguments } -> (
+            match Interface.Definition.find_interface walker.context.lookups.interface path with
+            | Some (Type_interface type_interface) -> (
+                match (type_interface.shape, self_value) with
+                | Record _, _ -> (
+                    match Types.instantiate_fields type_interface arguments with
+                    | Some fields ->
+                        charge_fields ~start:(Charged step) ~variant:None
+                          (fun (field : Types.field) -> Mir.Field field.field_name)
+                          (fun value (field : Types.field) ->
+                            Term.Field { value; field = field.field_name; type_ = field.field_type })
+                          fields
+                    | None -> Fails Call_has_no_bound)
+                | Sum _, Some self_value -> (
+                    match Types.instantiate_variants type_interface arguments with
+                    | Some variants ->
+                        List.fold_right
+                          (fun (variant : Types.variant) otherwise ->
+                            let charge =
+                              charge_fields ~start:(variant_start variant)
+                                ~variant:(Some variant.variant_name)
+                                (fun (field : Types.field) ->
+                                  Mir.Variant_field
+                                    { variant = variant.variant_name; field = field.field_name })
+                                (fun value (field : Types.field) ->
+                                  Term.Variant_field
+                                    {
+                                      value;
+                                      variant = variant.variant_name;
+                                      field = field.field_name;
+                                      type_ = field.field_type;
+                                    })
+                                (Option.value variant.fields ~default:[])
+                            in
+                            match (charge, otherwise) with
+                            | Fails check, _ | _, Fails check -> Fails check
+                            | Charged charge, Charged otherwise ->
+                                Charged
+                                  (Model.choose
+                                     ~condition:
+                                       (Term.Is_variant
+                                          { value = self_value; variant = variant.variant_name })
+                                     charge otherwise))
+                          variants (Charged step)
+                    | None -> Fails Call_has_no_bound)
+                | (Sum _ | Todo_type | Builtin_type _), _ -> Fails Call_has_no_bound)
+            | Some _ | None -> Fails Call_has_no_bound)
+        | _ -> Fails Call_has_no_bound)
 
 and select_copy ~expanding walker clause ~origin (operand : Mir.operand) value =
   let copied_type = Types.erase_views (Mir.extract_operand_type operand) in
@@ -1320,15 +1341,17 @@ let evaluate_clause walker clause (formula : Mir.formula) ~base ~result ~visited
       (function
         | Written.Result_value -> Option.map (Model.of_term Model.exact) result
         | Visited_value -> Option.map (Model.of_term Model.exact) (visited_term formula visited)
-        | Callee_cost_term { callee = Function { path; _ }; metric } ->
-            Some
-              (Model.of_term Model.exact
-                 (Term.counter
-                    (Context.find_atom walker.context
-                       (Own_bound { clause = clause.owner; callee = path; metric }))))
-        | Callee_cost_term { metric; callee } ->
-            Times.of_term walker.context metric callee ~substitution:clause.substitution
-              ~provided:(provided_named walker)
+        | Callee_cost_term { metric; callee } -> (
+            match find_term_callee walker.context ~substitution:clause.substitution callee with
+            | Some path ->
+                Some
+                  (Model.of_term Model.exact
+                     (Term.counter
+                        (Context.find_atom walker.context
+                           (Own_bound { clause = clause.owner; callee = path; metric }))))
+            | None ->
+                Times.of_term walker.context metric callee ~substitution:clause.substitution
+                  ~provided:(provided_named walker))
         | Callback_cost_term { metric; function_value } ->
             callback_atom walker clause formula metric function_value)
       defined.extras
@@ -2551,23 +2574,25 @@ let expected_check walker ~(owner : Model.owner) (expected : Mir.cost) =
   in
   let atom_read atom : Mir.rvalue = Specification (Ghost (Context.find_atom walker.context atom)) in
   let replace (formula : Mir.formula) : Written.extra -> Mir.rvalue option = function
-    | Callee_cost_term { callee = Function { path; _ }; metric } ->
-        Some (atom_read (Own_bound { clause = owner; callee = path; metric }))
-    | Callee_cost_term { metric; callee = Trait_method { trait; name; self_type; _ } } ->
-        Some
-          (atom_read
-             (Bound_method
-                { self_type; method_ = Path.Method { owner = trait.trait; name }; metric }))
-    | Callee_cost_term { metric; callee = Capability_method { capability; name } } ->
-        Some (atom_read (Provider_method { capability; method_ = name; metric }))
+    | Callee_cost_term { metric; callee } -> (
+        match
+          (find_term_callee walker.context ~substitution:Types.no_substitution callee, callee)
+        with
+        | Some path, _ -> Some (atom_read (Own_bound { clause = owner; callee = path; metric }))
+        | None, Trait_method { trait; name; self_type; _ } ->
+            Some
+              (atom_read
+                 (Bound_method
+                    { self_type; method_ = Path.Method { owner = trait.trait; name }; metric }))
+        | None, Capability_method { capability; name } ->
+            Some (atom_read (Provider_method { capability; method_ = name; metric }))
+        | None, (Function _ | Intrinsic _ | Indirect _) -> None)
     | Callback_cost_term
         { metric; function_value = Use { place = { root = Local local; projections = [] }; _ } } ->
         Option.map
           (fun parameter -> atom_read (Function_value { parameter; metric }))
           (List.find_index (Int.equal local) formula.parameters)
-    | Callee_cost_term { callee = Intrinsic _ | Indirect _; _ }
-    | Callback_cost_term _ | Result_value | Visited_value ->
-        None
+    | Callback_cost_term _ | Result_value | Visited_value -> None
   in
   let plain_clauses =
     List.filter
@@ -2649,12 +2674,15 @@ let definition_capabilities (lookups : Context.lookups) definition =
   | Some signature -> list_capabilities signature.uses
   | None -> []
 
-let names_own_constants walker (formula : Mir.formula) =
+let names_own_constants walker clause (formula : Mir.formula) =
   List.exists
     (function
-      | Written.Callee_cost_term { callee = Function { path; _ }; _ } ->
-          Path.equal path walker.context.definition || Context.is_in_cycle walker.context path
-      | Result_value | Visited_value | Callee_cost_term _ | Callback_cost_term _ -> false)
+      | Written.Callee_cost_term { callee; _ } -> (
+          match find_term_callee walker.context ~substitution:clause.substitution callee with
+          | Some path ->
+              Path.equal path walker.context.definition || Context.is_in_cycle walker.context path
+          | None -> false)
+      | Result_value | Visited_value | Callback_cost_term _ -> false)
     (Written.parameterize formula).extras
 
 let list_clause_checks walker =
@@ -2662,7 +2690,7 @@ let list_clause_checks walker =
     (fun clause ->
       match budget_of clause with
       | Written_budget formula when Path.equal clause.written_in walker.context.definition ->
-          (if names_own_constants walker formula then
+          (if names_own_constants walker clause formula then
              [ fail ~origin:clause.origin clause Cycle_of_constants ]
            else [])
           @ Option.to_list

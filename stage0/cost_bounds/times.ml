@@ -85,8 +85,68 @@ and of_term_at ~evaluating (context : Context.t) metric target ~substitution ~pr
                   (Context.find_atom context
                      (Provider_method { capability; method_ = name; metric })))))
   | Function_value _ -> None
-  | By_fields _ -> None
+  | By_fields { trait; name; self_type; _ } ->
+      of_fields_at ~evaluating context metric ~trait ~name self_type
   | Intrinsic _ -> Some Model.nothing
+
+and of_fields_at ~evaluating (context : Context.t) metric ~(trait : Types.trait_reference) ~name
+    self_type =
+  let step =
+    match (metric : Language.Metric.t) with
+    | Time -> Model.of_term Model.exact Term.one
+    | Allocations | Allocated_bytes -> Model.nothing
+  in
+  match (Types.find_builtin self_type, self_type) with
+  | Some builtin, _ -> if Language.Builtin_type.is_scalar builtin then Some step else None
+  | None, Types.Named { path; arguments } when not (List.exists (Path.equal path) evaluating) -> (
+      let evaluating = path :: evaluating in
+      let of_field (field : Types.field) =
+        of_term_at ~evaluating context metric
+          (Trait_method
+             {
+               trait;
+               name;
+               self_type = field.field_type;
+               instantiation = { type_arguments = []; capability_arguments = [] };
+               evidence = Bound;
+             })
+          ~substitution:Types.no_substitution
+          ~provided:(fun _ _ -> None)
+      in
+      let add_fields start fields =
+        List.fold_left
+          (fun total field ->
+            Option.bind total (fun sum -> Option.map (Model.plus sum) (of_field field)))
+          start fields
+      in
+      let has_written_defaults =
+        Well_known.is Default trait.trait
+        &&
+        match Mir.read_defaults context.lookups.mir path with
+        | Some { form = _ :: _; _ } -> true
+        | Some { form = []; _ } | None -> false
+      in
+      match Interface.Definition.find_interface context.lookups.interface path with
+      | _ when has_written_defaults -> None
+      | Some (Type_interface ({ shape = Record _; _ } as type_interface)) ->
+          Option.bind (Types.instantiate_fields type_interface arguments) (add_fields (Some step))
+      | Some (Type_interface ({ shape = Sum _; _ } as type_interface)) ->
+          let variant_start (variant : Types.variant) =
+            match (variant.indirect && Well_known.is Copyable trait.trait, metric) with
+            | false, _ | true, Time -> Some step
+            | true, Allocations -> Some (Model.plus step (Model.of_term Model.exact Term.one))
+            | true, Allocated_bytes -> None
+          in
+          Option.bind (Types.instantiate_variants type_interface arguments) (fun variants ->
+              List.fold_left
+                (fun widest (variant : Types.variant) ->
+                  Option.bind widest (fun widest ->
+                      Option.map (Model.maximum widest)
+                        (add_fields (variant_start variant)
+                           (Option.value variant.fields ~default:[]))))
+                (Some step) variants)
+      | Some _ | None -> None)
+  | None, _ -> None
 
 let of_named context named metric = of_named_at ~evaluating:[] context named metric
 

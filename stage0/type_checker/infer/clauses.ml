@@ -94,6 +94,21 @@ let is_bound_method state (callee : Tables.callee) =
       match State.zonk state self_type with Parameter _ | Projection _ -> true | _ -> false)
   | Function _ | Capability_method _ | Constructor _ | Indirect | Intrinsic _ -> false
 
+let is_charged_by_fields (state : State.state) (callee : Tables.callee) =
+  match callee with
+  | Trait_method { trait; self_type; _ } -> (
+      match State.find_evidence state self_type trait with
+      | Some Built_in -> true
+      | Some (Evidence _ | Accepted _) | None -> (
+          match State.zonk state self_type with
+          | Types.Named { path; _ } -> (
+              match Interface.Definition.find_interface state.lookups.interface path with
+              | Some (Interface.Environment.Type_interface type_interface) ->
+                  List.exists (Path.equal trait.trait) type_interface.derives
+              | Some _ | None -> false)
+          | _ -> false))
+  | Function _ | Capability_method _ | Constructor _ | Indirect | Intrinsic _ -> false
+
 let is_callee_cost_defined state metric callee (clause : Catalog.Inference.callee_cost_clause) =
   let states_bound ~satisfying =
     List.exists
@@ -103,7 +118,7 @@ let is_callee_cost_defined state metric callee (clause : Catalog.Inference.calle
   in
   match clause with
   | In_cost_bound ->
-      is_bound_method state callee
+      is_bound_method state callee || is_charged_by_fields state callee
       || states_bound ~satisfying:(fun bound -> not bound.mentions_parameter)
   | In_potential -> states_bound ~satisfying:(fun bound -> bound.is_asymptotic)
 

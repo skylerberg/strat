@@ -118,6 +118,14 @@ let choose ~condition when_true when_false =
        (List.map (fun (monomial, _) -> (monomial, Term.zero)) when_true)
        (List.map (fun (monomial, _) -> (monomial, Term.zero)) when_false))
 
+let maximum first second =
+  List.map
+    (fun (monomial, _) ->
+      (monomial, Term.Max (find_coefficient first monomial, find_coefficient second monomial)))
+    (plus
+       (List.map (fun (monomial, _) -> (monomial, Term.zero)) first)
+       (List.map (fun (monomial, _) -> (monomial, Term.zero)) second))
+
 let negate charge =
   List.map (fun (monomial, term) -> (monomial, Term.subtract Term.zero term)) charge
 
