@@ -1,6 +1,5 @@
 type generated_check =
   | Assertion
-  | Constant_charges_fit
   | All_charges_fit
   | No_constant_charges
   | Exact_charges_fit

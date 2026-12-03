@@ -165,7 +165,7 @@ Let `A = Σ_{m ≠ ε} max(C_m, 0)` and `B = C_ε`.
 
 | Clause | Budget | Goals |
 |---|---|---|
-| `O(g)` | `b = 2^17 * max(g, 0) + 2^16` | `ConstantChargesFit`: `A ≤ b`; `AllChargesFit`: `A + B ≤ b` |
+| `O(g)` | `b = 2^17 * max(g, 0) + 2^16` | `AllChargesFit`: `A + max(B, 0) ≤ b` |
 | `<= e` | `e` | `NoConstantCharges`: `A ≤ 0`; `ExactChargesFit`: `B ≤ e` |
 | `== e` | `e` | `NoConstantCharges`: `A ≤ 0`; `ExactChargesEqual`: `B == e` |
 
@@ -176,8 +176,8 @@ An amortized clause first adds `ΔΦ` over its boundary to its accounts.
 Let `K ≥ 1` bound every constant of an owner fixed earlier that the
 accounts mention, and `d` the highest degree of their monomials. Each
 monomial lies between `0` and `K^d`, and a negative coefficient only
-lowers the total, so the actual cost is at most `B + K^d * A`. If
-`A ≤ b` and `A + B ≤ b`, then
+lowers the total, so the actual cost is at most `B + K^d * A`. The goal
+`A + max(B, 0) ≤ b` gives both `A ≤ b` and `A + B ≤ b`, so
 
 ```text
 B + K^d * A = (A + B) + (K^d − 1) * A ≤ b + (K^d − 1) * b = K^d * b
@@ -347,10 +347,12 @@ compilers:
 
 ## Instrumentation
 
-The pass instruments every definition that states a cost clause, every
-lambda and loop inside it, and every type that states a potential. A
-definition with no cost clause gets no counters; its calls are not
-charged.
+The pass instruments every definition whose code states a cost: a
+clause of the definition, of a lambda's function type, or of a loop. It
+walks every body of such a definition, so a loop's clause is checked
+wherever the loop is, in a definition or lambda that states no clause
+of its own. It also instruments every type that states a potential. A
+region with no clause has no accounts, and its calls are not charged.
 
 ### Body entry
 
@@ -361,8 +363,8 @@ charged.
 | For an amortized clause, declare `Φ_m(boundary at entry)` as ghosts, with the boundary values as their initial formulas | `ΔΦ` at return |
 | For each clause, declare the entry values of the parameters its budget reads | The budget is a function of the inputs, read at return |
 | Add 1 to the exact `time` account of every `time` clause | `pay()`: every call costs one step, a recursive call included (U13) |
-| Evaluate each clause's formula once, to a value it discards, with each callee or callback cost term read as 1 | The prover checks that each operation in the clause is defined, such as an index in bounds, under the definition's `requires`. A cost term occurs only as a factor, so reading it as 1 hides no operation; the prover reads no cost term. A clause that reads `result` has no value at entry and is not checked here. |
-| For a clause that names `time(g)` of the definition or of a member of its recursion cycle, `CycleOfConstants` | The bound would name its own constants (D4) |
+| Evaluate each clause written in the definition once, to a value it discards, with each callee or callback cost term read as 1 | The prover checks that each operation in the clause is defined, such as an index in bounds, under the definition's `requires`. A cost term occurs only as a factor, so reading it as 1 hides no operation; the prover reads no cost term. A clause that reads `result` has no value at entry and is not checked here. A clause inherited from a trait's method is not checked in the `impl`, as the prover does not check an inherited `ensures` there. |
+| For a clause written in the definition that names `time(g)` of the definition or of a member of its recursion cycle, `CycleOfConstants` | The bound would name its own constants (D4) |
 
 The pass makes every charge before it builds a goal that a charge can
 reach: it charges `pay()` before it walks the body, and it walks the
@@ -670,8 +672,9 @@ never counted twice (R14, R15).
 A lambda is a region, checked as a function against each clause that
 its function type states, since a callee relies on that clause. An
 expected clause is checked as the plain clause of the same shape, which
-implies it. The pass instruments a definition that states no clause
-when one of its lambdas' types states one. A call in the definition's
+implies it. A lambda whose function type and enclosing definition state
+no clause is walked with no clause, so that its loops' clauses are
+checked. A call in the definition's
 recursion cycle inside a lambda is `CycleOfConstants`, since a callee
 may multiply the lambda's time by a constant of its own. A lambda whose
 function type states no clause on a resource that the enclosing
@@ -746,11 +749,15 @@ that uses `seed_total` gets.
 ## Generated checks
 
 Each check is a `GhostAssert` whose reason names it, at the origin of
-the construct that causes it.
+the construct that causes it. The prover assumes an assertion after it
+checks it, so a check that fails with `false`, such as `CallHasNoBound`,
+makes the rest of its path unreachable, and the goals on that path
+report nothing more. The prover keeps that `false` in every later
+query, as it keeps every fact that names no symbol.
 
 | Check | Where | Failure it prevents |
 |---|---|---|
-| `ConstantChargesFit`, `AllChargesFit` | A return, for an `O` clause | A bound that the function's cost exceeds |
+| `AllChargesFit` | A return, for an `O` clause | A bound that the function's cost exceeds |
 | `NoConstantCharges`, `ExactChargesFit`, `ExactChargesEqual` | A return, for an exact clause | An exact bound that depends on a hidden constant, or that the cost exceeds |
 | `LoopClauseHolds` | A loop head and each exit | A loop clause that the loop's cost exceeds |
 | `DefaultLoopClauseHolds`, `DefaultLambdaClauseHolds` | The same, for a default clause | A loop or lambda that costs more than the default; the message asks for a clause |

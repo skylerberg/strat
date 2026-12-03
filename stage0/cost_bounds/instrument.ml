@@ -1458,9 +1458,8 @@ let goal_statements clause ~origin ~adjustment ~available =
   | Some available, Order _ ->
       let bound = Term.add (Term.multiply (Term.integer 131072) available) (Term.integer 65536) in
       [
-        assert_ Constant_charges_fit (Term.Compare (Less_equal, constant_part, bound));
         assert_ All_charges_fit
-          (Term.Compare (Less_equal, Term.add constant_part exact_part, bound));
+          (Term.Compare (Less_equal, Term.add constant_part (Term.at_least_zero exact_part), bound));
       ]
   | Some available, At_most _ ->
       [
@@ -2473,24 +2472,37 @@ let make_boundary walker (body : Mir.body) ~origin =
     in
     (Some boundary, assign_measurement walker ~origin boundary.entry parts)
 
-let instrument_lambda walker ~lambda { function_type; site } (body : Mir.body) =
-  match lambda_clauses walker ~lambda function_type ~origin:site with
-  | [] -> body
-  | clauses ->
-      let lambda_walker =
-        {
-          walker with
-          body;
-          region = { clauses; kind = Lambda_region; enclosing = None };
-          entry_values = [];
-          boundary = None;
-          provided = [];
-          capabilities = list_capabilities function_type.uses;
-          bound = Mir.Bound.at_entry body;
-        }
-      in
-      let boundary, measure_entry = make_boundary lambda_walker body ~origin:site in
-      instrument_body { lambda_walker with boundary } body ~entry:(fun () -> measure_entry)
+let instrument_lambda walker ~lambda site (body : Mir.body) =
+  let lambda_walker =
+    {
+      walker with
+      body;
+      region = { clauses = []; kind = Lambda_region; enclosing = None };
+      entry_values = [];
+      boundary = None;
+      provided = [];
+      capabilities = [];
+      bound = Mir.Bound.at_entry body;
+    }
+  in
+  let lambda_walker, (boundary, measure_entry) =
+    match site with
+    | Some { function_type; site } ->
+        let typed_walker =
+          {
+            lambda_walker with
+            region =
+              {
+                lambda_walker.region with
+                clauses = lambda_clauses walker ~lambda function_type ~origin:site;
+              };
+            capabilities = list_capabilities function_type.uses;
+          }
+        in
+        (typed_walker, make_boundary typed_walker body ~origin:site)
+    | None -> (lambda_walker, (None, []))
+  in
+  instrument_body { lambda_walker with boundary } body ~entry:(fun () -> measure_entry)
 
 let seed_count =
   let modulus = Z.of_string "2305843009213693951" in
@@ -2628,7 +2640,7 @@ let list_clause_checks walker =
   List.concat_map
     (fun clause ->
       match budget_of clause with
-      | Written_budget formula ->
+      | Written_budget formula when Path.equal clause.written_in walker.context.definition ->
           (if names_own_constants walker formula then
              [ fail ~origin:clause.origin clause Cycle_of_constants ]
            else [])
@@ -2643,8 +2655,23 @@ let list_clause_checks walker =
                      origin = clause.origin;
                    })
                  (defined_check ~origin:clause.origin ~keeps_visited:false formula))
-      | Fixed _ | Loop_potential _ | Remaining _ -> [])
+      | Written_budget _ | Fixed _ | Loop_potential _ | Remaining _ -> [])
     walker.region.clauses
+
+let find_loop_cost_origin (code : Mir.t) =
+  let origin = ref None in
+  Mir.iter_run_code
+    (fun (statement : Mir.statement) ->
+      match (statement.kind, !origin) with
+      | (While { loop; _ } | For { loop; _ }), None ->
+          origin :=
+            List.find_map
+              (function
+                | Mir.Cost (cost : Mir.cost) -> Some cost.origin | Invariant _ | Decreases _ -> None)
+              loop.clauses
+      | _ -> ())
+    code;
+  !origin
 
 let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
   let written = Callees.list_clauses lookups definition ~substitution:Types.no_substitution in
@@ -2656,7 +2683,7 @@ let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
     with
     | first :: _, _ -> Some first.cost.origin
     | [], Some (_, { site; _ }) -> Some site
-    | [], None -> None
+    | [], None -> find_loop_cost_origin code
   in
   match origin with
   | None -> code
@@ -2685,9 +2712,7 @@ let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
       let lambdas =
         Array.mapi
           (fun lambda (body : Mir.body) ->
-            match List.assoc_opt lambda lambda_sites with
-            | Some site -> instrument_lambda walker ~lambda site body
-            | None -> body)
+            instrument_lambda walker ~lambda (List.assoc_opt lambda lambda_sites) body)
           code.lambdas
       in
       let clause_checks = list_clause_checks walker in

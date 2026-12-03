@@ -139,19 +139,16 @@ let describe_circular_proof = function
 
 let find_generated_check_code : Ghost.generated_check -> Diagnostic.Code.prover = function
   | Assertion -> Assertion
-  | Constant_charges_fit | All_charges_fit | No_constant_charges | Exact_charges_fit
-  | Exact_charges_equal | Loop_clause_holds | Default_loop_clause_holds
-  | Default_lambda_clause_holds | Loop_needs_cost_clause | Call_has_no_bound
-  | Unknown_function_value | Unbounded_intrinsic | Unknown_block_size | Untracked_call
-  | Upper_bound_only | Waits_for_tasks | Callee_cost_undefined | Cycle_of_constants
-  | Negative_potential | Published_bound_below_potential | Expected_bound_averages
-  | Quantifier_cost_varies ->
+  | All_charges_fit | No_constant_charges | Exact_charges_fit | Exact_charges_equal
+  | Loop_clause_holds | Default_loop_clause_holds | Default_lambda_clause_holds
+  | Loop_needs_cost_clause | Call_has_no_bound | Unknown_function_value | Unbounded_intrinsic
+  | Unknown_block_size | Untracked_call | Upper_bound_only | Waits_for_tasks | Callee_cost_undefined
+  | Cycle_of_constants | Negative_potential | Published_bound_below_potential
+  | Expected_bound_averages | Quantifier_cost_varies ->
       Cost
 
 let describe_generated_check : Ghost.generated_check -> string = function
   | Assertion -> "This generated assertion may not hold."
-  | Constant_charges_fit ->
-      "The calls that this bound counts in their callees' hidden constants may exceed it."
   | All_charges_fit | Exact_charges_fit -> "The cost may exceed this bound."
   | No_constant_charges ->
       "An exact bound cannot count a cost in a callee's hidden constants, which this function \

@@ -930,7 +930,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
             in
             fun () ->
               List.exists (fun trigger -> List.for_all (Symbol_table.mem reached) trigger) triggers)
-    | _ -> fun () -> List.exists (Symbol_table.mem reached) symbols
+    | _ -> fun () -> symbols = [] || List.exists (Symbol_table.mem reached) symbols
   in
   let goal_assumptions = assume_conjuncts (list_premises query.goal) in
   let is_vacuous fact = contradicts goal_assumptions (list_premises fact) in

@@ -3798,6 +3798,25 @@ let () =
       if pruned.facts <> [ under_one_test; under_later_arm ] then
         Harness.fail "kept %s" (String.concat ", " (List.map Logic.show_term pruned.facts)));
   Harness.test
+    "prune keeps a fact that names no symbol, so a failed check's false reaches every later goal"
+    (fun () ->
+      let unread = Logic.Symbol.Variable { label = "unread"; numbers = [] }
+      and goal = Logic.Symbol.Variable { label = "goal"; numbers = [] } in
+      let pruned =
+        Logic.prune
+          ~find_signature:(fun _ -> None)
+          ~list_axioms:(fun _ -> [])
+          ~is_written:(fun _ -> false)
+          {
+            declarations =
+              [ Logic.Constant (unread, Logic.Bool); Logic.Constant (goal, Logic.Bool) ];
+            facts = [ Logic.Symbol unread; Logic.Boolean false ];
+            goal = Logic.Symbol goal;
+          }
+      in
+      if pruned.facts <> [ Logic.Boolean false ] then
+        Harness.fail "kept %s" (String.concat ", " (List.map Logic.show_term pruned.facts)));
+  Harness.test
     "conjoin_condition gives false for a contradiction and keeps a condition that holds the \
      conjunct" (fun () ->
       let make_symbol label = Logic.Symbol (Logic.Symbol.Variable { label; numbers = [] }) in
