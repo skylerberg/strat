@@ -1,0 +1,519 @@
+use mir.catalog_ghost
+use mir.mir
+use support.language
+use type_checker.core
+use type_checker.types
+
+type LoopClauses(clauses: List[RegionClause], missing: List[RegionClause])
+
+type EnteredLoop(inner: Walker, frame: LoopFrame, missing: List[RegionClause])
+
+type FinishedLoop(before: List[mir.Statement], loop_info: mir.Loop, exit_goals: List[mir.Statement], after: List[mir.Statement])
+
+fn with_region(walker: Walker, region: own Region) -> Walker {
+  var regions = walker.regions.copy()
+  mut regions.push(own region)
+  walker.copy() with (regions: own regions)
+}
+
+fn enclosing_walker(walker: Walker) -> Walker {
+  var regions = walker.regions.copy()
+  let _ = mut regions.pop()
+  walker.copy() with (regions: own regions)
+}
+
+fn with_innermost_clauses(walker: Walker, clauses: List[RegionClause]) -> Walker
+  uses Panic
+{
+  let region = innermost_region(walker)
+  with_region(enclosing_walker(walker), Region(clauses: clauses.copy(), kind: region.kind.copy()))
+}
+
+fn make_region_clause(
+  context: mut Context,
+  resource: core.Resource,
+  shape: Shape,
+  holds_when: List[types.BoundCondition],
+  owner: Owner,
+  origin: core.Origin,
+  goal_kind: GoalKind,
+  is_amortized: Bool,
+) -> RegionClause {
+  RegionClause(
+    id: mut context.next_clause_id(),
+    resource: resource.copy(),
+    shape: shape.copy(),
+    is_amortized: is_amortized,
+    holds_when: holds_when.copy(),
+    owner: owner.copy(),
+    origin: origin.copy(),
+    written_in: context.definition,
+    substitution: types.no_substitution(),
+    goal_kind: goal_kind,
+  )
+}
+
+fn shape_of_written(bound: mir.Bound) -> Shape {
+  match bound {
+    OrderOf(formula) => Shape.Order(budget: Budget.WrittenBudget(formula: formula.copy()))
+    AtMost(formula) => Shape.AtMost(budget: Budget.WrittenBudget(formula: formula.copy()))
+    Exactly(formula) => Shape.Exactly(budget: Budget.WrittenBudget(formula: formula.copy()))
+  }
+}
+
+fn list_loop_clauses(context: mut Context, walker: Walker, loop_info: mir.Loop, is_counted: Bool, iterations: UInt64) -> LoopClauses
+  uses Panic
+{
+  let owner = Owner.LoopOf(definition: context.definition, loop_node: loop_info.node)
+  var clauses: List[RegionClause] = []
+  for loop_clause in loop_info.clauses {
+    if loop_clause is Cost(clause: written) {
+      mut clauses.push(
+        make_region_clause(
+          mut context,
+          written.resource,
+          shape_of_written(written.bound),
+          written.holds_when,
+          owner,
+          written.origin,
+          GoalKind.WrittenClause,
+          is_amortized: true,
+        ),
+      )
+    }
+  }
+  var missing: List[RegionClause] = []
+  for enclosing in innermost_region(walker).clauses {
+    let is_stated = clauses.any(fn(known) { known.resource == enclosing.resource && known.goal_kind == GoalKind.WrittenClause })
+    if is_stated {
+      continue
+    }
+    if !is_counted {
+      mut missing.push(enclosing.copy())
+      continue
+    }
+    let is_order = enclosing.shape is Order(_)
+    let is_defaulted = clauses.any(fn(known) {
+      known.goal_kind == GoalKind.DefaultLoopClause && known.resource == enclosing.resource && (known.shape is Order(_)) == is_order
+    })
+    if !is_defaulted {
+      let shape = if is_order {
+        Shape.Order(budget: Budget.Iterations(ghost: iterations))
+      } else {
+        Shape.Exactly(budget: Budget.Fixed(term: Term.zero()))
+      }
+      mut clauses.push(
+        make_region_clause(
+          mut context,
+          enclosing.resource,
+          shape,
+          enclosing.holds_when,
+          owner,
+          loop_info.origin,
+          GoalKind.DefaultLoopClause,
+          is_amortized: true,
+        ),
+      )
+    }
+  }
+  LoopClauses(clauses: own clauses, missing: own missing)
+}
+
+fn provider_parts(walker: Walker) -> List[Part] {
+  var parts: List[Part] = []
+  for capability_definition in walker.capabilities {
+    if find_provided(walker, capability_definition) is None {
+      mut parts.push(Part(value: None, provider: Some(capability_definition), part_type: types.Type.Integer))
+    }
+  }
+  parts
+}
+
+fn changed_parts(lookups: Lookups, context: mut Context, tree: mir.Tree, walker: Walker, blocks: List[mir.Block], origin: core.Origin) -> List[Part]
+  uses Panic, RunForever
+{
+  var roots: List[UInt64] = []
+  for changed in mir.list_changed_places(blocks, fn(_, _) { None }) {
+    if changed.place.root is Local(local) && !roots.contains(local) {
+      mut roots.push(local)
+    }
+  }
+  mut roots.sort()
+  let body = current_body(tree, walker)
+  var parts: List[Part] = []
+  for local in roots {
+    let local_type = read_local(body.locals, local).local_type
+    if holds_potential(lookups, mut context, local_type) {
+      mut parts.push(Part(value: Some(use_local(body, local, origin)), provider: None, part_type: local_type.copy()))
+    }
+  }
+  mut parts.append(provider_parts(walker))
+  parts
+}
+
+fn declare_measurement(lookups: Lookups, context: mut Context, origin: core.Origin, parts: List[Part]) -> List[GhostEntry]
+  uses Panic, RunForever
+{
+  let measured = measure_parts(lookups, mut context, parts)
+  var entries: List[GhostEntry] = []
+  for entry in measured.charge.entries {
+    mut entries.push(GhostEntry(monomial: entry.monomial.copy(), ghost: mut context.ghosts.declare_counter(origin)))
+  }
+  entries
+}
+
+fn assign_measurement(lookups: Lookups, context: mut Context, origin: core.Origin, entries: List[GhostEntry], parts: List[Part]) -> List[mir.Statement]
+  uses Panic, RunForever
+{
+  let measured = measure_parts(lookups, mut context, parts)
+  var statements: List[mir.Statement] = []
+  for entry in entries {
+    mut statements.push(assign_ghost(origin, entry.ghost, measured.arguments, measured.charge.find_coefficient(entry.monomial)))
+  }
+  statements
+}
+
+fn loop_adjustment(frame: LoopFrame) -> Charge
+  uses Panic
+{
+  ghost_charge(frame.measured).plus(ghost_charge(frame.entry_potential).negate())
+}
+
+fn contains_cycle_call(context: Context, blocks: List[mir.Block]) -> Bool {
+  var contains = false
+  for block in blocks {
+    mir.iter_run_block(block, fn(statement) modifies contains {
+      if statement.kind is Basic(Call(call, ..)) && call.callee.target is Function(callee, ..) && context.is_in_cycle(callee) {
+        contains = true
+      }
+    })
+  }
+  contains
+}
+
+fn loop_charge(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  clause: RegionClause,
+  frame: LoopFrame,
+  site: BudgetSite,
+) -> Selection
+  uses Panic, RunForever
+{
+  let budget = match clause.shape {
+    Order(Iterations(_)) if frame.count is Some(count) => Some(Term.counter(count))
+    _ => budget_term(lookups, mut context, tree, walker, clause, site)
+  }
+  let Some(limit) = budget else {
+    return Selection.Fails(check: catalog_ghost.GeneratedCheck.CalleeCostUndefined)
+  }
+  let refund = loop_adjustment(frame).negate()
+  let shaped = match clause.shape {
+    Order(_) =>
+      if frame.is_in_cycle {
+        Charge.of_term(Monomial.of_constant(Constant.CycleFactor), shape_of_cycle_member(limit))
+      } else {
+        order_charge(clause.owner, Charge.exact(limit))
+      }
+    AtMost(_) | Exactly(_) => Charge.exact(limit)
+  }
+  Selection.Charged(charge: shaped.plus(refund))
+}
+
+fn charge_loop_exit(lookups: Lookups, context: mut Context, tree: mir.Tree, inner: Walker, origin: core.Origin, frame: LoopFrame) -> List[mir.Statement]
+  uses Panic, RunForever
+{
+  let outer = enclosing_walker(inner)
+  var statements: List[mir.Statement] = []
+  for clause in innermost_region(outer).clauses {
+    var selected: Option[RegionClause] = None
+    for loop_clause in innermost_region(inner).clauses {
+      if selected is None
+        && loop_clause.resource == clause.resource
+        && (!is_exact_shape(clause.shape) || is_exact_shape(loop_clause.shape))
+      {
+        selected = Some(loop_clause.copy())
+      }
+    }
+    match selected {
+      None =>
+        mut statements.append(
+          apply_selection(lookups, mut context, clause, origin, [], Selection.Fails(check: catalog_ghost.GeneratedCheck.LoopNeedsCostClause)),
+        )
+      Some(loop_clause) => match budget_site(tree, inner, loop_clause, None) {
+        None =>
+          mut statements.append(
+            apply_selection(lookups, mut context, clause, origin, [], Selection.Fails(check: catalog_ghost.GeneratedCheck.CalleeCostUndefined)),
+          )
+        Some(site) => {
+          let selection = loop_charge(lookups, mut context, tree, inner, loop_clause, frame, site)
+          mut statements.append(apply_selection(lookups, mut context, clause, origin, site.arguments, selection))
+        }
+      }
+    }
+  }
+  statements
+}
+
+fn remeasure(lookups: Lookups, context: mut Context, origin: core.Origin, frame: LoopFrame) -> List[mir.Statement]
+  uses Panic, RunForever
+{
+  assign_measurement(lookups, mut context, origin, frame.measured, frame.parts)
+}
+
+fn loop_goal_statements(lookups: Lookups, context: mut Context, tree: mir.Tree, inner: Walker, origin: core.Origin, frame: LoopFrame) -> List[mir.Statement]
+  uses Panic, RunForever
+{
+  let adjustment = loop_adjustment(frame)
+  var statements: List[mir.Statement] = []
+  for clause in innermost_region(inner).clauses {
+    mut statements.append(goals(lookups, mut context, tree, inner, clause, origin, adjustment, None))
+  }
+  statements
+}
+
+fn twin_clauses(context: mut Context, clauses: List[RegionClause]) -> List[RegionClause] {
+  var twins: List[RegionClause] = []
+  for clause in clauses {
+    mut twins.push(clause.copy() with (id: mut context.next_clause_id()))
+  }
+  twins
+}
+
+fn transfer(context: mut Context, origin: core.Origin, factor: Term, twins: List[RegionClause], targets: List[RegionClause]) -> List[mir.Statement]
+  uses Panic
+{
+  var statements: List[mir.Statement] = []
+  for index in 0..twins.length() {
+    if index < targets.length() {
+      let target = targets[index]
+      for account in context.list_accounts(twins[index].id) {
+        let ghost = mut context.account(target.id, account.monomial, target.origin)
+        mut statements.push(add_to_ghost(origin, ghost, [], Term.multiply(factor, Term.counter(account.ghost))))
+      }
+    }
+  }
+  statements
+}
+
+fn zero_accounts(context: Context, origin: core.Origin, clauses: List[RegionClause]) -> List[mir.Statement]
+  uses Panic
+{
+  var statements: List[mir.Statement] = []
+  for clause in clauses {
+    for account in context.list_accounts(clause.id) {
+      mut statements.push(assign_ghost(origin, account.ghost, [], Term.zero()))
+    }
+  }
+  statements
+}
+
+fn measured_invariants(lookups: Lookups, context: mut Context, origin: core.Origin, frame: LoopFrame) -> List[mir.LoopClause]
+  uses Panic, RunForever
+{
+  let measured = measure_parts(lookups, mut context, frame.parts)
+  var invariants: List[mir.LoopClause] = []
+  for entry in frame.measured {
+    mut invariants.push(
+      generated_invariant(
+        origin,
+        catalog_ghost.GeneratedCheck.LoopClauseHolds,
+        [],
+        measured.arguments,
+        Term.Compare(
+          comparison: language.Comparison.Equal,
+          left: Term.counter(entry.ghost),
+          right: measured.charge.find_coefficient(entry.monomial),
+        ),
+      ),
+    )
+  }
+  invariants
+}
+
+fn goal_invariants(goal_statements: List[mir.Statement]) -> List[mir.LoopClause] {
+  var invariants: List[mir.LoopClause] = []
+  for statement in goal_statements {
+    if statement.kind is Basic(GhostAssert(condition, arguments, reason, ..)) {
+      mut invariants.push(mir.LoopClause.Invariant(clause: condition.copy(), arguments: arguments.copy(), reason: reason.copy()))
+    }
+  }
+  invariants
+}
+
+fn enter_loop(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  walker: Walker,
+  loop_info: mir.Loop,
+  blocks: List[mir.Block],
+  is_counted: Bool,
+  count: Option[UInt64],
+) -> EnteredLoop
+  uses Panic, RunForever
+{
+  let origin = loop_info.origin
+  let iterations = mut context.ghosts.declare_counter(origin)
+  let broke = mut context.ghosts.declare_counter(origin)
+  let listed = list_loop_clauses(mut context, walker, loop_info, is_counted, iterations)
+  let parts = changed_parts(lookups, mut context, tree, walker, blocks, origin)
+  let frame = LoopFrame(
+    parts: parts.copy(),
+    entry_potential: declare_measurement(lookups, mut context, origin, parts),
+    measured: declare_measurement(lookups, mut context, origin, parts),
+    iterations: iterations,
+    broke: broke,
+    count: count,
+    is_in_cycle: contains_cycle_call(context, blocks),
+  )
+  EnteredLoop(
+    inner: with_region(walker, Region(clauses: listed.clauses.copy(), kind: RegionKind.LoopRegion(frame: frame.copy()))),
+    frame: own frame,
+    missing: listed.missing.copy(),
+  )
+}
+
+fn start_iteration(lookups: Lookups, context: mut Context, inner: Walker, origin: core.Origin, frame: LoopFrame) -> List[mir.Statement]
+  uses Panic
+{
+  var statements = charge_steps(lookups, mut context, inner, origin)
+  mut statements.push(add_to_ghost(origin, frame.iterations, [], Term.one()))
+  statements
+}
+
+fn insert_exit_goals(goals_statements: List[mir.Statement], is_nested: Bool, block: mir.Block) -> mir.Block {
+  var statements: List[mir.Statement] = []
+  for statement in block.statements {
+    mut statements.append(insert_statement_goals(goals_statements, is_nested, statement))
+  }
+  mir.Block(statements: own statements, value: block.value.copy())
+}
+
+fn insert_choice_goals(goals_statements: List[mir.Statement], choice: mir.Choice) -> mir.Choice {
+  match choice {
+    Conditional(condition, then_branch, else_branch) =>
+      mir.Choice.Conditional(
+        condition: insert_exit_goals(goals_statements, false, condition),
+        then_branch: insert_exit_goals(goals_statements, false, then_branch),
+        else_branch: insert_exit_goals(goals_statements, false, else_branch),
+      )
+    Cases(cases) => {
+      var mapped: List[mir.Case] = []
+      for case in cases {
+        let guard = match case.guard {
+          Some(guard_block) => Some(insert_exit_goals(goals_statements, false, guard_block))
+          None => None
+        }
+        mut mapped.push(
+          mir.Case(
+            tests: insert_exit_goals(goals_statements, false, case.tests),
+            guard: own guard,
+            value: insert_exit_goals(goals_statements, false, case.value),
+          ),
+        )
+      }
+      mir.Choice.Cases(cases: own mapped)
+    }
+    Connective(connective, left, right) =>
+      mir.Choice.Connective(
+        connective: connective,
+        left: insert_exit_goals(goals_statements, false, left),
+        right: insert_exit_goals(goals_statements, false, right),
+      )
+  }
+}
+
+fn insert_statement_goals(goals_statements: List[mir.Statement], is_nested: Bool, statement: mir.Statement) -> List[mir.Statement] {
+  let kind = match statement.kind {
+    Jump(Break) if !is_nested => {
+      var statements = goals_statements.copy()
+      mut statements.push(statement.copy())
+      return statements
+    }
+    Jump(Return(_)) => {
+      var statements = goals_statements.copy()
+      mut statements.push(statement.copy())
+      return statements
+    }
+    Choose(target, choice) =>
+      mir.StatementKind.Choose(target: target.copy(), choice: insert_choice_goals(goals_statements, choice))
+    Fork(fork, is_concurrent, branches) => {
+      var mapped: List[mir.Block] = []
+      for branch in branches {
+        mut mapped.push(insert_exit_goals(goals_statements, is_nested, branch))
+      }
+      mir.StatementKind.Fork(fork: fork, is_concurrent: is_concurrent, branches: own mapped)
+    }
+    Provide(target, provided, can_use_tasks, body) =>
+      mir.StatementKind.Provide(
+        target: target.copy(),
+        provided: provided.copy(),
+        can_use_tasks: can_use_tasks,
+        body: insert_exit_goals(goals_statements, is_nested, body),
+      )
+    Resume(winner, exits) => {
+      var mapped: List[mir.EarlyExit] = []
+      for early_exit in exits {
+        mut mapped.push(early_exit.copy() with (resumed: insert_exit_goals(goals_statements, is_nested, early_exit.resumed)))
+      }
+      mir.StatementKind.Resume(winner: winner, exits: own mapped)
+    }
+    While(loop_info, condition, body, failed, compared) =>
+      mir.StatementKind.While(
+        loop_info: loop_info.copy(),
+        condition: insert_exit_goals(goals_statements, true, condition),
+        body: insert_exit_goals(goals_statements, true, body),
+        failed: insert_exit_goals(goals_statements, true, mir.Block(statements: failed.copy(), value: None)).statements,
+        compared: compared.copy(),
+      )
+    For(loop_info, iteration, part, elements, bindings, body) =>
+      mir.StatementKind.For(
+        loop_info: loop_info.copy(),
+        iteration: iteration.copy(),
+        part: part,
+        elements: elements.copy(),
+        bindings: insert_exit_goals(goals_statements, true, bindings),
+        body: insert_exit_goals(goals_statements, true, body),
+      )
+    _ => statement.kind.copy()
+  }
+  [mir.Statement(kind: own kind, origin: statement.origin.copy())]
+}
+
+fn finish_loop(
+  lookups: Lookups,
+  context: mut Context,
+  tree: mir.Tree,
+  inner: Walker,
+  loop_info: mir.Loop,
+  frame: LoopFrame,
+  missing: List[RegionClause],
+  before_loop: List[mir.Statement],
+) -> FinishedLoop
+  uses Panic, RunForever
+{
+  let origin = loop_info.origin
+  let exit_goals = loop_goal_statements(lookups, mut context, tree, inner, origin, frame)
+  var clauses = loop_info.clauses.copy()
+  mut clauses.append(measured_invariants(lookups, mut context, origin, frame))
+  mut clauses.append(goal_invariants(exit_goals))
+  var before: List[mir.Statement] = []
+  for clause in missing {
+    mut before.push(fail_clause(origin, clause, catalog_ghost.GeneratedCheck.LoopNeedsCostClause))
+  }
+  mut before.append(zero_accounts(context, origin, innermost_region(inner).clauses))
+  mut before.push(assign_ghost(origin, frame.iterations, [], Term.zero()))
+  mut before.push(assign_ghost(origin, frame.broke, [], Term.zero()))
+  mut before.append_items(before_loop)
+  mut before.append(assign_measurement(lookups, mut context, origin, frame.entry_potential, frame.parts))
+  mut before.append(assign_measurement(lookups, mut context, origin, frame.measured, frame.parts))
+  FinishedLoop(
+    before: own before,
+    loop_info: loop_info.copy() with (clauses: own clauses),
+    exit_goals: own exit_goals,
+    after: charge_loop_exit(lookups, mut context, tree, inner, origin, frame),
+  )
+}
