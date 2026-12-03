@@ -290,6 +290,9 @@ let () =
         "(proof (block (assert ready by evaluation)))";
       Parse_support.expect_statement "proof {\n  assert ready by bit_vector\n}"
         "(proof (block (assert ready by bit_vector)))");
+  Harness.test "assert by follows a value that ends in the ? operator" (fun () ->
+      Parse_support.expect_statement "proof {\n  assert parse()? by evaluation\n}"
+        "(proof (block (assert (? (call parse)) by evaluation)))");
   Harness.test "assert in a lambda in a test" (fun () ->
       Parse_support.expect_error Fixtures.Parser_rules.assert_in_a_lambda_in_a_test
         ~code:Misplaced_assert ~at:"assert");
