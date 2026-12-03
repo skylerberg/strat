@@ -2279,6 +2279,8 @@ let () =
     (fun () -> expect_proven Fixtures.Prover.while_loop_without_a_clause_under_an_exact_bound);
   Harness.test "a call of a type parameter's method is charged its trait's stated limit" (fun () ->
       expect_proven Fixtures.Prover.type_parameter_method_under_its_trait_limit);
+  Harness.test "a type's potential reads its fields within their types' ranges" (fun () ->
+      expect_proven Fixtures.Prover.potential_of_an_unsigned_field);
   Harness.test "calls of a capability's method are counted" (fun () ->
       expect_proven Fixtures.Prover.meter_ticks_counted);
   Harness.test

@@ -507,7 +507,7 @@ let assume_parts_valid (symbolic_state : State.symbolic_state) ty term =
   Facts.assume symbolic_state
     (Logic.conjunction
        (map_parts symbolic_state.environment ty term (fun field_type part ->
-            make_typed_validity symbolic_state ~includes_ranges:false field_type part)))
+            make_typed_validity symbolic_state ~includes_ranges:true field_type part)))
 
 let check_valid (symbolic_state : State.symbolic_state) location ty term ~deep ~moment =
   if symbolic_state.makes_obligations && not (is_known_valid symbolic_state ty term) then begin

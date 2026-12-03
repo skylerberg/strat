@@ -724,7 +724,8 @@ written in the constants of a function that raises it is such a cycle
 
 For each type with a potential, the pass emits a ghost tree that the
 prover proves once. Its parameter is a value of the type that meets the
-type's invariants. It asserts:
+type's invariants, and whose fields are each a valid value of their
+type, a scalar within its range. It asserts:
 
 | Goal | Check |
 |---|---|
