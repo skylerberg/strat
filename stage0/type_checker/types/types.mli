@@ -320,3 +320,4 @@ val string_type : ty
 val find_sequence_element : ty -> ty option
 val find_list_of_array : ty -> ty option
 val find_specification_sequence_element : ty -> ty option
+val bind_generics : signature -> instantiation -> fixed:substitution -> substitution

@@ -1200,3 +1200,44 @@ let collect_contents lookups ~list_bounds type_ =
       let normalized = normalize lookups ~list_bounds ~defining type_ in
       (normalized, !defining))
     type_
+
+let list_definition_bounds (lookups : Lookups.t) ~(current : Path.t) ~(condition : Types.condition)
+    : bounds =
+  let list_impl_generics path =
+    match Definition.find_impl_interface lookups path with
+    | Some interface -> interface.impl_generics
+    | None -> []
+  in
+  let generics =
+    match current with
+    | Method { owner; _ } -> (
+        list_impl_generics owner
+        @
+        match read_signature lookups current with
+        | Some signature -> signature.generics
+        | None -> [])
+    | _ -> (
+        match read_signature lookups current with
+        | Some signature -> signature.generics
+        | None -> list_impl_generics current)
+  in
+  let list_self_bounds (parameter : Types.parameter) =
+    match
+      if Types.is_self_parameter parameter then
+        Definition.find_trait_interface lookups parameter.owner
+      else None
+    with
+    | Some interface ->
+        [
+          {
+            Types.trait = parameter.owner;
+            trait_arguments = Types.list_generic_arguments interface.trait_generics;
+            associated = [];
+          };
+        ]
+    | None -> []
+  in
+  add_condition_bounds lookups
+    (Properties.Bounds.close lookups (fun parameter ->
+         list_self_bounds parameter @ Types.list_bounds generics parameter))
+    condition

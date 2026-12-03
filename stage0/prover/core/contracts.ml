@@ -155,26 +155,9 @@ let read_signature (environment : State.environment) path =
 
 let bind_generics (environment : State.environment) path (instantiation : Types.instantiation)
     ~fixed =
-  let generics, capability_parameters =
-    match read_signature environment path with
-    | Some (signature : Types.signature) ->
-        ( List.map (fun (generic : Types.generic) -> generic.generic) signature.generics,
-          signature.capability_parameters )
-    | None -> ([], [])
-  in
-  let rec bind_remaining substitution parameters arguments =
-    match (parameters, arguments) with
-    | parameter :: parameters, argument :: arguments ->
-        bind_remaining (Types.bind_argument parameter argument substitution) parameters arguments
-    | _ -> substitution
-  in
-  Types.combine_substitutions
-    (bind_remaining fixed
-       (List.filter
-          (fun parameter -> Option.is_none (Types.find_argument parameter fixed))
-          generics)
-       instantiation.type_arguments)
-    (Types.make_capability_substitution capability_parameters instantiation.capability_arguments)
+  match read_signature environment path with
+  | Some signature -> Types.bind_generics signature instantiation ~fixed
+  | None -> fixed
 
 let list_modified_parts (environment : State.environment) path position =
   Option.bind (read_signature environment path) (fun signature ->

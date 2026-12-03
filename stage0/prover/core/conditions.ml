@@ -2,7 +2,7 @@ type decision = Always | In_run of Types.condition | Elsewhere
 
 let implies (lookups : Lookups.t) ~current premise conclusion =
   Interface.Impls.implies_condition lookups.interface
-    ~list_bounds:(Encoding.list_definition_bounds lookups ~current ~condition:[])
+    ~list_bounds:(Interface.Impls.list_definition_bounds lookups.interface ~current ~condition:[])
     premise conclusion
 
 let may_use_for_every_value lookups ~current ~condition capability (uses : Types.capability_set) =
@@ -41,8 +41,8 @@ let decide (environment : State.environment) (query : Query.t) ~substitution
       match
         Interface.Impls.decide_condition environment.lookups.interface
           ~list_bounds:
-            (Encoding.list_definition_bounds environment.lookups ~current:environment.current
-               ~condition:[])
+            (Interface.Impls.list_definition_bounds environment.lookups.interface
+               ~current:environment.current ~condition:[])
           (Types.substitute_condition substitution holds_when)
       with
       | None -> Elsewhere

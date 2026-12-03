@@ -1310,6 +1310,11 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
       Assertions.check_assertion symbolic_state ~origin:statement.origin ~bit_vector:None
         (read_operand symbolic_state run condition);
       Some symbolic_state
+  | Ghost_assert { condition; _ }
+    when not
+           (Conditions.holds_here symbolic_state.environment symbolic_state.query
+              condition.holds_when) ->
+      Some symbolic_state
   | Ghost_assert { condition; by_bit_vector; arguments; reason } ->
       let symbolic_state, term =
         Validity.read_specification

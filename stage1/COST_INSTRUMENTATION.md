@@ -451,8 +451,11 @@ enclosing loop, for each clause of the definition:
 2. Evaluate the budget: the clause's ghost function with the entry
    values of the parameters, the returned value as `result`, and the
    atoms.
-3. Assert each goal of the clause under its condition, each with its own
-   generated check.
+3. Assert each goal of the clause, each with its own generated check. A
+   goal's formula carries the clause's `when` condition, so the prover
+   checks it in the runs where the condition holds. A callee's bound with
+   a `when` condition is a candidate for a clause when the clause's own
+   condition implies it.
 
 ### Recursion
 
@@ -618,7 +621,7 @@ pass; the prover only relies on its meaning. Removed, in both compilers:
 | Compiler | Pass | Position |
 |---|---|---|
 | stage1 | The package `cost_bounds`, depending on `mir`, `type_checker`, and `support` | A pipeline pass between `lower_and_check_ownership` and the prover; it rewrites each tree in the `MirTable` |
-| stage0 | The library `stage0/cost_bounds`, depending on the MIR, types, and catalog libraries | A database fact, the instrumented tree, computed from the body's MIR and, through tracked views, the contracts of its callees, the clauses of the types it measures, and its recursion cycle; the prover reads it in place of the body's MIR |
+| stage0 | The library `stage0/cost_bounds`, depending on the MIR, types, interface, and catalog libraries | The database's proof lookups instrument the tree of the definition being proven when the prover reads it. The pass reads callees' contracts, types' clauses, and call edges through the same tracked lookups, so they become dependencies of the proof. |
 
 The prover depends on neither. The pipeline depends on both.
 

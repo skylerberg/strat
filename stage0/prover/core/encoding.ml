@@ -181,47 +181,6 @@ let arrive (symbolic_state : State.symbolic_state) prefix ty =
   Facts.assume symbolic_state (make_in_range ty value);
   value
 
-let list_definition_bounds (lookups : Lookups.t) ~(current : Path.t) ~(condition : Types.condition)
-    : Interface.Impls.bounds =
-  let list_impl_generics path =
-    match Interface.Definition.find_impl_interface lookups.interface path with
-    | Some interface -> interface.impl_generics
-    | None -> []
-  in
-  let generics =
-    match current with
-    | Method { owner; _ } -> (
-        list_impl_generics owner
-        @
-        match Interface.Impls.read_signature lookups.interface current with
-        | Some signature -> signature.generics
-        | None -> [])
-    | _ -> (
-        match Interface.Impls.read_signature lookups.interface current with
-        | Some signature -> signature.generics
-        | None -> list_impl_generics current)
-  in
-  let list_self_bounds (parameter : Types.parameter) =
-    match
-      if Types.is_self_parameter parameter then
-        Interface.Definition.find_trait_interface lookups.interface parameter.owner
-      else None
-    with
-    | Some interface ->
-        [
-          {
-            Types.trait = parameter.owner;
-            trait_arguments = Types.list_generic_arguments interface.trait_generics;
-            associated = [];
-          };
-        ]
-    | None -> []
-  in
-  Interface.Impls.add_condition_bounds lookups.interface
-    (Interface.Properties.Bounds.close lookups.interface (fun parameter ->
-         list_self_bounds parameter @ Types.list_bounds generics parameter))
-    condition
-
 let substitute_declared_type (symbolic_state : State.symbolic_state) ty =
   (Interface.Impls.normalize symbolic_state.environment.lookups.interface
      ~list_bounds:symbolic_state.environment.bounds)

@@ -26,10 +26,6 @@ val make_in_values :
 val count_values : Types.ty -> low:Logic.term -> high:Logic.term -> inclusive:bool -> Logic.term
 val offset_value : Types.ty -> low:Logic.term -> Logic.term -> Logic.term
 val arrive : State.symbolic_state -> string -> Types.ty -> Logic.term
-
-val list_definition_bounds :
-  Lookups.t -> current:Path.t -> condition:Types.condition -> Interface.Impls.bounds
-
 val substitute_declared_type : State.symbolic_state -> Types.ty -> Types.ty
 val substitute_type : State.symbolic_state -> Types.ty -> Types.ty
 val find_local_type : State.symbolic_state -> Locals.key -> Types.ty option

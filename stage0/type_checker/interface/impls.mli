@@ -190,3 +190,4 @@ val holds_array : Lookups.t -> Types.ty -> bool
 val holds_function_accepting : Lookups.t -> Types.function_type -> Types.ty -> bool
 val binding_may_alias : Lookups.t -> list_bounds:bounds -> Language.Mode.t -> Types.ty -> bool
 val collect_contents : Lookups.t -> list_bounds:bounds -> Types.ty -> Properties.contents
+val list_definition_bounds : Lookups.t -> current:Path.t -> condition:Types.condition -> bounds

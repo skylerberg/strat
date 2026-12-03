@@ -103,6 +103,11 @@ public type Basic =
   | EvaluatedAssert(code: NestedTree)
 ```
 
+A `GhostAssert` whose formula has a `when` condition is checked only in
+the runs of the definition where the condition holds, as a loop
+invariant with a condition is; the condition joins the conditions that
+the prover runs the definition under.
+
 A ghost statement's `arguments` are operands of the enclosing body,
 read where the statement is and bound, in order, to its formulas'
 parameters. A formula cannot otherwise read the body's temporaries, and

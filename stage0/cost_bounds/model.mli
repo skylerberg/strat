@@ -1,0 +1,39 @@
+type owner =
+  | Clause_of of { definition : Path.t; clause : int }
+  | Lambda_of of { definition : Path.t; body : int }
+  | Loop_of of { definition : Path.t; loop : Mir.node }
+
+type constant = Factor of owner | Offset of owner | Cycle_factor
+type monomial
+
+val exact : monomial
+val is_exact : monomial -> bool
+val of_constant : constant -> monomial
+val times : monomial -> monomial -> monomial
+val list_constants : monomial -> constant list
+val compare_monomials : monomial -> monomial -> int
+val list_owners : monomial -> owner list
+
+type atom =
+  | Function_value of { parameter : int; metric : Language.Metric.t }
+  | Provider_method of { capability : Path.t; method_ : string; metric : Language.Metric.t }
+  | Type_parameter_method of {
+      parameter : Types.parameter;
+      method_ : Path.t;
+      metric : Language.Metric.t;
+    }
+  | Own_bound of { clause : int; callee : Path.t }
+
+val equal_atoms : atom -> atom -> bool
+
+type charge
+
+val nothing : charge
+val of_term : monomial -> Term.t -> charge
+val plus : charge -> charge -> charge
+val scale : Term.t -> charge -> charge
+val multiply_by_monomial : monomial -> charge -> charge
+val choose : condition:Term.t -> charge -> charge -> charge
+val negate : charge -> charge
+val list_terms : charge -> (monomial * Term.t) list
+val domination_constant : owner -> charge

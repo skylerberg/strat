@@ -8,7 +8,7 @@ let make_environment ?node ?(condition = []) ?(keeps = State.Every_capability) ?
     node;
     home;
     condition;
-    bounds = Encoding.list_definition_bounds lookups ~current ~condition;
+    bounds = Interface.Impls.list_definition_bounds lookups.interface ~current ~condition;
     disjoint = lookups.list_must_be_disjoint home;
     inherits_precondition;
     ranking =

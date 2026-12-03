@@ -1119,3 +1119,17 @@ let find_specification_sequence_element (sequence : ty) =
   match sequence with
   | Named { path; arguments = [ Type element ] } when Well_known.is Sequence path -> Some element
   | _ -> None
+
+let bind_generics (signature : signature) (instantiation : instantiation) ~fixed =
+  let generics = List.map (fun (generic : generic) -> generic.generic) signature.generics in
+  let rec bind_remaining substitution parameters arguments =
+    match (parameters, arguments) with
+    | parameter :: parameters, argument :: arguments ->
+        bind_remaining (bind_argument parameter argument substitution) parameters arguments
+    | _ -> substitution
+  in
+  combine_substitutions
+    (bind_remaining fixed
+       (List.filter (fun parameter -> Option.is_none (find_argument parameter fixed)) generics)
+       instantiation.type_arguments)
+    (make_capability_substitution signature.capability_parameters instantiation.capability_arguments)
