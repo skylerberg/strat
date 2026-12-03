@@ -470,7 +470,7 @@ ghosts that calls in the loop choose again.
 |---|---|
 | A loop with a `cost` clause on the resource | Its clauses |
 | A `for` loop over a range or a collection, with no clause on a resource that the enclosing region counts | Default clauses: `cost R O(n * s)` when the enclosing region has an `O` clause on `R`, and `cost R == 0` when it has a `<=` or `==` clause on `R`, where `n` is the loop's count and the potential at a head is `n` minus the iterations started, times `s` |
-| Any other loop with one integer `decreases` measure `m`, with no clause on a resource that the enclosing region counts with an `O` clause | The default clause `cost R O(m * s)`: its potential at a head is the measure times `s` |
+| Any other loop with one integer `decreases` measure `m`, whose `when` condition the enclosing clause's implies, with no clause on a resource that the enclosing region counts with an `O` clause | The default clause `cost R O(m * s)`: its potential at a head is the measure times `s` |
 | Any other loop with no clause on a resource that the enclosing region counts | The check `LoopNeedsCostClause`, asserted before the loop (D2) |
 
 `s` is the loop's *scale*: one plus each atom that the loop charges to

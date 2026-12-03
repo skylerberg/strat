@@ -1433,13 +1433,13 @@ let written_loop_clause walker (loop : Mir.loop) (cost : Mir.cost) =
   potential_clause walker loop ~resource:cost.resource ~shape_of ~holds_when:cost.holds_when
     ~origin:cost.origin ~goal_kind:Written_clause ~formula ~scale:None
 
-let find_measure (loop : Mir.loop) =
+let find_measure walker (loop : Mir.loop) (enclosing : clause) =
   match
     List.find_map (function Mir.Decreases measures -> Some measures | _ -> None) loop.clauses
   with
   | Some [ (measure : Mir.formula) ]
     when (measure.type_ = Types.Integer || Types.is_integer_type measure.type_)
-         && measure.holds_when = [] ->
+         && Context.decide walker.context ~assuming:enclosing.holds_when measure.holds_when ->
       Some measure
   | Some _ | None -> None
 
@@ -1453,7 +1453,7 @@ let default_loop_clause walker (loop : Mir.loop) (enclosing : clause) ~count ~it
          ~owner:(loop_owner walker loop) ~origin:loop.origin ~goal_kind:Default_loop_clause
          ~is_amortized:true)
   in
-  match (count, enclosing.shape, find_measure loop) with
+  match (count, enclosing.shape, find_measure walker loop enclosing) with
   | Some count, Order _, _ ->
       make
         (Order
