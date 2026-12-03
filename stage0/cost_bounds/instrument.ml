@@ -243,6 +243,15 @@ let resolve_callee_extra walker ~(call : Mir.call) ~(formula : Mir.formula) ~sub
 
 let growth_value charge = Model.exact_value charge
 
+let refund_potential clause ~is_amortized ~before_after charge =
+  match (clause.resource, before_after) with
+  | Metric Time, Some change ->
+      let counted =
+        if is_amortized then change else Model.map_coefficients Term.at_least_zero change
+      in
+      Model.plus charge (Model.negate counted)
+  | (Metric (Allocations | Allocated_bytes) | Calls _), _ | Metric Time, None -> charge
+
 let charge_of_bound walker (clause : clause) (candidate : Callees.clause) ~call ~destination_index
     ~arguments_count ~before_after =
   let base = List.init arguments_count (fun index -> Term.Parameter index) in
@@ -254,11 +263,7 @@ let charge_of_bound walker (clause : clause) (candidate : Callees.clause) ~call 
            ~destination_index)
   in
   let with_potential charge =
-    if candidate.cost.amortized then
-      match before_after with
-      | Some potential_change -> Model.plus charge (Model.negate potential_change)
-      | None -> charge
-    else charge
+    refund_potential clause ~is_amortized:candidate.cost.amortized ~before_after charge
   in
   match (candidate.cost.bound, clause.shape) with
   | Order_of growth, Order _ -> (
@@ -392,9 +397,7 @@ let select_for_named walker clause (named : Callees.named) ~call ~destination_in
               Model.of_term (Model.of_constant Cycle_factor) (shape_of_cycle_member growth)
             in
             Charged
-              (match (candidate.cost.amortized, before_after) with
-              | true, Some change -> Model.plus charge (Model.negate change)
-              | _ -> charge)
+              (refund_potential clause ~is_amortized:candidate.cost.amortized ~before_after charge)
         | None -> Fails Callee_cost_undefined)
     | None, _ -> Fails Call_has_no_bound
   else if callee_mentions_time_of clause named then
@@ -413,10 +416,8 @@ let select_for_named walker clause (named : Callees.named) ~call ~destination_in
                    (Own_bound { clause = clause.owner; callee = named.path }))
             in
             Charged
-              (match (candidate.cost.amortized, before_after) with
-              | true, Some change ->
-                  Model.plus (Model.of_term Model.exact atom) (Model.negate change)
-              | _ -> Model.of_term Model.exact atom)
+              (refund_potential clause ~is_amortized:candidate.cost.amortized ~before_after
+                 (Model.of_term Model.exact atom))
         | None -> Fails Call_has_no_bound)
     | None -> Fails Call_has_no_bound
   else
@@ -645,7 +646,9 @@ let charge_named_call walker (call : Mir.call) (named : Callees.named) ~destinat
   let arguments_count = List.length base_arguments in
   let before_parts, after_parts = boundary_parts walker call ~destination in
   let needs_potential =
-    List.exists (fun (candidate : Callees.clause) -> candidate.cost.amortized) named.clauses
+    let before_charge, _, _ = measure_parts walker ~origin before_parts in
+    let after_charge, _, _ = measure_parts walker ~origin after_parts in
+    Model.list_terms before_charge <> [] || Model.list_terms after_charge <> []
   in
   let snapshots = if needs_potential then snapshot walker ~origin before_parts else [] in
   let after_charge, after_arguments, _ =
@@ -1774,9 +1777,12 @@ and return_goals walker ~origin ~returned =
     | None -> []
   in
   let adjustment_for clause =
-    match (walker.boundary, clause.is_amortized) with
-    | Some boundary, true ->
-        Model.plus (ghost_charge boundary.exit) (Model.negate (ghost_charge boundary.entry))
+    match (walker.boundary, clause.resource) with
+    | Some boundary, Metric Time ->
+        let change =
+          Model.plus (ghost_charge boundary.exit) (Model.negate (ghost_charge boundary.entry))
+        in
+        if clause.is_amortized then change else Model.map_coefficients Term.at_least_zero change
     | _ -> Model.nothing
   in
   exit_measurement
@@ -2185,7 +2191,6 @@ let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
       let origin = first.cost.origin in
       let context = Context.create lookups ~definition ~ghosts ~origin in
       let clauses = definition_clauses context in
-      let is_amortized = List.exists (fun clause -> clause.is_amortized) clauses in
       let walker =
         {
           context;
@@ -2214,7 +2219,8 @@ let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
         @ provider_parts walker
       in
       let walker =
-        if is_amortized then
+        let boundary_charge, _, _ = measure_parts walker ~origin boundary_parts in
+        if Model.list_terms boundary_charge <> [] then
           {
             walker with
             boundary =

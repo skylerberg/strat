@@ -43,14 +43,20 @@ there. Ghost state is specified in `GHOST_STATE.md`.
 
 | Clause | Guarantee, for every input |
 |---|---|
-| `cost R O(g)` | `actual ≤ c * max(g, 0) + d`, for constants `c, d ≥ 0` of the clause |
-| `cost R <= e` | `actual ≤ e` |
-| `cost R == e` | `actual == e` |
+| `cost R O(g)` | `actual ≤ c * max(g, 0) + d`, for constants `c, d ≥ 0` of the clause; for `time`, `actual + max(ΔΦ, 0)` over the definition's boundary |
+| `cost R <= e` | `actual ≤ e`; for `time`, `actual + max(ΔΦ, 0) ≤ e` |
+| `cost R == e` | `actual == e`; for `time`, `actual + max(ΔΦ, 0) == e` |
 | `cost amortized time O(g)` | `actual + Φ(after) − Φ(before) ≤ c * max(g, 0) + d`, over the definition's boundary |
 | `cost expected R O(f)` | The average of `actual` over every seed is at most `c * max(f, 0) + d`, with the constants of the definition's plain bound on `R` |
 
 `c` and `d` are the clause's *domination constants*, its `Factor` and
-`Offset`. No caller learns their values.
+`Offset`. No caller learns their values. A plain `time` bound covers
+the potential that the definition leaves in its boundary beyond what it
+received, so a plain constructor tells its callers the potential of
+what it builds: a caller charges `bound − max(ΔΦ, 0)`, and the
+potential it then spends through amortized calls cancels against it.
+`max` is taken coefficient by coefficient, which bounds the maximum of
+the total since every monomial is at least zero.
 
 ### Owners, monomials, and atoms
 
@@ -328,6 +334,7 @@ counts an `O` callee and an unbounded call fails at the call.
 |---|---|
 | `O(g)` | `max(g, 0)` to `Factor(owner)`, and 1 to `Offset(owner)` |
 | `<= e` under a `<=` clause, `== e` | `e` to `ε` |
+| Any plain bound, under a `time` clause | The charge above, minus `max(ΔΦ, 0)` over the callee's boundary, coefficient by coefficient |
 | `<= e` under an `==` clause | A ghost chosen between 0 and `e`, so an exact clause never counts a limit as exact |
 | Amortized `O(g)` | As `O(g)`, minus `ΔΦ` over the callee's boundary |
 | Any bound of `g`, under a clause that names `time(g)` | The atom `time(g)` to `ε`, minus `ΔΦ` when the selected bound is amortized (U1, R11) |
@@ -445,8 +452,10 @@ captured variables that it modifies.
 At each `Jump(Return)` and at the end of the body, after exiting every
 enclosing loop, for each clause of the definition:
 
-1. For an amortized clause, add `Φ(boundary now) − Φ(boundary at entry)`
-   to the accounts, with the returned value as the result.
+1. For a `time` clause, add `Φ(boundary now) − Φ(boundary at entry)` to
+   the accounts if the clause is amortized, and its positive part,
+   coefficient by coefficient, if it is plain, with the returned value as
+   the result.
 2. Evaluate the budget: the clause's ghost function with the entry
    values of the parameters, the returned value as `result`, and the
    atoms.
@@ -630,8 +639,7 @@ The prover depends on neither. The pipeline depends on both.
 | `time` | Each primitive operation and each call counts 1 | Each call and each loop iteration counts 1, and a linear intrinsic its length |
 | `amortized` | On `time`, `allocations`, `allocated_bytes` | On `time` only |
 | Potential | Counted in every metric | Counted in `time` only |
-| A plain bound | Covers actual cost plus any increase in potential | Covers actual cost |
-| What a plain caller of an amortized callee counts | The bound plus the entry potential of each lent parameter | The bound minus `ΔΦ` over the callee's boundary |
+| What a plain caller of an amortized callee counts | The bound plus the entry potential of each lent parameter | The bound minus `ΔΦ` over the callee's boundary, which counts the entry potential of what the callee spends |
 | A loop's `cost` clause | Bounds the loop's cost; cannot be `amortized` | Bounds the loop's cost plus the change in potential of the places it changes |
 | A loop with no `cost` clause | Inferred | A `for` loop over a range or collection gets `O(iterations)` or `== 0`; any other loop in a bounded function needs a clause |
 | A lambda's cost | Inferred | The clauses of its function type, else `O(1)` or `== 0` |
