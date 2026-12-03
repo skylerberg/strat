@@ -15,6 +15,7 @@ val list_owners : monomial -> owner list
 type atom =
   | Function_value of { parameter : int; metric : Language.Metric.t }
   | Provider_method of { capability : Path.t; method_ : string; metric : Language.Metric.t }
+  | Provider_potential of Path.t
   | Bound_method of { self_type : Types.ty; method_ : Path.t; metric : Language.Metric.t }
   | Own_bound of { clause : owner; callee : Path.t }
 

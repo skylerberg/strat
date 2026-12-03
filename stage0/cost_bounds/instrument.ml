@@ -119,8 +119,7 @@ let find_provided walker capability =
     walker.provided
 
 let provider_ghost (context : Context.t) capability =
-  Context.find_atom context
-    (Provider_method { capability; method_ = ""; metric = Language.Metric.Time })
+  Context.find_atom context (Provider_potential capability)
 
 let rechoose_provider walker ~origin capability =
   let ghost = provider_ghost walker.context capability in
