@@ -3111,8 +3111,9 @@ let () =
       expect_proven Fixtures.Prover.loop_pushing_lists_of_unknown_length);
   Harness.test "a loop that pushes a callback's values spends the callback's time in each iteration"
     (fun () ->
-      expect_codes Fixtures.Prover.loop_pushing_values_of_a_type_parameter_with_a_small_cost_clause
-        [ "prover.cost"; "prover.cost" ]);
+      expect_not_proven
+        Fixtures.Prover.loop_pushing_values_of_a_type_parameter_with_a_small_cost_clause
+        "prover.cost");
   Harness.test "a function that pushes a callback's values in a loop spends the loop's cost"
     (fun () ->
       expect_not_proven Fixtures.Prover.loop_pushing_values_of_a_type_parameter_within_a_small_bound
