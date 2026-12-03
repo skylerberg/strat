@@ -10,6 +10,7 @@ type named = { path : Path.t; clauses : clause list; signature : Types.signature
 type t =
   | Named of named
   | Bound_method of { self_type : Types.ty; method_ : Path.t }
+  | By_fields of { trait : Types.trait_reference; name : string; self_type : Types.ty }
   | Provider_method of { capability : Path.t; name : string }
   | Function_value of Mir.operand
   | Intrinsic of Intrinsic.operation
@@ -72,6 +73,14 @@ let resolve_named (lookups : Context.lookups) path instantiation ~fixed =
   in
   { path; clauses = list_clauses lookups path ~substitution; signature }
 
+let is_derived_impl (lookups : Context.lookups) impl =
+  match Interface.Definition.find_impl_interface lookups.interface impl with
+  | Some { for_type = Named { path; _ }; implements; _ } -> (
+      match Interface.Definition.find_interface lookups.interface path with
+      | Some (Type_interface { derives; _ }) -> List.exists (Path.equal implements.trait) derives
+      | Some _ | None -> false)
+  | Some _ | None -> false
+
 let rec resolve (lookups : Context.lookups) (target : Mir.operand Mir.target) =
   match target with
   | Function { path; instantiation } ->
@@ -81,12 +90,19 @@ let rec resolve (lookups : Context.lookups) (target : Mir.operand Mir.target) =
         Interface.Impls.resolve_evidence lookups.interface Types.no_substitution ~self_type ~trait
           evidence
       with
+      | (Impl { impl; _ } | Derived_for_view { viewed = impl; _ }) when is_derived_impl lookups impl
+        ->
+          By_fields { trait; name; self_type = Types.erase_views self_type }
       | Impl { impl; substitution } | Derived_for_view { viewed = impl; substitution } ->
           Named
             (resolve_named lookups
                (Path.Method { owner = impl; name })
                instantiation ~fixed:substitution)
-      | Bound -> Bound_method { self_type; method_ = Path.Method { owner = trait.trait; name } })
+      | Bound -> (
+          match Types.erase_views self_type with
+          | Parameter _ | Projection _ ->
+              Bound_method { self_type; method_ = Path.Method { owner = trait.trait; name } }
+          | built_in -> By_fields { trait; name; self_type = built_in }))
   | Capability_method { capability; name } -> Provider_method { capability; name }
   | Intrinsic { operation; type_arguments } when Intrinsic.has_contract operation ->
       resolve lookups

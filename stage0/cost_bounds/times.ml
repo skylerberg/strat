@@ -84,6 +84,7 @@ and of_term_at ~evaluating (context : Context.t) metric target ~substitution ~pr
                   (Context.find_atom context
                      (Provider_method { capability; method_ = name; metric })))))
   | Function_value operand -> function_value operand
+  | By_fields _ -> None
   | Intrinsic _ -> Some Model.nothing
 
 let of_named context named metric = of_named_at ~evaluating:[] context named metric

@@ -142,9 +142,9 @@ let find_generated_check_code : Ghost.generated_check -> Diagnostic.Code.prover 
   | Constant_charges_fit | All_charges_fit | No_constant_charges | Exact_charges_fit
   | Exact_charges_equal | Loop_clause_holds | Default_loop_clause_holds
   | Default_lambda_clause_holds | Loop_needs_cost_clause | Call_has_no_bound
-  | Unknown_function_value | Unbounded_intrinsic | Untracked_call | Callee_cost_undefined
-  | Cycle_of_constants | Negative_potential | Published_bound_below_potential
-  | Expected_bound_averages | Quantifier_cost_varies ->
+  | Unknown_function_value | Unbounded_intrinsic | Unknown_block_size | Untracked_call
+  | Callee_cost_undefined | Cycle_of_constants | Negative_potential
+  | Published_bound_below_potential | Expected_bound_averages | Quantifier_cost_varies ->
       Cost
 
 let describe_generated_check : Ghost.generated_check -> string = function
@@ -171,6 +171,9 @@ let describe_generated_check : Ghost.generated_check -> string = function
       "Nothing states the cost of this function value: it is neither a parameter nor passed \
        directly."
   | Unbounded_intrinsic -> "The cost of this operation is unbounded."
+  | Unknown_block_size ->
+      "The size of this block is fixed only when the code is generated, so a `<=` or `==` bound on \
+       `allocated_bytes` cannot count it. Bound it with `O`."
   | Untracked_call ->
       "This call may reach the counted target in a way that no bound states, such as through a \
        lambda."

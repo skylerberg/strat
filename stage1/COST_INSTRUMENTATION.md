@@ -268,9 +268,9 @@ compile error in the pass until it states its rule.
 | Rvalue | `time` | `allocations` | `allocated_bytes` |
 |---|---|---|---|
 | `Operation` | By `Intrinsic.classify_cost`: zero when constant; the length of the storage at its operand when linear; when unbounded, a check that fails | By `classify_cost` | By `classify_cost` |
-| `Construct` of an indirect variant | 0 | 1 | 1 unit, or the block's size under an exact clause |
+| `Construct` of an indirect variant | 0 | 1 | 1 unit under `O`; under `<=` or `==`, the check `UnknownBlockSize` |
 | `Construct` of any other type, `Array`, `Compare`, `Not`, `IsVariant`, `Convert`, `Operand`, `FunctionValue`, `Lambda`, `ValueParameter` | 0 | 0 | 0 |
-| `Copy` of a text or element literal | 1 | 1 when not empty | The text's length, or the elements' size, under an exact clause; 1 unit under `O` |
+| `Copy` of a text or element literal | 1 | 1 when not empty | 1 unit under `O` when not empty; under `<=` or `==`, the text's length, and for elements the check `UnknownBlockSize` |
 | `Copy` of any other value | The charge of a call of the type's `copy`; see "Calls" | The same | The same |
 | `Specification(Quantified)` over a range or collection | See "Executable quantifiers" | | |
 | Any other `Specification` | Never in a body; a compiler bug | | |
@@ -294,8 +294,8 @@ is the check `QuantifierCostVaries`.
 | Target | Charged by |
 |---|---|
 | A named function or method | Its clauses on the resource, with its parameters bound to the call's arguments |
-| A derived method | One step, plus a call of the same method on each field; a derived method of a type defined through itself has no bound, a check that fails |
-| `Copy` of a storage | One step, plus `length` steps, plus a call of the element's `copy` for each element; one allocation when the length is not zero |
+| A derived method, or the `copy` of a type that is `Copyable` by its fields | One step, plus the same method on each field, where a field's `copy` is charged as a `Copy` of the field; a copy of an indirect variant also allocates its block, as its `Construct` does. A type that the expansion reaches again is defined through itself and has no bound, a check that fails |
+| `Copy` of a storage | One step, plus `length` steps, plus a call of the element's `copy` for each element. At most one allocation, so an `==` bound on `allocations` cannot count it; `capacity` units of `allocated_bytes` under `O`, and the check `UnknownBlockSize` under `<=` or `==` |
 | An intrinsic | Its clauses in `intrinsic_contracts`, as any callee. An intrinsic whose cost a potential pays, such as `storage_set_capacity`, states an exact bound, so coins pay for it (R4). |
 | A capability method through a `provide` block | The provided `impl`'s clauses, in its constants |
 | A capability method through the definition's own provider | The method's declared clauses, with `time(K.method)` as an atom |
@@ -348,7 +348,7 @@ is resolved at the call:
 | Term in the callee's clause | Value at the call |
 |---|---|
 | `time(f)` for a function parameter `f` | The charge of the function passed for `f`: a lambda's or named function's constants, or the caller's own atom |
-| `time(T.method)` for a type parameter `T` | The instantiation's method: its constants, its exact limit (R8), or the caller's own atom when the instantiation is the caller's type parameter |
+| `time(T.method)` for a type parameter `T` | The instantiation's method: its constants, its exact limit (R8), or the caller's own atom when the instantiation is the caller's type parameter. A method charged by fields has no value, since its charge depends on the value |
 | `time(g)` for a named callee | `g`'s constants, or its exact limit (R8) |
 
 A term whose instantiated bound mentions a parameter has no value, and
@@ -526,6 +526,7 @@ the construct that causes it.
 | `CallHasNoBound` | The call | A call that the clause cannot count |
 | `UnknownFunctionValue` | The call | A call of a function value whose cost nothing states |
 | `UnboundedIntrinsic` | The operation | An intrinsic whose cost is unbounded |
+| `UnknownBlockSize` | The allocation | A block counted by a `<=` or `==` bound on `allocated_bytes`, whose size is fixed only when the code is generated |
 | `UntrackedCall` | The call | A `calls` count that misses calls |
 | `CalleeCostUndefined` | The clause's use | `time(g)` for a callee whose bound mentions a parameter |
 | `CycleOfConstants` | The charge | Constants that would have to be chosen before themselves |

@@ -12,6 +12,7 @@ type generated_check =
   | Call_has_no_bound
   | Unknown_function_value
   | Unbounded_intrinsic
+  | Unknown_block_size
   | Untracked_call
   | Callee_cost_undefined
   | Cycle_of_constants
