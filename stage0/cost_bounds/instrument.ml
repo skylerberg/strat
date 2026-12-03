@@ -724,21 +724,25 @@ let select_calls walker clause (target : Core.calls_target) invocation =
   | Charged charge -> Charged (Model.plus (Model.of_term Model.exact direct) charge)
   | Fails check -> Fails check
 
+let fixes_cost : Types.cost_bound -> bool = function
+  | Exactly_cost _ -> true
+  | No_more_than limit -> Z.equal limit Z.zero
+  | Order_of -> false
+
 let select_indirect walker clause operand =
   match (metric_of clause, Mir.extract_operand_type operand) with
   | Some metric, Types.Function function_type -> (
       match
         List.find_opt
-          (fun (cost : Types.cost) -> cost.resource = Metric metric && not cost.amortized)
+          (fun (cost : Types.cost) ->
+            cost.resource = Metric metric && not (cost.amortized || cost.expected))
           function_type.costs
       with
-      | Some { bound = Exactly_cost limit; _ } ->
+      | Some { bound = (Exactly_cost limit | No_more_than limit) as bound; _ }
+        when fixes_cost bound || not (is_exact_shape clause.shape) ->
           Charged (Model.of_term Model.exact (Term.Integer limit))
-      | (Some { bound = No_more_than _ | Order_of; _ } | None) when is_exact_shape clause.shape ->
-          Fails Upper_bound_only
-      | Some { bound = No_more_than limit; _ } ->
-          Charged (Model.of_term Model.exact (Term.Integer limit))
-      | Some { bound = Order_of; _ } | None -> (
+      | (Some _ | None) when is_exact_shape clause.shape -> Fails Upper_bound_only
+      | Some _ | None -> (
           match function_value_charge walker metric operand with
           | Some charge -> Charged charge
           | None -> Fails Unknown_function_value))
@@ -1544,7 +1548,8 @@ let default_loop_clause walker (loop : Mir.loop) (enclosing : clause) ~count ~it
         (Order
            (Remaining
               { count; iterations; scale = Ghosts.declare_counter ghosts ~origin:loop.origin }))
-  | Some _, (At_most _ | Exactly _), _ -> make (Exactly (Fixed Term.zero))
+  | Some _, At_most _, _ -> make (At_most (Fixed Term.zero))
+  | Some _, Exactly _, _ -> make (Exactly (Fixed Term.zero))
   | None, Order _, Some formula ->
       Some
         (potential_clause walker loop ~resource:enclosing.resource
@@ -2427,7 +2432,8 @@ let lambda_clauses walker ~lambda (function_type : Types.function_type) ~origin 
         let shape =
           match enclosing.shape with
           | Order _ -> Order (Fixed Term.one)
-          | At_most _ | Exactly _ -> Exactly (Fixed Term.zero)
+          | At_most _ -> At_most (Fixed Term.zero)
+          | Exactly _ -> Exactly (Fixed Term.zero)
         in
         match enclosing.resource with
         | Calls _ -> clauses

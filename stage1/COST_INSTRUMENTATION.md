@@ -533,9 +533,11 @@ one, so it is `UnknownFunctionValue`.
 
 A call of a function parameter is charged its type's bound on the
 clause's metric, or its atom when the type states only an `O` bound or
-none. An exact clause counts the call only when the type states an `==`
-bound: a `<=` bound or an atom bounds the call from above, and the call
-may spend less, so it is `UpperBoundOnly`.
+none. An expected bound is an average, not a bound on one call, so it is
+never charged. An exact clause counts the call only when the type fixes
+its cost: an `==` bound, or `<= 0`, since no cost is negative. Any other
+`<=` bound or an atom bounds the call from above, and the call may spend
+less, so it is `UpperBoundOnly`.
 
 ### Derived methods
 
@@ -576,7 +578,7 @@ ghosts that calls in the loop choose again.
 | Loop | Clauses |
 |---|---|
 | A loop with a `cost` clause on the resource | Its clauses |
-| A `for` loop over a range or a collection, with no clause on a resource that the enclosing region counts | Default clauses: `cost R O(n * s)` when the enclosing region has an `O` clause on `R`, and `cost R == 0` when it has a `<=` or `==` clause on `R`, where `n` is the loop's count and the potential at a head is `n` minus the iterations started, times `s` |
+| A `for` loop over a range or a collection, with no clause on a resource that the enclosing region counts | Default clauses: `cost R O(n * s)` when the enclosing region has an `O` clause on `R`, `cost R <= 0` when it has a `<=` clause on `R`, and `cost R == 0` when it has an `==` clause on `R`, where `n` is the loop's count and the potential at a head is `n` minus the iterations started, times `s` |
 | Any other loop with one integer `decreases` measure `m`, whose `when` condition the enclosing clause's implies, with no clause on a resource that the enclosing region counts with an `O` clause | The default clause `cost R O(m * s)`: its potential at a head is the measure times `s` |
 | Any other loop with no clause on a resource that the enclosing region counts | The check `LoopNeedsCostClause`, asserted before the loop (D2) |
 
@@ -679,7 +681,8 @@ recursion cycle inside a lambda is `CycleOfConstants`, since a callee
 may multiply the lambda's time by a constant of its own. A lambda whose
 function type states no clause on a resource that the enclosing
 definition counts gets the default `cost R O(1)` under an enclosing `O`
-clause and `cost R == 0` under an exact one. A callee's use of a
+clause, `cost R <= 0` under a `<=` clause, and `cost R == 0` under an
+`==` clause. A callee's use of a
 lambda's `time` is charged the lambda's stated exact limit when its type
 states one, and otherwise the lambda's own constants, which are fixed
 before the enclosing definition's (U6). A lambda's boundary is its
