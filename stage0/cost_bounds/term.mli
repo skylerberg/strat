@@ -5,6 +5,7 @@ type t =
   | Read of Mir.operand
   | Prior of t
   | Measured of Types.ty
+  | Empty_sequence of Types.ty
   | Result of Types.ty
   | Visited of Types.ty
   | Field of { value : t; field : string; type_ : Types.ty }

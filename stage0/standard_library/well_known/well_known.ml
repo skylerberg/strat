@@ -118,6 +118,7 @@ type method_ =
   | From_template_is_valid_template
   | From_elements_from_elements
   | From_entries_from_entries
+  | Sequence_empty
   | Sequence_length
   | Sequence_range
   | Sequence_sum
@@ -310,6 +311,7 @@ let methods =
     (From_template_is_valid_template, From_template, "is_valid_template");
     (From_elements_from_elements, From_elements, "from_elements");
     (From_entries_from_entries, From_entries, "from_entries");
+    (Sequence_empty, Sequence, "empty");
     (Sequence_length, Sequence, "length");
     (Sequence_range, Sequence, "range");
     (Sequence_sum, Sequence, "sum");

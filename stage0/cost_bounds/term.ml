@@ -5,6 +5,7 @@ type t =
   | Read of Mir.operand
   | Prior of t
   | Measured of Types.ty
+  | Empty_sequence of Types.ty
   | Result of Types.ty
   | Visited of Types.ty
   | Field of { value : t; field : string; type_ : Types.ty }
@@ -70,7 +71,9 @@ let counter ghost = Ghost { ghost; type_ = Types.Integer }
 
 let map_children transform term =
   match term with
-  | Integer _ | Boolean _ | Ghost _ | Read _ | Measured _ | Result _ | Visited _ -> term
+  | Integer _ | Boolean _ | Ghost _ | Read _ | Measured _ | Empty_sequence _ | Result _ | Visited _
+    ->
+      term
   | Prior earlier -> Prior (transform earlier)
   | Field { value; field; type_ } -> Field { value = transform value; field; type_ }
   | Variant_field { value; variant; field; type_ } ->
@@ -102,10 +105,14 @@ let list_children term =
        term);
   List.rev !children
 
+let sequence_of element =
+  Types.Named { path = Well_known.make_path Sequence; arguments = [ Type element ] }
+
 let rec type_of = function
   | Integer _ | Sum _ | Add _ | Subtract _ | Multiply _ | Max _ -> Types.Integer
   | Boolean _ | Is_variant _ | Compare _ | Not _ | Connective _ -> Types.bool
   | Read operand -> Mir.extract_operand_type operand
+  | Empty_sequence element -> sequence_of element
   | Prior earlier -> type_of earlier
   | Ghost { type_; _ }
   | Measured type_
@@ -235,6 +242,38 @@ let rec compile_into builder emit term : Mir.operand =
       | None ->
           Compiler_bug.raise_bug ~stage:"cost_bounds"
             "a ghost statement reads the value that a potential's ghost function measures")
+  | Empty_sequence element ->
+      let sequence = sequence_of element in
+      let local = add_local builder sequence in
+      emit
+        ({
+           kind =
+             Basic
+               (Call
+                  {
+                    destination = Some (make_place local);
+                    call =
+                      {
+                        callee =
+                          {
+                            target =
+                              Function
+                                {
+                                  path = Well_known.make_method_path Sequence_empty;
+                                  instantiation =
+                                    { type_arguments = [ Type element ]; capability_arguments = [] };
+                                };
+                            uses = Types.no_capabilities;
+                          };
+                        arguments = [];
+                        node = node_of_origin builder.origin;
+                        origin = builder.origin;
+                      };
+                  });
+           origin = builder.origin;
+         }
+          : Mir.statement);
+      use builder local sequence
   | Result type_ -> compute type_ (Specification Result)
   | Visited type_ -> compute type_ (Specification Visited)
   | Field { value; field; type_ } -> project value (Field field) type_

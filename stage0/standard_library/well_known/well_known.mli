@@ -118,6 +118,7 @@ type method_ =
   | From_template_is_valid_template
   | From_elements_from_elements
   | From_entries_from_entries
+  | Sequence_empty
   | Sequence_length
   | Sequence_range
   | Sequence_sum
