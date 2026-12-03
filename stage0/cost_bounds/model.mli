@@ -9,8 +9,6 @@ type monomial
 val exact : monomial
 val is_exact : monomial -> bool
 val of_constant : constant -> monomial
-val times : monomial -> monomial -> monomial
-val list_constants : monomial -> constant list
 val compare_monomials : monomial -> monomial -> int
 val list_owners : monomial -> owner list
 

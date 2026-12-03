@@ -58,13 +58,6 @@ let at_least_zero = function
   | Integer value -> Integer (Z.max value Z.zero)
   | term -> Max (term, zero)
 
-let conjunction = function
-  | [] -> Boolean true
-  | first :: rest -> List.fold_left (fun left right -> Connective (And, left, right)) first rest
-
-let implies premise conclusion =
-  match premise with Boolean true -> conclusion | _ -> Connective (Implies, premise, conclusion)
-
 let choose ~condition then_ else_ =
   match condition with
   | Boolean true -> then_

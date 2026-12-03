@@ -32,7 +32,6 @@ let exact = []
 let is_exact monomial = monomial = []
 let of_constant constant = [ constant ]
 let times first second = List.stable_sort compare_constants (first @ second)
-let list_constants monomial = monomial
 let compare_monomials = List.compare compare_constants
 
 let list_owners monomial =

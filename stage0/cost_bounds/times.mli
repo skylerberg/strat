@@ -1,4 +1,3 @@
-val substitute_target : Types.substitution -> Mir.operand Mir.target -> Mir.operand Mir.target
 val of_named : Context.t -> Callees.named -> Language.Metric.t -> Model.charge option
 
 val of_term :

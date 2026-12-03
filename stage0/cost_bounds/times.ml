@@ -68,7 +68,7 @@ let rec of_named_at ~depth (context : Context.t) (named : Callees.named) metric 
           | At_most _ | Exactly _ -> Some value)
 
 and of_term_at ~depth (context : Context.t) metric target ~substitution ~provided ~function_value =
-  match Callees.resolve context (substitute_target substitution target) with
+  match Callees.resolve context.lookups (substitute_target substitution target) with
   | Named named -> of_named_at ~depth context named metric
   | Bound_method { self_type; method_ } ->
       Some

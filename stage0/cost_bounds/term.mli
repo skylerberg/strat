@@ -33,8 +33,6 @@ val subtract : t -> t -> t
 val multiply : t -> t -> t
 val sum : t list -> t
 val at_least_zero : t -> t
-val conjunction : t list -> t
-val implies : t -> t -> t
 val choose : condition:t -> t -> t -> t
 val counter : int -> t
 val node_of_origin : Source.origin -> Mir.node

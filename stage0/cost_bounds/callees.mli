@@ -14,6 +14,8 @@ type t =
   | Function_value of Mir.operand
   | Intrinsic of Intrinsic.operation
 
-val list_clauses : Context.t -> Path.t -> substitution:Types.substitution -> clause list
-val resolve : Context.t -> Mir.operand Mir.target -> t
-val resolve_named : Context.t -> Path.t -> Types.instantiation -> fixed:Types.substitution -> named
+val list_clauses : Context.lookups -> Path.t -> substitution:Types.substitution -> clause list
+val resolve : Context.lookups -> Mir.operand Mir.target -> t
+
+val resolve_named :
+  Context.lookups -> Path.t -> Types.instantiation -> fixed:Types.substitution -> named

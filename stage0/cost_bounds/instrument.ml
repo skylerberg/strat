@@ -18,7 +18,6 @@ type clause = {
 type part = { value : Mir.operand option; provider : Path.t option; type_ : Types.ty }
 
 type loop_frame = {
-  node : Mir.node;
   parts : part list;
   entry_potential : (Model.monomial * int) list;
   measured : (Model.monomial * int) list;
@@ -40,6 +39,7 @@ type boundary = {
 type walker = {
   context : Context.t;
   definition_body : Mir.body;
+  lambdas : Mir.body array;
   body : Mir.body;
   region : region;
   provided : (Mir.provided_capability * Mir.operand) list;
@@ -204,7 +204,7 @@ let function_value_charge walker metric (operand : Mir.operand) =
 let provided_named walker capability name =
   Option.map
     (fun ((provided : Mir.provided_capability), _) ->
-      Callees.resolve_named walker.context
+      Callees.resolve_named walker.context.lookups
         (Path.Method { owner = provided.impl; name })
         { type_arguments = []; capability_arguments = [] }
         ~fixed:provided.arguments)
@@ -216,7 +216,7 @@ let passed_function_charge walker metric (argument : Mir.argument) =
       Some (Model.domination_constant (Lambda_of { definition = walker.context.definition; body }))
   | Some (Function_reference { path; _ }) ->
       Times.of_named walker.context
-        (Callees.resolve_named walker.context path
+        (Callees.resolve_named walker.context.lookups path
            { type_arguments = []; capability_arguments = [] }
            ~fixed:Types.no_substitution)
         metric
@@ -503,6 +503,140 @@ let boundary_parts walker (call : Mir.call) ~destination =
   in
   (before, after)
 
+let source_of_operand walker (operand : Mir.operand) =
+  match operand with
+  | Use { place = { root = Local local; projections = [] }; _ }
+  | Borrow { place = { root = Local local; projections = [] }; _ }
+  | Take { place = { root = Local local; projections = [] }; _ } -> (
+      match walker.body.locals.(local).kind with
+      | Source { local = source; _ } -> Some source
+      | Temporary | Lent _ -> None)
+  | Use _ | Borrow _ | Take _ | Immediate _ -> None
+
+let captures_source walker lambda source =
+  let body : Mir.body = walker.lambdas.(lambda) in
+  List.exists
+    (fun capture ->
+      match body.locals.(capture).kind with
+      | Source { local; _ } -> local = source
+      | Temporary | Lent _ -> false)
+    body.captures
+
+let is_call_of_target walker (target : Core.calls_target) (call : Mir.call) =
+  match (target, call.callee.target) with
+  | Function_parameter parameter, Indirect operand ->
+      source_of_operand walker operand = Some parameter
+  | Capability capability, Capability_method { capability = called; _ } ->
+      Path.equal capability called && Option.is_none (find_provided walker called)
+  | ( Capability_method (capability, name),
+      Capability_method { capability = called; name = called_name } ) ->
+      Path.equal capability called && String.equal name called_name
+      && Option.is_none (find_provided walker called)
+  | _ -> false
+
+let uses_capability (uses : Types.capability_set) capability =
+  List.exists (Path.equal capability) (list_capabilities uses)
+
+let impl_uses_capability (context : Context.t) impl capability =
+  match Interface.Definition.find_impl_interface context.lookups.interface impl with
+  | Some interface ->
+      uses_capability interface.impl_uses capability
+      || List.exists
+           (fun name ->
+             match
+               Interface.Impls.read_signature context.lookups.interface
+                 (Path.Method { owner = impl; name })
+             with
+             | Some signature -> uses_capability signature.uses capability
+             | None -> false)
+           interface.impl_methods
+  | None -> true
+
+let read_contract_parameters (context : Context.t) path =
+  match Mir.read_contract context.lookups.mir path with
+  | Some { form; _ } -> form.parameters
+  | None -> []
+
+let select_calls_bound walker clause (named : Callees.named) ~call ~destination_index ~receives =
+  let candidates =
+    List.filter
+      (fun (candidate : Callees.clause) ->
+        match candidate.cost.resource with Calls target -> receives target | Metric _ -> false)
+      named.clauses
+  in
+  match candidates with
+  | [] -> Fails Untracked_call
+  | _ ->
+      let arguments_count = List.length call.Mir.arguments in
+      select_least candidates
+        ~charge:(fun candidate ->
+          charge_of_bound walker clause candidate ~call ~destination_index ~arguments_count
+            ~before_after:None)
+        ~growth:(fun _ -> None)
+
+let select_calls walker clause (target : Core.calls_target) (call : Mir.call) ~destination_index =
+  let direct = if is_call_of_target walker target call then Term.one else Term.zero in
+  let reach =
+    match (target, Callees.resolve walker.context.lookups call.callee.target) with
+    | Function_parameter parameter, resolved -> (
+        let passed =
+          List.filter_map
+            (fun (position, (argument : Mir.argument)) ->
+              let passes_value = source_of_operand walker argument.value = Some parameter in
+              let lambda_captures =
+                match argument.function_ with
+                | Some (Lambda_expression { body; _ }) -> captures_source walker body parameter
+                | Some (Function_reference _) | None -> false
+              in
+              if lambda_captures then Some None
+              else if passes_value then Some (Some position)
+              else None)
+            (List.mapi (fun position argument -> (position, argument)) call.arguments)
+        in
+        match (passed, resolved) with
+        | [], _ -> Charged Model.nothing
+        | _, _ when List.exists Option.is_none passed -> Fails Untracked_call
+        | _, Named named ->
+            let parameters = read_contract_parameters walker.context named.path in
+            List.fold_left
+              (fun total position ->
+                match (total, Option.bind position (List.nth_opt parameters)) with
+                | Fails _, _ -> total
+                | Charged _, None -> Fails Untracked_call
+                | Charged sum, Some (callee_parameter : Mir.parameter) -> (
+                    match
+                      select_calls_bound walker clause named ~call ~destination_index
+                        ~receives:(function
+                        | Function_parameter received -> received = callee_parameter.local
+                        | Capability _ | Capability_method _ -> false)
+                    with
+                    | Charged charge -> Charged (Model.plus sum charge)
+                    | Fails check -> Fails check))
+              (Charged Model.nothing) passed
+        | _, (Bound_method _ | Provider_method _ | Function_value _ | Intrinsic _) ->
+            Fails Untracked_call)
+    | (Capability capability | Capability_method (capability, _)), resolved -> (
+        let method_ = match target with Capability_method (_, name) -> Some name | _ -> None in
+        if not (uses_capability call.callee.uses capability) then Charged Model.nothing
+        else
+          match (find_provided walker capability, resolved) with
+          | Some (provided, _), _ ->
+              if impl_uses_capability walker.context provided.impl capability then
+                Fails Untracked_call
+              else Charged Model.nothing
+          | None, Named named ->
+              select_calls_bound walker clause named ~call ~destination_index ~receives:(function
+                | Capability received -> Path.equal received capability
+                | Capability_method (received, name) ->
+                    Path.equal received capability && method_ = Some name
+                | Function_parameter _ -> false)
+          | None, Provider_method _ -> Charged Model.nothing
+          | None, (Bound_method _ | Function_value _ | Intrinsic _) -> Fails Untracked_call)
+  in
+  match reach with
+  | Charged charge -> Charged (Model.plus (Model.of_term Model.exact direct) charge)
+  | Fails check -> Fails check
+
 let charge_named_call walker (call : Mir.call) (named : Callees.named) ~destination =
   let origin = call.origin in
   let base_arguments =
@@ -543,7 +677,7 @@ let charge_named_call walker (call : Mir.call) (named : Callees.named) ~destinat
         | Metric _ ->
             select_for_named walker clause named ~call ~destination_index ~arguments_count
               ~before_after
-        | Calls _ -> Charged Model.nothing)
+        | Calls target -> select_calls walker clause target call ~destination_index)
   in
   let snapshot_statements = List.map (fun (_, _, statement) -> statement) snapshots in
   let reproviding =
@@ -610,7 +744,7 @@ let select_atom walker clause atom_of =
 
 let select_call walker clause (call : Mir.call) ~destination_index ~before_after =
   let arguments_count = List.length call.arguments in
-  match Callees.resolve walker.context call.callee.target with
+  match Callees.resolve walker.context.lookups call.callee.target with
   | Named named ->
       select_for_named walker clause named ~call ~destination_index ~arguments_count ~before_after
   | Bound_method { self_type; method_ } ->
@@ -629,7 +763,7 @@ let select_call walker clause (call : Mir.call) ~destination_index ~before_after
         (List.map (fun (argument : Mir.argument) -> argument.value) call.arguments)
 
 let charge_call walker (call : Mir.call) ~destination =
-  match Callees.resolve walker.context call.callee.target with
+  match Callees.resolve walker.context.lookups call.callee.target with
   | Named named -> charge_named_call walker call named ~destination
   | Provider_method { capability; name } when Option.is_some (provided_named walker capability name)
     ->
@@ -649,7 +783,9 @@ let charge_call walker (call : Mir.call) ~destination =
         | _ -> []
       in
       ( charge_region walker ~origin:call.origin ~arguments (fun clause ->
-            select_call walker clause call ~destination_index:None ~before_after:None),
+            match clause.resource with
+            | Metric _ -> select_call walker clause call ~destination_index:None ~before_after:None
+            | Calls target -> select_calls walker clause target call ~destination_index:None),
         reproviding )
 
 let is_indirect_variant (context : Context.t) (ty : Types.ty) variant =
@@ -1123,7 +1259,6 @@ let enter_loop walker ~(loop : Mir.loop) ~blocks ~is_counted ~count =
   let parts = changed_parts walker blocks ~origin in
   let frame =
     {
-      node = loop.node;
       parts;
       entry_potential = declare_measurement walker ~origin parts;
       measured = declare_measurement walker ~origin parts;
@@ -1575,7 +1710,7 @@ let definition_clauses (context : Context.t) =
         goal_kind = Written_clause;
         accounts = [];
       })
-    (Callees.list_clauses context context.definition ~substitution:Types.no_substitution)
+    (Callees.list_clauses context.lookups context.definition ~substitution:Types.no_substitution)
 
 let parameter_mode (body : Mir.body) local : Language.Mode.t =
   match body.locals.(local).kind with
@@ -1679,21 +1814,19 @@ let instrument_lambda walker ~lambda ~function_type (body : Mir.body) =
   instrument_body lambda_walker body ~entry:(fun () -> [])
 
 let instrument (lookups : Context.lookups) ~definition (code : Mir.t) =
-  let ghosts = Ghosts.create code in
-  let origin =
-    match code.body.code.statements with
-    | first :: _ -> first.origin
-    | [] -> if Array.length code.body.locals > 0 then code.body.locals.(0).origin else Written 0
-  in
-  let context = Context.create lookups ~definition ~ghosts ~origin in
-  match definition_clauses context with
+  match Callees.list_clauses lookups definition ~substitution:Types.no_substitution with
   | [] -> code
-  | clauses ->
+  | first :: _ ->
+      let ghosts = Ghosts.create code in
+      let origin = first.cost.origin in
+      let context = Context.create lookups ~definition ~ghosts ~origin in
+      let clauses = definition_clauses context in
       let is_amortized = List.exists (fun clause -> clause.is_amortized) clauses in
       let walker =
         {
           context;
           definition_body = code.body;
+          lambdas = code.lambdas;
           body = code.body;
           region = { clauses; kind = Definition_region; enclosing = None };
           provided = [];
