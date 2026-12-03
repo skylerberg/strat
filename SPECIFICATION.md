@@ -2396,10 +2396,18 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
   ```
 
 - **A loop without a `cost` clause** on a resource that the enclosing
-  function counts takes one by default if it is a `for` loop over a range
-  or a collection: `cost R O(n)`, where `n` is the loop's count, paid on
-  entry, under an `O(...)` clause, and `cost R == 0` under a `<=` or `==`
-  clause. Any other loop needs a `cost` clause on every resource that the
+  function counts takes one by default:
+  - a `for` loop over a range or a collection: `cost R O(n * s)`, where `n`
+    is the loop's count, under an `O(...)` clause, and `cost R == 0` under a
+    `<=` or `==` clause;
+  - any other loop with one integer `decreases` measure `m`:
+    `cost R O(m * s)` under an `O(...)` clause.
+
+  `s` is one plus each cost that the loop's iterations charge without
+  bounding it: the time of a function value, of a capability method through
+  the function's own provider, or of a type parameter's method. So a loop
+  whose iterations each cost a constant amount, counting such calls, needs
+  no clause. Any other loop needs a `cost` clause on every resource that the
   enclosing function counts.
 - **A loop's `cost` excludes the final terminating test,** whose cost is
   added after the loop:

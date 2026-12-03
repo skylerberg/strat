@@ -29,6 +29,7 @@ there. Ghost state is specified in `GHOST_STATE.md`.
 | Haslbeck, Nipkow, *Hoare Logics for Time Bounds* (TACAS 2018) | Verification conditions for the potential method, discharged by an ordinary verifier. The `while` rule: the potential at the head pays for the body and the potential at the next head, `Φ(s) ≥ cost(body) + Φ(s')`. |
 | Leino, Rümmer, *A Polymorphic Intermediate Verification Language: Design and Logical Encoding* (TACAS 2010), and Dafny's `old@L` | A front end reads a value at an earlier point, Dafny's `old@L(e)`, Why3's `e at L`, by copying it into a snapshot variable at that point. A variable declared without a value starts arbitrary, so the snapshot needs no initial value. |
 | Johnsson, *Lambda Lifting* (FPCA 1985) | A lifted function's parameters are the free variables of its body, computed from the body, not listed by hand. |
+| Gulwani, Mehra, Chilimbi, *SPEED: Precise and Efficient Static Estimation of Program Computational Complexity* (POPL 2009); Sinn, Zuleger, Veith, *A Simple and Scalable Static Analysis for Bound Analysis and Amortized Complexity Analysis* (CAV 2014) | A loop's ranking function bounds the iterations left, so a loop whose iterations each cost a constant needs no written bound: its potential is its measure. |
 
 ## Departures from the sources
 
@@ -468,8 +469,21 @@ ghosts that calls in the loop choose again.
 | Loop | Clauses |
 |---|---|
 | A loop with a `cost` clause on the resource | Its clauses |
-| A `for` loop over a range or a collection, with no clause on a resource that the enclosing region counts | Default clauses: `cost R O(n)` when the enclosing region has an `O` clause on `R`, and `cost R == 0` when it has a `<=` or `==` clause on `R`, where `n` is the loop's count and the potential at a head is `n` minus the iterations started |
+| A `for` loop over a range or a collection, with no clause on a resource that the enclosing region counts | Default clauses: `cost R O(n * s)` when the enclosing region has an `O` clause on `R`, and `cost R == 0` when it has a `<=` or `==` clause on `R`, where `n` is the loop's count and the potential at a head is `n` minus the iterations started, times `s` |
+| Any other loop with one integer `decreases` measure `m`, with no clause on a resource that the enclosing region counts with an `O` clause | The default clause `cost R O(m * s)`: its potential at a head is the measure times `s` |
 | Any other loop with no clause on a resource that the enclosing region counts | The check `LoopNeedsCostClause`, asserted before the loop (D2) |
+
+`s` is the loop's *scale*: one plus each atom that the loop charges to
+the default clause, other than a provider's potential. A loop whose
+iterations each make a constant number of steps, of calls in constants
+fixed earlier, and of charges of each atom, meets its default: the
+measure drops by at least one in each iteration, so the potential drops
+by at least `s`, and each iteration's charges are at most `2^17 * s`.
+The atoms are known only once the body is walked, so `s` is a ghost,
+assigned before the loop when the loop is finished; a `return` inside
+the loop charges the exit by reading the ghost. Charges that a `while`
+condition makes to its `pending` account carry their atoms with them
+when they are transferred to the loop.
 
 #### The clause's value
 
@@ -481,9 +495,14 @@ ghosts that calls in the loop choose again.
 | A head | `Φ(head)`, in the loop's invariant | Bound by the prover's loop rule: a range loop's variable as the next index, `visited` as the values of prior iterations |
 | An exit | `Φ(exit)`, the refund | Defined for a *refundable* clause, one that reads only variables defined before the loop. A `while` loop's normal exit takes the value at the head where its condition failed, captured at the start of each evaluation of the condition, since the condition may change the clause's inputs. Any other exit takes the value where it leaves. Zero for a clause that is not refundable. |
 
-A default `O(n)` clause has `E = n` and `Φ(head) = n − iterations`, and
-is not refundable, so the code around the loop is charged its count. A
-default `== 0` clause is zero everywhere. With `E⁺ = max(E, 0)` and
+A default `O(n * s)` clause of a counted loop has `E = n * s` and
+`Φ(head) = (n − iterations) * s`, and is not refundable, so the code
+around the loop is charged its count. A default `O(m * s)` clause of a
+measured loop is the potential `m * s`, refundable when the measure
+reads only variables defined before the loop, so a scan
+`while index < to && ... decreases to - index` is charged
+`(to − from) − (to − result)`. A default `== 0` clause is zero
+everywhere. With `E⁺ = max(E, 0)` and
 `Φ⁺ = max(Φ, 0)`:
 
 | Shape | Goals, at a head and at a `break` or `return` | Charge to the enclosing region at an exit |
@@ -508,7 +527,7 @@ cursor loop computes inside the loop statement.
 
 | Place | Ghost code |
 |---|---|
-| Before the loop | Zero the loop's accounts. Measure `Φ(changed places)` into `entry` ghosts and into `measured` ghosts. Assign `E` for each written clause. |
+| Before the loop | Zero the loop's accounts. Measure `Φ(changed places)` into `entry` ghosts and into `measured` ghosts. Assign each default clause's scale, then `E` for each written and measured clause. |
 | The loop's invariant | Generated, with the changed places as arguments: `measured == Φ(changed places)`, and each clause's goals with `Φ(head)`. |
 | Start of each iteration | At the start of the body, add 1 to the exact `time` account of each `time` clause: `pay()`. The prover runs a `for` loop's bindings again to bind its variable on entry, at the head, and after each iteration, so the bindings carry no ghost code: their charges go at the start of the body with `pay()`. |
 | A `while` condition | Its charges go to a `pending` account. At the start of the body, add `pending` to the loop's accounts; in the loop's `failed` statements, add it to the enclosing region's, so the final test is outside the loop's cost. Before the condition, capture `Φ` of each refundable clause. |
@@ -750,7 +769,7 @@ The prover depends on neither. The pipeline depends on both.
 | What a plain caller of an amortized callee counts | The bound plus the entry potential of each lent parameter | The bound minus `ΔΦ` over the callee's boundary, which counts the entry potential of what the callee spends |
 | A loop's `cost` clause | Bounds the loop's cost so far at each head; cannot be `amortized` | The potential of the loop's state: at each head, it bounds the cost of the rest of the loop plus the change in potential of the places it changes. The code around the loop pays its value on entry and gets back its value at the exit when it reads only variables defined before the loop. |
 | A plain `time` bound | Covered the increase in potential of the definition's boundary | A worst case, saying nothing of potential |
-| A loop with no `cost` clause | Inferred | A `for` loop over a range or collection gets `O(iterations)` or `== 0`; any other loop in a bounded function needs a clause |
+| A loop with no `cost` clause | Inferred | A `for` loop over a range or collection gets `O(count)` or `== 0`, and a loop with one integer `decreases` measure gets `O(measure)` under an `O` clause, each times one plus the atoms its iterations charge; any other loop in a bounded function needs a clause |
 | A lambda's cost | Inferred | The clauses of its function type, else `O(1)` or `== 0` |
 | A call of a function value that is neither a parameter nor passed directly | Inferred where possible | Rejected |
 | Several bounds of a callee | The least | The least growth at the arguments within the preferred group |

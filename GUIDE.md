@@ -1831,12 +1831,14 @@ its parameters.
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
 | `cost amortized time O(1)` | Amortized bound (as on `List.push`) |
 
-A `for` loop over a range or a collection without a `cost` clause costs a
-constant amount for each element; any other loop in a function with a cost
-bound needs a clause. A loop `cost` clause states, at each head, what the rest
-of the loop costs: the code around the loop pays its value on entry and gets
-back what is left at the exit. Write one when the default is too loose (such
-as halving loops) or iterations differ in cost (nested loops over `visited`).
+A loop without a `cost` clause costs a constant amount for each iteration,
+counting each call of a function value or of a type parameter's method: a
+`for` loop over a range or a collection is bounded by its count, and any other
+loop by its `decreases` measure. A loop `cost` clause states, at each head,
+what the rest of the loop costs: the code around the loop pays its value on
+entry and gets back what is left at the exit. Write one when the default is too
+loose (such as halving loops) or iterations differ in cost (nested loops over
+`visited`).
 Loop `cost` clauses are never `amortized`; inside a `cost amortized` function,
 loop clauses bill calls at their amortized costs.
 
