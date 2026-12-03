@@ -113,7 +113,11 @@ type method_ =
   | Fixed_width_integer_maximum_value
   | Fixed_width_integer_bit_width
   | List_from_storage
+  | List_length
+  | List_capacity
   | String_push
+  | String_length
+  | String_capacity
   | From_template_from_template
   | From_template_is_valid_template
   | From_elements_from_elements
@@ -306,7 +310,11 @@ let methods =
     (Fixed_width_integer_maximum_value, Fixed_width_integer, "maximum_value");
     (Fixed_width_integer_bit_width, Fixed_width_integer, "bit_width");
     (List_from_storage, List, "from_storage");
+    (List_length, List, "length");
+    (List_capacity, List, "capacity");
     (String_push, String, "push");
+    (String_length, String, "length");
+    (String_capacity, String, "capacity");
     (From_template_from_template, From_template, "from_template");
     (From_template_is_valid_template, From_template, "is_valid_template");
     (From_elements_from_elements, From_elements, "from_elements");

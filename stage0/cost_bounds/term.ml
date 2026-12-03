@@ -19,6 +19,12 @@ type t =
       arguments : t list;
       type_ : Types.ty;
     }
+  | Function_call of {
+      path : Path.t;
+      instantiation : Types.instantiation;
+      arguments : t list;
+      type_ : Types.ty;
+    }
   | Add of t * t
   | Subtract of t * t
   | Multiply of t * t
@@ -84,6 +90,8 @@ let map_children transform term =
   | Sum { function_; elements } -> Sum { function_; elements = transform elements }
   | Intrinsic { operation; type_arguments; arguments; type_ } ->
       Intrinsic { operation; type_arguments; arguments = List.map transform arguments; type_ }
+  | Function_call { path; instantiation; arguments; type_ } ->
+      Function_call { path; instantiation; arguments = List.map transform arguments; type_ }
   | Add (left, right) -> Add (transform left, transform right)
   | Subtract (left, right) -> Subtract (transform left, transform right)
   | Multiply (left, right) -> Multiply (transform left, transform right)
@@ -122,6 +130,7 @@ let rec type_of = function
   | Variant_field { type_; _ }
   | Call { type_; _ }
   | Intrinsic { type_; _ }
+  | Function_call { type_; _ }
   | If { type_; _ } ->
       type_
 
@@ -213,6 +222,33 @@ let rec compile_into builder emit term : Mir.operand =
     compute Types.Integer
       (Operation { operation; type_arguments = [ Type Types.Integer ]; operands = [ left; right ] })
   in
+  let call target arguments type_ =
+    let arguments =
+      List.map
+        (fun value : Mir.argument ->
+          { mode = Read; value = compile value; function_ = None; is_lent_capture = false })
+        arguments
+    in
+    let local = add_local builder type_ in
+    emit
+      ({
+         kind =
+           Basic
+             (Call
+                {
+                  destination = Some (make_place local);
+                  call =
+                    {
+                      callee = { target; uses = Types.no_capabilities };
+                      arguments;
+                      origin = builder.origin;
+                    };
+                });
+         origin = builder.origin;
+       }
+        : Mir.statement);
+    use builder local type_
+  in
   let choose_into type_ choice =
     let local = add_local builder type_ in
     emit
@@ -299,35 +335,9 @@ let rec compile_into builder emit term : Mir.operand =
       let elements = compile elements in
       compute Types.Integer (Specification (Ghost_sum { function_; elements }))
   | Intrinsic { operation; type_arguments; arguments; type_ } ->
-      let arguments =
-        List.map
-          (fun value : Mir.argument ->
-            { mode = Read; value = compile value; function_ = None; is_lent_capture = false })
-          arguments
-      in
-      let local = add_local builder type_ in
-      emit
-        ({
-           kind =
-             Basic
-               (Call
-                  {
-                    destination = Some (make_place local);
-                    call =
-                      {
-                        callee =
-                          {
-                            target = Intrinsic { operation; type_arguments };
-                            uses = Types.no_capabilities;
-                          };
-                        arguments;
-                        origin = builder.origin;
-                      };
-                  });
-           origin = builder.origin;
-         }
-          : Mir.statement);
-      use builder local type_
+      call (Intrinsic { operation; type_arguments }) arguments type_
+  | Function_call { path; instantiation; arguments; type_ } ->
+      call (Function { path; instantiation }) arguments type_
   | Add (left, right) -> compute_integer Add left right
   | Subtract (left, right) -> compute_integer Subtract left right
   | Multiply (left, right) -> compute_integer Multiply left right

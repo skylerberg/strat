@@ -113,7 +113,11 @@ type method_ =
   | Fixed_width_integer_maximum_value
   | Fixed_width_integer_bit_width
   | List_from_storage
+  | List_length
+  | List_capacity
   | String_push
+  | String_length
+  | String_capacity
   | From_template_from_template
   | From_template_is_valid_template
   | From_elements_from_elements

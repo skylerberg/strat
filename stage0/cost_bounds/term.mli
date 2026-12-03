@@ -19,6 +19,12 @@ type t =
       arguments : t list;
       type_ : Types.ty;
     }
+  | Function_call of {
+      path : Path.t;
+      instantiation : Types.instantiation;
+      arguments : t list;
+      type_ : Types.ty;
+    }
   | Add of t * t
   | Subtract of t * t
   | Multiply of t * t

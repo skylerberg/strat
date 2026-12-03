@@ -438,38 +438,100 @@ fn select_literal_copy(clause: RegionClause, literal: language.Literal) -> Selec
   }
 }
 
-fn select_storage_copy(lookups: Lookups, context: mut Context, walker: Walker, clause: RegionClause, element: types.Type, storage: Term) -> Selection
+type CollectionBlock = HeapBlock(capacity: Term) | InlineBlock
+
+type Collection(element: types.Type, length: Term, block: CollectionBlock)
+
+fn call_well_known(method: well_known.Method, type_arguments: List[types.Argument], value: Term) -> Term {
+  Term.FunctionCall(
+    callee: names.make_well_known_method_id(method),
+    instantiation: types.Instantiation(type_arguments: type_arguments.copy(), capability_arguments: []),
+    arguments: [value.copy()],
+    result_type: types.make_builtin(language.BuiltinType.UInt64),
+  )
+}
+
+fn find_collection(copied_type: types.Type, value: Term) -> Option[Collection] {
+  let Named(definition, arguments) = types.strip_view(copied_type) else {
+    return None
+  }
+  match names.find_builtin_type(definition) {
+    Some(Storage) if arguments.length() == 1 && arguments[0] is Type(value: element) =>
+      return Some(
+        Collection(
+          element: element.copy(),
+          length: read_storage_term(intrinsic.Buffer.StorageLength, element, value),
+          block: CollectionBlock.HeapBlock(capacity: read_storage_term(intrinsic.Buffer.StorageCapacity, element, value)),
+        ),
+      )
+    Some(Array) if arguments.length() == 2 && arguments[0] is Type(value: element) && arguments[1] is Value(value: Known(value: size)) =>
+      return Some(Collection(element: element.copy(), length: Term.Integer(value: size.copy()), block: CollectionBlock.InlineBlock))
+    _ => {}
+  }
+  if names.is_well_known(well_known.Item.List, definition) && arguments.length() == 1 && arguments[0] is Type(value: element) {
+    return Some(
+      Collection(
+        element: element.copy(),
+        length: call_well_known(well_known.Method.ListLength, arguments, value),
+        block: CollectionBlock.HeapBlock(capacity: call_well_known(well_known.Method.ListCapacity, arguments, value)),
+      ),
+    )
+  }
+  if names.is_well_known(well_known.Item.String, definition) && arguments.is_empty() {
+    return Some(
+      Collection(
+        element: types.make_builtin(language.BuiltinType.UInt8),
+        length: call_well_known(well_known.Method.StringLength, [], value),
+        block: CollectionBlock.HeapBlock(capacity: call_well_known(well_known.Method.StringCapacity, [], value)),
+      ),
+    )
+  }
+  None
+}
+
+fn charge_at_most(context: mut Context, clause: RegionClause, bound: own Charge) -> Selection
+  uses Panic
+{
+  match clause.shape {
+    Order(_) | AtMost(_) => Selection.Charged(charge: own bound)
+    Exactly(_) => match bound.exact_value() {
+      Some(limit) => Selection.Charged(charge: Charge.exact(Term.counter(mut context.choose_charge(limit.copy()))))
+      None => Selection.Fails(check: catalog_ghost.GeneratedCheck.NoConstantCharges)
+    }
+  }
+}
+
+fn select_collection_copy(lookups: Lookups, context: mut Context, walker: Walker, clause: RegionClause, collection: Collection) -> Selection
   uses Panic, RunForever
 {
   let Some(metric) = metric_of(clause) else {
     return Selection.Charged(charge: Charge.nothing())
   }
-  let per_element = if copies_plainly(lookups, context, element) {
+  let element_copy = if copies_plainly(lookups, context, collection.element) {
     Some(Charge.nothing())
   } else {
-    term_time(mut context, lookups, metric, copy_target(element), types.Substitution.default(), list_provided(walker))
+    term_time(mut context, lookups, metric, copy_target(collection.element), types.Substitution.default(), list_provided(walker))
   }
-  let Some(element_copy) = per_element else {
+  let Some(copy) = element_copy else {
     return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
   }
-  let length = read_storage_term(intrinsic.Buffer.StorageLength, element, storage)
+  let elements = copy.scale(collection.length)
   match metric {
     Time =>
-      Selection.Charged(charge: Charge.exact(Term.one()).plus(Charge.exact(Term.one()).plus(element_copy).scale(length)))
-    Allocations =>
-      if clause.shape is Exactly(_) {
-        Selection.Fails(check: catalog_ghost.GeneratedCheck.ExactChargesEqual)
-      } else {
-        Selection.Charged(charge: Charge.exact(Term.one()).plus(element_copy.scale(length)))
-      }
-    AllocatedBytes =>
-      if is_exact_shape(clause.shape) {
-        Selection.Fails(check: catalog_ghost.GeneratedCheck.UnknownBlockSize)
-      } else {
-        Selection.Charged(
-          charge: Charge.exact(read_storage_term(intrinsic.Buffer.StorageCapacity, element, storage)).plus(element_copy.scale(length)),
-        )
-      }
+      charge_at_most(mut context, clause, Charge.exact(Term.one()).plus(Charge.exact(Term.one()).plus(copy).scale(collection.length)))
+    Allocations => match collection.block {
+      HeapBlock(..) => charge_at_most(mut context, clause, Charge.exact(Term.one()).plus(elements))
+      InlineBlock => charge_at_most(mut context, clause, own elements)
+    }
+    AllocatedBytes => match collection.block {
+      HeapBlock(capacity) =>
+        if clause.shape is Order(_) {
+          Selection.Charged(charge: Charge.exact(capacity.copy()).plus(elements))
+        } else {
+          Selection.Fails(check: catalog_ghost.GeneratedCheck.UnknownBlockSize)
+        }
+      InlineBlock => charge_at_most(mut context, clause, own elements)
+    }
   }
 }
 
@@ -680,6 +742,15 @@ fn select_by_fields(
   }
   let step = if metric_of(clause) == Some(language.Metric.Time) { Charge.exact(Term.one()) } else { Charge.nothing() }
   let is_copy = names.is_well_known(well_known.Item.Copyable, trait_reference.trait_definition)
+  if is_copy {
+    for index in 0..invocation.call.arguments.length() {
+      if types.strip_view(mir.extract_operand_type(invocation.call.arguments[index].value)) == self_type {
+        if find_collection(self_type, invocation.values[index]) is Some(collection) {
+          return select_collection_copy(lookups, mut context, walker, clause, collection)
+        }
+      }
+    }
+  }
   let Named(definition, arguments) = self_type else {
     return Selection.Fails(check: catalog_ghost.GeneratedCheck.CallHasNoBound)
   }
@@ -805,12 +876,8 @@ fn select_copy(
   if copies_plainly(lookups, context, copied_type) {
     return Selection.Charged(charge: Charge.nothing())
   }
-  if copied_type is Named(definition, arguments)
-    && names.find_builtin_type(definition) == Some(language.BuiltinType.Storage)
-    && arguments.length() == 1
-    && arguments[0] is Type(value: element)
-  {
-    return select_storage_copy(lookups, mut context, walker, clause, element, value)
+  if clause.resource is Metric(_) && find_collection(copied_type, value) is Some(collection) {
+    return select_collection_copy(lookups, mut context, walker, clause, collection)
   }
   match clause.resource {
     Calls(_) => Selection.Charged(charge: Charge.nothing())

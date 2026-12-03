@@ -460,6 +460,16 @@ let evaluate_at walker (candidate : Callees.clause) invocation formula =
     ~resolve_extra:
       (resolve_callee_extra walker ~invocation ~formula ~substitution:candidate.substitution)
 
+let charge_at_most walker clause bound =
+  match clause.shape with
+  | Order _ | At_most _ -> Charged bound
+  | Exactly _ -> (
+      match Model.exact_value bound with
+      | Some limit ->
+          Charged
+            (Model.of_term Model.exact (Term.counter (Context.choose_charge walker.context limit)))
+      | None -> Fails No_constant_charges)
+
 let charge_of_bound walker (clause : clause) (candidate : Callees.clause) invocation ~before_after =
   let evaluate = evaluate_at walker candidate invocation in
   let with_potential charge =
@@ -478,16 +488,12 @@ let charge_of_bound walker (clause : clause) (candidate : Callees.clause) invoca
                   (Model.of_term (Model.of_constant (Offset candidate.owner)) Term.one)))
       | None -> Fails Callee_cost_undefined)
   | Order_of _, (At_most _ | Exactly _) -> Fails No_constant_charges
-  | (At_most limit | Exactly limit), (Order _ | At_most _) -> (
-      match evaluate limit with Some limit -> Charged limit | None -> Fails Callee_cost_undefined)
-  | Exactly limit, Exactly _ -> (
-      match evaluate limit with Some limit -> Charged limit | None -> Fails Callee_cost_undefined)
-  | At_most limit, Exactly _ -> (
-      match Option.bind (evaluate limit) Model.exact_value with
-      | Some limit ->
-          Charged
-            (Model.of_term Model.exact (Term.counter (Context.choose_charge walker.context limit)))
+  | At_most limit, _ -> (
+      match evaluate limit with
+      | Some limit -> charge_at_most walker clause limit
       | None -> Fails Callee_cost_undefined)
+  | Exactly limit, _ -> (
+      match evaluate limit with Some limit -> Charged limit | None -> Fails Callee_cost_undefined)
 
 let matches_resource clause (candidate : Callees.clause) =
   match (clause.resource, candidate.cost.resource) with
@@ -998,33 +1004,71 @@ let select_literal_copy clause (literal : Language.Literal.t) =
       Charged (Model.of_term Model.exact (Term.integer (String.length text)))
   | Some (Allocations | Allocated_bytes), (Text _ | Elements _) -> select_block_allocation clause
 
-let select_storage_copy walker clause element value =
-  let length = read_storage Storage_length element value in
+type collection_block = Heap_block of { capacity : Term.t } | Inline_block
+type collection = { element : Types.ty; length : Term.t; block : collection_block }
+
+let call_well_known method_ ~type_arguments value =
+  Term.Function_call
+    {
+      path = Well_known.make_method_path method_;
+      instantiation = { type_arguments; capability_arguments = [] };
+      arguments = [ value ];
+      type_ = Types.make_builtin UInt64;
+    }
+
+let find_collection (copied_type : Types.ty) value =
+  match Types.strip_view copied_type with
+  | Named { path; arguments = [ Type element ] }
+    when Well_known.find_builtin_type path = Some Storage ->
+      Some
+        {
+          element;
+          length = read_storage Storage_length element value;
+          block = Heap_block { capacity = read_storage Storage_capacity element value };
+        }
+  | Named { path; arguments = [ Type element; Value (Known size) ] }
+    when Well_known.find_builtin_type path = Some Array ->
+      Some { element; length = Term.Integer size; block = Inline_block }
+  | Named { path; arguments = [ Type element ] as type_arguments } when Well_known.is List path ->
+      Some
+        {
+          element;
+          length = call_well_known List_length ~type_arguments value;
+          block = Heap_block { capacity = call_well_known List_capacity ~type_arguments value };
+        }
+  | Named { path; arguments = [] } when Well_known.is String path ->
+      Some
+        {
+          element = Types.make_builtin UInt8;
+          length = call_well_known String_length ~type_arguments:[] value;
+          block = Heap_block { capacity = call_well_known String_capacity ~type_arguments:[] value };
+        }
+  | _ -> None
+
+let select_collection_copy walker clause collection =
   let element_copy metric =
-    if copies_plainly walker element then Some Model.nothing
+    if copies_plainly walker collection.element then Some Model.nothing
     else
-      Times.of_term walker.context metric (copy_target element) ~substitution:Types.no_substitution
-        ~provided:(provided_named walker)
+      Times.of_term walker.context metric (copy_target collection.element)
+        ~substitution:Types.no_substitution ~provided:(provided_named walker)
   in
+  let per_element per_element = Model.scale collection.length per_element in
+  let exact term = Model.of_term Model.exact term in
   match metric_of clause with
   | None -> Charged Model.nothing
   | Some metric -> (
-      match (element_copy metric, metric, clause.shape) with
-      | None, _, _ -> Fails Call_has_no_bound
-      | Some per_element, Time, _ ->
-          Charged
-            (Model.plus
-               (Model.of_term Model.exact Term.one)
-               (Model.scale length (Model.plus (Model.of_term Model.exact Term.one) per_element)))
-      | Some _, Allocations, Exactly _ -> Fails Exact_charges_equal
-      | Some per_element, Allocations, (Order _ | At_most _) ->
-          Charged (Model.plus (Model.of_term Model.exact Term.one) (Model.scale length per_element))
-      | Some per_element, Allocated_bytes, Order _ ->
-          Charged
-            (Model.plus
-               (Model.of_term Model.exact (read_storage Storage_capacity element value))
-               (Model.scale length per_element))
-      | Some _, Allocated_bytes, (At_most _ | Exactly _) -> Fails Unknown_block_size)
+      match (element_copy metric, metric, collection.block, clause.shape) with
+      | None, _, _, _ -> Fails Call_has_no_bound
+      | Some copy, Time, _, _ ->
+          charge_at_most walker clause
+            (Model.plus (exact Term.one) (per_element (Model.plus (exact Term.one) copy)))
+      | Some copy, Allocations, Heap_block _, _ ->
+          charge_at_most walker clause (Model.plus (exact Term.one) (per_element copy))
+      | Some copy, (Allocations | Allocated_bytes), Inline_block, _ ->
+          charge_at_most walker clause (per_element copy)
+      | Some copy, Allocated_bytes, Heap_block { capacity }, Order _ ->
+          Charged (Model.plus (exact capacity) (per_element copy))
+      | Some _, Allocated_bytes, Heap_block _, (At_most _ | Exactly _) -> Fails Unknown_block_size)
 
 let rec select_call_at ~expanding walker clause invocation ~before_after =
   match Callees.resolve walker.context.lookups invocation.call.callee.target with
@@ -1153,61 +1197,65 @@ and select_by_fields ~expanding walker clause invocation ~trait ~name ~self_type
   in
   if List.exists (Types.equal self_type) expanding then Fails Call_has_no_bound
   else
-    match Types.find_builtin self_type with
-    | Some builtin when Language.Builtin_type.is_scalar builtin -> Charged step
-    | Some _ -> Fails Call_has_no_bound
+    match if is_copy then Option.bind self_value (find_collection self_type) else None with
+    | Some collection -> select_collection_copy walker clause collection
     | None -> (
-        match self_type with
-        | Named { path; _ } when not (Context.has_readable_fields walker.context path) ->
-            Fails Call_has_no_bound
-        | Named { path; arguments } -> (
-            match Interface.Definition.find_interface walker.context.lookups.interface path with
-            | Some (Type_interface type_interface) -> (
-                match (type_interface.shape, self_value) with
-                | Record _, _ -> (
-                    match Types.instantiate_fields type_interface arguments with
-                    | Some fields ->
-                        charge_fields ~start:(Charged step) ~variant:None
-                          (fun (field : Types.field) -> Mir.Field field.field_name)
-                          (fun value (field : Types.field) ->
-                            Term.Field { value; field = field.field_name; type_ = field.field_type })
-                          fields
-                    | None -> Fails Call_has_no_bound)
-                | Sum _, Some self_value -> (
-                    match Types.instantiate_variants type_interface arguments with
-                    | Some variants ->
-                        List.fold_right
-                          (fun (variant : Types.variant) otherwise ->
-                            let charge =
-                              charge_fields ~start:(variant_start variant)
-                                ~variant:(Some variant.variant_name)
-                                (fun (field : Types.field) ->
-                                  Mir.Variant_field
-                                    { variant = variant.variant_name; field = field.field_name })
-                                (fun value (field : Types.field) ->
-                                  Term.Variant_field
-                                    {
-                                      value;
-                                      variant = variant.variant_name;
-                                      field = field.field_name;
-                                      type_ = field.field_type;
-                                    })
-                                (Option.value variant.fields ~default:[])
-                            in
-                            match (charge, otherwise) with
-                            | Fails check, _ | _, Fails check -> Fails check
-                            | Charged charge, Charged otherwise ->
-                                Charged
-                                  (Model.choose
-                                     ~condition:
-                                       (Term.Is_variant
-                                          { value = self_value; variant = variant.variant_name })
-                                     charge otherwise))
-                          variants (Charged step)
-                    | None -> Fails Call_has_no_bound)
-                | (Sum _ | Todo_type | Builtin_type _), _ -> Fails Call_has_no_bound)
-            | Some _ | None -> Fails Call_has_no_bound)
-        | _ -> Fails Call_has_no_bound)
+        match Types.find_builtin self_type with
+        | Some builtin when Language.Builtin_type.is_scalar builtin -> Charged step
+        | Some _ -> Fails Call_has_no_bound
+        | None -> (
+            match self_type with
+            | Named { path; _ } when not (Context.has_readable_fields walker.context path) ->
+                Fails Call_has_no_bound
+            | Named { path; arguments } -> (
+                match Interface.Definition.find_interface walker.context.lookups.interface path with
+                | Some (Type_interface type_interface) -> (
+                    match (type_interface.shape, self_value) with
+                    | Record _, _ -> (
+                        match Types.instantiate_fields type_interface arguments with
+                        | Some fields ->
+                            charge_fields ~start:(Charged step) ~variant:None
+                              (fun (field : Types.field) -> Mir.Field field.field_name)
+                              (fun value (field : Types.field) ->
+                                Term.Field
+                                  { value; field = field.field_name; type_ = field.field_type })
+                              fields
+                        | None -> Fails Call_has_no_bound)
+                    | Sum _, Some self_value -> (
+                        match Types.instantiate_variants type_interface arguments with
+                        | Some variants ->
+                            List.fold_right
+                              (fun (variant : Types.variant) otherwise ->
+                                let charge =
+                                  charge_fields ~start:(variant_start variant)
+                                    ~variant:(Some variant.variant_name)
+                                    (fun (field : Types.field) ->
+                                      Mir.Variant_field
+                                        { variant = variant.variant_name; field = field.field_name })
+                                    (fun value (field : Types.field) ->
+                                      Term.Variant_field
+                                        {
+                                          value;
+                                          variant = variant.variant_name;
+                                          field = field.field_name;
+                                          type_ = field.field_type;
+                                        })
+                                    (Option.value variant.fields ~default:[])
+                                in
+                                match (charge, otherwise) with
+                                | Fails check, _ | _, Fails check -> Fails check
+                                | Charged charge, Charged otherwise ->
+                                    Charged
+                                      (Model.choose
+                                         ~condition:
+                                           (Term.Is_variant
+                                              { value = self_value; variant = variant.variant_name })
+                                         charge otherwise))
+                              variants (Charged step)
+                        | None -> Fails Call_has_no_bound)
+                    | (Sum _ | Todo_type | Builtin_type _), _ -> Fails Call_has_no_bound)
+                | Some _ | None -> Fails Call_has_no_bound)
+            | _ -> Fails Call_has_no_bound))
 
 and select_copy ~expanding walker clause ~origin ~copied_type (operand : Mir.operand) value =
   match operand with
@@ -1216,12 +1264,10 @@ and select_copy ~expanding walker clause ~origin ~copied_type (operand : Mir.ope
       select_literal_copy clause literal
   | _ when copies_plainly walker copied_type -> Charged Model.nothing
   | _ -> (
-      match (copied_type, clause.resource) with
-      | Named { path; arguments = [ Type element ] }, _
-        when Well_known.find_builtin_type path = Some Storage ->
-          select_storage_copy walker clause element value
+      match (find_collection copied_type value, clause.resource) with
       | _, Calls _ -> Charged Model.nothing
-      | _, Metric _ ->
+      | Some collection, Metric _ -> select_collection_copy walker clause collection
+      | None, Metric _ ->
           select_call_at ~expanding walker clause
             {
               call =

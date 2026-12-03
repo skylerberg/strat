@@ -2275,6 +2275,9 @@ let () =
     (fun () ->
       expect_not_proven Fixtures.Prover.loop_clause_failing_at_its_head_and_at_a_return
         "prover.cost");
+  Harness.test "a copy of a String or a List outside the standard library is charged by its length"
+    (fun () ->
+      expect_proven Fixtures.Prover.copies_of_a_string_and_a_list_outside_the_standard_library);
   Harness.test "a loop's cost clause that is too small" (fun () ->
       expect_not_proven Fixtures.Prover.while_loop_with_a_small_cost_clause "prover.cost");
   Harness.test
