@@ -195,13 +195,13 @@ and through_statement walk state (statement : Tree.statement) =
             | Range { start; stop; _ } -> list_operand_reads start @ list_operand_reads stop
             | Pull { cursor; next; _ } -> list_place_reads cursor @ list_target_reads next.target);
           let inside = bind walk outer part in
-          (match elements with
-          | Some { element = Sequence_element { place; _ }; _ } ->
-              read walk inside origin (list_place_reads place)
-          | Some { element = From_call _; _ } | None -> ());
           let breaks = ref [] in
           let iterating = { walk with breaks = Some breaks } in
           let bound_element = through_block iterating inside origin bindings in
+          (match elements with
+          | Some { element = Sequence_element { place; _ }; _ } ->
+              read walk bound_element origin (list_place_reads place)
+          | Some { element = From_call _; _ } | None -> ());
           read_loop_clauses walk bound_element origin loop;
           ignore (through_block iterating bound_element origin body);
           restrict (List.fold_left join outer !breaks) ~to_:outer
