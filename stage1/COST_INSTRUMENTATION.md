@@ -279,13 +279,15 @@ compile error in the pass until it states its rule.
 
 A quantifier over a range or a collection runs like a loop with no
 state: its body is pure, so it changes nothing that a later iteration
-reads. Its body's charges are selected as for any call, among plain
-bounds only, since a pure body passes nothing to a callee whose
-potential could change. Each element is charged one step plus those
-charges, so the quantifier charges `count * (1 + charge)` to its region,
-where `count` is the size of its range. A charge that reads the bound
-variable or a local that the body assigns differs between elements, and
-is the check `QuantifierCostVaries`.
+reads. Every charge of its body counts: each call, selected as for any
+call, each rvalue, and each nested quantifier. Each element is charged
+one step plus those charges, so the quantifier charges
+`count * (1 + charge)` to its region, where `count` is the size of its
+range. A charge that reads the bound variable or a local that the body
+assigns differs between elements, and is the check
+`QuantifierCostVaries`. A charge inside a branch of the body is counted
+as if the branch always ran, which bounds the cost from above but not
+exactly, so under an `==` clause it is the check `ExactChargesEqual`.
 
 ### Calls
 
@@ -407,7 +409,7 @@ calls in the loop choose again.
 | Start of each iteration | Add 1 to the exact `time` account of each `time` clause: `pay()`. |
 | A `while` condition | Its charges go to a `pending` account. At the start of the body, add `pending` to the loop's accounts; in the loop's `failed` statements, add it to the enclosing region's, so the final test is outside the loop's cost. |
 | A `for` loop's implicit calls | `count` and the collection's `element` are charged as calls: `count` to the enclosing region before the loop, `element` to the loop at the start of each iteration |
-| A `for` loop over a cursor | The call of `next` is charged as any call, at the start of the body, with `measured` as the cursor's potential before it. Its final call, which returns no element, is charged to the enclosing region after the loop, unless the loop left by `break`, which a `broke` ghost records. |
+| A `for` loop over a cursor | The call of `next` is charged as any call, at the start of the body. The prover runs it at the head, before the body, so its change in potential is `Φ(changed places)` at the start of the body minus `measured`, which holds their potential at the head. Its final call, which returns no element, is charged to the enclosing region after the loop in the same way, unless the loop left by `break`, which a `broke` ghost records. |
 | End of each iteration, and `continue` | Set `measured` to `Φ(changed places)`. |
 | `break` | As at the end of an iteration, then assert the goals, then set `broke`. |
 | After the loop | Add the loop's charge to the enclosing region's accounts. |
@@ -438,16 +440,21 @@ incurs them, so an iteration is never counted twice (R14, R15).
 
 ### Lambdas
 
-A lambda is a region, checked as a function against the clauses of the
-function type it is passed as. A call in the definition's recursion
-cycle inside a lambda is `CycleOfConstants`, since a callee may multiply
-the lambda's time by a constant of its own. A lambda whose function type states no
-clause on a resource that the enclosing definition counts gets the
-default `cost R O(1)` under an enclosing `O` clause and `cost R == 0`
-under an exact one. A call of the lambda, or a callee's use of its
-`time`, is charged in the lambda's own constants, which are fixed before
-the enclosing definition's (U6). A lambda's boundary includes the
-captured variables that it modifies.
+A lambda is a region, checked as a function against each clause that
+its function type states, since a callee relies on that clause. An
+expected clause is checked as the plain clause of the same shape, which
+implies it. The pass instruments a definition that states no clause
+when one of its lambdas' types states one. A call in the definition's
+recursion cycle inside a lambda is `CycleOfConstants`, since a callee
+may multiply the lambda's time by a constant of its own. A lambda whose
+function type states no clause on a resource that the enclosing
+definition counts gets the default `cost R O(1)` under an enclosing `O`
+clause and `cost R == 0` under an exact one. A callee's use of a
+lambda's `time` is charged the lambda's stated exact limit when its type
+states one, and otherwise the lambda's own constants, which are fixed
+before the enclosing definition's (U6). A lambda's boundary is its
+`mut` and `own` parameters and the captured variables that it modifies,
+measured as a definition's are.
 
 ### Returns
 
