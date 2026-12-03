@@ -101,6 +101,7 @@ type walk = {
   locals : Tree.local_info array;
   read : state -> Source.origin -> Tree.local_info array -> Tree.local -> unit;
   enter_nested : state -> Tree.nested_tree -> unit;
+  enter_formula : state -> Tree.formula -> unit;
   breaks : state list ref option;
 }
 
@@ -131,9 +132,10 @@ let read_parameters walk state origin (locals : Tree.local_info array) parameter
     parameters
 
 let read_formula walk state origin (formula : Tree.formula) ~arguments =
-  match arguments with
+  (match arguments with
   | [] -> read_parameters walk state origin formula.locals formula.parameters
-  | _ -> read walk state origin (List.concat_map list_operand_reads arguments)
+  | _ -> read walk state origin (List.concat_map list_operand_reads arguments));
+  walk.enter_formula state formula
 
 let read_loop_clauses walk state origin (loop : Tree.loop) =
   List.iter
@@ -307,6 +309,7 @@ let ignoring (bound : t) =
     locals = bound.locals;
     read = (fun _ _ _ _ -> ());
     enter_nested = (fun _ _ -> ());
+    enter_formula = (fun _ _ -> ());
     breaks = None;
   }
 
@@ -350,45 +353,31 @@ let rec make_checking_walk ~after_stage ~definition ~where locals =
             check_body ~after_stage ~definition ~where:"a nested lambda"
               ~entry:(at_entry lambda).state lambda)
           nested.lambdas);
+    enter_formula =
+      (fun state formula ->
+        check_formula ~after_stage ~definition
+          ~entry:(join (keep_sources state) (reached_with formula.locals formula.parameters))
+          formula);
     breaks = None;
   }
 
-and check_formula ~after_stage ~definition (formula : Tree.formula) =
+and check_formula ~after_stage ~definition ~entry (formula : Tree.formula) =
   let walk = make_checking_walk ~after_stage ~definition ~where:"a formula" formula.locals in
-  ignore
-    (through_block walk
-       (reached_with formula.locals formula.parameters)
-       formula.origin formula.value);
+  ignore (through_block walk entry formula.origin formula.value);
   Array.iter
     (fun lambda ->
       check_body ~after_stage ~definition ~where:"a formula's lambda" ~entry:(at_entry lambda).state
         lambda)
     formula.lambdas
 
-and check_loop_formulas ~after_stage ~definition (loop : Tree.loop) =
-  List.iter
-    (fun (clause : Tree.loop_clause) ->
-      match clause with
-      | Invariant { clause; _ } -> check_formula ~after_stage ~definition clause
-      | Decreases measures -> List.iter (check_formula ~after_stage ~definition) measures
-      | Cost { bound = Order_of amount | At_most amount | Exactly amount; _ } ->
-          check_formula ~after_stage ~definition amount)
-    loop.clauses
-
 and check_body ~after_stage ~definition ~where ~entry (body : Tree.body) =
   let walk = make_checking_walk ~after_stage ~definition ~where body.locals in
-  ignore (through_statements walk entry body.statements);
-  Walk.iter_run_statements
-    (fun (statement : Tree.statement) ->
-      match statement.kind with
-      | Basic (Ghost_assert { condition = formula; _ } | Ghost_assign { value = formula; _ }) ->
-          check_formula ~after_stage ~definition formula
-      | Basic (Ghost_choose { condition; witness; _ }) ->
-          check_formula ~after_stage ~definition condition;
-          check_formula ~after_stage ~definition witness
-      | While { loop; _ } | For { loop; _ } -> check_loop_formulas ~after_stage ~definition loop
-      | _ -> ())
-    body.statements
+  ignore (through_statements walk entry body.statements)
+
+let check_unenclosed_formula ~after_stage ~definition (formula : Tree.formula) =
+  check_formula ~after_stage ~definition
+    ~entry:(reached_with formula.locals formula.parameters)
+    formula
 
 let check ~after_stage ~definition (code : Tree.t) =
   check_body ~after_stage ~definition ~where:"the body" ~entry:(at_entry code.body).state code.body;
@@ -400,13 +389,13 @@ let check ~after_stage ~definition (code : Tree.t) =
     code.lambdas;
   Array.iter
     (fun (declaration : Tree.ghost_declaration) ->
-      Option.iter (check_formula ~after_stage ~definition) declaration.initial)
+      Option.iter (check_unenclosed_formula ~after_stage ~definition) declaration.initial)
     code.ghosts;
   Array.iter
     (fun (ghost_function : Tree.ghost_function) ->
       match ghost_function.definition with
-      | Defined formula -> check_formula ~after_stage ~definition formula
+      | Defined formula -> check_unenclosed_formula ~after_stage ~definition formula
       | Abstract { ensures; witness; _ } ->
-          List.iter (check_formula ~after_stage ~definition) ensures;
-          check_formula ~after_stage ~definition witness)
+          List.iter (check_unenclosed_formula ~after_stage ~definition) ensures;
+          check_unenclosed_formula ~after_stage ~definition witness)
     code.ghost_functions

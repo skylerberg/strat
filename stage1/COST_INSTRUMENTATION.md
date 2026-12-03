@@ -285,7 +285,7 @@ body:
 | Point | Bound locals |
 |---|---|
 | A body's entry | Its parameters and captures, and the locals that its resumed exits return |
-| A nested body's entry, such as a `proof` block's | Those, and the enclosing body's source locals bound at the statement that holds it |
+| A nested body's entry, such as a `proof` block's, and a formula's | Its own entry locals, or a formula's parameters, and the enclosing body's source locals bound where the statement reads it |
 | After an assignment, a call, or a lend that writes a whole local | That local too |
 | After a `Choose` or a `provide` | Its target too |
 | After `Dead` | Not the locals it ends |
@@ -295,9 +295,9 @@ body:
 | The start of a `for` loop's body, and its sequence element and clauses | Those, and its part and the locals its bindings bind |
 | After a `while` loop | The join of its condition's failure, through `failed`, and its `break`s |
 
-A formula or a nested body names the enclosing body's source locals
-through its parameters, and each of them is bound at the statement that
-holds it. A join keeps a local that any path binds, as the prover's
+A formula or a nested body runs in the enclosing body's state without its
+temporaries, so it reads the enclosing source locals bound where its
+statement is; those it names as parameters are bound there too. A join keeps a local that any path binds, as the prover's
 reader does; definite assignment, which keeps only a local that every
 path binds, would reject trees that the reader reads today.
 
