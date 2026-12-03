@@ -52,11 +52,6 @@ let describe_loan loan =
       :: show_lender loan.lender
     @ through @ [ Text "." ]
 
-let show_schedule : Language.Loop_mode.t -> string = function
-  | Parallel -> "parallel"
-  | Concurrent -> "concurrent"
-  | Sequential -> "for"
-
 let show_holder = function
   | Some name -> Printf.sprintf "`%s`" name
   | None -> "the value built here"
@@ -280,29 +275,23 @@ let describe : Ownership.t -> Nodes.description = function
               " while the part is lent. A method lends a part of its first parameter, a copy of a \
                `Plain` value, or a whole value that it made.";
           ])
-  | Branch_data_race { at = origin; schedule; place } ->
+  | Branch_data_race { at = origin; place } ->
       make Data_race (Build.at origin)
-        (Description.Text
-           (Printf.sprintf "Data race: one branch of this `%s` block mutates "
-              (show_schedule schedule))
+        (Description.Text "Data race: one branch of this `concurrent` block mutates "
          :: code_of (show_place place)
         @ [ Text ", and another branch uses it." ])
-  | Branch_call_race { at = origin; schedule; function_ } ->
+  | Branch_call_race { at = origin; function_ } ->
       make Data_race (Build.at origin)
-        (Description.Text
-           (Printf.sprintf "Data race: one branch of this `%s` block calls or passes "
-              (show_schedule schedule))
+        (Description.Text "Data race: one branch of this `concurrent` block calls or passes "
          :: code_of (show_place function_)
         @ [
             Text
               ", whose type says that it may modify its captures, and another branch uses it. Call \
                it from one branch, or call it sequentially.";
           ])
-  | Concurrent_modifying_calls { at = origin; schedule; function_; other } ->
+  | Concurrent_modifying_calls { at = origin; function_; other } ->
       make Data_race (Build.at origin)
-        (Description.Text
-           (Printf.sprintf "Data race: one branch of this `%s` block calls or passes "
-              (show_schedule schedule))
+        (Description.Text "Data race: one branch of this `concurrent` block calls or passes "
          :: code_of (show_place function_)
         @ (Description.Text ", and another calls or passes " :: code_of (show_place other))
         @ [
@@ -310,34 +299,30 @@ let describe : Ownership.t -> Nodes.description = function
               ". Both may modify their captures, and a caller may give them the same variables, so \
                call them sequentially.";
           ])
-  | Iteration_call_race { at = origin; schedule; function_ } ->
+  | Iteration_call_race { at = origin; function_ } ->
       make Data_race (Build.at origin)
         (Description.Text
-           (Printf.sprintf
-              "Data race: the iterations of a `%s for` run concurrently, and each calls or passes "
-              (show_schedule schedule))
+           "Data race: the iterations of a `concurrent for` run concurrently, and each calls or \
+            passes "
          :: code_of (show_place function_)
         @ [ Text ", whose type says that it may modify its captures. Use a sequential `for`." ])
-  | Iteration_data_race { at = origin; schedule } ->
+  | Iteration_data_race { at = origin } ->
       make Data_race (Build.at origin)
         [
           Text
-            (Printf.sprintf
-               "Data race: the iterations of a `%s for` run at the same time, so the body can \
-                mutate only its own element and its own locals."
-               (show_schedule schedule));
+            "Data race: the iterations of a `concurrent for` run at the same time, so the body can \
+             mutate only its own element and its own locals.";
         ]
-  | Lent_element_race { at = origin; schedule; collection } ->
+  | Lent_element_race { at = origin; collection } ->
       make Data_race (Build.at origin)
         [
           Text
             (Printf.sprintf
-               "Data race: the iterations of a `%s for` run at the same time, and each is lent an \
-                element of %s to mutate. Only a `List` or an `Array` lends its elements to \
+               "Data race: the iterations of a `concurrent for` run at the same time, and each is \
+                lent an element of %s to mutate. Only a `List` or an `Array` lends its elements to \
                 iterations that run at the same time: its elements at different positions are \
                 different places. Loop over a `mut` range of the collection's list, or use a `for` \
                 loop."
-               (show_schedule schedule)
                (match collection with
                | Some collection -> Printf.sprintf "`%s`" (Types.show collection)
                | None -> "the collection"));

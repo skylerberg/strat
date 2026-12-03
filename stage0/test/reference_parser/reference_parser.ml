@@ -54,7 +54,6 @@ let convert_keyword : Token.keyword -> Truss.token = function
   | Mut -> MUT
   | Opaque -> OPAQUE
   | Own -> OWN
-  | Parallel -> PARALLEL
   | Proof -> PROOF
   | Provide -> PROVIDE
   | Public -> PUBLIC

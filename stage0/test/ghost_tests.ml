@@ -264,7 +264,7 @@ let () =
                   (Ghost_builder.generated origin);
               ])
             code)
-        Fixtures.Ghost.parallel_lets);
+        Fixtures.Ghost.concurrent_lets);
   Harness.test
     "a generated assertion in a test is obliged, since running the test does not check it"
     (fun () ->

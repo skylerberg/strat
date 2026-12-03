@@ -310,8 +310,8 @@ let describe : Interface.t -> Nodes.description = function
         (say
            (match capability with
            | Panic ->
-               "Nothing can implement `Panic`: no Truss code runs after a panic, and two \
-                `parallel` branches that called one implementation with state would race."
+               "Nothing can implement `Panic`: no Truss code runs after a panic, so a panic cannot \
+                be caught."
            | Run_forever ->
                "Nothing can implement `RunForever`, since a `provide` of it would let a function \
                 that does not declare `RunForever` run forever."

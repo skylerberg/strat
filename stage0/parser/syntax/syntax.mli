@@ -179,7 +179,6 @@ and statement_kind =
       body : block;
     }
   | While of { condition : expression; clauses : loop_clause list; body : block }
-  | Parallel of block
   | Concurrent of block
   | Proof of block
   | Assert of { value : expression; by : Language.Proof_method.t option }

@@ -1314,11 +1314,6 @@ and parse_statement cursor : Syntax.statement =
       let condition = parse_expression cursor in
       let clauses = parse_loop_clauses cursor in
       make_statement_node (While { condition; clauses; body = parse_body cursor })
-  | Keyword Parallel ->
-      Cursor.advance cursor;
-      if Cursor.accept_keyword cursor For then
-        make_statement_node (parse_for_loop cursor ~mode:Parallel)
-      else make_statement_node (Parallel (parse_body cursor))
   | Keyword Concurrent ->
       Cursor.advance cursor;
       if Cursor.accept_keyword cursor For then

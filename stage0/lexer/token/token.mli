@@ -30,7 +30,6 @@ type keyword =
   | Mut
   | Opaque
   | Own
-  | Parallel
   | Proof
   | Provide
   | Public
@@ -63,6 +62,7 @@ type reserved =
   | Extern
   | Loop
   | Macro
+  | Parallel
   | Static
   | Unsafe
   | Where

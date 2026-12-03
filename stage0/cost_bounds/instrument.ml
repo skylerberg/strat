@@ -2037,8 +2037,7 @@ and insert_statement_goals ~goals ~is_nested (statement : Mir.statement) : Mir.s
   | Jump (Return _) -> goals @ [ statement ]
   | Choose { target; choice } ->
       rebuilt (Choose { target; choice = map_choice_blocks inside choice })
-  | Fork { fork; concurrent; branches } ->
-      rebuilt (Fork { fork; concurrent; branches = List.map inside branches })
+  | Fork { fork; branches } -> rebuilt (Fork { fork; branches = List.map inside branches })
   | Provide provide -> rebuilt (Provide { provide with body = inside provide.body })
   | Resume { winner; exits } ->
       rebuilt
@@ -2223,12 +2222,12 @@ and instrument_statement walker (statement : Mir.statement) : Mir.statement list
       [ statement ]
   | Choose { target; choice } ->
       [ { statement with kind = Choose { target; choice = instrument_choice walker choice } } ]
-  | Fork { fork; concurrent; branches } ->
-      (if concurrent then wait_for_tasks walker ~origin else [])
+  | Fork { fork; branches } ->
+      wait_for_tasks walker ~origin
       @ [
           {
             statement with
-            kind = Fork { fork; concurrent; branches = List.map (instrument_block walker) branches };
+            kind = Fork { fork; branches = List.map (instrument_block walker) branches };
           };
         ]
   | Provide { target; provided; can_use_tasks; body } ->

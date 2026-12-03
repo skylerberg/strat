@@ -2113,8 +2113,8 @@ let () =
   Harness.test "an element of a range lent `mut` must not be the element that an argument views"
     (fun () ->
       expect_not_proven Fixtures.Prover.element_of_a_range_pushed_onto_itself "prover.disjoint");
-  Harness.test "parallel branches that mutate elements must mutate different ones" (fun () ->
-      expect_not_proven Fixtures.Prover.parallel_branches_assigning_two_elements "prover.disjoint")
+  Harness.test "concurrent branches that mutate elements must mutate different ones" (fun () ->
+      expect_not_proven Fixtures.Prover.concurrent_branches_assigning_two_elements "prover.disjoint")
 
 let () =
   Harness.test "self mutated on one path is joined with the other" (fun () ->
@@ -4841,8 +4841,8 @@ let () =
   Harness.test "a call inside a match arm under a quantifier keeps its branch guard" (fun () ->
       expect_not_proven Fixtures.Prover.can_call_respects_branch_guard_under_quantifier
         "prover.ensures");
-  Harness.test "parallel branches prove disjointness using each branch's own guards" (fun () ->
-      expect_proven Fixtures.Prover.parallel_branches_disjoint_under_branch_guards);
+  Harness.test "concurrent branches prove disjointness using each branch's own guards" (fun () ->
+      expect_proven Fixtures.Prover.concurrent_branches_disjoint_under_branch_guards);
   Harness.test "a lambda cost queried under a quantifier remains defined in a later loop" (fun () ->
       expect_proven Fixtures.Prover.lambda_cost_read_under_quantifier_and_in_loop);
   Harness.test "a potential formula evaluated in one branch keeps its facts in another branch"
@@ -4852,8 +4852,9 @@ let () =
      capability run" (fun () ->
       expect_codes Fixtures.Prover.bit_vector_assertion_under_conditional_capability
         [ "prover.assertion" ]);
-  Harness.test "a failing bit-vector assertion in a parallel branch is reported once" (fun () ->
-      expect_codes Fixtures.Prover.bit_vector_assertion_in_parallel_branch [ "prover.assertion" ]);
+  Harness.test "a failing bit-vector assertion in a concurrent branch is reported once" (fun () ->
+      expect_codes Fixtures.Prover.bit_vector_assertion_in_a_concurrent_branch
+        [ "prover.assertion" ]);
   Harness.test "a postcondition using `is` over `==>` is proved and assumed by callers" (fun () ->
       expect_proven
         "fn positive(value: Int64) -> Option[Int64]\n\

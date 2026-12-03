@@ -94,7 +94,6 @@ module Code = struct
     | Misplaced_assert
     | Misplaced_proof
     | Misplaced_loop_exit
-    | Exits_parallel
     | Echo_in_specification
     | Reserved_specification_name
 
@@ -403,7 +402,6 @@ module Code = struct
     | Misplaced_assert -> "misplaced_assert"
     | Misplaced_proof -> "misplaced_proof"
     | Misplaced_loop_exit -> "misplaced_loop_exit"
-    | Exits_parallel -> "exits_parallel"
     | Echo_in_specification -> "echo_in_specification"
     | Reserved_specification_name -> "reserved_specification_name"
 

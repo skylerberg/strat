@@ -453,7 +453,7 @@ let check_body context (actions : Actions.t) moves =
     { mutations = !mutations; calls = List.rev !calls; uses = !uses }
   in
   List.iter
-    (fun ({ schedule; branches } : Actions.fork_join_block) ->
+    (fun ({ branches } : Actions.fork_join_block) ->
       let branches = List.map list_effects branches in
       List.iteri
         (fun index (effects : effects) ->
@@ -476,10 +476,8 @@ let check_body context (actions : Actions.t) moves =
                     accesses)
               branches
           in
-          check_races effects.mutations ~report:(fun at place ->
-              Branch_data_race { at; schedule; place });
-          check_races effects.calls ~report:(fun at function_ ->
-              Branch_call_race { at; schedule; function_ });
+          check_races effects.mutations ~report:(fun at place -> Branch_data_race { at; place });
+          check_races effects.calls ~report:(fun at function_ -> Branch_call_race { at; function_ });
           List.iteri
             (fun other (other_effects : effects) ->
               match (effects.calls, other_effects.calls) with
@@ -490,7 +488,6 @@ let check_body context (actions : Actions.t) moves =
                     (Concurrent_modifying_calls
                        {
                          at;
-                         schedule;
                          function_ = Context.find_place context function_;
                          other = Context.find_place context other_function;
                        })
@@ -499,7 +496,7 @@ let check_body context (actions : Actions.t) moves =
         branches)
     actions.fork_join_blocks;
   List.iter
-    (fun ({ schedule; body; pattern_locals; temporaries } : Actions.fork_join_loop) ->
+    (fun ({ body; pattern_locals; temporaries } : Actions.fork_join_loop) ->
       let iteration_locals = ref pattern_locals in
       check_each_step body (fun _ (step : Actions.step) ->
           match step.action with
@@ -514,14 +511,13 @@ let check_body context (actions : Actions.t) moves =
       let effects = list_effects body in
       List.iter
         (fun (place, at) ->
-          if is_outside_iteration place then
-            Context.report context (Iteration_data_race { at; schedule }))
+          if is_outside_iteration place then Context.report context (Iteration_data_race { at }))
         effects.mutations;
       List.iter
         (fun (place, at) ->
           if is_outside_iteration place then
             Context.report context
-              (Iteration_call_race { at; schedule; function_ = Context.find_place context place }))
+              (Iteration_call_race { at; function_ = Context.find_place context place }))
         effects.calls)
     actions.fork_join_loops
 

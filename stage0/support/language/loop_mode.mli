@@ -1,1 +1,1 @@
-type t = Sequential | Parallel | Concurrent
+type t = Sequential | Concurrent

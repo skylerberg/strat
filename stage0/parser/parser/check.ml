@@ -1,11 +1,10 @@
-type enclosing_loop = No_loop | In_loop | Across_lambda | Across_parallel_branch | In_parallel_for
+type enclosing_loop = No_loop | In_loop | Across_lambda
 
 type context = {
   is_specification : bool;
   allows_assert : bool;
   is_function_body : bool;
   enclosing_loop : enclosing_loop;
-  is_in_parallel : bool;
 }
 
 let plain =
@@ -14,24 +13,15 @@ let plain =
     allows_assert = false;
     is_function_body = false;
     enclosing_loop = No_loop;
-    is_in_parallel = false;
   }
 
 let enter_specification context = { context with is_specification = true }
 let enter_proof context = { context with is_specification = true; allows_assert = true }
 let report cursor id problem = Cursor.report cursor (Cursor.read_file_span cursor id) problem
 
-let try_operator_span cursor id =
-  let span = Cursor.read_span cursor id in
-  Cursor.make_file_span cursor
-    (Source.Definition_span.make (max span.start (span.stop - 1)) span.stop)
-
 let rec check_expression cursor context (value : Syntax.expression) =
   (match value.kind with
   | Echo _ when context.is_specification -> report cursor value.id Echo_in_specification
-  | Try _ when context.is_in_parallel ->
-      Cursor.report cursor (try_operator_span cursor value.id) Try_in_parallel
-  | Return _ when context.is_in_parallel -> report cursor value.id Return_in_parallel
   | Break | Continue -> check_loop_exit cursor context value
   | _ -> ());
   match value.kind with
@@ -46,9 +36,7 @@ let rec check_expression cursor context (value : Syntax.expression) =
       let enclosing_loop =
         match context.enclosing_loop with No_loop -> No_loop | _ -> Across_lambda
       in
-      check_block cursor
-        { context with allows_assert = false; is_in_parallel = false; enclosing_loop }
-        body
+      check_block cursor { context with allows_assert = false; enclosing_loop } body
   | _ -> check_parts cursor context value
 
 and check_parts cursor context value =
@@ -65,11 +53,9 @@ and check_loop_exit cursor context (value : Syntax.expression) =
     match value.kind with Break -> Break_exit | _ -> Continue_exit
   in
   match (context.enclosing_loop, value.kind) with
-  | In_loop, _ | In_parallel_for, Continue -> ()
+  | In_loop, _ -> ()
   | No_loop, _ -> report cursor value.id (Loop_exit_outside_loop word)
   | Across_lambda, _ -> report cursor value.id (Loop_exit_across_lambda word)
-  | In_parallel_for, _ -> report cursor value.id Break_in_parallel_for
-  | Across_parallel_branch, _ -> report cursor value.id (Loop_exit_from_parallel_branch word)
 
 and check_block cursor context (body : Syntax.block) =
   List.iter (check_statement cursor context) body.statements
@@ -125,26 +111,15 @@ and check_statement cursor context (statement : Syntax.statement) =
       Option.iter (check_types cursor context) annotation;
       check_expression cursor context value;
       Option.iter (check_block cursor context) else_
-  | For { mode; annotation; iterable; clauses; body; _ } ->
+  | For { annotation; iterable; clauses; body; _ } ->
       Option.iter (check_types cursor context) annotation;
       check_expression cursor context iterable;
       check_loop_clauses cursor context clauses;
-      let body_context =
-        match mode with
-        | Parallel -> { context with enclosing_loop = In_parallel_for; is_in_parallel = true }
-        | Sequential -> { context with enclosing_loop = In_loop }
-        | Concurrent -> { context with enclosing_loop = In_loop }
-      in
-      check_block cursor body_context body
+      check_block cursor { context with enclosing_loop = In_loop } body
   | While { condition; clauses; body } ->
       check_expression cursor context condition;
       check_loop_clauses cursor context clauses;
       check_block cursor { context with enclosing_loop = In_loop } body
-  | Parallel body ->
-      let enclosing_loop =
-        match context.enclosing_loop with No_loop -> No_loop | _ -> Across_parallel_branch
-      in
-      check_block cursor { context with is_in_parallel = true; enclosing_loop } body
   | Concurrent body -> check_block cursor context body
   | Proof body ->
       if not context.is_function_body then report cursor statement.id Misplaced_proof;

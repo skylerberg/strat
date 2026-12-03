@@ -338,26 +338,6 @@ let () =
   Harness.test "break and continue in a loop" (fun () ->
       Parse_support.expect_statement "while true {\n  if a { break } else { continue }\n}"
         "(while true (block (if a (block break) (block continue))))");
-  Harness.test "return leaving a parallel block" (fun () ->
-      Parse_support.expect_body_error "parallel {\n  return\n}" ~code:Exits_parallel ~at:"return");
-  Harness.test "? leaving a parallel for" (fun () ->
-      Parse_support.expect_body_error "parallel for x in s {\n  let y = f(x)?\n}"
-        ~code:Exits_parallel ~at:"?");
-  Harness.test "break in a parallel for" (fun () ->
-      Parse_support.expect_body_error "parallel for x in s {\n  break\n}" ~code:Exits_parallel
-        ~at:"break");
-  Harness.test "continue in a parallel for" (fun () ->
-      Parse_support.expect_statement "parallel for x in s {\n  continue\n}"
-        "(parallel-for x s (block continue))");
-  Harness.test "break leaving a branch" (fun () ->
-      Parse_support.expect_body_error "while a {\n  parallel {\n    break\n  }\n}"
-        ~code:Exits_parallel ~at:"break");
-  Harness.test "a loop inside a branch" (fun () ->
-      Parse_support.expect_statement "parallel {\n  for x in s { break }\n}"
-        "(parallel (block (for x s (block break))))");
-  Harness.test "return in a lambda inside a branch" (fun () ->
-      Parse_support.expect_statement "parallel {\n  f(fn() { return })\n}"
-        "(parallel (block (call f (fn () (block (return))))))");
   Harness.test "return, ?, and break leaving a concurrent block or loop" (fun () ->
       Parse_support.expect_statement "concurrent {\n  return\n  let y = f(x)?\n}"
         "(concurrent (block (return) (let y (? (call f x)))))";
@@ -366,9 +346,6 @@ let () =
         "(concurrent-for x s (block (if a (block break) (block continue))))";
       Parse_support.expect_statement "while a {\n  concurrent {\n    break\n  }\n}"
         "(while a (block (concurrent (block break))))");
-  Harness.test "return leaving a parallel block inside a concurrent one" (fun () ->
-      Parse_support.expect_body_error "concurrent {\n  parallel {\n    return\n  }\n}"
-        ~code:Exits_parallel ~at:"return");
   Harness.test "echo in a specification" (fun () ->
       Parse_support.expect_error "fn f(x: Int64) requires echo x > 0 {}" ~code:Echo_in_specification
         ~at:"echo");
@@ -403,7 +380,11 @@ let () =
       if Support.list_codes diagnostics <> [ "lexer.unclosed_bracket" ] then
         Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)));
   Harness.test "a reserved word is reported as reserved" (fun () ->
-      Parse_support.expect_error "fn f[T]() where T: Hash {}" ~code:Reserved_word ~at:"where")
+      Parse_support.expect_error "fn f[T]() where T: Hash {}" ~code:Reserved_word ~at:"where");
+  Harness.test "a parallel block and a parallel for are reported as reserved" (fun () ->
+      Parse_support.expect_body_error "parallel {\n  f()\n}" ~code:Reserved_word ~at:"parallel";
+      Parse_support.expect_body_error "parallel for x in s {\n  f(x)\n}" ~code:Reserved_word
+        ~at:"parallel")
 
 let () =
   Harness.test "i++" (fun () -> Parse_support.expect_body_error "count++" ~code:Increment ~at:"++");

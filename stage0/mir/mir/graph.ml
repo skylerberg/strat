@@ -29,7 +29,6 @@ type terminator =
   | For of loop_head
   | Fork of {
       fork : Tree.node;
-      concurrent : bool;
       branches : branch list;
       join : block option;
       resumption : resumption option;

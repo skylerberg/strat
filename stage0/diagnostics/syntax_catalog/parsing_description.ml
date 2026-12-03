@@ -116,9 +116,6 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Nesting_too_deep _ | Chain_too_long _ -> Nesting_too_deep
   | Misspelled_cost_word _ -> Cost_word
   | Echo_in_specification -> Echo_in_specification
-  | Try_in_parallel | Return_in_parallel | Break_in_parallel_for | Loop_exit_from_parallel_branch _
-    ->
-      Exits_parallel
   | Loop_exit_outside_loop _ | Loop_exit_across_lambda _ -> Misplaced_loop_exit
   | Misplaced_callback_requires | Misplaced_callback_ensures -> Misplaced_callback_contract
   | Misplaced_proof -> Misplaced_proof
@@ -232,20 +229,12 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
            (String.concat ", " (List.map (fun word -> "`" ^ word ^ "`") words))
            found)
   | Echo_in_specification -> say "`echo` is not allowed in specifications, which never run."
-  | Try_in_parallel ->
-      say
-        "`?` cannot exit a `parallel` block or a `parallel for`; return a `Result` from the branch \
-         and use `?` after it."
-  | Return_in_parallel -> say "`return` cannot exit a `parallel` block or a `parallel for`."
   | Loop_exit_outside_loop word ->
       say (Printf.sprintf "`%s` is only allowed in a loop." (show_loop_exit word))
   | Loop_exit_across_lambda word ->
       say
         (Printf.sprintf "`%s` cannot reach a loop outside the lambda it is in."
            (show_loop_exit word))
-  | Break_in_parallel_for -> say "`break` cannot exit a `parallel for`; `continue` can."
-  | Loop_exit_from_parallel_branch word ->
-      say (Printf.sprintf "`%s` cannot leave a branch of a `parallel` block." (show_loop_exit word))
   | Misplaced_callback_requires ->
       say
         "A function type has a `requires` only as the type of a parameter, where it constrains the \

@@ -42,10 +42,9 @@ type action =
 
 type position = { block : Mir.Graph.block; index : int }
 type step = { action : action; origin : Source.origin }
-type fork_join_block = { schedule : Language.Loop_mode.t; branches : position list list }
+type fork_join_block = { branches : position list list }
 
 type fork_join_loop = {
-  schedule : Language.Loop_mode.t;
   body : position list;
   pattern_locals : Mir.source_local list;
   temporaries : Mir.local list;

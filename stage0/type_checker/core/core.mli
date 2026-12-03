@@ -157,7 +157,6 @@ and statement_kind =
       mode : Language.Loop_mode.t;
     }
   | While of { condition : expression; clauses : loop_clause conditional list; body : block }
-  | Parallel of statement list
   | Concurrent of statement list
   | Proof of block
   | Assert of { condition : condition; by : Language.Proof_method.t option }

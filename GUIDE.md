@@ -4,7 +4,7 @@
 
 Truss is a statically verified programming language. When `truss check` accepts
 a program, no integer overflows, no index is out of bounds, no value is used
-after free, no two parallel branches race on the same value, and every function
+after free, no two concurrent branches race on the same value, and every function
 satisfies its contract and terminates. Every effect (I/O, randomness, panicking,
 divergence) is an explicit *capability* in the function signature.
 
@@ -40,7 +40,7 @@ output, or rejected code with diagnostics.
 6. [Packages, Modules, and Collections](#6-packages-modules-and-collections)
 7. [Generics, Traits, and Laws](#7-generics-traits-and-laws)
 8. [Lambdas and Function Types](#8-lambdas-and-function-types)
-9. [Parallelism and Concurrency](#9-parallelism-and-concurrency)
+9. [Concurrency](#9-concurrency)
 10. [Proof Engineering and Cost Bounds](#10-proof-engineering-and-cost-bounds)
 11. [Advanced Features](#11-advanced-features)
 
@@ -489,7 +489,7 @@ test "moving out of places and scrutinees" {
 | Unexpected mutation | Only `mut` arguments change, marked at the call site |
 | Use after free | Single owner; no view outlives its owner |
 | Iterator/slice invalidation | Owner cannot mutate while any view is live |
-| Data race | Parallel branches cannot share mutable state ([Chapter 9](#9-parallelism-and-concurrency)) |
+| Data race | Concurrent branches cannot share mutable state ([Chapter 9](#9-concurrency)) |
 | Hidden allocation | Non-`Plain` values copy only on explicit `.copy()` |
 
 ## 3. Types, Invariants, and Pattern Matching
@@ -1683,66 +1683,19 @@ test "lambdas, capability parameters, and callback contracts" {
 }
 ```
 
-## 9. Parallelism and Concurrency
+## 9. Concurrency
 
-| Form | Purpose | Allowed capabilities |
-|---|---|---|
-| `parallel` / `parallel for` | CPU parallelism across cores | At most `Panic` and `RunForever` (pure) |
-| `concurrent` / `concurrent for` | Cooperative/I/O tasks | Enclosing function's capabilities, plus `Tasks` |
-
-Both enforce the ownership rules of [Chapter 2](#2-ownership-and-views),
+`concurrent { ... }` runs each statement in the block as a task and joins at
+block exit; `let` bindings in branches stay in scope afterward.
+`concurrent for` runs each iteration as a task. Both require `uses Tasks`, and
+both enforce the ownership rules of [Chapter 2](#2-ownership-and-views),
 preventing data races (`error[ownership.data_race]` if one branch mutates a
 place another branch reads or mutates).
 
-### Parallel blocks
-
-Each statement in `parallel { ... }` runs concurrently and joins at block exit;
-`let` bindings in branches stay in scope afterward. Branches cannot exit early
-(`return`, `break`, `continue`, `?`), and semantics match sequential order.
-`parallel for` runs each iteration on a disjoint element, and the prover checks
-disjoint slices so sibling branches can mutate `mut items[..mid]` and
-`mut items[mid..]` simultaneously:
-
-```truss
-fn sum(numbers: List[Int64]) -> Option[Int64] {
-  var total: Int64 = 0
-  for number in numbers {
-    total = total.checked_add(number)?
-  }
-  Some(total)
-}
-
-fn parallel_sum(numbers: List[Int64]) -> Option[Int64] {
-  let halves = numbers.split_at(numbers.length() / 2)
-  parallel {
-    let left = sum(halves.first)
-    let right = sum(halves.second)
-  }
-  left?.checked_add(right?)
-}
-
-fn halve_all(numbers: mut List[Int64]) {
-  parallel for number in mut numbers {
-    number = number / 2
-  }
-}
-
-test "parallel" {
-  assert parallel_sum([1, 2, 3, 4]) == Some(10)
-  assert parallel_sum([Int64.maximum, 1]) == None
-  var numbers = [2, 4, 6]
-  halve_all(mut numbers)
-  assert numbers == [1, 2, 3]
-}
-```
-
-### Concurrent code
-
-`concurrent { ... }` and `concurrent for` require `uses Tasks`. Unlike
-`parallel`, branches may use the enclosing function's capabilities and may exit
-early (`?`, `return`, `break`), which cancels all sibling tasks and waits for
-them to finish before leaving. Blocking capability calls in a cancelled task
-return immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
+Branches may use the enclosing function's capabilities and may exit early
+(`?`, `return`, `break`), which cancels all sibling tasks and waits for them to
+finish before leaving. Blocking capability calls in a cancelled task return
+immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
 `Tasks.cancelled()` checks cancellation directly.
 
 - **`tasks.SeededTasks.new(seed)`** schedules tasks deterministically in tests
@@ -2244,15 +2197,15 @@ Reserved everywhere:
 ```text
 assert break capability concurrent continue cost decreases derives echo else
 ensures exists false fn for forall if impl in indirect internal invariant is law
-lends let match modifies mut opaque own parallel proof provide public requires
-return self Self test theorem todo trait true type unless unreachable use uses
-var view when while with
+lends let match modifies mut opaque own proof provide public requires return
+self Self test theorem todo trait true type unless unreachable use uses var
+view when while with
 ```
 
 Reserved for future use (compile error if written):
 
 ```text
-as async await const defer extern loop macro static unsafe where
+as async await const defer extern loop macro parallel static unsafe where
 ```
 
 Contextual keywords (ordinary identifiers elsewhere):

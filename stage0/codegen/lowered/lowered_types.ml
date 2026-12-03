@@ -169,8 +169,6 @@ type statement =
   | Drop of place
   | Echo of { text : operand; length : operand; site : site }
   | Free_block of { place : place; variant : string }
-  | Fork of { branches : (int * operand) list }
-  | Fork_range of { body : int; environment : operand; first : operand; last : operand }
 
 type terminator =
   | Goto of block

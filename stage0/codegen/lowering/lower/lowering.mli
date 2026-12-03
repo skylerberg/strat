@@ -44,7 +44,7 @@ type spawn_loop = {
   element : Ground.ty;
 }
 
-type schedule = Sequential | Chunked | Spawned of spawn_loop
+type schedule = Sequential | Spawned of spawn_loop
 type result_slot = Through of Lowered.local | Returned_in of Lowered.local | No_result
 
 type state = {
@@ -63,7 +63,6 @@ type state = {
 val make_frame : Definitions.code -> frame
 val enter : Definitions.context -> ?nested:int ref -> builder:Emit_c.Ir_builder.t -> frame -> state
 val enter_item : Definitions.context -> item:Lowered.Item.t -> Definitions.code -> state
-val may_fork : state -> bool
 val allocate_local : state -> ?name:string -> Lowered.ty -> Lowered.place
 val outline : state -> parts:Lowered.local list -> (unit -> unit) -> int * Lowered.operand
 val ground : state -> Types.ty -> Ground.ty

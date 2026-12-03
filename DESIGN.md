@@ -20,7 +20,6 @@ designed to make each of those cheap ([GOALS.md](GOALS.md)).
 - [Expressions](#expressions): [Operators](#operators), [Integers](#integers), [Floats](#floats)
 - [Failure](#failure)
 - [Capabilities](#capabilities): [Standard capabilities](#standard-capabilities), [`main`](#main), [Grants](#grants)
-- [Parallelism](#parallelism)
 - [Concurrency](#concurrency): [Shared state](#shared-state)
 - [Strings](#strings): [Tagged templates](#tagged-templates)
 - [Traits and laws](#traits-and-laws): [Implementations](#implementations), [Associated types](#associated-types), [Associated capability sets](#associated-capability-sets), [Equality](#equality), [Deriving](#deriving), [Method lookup](#method-lookup), [Dispatch](#dispatch)
@@ -61,7 +60,7 @@ obligation or a declared `Panic`. See [Proofs](#proofs).
 
 **No two names alias a value that either can mutate.** This is mutable value
 semantics. A call can then mutate only its `mut` arguments and state owned
-by the capabilities it `uses`, parallel code has no data races, and a value
+by the capabilities it `uses`, concurrent code has no data races, and a value
 is freed when its owner's scope ends. The cost is that references cannot be
 stored. Views, lending methods, and cursors fill the roles of stored
 references. See [Values and ownership](#values-and-ownership).
@@ -324,7 +323,7 @@ semantics:
 |---|---|
 | A call mutates only its `mut` arguments and state owned by the capabilities it `uses`. | A callee mutates a value through an alias not named in its signature. |
 | A method may break its type's invariant partway through an update ([Invariants](#invariants)). | An alias observes the half-updated value. |
-| Branches of a `parallel` or `concurrent` block have no data races ([Parallelism](#parallelism)). | Two branches mutate the same value through different names. |
+| Branches of a `concurrent` block have no data races ([Concurrency](#concurrency)). | Two branches mutate the same value through different names. |
 | Amortized cost bounds compose ([Cost clauses](#cost-clauses)). | Two aliases to the same structure each spend its potential. |
 
 Rust also forbids aliased mutation. It keeps references that can be stored,
@@ -564,7 +563,7 @@ A lambda captures local variables by view. It mutates a captured variable
 only if its `modifies` clause lists the variable, as in
 `fn(item) modifies total { total += item }`, and such a lambda is passed only
 to a parameter whose function type says `modifies captures`. Every other
-lambda reads its captures only, so a callee may call it from `parallel`
+lambda reads its captures only, so a callee may call it from `concurrent`
 branches and a proof may treat it as a function of its inputs. One function
 type covers what Rust splits into `Fn` and `FnMut`: the `modifies captures`
 clause marks the second, and an `own` parameter marks a function that can be
@@ -582,7 +581,7 @@ the callee's contract can reference as `make.ensures(index, element)`
 | Only a lambda that captures nothing can be stored; function parameters are non-escaping unless `own`. | A capturing lambda is a view, and a view cannot escape. |
 | A lambda views each variable it captures, even a variable that is itself a view, and cannot outlive the variable's scope. | A lambda's environment holds the address of each captured variable, so evaluating a lambda copies nothing and allocates nothing. One environment per lambda in each call of the enclosing function then serves every evaluation: the closures alive at once all see the same scopes of their variables. |
 | A lambda lists in `modifies` the captured variables that it mutates. | *Local reasoning.* The call names every variable that it may change, as `mut x` does for an argument. Without the clause, a callback that threads state takes it as a `mut` parameter, and every helper that passes the callback on repeats that parameter and its type. |
-| Only a parameter whose type says `modifies captures` accepts a lambda with `modifies`. | The clause is the callee's promise to call the function sequentially. A callee may call a parameter without it from `parallel` branches, which would race on the lambda's variables. |
+| Only a parameter whose type says `modifies captures` accepts a lambda with `modifies`. | The clause is the callee's promise to call the function sequentially. A callee may call a parameter without it from `concurrent` branches, which would race on the lambda's variables. |
 | A callee never calls two `modifies captures` functions at once, and one call may pass several lambdas that modify the same variables. | A visitor with several callbacks, such as one for entering a node and one for leaving it, keeps one state. The cost falls on the rarer callee that would run two callbacks concurrently. A lambda that only reads a variable another one modifies stays rejected, since a proof of it assumes that its captures do not change. |
 | `modifies captures` is a clause of the function type, not a `mut` mode on the parameter. | The callee never mutates the function value, and `mut visit` would read as if it did. The clause names the modified variables: the argument's captures. |
 | A lambda with `modifies` is written as an argument and lends its variables for that call alone. | `mut` access is never stored. Each listed variable is a `mut` argument of the call that the callee does not see, so the checks of `mut` arguments cover it: aliasing among arguments, invariants at the call, races between branches, and the facts a proof keeps across the call. No lifetimes are needed. |
@@ -1143,7 +1142,7 @@ capability may be used.
 
 | Rule | Reason |
 |---|---|
-| A callback uses capabilities only through a capability parameter. | One rule stays true: no `uses` means pure. A callback is pure by default, which is the safe default for code that runs in parallel. |
+| A callback uses capabilities only through a capability parameter. | One rule stays true: no `uses` means pure. A callback is pure by default, which is the safe default for code that runs in `concurrent` branches. |
 | OS intrinsics use `System`, an un-implementable standard-library capability. | Purity holds inside the standard library too: an intrinsic like `read` cannot be treated as a pure logic function by the prover, and no `provide` can forge it. |
 | Providing a type provides every capability that the type implements. | A type that narrows both reading and writing cannot leave one of them unnarrowed by mistake. |
 | A capability `impl` can declare `uses`, which `provide` requires. | Capabilities layer without inheriting: `ReadDatabase` can be implemented via `NetworkClient` at `provide`, while a dependency granted `ReadDatabase` cannot reach the network. |
@@ -1197,29 +1196,6 @@ cannot grant its own dependencies more capabilities than it holds. If an
 upgraded dependency adds a new capability to a function, every caller fails
 to compile until its `uses` clause and manifest grant are updated.
 
-## Parallelism
-
-Rules: [Parallelism](SPECIFICATION.md#parallelism).
-
-Parallelism in Truss is deterministic: a `parallel` block produces the same
-result as running its branches in order.
-
-**A `parallel` branch uses no capability except `Panic` and `RunForever`,
-and only when the enclosing function has it.** Two branches calling a
-stateful capability provider would race and depend on scheduling order.
-Because nothing can `provide` `Panic` or `RunForever`, neither introduces
-shared mutable state, while restricting them to the enclosing function's
-signature preserves guarantees such as panic-free server handlers
-([Failure](#failure)). A function containing `parallel` stays pure, so its
-tests are cached; branches that need other capabilities use
-[concurrency](#concurrency).
-
-| Rule | Reason |
-|---|---|
-| A place that one branch mutates is used by no other branch. | The same disjointness rule that forbids `swap(mut first, second: mut first)` prevents data races across branches. |
-| The input decides where a computation is split, never the number of cores. | Results are independent of hardware: a parallel float sum produces the same bits on every machine (*determinism*). |
-| A branch cannot exit the block early. | Pure branches cannot be cancelled, so early exit would have to abandon or wait for discarded work. |
-
 ## Concurrency
 
 Rules: [Concurrency](SPECIFICATION.md#concurrency).
@@ -1229,9 +1205,13 @@ serving connections or waiting for a reply and a timer at once. Because
 behavior can depend on event order, concurrency is an effect: code that
 spawns concurrent branches declares `uses Tasks`.
 
-A `concurrent` branch follows the same place-disjointness rules as a
-`parallel` branch, preventing data races, while allowing capabilities and
-early exits.
+**A place that one branch mutates is used by no other branch.** The same
+disjointness rule that forbids `swap(mut first, second: mut first)` prevents a
+data race between branches.
+
+**Truss has no `parallel` block, and `parallel` is reserved.** A pure
+computation that uses several cores runs its parts as `concurrent` branches,
+so its function declares `uses Tasks` and states no `cost time` clause.
 
 **A task never outlives the block that started it.** This is structured
 concurrency, as in Trio's nurseries. Branches can therefore read outer
@@ -1826,6 +1806,7 @@ ARM64 program targets ARMv8.0 on Linux and Apple silicon on macOS.
 | Exceptions and catching a panic | [Failure](#failure) |
 | `exit` | [Capabilities](#capabilities) |
 | `async` | [Concurrency](#concurrency) |
+| A `parallel` block | [Concurrency](#concurrency) |
 | A mutex as a value | [Shared state](#shared-state) |
 | Blanket `impl`s, overlapping `impl`s, and specialization | [Traits and laws](#traits-and-laws) and [Implementations](#implementations) |
 | A type that hides a value's type behind a trait, such as Rust's `dyn Trait`, and downcasting | [Dispatch](#dispatch) |

@@ -61,7 +61,6 @@ let () =
       let expected =
         [
           ("capabilities.lambda_uses", "fn() { intrinsic.shared_key(self.ticks) }");
-          ("capabilities.not_available", "intrinsic.shared_key(self.ticks)");
           ("capabilities.not_available", "intrinsic.shared_key(ticks)");
           ("types.unsatisfied_bound", "intrinsic.Shared[view List[Int64]]");
         ]

@@ -51,7 +51,6 @@ type formula_construct =
   | For_statement
   | While_statement
   | Concurrent_block
-  | Parallel_block
 
 type owner = Variant_name of string | Type_named of Types.ty
 type recipient = Named_parameter of string | Function_value
@@ -102,14 +101,7 @@ type alternative =
   | Add_decreases_or_bound of Types.ty
   | Add_decreases_or_implement of Types.ty
 
-type restriction =
-  | Parallel_branch
-  | Parallel_for
-  | Proof
-  | Specification
-  | Law
-  | Quantifier_body
-  | Constant_expression
+type restriction = Proof | Specification | Law | Quantifier_body | Constant_expression
 
 type declaring_clause =
   | Own_uses

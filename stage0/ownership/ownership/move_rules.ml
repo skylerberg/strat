@@ -107,7 +107,7 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
     Array.to_list body.blocks
     |> List.concat_map (fun (basic : Mir.Graph.basic_block) ->
         match basic.terminator with
-        | Fork { concurrent = true; branches; _ } ->
+        | Fork { branches; _ } ->
             List.map (fun (branch : Mir.Graph.branch) -> (branch.blocks, branch.entry)) branches
         | _ -> [])
   in

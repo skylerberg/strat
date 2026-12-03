@@ -169,7 +169,7 @@ let walk_statement_children visit (node : Core.statement) =
       visit.expression condition;
       List.iter (walk_loop_clause_children visit) clauses;
       walk_block_children visit body
-  | Parallel branches | Concurrent branches -> List.iter visit.statement branches
+  | Concurrent branches -> List.iter visit.statement branches
   | Proof body -> walk_block_children visit body
   | Assert { condition = { value; _ }; _ } -> visit.expression value
   | Yield part -> walk_place visit part
@@ -329,9 +329,9 @@ let compute_tasks_use ?(read_solved = fun (_ : int) : Types.capability_set -> Ty
         (fun node ->
           match node.kind with
           | Concurrent _ | For { mode = Concurrent; _ } -> usage := Uses_tasks
-          | For { mode = Sequential | Parallel; _ }
-          | Let _ | Evaluate _ | Assign _ | Compound_assign _ | While _ | Parallel _ | Proof _
-          | Assert _ | Yield _ ->
+          | For { mode = Sequential; _ }
+          | Let _ | Evaluate _ | Assign _ | Compound_assign _ | While _ | Proof _ | Assert _
+          | Yield _ ->
               ());
     }
     body;

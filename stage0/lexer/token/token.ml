@@ -30,7 +30,6 @@ type keyword =
   | Mut
   | Opaque
   | Own
-  | Parallel
   | Proof
   | Provide
   | Public
@@ -63,6 +62,7 @@ type reserved =
   | Extern
   | Loop
   | Macro
+  | Parallel
   | Static
   | Unsafe
   | Where
@@ -205,7 +205,6 @@ let keywords =
     ("mut", Mut);
     ("opaque", Opaque);
     ("own", Own);
-    ("parallel", Parallel);
     ("proof", Proof);
     ("provide", Provide);
     ("public", Public);
@@ -240,6 +239,7 @@ let reserved_words =
     ("extern", Extern);
     ("loop", Loop);
     ("macro", Macro);
+    ("parallel", Parallel);
     ("static", Static);
     ("unsafe", Unsafe);
     ("where", Where);
@@ -340,9 +340,9 @@ let can_begin = function
   | Punctuation (Open _ | Minus | Bang | Tilde) -> true
   | Keyword
       ( Assert | Break | Capability | Concurrent | Continue | Echo | Exists | False | Fn | For
-      | Forall | If | Impl | Internal | Law | Let | Match | Mut | Own | Parallel | Proof | Provide
-      | Public | Return | Self_value | Self_type | Test | Theorem | Todo | Trait | True | Type
-      | Unreachable | Use | Var | While ) ->
+      | Forall | If | Impl | Internal | Law | Let | Match | Mut | Own | Proof | Provide | Public
+      | Return | Self_value | Self_type | Test | Theorem | Todo | Trait | True | Type | Unreachable
+      | Use | Var | While ) ->
       true
   | Keyword
       ( Cost | Decreases | Derives | Else | Ensures | In | Indirect | Invariant | Is | Lends

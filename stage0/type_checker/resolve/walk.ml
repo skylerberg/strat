@@ -800,10 +800,7 @@ and resolve_statement state scope (statement_ : Syntax.statement) =
       List.iter (resolve_loop_clause state scope ~clause_words:[]) clauses;
       resolve_block state inner body;
       scope
-  | Parallel body | Concurrent body ->
-      let block : Catalog.Resolve.branching_block =
-        match statement_.kind with Concurrent _ -> Concurrent_block | _ -> Parallel_block
-      in
+  | Concurrent body ->
       List.fold_left
         (fun (after : scope) (branch : Syntax.statement) ->
           let branch_scope = resolve_statement state scope branch in
@@ -815,8 +812,7 @@ and resolve_statement state scope (statement_ : Syntax.statement) =
           String_map.iter
             (fun key _ ->
               if String_map.mem key after.values then
-                report state
-                  (Shadowed_in_branch { branch = Written branch.id; block; written = key }))
+                report state (Shadowed_in_branch { branch = Written branch.id; written = key }))
             bound;
           { after with values = String_map.union (fun _ left _ -> Some left) after.values bound })
         scope body.statements
