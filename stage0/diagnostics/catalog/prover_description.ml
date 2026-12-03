@@ -144,7 +144,7 @@ let find_generated_check_code : Ghost.generated_check -> Diagnostic.Code.prover 
   | Default_lambda_clause_holds | Loop_needs_cost_clause | Call_has_no_bound
   | Unknown_function_value | Unbounded_intrinsic | Untracked_call | Callee_cost_undefined
   | Cycle_of_constants | Negative_potential | Published_bound_below_potential
-  | Expected_bound_averages | Quantifier_cost_varies | Function_value_costs_widened ->
+  | Expected_bound_averages | Quantifier_cost_varies ->
       Cost
 
 let describe_generated_check : Ghost.generated_check -> string = function
@@ -186,8 +186,6 @@ let describe_generated_check : Ghost.generated_check -> string = function
   | Quantifier_cost_varies ->
       "The cost of this quantifier's body depends on the element, so it cannot be counted once for \
        each element."
-  | Function_value_costs_widened ->
-      "This conversion gives a function value `cost` clauses that its type does not state."
 
 let describe_obligation = function
   | Prover.Assertion_may_fail { clause } -> tick clause @ [ Text " may not hold." ]
@@ -638,7 +636,6 @@ let show_construct = function
   | Prover.Unsolved_size -> "an unsolved size"
   | Elements_of type_ -> Printf.sprintf "the elements of `%s`" (Types.show type_)
   | Sequence_elements -> "the elements of a sequence"
-  | Function_value_costs -> "a function value's costs"
   | Intrinsic_at_parameter { operation; parameter } ->
       Printf.sprintf "`intrinsic.%s` at the type parameter `%s`"
         (Intrinsic.show_operation operation)

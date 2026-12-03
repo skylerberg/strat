@@ -125,7 +125,6 @@ type construct =
   | Unsolved_size
   | Elements_of of Types.ty
   | Sequence_elements
-  | Function_value_costs
   | Intrinsic_at_parameter of { operation : Intrinsic.operation; parameter : Types.ty }
   | Negation_of of Types.ty
   | Shift_of of Types.ty

@@ -304,11 +304,10 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
              {
                conversion;
                value = Borrow { place; type_ = viewed.type_; mode = Read; origin = viewed.origin };
-               converts_function_expression = false;
              })
     | Convert { conversion; value = converted } ->
         let* value = lower_expression builder converted in
-        hold (Convert { conversion; value; converts_function_expression = false })
+        hold (Convert { conversion; value })
     | If { condition = tested; then_; else_ } ->
         let lower () =
           let scope = Emitter.make_block_scope () in
@@ -647,16 +646,7 @@ and lower_function_expression builder (node : Core.expression) ~is_argument :
       Some (value, Mir.Lambda_expression { body = index; origin; type_ = node.type_ })
   | Convert { conversion = Widen as conversion; value = converted } ->
       let* value, function_ = lower_function_expression builder converted ~is_argument in
-      let* value =
-        hold
-          (Convert
-             {
-               conversion;
-               value;
-               converts_function_expression =
-                 (match converted.kind with Function_value _ | Lambda _ -> true | _ -> false);
-             })
-      in
+      let* value = hold (Convert { conversion; value }) in
       Some (value, function_)
   | _ -> raise_bug "a function expression that is no function and no lambda"
 

@@ -630,11 +630,7 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
           (Encoding.make_constructor_symbol ty (Some variant), read_place symbolic_state run place)
       )
   | Copy copied_operand -> (symbolic_state, translate_operand copied_operand)
-  | Convert { conversion = Widen; value; converts_function_expression } ->
-      Operations.check_widened location ~is_written:converts_function_expression
-        (compute_operand_type symbolic_state value)
-        ty;
-      (symbolic_state, translate_operand value)
+  | Convert { conversion = Widen; value } -> (symbolic_state, translate_operand value)
   | Value_parameter parameter ->
       (symbolic_state, Models.make_value_term symbolic_state (Value_parameter parameter))
   | Convert { conversion = To_integer | To_view; value; _ } ->

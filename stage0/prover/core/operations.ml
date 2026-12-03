@@ -29,14 +29,6 @@ let compare_terms ty (compared : Language.Comparison.t) left right =
     | Greater -> Logic.greater left right
     | Greater_equal -> Logic.greater_equal left right
 
-let check_widened location ~is_written actual expected =
-  match (actual, expected) with
-  | Types.Function actual, Types.Function expected
-    when (not is_written)
-         && not (List.for_all (fun cost -> List.mem cost actual.costs) expected.costs) ->
-      Facts.raise_unsupported location Function_value_costs
-  | _ -> ()
-
 let convert_from_integer symbolic_state (site : Invocation.site) term =
   let ty = Encoding.substitute_type symbolic_state site.type_ in
   Obligations.oblige symbolic_state

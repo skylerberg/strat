@@ -266,7 +266,6 @@ compile error in the pass until it states its rule.
 | `Construct` of any other type, `Array`, `Compare`, `Not`, `IsVariant`, `Convert`, `Operand`, `FunctionValue`, `Lambda`, `ValueParameter` | 0 | 0 | 0 |
 | `Copy` of a text or element literal | 1 | 1 when not empty | The text's length, or the elements' size, under an exact clause; 1 unit under `O` |
 | `Copy` of any other value | The charge of a call of the type's `copy`; see "Calls" | The same | The same |
-| `Convert(Widen)` of a function value to a type whose cost clauses the value's type does not state | The check `FunctionValueCostsWidened` | | |
 | `Specification(Quantified)` over a range or collection | See "Executable quantifiers" | | |
 | Any other `Specification` | Never in a body; a compiler bug | | |
 
@@ -522,7 +521,6 @@ the construct that causes it.
 | `NegativePotential`, `PublishedBoundBelowPotential` | The type | Credits created from nothing, and a bound that hides potential |
 | `ExpectedBoundAverages` | Entry | An expected bound that the plain bound does not average to |
 | `QuantifierCostVaries` | The quantifier | A quantifier whose elements cost differently, which `count` times one element's cost does not bound |
-| `FunctionValueCostsWidened` | The conversion | A function value given cost clauses that nothing proves of it |
 
 ## Soundness
 
@@ -642,6 +640,7 @@ The prover depends on neither. The pipeline depends on both.
 | `storage_set_capacity` | `cost time O(length)` | An exact bound |
 | `time(f)` of a callee with only an exact bound | No value | Its limit |
 | Callee cost terms in a clause | Anywhere a polynomial allows | Only as factors of summands, once in each |
+| Widening a function value to a type with cost clauses | Rejected by inference, which requires the value's clauses to imply the type's, and checked again by the prover | Rejected by inference only; a lambda is checked against the type it is passed as |
 
 ## Tests
 

@@ -98,11 +98,7 @@ type rvalue =
   | Construct of { variant : string option; fields : (string * operand) list; type_ : Types.ty }
   | Array of operand list
   | Is_variant of { place : place; variant : string }
-  | Convert of {
-      conversion : Core.conversion;
-      value : operand;
-      converts_function_expression : bool;
-    }
+  | Convert of { conversion : Core.conversion; value : operand }
   | Copy of operand
   | Function_value of { path : Path.t; instantiation : Types.instantiation; is_argument : bool }
   | Lambda of { body : int; captures : capture list; is_argument : bool }

@@ -19,4 +19,3 @@ type generated_check =
   | Published_bound_below_potential
   | Expected_bound_averages
   | Quantifier_cost_varies
-  | Function_value_costs_widened
