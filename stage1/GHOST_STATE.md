@@ -35,7 +35,7 @@ Names are stage1's; stage0 uses the same names in OCaml's case.
 
 | Addition | Purpose |
 |---|---|
-| `Tree.ghosts: List[GhostDeclaration]` | The ghost state of a definition: each ghost's type and initial value |
+| `Tree.ghosts: List[GhostDeclaration]` | The ghost state of a definition: each ghost's type and, optionally, its initial value |
 | `Basic.GhostAssign(ghost, value: Formula)` | Sets a ghost to a formula's value |
 | `Basic.GhostChoose(ghost, condition: Formula, witness: Formula, reason)` | Sets a ghost to some value that meets the condition, after proving that the witness meets it |
 | `Specification.Ghost(ghost: UInt64)` | A formula's read of a ghost's current value |
@@ -49,7 +49,7 @@ Names are stage1's; stage0 uses the same names in OCaml's case.
 ### Ghost state
 
 ```truss
-public type GhostDeclaration(ghost_type: types.Type, initial: Formula)
+public type GhostDeclaration(ghost_type: types.Type, initial: Option[Formula])
 
 public type Tree(
   body: Body,
@@ -71,7 +71,7 @@ lambdas, and its nested trees all share the table.
 |---|---|
 | Ghost code that writes a local of the program | A ghost statement names only an index in `Tree.ghosts` |
 | Code that runs and reads a ghost | A place indexes only the body's locals. A ghost is read only through `Specification.Ghost`, which appears only in specification code, as code generation already requires of every specification rvalue. |
-| A read of a ghost that nothing assigned | Each ghost starts with its declared initial value, evaluated on entry to the definition |
+| A read of a ghost that nothing assigned | Each ghost starts with its declared initial value, evaluated on entry to the definition, or, declared without one, with an arbitrary value of its type, as a variable declared without a value starts in Boogie. A proof that reads such a ghost before assigning it holds for every value, so the read cannot make a false claim provable. |
 | One ghost under two names | A ghost has one name, its index |
 
 A ghost may hold a specification-only type, such as `Integer`, whose
@@ -216,7 +216,7 @@ prover passes a check to the catalog and never branches on it.
 
 | Construct | The prover |
 |---|---|
-| Entering a definition | Binds each ghost to its initial value under the key `LocalKey.Ghost(ghost)`, then enters the ghost functions in order |
+| Entering a definition | Binds each ghost to its initial value, or to a fresh value of its type when it has none, under the key `LocalKey.Ghost(ghost)`, then enters the ghost functions in order |
 | A ghost | A local of the symbolic state. Joins merge it; loops havoc it when their body assigns it; forks compose it in branch order. |
 | `Specification.Ghost` | The ghost's current value |
 | `GhostAssign` | Evaluates the formula and binds the result |

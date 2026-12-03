@@ -161,7 +161,7 @@ let declare_ghost ?(initial = 0) (code : Mir.t) =
   let declaration : Mir.ghost_declaration =
     {
       ghost_type = Types.Integer;
-      initial = formula code.body ~origin:(find_first_origin code) (Integer initial);
+      initial = Some (formula code.body ~origin:(find_first_origin code) (Integer initial));
     }
   in
   ({ code with ghosts = Array.append code.ghosts [| declaration |] }, Array.length code.ghosts)

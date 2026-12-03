@@ -195,7 +195,7 @@ and visit_code ~on_locals ~on_value visit (code : Tree.t) =
   Array.iter (visit_body ~on_locals ~on_value visit) code.lambdas;
   Array.iter
     (fun (declaration : Tree.ghost_declaration) ->
-      visit_formula ~on_locals ~on_value visit declaration.initial)
+      Option.iter (visit_formula ~on_locals ~on_value visit) declaration.initial)
     code.ghosts;
   Array.iter (visit_ghost_function ~on_locals ~on_value visit) code.ghost_functions
 

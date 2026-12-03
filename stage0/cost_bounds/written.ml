@@ -4,7 +4,8 @@ type extra =
   | Callee_cost_term of { metric : Language.Metric.t; callee : Mir.operand Mir.target }
   | Callback_cost_term of { metric : Language.Metric.t; function_value : Mir.operand }
 
-type parameterized = { formula : Mir.formula; extras : extra list }
+type parameterized = { formula : Mir.formula; read_parameters : int list; extras : extra list }
+type clause_function = { function_ : int; read_parameters : int list; extras : extra list }
 
 let make_parameter_info origin type_ : Mir.local_info =
   { kind = Temporary; type_; origin; has_several_bindings = false; is_bound_from_a_local = false }
@@ -82,26 +83,31 @@ let parameterize (formula : Mir.formula) =
         | Specification (Entry entered), None -> read entered
         | _, None -> rvalue)
   in
+  let read_locals = ref [] in
+  Mir.iter_formula_places
+    (fun _ (place : Mir.place) ->
+      match place.root with
+      | Local local -> read_locals := local :: !read_locals
+      | Constant _ | Literal _ -> ())
+    { formula with value; lambdas = [||] };
+  let read_parameters =
+    List.filter_map
+      (fun (position, parameter) -> if List.mem parameter !read_locals then Some position else None)
+      (List.mapi (fun position parameter -> (position, parameter)) formula.parameters)
+  in
   {
     formula =
       {
         formula with
         locals = Dynarray.to_array locals;
-        parameters = formula.parameters @ List.map snd !added;
+        parameters = List.map (List.nth formula.parameters) read_parameters @ List.map snd !added;
         value;
       };
+    read_parameters;
     extras = List.map fst !added;
   }
 
-let reads_a_parameter (formula : Mir.formula) =
-  let reads = ref false in
-  Mir.iter_formula_places
-    (fun _ (place : Mir.place) ->
-      match place.root with
-      | Local local when List.mem local formula.parameters -> reads := true
-      | Local _ | Constant _ | Literal _ -> ())
-    formula;
-  !reads
+let reads_a_parameter formula = (parameterize formula).read_parameters <> []
 
 let rec list_subsets = function
   | [] -> [ [] ]
@@ -109,7 +115,8 @@ let rec list_subsets = function
       let subsets = list_subsets rest in
       subsets @ List.map (fun subset -> first :: subset) subsets
 
-let evaluate ~function_ ~base ~extras =
+let evaluate (defined : clause_function) ~base ~extras =
+  let base = List.map (List.nth base) defined.read_parameters in
   let indexed = List.mapi (fun index charge -> (index, charge)) extras in
   let monomial_valued =
     List.filter_map
@@ -120,7 +127,7 @@ let evaluate ~function_ ~base ~extras =
   let apply chosen =
     Term.Call
       {
-        function_;
+        function_ = defined.function_;
         arguments =
           base
           @ List.map

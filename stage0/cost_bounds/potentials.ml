@@ -5,7 +5,7 @@ let origin_of (context : Context.t) = context.origin
 let define_abstract (context : Context.t) ty ~upper =
   let origin = origin_of context in
   let parameter_types = [ ty ] in
-  let compile = Term.compile ~origin ~parameter_types in
+  let compile = Term.compile_measured ~origin ~measured:ty in
   let result = Term.Result Types.Integer in
   Ghosts.define context.ghosts ~parameter_types ~result_type:Types.Integer
     (Abstract
@@ -23,7 +23,7 @@ let define_abstract (context : Context.t) ty ~upper =
 let define_sum (context : Context.t) ty terms =
   let origin = origin_of context in
   Ghosts.define context.ghosts ~parameter_types:[ ty ] ~result_type:Types.Integer
-    (Defined (Term.compile ~origin ~parameter_types:[ ty ] ~type_:Types.Integer (Term.sum terms)))
+    (Defined (Term.compile_measured ~origin ~measured:ty ~type_:Types.Integer (Term.sum terms)))
 
 let read_type_clauses (context : Context.t) path =
   match Mir.read_type_clauses context.lookups.mir path with
@@ -43,9 +43,7 @@ let evaluate_clause (context : Context.t) ~path ~substitution (formula : Mir.for
   if List.exists Option.is_none extras then None
   else
     let defined = Context.define_clause_function context ~path ~substitution formula in
-    Some
-      (Written.evaluate ~function_:defined.function_ ~base:[ self ]
-         ~extras:(List.map Option.get extras))
+    Some (Written.evaluate defined ~base:[ self ] ~extras:(List.map Option.get extras))
 
 let union_monomials lists = List.sort_uniq Model.compare_monomials (List.concat lists)
 
@@ -89,7 +87,7 @@ and measure_elements (context : Context.t) ~visiting ty element ~has_slack =
         {
           operation = Buffer operation;
           type_arguments = [ Type element ];
-          arguments = [ Term.Parameter 0 ];
+          arguments = [ Term.Measured ty ];
           type_ = Types.make_builtin UInt64;
         }
     in
@@ -107,7 +105,7 @@ and measure_elements (context : Context.t) ~visiting ty element ~has_slack =
         match
           List.find_opt (fun (known, _) -> Model.compare_monomials known monomial = 0) elements
         with
-        | Some (_, function_) -> [ Term.Sum { function_; elements = Term.Parameter 0 } ]
+        | Some (_, function_) -> [ Term.Sum { function_; elements = Term.Measured ty } ]
         | None -> []
       in
       let own = if has_slack && Model.is_exact monomial then [ slack ] else [] in
@@ -133,7 +131,7 @@ and measure_named (context : Context.t) ~visiting ty path arguments =
         let published =
           Option.bind clauses (fun (clauses : Mir.type_clauses) ->
               Option.bind clauses.potential_bound (fun bound ->
-                  evaluate_clause context ~path ~substitution bound ~self:(Term.Parameter 0)))
+                  evaluate_clause context ~path ~substitution bound ~self:(Term.Measured ty)))
         in
         match published with
         | Some bound ->
@@ -149,7 +147,7 @@ and measure_readable (context : Context.t) ~visiting ty ~path ~substitution ~typ
   let own =
     match Option.bind clauses (fun (clauses : Mir.type_clauses) -> clauses.potential) with
     | Some potential -> (
-        match evaluate_clause context ~path ~substitution potential ~self:(Term.Parameter 0) with
+        match evaluate_clause context ~path ~substitution potential ~self:(Term.Measured ty) with
         | Some charge -> Model.list_terms charge
         | None ->
             [
@@ -157,7 +155,7 @@ and measure_readable (context : Context.t) ~visiting ty ~path ~substitution ~typ
                 Term.Call
                   {
                     function_ = define_abstract context ty ~upper:None;
-                    arguments = [ Term.Parameter 0 ];
+                    arguments = [ Term.Measured ty ];
                     type_ = Types.Integer;
                   } );
             ])
@@ -180,7 +178,7 @@ and measure_readable (context : Context.t) ~visiting ty ~path ~substitution ~typ
             read_fields
               (fun (field : Types.field) ->
                 Term.Field
-                  { value = Term.Parameter 0; field = field.field_name; type_ = field.field_type })
+                  { value = Term.Measured ty; field = field.field_name; type_ = field.field_type })
               fields
         | None -> [])
     | Sum _ -> (
@@ -194,13 +192,13 @@ and measure_readable (context : Context.t) ~visiting ty ~path ~substitution ~typ
                       Term.choose
                         ~condition:
                           (Term.Is_variant
-                             { value = Term.Parameter 0; variant = variant.variant_name })
+                             { value = Term.Measured ty; variant = variant.variant_name })
                         term Term.zero ))
                   (read_fields
                      (fun (field : Types.field) ->
                        Term.Variant_field
                          {
-                           value = Term.Parameter 0;
+                           value = Term.Measured ty;
                            variant = variant.variant_name;
                            field = field.field_name;
                            type_ = field.field_type;

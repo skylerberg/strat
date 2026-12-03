@@ -5,8 +5,6 @@ type lookups = {
   list_callees : Path.t -> Path.t list;
 }
 
-type clause_function = { function_ : int; extras : Written.extra list }
-
 type t = {
   lookups : lookups;
   definition : Path.t;
@@ -15,7 +13,8 @@ type t = {
   cycle : Path.t list;
   origin : Source.origin;
   mutable atoms : (Model.atom * int) list;
-  mutable clause_functions : ((Path.t * Mir.formula * Types.substitution) * clause_function) list;
+  mutable clause_functions :
+    ((Path.t * Mir.formula * Types.substitution) * Written.clause_function) list;
   mutable potential_functions : (Types.ty * (Model.monomial * int) list) list;
   mutable entry : Mir.statement list;
 }
@@ -26,4 +25,4 @@ val is_in_cycle : t -> Path.t -> bool
 val decide : t -> assuming:Types.condition -> Types.condition -> bool
 
 val define_clause_function :
-  t -> path:Path.t -> substitution:Types.substitution -> Mir.formula -> clause_function
+  t -> path:Path.t -> substitution:Types.substitution -> Mir.formula -> Written.clause_function

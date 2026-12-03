@@ -41,14 +41,14 @@ let instrument_type (lookups : Context.lookups) ~path =
       let code : Mir.t = { body; lambdas = [||]; ghosts = [||]; ghost_functions = [||] } in
       let ghosts = Ghosts.create code in
       let context = Context.create lookups ~definition:path ~ghosts ~origin in
-      let arguments : Mir.operand list =
-        [ Use { place = { root = Local 0; projections = [] }; type_ = self_type; origin } ]
+      let self_value =
+        Term.Read (Use { place = { root = Local 0; projections = [] }; type_ = self_type; origin })
       in
-      let whole = Potentials.potential_of context self_type (Term.Parameter 0) in
+      let whole = Potentials.potential_of context self_type self_value in
       let nonnegative =
         List.map
           (fun (_, coefficient) ->
-            Ghosts.assert_ ~origin ~check:Negative_potential ~holds_when:[] ~arguments
+            Ghosts.assert_ ~origin ~check:Negative_potential ~holds_when:[]
               (Term.Compare (Greater_equal, coefficient, Term.zero)))
           (Model.list_terms whole)
       in
@@ -59,7 +59,7 @@ let instrument_type (lookups : Context.lookups) ~path =
             let origin = bound.origin in
             match
               Potentials.evaluate_clause context ~path ~substitution:Types.no_substitution bound
-                ~self:(Term.Parameter 0)
+                ~self:self_value
             with
             | Some published ->
                 let monomials =
@@ -70,7 +70,6 @@ let instrument_type (lookups : Context.lookups) ~path =
                 List.map
                   (fun monomial ->
                     Ghosts.assert_ ~origin ~check:Published_bound_below_potential ~holds_when:[]
-                      ~arguments
                       (Term.Compare
                          ( Greater_equal,
                            find_coefficient published monomial,
@@ -78,7 +77,7 @@ let instrument_type (lookups : Context.lookups) ~path =
                   monomials
             | None ->
                 [
-                  Ghosts.assert_ ~origin ~check:Callee_cost_undefined ~holds_when:[] ~arguments:[]
+                  Ghosts.assert_ ~origin ~check:Callee_cost_undefined ~holds_when:[]
                     (Term.Boolean false);
                 ])
       in

@@ -5,8 +5,6 @@ type lookups = {
   list_callees : Path.t -> Path.t list;
 }
 
-type clause_function = { function_ : int; extras : Written.extra list }
-
 type t = {
   lookups : lookups;
   definition : Path.t;
@@ -15,7 +13,8 @@ type t = {
   cycle : Path.t list;
   origin : Source.origin;
   mutable atoms : (Model.atom * int) list;
-  mutable clause_functions : ((Path.t * Mir.formula * Types.substitution) * clause_function) list;
+  mutable clause_functions :
+    ((Path.t * Mir.formula * Types.substitution) * Written.clause_function) list;
   mutable potential_functions : (Types.ty * (Model.monomial * int) list) list;
   mutable entry : Mir.statement list;
 }
@@ -43,7 +42,7 @@ let find_atom context atom =
   | None ->
       let ghost = Ghosts.declare_counter context.ghosts ~origin:context.origin in
       add_entry context
-        (Ghosts.choose ~origin:context.origin ghost ~arguments:[]
+        (Ghosts.choose ~origin:context.origin ghost
            ~condition:(Term.Compare (Greater_equal, Term.counter ghost, Term.zero))
            ~witness:Term.zero ~check:Assertion);
       context.atoms <- context.atoms @ [ (atom, ghost) ];
@@ -83,7 +82,13 @@ let define_clause_function context ~path ~substitution (formula : Mir.formula) =
           ~result_type:(Types.substitute substitution formula.type_)
           ~substitution (Defined parameterized.formula)
       in
-      let defined = { function_; extras = parameterized.extras } in
+      let defined : Written.clause_function =
+        {
+          function_;
+          read_parameters = parameterized.read_parameters;
+          extras = parameterized.extras;
+        }
+      in
       context.clause_functions <-
         context.clause_functions @ [ ((path, formula, substitution), defined) ];
       defined

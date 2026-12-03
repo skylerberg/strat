@@ -33,7 +33,10 @@ let rec of_named_at ~evaluating (context : Context.t) (named : Callees.named) me
       if List.exists (Path.equal named.path) evaluating || Written.reads_a_parameter formula then
         None
       else
-        let written = Written.parameterize { formula with parameters = [] } in
+        let defined =
+          Context.define_clause_function context ~path:clause.written_in
+            ~substitution:clause.substitution formula
+        in
         let extras =
           List.map
             (function
@@ -41,19 +44,11 @@ let rec of_named_at ~evaluating (context : Context.t) (named : Callees.named) me
                   of_term_at ~evaluating:(named.path :: evaluating) context metric callee
                     ~substitution:clause.substitution ~provided:(fun _ _ -> None)
               | Result_value | Visited_value | Callback_cost_term _ -> None)
-            written.extras
+            defined.extras
         in
         if List.exists Option.is_none extras then None
         else
-          let function_ =
-            Ghosts.define context.ghosts
-              ~parameter_types:
-                (List.map
-                   (fun local -> written.formula.locals.(local).Mir.type_)
-                   written.formula.parameters)
-              ~result_type:Types.Integer ~substitution:clause.substitution (Defined written.formula)
-          in
-          let value = Written.evaluate ~function_ ~base:[] ~extras:(List.map Option.get extras) in
+          let value = Written.evaluate defined ~base:[] ~extras:(List.map Option.get extras) in
           match clause.cost.bound with
           | Order_of _ ->
               Some

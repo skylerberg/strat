@@ -23,7 +23,9 @@ let declare table ~type_ ~initial =
 
 let declare_counter table ~origin =
   declare table ~type_:Types.Integer
-    ~initial:(Term.compile ~origin ~parameter_types:[] ~type_:Types.Integer Term.zero)
+    ~initial:(Some (Term.compile ~origin ~arguments:[] ~type_:Types.Integer Term.zero))
+
+let declare_snapshot table ~type_ = declare table ~type_ ~initial:None
 
 let define table ~parameter_types ~result_type ?(substitution = Types.no_substitution) definition =
   let function_ = Dynarray.length table.functions in
@@ -37,38 +39,32 @@ let read_operand : Mir.operand -> Mir.operand = function
       Use { place; type_; origin }
   | Immediate _ as immediate -> immediate
 
-let compile_with_arguments ~origin ~arguments ~type_ term =
-  Term.compile ~origin ~parameter_types:(List.map Mir.extract_operand_type arguments) ~type_ term
-
-let assign ~origin ghost ~arguments term : Mir.statement =
+let assign ~origin ghost term : Mir.statement =
+  let arguments = Term.list_reads [ term ] in
   {
     kind =
       Basic
         (Ghost_assign
            {
              ghost;
-             value = compile_with_arguments ~origin ~arguments ~type_:Types.Integer term;
+             value = Term.compile ~origin ~arguments ~type_:(Term.type_of term) term;
              arguments;
            });
     origin;
   }
 
-let add_to ~origin ghost ~arguments term =
-  assign ~origin ghost ~arguments (Term.add (Term.counter ghost) term)
-
+let add_to ~origin ghost term = assign ~origin ghost (Term.add (Term.counter ghost) term)
 let generated origin check : Mir.ghost_reason = Generated { origin; check }
 
-let assert_ ~origin ~check ~holds_when ~arguments term : Mir.statement =
+let assert_ ~origin ~check ~holds_when term : Mir.statement =
+  let arguments = Term.list_reads [ term ] in
   {
     kind =
       Basic
         (Ghost_assert
            {
              condition =
-               {
-                 (compile_with_arguments ~origin ~arguments ~type_:Types.bool term) with
-                 holds_when;
-               };
+               { (Term.compile ~origin ~arguments ~type_:Types.bool term) with holds_when };
              by_bit_vector = false;
              arguments;
              reason = generated origin check;
@@ -76,26 +72,27 @@ let assert_ ~origin ~check ~holds_when ~arguments term : Mir.statement =
     origin;
   }
 
-let choose ~origin ghost ~arguments ~condition ~witness ~check : Mir.statement =
+let choose ~origin ghost ~condition ~witness ~check : Mir.statement =
+  let arguments = Term.list_reads [ condition; witness ] in
   {
     kind =
       Basic
         (Ghost_choose
            {
              ghost;
-             condition = compile_with_arguments ~origin ~arguments ~type_:Types.bool condition;
-             witness = compile_with_arguments ~origin ~arguments ~type_:Types.Integer witness;
+             condition = Term.compile ~origin ~arguments ~type_:Types.bool condition;
+             witness = Term.compile ~origin ~arguments ~type_:Types.Integer witness;
              arguments;
              reason = generated origin check;
            });
     origin;
   }
 
-let invariant ~origin ~check ~holds_when ~arguments term : Mir.loop_clause =
+let invariant ~origin ~check ~holds_when term : Mir.loop_clause =
+  let arguments = Term.list_reads [ term ] in
   Invariant
     {
-      clause =
-        { (compile_with_arguments ~origin ~arguments ~type_:Types.bool term) with holds_when };
+      clause = { (Term.compile ~origin ~arguments ~type_:Types.bool term) with holds_when };
       arguments;
       reason = generated origin check;
     }

@@ -2,7 +2,9 @@ type t =
   | Integer of Z.t
   | Boolean of bool
   | Ghost of { ghost : int; type_ : Types.ty }
-  | Parameter of int
+  | Read of Mir.operand
+  | Prior of t
+  | Measured of Types.ty
   | Result of Types.ty
   | Visited of Types.ty
   | Field of { value : t; field : string; type_ : Types.ty }
@@ -68,7 +70,8 @@ let counter ghost = Ghost { ghost; type_ = Types.Integer }
 
 let map_children transform term =
   match term with
-  | Integer _ | Boolean _ | Ghost _ | Parameter _ | Result _ | Visited _ -> term
+  | Integer _ | Boolean _ | Ghost _ | Read _ | Measured _ | Result _ | Visited _ -> term
+  | Prior earlier -> Prior (transform earlier)
   | Field { value; field; type_ } -> Field { value = transform value; field; type_ }
   | Variant_field { value; variant; field; type_ } ->
       Variant_field { value = transform value; variant; field; type_ }
@@ -89,13 +92,6 @@ let map_children transform term =
   | Not negated -> Not (transform negated)
   | Connective (connective, left, right) -> Connective (connective, transform left, transform right)
 
-let rec map_parameters transform term =
-  match term with
-  | Parameter index -> transform index
-  | _ -> map_children (map_parameters transform) term
-
-let shift_parameters offset term = map_parameters (fun index -> Parameter (index + offset)) term
-
 let list_children term =
   let children = ref [] in
   ignore
@@ -106,12 +102,66 @@ let list_children term =
        term);
   List.rev !children
 
-let rec mentions_parameter is_wanted term =
-  match term with
-  | Parameter index -> is_wanted index
-  | _ -> List.exists (mentions_parameter is_wanted) (list_children term)
+let rec type_of = function
+  | Integer _ | Sum _ | Add _ | Subtract _ | Multiply _ | Max _ -> Types.Integer
+  | Boolean _ | Is_variant _ | Compare _ | Not _ | Connective _ -> Types.bool
+  | Read operand -> Mir.extract_operand_type operand
+  | Prior earlier -> type_of earlier
+  | Ghost { type_; _ }
+  | Measured type_
+  | Result type_
+  | Visited type_
+  | Field { type_; _ }
+  | Variant_field { type_; _ }
+  | Call { type_; _ }
+  | Intrinsic { type_; _ }
+  | If { type_; _ } ->
+      type_
 
-type builder = { origin : Source.origin; locals : Mir.local_info Dynarray.t; parameter_count : int }
+let rec map_priors resolve term =
+  match term with Prior earlier -> resolve earlier | _ -> map_children (map_priors resolve) term
+
+let rec list_priors term =
+  match term with
+  | Prior earlier -> [ earlier ]
+  | _ -> List.concat_map list_priors (list_children term)
+
+let rec reads is_wanted term =
+  match term with
+  | Read operand -> is_wanted operand
+  | _ -> List.exists (reads is_wanted) (list_children term)
+
+let is_same_projection (left : Mir.projection) (right : Mir.projection) =
+  match (left, right) with
+  | Field left, Field right -> String.equal left right
+  | Variant_field left, Variant_field right ->
+      String.equal left.variant right.variant && String.equal left.field right.field
+  | (Field _ | Variant_field _ | Element _ | Range _), _ -> false
+
+let is_same_read (left : Mir.operand) (right : Mir.operand) =
+  left == right
+  ||
+  match (left, right) with
+  | ( Use { place = { root = Local left_local; projections = left_projections }; _ },
+      Use { place = { root = Local right_local; projections = right_projections }; _ } ) ->
+      left_local = right_local && List.equal is_same_projection left_projections right_projections
+  | _ -> false
+
+let rec collect_reads collected term =
+  match term with
+  | Read (Immediate _) -> collected
+  | Read operand ->
+      if List.exists (is_same_read operand) collected then collected else collected @ [ operand ]
+  | _ -> List.fold_left collect_reads collected (list_children term)
+
+let list_reads terms = List.fold_left collect_reads [] terms
+
+type builder = {
+  origin : Source.origin;
+  locals : Mir.local_info Dynarray.t;
+  read_argument : Mir.operand -> Mir.operand;
+  measured : Mir.operand option;
+}
 
 let make_local_info origin type_ : Mir.local_info =
   { kind = Temporary; type_; origin; has_several_bindings = false; is_bound_from_a_local = false }
@@ -174,11 +224,17 @@ let rec compile_into builder emit term : Mir.operand =
   | Integer value -> Immediate { value = Integer value; type_ = Types.Integer }
   | Boolean value -> Immediate { value = Boolean value; type_ = Types.bool }
   | Ghost { ghost; type_ } -> compute type_ (Specification (Ghost ghost))
-  | Parameter index ->
-      if index >= builder.parameter_count then
-        Compiler_bug.raise_bug ~stage:"cost_bounds"
-          "a ghost term reads a parameter that its formula does not take";
-      use builder index (Dynarray.get builder.locals index).type_
+  | Read (Immediate _ as immediate) -> immediate
+  | Read operand -> builder.read_argument operand
+  | Prior _ ->
+      Compiler_bug.raise_bug ~stage:"cost_bounds"
+        "a ghost term reads a value from before a call that its site did not resolve"
+  | Measured _ -> (
+      match builder.measured with
+      | Some measured -> measured
+      | None ->
+          Compiler_bug.raise_bug ~stage:"cost_bounds"
+            "a ghost statement reads the value that a potential's ghost function measures")
   | Result type_ -> compute type_ (Specification Result)
   | Visited type_ -> compute type_ (Specification Visited)
   | Field { value; field; type_ } -> project value (Field field) type_
@@ -281,21 +337,49 @@ and compile_block builder produce : Mir.block =
 and compile_term_block builder term =
   compile_block builder (fun builder emit -> compile_into builder emit term)
 
-let compile ~origin ~parameter_types ~type_ term : Mir.formula =
-  let builder =
-    {
-      origin;
-      locals = Dynarray.of_list (List.map (make_local_info origin) parameter_types);
-      parameter_count = List.length parameter_types;
-    }
-  in
+let make_formula builder ~parameters ~type_ term : Mir.formula =
   let value = compile_term_block builder term in
   {
-    parameters = List.init builder.parameter_count Fun.id;
+    parameters;
     locals = Dynarray.to_array builder.locals;
     value;
     type_;
-    origin;
+    origin = builder.origin;
     lambdas = [||];
     holds_when = [];
   }
+
+let compile ~origin ~arguments ~type_ term =
+  let locals =
+    Dynarray.of_list
+      (List.map
+         (fun argument -> make_local_info origin (Mir.extract_operand_type argument))
+         arguments)
+  in
+  let read_argument operand : Mir.operand =
+    match List.find_index (is_same_read operand) arguments with
+    | Some parameter ->
+        Use { place = make_place parameter; type_ = Mir.extract_operand_type operand; origin }
+    | None ->
+        Compiler_bug.raise_bug ~stage:"cost_bounds"
+          "a ghost term reads a value that its statement's arguments leave out"
+  in
+  make_formula
+    { origin; locals; read_argument; measured = None }
+    ~parameters:(List.mapi (fun parameter _ -> parameter) arguments)
+    ~type_ term
+
+let compile_measured ~origin ~measured ~type_ term =
+  let parameter : Mir.operand = Use { place = make_place 0; type_ = measured; origin } in
+  let read_argument _ =
+    Compiler_bug.raise_bug ~stage:"cost_bounds"
+      "a potential's ghost function reads a value of the body it is measured in"
+  in
+  make_formula
+    {
+      origin;
+      locals = Dynarray.of_list [ make_local_info origin measured ];
+      read_argument;
+      measured = Some parameter;
+    }
+    ~parameters:[ 0 ] ~type_ term

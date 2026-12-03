@@ -282,7 +282,7 @@ and ghost_function = {
   substitution : Types.substitution;
 }
 
-and ghost_declaration = { ghost_type : Types.ty; initial : formula }
+and ghost_declaration = { ghost_type : Types.ty; initial : formula option }
 and nested_tree = { body : body; lambdas : body array }
 
 and t = {

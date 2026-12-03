@@ -102,11 +102,13 @@ let bind_ghosts (symbolic_state : State.symbolic_state) (code : Mir.t) =
   let bound = ref symbolic_state in
   Array.iteri
     (fun ghost (declaration : Mir.ghost_declaration) ->
-      let after, initial = Validity.read_specification !bound declaration.initial in
-      bound :=
-        State.bind after (Ghost ghost)
-          (Encoding.substitute_type after declaration.ghost_type)
-          initial)
+      let ghost_type = Encoding.substitute_type !bound declaration.ghost_type in
+      let after, initial =
+        match declaration.initial with
+        | Some initial -> Validity.read_specification !bound initial
+        | None -> (!bound, Encoding.arrive !bound "ghost" ghost_type)
+      in
+      bound := State.bind after (Ghost ghost) ghost_type initial)
     code.ghosts;
   !bound
 
