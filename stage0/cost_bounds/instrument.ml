@@ -121,11 +121,15 @@ let apply walker clause ~origin selection =
       [ fail ~origin clause Cycle_of_constants ]
   | Charged charge ->
       add_atoms clause (list_charged_atoms walker.context charge);
-      List.map
-        (fun (monomial, coefficient) ->
-          Context.note_literals walker.context coefficient;
-          Ghosts.add_to ~origin (account walker.context clause monomial) coefficient)
-        (Model.list_terms charge)
+      let terms = Model.list_terms charge in
+      Context.list_choices walker.context ~origin
+        (List.sort_uniq Int.compare
+           (List.concat_map (fun (_, term) -> Term.list_ghosts term) terms))
+      @ List.map
+          (fun (monomial, coefficient) ->
+            Context.note_literals walker.context coefficient;
+            Ghosts.add_to ~origin (account walker.context clause monomial) coefficient)
+          terms
   | Fails check -> [ fail ~origin clause check ]
 
 let emit walker ~origin selections =
@@ -257,7 +261,28 @@ let evaluate_written walker ~path ~substitution formula ~base ~resolve_extra =
   if List.exists Option.is_none extras then None
   else Some (Written.evaluate defined ~base ~extras:(List.map Option.get extras))
 
-let find_definition_parameter walker local =
+let find_held_local (body : Mir.body) held =
+  let sources = ref [] in
+  Mir.iter_run_statements
+    (fun (statement : Mir.statement) ->
+      match statement.kind with
+      | Basic (Assign { target = { root = Local target; projections = [] }; value })
+        when target = held ->
+          let source =
+            match value with
+            | Operand
+                ( Use { place = { root = Local source; projections = [] }; _ }
+                | Borrow { place = { root = Local source; projections = [] }; _ }
+                | Take { place = { root = Local source; projections = [] }; _ } ) ->
+                Some source
+            | _ -> None
+          in
+          sources := source :: !sources
+      | _ -> ())
+    body.statements;
+  match !sources with [ source ] -> source | _ -> None
+
+let rec find_definition_parameter walker local =
   match List.find_index (Int.equal local) walker.body.parameters with
   | Some parameter when walker.body == walker.definition_body -> Some parameter
   | Some _ | None -> (
@@ -269,7 +294,8 @@ let find_definition_parameter walker local =
               | Source { local; _ } -> local = source
               | Temporary | Lent _ -> false)
             walker.definition_body.parameters
-      | Temporary | Lent _ -> None)
+      | Temporary | Lent _ ->
+          Option.bind (find_held_local walker.body local) (find_definition_parameter walker))
 
 let function_value_charge walker metric (operand : Mir.operand) =
   match operand with
@@ -456,7 +482,12 @@ let charge_of_bound walker (clause : clause) (candidate : Callees.clause) invoca
       match evaluate limit with Some limit -> Charged limit | None -> Fails Callee_cost_undefined)
   | Exactly limit, Exactly _ -> (
       match evaluate limit with Some limit -> Charged limit | None -> Fails Callee_cost_undefined)
-  | At_most _, Exactly _ -> Fails Exact_charges_equal
+  | At_most limit, Exactly _ -> (
+      match Option.bind (evaluate limit) Model.exact_value with
+      | Some limit ->
+          Charged
+            (Model.of_term Model.exact (Term.counter (Context.choose_charge walker.context limit)))
+      | None -> Fails Callee_cost_undefined)
 
 let matches_resource clause (candidate : Callees.clause) =
   match (clause.resource, candidate.cost.resource) with

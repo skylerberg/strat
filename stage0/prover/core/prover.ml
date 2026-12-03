@@ -205,12 +205,17 @@ let explain_failure (obligation : Obligation.t) answer ~is_refuted : Catalog.Pro
 let fail_site failure =
   { site = failure; is_proven = false; trusts_compiled_code = false; failure = Some failure }
 
+let state_claim : Catalog.Prover.obligation -> Catalog.Prover.obligation = function
+  | Generated_check_may_fail { check; moment = Some _ } ->
+      Generated_check_may_fail { check; moment = None }
+  | claim -> claim
+
 let locate_site (obligation : Obligation.t) : Catalog.Prover.t =
   Proves
     {
       location = obligation.location;
       instance = obligation.instance;
-      obligation = obligation.obligation;
+      obligation = state_claim obligation.obligation;
     }
 
 let list_proof_states proof ~answers ~refutations =

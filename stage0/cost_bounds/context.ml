@@ -20,6 +20,7 @@ type t = {
   mutable literal_scale : Z.t;
   mutable function_scales : (int * Z.t) list;
   mutable scale : int option;
+  mutable chosen_charges : (int * Term.t) list;
 }
 
 let create lookups ~definition ~ghosts ~origin =
@@ -38,6 +39,7 @@ let create lookups ~definition ~ghosts ~origin =
     literal_scale = Z.one;
     function_scales = [];
     scale = None;
+    chosen_charges = [];
   }
 
 let add_entry context statement = context.entry <- context.entry @ [ statement ]
@@ -54,6 +56,27 @@ let find_atom context atom =
            ~witness:floor ~check:Assertion);
       context.atoms <- context.atoms @ [ (atom, ghost) ];
       ghost
+
+let choose_charge context limit =
+  let ghost = Ghosts.declare_counter context.ghosts ~origin:context.origin in
+  context.chosen_charges <- (ghost, limit) :: context.chosen_charges;
+  ghost
+
+let list_choices context ~origin ghosts =
+  List.filter_map
+    (fun ghost ->
+      Option.map
+        (fun limit ->
+          let chosen = Term.counter ghost in
+          Ghosts.choose ~origin ghost
+            ~condition:
+              (Term.Connective
+                 ( And,
+                   Term.Compare (Greater_equal, chosen, Term.zero),
+                   Term.Compare (Less_equal, chosen, Term.at_least_zero limit) ))
+            ~witness:Term.zero ~check:Assertion)
+        (List.assoc_opt ghost context.chosen_charges))
+    ghosts
 
 let is_in_cycle context path = List.exists (Path.equal path) context.cycle
 

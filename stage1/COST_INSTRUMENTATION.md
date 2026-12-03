@@ -454,7 +454,7 @@ exactly, so under an `==` clause it is the check `ExactChargesEqual`.
 | A capability method through the definition's own provider | The method's declared clauses, with `time(K.method)` as an atom |
 | A function value passed as an argument: a lambda | The lambda's clause on the resource, the one it is checked against: a `<=` or `==` clause, stated by its function type or the default `<= 0` or `== 0` under an exact clause of the definition, is charged its limit; an `O` clause, or none, is charged in the lambda's constants. A lambda passed inside another lambda's body takes its stated limit only, since its defaults are the definition's. |
 | A function value passed as an argument: a named function | Its clauses |
-| A function value that is a parameter, or a capture of one | Its type's literal bound, or the atom `time(visit)` when the type states `O` or nothing |
+| A function value that is a parameter, or a capture of one | Its type's literal bound, or the atom `time(visit)` when the type states `O` or nothing. An argument held in a temporary, as the operands of a call of several arguments are, is the value of the one assignment to the temporary, since a function value never changes. |
 | A trait method of a type parameter `T` | Its trait's `<=` and `==` bounds on the resource, selected as a named function's, with `Self` and the trait's parameters bound to the call's types; the atom `time(T.method)` when the trait states only `O` or nothing |
 | Any other function value | Unknown: a check that fails |
 | A member of the definition's recursion cycle | See "Recursion" |
@@ -786,6 +786,13 @@ checks it, so a check that fails with `false`, such as `CallHasNoBound`,
 makes the rest of its path unreachable, and the goals on that path
 report nothing more. The prover keeps that `false` in every later
 query, as it keeps every fact that names no symbol.
+
+A check at an origin is one claim, however many assertions state it: a
+loop clause's goal is an invariant at the head and an assertion at each
+`break` and `return` that leaves the loop, and when the clause fails, all
+of them may. The prover's site for a check is the check at its origin,
+without the moment at which an invariant is checked, so a failing check
+is reported once, at its first failing assertion.
 
 | Check | Where | Failure it prevents |
 |---|---|---|

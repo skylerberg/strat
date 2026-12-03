@@ -154,6 +154,7 @@ probe, so the test has nothing to read.
 | "a failed obligation names a call whose contract a specification did not learn" | stage1 does not say that the specification learned nothing from the contract of a call that may not return. | Regression |
 | "a callback with a requires that a condition chooses accepts every argument" | stage1 reports the `requires` twice. | Regression |
 | "the same failure on another path is reported once" | stage1 reports the failure once for each path. | Regression |
+| "a loop's cost clause that fails at its head and at a return inside it is reported once" | stage1 reports the clause once for the loop's head and once for the `return`. | Regression |
 | "a method's contract depends on the methods that a restated clause of it names" | stage1 reports one `prover.circular_proof` more than stage0. | Regression |
 | "a law and a recursion that reach an impl through an associated type's bound are found" | stage1 does not find that the proof of a law assumes that law, so it reports no `prover.circular_proof`. | Regression |
 | "a law is not proven through a derived impl that assumes its argument's laws" | As above. | Regression |

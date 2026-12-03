@@ -20,10 +20,13 @@ type t = {
   mutable literal_scale : Z.t;
   mutable function_scales : (int * Z.t) list;
   mutable scale : int option;
+  mutable chosen_charges : (int * Term.t) list;
 }
 
 val create : lookups -> definition:Path.t -> ghosts:Ghosts.t -> origin:Source.origin -> t
 val find_atom : t -> Model.atom -> int
+val choose_charge : t -> Term.t -> int
+val list_choices : t -> origin:Source.origin -> int list -> Mir.statement list
 val is_in_cycle : t -> Path.t -> bool
 val note_literals : t -> Term.t -> unit
 val note_code_literals : t -> Mir.t -> unit

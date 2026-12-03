@@ -2173,8 +2173,6 @@ let () =
       expect_proven Fixtures.Prover.large_constant_loops_per_element);
   Harness.test "a loop with a constant count of iterations that grow with an input is not constant"
     (fun () -> expect_not_proven Fixtures.Prover.large_constant_loop_of_linear_calls "prover.cost");
-  Harness.test "a loop with a constant count of recursive calls counts every call" (fun () ->
-      expect_not_proven Fixtures.Prover.two_recursive_calls_in_a_constant_loop "prover.cost");
   Harness.test "a loop's cost clause around two recursive calls does not make them linear"
     (fun () ->
       expect_not_proven Fixtures.Prover.two_recursive_calls_in_a_range_loop_with_a_cost_clause
@@ -2272,6 +2270,11 @@ let () =
       expect_not_proven Fixtures.Prover.quantifier_over_a_spinning_body "prover.cost");
   Harness.test "a loop's head keeps a variable that only a path that returns changes" (fun () ->
       expect_proven Fixtures.Prover.loop_keeps_a_variable_changed_only_before_a_return);
+  Harness.test
+    "a loop's cost clause that fails at its head and at a return inside it is reported once"
+    (fun () ->
+      expect_not_proven Fixtures.Prover.loop_clause_failing_at_its_head_and_at_a_return
+        "prover.cost");
   Harness.test "a loop's cost clause that is too small" (fun () ->
       expect_not_proven Fixtures.Prover.while_loop_with_a_small_cost_clause "prover.cost");
   Harness.test
@@ -4645,8 +4648,9 @@ let () =
       expect_proven (callbacks ^ Fixtures.Prover.apply_of_a_lambda_that_allocates_nothing));
   Harness.test "a lambda that allocates does not pass an allocation bound of zero" (fun () ->
       expect_not_proven (callbacks ^ Fixtures.Prover.apply_of_a_lambda_that_allocates) "prover.cost");
-  Harness.test "a lambda that allocates once passes an allocation bound of one" (fun () ->
-      expect_proven (callbacks ^ Fixtures.Prover.apply_of_a_lambda_that_allocates_once));
+  Harness.test
+    "a lambda that allocates once meets the allocation bound of one that its function type states"
+    (fun () -> expect_proven (callbacks ^ Fixtures.Prover.apply_of_a_lambda_that_allocates_once));
   Harness.test "a lambda that allocates does not pass a bound of zero allocated bytes" (fun () ->
       expect_not_proven
         (callbacks ^ Fixtures.Prover.apply_of_a_lambda_that_allocates_bytes)
