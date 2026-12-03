@@ -602,7 +602,7 @@ and lower_held_expression builder (value : Core.expression) =
 and lower_lent builder (lending : Core.expression) ~duration : Mir.place option =
   match lending.kind with
   | Call ({ is_lending = true; _ } as called) ->
-      let* call = lower_call builder called ~node:lending.id ~origin:lending.origin in
+      let* call = lower_call builder called ~origin:lending.origin in
       let part = Emitter.allocate_local builder (Lent Mut) lending.type_ lending.origin in
       Emitter.add_lent_part builder part;
       Emitter.emit builder (Basic (Lend { part; call })) lending.origin;
@@ -656,11 +656,11 @@ and lower_target builder (target : Core.operand Core.target) : Mir.operand Core.
 and lower_callee builder (callee : Core.callee) : Mir.callee option =
   Option.map (fun target -> { Mir.target; uses = callee.uses }) (lower_target builder callee.target)
 
-and lower_call builder (called : Core.call) ~node ~origin : Mir.call option =
+and lower_call builder (called : Core.call) ~origin : Mir.call option =
   let* callee = lower_callee builder called.callee in
   let* arguments = In_order.run_arguments builder called (plan_argument builder) in
   let* lent_captures = lend_modified_captures builder called in
-  Some { Mir.callee; arguments = arguments @ lent_captures; node; origin }
+  Some { Mir.callee; arguments = arguments @ lent_captures; origin }
 
 and lend_modified_captures builder (called : Core.call) =
   let rec list_modified_captures (written : Core.expression) =
@@ -712,7 +712,7 @@ and lower_call_value builder (node : Core.expression) (called : Core.call) =
       in
       Emitter.hold builder node.type_ origin (Operation { operation; type_arguments; operands })
   | _ ->
-      let* call = lower_call builder called ~node:node.id ~origin:node.origin in
+      let* call = lower_call builder called ~origin:node.origin in
       if diverges node.type_ then begin
         Emitter.emit builder (Basic (Call { destination = None; call })) origin;
         Emitter.jump builder Unreachable origin;
@@ -1143,7 +1143,6 @@ and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
                               is_lent_capture = false;
                             };
                           ];
-                        node = pattern.id;
                         origin = pattern.origin;
                       };
                   }))
@@ -1576,7 +1575,7 @@ and lower_loop_element builder (element : Core.place) ~mode ~count :
       | Local local -> from_call local
       | Constant _ | Literal _ -> raise_bug "a loop over elements that a constant lends")
   | Temporary ({ kind = Call called; _ } as viewing) ->
-      let* call = lower_call builder called ~node:viewing.id ~origin:viewing.origin in
+      let* call = lower_call builder called ~origin:viewing.origin in
       let part = Emitter.allocate_temporary builder viewing.type_ viewing.origin in
       Emitter.emit builder
         (Basic (Call { destination = Some (Emitter.make_local_place part); call }))

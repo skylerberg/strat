@@ -92,7 +92,7 @@ let bind_parameter_values (entry : State.symbolic_state) (clauses : State.clause
 let assume_precondition (start : State.symbolic_state) (source : State.source)
     ~(own : State.clauses) ~(inherited : (State.clauses * State.symbolic_state) option)
     ~trait_requires =
-  let declared_requires = Facts.list_clauses own.requires in
+  let declared_requires = own.requires in
   let assume_own () =
     List.fold_left
       (fun symbolic_state (requirement : Mir.formula) ->
@@ -129,7 +129,7 @@ let assume_precondition (start : State.symbolic_state) (source : State.source)
             (Facts.locate assumed restated.origin)
             (Trait_precondition { clause = Facts.quote trait_clauses.callee requirement.origin })
             (snd (Validity.read_specification inside requirement)))
-        (Facts.list_clauses trait_clauses.requires);
+        trait_clauses.requires;
       assumed
   | (Some _ | None), _ -> assume_own ()
 
@@ -158,22 +158,19 @@ let check_capability_conditions_against_the_trait (start : State.symbolic_state)
               let trait_condition =
                 Logic.conjunction
                   (List.map
-                     (fun (requirement : Mir.requirement) ->
-                       snd (Validity.read_specification inside requirement.clause))
+                     (fun clause -> snd (Validity.read_specification inside clause))
                      trait_conditions)
               in
               ignore
                 (List.fold_left
-                   (fun symbolic_state (requirement : Mir.requirement) ->
-                     let symbolic_state, term =
-                       Validity.read_specification symbolic_state requirement.clause
-                     in
+                   (fun symbolic_state (clause : Mir.formula) ->
+                     let symbolic_state, term = Validity.read_specification symbolic_state clause in
                      Obligations.oblige symbolic_state
-                       (Facts.locate symbolic_state requirement.clause.origin)
+                       (Facts.locate symbolic_state clause.origin)
                        (Impl_capability_condition
                           {
                             capability = conditional.capability;
-                            clause = Facts.quote source requirement.clause.origin;
+                            clause = Facts.quote source clause.origin;
                           })
                        term;
                      symbolic_state)
@@ -288,7 +285,7 @@ let make_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source :
           capability;
           condition =
             List.map
-              (fun (requirement : Mir.requirement) -> Facts.quote source requirement.clause.origin)
+              (fun (clause : Mir.formula) -> Facts.quote source clause.origin)
               (list_conditions ~substitution capability contract.conditional_uses);
         })
       ruled_out
@@ -439,7 +436,7 @@ let enter_function ~substitution ~condition ?ruled_out (lookups : Lookups.t) (so
         Logic.conjunction
           (List.map
              (fun requirement -> snd (Validity.read_specification inside requirement))
-             (Facts.list_clauses clauses.requires))
+             clauses.requires)
     | None -> Logic.Boolean true
   in
   let mir =
@@ -459,10 +456,8 @@ let enter_function ~substitution ~condition ?ruled_out (lookups : Lookups.t) (so
     match ruled_out with
     | Some capability ->
         List.fold_left
-          (fun symbolic_state (requirement : Mir.requirement) ->
-            let symbolic_state, term =
-              Validity.read_specification symbolic_state requirement.clause
-            in
+          (fun symbolic_state clause ->
+            let symbolic_state, term = Validity.read_specification symbolic_state clause in
             Facts.assume symbolic_state term;
             symbolic_state)
           start
@@ -779,8 +774,8 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
             Validity.assume_parts_valid start ty value_;
             let at_value = State.snapshot_entry (State.bind start (Core_local Self) ty value_) in
             List.iter
-              (fun (invariant : Mir.requirement) ->
-                let after, holds = Validity.read_specification at_value invariant.clause in
+              (fun invariant ->
+                let after, holds = Validity.read_specification at_value invariant in
                 Facts.assume after holds)
               invariants;
             Option.iter

@@ -58,7 +58,7 @@ type argument = {
   is_lent_capture : bool;
 }
 
-type call = { callee : callee; arguments : argument list; node : node; origin : Source.origin }
+type call = { callee : callee; arguments : argument list; origin : Source.origin }
 type capture = { local : source_local; type_ : Types.ty; place : place; is_modified : bool }
 
 type provided = {
@@ -293,15 +293,14 @@ and t = {
 }
 
 type 'code default = { variant : string option; name : string; value : 'code }
-type requirement = { clause : formula; is_executable : bool }
-type conditional_use = { capability : Types.capability; unless : requirement list }
+type conditional_use = { capability : Types.capability; unless : formula list }
 type callback = { inputs : source_local list; requires : formula list; ensures : formula list }
 type parameter = { local : source_local; mode : Language.Mode.t; type_ : Types.ty }
 
 type contract = {
   parameters : parameter list;
   conditional_uses : conditional_use list;
-  requires : requirement list;
+  requires : formula list;
   ensures : formula list;
   decreases : formula list;
   costs : cost list;
@@ -309,7 +308,7 @@ type contract = {
 }
 
 type type_clauses = {
-  invariants : requirement list;
+  invariants : formula list;
   potential : formula option;
   potential_bound : formula option;
 }

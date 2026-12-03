@@ -4,7 +4,7 @@ type clauses = {
   callee : source;
   parameters : Mir.parameter list;
   conditional_uses : Mir.conditional_use list;
-  requires : Mir.requirement list;
+  requires : Mir.formula list;
   ensures : Mir.formula list;
   decreases : Mir.formula list;
   callbacks : (int * Mir.callback) list;

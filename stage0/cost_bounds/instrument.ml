@@ -983,7 +983,6 @@ and select_copy ~expanding walker clause ~origin (operand : Mir.operand) value =
                   callee = { target = copy_target copied_type; uses = Types.no_capabilities };
                   arguments =
                     [ { mode = Read; value = operand; function_ = None; is_lent_capture = false } ];
-                  node = Term.node_of_origin origin;
                   origin;
                 };
               values = [ value ];
@@ -2080,7 +2079,6 @@ and instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~
                    is_lent_capture = false;
                  };
                ];
-             node = Term.node_of_origin next_origin;
              origin = next_origin;
            }
             : Mir.call)

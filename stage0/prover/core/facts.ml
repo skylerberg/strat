@@ -40,9 +40,6 @@ let read_parameter_name (parameter : Mir.parameter) =
   | Some name -> name
   | None -> raise_bug "a parameter that no definition names"
 
-let list_clauses (requires : Mir.requirement list) =
-  List.map (fun (requirement : Mir.requirement) -> requirement.clause) requires
-
 let declare_value_symbol (symbolic_state : State.symbolic_state) name sort =
   match List.rev symbolic_state.binders with
   | [] ->

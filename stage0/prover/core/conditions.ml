@@ -79,11 +79,7 @@ let keep_holding (environment : State.environment) (query : Query.t) ~substituti
   in
   {
     clauses with
-    requires =
-      List.filter_map
-        (fun (requirement : Mir.requirement) ->
-          Option.map (fun clause -> { requirement with clause }) (keep requirement.clause))
-        clauses.requires;
+    requires = List.filter_map keep clauses.requires;
     ensures = List.filter_map keep clauses.ensures;
     decreases = List.filter_map keep clauses.decreases;
   }

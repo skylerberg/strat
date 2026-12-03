@@ -38,7 +38,6 @@ val sum : t list -> t
 val at_least_zero : t -> t
 val choose : condition:t -> t -> t -> t
 val counter : int -> t
-val node_of_origin : Source.origin -> Mir.node
 val type_of : t -> Types.ty
 val map_priors : (t -> t) -> t -> t
 val list_priors : t -> t list

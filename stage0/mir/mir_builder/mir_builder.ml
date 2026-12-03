@@ -66,26 +66,14 @@ let find_contract (definition : Core.definition) : Mir.contract option =
           conditional_uses =
             List.map
               (fun ({ capability; unless } : Core.conditional_use) ->
-                {
-                  Mir.capability;
-                  unless =
-                    List.map
-                      (fun value ->
-                        { Mir.clause = Builder.of_clause ~parameters value; is_executable = false })
-                      unless;
-                })
+                { Mir.capability; unless = List.map (Builder.of_clause ~parameters) unless })
               contract.conditional_uses;
           requires =
             List.map
               (fun ({ holds_when; clause = written } : Core.condition Core.conditional) ->
                 {
-                  Mir.clause =
-                    {
-                      (Builder.of_clause ~is_executable:written.executable ~parameters written.value)
-                      with
-                      holds_when;
-                    };
-                  is_executable = written.executable;
+                  (Builder.of_clause ~is_executable:written.executable ~parameters written.value) with
+                  holds_when;
                 })
               contract.requires;
           ensures = List.map (of_conditional_clause ~parameters) contract.ensures;
@@ -179,12 +167,8 @@ let find_type_clauses ~type_interface path (definition : Core.definition) : Mir.
             Mir.invariants =
               List.map
                 (fun (invariant : Core.condition) ->
-                  {
-                    Mir.clause =
-                      Builder.of_clause ~is_executable:invariant.executable ~parameters:[ self ]
-                        invariant.value;
-                    is_executable = invariant.executable;
-                  })
+                  Builder.of_clause ~is_executable:invariant.executable ~parameters:[ self ]
+                    invariant.value)
                 invariants;
             potential = Option.map (Builder.of_specification ~entry_locals:[]) potential;
             potential_bound = Option.map (Builder.of_specification ~entry_locals:[]) potential_bound;

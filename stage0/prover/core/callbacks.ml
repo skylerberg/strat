@@ -242,7 +242,7 @@ let list_requires (symbolic_state : State.symbolic_state) (known : State.known_f
       read_clauses clauses.callee
         (Contracts.make_entry_state symbolic_state clauses ~arguments:(number arguments)
            ~substitution)
-        (Facts.list_clauses clauses.requires)
+        clauses.requires
   | Own { callback; inherited; _ } ->
       read_requires (make_own_contract symbolic_state inherited callback) arguments
 

@@ -541,8 +541,7 @@ let list_run_statements (lookups : lookups) path =
 
 let list_invariant_clauses (lookups : lookups) type_ =
   match Mir.read_type_clauses lookups.mir type_ with
-  | Some { form = clauses; _ } ->
-      List.map (fun (requirement : Mir.requirement) -> requirement.clause) clauses.invariants
+  | Some { form = clauses; _ } -> clauses.invariants
   | None -> []
 
 let is_abort_site (lookups : lookups) instance (statement : Mir.statement) =
@@ -636,13 +635,10 @@ let list_path_edges (lookups : lookups) path =
        (Option.to_list (find_code lookups path)))
 
 let list_contract_formulas (contract : Mir.contract) =
-  let list_clauses requirements =
-    List.map (fun (requirement : Mir.requirement) -> requirement.clause) requirements
-  in
   List.concat_map
-    (fun (conditional : Mir.conditional_use) -> list_clauses conditional.unless)
+    (fun (conditional : Mir.conditional_use) -> conditional.unless)
     contract.conditional_uses
-  @ list_clauses contract.requires @ contract.ensures @ contract.decreases
+  @ contract.requires @ contract.ensures @ contract.decreases
   @ List.map
       (fun (cost : Mir.cost) ->
         match cost.bound with Order_of amount | At_most amount | Exactly amount -> amount)

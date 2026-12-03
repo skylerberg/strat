@@ -290,7 +290,7 @@ let state_with_trigger (outer : State.symbolic_state) (application : application
                     List.map
                       (fun requirement ->
                         find_readable_clause outer.query mark requirement (bind stated_by))
-                      (Facts.list_clauses requirements)
+                      requirements
                   in
                   let required =
                     read_required precondition precondition.requires

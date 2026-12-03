@@ -81,8 +81,7 @@ let oblige_preconditions (symbolic_state : State.symbolic_state) (callee : Calle
   let oblige_each (clauses : State.clauses) (entry : State.symbolic_state) requirements
       ~make_obligation =
     List.map
-      (fun (requirement : Mir.requirement) ->
-        let clause = requirement.clause in
+      (fun (clause : Mir.formula) ->
         let _, term = Validity.read_specification entry clause in
         make_obligation clause
           ~cited:(clauses.callee.key, clause.origin)

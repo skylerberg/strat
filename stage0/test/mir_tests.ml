@@ -734,30 +734,28 @@ let () =
             (fun clause ->
               if list_parameters clause <> [ Some "count"; Some "items" ] then
                 Harness.fail "a clause does not take `count` and `items`")
-            [ quantified.clause; connected.clause; chosen.clause; ensured ];
-          if quantified.is_executable then Harness.fail "the quantified clause can run";
-          if not connected.is_executable then Harness.fail "the clause of comparisons cannot run";
+            [ quantified; connected; chosen; ensured ];
           (match list_specifications ensured with
           | [ Result; Entry count ] | [ Entry count; Result ] ->
               if not (List.mem count ensured.parameters) then
                 Harness.fail "`old` reads no parameter"
           | values ->
               Harness.fail "the `ensures` holds %d specification values" (List.length values));
-          (match list_choices connected.clause with
+          (match list_choices connected with
           | [ Connective { connective = And; right; _ } ] ->
               if not (computes_a_comparison right) then
                 Harness.fail "the right operand of `&&` is not computed in its block"
           | values -> Harness.fail "the clause of comparisons holds %d values" (List.length values));
-          (match list_choices chosen.clause with
+          (match list_choices chosen with
           | [ Conditional { then_; else_; _ } ] ->
               if not (computes_a_comparison then_ && computes_a_comparison else_) then
                 Harness.fail "a case of the `if` is not computed in its block"
           | values -> Harness.fail "the clause with an `if` holds %d values" (List.length values));
-          if quantified.clause.lambdas <> [||] then
+          if quantified.lambdas <> [||] then
             Harness.fail "the quantifier's body is a body of its own";
-          match list_specifications quantified.clause with
+          match list_specifications quantified with
           | [ Quantified { quantifier = Forall; range = Over_range _; parameter; body; _ } ] ->
-              if quantified.clause.locals.(parameter).kind <> Temporary then
+              if quantified.locals.(parameter).kind <> Temporary then
                 Harness.fail "the quantifier's index is no temporary of the clause";
               if not (computes_a_comparison body) then
                 Harness.fail "the quantifier's body is not computed in its block"
@@ -774,14 +772,13 @@ let () =
       let f : Path.t = Top { module_ = Support.parse_module "app.main"; name = "f" } in
       match Mir.read_contract (make_mir_parts packages) f with
       | Some { form = { requires = [ quantified ]; _ }; _ } ->
-          if not quantified.is_executable then Harness.fail "the quantified clause cannot run";
           let loops = ref 0 in
           Mir.iter_formula
             (fun (statement : Mir.statement) ->
               match statement.kind with
               | For { loop = { quantified = Some _; _ }; _ } -> incr loops
               | _ -> ())
-            quantified.clause;
+            quantified;
           if !loops <> 1 then Harness.fail "the clause holds %d quantifier loops" !loops
       | Some { form = contract; _ } -> Harness.fail "%d `requires`" (List.length contract.requires)
       | None -> Harness.fail "`f` has no contract");

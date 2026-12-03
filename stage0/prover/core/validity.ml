@@ -209,8 +209,7 @@ let list_invariants (clauses : Mir.loop_clause list) =
 
 let find_invariants (environment : State.environment) (ty : Types.ty) =
   match find_type_clauses environment ty with
-  | Some (source, { invariants = _ :: _ as invariants; _ }) ->
-      Some (source, List.map (fun (invariant : Mir.requirement) -> invariant.clause) invariants)
+  | Some (source, { invariants = _ :: _ as invariants; _ }) -> Some (source, invariants)
   | _ -> None
 
 let is_among (ty : Types.ty) types = List.exists (Types.equal ty) types

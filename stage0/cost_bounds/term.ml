@@ -188,9 +188,6 @@ let make_place local : Mir.place = { root = Local local; projections = [] }
 let use builder local type_ : Mir.operand =
   Use { place = make_place local; type_; origin = builder.origin }
 
-let node_of_origin : Source.origin -> Mir.node = function
-  | Written node | Desugared { construct = node; _ } -> node
-
 let rec compile_into builder emit term : Mir.operand =
   let compile = compile_into builder emit in
   let compute type_ value =
@@ -271,7 +268,6 @@ let rec compile_into builder emit term : Mir.operand =
                             uses = Types.no_capabilities;
                           };
                         arguments = [];
-                        node = node_of_origin builder.origin;
                         origin = builder.origin;
                       };
                   });
@@ -315,7 +311,6 @@ let rec compile_into builder emit term : Mir.operand =
                             uses = Types.no_capabilities;
                           };
                         arguments;
-                        node = node_of_origin builder.origin;
                         origin = builder.origin;
                       };
                   });
