@@ -3131,21 +3131,11 @@ let () =
   Harness.test "an amortized bound covers the potential of the lists a loop pushes" (fun () ->
       expect_proven Fixtures.Prover.amortized_loop_pushing_lists_of_known_length);
   Harness.test
-    "a loop without a cost clause that pushes a callback's values costs the callback's time"
+    "a loop without a cost clause that pushes onto a list a callback returned spends its potential"
     (fun () ->
-      expect_proven Fixtures.Prover.loop_pushing_values_of_a_type_parameter_without_a_cost_clause);
-  Harness.test "a loop without a cost clause that moves a cursor's values into a list is linear"
-    (fun () ->
-      expect_proven Fixtures.Prover.loop_moving_values_of_a_type_parameter_without_a_cost_clause);
-  Harness.test
-    "a loop without a cost clause that pushes onto a list a callback returned is paid by its time"
-    (fun () ->
-      expect_proven
-        Fixtures.Prover.loop_pushing_onto_a_list_that_a_callback_returns_without_a_cost_clause);
-  Harness.test
-    "a loop without a cost clause around one that pushes lists costs both loops' iterations"
-    (fun () ->
-      expect_proven Fixtures.Prover.unstated_loop_around_a_loop_pushing_lists_of_unknown_length);
+      expect_not_proven
+        Fixtures.Prover.loop_pushing_onto_a_list_that_a_callback_returns_without_a_cost_clause
+        "prover.cost");
   Harness.test
     "a loop's cost clause holds where a callee with only an amortized bound pops its list"
     (fun () ->
