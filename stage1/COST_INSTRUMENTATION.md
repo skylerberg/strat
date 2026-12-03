@@ -285,13 +285,14 @@ body:
 | Point | Bound locals |
 |---|---|
 | A body's entry | Its parameters and captures, and the locals that its resumed exits return |
+| A nested body's entry, such as a `proof` block's | Those, and the enclosing body's source locals bound at the statement that holds it |
 | After an assignment, a call, or a lend that writes a whole local | That local too |
 | After a `Choose` or a `provide` | Its target too |
 | After `Dead` | Not the locals it ends |
 | After `Live` | No change: `Live` starts a local's storage, not its value |
 | A join of paths | Each local bound on a path that reaches it |
-| A loop's head, and after a `for` loop | The locals bound before the loop |
-| The start of a `for` loop's body | Those, and its part and the locals its bindings bind |
+| A loop's head, and after a `for` loop | The locals bound before the loop, after a `for` loop's count |
+| The start of a `for` loop's body, and its sequence element and clauses | Those, and its part and the locals its bindings bind |
 | After a `while` loop | The join of its condition's failure, through `failed`, and its `break`s |
 
 A formula or a nested body names the enclosing body's source locals
@@ -305,8 +306,10 @@ after lowering and once after the pass, and reports a read of an unbound
 local as a compiler bug at the statement that reads it.
 
 The pass walks a body with the set of bound locals and offers a site only
-the locals bound there. A loop measures only the places it changes that
-are bound at its entry: a local introduced inside the loop starts each
+the locals bound there. Its statements for a loop's entry go before the
+loop's statement, so before a `for` loop's count is computed; the ghost
+that holds the count is assigned at the end of the count's block. A loop
+measures only the places it changes that are bound before its statement: a local introduced inside the loop starts each
 iteration anew, so it carries no potential from one iteration to the
 next, and it is not bound at the loop's head.
 

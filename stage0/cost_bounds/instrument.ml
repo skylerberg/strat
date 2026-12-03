@@ -2045,26 +2045,27 @@ and instrument_while walker statement ~loop ~condition ~body ~failed ~compared =
 and instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~body =
   let origin = loop.origin in
   let count = Ghosts.declare_counter walker.context.ghosts ~origin in
-  let counting, elements =
-    match (iteration, elements) with
-    | Mir.Range { start; stop; inclusive }, _ ->
+  let range_size =
+    match iteration with
+    | Mir.Range { start; stop; inclusive } ->
         let size = Term.subtract (read_value stop) (read_value start) in
-        ( [
-            Ghosts.assign ~origin count
-              (Term.at_least_zero (if inclusive then Term.add size Term.one else size));
-          ],
-          elements )
-    | Pull _, Some (elements : Mir.elements) ->
+        Some (Term.at_least_zero (if inclusive then Term.add size Term.one else size))
+    | Pull _ -> None
+  in
+  let counting, elements =
+    match elements with
+    | Some (elements : Mir.elements) ->
         let counted = instrument_block walker elements.count in
-        let captured =
-          match counted.value with
-          | Some value -> [ Ghosts.assign ~origin count (read_value value) ]
-          | None -> []
+        let size =
+          match range_size with
+          | Some size -> Some size
+          | None -> Option.map read_value counted.value
         in
+        let captured = Option.to_list (Option.map (Ghosts.assign ~origin count) size) in
         ( [],
           Some { elements with count = { counted with statements = counted.statements @ captured } }
         )
-    | Pull _, None -> ([], None)
+    | None -> (Option.to_list (Option.map (Ghosts.assign ~origin count) range_size), None)
   in
   let is_counted =
     match (iteration, elements) with Range _, _ | Pull _, Some _ -> true | Pull _, None -> false
@@ -2075,16 +2076,15 @@ and instrument_for walker statement ~loop ~iteration ~part ~elements ~bindings ~
     | Pull _ | Range _ -> None
   in
   let range_start = match iteration with Range { start; _ } -> Some start | Pull _ -> None in
-  let at_entry =
+  let counted =
     Option.fold ~none:walker.bound
       ~some:(fun (elements : Mir.elements) ->
         Mir.Bound.after_statements walker.bound elements.count.statements)
       elements
   in
-  let at_body = Mir.Bound.at_for_body at_entry ~part ~bindings in
+  let at_body = Mir.Bound.at_for_body counted ~part ~bindings in
   let inner, frame, missing =
-    enter_loop { walker with bound = at_entry } ~loop ~blocks:[ bindings; body ] ~cursor ~at_body
-      ~range_start
+    enter_loop walker ~loop ~blocks:[ bindings; body ] ~cursor ~at_body ~range_start
       ~count:(if is_counted then Some count else None)
   in
   let next_twins = List.map twin walker.region.clauses in

@@ -100,8 +100,13 @@ let list_rvalue_reads : Tree.rvalue -> Tree.local list = function
 type walk = {
   locals : Tree.local_info array;
   read : state -> Source.origin -> Tree.local_info array -> Tree.local -> unit;
+  enter_nested : state -> Tree.nested_tree -> unit;
   breaks : state list ref option;
 }
+
+let keep_sources = function
+  | Unreached -> Unreached
+  | Reached keys -> Reached (Keys.filter (function Source _ -> true | Numbered _ -> false) keys)
 
 let read (walk : walk) state origin locals = List.iter (walk.read state origin walk.locals) locals
 
@@ -274,6 +279,7 @@ and through_basic walk state origin (basic : Tree.basic) =
       state
   | Proof nested | Evaluated_assert nested ->
       read_parameters walk state origin nested.body.locals nested.body.parameters;
+      walk.enter_nested state nested;
       state
 
 and through_choice walk state origin : Tree.choice -> state = function
@@ -296,7 +302,14 @@ and through_choice walk state origin : Tree.choice -> state = function
       let evaluated = through_block walk state origin left in
       join evaluated (through_block walk evaluated origin right)
 
-let ignoring (bound : t) = { locals = bound.locals; read = (fun _ _ _ _ -> ()); breaks = None }
+let ignoring (bound : t) =
+  {
+    locals = bound.locals;
+    read = (fun _ _ _ _ -> ());
+    enter_nested = (fun _ _ -> ());
+    breaks = None;
+  }
+
 let is_bound (bound : t) local = holds bound.state (key_of bound.locals local)
 
 let after (bound : t) statement =
@@ -318,7 +331,7 @@ let describe (locals : Tree.local_info array) local =
   | Temporary -> Printf.sprintf "temporary _%d" local
   | Lent _ -> Printf.sprintf "lent local _%d" local
 
-let make_checking_walk ~after_stage ~definition ~where locals =
+let rec make_checking_walk ~after_stage ~definition ~where locals =
   {
     locals;
     read =
@@ -327,16 +340,30 @@ let make_checking_walk ~after_stage ~definition ~where locals =
           Compiler_bug.raise_bug ~stage:"MIR"
             "after %s, %s of `%s` reads %s at node %d, where it is not bound" after_stage where
             definition (describe read_locals local) (Source.locate_origin origin));
+    enter_nested =
+      (fun state (nested : Tree.nested_tree) ->
+        check_body ~after_stage ~definition ~where:"a nested body"
+          ~entry:(join (keep_sources state) (at_entry nested.body).state)
+          nested.body;
+        Array.iter
+          (fun lambda ->
+            check_body ~after_stage ~definition ~where:"a nested lambda"
+              ~entry:(at_entry lambda).state lambda)
+          nested.lambdas);
     breaks = None;
   }
 
-let rec check_formula ~after_stage ~definition (formula : Tree.formula) =
+and check_formula ~after_stage ~definition (formula : Tree.formula) =
   let walk = make_checking_walk ~after_stage ~definition ~where:"a formula" formula.locals in
   ignore
     (through_block walk
        (reached_with formula.locals formula.parameters)
        formula.origin formula.value);
-  Array.iter (check_body ~after_stage ~definition ~where:"a formula's lambda") formula.lambdas
+  Array.iter
+    (fun lambda ->
+      check_body ~after_stage ~definition ~where:"a formula's lambda" ~entry:(at_entry lambda).state
+        lambda)
+    formula.lambdas
 
 and check_loop_formulas ~after_stage ~definition (loop : Tree.loop) =
   List.iter
@@ -348,9 +375,9 @@ and check_loop_formulas ~after_stage ~definition (loop : Tree.loop) =
           check_formula ~after_stage ~definition amount)
     loop.clauses
 
-and check_body ~after_stage ~definition ~where (body : Tree.body) =
+and check_body ~after_stage ~definition ~where ~entry (body : Tree.body) =
   let walk = make_checking_walk ~after_stage ~definition ~where body.locals in
-  ignore (through_statements walk (at_entry body).state body.statements);
+  ignore (through_statements walk entry body.statements);
   Walk.iter_run_statements
     (fun (statement : Tree.statement) ->
       match statement.kind with
@@ -359,18 +386,17 @@ and check_body ~after_stage ~definition ~where (body : Tree.body) =
       | Basic (Ghost_choose { condition; witness; _ }) ->
           check_formula ~after_stage ~definition condition;
           check_formula ~after_stage ~definition witness
-      | Basic (Proof nested | Evaluated_assert nested) ->
-          check_body ~after_stage ~definition ~where:"a nested body" nested.body;
-          Array.iter (check_body ~after_stage ~definition ~where:"a nested lambda") nested.lambdas
       | While { loop; _ } | For { loop; _ } -> check_loop_formulas ~after_stage ~definition loop
       | _ -> ())
     body.statements
 
 let check ~after_stage ~definition (code : Tree.t) =
-  check_body ~after_stage ~definition ~where:"the body" code.body;
+  check_body ~after_stage ~definition ~where:"the body" ~entry:(at_entry code.body).state code.body;
   Array.iteri
     (fun index lambda ->
-      check_body ~after_stage ~definition ~where:(Printf.sprintf "lambda %d" index) lambda)
+      check_body ~after_stage ~definition
+        ~where:(Printf.sprintf "lambda %d" index)
+        ~entry:(at_entry lambda).state lambda)
     code.lambdas;
   Array.iter
     (fun (declaration : Tree.ghost_declaration) ->
