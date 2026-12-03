@@ -1309,8 +1309,14 @@ let exit_value clause =
   | Written_budget _ ->
       Compiler_bug.raise_bug ~stage:"cost_bounds" "a definition's clause read as a loop's"
 
+let is_refundable clause =
+  match budget_of clause with
+  | Loop_potential { exit = Some _; _ } -> true
+  | Loop_potential { exit = None; _ } | Remaining _ | Fixed _ | Written_budget _ -> false
+
 let unspent clause ~potential =
-  Term.subtract (Term.at_least_zero (entry_value clause)) (Term.at_least_zero potential)
+  if is_refundable clause then Term.subtract (entry_value clause) potential
+  else Term.subtract (Term.at_least_zero (entry_value clause)) (Term.at_least_zero potential)
 
 let available_at_head walker clause (frame : loop_frame) =
   match budget_of clause with

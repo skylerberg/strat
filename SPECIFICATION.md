@@ -2365,7 +2365,10 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
   called: there it bounds the cost of the rest of the loop, plus the change
   in potential of the places the loop changes, so a call in the loop that
   spends potential held before the loop is paid by that potential. A value
-  below zero counts as zero.
+  below zero counts as zero, unless the clause reads only variables defined
+  before the loop: its value is then given back exactly, so it may be
+  negative, and `(count - position) * t - results.length()` charges a loop
+  by the output it produces.
 - The code around a loop pays the clause's value on entry, where `visited`
   is empty and a range loop's variable is the range's start. When the loop
   ends, by its condition, a `break`, or a `return`, the code around it

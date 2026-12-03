@@ -23,7 +23,7 @@ there. Ghost state is specified in `GHOST_STATE.md`.
 |---|---|
 | Mével, Jourdan, Pottier, *Time Credits and Time Receipts in Iris* (ESOP 2019) | The tick translation: a transformation inserts `tick`, and the unchanged logic verifies the result. Soundness is a lemma about the translation. |
 | Charguéraud, Pottier, *Verifying the Correctness and Amortized Complexity of a Union-Find Implementation* (JAR 2017) | `pay()` at the start of every function body and loop iteration. Potential is a function of a value, hidden behind the type's abstraction. Every operation keeps `Φ + advertised ≥ Φ' + actual`. A loop's invariant holds the credits for the rest of the loop, and the credits left when it ends return to the code after it. |
-| Guéneau, Charguéraud, Pottier, *A Fistful of Dollars* (ESOP 2018) | Domination: `O(g)` hides a cost function, `c * g + d` for constants fixed per definition, which callers use only through that shape. A definition's constants are chosen after its callees'. A loop is a local recursive function, specified by the state it starts from. The recursion cycle is checked by the substitution method. |
+| Guéneau, Charguéraud, Pottier, *A Fistful of Dollars* (ESOP 2018) | Domination: `O(g)` hides a cost function, `c * g + d` for constants fixed per definition, which callers use only through that shape. A definition's constants are chosen after its callees'. A loop is a local recursive function, specified by the state it starts from. The recursion cycle is checked by the substitution method. Credits are integers: a negative balance is sound as long as it is returned, not discarded. |
 | Carbonneaux, Hoffmann, Shao, *Compositional Certified Resource Bounds* (PLDI 2015) | Potential as a function of program state, stated at each loop head: a loop's `cost` clause is that potential. A call is analyzed from the callee's summary alone. Cost rules are local; their side conditions are discharged by an ordinary verifier. |
 | Hoffmann, Das, Weng, *Towards Automatic Resource Bound Analysis for OCaml* (POPL 2017) | Rule A:App: a call consumes its arguments' potential and returns its result's; nothing else in the context takes part. |
 | Haslbeck, Nipkow, *Hoare Logics for Time Bounds* (TACAS 2018) | Verification conditions for the potential method, discharged by an ordinary verifier. The `while` rule: the potential at the head pays for the body and the potential at the next head, `Φ(s) ≥ cost(body) + Φ(s')`. |
@@ -502,8 +502,16 @@ measured loop is the potential `m * s`, refundable when the measure
 reads only variables defined before the loop, so a scan
 `while index < to && ... decreases to - index` is charged
 `(to − from) − (to − result)`. A default `== 0` clause is zero
-everywhere. With `E⁺ = max(E, 0)` and
-`Φ⁺ = max(Φ, 0)`:
+everywhere.
+
+A refundable clause's value is returned exactly, so it may be negative,
+as credits are integers in Fistful: a potential such as
+`(count - position) * t - results.length()` charges a loop by the output
+it produces. A clause that is not refundable has its remainder
+discarded, and a negative remainder would create credit, so its values
+count as at least zero. Below, `E⁺` and `Φ⁺` are `max(E, 0)` and
+`max(Φ, 0)` for a clause that is not refundable, and `E` and `Φ` for a
+refundable one:
 
 | Shape | Goals, at a head and at a `break` or `return` | Charge to the enclosing region at an exit |
 |---|---|---|
