@@ -174,7 +174,6 @@ val prune :
   find_signature:(symbol -> (sort list * sort) option) ->
   list_axioms:(symbol -> term list) ->
   is_written:(term -> bool) ->
-  find_subject:(term -> term option) ->
   query ->
   query
 
