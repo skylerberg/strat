@@ -1,6 +1,12 @@
 val read_expected_head : State.state -> Types.ty -> Types.ty
 val read_actual_head : State.state -> Syntax.expression -> Types.ty -> Types.ty
-val read_checked_head : State.state -> State.env -> Syntax.expression -> Types.ty
+
+val read_checked_head :
+  check_expression:State.check_expression ->
+  State.state ->
+  State.env ->
+  Syntax.expression ->
+  Types.ty
 
 val convert :
   State.state ->
@@ -19,4 +25,12 @@ val coerce :
   Syntax.expression ->
   actual:Types.ty ->
   expected:Types.ty ->
+  unit
+
+val check_against_type :
+  check_expression:State.check_expression ->
+  State.state ->
+  State.env ->
+  Syntax.expression ->
+  Types.ty ->
   unit

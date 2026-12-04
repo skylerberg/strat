@@ -31,17 +31,6 @@ val check_explicit_type_arguments :
   Syntax.bracket_item list ->
   (unit, Types.ty) result
 
-val finish_call :
-  State.state ->
-  State.env ->
-  Syntax.expression ->
-  Path.t ->
-  Tables.callee ->
-  Instantiation.instance ->
-  Tables.argument list ->
-  string list ->
-  Types.ty
-
 val find_method_of_an_unmet_impl :
   State.state -> Types.ty -> string -> (Types.trait_reference * Types.trait_method) option
 

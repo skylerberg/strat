@@ -41,10 +41,6 @@ and check_lent_part state env (value : Syntax.expression) : Types.ty =
       actual
   | _ -> check_expression_kind state env value
 
-and check state env (value : Syntax.expression) (expected : Types.ty) =
-  let actual = check_expression state env ~expected value in
-  Conversions.coerce state env value ~actual ~expected
-
 and check_expression_kind state env ?expected (value : Syntax.expression) : Types.ty =
   match value.kind with
   | Integer number ->
@@ -77,7 +73,7 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
   | String literal -> (
       match Pattern_typing.find_character_tag state literal with
       | Some builtin -> Pattern_typing.check_character_literal state value.id literal builtin
-      | None -> Values.check_string_literal state env ?expected value literal)
+      | None -> Values.check_string_literal ~check_expression state env ?expected value literal)
   | True | False -> Types.bool
   | Todo -> ( match expected with Some expected -> expected | None -> Types.Hole)
   | Unreachable ->
@@ -102,10 +98,12 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
       | Some resolution -> Name_lookup.check_name state env value resolution
       | None -> check_member_value state env value base member)
   | Bracket (base, items) -> check_bracket state env ?expected value base items
-  | Call (callee, arguments) -> Methods.check_call state env ?expected value callee arguments
-  | Try inner -> Operators.try_ state env value inner
-  | With (base, updates) -> Calls.check_record_update state env value base updates
-  | Prefix (operator, inner) -> Operators.check_prefix state env ?expected value operator inner
+  | Call (callee, arguments) ->
+      Methods.check_call ~check_expression state env ?expected value callee arguments
+  | Try inner -> Operators.try_ ~check_expression state env value inner
+  | With (base, updates) -> Calls.check_record_update ~check_expression state env value base updates
+  | Prefix (operator, inner) ->
+      Operators.check_prefix ~check_expression state env ?expected value operator inner
   | Mode (mode, inner) ->
       (match Places.find_keyword_operation inner with
       | Some (call_id, _) ->
@@ -117,7 +115,7 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
       Modes.check_keyword_operand state env ~keyword:value ~mutates:(mode = Mut) inner;
       type_
   | Binary { operator; left; right; _ } ->
-      Operators.check_binary state env ?expected value operator left right
+      Operators.check_binary ~check_expression state env ?expected value operator left right
   | Is { value = tested; pattern = written; _ } ->
       let tested_type =
         Solver.run_in_statement state env (Written tested.id) (fun () ->
@@ -157,7 +155,10 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
       let type_ =
         match binder with
         | Binder_in (written, collection) ->
-            let element = Values.check_collection_element state env ~quantifier:value collection in
+            let element =
+              Values.check_collection_element ~check_expression state env ~quantifier:value
+                collection
+            in
             Pattern_typing.check_pattern state env written element ~mode:Language.Mode.Read;
             Types.bool
         | Binder_type (bound, written) ->
@@ -170,7 +171,8 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
                 (State.report_specification_only state
                    (Quantifier_over_type_in_code { at = Written value.id; quantifier }))
       in
-      check state { env with in_quantifier = true } body Types.bool;
+      Conversions.check_against_type ~check_expression state { env with in_quantifier = true } body
+        Types.bool;
       type_
   | Echo inner ->
       let type_ = check_expression state env ?expected inner in
@@ -178,10 +180,11 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
   | Return inner ->
       State.reject_in_formula state env (Written value.id) Return_expression;
       (match (inner, env.output) with
-      | Some inner, Some (Returns output) -> check state env inner output
+      | Some inner, Some (Returns output) ->
+          Conversions.check_against_type ~check_expression state env inner output
       | Some inner, Some (Lends part) ->
           State.mark_lent_tails state inner;
-          check state env inner part
+          Conversions.check_against_type ~check_expression state env inner part
       | None, Some (Returns output) ->
           if not (State.unify state output Types.unit) then
             Failures.report_mismatch state (Written value.id) ~expected:output ~actual:Types.unit
@@ -191,19 +194,23 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
   | Parenthesized inner ->
       let type_ = check_expression state env ?expected inner in
       type_
-  | Tuple_expression items -> Values.check_tuple_literal state env ?expected value items
-  | List items -> Values.check_list_literal state env ?expected value items
-  | Map entries -> Values.check_map_literal state env ?expected value entries
+  | Tuple_expression items ->
+      Values.check_tuple_literal ~check_expression state env ?expected value items
+  | List items -> Values.check_list_literal ~check_expression state env ?expected value items
+  | Map entries -> Values.check_map_literal ~check_expression state env ?expected value entries
   | Lambda { parameters; modified_captures; body } ->
-      Values.check_lambda state env ?expected value parameters modified_captures body
-  | If { condition = test; then_; else_ } -> Values.check_if state env ?expected test then_ else_
-  | Match { scrutinees; arms } -> Values.match_ state env ?expected scrutinees arms
+      Values.check_lambda ~check_expression state env ?expected value parameters modified_captures
+        body
+  | If { condition = test; then_; else_ } ->
+      Values.check_if ~check_expression state env ?expected test then_ else_
+  | Match { scrutinees; arms } ->
+      Values.match_ ~check_expression state env ?expected scrutinees arms
   | Provide { implementations; body } ->
       List.iter
         (fun implementation -> ignore (check_expression state env implementation))
         implementations;
-      Statements.check_block_value state env ?expected body
-  | Block body -> Values.check_block state env ?expected body
+      Statements.check_block_value ~check_expression state env ?expected body
+  | Block body -> Values.check_block ~check_expression state env ?expected body
   | Expression_error -> Types.Error Catalog.reported_elsewhere
 
 and check_member_value state env (value : Syntax.expression) (base : Syntax.expression)
@@ -216,7 +223,7 @@ and check_member_value state env (value : Syntax.expression) (base : Syntax.expr
       State.make_error_type state
         (Static_method_as_value { at = Written value.id; name = member.text })
   | None -> (
-      let base_type = Conversions.read_checked_head state env base in
+      let base_type = Conversions.read_checked_head ~check_expression state env base in
       match base_type with
       | Types.Error _ | Types.Hole -> base_type
       | _ -> Name_lookup.check_field state value base_type member)
@@ -265,8 +272,12 @@ and check_index state env ?expected:_ (value : Syntax.expression) (base : Syntax
       let bound_type =
         match model_element with Some _ -> Types.Integer | None -> Types.make_builtin UInt64
       in
-      Option.iter (fun start -> check state env start bound_type) start;
-      Option.iter (fun stop -> check state env stop bound_type) stop;
+      Option.iter
+        (fun start -> Conversions.check_against_type ~check_expression state env start bound_type)
+        start;
+      Option.iter
+        (fun stop -> Conversions.check_against_type ~check_expression state env stop bound_type)
+        stop;
       State.record state range
         (Types.Named { path = Well_known.make_path Range; arguments = [ Types.Type bound_type ] });
       match (model_element, Types.find_sequence_element base_type, base_type) with
@@ -325,7 +336,3 @@ and check_index state env ?expected:_ (value : Syntax.expression) (base : Syntax
                   (Not_indexable { at = Written value.id; base = State.make_shown state base_type })
             ))
   | _ -> State.make_error_type state (Several_indexes { at = Written value.id })
-
-let () =
-  Hooks.expression_hook := check_expression;
-  Hooks.check_hook := check

@@ -1,21 +1,22 @@
-use codegen.memory_layout
-use standard_library.libc
 use support.path
 use support.source
-use type_checker.interface
 use type_checker.names
 
-public type Lint = TooManyParameters | LargeType
+public type Lint = TooManyParameters | LargeType | NeedlessIndirect | WideParameter | NeedlessCopy | UnusedGrant
   derives Equal
 
 public fn Lint.all() -> List[Lint] {
-  [Lint.TooManyParameters, Lint.LargeType]
+  [Lint.TooManyParameters, Lint.LargeType, Lint.NeedlessIndirect, Lint.WideParameter, Lint.NeedlessCopy, Lint.UnusedGrant]
 }
 
 public fn Lint.name(self) -> view String {
   match self {
     TooManyParameters => "too-many-parameters"
     LargeType => "large-type"
+    NeedlessIndirect => "needless-indirect"
+    WideParameter => "wide-parameter"
+    NeedlessCopy => "needless-copy"
+    UnusedGrant => "unused-grant"
   }
 }
 
@@ -23,6 +24,11 @@ public fn Lint.rule(self) -> String {
   match self {
     TooManyParameters => "a function should have fewer than ${smallest_reported_parameter_count} parameters"
     LargeType => "a type should be smaller than ${smallest_reported_size} bytes"
+    NeedlessIndirect => "an `indirect` variant allocates each time it is built, so it should make its type smaller or break a cycle of types"
+    WideParameter =>
+      "a function that reads at most ${largest_reported_read_count} fields of a record with ${smallest_reported_field_count} or more should take those fields instead"
+    NeedlessCopy => "copy a value only where the code needs a second owned value"
+    UnusedGrant => "a package should grant a dependency only the capabilities that its uses of the dependency need"
   }
 }
 
@@ -30,73 +36,94 @@ public fn Lint.help(self) -> view String {
   match self {
     TooManyParameters => "pass values that belong together as one record, or split the function"
     LargeType => "keep large parts on the heap, in a `List` or in an `indirect` variant"
+    NeedlessIndirect => "remove `indirect`"
+    WideParameter => "take the fields that the function reads as its parameters"
+    NeedlessCopy => "remove `.copy()`"
+    UnusedGrant => "remove the capability from the grant"
   }
 }
 
 public type Label(span: source.Span, text: String)
 
-public type Finding(
-  lint: Lint,
-  definition: names.DefinitionId,
-  message: String,
-  primary: Label,
-  secondary: List[Label],
-)
+public type Finding(lint: Lint, source_path: String, message: String, primary: Label, secondary: List[Label])
 
-type SourcePosition(path: String, offset: UInt64)
+public type FileFindings(file_source: source.Source, findings: List[Finding])
+
+public type ManifestSource(package: path.Package, file_source: source.Source)
+
+type SourcePosition(source_path: String, offset: UInt64)
   derives Equal, Ordered
 
-public fn list_findings(
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
-  member_table: names.MemberTable,
-  impl_table: names.ImplTable,
-  interface_table: interface.InterfaceTable,
-  system: libc.System,
-  packages: List[path.Package],
-  report_progress: (fn(UInt64, UInt64) uses generic Granted),
-) -> List[Finding]
-  uses Panic, RunForever, generic Granted
+fn list_written_definitions(declaration_table: names.DeclarationTable, packages: List[path.Package]) -> List[names.DefinitionId]
+  uses Panic
 {
-  var layouts = memory_layout.LayoutEnvironment.create(
-    system,
-    compute_shape: fn(type_value) {
-      compute_shape_with_empty_todo_types(declaration_table, member_table, impl_table, interface_table, type_value)
-    },
-  )
   var definitions: List[names.DefinitionId] = []
   for package in packages {
-    mut definitions.append_items(declaration_table.list_package_definitions(package))
-  }
-  var findings: List[Finding] = []
-  for index, definition_id in definitions.enumerate() {
-    report_progress(index, definitions.length())
-    let declaration = declaration_table.read_declaration(definition_id)
-    if !declaration.is_derived && !declaration.is_duplicate {
-      match declaration.kind {
-        Function | Method => check_parameters(
-          file_table,
-          declaration_table,
-          function: definition_id,
-          findings: mut findings,
-        )
-        Type => check_size(
-          file_table,
-          declaration_table,
-          layouts: mut layouts,
-          type_definition: definition_id,
-          findings: mut findings,
-        )
-        _ => {}
+    for definition_id in declaration_table.list_package_definitions(package) {
+      let declaration = declaration_table.read_declaration(definition_id)
+      if !declaration.is_derived && !declaration.is_duplicate {
+        mut definitions.push(definition_id)
       }
     }
   }
-  report_progress(definitions.length(), definitions.length())
-  mut findings.sort_by_key_stable(fn(finding) {
-    SourcePosition(
-      path: file_table.read_file_of(declaration_table, finding.definition).file_source.path.copy(),
-      offset: finding.primary.span.start,
-    )
+  definitions
+}
+
+fn read_source_path(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  definition_id: names.DefinitionId,
+) -> String
+  uses Panic
+{
+  file_table.read_file_of(declaration_table, definition_id).file_source.path.copy()
+}
+
+fn find_file_source(file_table: names.FileTable, manifests: List[ManifestSource], source_path: String) -> Option[view source.Source] {
+  for program_file in file_table.files {
+    if program_file.file_source.path == source_path {
+      return Some(program_file.file_source)
+    }
+  }
+  for manifest in manifests {
+    if manifest.file_source.path == source_path {
+      return Some(manifest.file_source)
+    }
+  }
+  None
+}
+
+public fn group_by_file(
+  findings: own List[Finding],
+  file_table: names.FileTable,
+  manifests: List[ManifestSource],
+) -> List[FileFindings]
+  uses Panic
+{
+  var sorted = own findings
+  mut sorted.sort_by_key_stable(fn(finding) {
+    SourcePosition(source_path: finding.source_path.copy(), offset: finding.primary.span.start)
   })
-  findings
+  var files: List[FileFindings] = []
+  var current_group: Option[FileFindings] = None
+  for finding in own sorted {
+    let is_same_file = current_group is Some(group) && group.file_source.path == finding.source_path
+    if !is_same_file {
+      if mut current_group.take() is Some(group) {
+        mut files.push(own group)
+      }
+      let Some(file_source) = find_file_source(file_table, manifests, finding.source_path) else {
+        Panic.crash("a finding in `${finding.source_path}`, which is neither a source file nor a manifest of the project")
+      }
+      current_group = Some(FileFindings(file_source: file_source.copy(), findings: []))
+    }
+    match mut current_group {
+      Some(group) => mut group.findings.push(own finding)
+      None => {}
+    }
+  }
+  if mut current_group.take() is Some(group) {
+    mut files.push(own group)
+  }
+  files
 }

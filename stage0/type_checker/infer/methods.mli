@@ -1,4 +1,5 @@
 val check_call :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   ?expected:Types.ty ->
