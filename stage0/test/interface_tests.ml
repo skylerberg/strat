@@ -1536,3 +1536,12 @@ let () =
   Harness.test "cost amortized is rejected outside methods of a type with cost potential" (fun () ->
       expect_one_diagnostic Fixtures.Interface.amortized_free_function
         "types.amortized_without_potential" ~says:"declares `cost potential`")
+
+let () =
+  Harness.test "a public impl cannot define an associated type as a private type" (fun () ->
+      expect_one_diagnostic
+        ~others:[ ("app.producers", Fixtures.Interface.others_public_producer) ]
+        Fixtures.Interface.public_impl_defining_a_private_associated_type "types.private_in_public");
+  Harness.test "a field type nested sixty-six levels deep is accepted" (fun () ->
+      expect_no_diagnostics
+        [ ("app.main", Fixtures.Interface.field_of_an_option_nested_sixty_six_deep) ])
