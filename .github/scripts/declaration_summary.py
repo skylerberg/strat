@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import pull_request_description
 
 SECTION = "types and signatures"
-HEADING = "## Types and signatures"
+HEADING = "## Public types and signatures"
 LISTED_CHANGE_LIMIT = 50
 TABLE_HEADINGS = {"type": "Type", "signature": "Signature"}
 
@@ -44,8 +44,8 @@ def summarize_changes(changes: list[Change]) -> str:
         if rows:
             lines += ["", f"| {table_heading} | Change |", "|---|---|", *rows]
     if len(changes) > len(listed):
-        types = count(sum(change.kind == "type" for change in changes), "type")
-        signatures = count(sum(change.kind == "signature" for change in changes), "signature")
+        types = count(sum(change.kind == "type" for change in changes), "public type")
+        signatures = count(sum(change.kind == "signature" for change in changes), "public signature")
         lines += [
             "",
             f"This pull request adds, changes, moves, or removes {types} and {signatures}. "
@@ -68,8 +68,8 @@ def summarize(base: str, head: str, truss_diff: str) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Summarize the types and signatures that a change adds, changes, moves, or removes, from the "
-        "merge base of BASE and HEAD to HEAD, as truss-diff lists them."
+        description="Summarize the public types and signatures that a change adds, changes, moves, or removes, "
+        "from the merge base of BASE and HEAD to HEAD, as truss-diff lists them."
     )
     parser.add_argument("base")
     parser.add_argument("head")
