@@ -5101,7 +5101,7 @@ let () =
         \  fn get() -> UInt64\n\
          }\n\n\
          type Counted(calls: UInt64)\n\n\
-         impl Fetch for Counted {\n\
+         impl capability Fetch for Counted {\n\
         \  fn get(mut self) -> UInt64 {\n\
         \    self.calls = self.calls.saturating_add(1)\n\
         \    7\n\
@@ -5125,7 +5125,7 @@ let () =
          }\n\n\
          type Pair(a: Int64, b: Int64)\n\
         \  invariant a == b\n\n\
-         impl Check for Pair {\n\
+         impl capability Check for Pair {\n\
         \  fn ok(mut self) -> Bool {\n\
         \    self.a == self.b\n\
         \  }\n\
