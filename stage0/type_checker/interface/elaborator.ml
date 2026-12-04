@@ -453,7 +453,7 @@ and elaborate_path_type context (path : Syntax.path_type) : Types.ty =
       report_error_type context (Capability_as_type { at = Written path.id; written })
   | _ -> raise_bug "`%s` is not resolved as a type" (show_path path.path)
 
-and elaborate_trait_reference ?(capability = false) context (path : Syntax.path_type) :
+and elaborate_trait_reference context (path : Syntax.path_type) :
     (Types.trait_reference, Catalog.reported) Stdlib.result =
   let written = Names.cover_path path.path in
   let build_trait_reference trait : (Types.trait_reference, Catalog.reported) Stdlib.result =
@@ -475,7 +475,6 @@ and elaborate_trait_reference ?(capability = false) context (path : Syntax.path_
   in
   match find_target context path.path.last with
   | Some (Definition (Trait, trait)) -> build_trait_reference trait
-  | Some (Definition (Capability, trait)) when capability -> build_trait_reference trait
   | Some (Definition _) ->
       Error
         (record_diagnostic context.diagnostics
@@ -485,6 +484,29 @@ and elaborate_trait_reference ?(capability = false) context (path : Syntax.path_
         (record_diagnostic context.diagnostics
            (Not_a_trait { at = Written path.id; written; is_parameter = true }))
   | _ -> raise_bug "`%s` is not resolved as a trait" (show_path path.path)
+
+and elaborate_capability_reference context (path : Syntax.path_type) :
+    (Types.trait_reference, Catalog.reported) Stdlib.result =
+  let written = Names.cover_path path.path in
+  match find_target context path.path.last with
+  | Some (Definition (Capability, capability)) -> (
+      match check_arity context path (Names.find_generics context.lookups.names capability) with
+      | Error report -> Error report
+      | Ok () ->
+          let reference : Types.trait_reference =
+            { trait = capability; trait_arguments = []; associated = [] }
+          in
+          record_application context path.id (Trait_application reference);
+          Ok reference)
+  | Some (Definition _) ->
+      Error
+        (record_diagnostic context.diagnostics
+           (Not_a_capability { at = Written path.id; written; is_type_parameter = false }))
+  | Some (Type_parameter _) ->
+      Error
+        (record_diagnostic context.diagnostics
+           (Not_a_capability { at = Written path.id; written; is_type_parameter = true }))
+  | _ -> raise_bug "`%s` is not resolved as a capability" (show_path path.path)
 
 and elaborate_condition context (written : Syntax.condition) : Types.condition =
   Types.make_condition
@@ -1167,9 +1189,9 @@ let elaborate_container (context : t) (path : Path.t) (definition : Syntax.defin
       ( Ok
           (Trait_parts { trait_generics; requires; associated_types; associated_capabilities; laws }),
         context )
-  | Impl { trait_; type_ = head; uses; members; _ } -> (
+  | Impl { trait_; type_ = head; members } -> (
       let impl_generics, for_type = elaborate_type_head context path head in
-      match elaborate_trait_reference ~capability:true context trait_ with
+      match elaborate_trait_reference context trait_ with
       | Error report -> (Error report, context)
       | Ok implements ->
           let is_defined_by_this_impl ~capability base (trait : Types.trait_reference) name =
@@ -1285,10 +1307,26 @@ let elaborate_container (context : t) (path : Path.t) (definition : Syntax.defin
                    impl_generics;
                    implements;
                    for_type;
-                   impl_uses = elaborate_capabilities context uses;
+                   impl_uses = Types.no_capabilities;
                    capability_sets =
                      List.sort compare
                        (List.filter (fun (name, _) -> List.mem name declared) capability_sets);
+                 }),
+            context ))
+  | Capability_impl { capability; type_ = head; uses; _ } -> (
+      let impl_generics, for_type = elaborate_type_head context path head in
+      match elaborate_capability_reference context capability with
+      | Error report -> (Error report, context)
+      | Ok implements ->
+          let context = { context with self_type = Some for_type; self_trait = Some implements } in
+          ( Ok
+              (Impl_parts
+                 {
+                   impl_generics;
+                   implements;
+                   for_type;
+                   impl_uses = elaborate_capabilities context uses;
+                   capability_sets = [];
                  }),
             context ))
   | _ -> (Ok Capability_parts, context)
@@ -1315,8 +1353,8 @@ let has_broken_elaborated_member ~(broken_parts : Names.Parts.part list)
           | Syntax.Associated_definition _ | Capability_definition _ -> true
           | Impl_member_error -> false)
         members
-  | Capability _ | Function _ | Method_declaration _ | Type_definition _ | Constant _ | Test _
-  | Theorem _ | Law_proof _ | Definition_error _ ->
+  | Capability_impl _ | Capability _ | Function _ | Method_declaration _ | Type_definition _
+  | Constant _ | Test _ | Theorem _ | Law_proof _ | Definition_error _ ->
       false
 
 let elaborate_header (lookups : Lookups.elaboration) (key : Names.key) =
@@ -1501,7 +1539,7 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
       | None, Some (Some header) -> elaborate_member lookups ~path resolved definition header
       | None, None -> (
           match definition.kind with
-          | Trait _ | Capability _ | Impl _ -> (
+          | Trait _ | Capability _ | Impl _ | Capability_impl _ -> (
               match lookups.find_header key with
               | Some header -> make_container_interface lookups key header
               | None -> raise_bug "`%s` has no header" (Names.show_key key))

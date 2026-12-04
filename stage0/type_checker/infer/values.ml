@@ -547,23 +547,13 @@ and check_if ~(check_expression : State.check_expression) state env ?expected
           if not (State.unify state then_type Types.unit) then
             Failures.report_mismatch state (Written then_.id) ~expected:Types.unit ~actual:then_type);
       Types.unit
-  | Some branch ->
+  | Some else_ ->
       let then_type = Statements.check_block_value ~check_expression state env ?expected then_ in
-      let else_type, else_span, else_end =
-        match branch with
-        | Syntax.Else block ->
-            ( Statements.check_block_value ~check_expression state env ?expected block,
-              Core.Written block.id,
-              find_block_value block )
-        | Else_if branch_expression ->
-            ( check_expression state env ?expected branch_expression,
-              Core.Written branch_expression.id,
-              Some branch_expression )
-      in
+      let else_type = Statements.check_block_value ~check_expression state env ?expected else_ in
       join state env ~expected
         [
           (then_type, Core.Written then_.id, find_block_value then_);
-          (else_type, else_span, else_end);
+          (else_type, Core.Written else_.id, find_block_value else_);
         ]
 
 and check_block ~(check_expression : State.check_expression) state env ?expected

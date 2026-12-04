@@ -52,7 +52,7 @@ val check_if :
   ?expected:Types.ty ->
   Syntax.expression ->
   Syntax.block ->
-  Syntax.else_branch option ->
+  Syntax.block option ->
   Types.ty
 
 val check_block :

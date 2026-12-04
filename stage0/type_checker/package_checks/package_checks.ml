@@ -25,6 +25,7 @@ let read_definition (lookups : Lookups.t) (declaration : Names.declaration) =
 let find_header (definition : Syntax.definition) : Core.origin =
   match definition.kind with
   | Impl { trait_; _ } -> Written trait_.id
+  | Capability_impl { capability; _ } -> Written capability.id
   | Type_definition { name; _ } -> Written name.id
   | _ -> Written definition.id
 

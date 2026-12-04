@@ -235,9 +235,7 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
                      check_definition defined name Associated_capability_set
                        ~is_declared:(List.mem name.text trait.associated_capabilities)
                  | Impl_member_error -> defined)
-               [] written_members);
-          if (not trait.is_capability) && impl.impl_uses <> Types.no_capabilities then
-            Checking.report state (Uses_on_trait_impl { at = Written trait_path.id }))
+               [] written_members))
 
 let check_impl_method (state : Checking.state) (name : Syntax.name) (written : Types.signature)
     (impl : Types.impl_interface) =

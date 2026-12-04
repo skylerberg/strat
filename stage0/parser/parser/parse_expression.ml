@@ -103,6 +103,9 @@ let has_view_tuple_element cursor ~opener =
   in
   scan (opener + 1) true
 
+let make_expression_statement cursor (value : Syntax.expression) : Syntax.statement =
+  { kind = Expression value; id = Cursor.allocate_id cursor (Cursor.read_span cursor value.id) }
+
 let rec parse_type_expression cursor : Syntax.type_expression =
   Cursor.run_nested cursor @@ fun cursor ->
   let start = Cursor.index cursor in
@@ -1195,15 +1198,20 @@ and parse_if_expression ?(chain_length = 0) cursor =
   let condition = parse_expression cursor in
   let then_ = parse_body cursor in
   Atoms.make_expression_node cursor start
-    (If { condition; then_; else_ = parse_else_branch cursor ~chain_length })
+    (If { condition; then_; else_ = parse_else_block cursor ~chain_length })
 
-and parse_else_branch cursor ~chain_length =
+and parse_else_block cursor ~chain_length =
   if Cursor.accept_keyword cursor Else then
     if Cursor.is_keyword cursor If then begin
       Cursor.check_chain_length cursor ~chain_length;
-      Some (Else_if (parse_if_expression cursor ~chain_length:(chain_length + 1)))
+      let nested = parse_if_expression cursor ~chain_length:(chain_length + 1) in
+      Some
+        {
+          Syntax.statements = [ make_expression_statement cursor nested ];
+          id = Cursor.allocate_id cursor (Cursor.read_span cursor nested.id);
+        }
     end
-    else Some (Else (parse_body cursor))
+    else Some (parse_body cursor)
   else None
 
 and match_expression cursor =
@@ -1273,9 +1281,9 @@ and parse_statement_line cursor ~previous : Syntax.statement =
       Cursor.advance cursor;
       let condition = parse_expression cursor in
       let then_ = parse_body cursor in
-      let else_ = parse_else_branch cursor ~chain_length:0 in
-      let value = Atoms.make_expression_node cursor start (If { condition; then_; else_ }) in
-      { kind = Expression value; id = Cursor.allocate_id cursor (Cursor.read_span cursor value.id) }
+      let else_ = parse_else_block cursor ~chain_length:0 in
+      make_expression_statement cursor
+        (Atoms.make_expression_node cursor start (If { condition; then_; else_ }))
   | _ ->
       let statement = parse_statement cursor in
       parse_trailing_habits cursor statement

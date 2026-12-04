@@ -350,7 +350,7 @@ let build_equal_body writer shape =
                  {
                    condition = compare_discriminants Not_equal;
                    then_ = expression_block writer (expression writer False);
-                   else_ = Some (Else (expression_block writer same_variant));
+                   else_ = Some (expression_block writer same_variant);
                  }))
 
 type subject = Self_subject | Named_subject of string
@@ -710,7 +710,7 @@ let build_encoding_law_proof writer law shape =
                          (build_discriminant writer (local writer "first"))
                          (build_discriminant writer (local writer "second"));
                      then_ = block writer [ statement writer (Expression same_discriminant) ];
-                     else_ = Some (Else (block writer [ different_discriminants; conclusion () ]));
+                     else_ = Some (block writer [ different_discriminants; conclusion () ]);
                    })));
       ]
 
@@ -756,13 +756,13 @@ let build_compare_body ?(uses_then = false) writer ~(trait : Well_known.t) ~meth
                  then_ = expression_block writer (ordering Ordering_less);
                  else_ =
                    Some
-                     (Else_if
+                     (expression_block writer
                         (expression writer
                            (If
                               {
                                 condition = compare_discriminants Greater;
                                 then_ = expression_block writer (ordering Ordering_greater);
-                                else_ = Some (Else (expression_block writer same_variant));
+                                else_ = Some (expression_block writer same_variant);
                               })));
                }))
 
@@ -1360,7 +1360,6 @@ let make_impl_top_levels ~type_item ~entry_span ~trait_path ~type_path ~generics
             trait_ = resolved_path_type writer trait_path;
             type_ =
               { path = resolved_path writer type_path; generics = impl_generics; id = id writer };
-            uses = [];
             members = [];
           };
       id = id writer;

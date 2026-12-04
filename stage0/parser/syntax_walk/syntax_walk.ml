@@ -171,13 +171,10 @@ let walk_expression_children visit (value : Syntax.expression) =
         parameters;
       List.iter visit.expression modified_captures;
       walk_block visit body
-  | If { condition; then_; else_ } -> (
+  | If { condition; then_; else_ } ->
       visit.expression condition;
       walk_block visit then_;
-      match else_ with
-      | Some (Else body) -> walk_block visit body
-      | Some (Else_if value) -> visit.expression value
-      | None -> ())
+      Option.iter (walk_block visit) else_
   | Match { scrutinees; arms } ->
       List.iter visit.expression scrutinees;
       List.iter
@@ -340,10 +337,9 @@ let walk_definition_children visit (definition : Syntax.definition) =
               walk_block visit law.body
           | Trait_member_error -> ())
         members
-  | Impl { trait_; type_; uses; members; _ } ->
+  | Impl { trait_; type_; members } ->
       walk_path_type visit trait_;
       walk_type_head visit type_;
-      List.iter (walk_capability_reference visit) uses;
       List.iter
         (fun (member : Syntax.impl_member Syntax.node) ->
           match member.kind with
@@ -355,6 +351,10 @@ let walk_definition_children visit (definition : Syntax.definition) =
               List.iter (walk_capability_use visit) capabilities
           | Impl_member_error -> ())
         members
+  | Capability_impl { capability; type_; uses; _ } ->
+      walk_path_type visit capability;
+      walk_type_head visit type_;
+      List.iter (walk_capability_reference visit) uses
   | Capability { name; _ } -> visit.name name
   | Constant { name; type_; value } ->
       walk_definition_name visit name;

@@ -1605,7 +1605,7 @@ let make_speaker_calling called =
           \  fn shout(text: String)\n\
            }\n\n\
            type Quiet()\n\n\
-           impl Speaker for Quiet {\n\
+           impl capability Speaker for Quiet {\n\
           \  fn say(self, text: String) {}\n\n\
           \  fn shout(self, text: String) {\n\
           \    todo\n\

@@ -135,11 +135,9 @@ let make_error_type state diagnostic = Types.Error (add_diagnostic state diagnos
 let rec mark_lent_tails state (value : Syntax.expression) =
   match value.kind with
   | Parenthesized inner -> mark_lent_tails state inner
-  | If { then_; else_ = Some else_; _ } -> (
+  | If { then_; else_ = Some else_; _ } ->
       mark_lent_block state then_;
-      match else_ with
-      | Else block -> mark_lent_block state block
-      | Else_if nested -> mark_lent_tails state nested)
+      mark_lent_block state else_
   | Match { arms; _ } ->
       List.iter
         (fun (arm : Syntax.arm) ->

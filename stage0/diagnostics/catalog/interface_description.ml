@@ -350,11 +350,6 @@ let describe : Interface.t -> Nodes.description = function
         (say
            (Printf.sprintf "`%s` requires `%s`, which `%s` does not implement."
               (Path.show_name trait) (Types.show_trait required) (Types.show for_type)))
-  | Uses_on_trait_impl { at = origin } ->
-      make Impl_uses (Build.at origin)
-        (say
-           "Only an `impl` of a capability can have `uses`. A trait's methods can use only the \
-            capabilities the trait declares.")
   | Restated_without_own { at = origin; trait; declared_by; name; for_type } ->
       make Extra_member (Build.at origin)
         (say

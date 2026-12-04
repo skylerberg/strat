@@ -299,8 +299,10 @@ let () =
       if
         parse_method ("impl Clock for Fixed {\n" ^ method_text ^ "}")
         <> parse_method
-             ("impl Clock for Other[Element] uses Random {\n  type Tick = Int64\n\n" ^ method_text
-            ^ "}")
+             ("impl Clock for Other[Element] {\n  type Tick = Int64\n\n" ^ method_text ^ "}")
+        || parse_method ("impl Clock for Fixed {\n" ^ method_text ^ "}")
+           <> parse_method
+                ("impl capability Clock for Other[Element] uses Random {\n" ^ method_text ^ "}")
       then Harness.fail "the trees differ");
   Harness.test "a definition's diagnostics are placed in the file by its base" (fun () ->
       match split_pieces "fn g() {}\nfn f() { x = }" with
@@ -730,7 +732,7 @@ let () =
         "(fn ((sum: Int64) ((Point x ..): mut Point)) (block (+ sum x)))");
   Harness.test "if, else if, and else" (fun () ->
       expect_expression "if a { 1 } else if b { 2 } else { 3 }"
-        "(if a (block 1) (if b (block 2) (block 3)))");
+        "(if a (block 1) (block (if b (block 2) (block 3))))");
   Harness.test "provide" (fun () ->
       expect_expression "provide mut files, DiscardLog() { run() }"
         "(provide ((mut files) (call DiscardLog)) (block (call run)))");

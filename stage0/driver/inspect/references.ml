@@ -14,7 +14,7 @@ let find_declared_name (definition : Syntax.definition) : Syntax.name option =
   | Capability { name; _ }
   | Theorem { name; _ } ->
       Some name
-  | Impl _ | Test _ | Law_proof _ | Definition_error _ -> None
+  | Impl _ | Capability_impl _ | Test _ | Law_proof _ | Definition_error _ -> None
 
 let list_member_targets (tables : Infer.tables) (definition : Syntax.definition) =
   let members = ref [] in

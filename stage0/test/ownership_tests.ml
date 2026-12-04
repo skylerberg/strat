@@ -116,7 +116,7 @@ let () =
         \  fn record(log: mut Journal)\n\
         \    modifies log.entries\n\
          }\n\
-         impl Recorder for Quiet {\n\
+         impl capability Recorder for Quiet {\n\
         \  fn record(self, log: mut Journal) {\n\
         \    log.total = 1\n\
         \  }\n\

@@ -95,7 +95,7 @@ let find_declared_name (definition : Syntax.definition) : Syntax.name option =
   | Theorem { name; _ }
   | Law_proof { law = name; _ } ->
       Some name
-  | Impl _ | Test _ | Definition_error _ -> None
+  | Impl _ | Capability_impl _ | Test _ | Definition_error _ -> None
 
 let find_value_name (definition : Syntax.definition) : Syntax.name option =
   match definition.kind with

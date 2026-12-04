@@ -247,13 +247,7 @@ and show_expression (value : Syntax.expression) =
           show_block body;
         ]
   | If { condition; then_; else_ } ->
-      let else_ =
-        match else_ with
-        | Some (Else body) -> show_block body
-        | Some (Else_if value) -> show_expression value
-        | None -> ""
-      in
-      make_form "if" [ show_expression condition; show_block then_; else_ ]
+      make_form "if" [ show_expression condition; show_block then_; show_optional show_block else_ ]
   | Match { scrutinees; arms } ->
       make_form "match" (make_form "" (list show_expression scrutinees) :: list show_arm arms)
   | Provide { implementations; body } ->
@@ -493,16 +487,9 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
                 | Trait_member_error -> "error")
               trait_members
           @ methods)
-    | Impl { trait_; type_; uses; members = impl_members; _ } ->
+    | Impl { trait_; type_; members = impl_members } ->
         make_form "impl"
-          ([
-             show_path_type trait_;
-             "for";
-             show_type_head type_;
-             (match uses with
-             | [] -> ""
-             | _ -> make_form "uses" (list show_capability_reference uses));
-           ]
+          ([ show_path_type trait_; "for"; show_type_head type_ ]
           @ show_members
               (function
                 | Syntax.Associated_definition (name, type_) ->
@@ -512,6 +499,18 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
                       (name.text :: "=" :: list show_capability_use capabilities)
                 | Impl_member_error -> "error")
               impl_members
+          @ methods)
+    | Capability_impl { capability; type_; uses; members = capability_members } ->
+        make_form "impl capability"
+          ([
+             show_path_type capability;
+             "for";
+             show_type_head type_;
+             (match uses with
+             | [] -> ""
+             | _ -> make_form "uses" (list show_capability_reference uses));
+           ]
+          @ show_members (function Syntax.Capability_member_error -> "error") capability_members
           @ methods)
     | Capability { name; members = capability_members } ->
         make_form "capability"

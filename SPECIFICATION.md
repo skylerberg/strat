@@ -324,7 +324,7 @@ module_path = LOWER_NAME { "." LOWER_NAME } ;
 
 definition = [ visibility ] ( function | type_definition | trait
                             | capability | constant | theorem )
-           | impl | test | law_proof ;
+           | capability_impl | impl | test | law_proof ;
 visibility = "public" [ "opaque" ] | "internal" ;
 ```
 
@@ -2645,8 +2645,10 @@ automatically** instead of requiring proofs. Indexing, slicing, and
 ## Capabilities
 
 ```ebnf
-capability = "capability" UPPER_NAME "{" lines(signature) "}" ;
-provide    = "provide" expression { "," expression } block ;
+capability      = "capability" UPPER_NAME "{" lines(signature) "}" ;
+capability_impl = "impl" "capability" path_type "for" type_head
+                  [ "uses" capability_list ] "{" lines(function_member) "}" ;
+provide         = "provide" expression { "," expression } block ;
 ```
 
 ```truss
@@ -2662,7 +2664,7 @@ fn roll_die() -> UInt64
 
 type LoadedDie(face: UInt64)
 
-impl Random for LoadedDie {
+impl capability Random for LoadedDie {
   fn next(self) -> UInt64 { self.face }
 }
 
@@ -2673,8 +2675,8 @@ let rolled = provide LoadedDie(face: 5) {
 
 - Code calls a capability's methods through its name, as in `Random.next()`,
   and never calls an implementation directly.
-- An implementation is a type with an `impl`. Its methods take `self`, or
-  `mut self` where they mutate its state, and then the capability's
+- An implementation is a type with an `impl capability`. Its methods take
+  `self`, or `mut self` where they mutate its state, and then the capability's
   parameters without their defaults: a call fills a default in from the
   capability's method, so an implementation receives every argument.
 - `provide implementation, ... { body }` runs the body with the given
@@ -2682,9 +2684,9 @@ let rolled = provide LoadedDie(face: 5) {
   when its methods mutate it, and it holds the mutations afterward, on
   every path out of the body, a `return` or a `break` among them.
 - Providing a type provides every capability it implements.
-- An `impl` with a `uses` clause can use those capabilities, and providing
-  it requires them. Otherwise an `impl`'s methods use only the capabilities
-  their trait or capability declares.
+- An `impl capability` with a `uses` clause can use those capabilities, and
+  providing it requires them. Without a `uses` clause, its methods use no
+  capabilities.
 - **Inside an implementation, a call of the capability it implements goes to
   the next provider out.** So an implementation can check each call and pass
   it on, which narrows the capability.
@@ -2884,8 +2886,7 @@ trait_member = signature [ body ]
              | "law" LOWER_NAME parameters { "requires" expression } block ;
 signature    = "fn" LOWER_NAME [ generics ] parameters [ result ] { clause } ;
 
-impl            = "impl" path_type "for" type_head [ "uses" capability_list ]
-                  "{" lines(impl_member) "}" ;
+impl            = "impl" path_type "for" type_head "{" lines(impl_member) "}" ;
 impl_member     = function_member
                 | "type" UPPER_NAME "=" type
                 | "capability" UPPER_NAME "=" capability_use { "," capability_use } ;

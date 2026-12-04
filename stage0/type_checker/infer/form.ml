@@ -891,19 +891,7 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
   | If { condition = test; then_; else_ } ->
       let condition = build_expression form env test in
       let then_ = build_block form env then_ in
-      If
-        {
-          condition;
-          then_;
-          else_ =
-            Option.map
-              (function
-                | Syntax.Else block -> build_block form env block
-                | Else_if branch ->
-                    let branch = build_expression form env branch in
-                    { Core.statements = []; value = Some branch })
-              else_;
-        }
+      If { condition; then_; else_ = Option.map (build_block form env) else_ }
   | Match { scrutinees; arms } ->
       let scrutinees =
         List.map
