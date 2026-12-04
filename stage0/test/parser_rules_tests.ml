@@ -79,10 +79,22 @@ let () =
         "(trait Loggable : Display + Hash)");
   Harness.test "an impl" (fun () ->
       Parse_support.expect_definition Fixtures.Parser_rules.impl
-        "(impl FileRead for FilesWithin (uses FileRead) (type Error = FileError) (fn read (self) \
-         -> Bytes (block todo)))";
+        "(impl Reader for FilesWithin (type Error = FileError) (fn read (self) -> Bytes (block \
+         todo)))";
       Parse_support.expect_definition "impl Display for List[Element: Display] {}"
         "(impl Display for List[Element: Display])");
+  Harness.test "a capability impl" (fun () ->
+      Parse_support.expect_definition Fixtures.Parser_rules.capability_impl
+        "(impl capability FileRead for FilesWithin (uses FileRead) (fn read (self) -> Bytes (block \
+         todo)))";
+      Parse_support.expect_definition "impl capability Random for LoadedDie {}"
+        "(impl capability Random for LoadedDie)");
+  Harness.test "a trait impl cannot have uses" (fun () ->
+      Parse_support.expect_error "impl Equal for Point uses Clock {}" ~code:Unexpected_token
+        ~at:"uses");
+  Harness.test "a capability impl cannot have associated types" (fun () ->
+      Parse_support.expect_error "impl capability FileRead for FilesWithin { type Error = Int64 }"
+        ~code:Unexpected_token ~at:"type");
   Harness.test "an associated capability set" (fun () ->
       Parse_support.expect_definition Fixtures.Parser_rules.associated_capability_set
         "(trait Feed (capability Uses) (fn pull (mut self) -> Int64 (uses Self.Uses)))";

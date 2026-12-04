@@ -138,7 +138,6 @@ type t =
       required : Types.trait_reference;
       for_type : Types.ty;
     }
-  | Uses_on_trait_impl of { at : Source.origin }
   | Restated_without_own of {
       at : Source.origin;
       trait : Path.t;

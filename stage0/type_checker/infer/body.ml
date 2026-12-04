@@ -341,8 +341,8 @@ let find_body_part (definition : Syntax.definition) =
   | Test { body = written; _ } -> Some { written; parameters = []; is_proof = false }
   | Theorem { parameters; body = written; _ } -> Some { written; parameters; is_proof = true }
   | Law_proof { body = written; _ } -> Some { written; parameters = []; is_proof = true }
-  | Method_declaration _ | Type_definition _ | Trait _ | Constant _ | Impl _ | Capability _
-  | Definition_error _ ->
+  | Method_declaration _ | Type_definition _ | Trait _ | Constant _ | Impl _ | Capability_impl _
+  | Capability _ | Definition_error _ ->
       None
 
 let check_body_part state (part : body_part) (signature : Types.signature option) =

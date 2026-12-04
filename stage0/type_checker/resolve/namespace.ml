@@ -32,8 +32,8 @@ let find_entry (definition : Syntax.definition) =
   | Theorem { name; generics; _ } -> make_entry name Theorem (generics <> [])
   | Definition_error { name = Some (Plain_name name); intended = Some intended } ->
       make_entry name (convert_intended intended) false
-  | Function _ | Method_declaration _ | Constant _ | Impl _ | Test _ | Law_proof _
-  | Definition_error _ ->
+  | Function _ | Method_declaration _ | Constant _ | Impl _ | Capability_impl _ | Test _
+  | Law_proof _ | Definition_error _ ->
       None
 
 let list_file_entries (top_levels : Syntax.top_level list) =
@@ -245,6 +245,13 @@ let list_file_declarations (scope : scope) ~text ~first_index (top_levels : Synt
           item
           (Impl { module_; trait; for_type })
           Impl (type_.generics <> [])
+    | Capability_impl { capability; type_; _ } ->
+        let trait, for_type = resolve_local_header item capability type_ in
+        make_written index
+          ~visibility:(derive_header_visibility scope.symbols trait for_type)
+          item
+          (Impl { module_; trait; for_type })
+          Impl (type_.generics <> [])
     | Test { name; _ } ->
         let text =
           name.first.value
@@ -276,7 +283,8 @@ let list_file_declarations (scope : scope) ~text ~first_index (top_levels : Synt
         let container = declare_top_level index top_level.definition in
         let owner =
           match (top_level.definition.value.kind, container) with
-          | (Trait _ | Impl _ | Capability _), Some container -> Some container.declaration
+          | (Trait _ | Impl _ | Capability_impl _ | Capability _), Some container ->
+              Some container.declaration
           | _ -> None
         in
         let methods =

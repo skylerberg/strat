@@ -1074,7 +1074,7 @@ let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.def
     match container with
     | Some (owner, { kind = Trait { generics = generics_; _ }; _ }) ->
         resolve_inherited empty_scope ~owner generics_
-    | Some (owner, { kind = Impl { type_; _ }; _ }) ->
+    | Some (owner, { kind = Impl { type_; _ } | Capability_impl { type_; _ }; _ }) ->
         resolve_inherited empty_scope ~owner type_.generics
     | _ -> empty_scope
   in
@@ -1141,12 +1141,11 @@ let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.def
               | Associated_capability _ | Trait_member_error -> ())
           members
       end
-  | Impl { trait_; type_; uses; members; _ } ->
+  | Impl { trait_; type_; members } ->
       if not header_broken then begin
         resolve_type_name state scope type_.path;
         let scope = resolve_generics state scope ~owner:path type_.generics in
         resolve_path_type state scope trait_;
-        List.iter (resolve_capability_reference state scope) uses;
         List.iteri
           (fun index (line : Syntax.impl_member Syntax.node) ->
             if not (is_broken (Member_header index)) then
@@ -1156,6 +1155,13 @@ let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.def
                   List.iter (resolve_capability_use state scope) capabilities
               | Impl_member_error -> ())
           members
+      end
+  | Capability_impl { capability; type_; uses; _ } ->
+      if not header_broken then begin
+        resolve_type_name state scope type_.path;
+        let scope = resolve_generics state scope ~owner:path type_.generics in
+        resolve_path_type state scope capability;
+        List.iter (resolve_capability_reference state scope) uses
       end
   | Capability _ -> ()
   | Constant { name; type_; value } ->

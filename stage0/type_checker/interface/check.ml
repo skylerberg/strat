@@ -640,7 +640,7 @@ let check (state : Checking.state) =
             check_restated state signature ~has_body written ~trait_path:container.path trait;
             check_private_in_public state ~visibility (list_signature_paths written)
               (Written name.id)
-        | { kind = Impl _; _ }, Impl_interface impl ->
+        | { kind = Impl _ | Capability_impl _; _ }, Impl_interface impl ->
             Impl_checks.check_impl_method state name written impl
         | _ -> ())
     | Some _, _, _ -> ()
@@ -708,6 +708,8 @@ let check (state : Checking.state) =
           (Written name.id)
     | None, Impl { trait_; members; _ }, Impl_interface impl ->
         Impl_checks.check_impl state members impl trait_
+    | None, Capability_impl { capability; _ }, Impl_interface impl ->
+        Impl_checks.check_impl state [] impl capability
     | None, Constant { name = Member_name (head, _); _ }, _ -> check_method_location state head
     | None, Test { uses; _ }, Test_interface _ ->
         check_real_implementations state resolved ~recipient:Catalog.Interface.Test uses

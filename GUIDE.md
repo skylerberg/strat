@@ -1093,7 +1093,7 @@ test "file handle" uses RunForever {
 
 ### Custom and narrowing capabilities
 
-Any type can implement a standard capability (for example, `impl Random for
+Any type can implement a standard capability (for example, `impl capability Random for
 LoadedDie`) or a user-defined `capability`. Capability declarations omit bodies
 and `self`; implementations add `self` or `mut self`. Inside an implementation
 that declares `uses Cap`, calling `Cap.method(...)` delegates to the next outer
@@ -1109,7 +1109,7 @@ capability Inventory {
 
 type StockRoom(counts: Map[String, UInt64])
 
-impl Inventory for StockRoom {
+impl capability Inventory for StockRoom {
   fn count(self, item: String) -> UInt64 {
     self.counts.get(item).unwrap_or(0)
   }
@@ -1126,7 +1126,7 @@ impl Inventory for StockRoom {
 
 type ReadOnly()
 
-impl Inventory for ReadOnly
+impl capability Inventory for ReadOnly
   uses Inventory
 {
   fn count(self, item: String) -> UInt64 {

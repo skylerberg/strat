@@ -299,8 +299,10 @@ let () =
       if
         parse_method ("impl Clock for Fixed {\n" ^ method_text ^ "}")
         <> parse_method
-             ("impl Clock for Other[Element] uses Random {\n  type Tick = Int64\n\n" ^ method_text
-            ^ "}")
+             ("impl Clock for Other[Element] {\n  type Tick = Int64\n\n" ^ method_text ^ "}")
+        || parse_method ("impl Clock for Fixed {\n" ^ method_text ^ "}")
+           <> parse_method
+                ("impl capability Clock for Other[Element] uses Random {\n" ^ method_text ^ "}")
       then Harness.fail "the trees differ");
   Harness.test "a definition's diagnostics are placed in the file by its base" (fun () ->
       match split_pieces "fn g() {}\nfn f() { x = }" with

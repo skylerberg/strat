@@ -374,8 +374,10 @@ law_requires:
   | REQUIRES expression { () }
 
 impl_definition:
-  | IMPL implemented_trait FOR type_head option(uses_capabilities) newline_opt
+  | IMPL implemented_trait FOR type_head newline_opt
     LBRACE newline_separated(impl_member) RBRACE { () }
+  | IMPL CAPABILITY implemented_trait FOR type_head option(uses_capabilities) newline_opt
+    LBRACE newline_separated(capability_impl_member) RBRACE { () }
 
 uses_capabilities:
   | USES capability_list { () }
@@ -384,6 +386,9 @@ impl_member:
   | method_signature newline_opt block { () }
   | TYPE upper_name EQ type_expression { () }
   | CAPABILITY upper_name EQ separated_nonempty_list(COMMA, capability_use) { () }
+
+capability_impl_member:
+  | method_signature newline_opt block { () }
 
 capability_definition:
   | CAPABILITY upper_name newline_opt LBRACE newline_separated(capability_signature) RBRACE { () }

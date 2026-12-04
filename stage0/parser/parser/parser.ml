@@ -64,7 +64,7 @@ let parse_methods tokens ~lexer_diagnostics (container : Syntax.definition) piec
   let kind : Parse_definition.container option =
     match container.kind with
     | Trait _ -> Some In_trait
-    | Impl _ -> Some In_impl
+    | Impl _ | Capability_impl _ -> Some In_impl
     | Capability _ -> Some In_capability
     | _ -> None
   in

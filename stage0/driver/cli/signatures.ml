@@ -7,8 +7,8 @@ let list_bodies (spans : Source.Definition_span.t array) (definition : Syntax.de
         (fun (member : Syntax.trait_member Syntax.node) ->
           match member.kind with Law law -> [ spans.(law.body.id) ] | _ -> [])
         members
-  | Method_declaration _ | Type_definition _ | Impl _ | Capability _ | Constant _
-  | Definition_error _ ->
+  | Method_declaration _ | Type_definition _ | Impl _ | Capability_impl _ | Capability _
+  | Constant _ | Definition_error _ ->
       []
 
 let list_representation text (spans : Source.Definition_span.t array)
@@ -39,7 +39,7 @@ let list_representation text (spans : Source.Definition_span.t array)
              | Type_invariant _ | Potential _ -> Some spans.(clause.id))
            clauses
   | Function _ | Method_declaration _ | Theorem _ | Test _ | Law_proof _ | Trait _ | Impl _
-  | Capability _ | Constant _ | Definition_error _ ->
+  | Capability_impl _ | Capability _ | Constant _ | Definition_error _ ->
       []
 
 let cut text spans =

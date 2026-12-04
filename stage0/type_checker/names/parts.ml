@@ -34,7 +34,8 @@ let list_part_spans (spans : Source.Definition_span.t array) (definition : Synta
         | Law { body; _ } -> Some spans.(body.id)
         | Associated_type _ | Associated_capability _ | Trait_member_error -> None)
   | Impl { members; _ } -> with_members members (fun (_ : Syntax.impl_member) -> None)
-  | Capability { members; _ } -> with_members members (fun (_ : Syntax.capability_member) -> None)
+  | Capability_impl { members; _ } | Capability { members; _ } ->
+      with_members members (fun (_ : Syntax.capability_member) -> None)
 
 let lies_in all (syntax_error : Source.Definition_span.t) (part_span : Source.Definition_span.t) =
   if syntax_error.start < syntax_error.stop then
