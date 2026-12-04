@@ -24,6 +24,8 @@ type granted =
   | Implemented_method of { implements : Types.trait_reference; for_type : Types.ty }
   | Provided_implementation of { capability : Path.t; for_type : Types.ty }
 
+type specification_type_place = Field_place | Signature_place | Constant_place
+
 type t =
   | Recursion_limit of { limit : int; recursion : recursion }
   | Misplaced_self_type of { at : Source.origin }
@@ -105,7 +107,11 @@ type t =
   | Time_of_unbounded_parameter of { at : Source.origin; name : string }
   | Misplaced_value_condition of { at : Source.origin; condition : value_condition }
   | Wrong_value_parameter_type of { at : Source.origin; parameter : string; type_ : Types.ty }
-  | Specification_only_field of { at : Source.origin; type_ : Types.ty }
+  | Specification_only_type of {
+      at : Source.origin;
+      type_ : Types.ty;
+      place : specification_type_place;
+    }
   | Missing_associated_type of { at : Source.origin; name : string; trait : Path.t }
   | Missing_method of {
       at : Source.origin;

@@ -872,11 +872,6 @@ let never_allocates (function_type : function_type) =
   states_no_allocation function_type.costs
   || Option.is_some (find_specification_only_type (Function function_type))
 
-let mentions_specification_only_type parameters output =
-  List.exists
-    (fun type_ -> Option.is_some (find_specification_only_type type_))
-    (extract_result_type output :: List.map (fun parameter -> parameter.type_) parameters)
-
 type signature = {
   generics : generic list;
   capability_parameters : parameter list;

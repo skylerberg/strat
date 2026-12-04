@@ -781,7 +781,7 @@ let is_generic_owner (interface : Interface.Lookups.t) (owner : Path.t) =
       | None -> true)
 
 let find_failed_evaluation (lookups : Lookups.t) path code =
-  if Cycles.is_computed_constant lookups.interface path code then
+  if Cycles.is_computed_constant code then
     match lookups.find_run (Constant path) with
     | Some (Failed stop) -> Some (Catalog.Prover.Unevaluated { path; stop })
     | Some (Evaluated _ | Unfinished _) | None -> None

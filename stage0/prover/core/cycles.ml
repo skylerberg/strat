@@ -42,10 +42,7 @@ let is_constant_expression (code : Mir.t) =
     code;
   not !calls_function
 
-let is_computed_constant (interface : Interface.Lookups.t) path code =
-  (not (is_constant_expression code))
-  && Option.is_none
-       (Types.find_specification_only_type (Interface.Definition.read_constant_type interface path))
+let is_computed_constant code = not (is_constant_expression code)
 
 let make_catalog_dependency (environment : State.environment) (dependency : Call_edges.dependency) :
     Catalog.Prover.dependency =

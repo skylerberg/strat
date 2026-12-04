@@ -1545,7 +1545,7 @@ Rules: [Writing specifications](SPECIFICATION.md#writing-specifications).
 | `==>` is built in and binds more loosely than `&&` and `\|\|`. | Implication is the most common specification form (as in Dafny), and `!a \|\| b` obscures it. |
 | Integer arithmetic in specifications is exact (arbitrary precision). | Prevents overflow bugs in contracts and allows `decreases high - low` to go negative so the prover can reject it. |
 | `Integer` converts implicitly where a built-in integer is expected. | The range-fit obligation is still proven at compile time. |
-| Specification-only functions need no keyword. | Their signatures already mention specification-only types. |
+| Proof-only functions use `proof fn`. | Separates the runtime interface from proof helpers in source and docs, allows proof-only functions over runtime types, and avoids silently changing a function's kind when its signature types change. |
 | Float arithmetic in specifications follows IEEE 754. | Exact real arithmetic would not match hardware results, making real float code unprovable. |
 
 **Types expose mathematical models to specifications via `Model`.**

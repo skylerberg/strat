@@ -6,10 +6,13 @@ type resolved_method =
 val make_method_owner : State.state -> Types.ty -> Catalog.Inference.method_owner
 val check_name : State.state -> State.env -> Syntax.expression -> Resolve.head -> Types.ty
 val check_field : State.state -> Syntax.expression -> Types.ty -> Syntax.name -> Types.ty
-val check_static_member : State.state -> Syntax.expression -> Types.ty -> Syntax.name -> Types.ty
+
+val check_static_member :
+  State.state -> State.env -> Syntax.expression -> Types.ty -> Syntax.name -> Types.ty
 
 val check_trait_value_in_full :
   State.state ->
+  State.env ->
   Syntax.expression ->
   Path.t ->
   trait_arguments:Types.argument list option ->

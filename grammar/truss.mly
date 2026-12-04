@@ -101,6 +101,8 @@ qualified_upper:
 
 definition:
   | visibility_opt function_definition { () }
+  | visibility PROOF function_definition { () }
+  | PROOF function_definition { () }
   | type_visibility_opt type_definition { () }
   | visibility_opt trait_definition { () }
   | impl_definition { () }
@@ -110,10 +112,13 @@ definition:
   | visibility_opt theorem_definition { () }
   | law_proof { () }
 
-visibility_opt:
-  | { () }
+visibility:
   | PUBLIC { () }
   | INTERNAL { () }
+
+visibility_opt:
+  | { () }
+  | visibility { () }
 
 type_visibility_opt:
   | visibility_opt { () }
@@ -159,6 +164,7 @@ result_opt:
 
 method_signature:
   | FN lower_name generics_opt method_parameters result_opt list(clause) { () }
+  | PROOF FN lower_name generics_opt method_parameters result_opt list(clause) { () }
 
 capability_signature:
   | FN lower_name generics_opt parameters result_opt list(clause) { () }

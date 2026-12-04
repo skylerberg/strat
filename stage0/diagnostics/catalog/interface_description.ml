@@ -29,6 +29,9 @@ let show_signature (signature : Types.signature) =
            signature.parameters))
     (Types.show_output signature.output)
 
+let show_named_signature name (signature : Types.signature) =
+  (if signature.specification_only then "proof fn " else "") ^ name ^ show_signature signature
+
 let show_property : Types.property -> string = function
   | Copyable -> "is `Copyable`"
   | Plain -> "is `Plain`"
@@ -303,8 +306,9 @@ let describe : Interface.t -> Nodes.description = function
   | Missing_method { at = origin; name; signature; trait } ->
       make Missing_member (Build.at origin)
         (say
-           (Printf.sprintf "This `impl` must give `%s%s`, which `%s` declares." name
-              (show_signature signature) (Path.show_name trait)))
+           (Printf.sprintf "This `impl` must give `%s`, which `%s` declares."
+              (show_named_signature name signature)
+              (Path.show_name trait)))
   | Implements_built_in_capability { at = origin; capability } ->
       make Implements_built_in_capability (Build.at origin)
         (say
@@ -385,8 +389,9 @@ let describe : Interface.t -> Nodes.description = function
   | Impl_signature_mismatch { at = origin; name; signature; trait } ->
       make Signature_mismatch (Build.at origin)
         (say
-           (Printf.sprintf "`%s` must have the signature `%s%s` that `%s` declares." name name
-              (show_signature signature) (Path.show_name trait)))
+           (Printf.sprintf "`%s` must have the signature `%s` that `%s` declares." name
+              (show_named_signature name signature)
+              (Path.show_name trait)))
   | Uses_beyond_impl { at = origin; name } ->
       make Impl_uses (Build.at origin)
         (say
@@ -661,8 +666,9 @@ let describe : Interface.t -> Nodes.description = function
   | Restated_signature { at = origin; name; declared_by; signature } ->
       make Signature_mismatch (Build.at origin)
         (say
-           (Printf.sprintf "`%s` restates `%s.%s`, so it has the signature `%s%s%s`." name
-              (Path.show declared_by) name name (show_signature signature)
+           (Printf.sprintf "`%s` restates `%s.%s`, so it has the signature `%s%s`." name
+              (Path.show declared_by) name
+              (show_named_signature name signature)
               (match Types.list_capabilities signature.uses with
               | [] -> ""
               | capabilities ->
@@ -690,13 +696,25 @@ let describe : Interface.t -> Nodes.description = function
         (say
            (Printf.sprintf "`%s` does not implement `%s`, so it has no law of it to keep."
               (Types.show for_type) (Types.show_trait trait)))
-  | Specification_only_field { at = origin; type_ } ->
+  | Specification_only_type { at = origin; type_; place } ->
       make Specification_only (Build.at origin)
         (say
-           (Printf.sprintf
-              "`%s` exists only in specifications and has no representation in code that runs, so \
-               it is not the type of a field."
-              (Types.show type_)))
+           (match place with
+           | Field_place ->
+               Printf.sprintf
+                 "`%s` exists only in proofs and has no representation in code that runs, so it is \
+                  not the type of a field."
+                 (Types.show type_)
+           | Signature_place ->
+               Printf.sprintf
+                 "`%s` exists only in proofs and has no representation in code that runs. Declare \
+                  the function as `proof fn` to use it in the signature."
+                 (Types.show type_)
+           | Constant_place ->
+               Printf.sprintf
+                 "`%s` exists only in proofs and has no representation in code that runs, so it is \
+                  not the type of a constant. Use a `proof fn` instead."
+                 (Types.show type_)))
   | Not_granted { at = origin; granted; package; capability } ->
       {
         code = Capabilities Not_granted;

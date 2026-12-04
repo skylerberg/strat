@@ -2155,8 +2155,9 @@ let () =
       expect_one_diagnostic Fixtures.Infer.box_of_an_integer "types.specification_only");
   Harness.test "a variant's field of type Sequence" (fun () ->
       expect_one_diagnostic Fixtures.Infer.variant_holding_a_sequence "types.specification_only");
-  Harness.test "a constant of type Integer is read in specifications" (fun () ->
-      expect_fine Fixtures.Infer.integer_constant_read_in_requires);
+  Harness.test "a constant of type Integer is rejected" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.integer_constant_read_in_requires
+        "types.specification_only");
   Harness.test "a constant of type Integer in a compiled body" (fun () ->
       expect_one_diagnostic Fixtures.Infer.integer_constant_read_in_a_body
         "types.specification_only");
@@ -2177,10 +2178,20 @@ let () =
         ~says:"is a theorem");
   Harness.test "a theorem is called in a theorem and in a proof block" (fun () ->
       expect_fine Fixtures.Infer.theorem_called_by_a_theorem_and_a_proof_block);
-  Harness.test "a call of a function for specifications only in a compiled body is reported once"
-    (fun () ->
+  Harness.test "a call of a proof fn in a compiled body is reported once" (fun () ->
       expect_one_diagnostic Fixtures.Infer.body_calling_a_specification_function
-        "types.specification_only" ~says:"`scaled` mentions `Integer`");
+        "types.specification_only" ~says:"`scaled` is a `proof fn`");
+  Harness.test "a plain fn cannot mention a proof-only type in its signature" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.plain_fn_with_integer_parameter
+        "types.specification_only" ~says:"Declare the function as `proof fn`");
+  Harness.test "a proof fn over runtime types cannot be called in a compiled body" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.proof_fn_over_runtime_types_called_in_body
+        "types.specification_only" ~says:"`is_positive` is a `proof fn`");
+  Harness.test "a proof fn cannot be used as a value in a compiled body" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.proof_fn_as_value_in_body "types.specification_only"
+        ~says:"`is_positive` is a `proof fn`");
+  Harness.test "a proof fn over runtime types works in specifications and has a proof body"
+    (fun () -> expect_fine Fixtures.Infer.proof_fn_over_runtime_types_in_specification);
   Harness.test "a theorem cannot hold a loop" (fun () ->
       expect_one_diagnostic Fixtures.Infer.theorem_with_a_loop "types.not_in_specification");
   Harness.test "a proof block cannot hold a loop" (fun () ->

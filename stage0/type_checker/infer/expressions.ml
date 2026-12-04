@@ -220,9 +220,9 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
 and check_member_value state env (value : Syntax.expression) (base : Syntax.expression)
     (member : Syntax.name) =
   match Instantiation.find_static state base with
-  | Some (Static_type type_) -> Name_lookup.check_static_member state value type_ member
+  | Some (Static_type type_) -> Name_lookup.check_static_member state env value type_ member
   | Some (Static_trait (trait, trait_arguments)) ->
-      Name_lookup.check_trait_value_in_full state value trait ~trait_arguments member
+      Name_lookup.check_trait_value_in_full state env value trait ~trait_arguments member
   | Some (Static_capability _) ->
       State.make_error_type state
         (Static_method_as_value { at = Written value.id; name = member.text })

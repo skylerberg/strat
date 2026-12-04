@@ -1055,7 +1055,7 @@ and normalize_signature_in_impl lookups ~list_bounds (implementation : implement
     uses = normalize_capabilities_in_impl lookups ~list_bounds implementation.impl signature.uses;
     specification_only =
       signature.specification_only
-      || Types.mentions_specification_only_type normalized.parameters normalized.output;
+      || Option.is_some (Types.find_specification_only_type implementation.impl.for_type);
     capture_free_parameters = Types.list_capture_free_parameters normalized.parameters;
   }
 

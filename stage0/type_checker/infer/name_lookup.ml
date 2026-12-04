@@ -48,7 +48,7 @@ let rec check_name (state : State.state) (env : State.env) (value : Syntax.expre
           | Ok () ->
               state.tables.resolutions.(value.id) <-
                 Some (Global { path; instantiation = instance.instantiation });
-              check_function_value state value instance)
+              check_function_value state env value ~callee:path instance)
       | None -> State.raise_bug "`%s` has no signature" (Path.show path))
   | Definition (Constant, path) ->
       state.tables.resolutions.(value.id) <-
@@ -176,12 +176,18 @@ and check_field state (value : Syntax.expression) base_type (member : Syntax.nam
           else report_unknown ())
   | _ -> report_unknown ()
 
-and check_function_value state (value : Syntax.expression) (instance : Instantiation.instance) =
-  match Types.make_function_type instance.signature with
-  | Some function_type -> instance.flatten (Types.Function function_type)
-  | None -> State.make_error_type state (Lending_function_value { at = Written value.id })
+and check_function_value state (env : State.env) (value : Syntax.expression) ~callee
+    (instance : Instantiation.instance) =
+  if instance.signature.specification_only && not env.specification then
+    Types.Error
+      (State.report_specification_only state
+         (Proof_function_as_value { at = Written value.id; callee }))
+  else
+    match Types.make_function_type instance.signature with
+    | Some function_type -> instance.flatten (Types.Function function_type)
+    | None -> State.make_error_type state (Lending_function_value { at = Written value.id })
 
-and check_static_member state (value : Syntax.expression) type_ (member : Syntax.name) =
+and check_static_member state env (value : Syntax.expression) type_ (member : Syntax.name) =
   let report_no_member list =
     State.make_error_type state
       (No_member
@@ -229,10 +235,10 @@ and check_static_member state (value : Syntax.expression) type_ (member : Syntax
               | None -> ());
               state.tables.resolutions.(value.id) <-
                 Some (Global { path = method_path; instantiation = instance.instantiation });
-              check_function_value state value instance
+              check_function_value state env value ~callee:method_path instance
           | None -> State.raise_bug "the method `%s` has no signature" (Path.show method_path))
       | _, Ok (Visible (Trait_method (trait, method_))) ->
-          check_trait_method_value state value ~self_type:type_ trait method_
+          check_trait_method_value state env value ~self_type:type_ trait method_
       | _, Ok (Visible (List_method (Method { owner = Top { name; _ }; _ }))) ->
           report_no_member (Some name)
       | _, Ok (Visible (List_method _)) -> report_no_member None
@@ -242,7 +248,7 @@ and check_static_member state (value : Syntax.expression) type_ (member : Syntax
   | Types.Error _ | Types.Hole -> type_
   | _ -> report_no_member None
 
-and check_trait_value_in_full state (value : Syntax.expression) trait ~trait_arguments
+and check_trait_value_in_full state env (value : Syntax.expression) trait ~trait_arguments
     (member : Syntax.name) =
   let fresh = Instantiation.make_fresh_trait_reference state trait in
   let reference =
@@ -255,17 +261,18 @@ and check_trait_value_in_full state (value : Syntax.expression) trait ~trait_arg
       State.make_error_type state
         (No_method { at = Written member.id; owner = Path_owner trait; name = member.text })
   | Some method_ ->
-      check_trait_method_value state value
+      check_trait_method_value state env value
         ~self_type:(Unify.make_fresh_type state.unifier)
         reference method_
 
-and check_trait_method_value state (value : Syntax.expression) ~self_type trait method_ =
+and check_trait_method_value state env (value : Syntax.expression) ~self_type trait method_ =
   let instance, trait_method =
     instantiate_trait_method state ~written:value.id ~self_type trait method_
   in
   Solver.require state (Method_call (Written value.id)) self_type trait;
   state.tables.resolutions.(value.id) <- Some (Trait_method_value trait_method);
-  check_function_value state value instance
+  let callee = Path.Method { owner = trait.trait; name = method_.method_name } in
+  check_function_value state env value ~callee instance
 
 and check_explicit_type_arguments ?(head = 0) state (value : Syntax.expression) instance items :
     (unit, Types.ty) result =
