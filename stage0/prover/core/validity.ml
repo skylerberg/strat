@@ -356,6 +356,8 @@ let rec make_typed_validity ?(includes_part_predicates = false)
   | Some _, Logic.Apply (Logic.Symbol.Constructor _, _)
     when is_built_in_place ty term && has_predicate symbolic_state ty -> (
       match read_invariants symbolic_state ty term with
+      | invariants when Query.mentions_hidden_field symbolic_state.query invariants ->
+          Logic.Apply (Logic.Symbol.Valid ty, [ term ])
       | invariants ->
           Logic.( &&& ) invariants
             (Logic.conjunction
@@ -396,7 +398,10 @@ and state_predicate (symbolic_state : State.symbolic_state) ty =
   let invariants, facts =
     Facts.run_in_axiom_scope symbolic_state [ symbol ] (fun scope ->
         match read_invariants (State.guard_validating scope ty) ty value with
-        | invariants when not (Query.mentions_fresh_since query mark invariants) -> Some invariants
+        | invariants
+          when (not (Query.mentions_fresh_since query mark invariants))
+               && not (Query.mentions_hidden_field query invariants) ->
+            Some invariants
         | _ -> None
         | exception Facts.Unsupported _ -> None)
   in

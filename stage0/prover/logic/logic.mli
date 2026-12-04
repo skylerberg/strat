@@ -180,9 +180,11 @@ val prune :
 val declare_derived :
   find_signature:(symbol -> (sort list * sort) option) ->
   list_constructors:(Types.ty -> (symbol * (symbol * sort) list) list option) ->
+  is_hidden:(Types.ty -> bool) ->
   query ->
   query
 
+val mentions_hidden_member : is_hidden:(Types.ty -> bool) -> term -> bool
 val list_conjunct_queries : query -> query list
 val show_term : term -> string
 val show_query : query -> string

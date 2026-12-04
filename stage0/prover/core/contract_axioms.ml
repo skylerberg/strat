@@ -41,13 +41,17 @@ let is_typing_fact (symbolic_state : State.symbolic_state) term =
 let assume_typed (symbolic_state : State.symbolic_state) term =
   let guarded = Logic.( ==> ) symbolic_state.condition term in
   match find_innermost_axiom symbolic_state guarded with
-  | Some axiom -> axiom.typing_facts <- guarded :: axiom.typing_facts
+  | Some axiom ->
+      if not (Query.mentions_hidden_field symbolic_state.query guarded) then
+        axiom.typing_facts <- guarded :: axiom.typing_facts
   | None -> Facts.assume symbolic_state term
 
 let assume_can_call_fact (symbolic_state : State.symbolic_state) term =
   let guarded = Logic.( ==> ) symbolic_state.condition term in
   match find_innermost_axiom symbolic_state guarded with
-  | Some axiom -> axiom.can_call_facts <- guarded :: axiom.can_call_facts
+  | Some axiom ->
+      if not (Query.mentions_hidden_field symbolic_state.query guarded) then
+        axiom.can_call_facts <- guarded :: axiom.can_call_facts
   | None -> Facts.assume symbolic_state term
 
 let assume_ground_facts (symbolic_state : State.symbolic_state) value list_facts =
@@ -190,7 +194,10 @@ let make_fresh_parameters (query : Query.t) label sorts =
 
 let find_readable_clause (query : Query.t) mark clause inside =
   match snd (Validity.read_specification inside clause) with
-  | term when not (Query.mentions_fresh_since query mark term) -> Some term
+  | term
+    when (not (Query.mentions_fresh_since query mark term))
+         && not (Query.mentions_hidden_field query term) ->
+      Some term
   | _ -> None
   | exception Facts.Unsupported _ -> None
 
