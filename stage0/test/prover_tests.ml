@@ -5558,3 +5558,42 @@ let () =
   Harness.test "a type invariant checks preconditions of calls inside it" (fun () ->
       expect_codes Fixtures.Prover.type_invariant_checks_call_preconditions
         [ "prover.ensures"; "prover.invariant" ])
+
+let sink = Fixtures.Prover.sink_capability
+
+let () =
+  Harness.test
+    "a call in a while condition is charged to the enclosing bound when the condition fails"
+    (fun () -> expect_proven Fixtures.Prover.while_condition_call_under_an_exact_bound);
+  Harness.test "a call in the recursion cycle is charged its callee's exact limit" (fun () ->
+      expect_proven Fixtures.Prover.recursion_under_an_exact_bound);
+  Harness.test "a call of a type parameter's method is charged its trait's stated limit" (fun () ->
+      expect_proven Fixtures.Prover.type_parameter_method_under_its_trait_limit);
+  Harness.test "a copy of a String or a List outside the standard library is charged by its length"
+    (fun () ->
+      expect_proven Fixtures.Prover.copies_of_a_string_and_a_list_outside_the_standard_library);
+  Harness.test "a copy of a view copies no value" (fun () ->
+      expect_proven Fixtures.Prover.copy_of_a_view_under_an_exact_bound);
+  Harness.test "a loop's cost clause bounds the calls in the loop" (fun () ->
+      expect_a_message_saying ~says:"The loop's `cost time O(count - index)`"
+        (list_diagnostics Fixtures.Prover.loop_clause_below_its_calls));
+  Harness.test
+    "a loop's cost clause that fails at its head and at a return inside it is reported once"
+    (fun () ->
+      expect_not_proven Fixtures.Prover.loop_clause_failing_at_its_head_and_at_a_return
+        "prover.cost");
+  Harness.test "a plain bound linear in a list parameter's length counts a push onto it" (fun () ->
+      expect_proven Fixtures.Prover.plain_push_onto_a_list_of_integers_within_its_length);
+  Harness.test "a return from inside a loop counts the calls of the iterations before it" (fun () ->
+      expect_not_proven Fixtures.Prover.return_from_a_loop_after_iterations_of_linear_calls
+        "prover.cost");
+  Harness.test "a type's potential reads its fields within their types' ranges" (fun () ->
+      expect_proven Fixtures.Prover.potential_of_an_unsigned_field);
+  Harness.test
+    "a while loop with no clause that allocates nothing meets an allocation bound of zero"
+    (fun () -> expect_proven Fixtures.Prover.while_loop_without_a_clause_under_an_exact_bound);
+  Harness.test "an amortized bound counts an amortized capability method at its bound" (fun () ->
+      expect_proven (sink ^ Fixtures.Prover.amortized_caller_of_an_amortized_capability_method));
+  Harness.test
+    "an amortized reserve pays for the copy with the slack that setting the capacity spends"
+    (fun () -> expect_proven_in_standard Fixtures.Prover.reserve_paid_by_the_slack_it_spends)
