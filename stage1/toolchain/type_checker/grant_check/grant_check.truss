@@ -1,0 +1,440 @@
+use standard_library.well_known
+use support.language
+use support.path
+use support.source
+use type_checker.catalog_interface
+use type_checker.core
+use type_checker.core_walk
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type CalleeSite(origin: source.NodeId, target: core.Target[core.Operand])
+
+type ProvideSite(origin: source.NodeId, provided: core.Provided)
+
+type CalleeCollector(callees: List[CalleeSite], provides: List[ProvideSite])
+
+impl core_walk.Visitor for CalleeCollector {
+  fn visit_expression(mut self, expression: core.Expression) {
+    match expression.kind {
+      Call(call) => mut self.callees.push(CalleeSite(origin: expression.origin.node(), target: call.callee.target.copy()))
+      FunctionValue(function, ..) =>
+        mut self.callees.push(
+          CalleeSite(
+            origin: expression.origin.node(),
+            target: core.Target.Function(callee: function, instantiation: types.Instantiation.default()),
+          ),
+        )
+      Provide(implementations, ..) =>
+        for implementation in implementations {
+          for provided in implementation.provides {
+            mut self.provides.push(ProvideSite(origin: implementation.origin.node(), provided: provided.copy()))
+          }
+        }
+      _ => {}
+    }
+  }
+
+  fn visit_pattern(mut self, pattern: core.Pattern) {
+    if pattern.kind is EqualTo(equal, ..) {
+      mut self.callees.push(CalleeSite(origin: pattern.origin.node(), target: equal.target.copy()))
+    }
+  }
+
+  fn visit_statement(mut self, statement: core.Statement) {
+    if statement.kind is For(iteration: Cursor(next, next_origin, ..), ..) {
+      mut self.callees.push(CalleeSite(origin: next_origin.node(), target: next.target.copy()))
+    }
+  }
+}
+
+type InstantiationSite =
+  | TargetInstantiation(origin: source.NodeId, target: core.Target[core.Operand])
+  | TypeInstantiation(origin: source.NodeId, type_value: types.Type)
+
+type InstantiationCollector(sites: List[InstantiationSite])
+
+fn is_from_template_call(target: core.Target[core.Operand]) -> Bool {
+  target is TraitMethod(trait_reference, ..) && names.is_well_known(well_known.Item.FromTemplate, trait_reference.trait_definition)
+}
+
+impl core_walk.Visitor for InstantiationCollector {
+  fn visit_expression(mut self, expression: core.Expression) {
+    let origin = expression.origin.node()
+    match expression.kind {
+      Call(call) => {
+        mut self.sites.push(InstantiationSite.TargetInstantiation(origin, target: call.callee.target.copy()))
+        if is_from_template_call(call.callee.target) {
+          mut self.sites.push(InstantiationSite.TypeInstantiation(origin, type_value: expression.expression_type.copy()))
+        }
+      }
+      FunctionValue(function, instantiation) =>
+        mut self.sites.push(
+          InstantiationSite.TargetInstantiation(
+            origin,
+            target: core.Target.Function(callee: function, instantiation: instantiation.copy()),
+          ),
+        )
+      Construct(..) => mut self.sites.push(InstantiationSite.TypeInstantiation(origin, type_value: expression.expression_type.copy()))
+      _ => {}
+    }
+  }
+}
+
+fn walk_capability_checked_parts(
+  collector: mut CalleeCollector,
+  definition_kind: language.DefinitionKind,
+  elaborated: interface.ElaboratedDefinition,
+  form: core.Definition,
+) {
+  match form.kind {
+    Function(parameters, contract, body) => {
+      for parameter in parameters {
+        if parameter.default_value is Some(default_value) {
+          core_walk.walk_expression(mut collector, default_value)
+        }
+        if parameter.callback_contract is Some(callback_contract) {
+          for precondition in callback_contract.preconditions {
+            core_walk.walk_expression(mut collector, precondition)
+          }
+        }
+      }
+      for conditional_use in contract.conditional_uses {
+        for unless_condition in conditional_use.unless_conditions {
+          core_walk.walk_expression(mut collector, unless_condition)
+        }
+      }
+      for precondition in contract.preconditions {
+        core_walk.walk_expression(mut collector, precondition.clause.value)
+      }
+      for postcondition in contract.postconditions {
+        core_walk.walk_expression(mut collector, postcondition.clause)
+      }
+      for decreases_clause in contract.decreases_clauses {
+        core_walk.walk_expression(mut collector, decreases_clause.clause)
+      }
+      for cost_clause in contract.costs {
+        match cost_clause.clause.bound {
+          OrderOf(bound) | AtMost(bound) | Exactly(bound) => core_walk.walk_expression(mut collector, bound)
+        }
+      }
+      if body is Some(function_body) {
+        if definition_kind == language.DefinitionKind.Theorem || elaborated.interface is FunctionInterface(_) {
+          core_walk.walk_block(mut collector, function_body)
+        }
+      }
+    }
+    Type(defaults, invariants, potential) => {
+      for field_default in defaults {
+        core_walk.walk_expression(mut collector, field_default.value)
+      }
+      for type_invariant in invariants {
+        core_walk.walk_expression(mut collector, type_invariant.value)
+      }
+      if potential is Some(potential_expression) {
+        core_walk.walk_expression(mut collector, potential_expression)
+      }
+    }
+    Trait(laws) =>
+      for trait_law in laws {
+        for precondition in trait_law.preconditions {
+          core_walk.walk_expression(mut collector, precondition)
+        }
+        core_walk.walk_block(mut collector, trait_law.body)
+      }
+    Test(body: Some(body)) =>
+      if elaborated.interface is TestInterface(_) {
+        core_walk.walk_block(mut collector, body)
+      }
+    LawProof(body: Some(body), ..) => core_walk.walk_block(mut collector, body)
+    Constant(value: Some(value)) => core_walk.walk_expression(mut collector, value)
+    _ => {}
+  }
+}
+
+fn read_method_signature(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
+  intrinsic_table: names.IntrinsicTable,
+  owner: names.DefinitionId,
+  name: String,
+) -> Result[Option[types.Signature], catalog_interface.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  match member_table.find_method(owner, name) {
+    Some(method) => interface.read_signature(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, method)
+    None => Ok(None)
+  }
+}
+
+fn list_callee_requirements(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
+  intrinsic_table: names.IntrinsicTable,
+  package: path.Package,
+  site: CalleeSite,
+) -> Result[List[interface.GrantRequirement], catalog_interface.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  var requirements: List[interface.GrantRequirement] = []
+  match site.target {
+    Function(callee, ..) => {
+      let dependency = declaration_table.locate_package(member_table, default_table, callee)
+      if interface.needs_grant(package, dependency)
+        && interface.read_signature(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, callee)? is Some(signature)
+      {
+        mut requirements.push(
+          interface.GrantRequirement(
+            origin: site.origin,
+            granted: catalog_interface.Granted.Function(function: callee),
+            dependency: own dependency,
+            used_capabilities: signature.used_capabilities.copy(),
+          ),
+        )
+      }
+    }
+    TraitMethod(trait_reference, name, evidence, ..) => {
+      let trait_definition = trait_reference.trait_definition
+      let trait_package = declaration_table.locate_package(member_table, default_table, trait_definition)
+      if interface.needs_grant(package, trait_package)
+        && read_method_signature(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, owner: trait_definition, name: name)? is Some(signature)
+      {
+        mut requirements.push(
+          interface.GrantRequirement(
+            origin: site.origin,
+            granted: catalog_interface.Granted.TraitMethod(trait_definition: trait_definition, name: name.copy()),
+            dependency: own trait_package,
+            used_capabilities: signature.used_capabilities.copy(),
+          ),
+        )
+      }
+      let used_impl = match evidence {
+        Impl(impl_definition, ..) | DerivedForView(viewed_impl: impl_definition, ..) => Some(impl_definition)
+        Bound => None
+      }
+      if used_impl is Some(impl_definition) && interface.find_impl_interface(interface_table, impl_definition) is Some(impl_interface) {
+        let impl_package = declaration_table.locate_package(member_table, default_table, impl_definition)
+        if interface.needs_grant(package, impl_package) && impl_interface.impl_methods.contains(name) {
+          if read_method_signature(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, owner: impl_definition, name: name)? is Some(signature) {
+            mut requirements.push(
+              interface.GrantRequirement(
+                origin: site.origin,
+                granted: catalog_interface.Granted.ImplementedMethod(
+                  implements: impl_interface.implements.copy(),
+                  for_type: impl_interface.for_type.copy(),
+                ),
+                dependency: impl_package.copy(),
+                used_capabilities: signature.used_capabilities.copy(),
+              ),
+            )
+          }
+        }
+      }
+    }
+    CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => {}
+  }
+  Ok(own requirements)
+}
+
+fn list_provide_requirements(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  site: ProvideSite,
+) -> List[interface.GrantRequirement] {
+  match interface.find_impl_interface(interface_table, site.provided.impl_definition) {
+    Some(impl_interface) => [
+      interface.GrantRequirement(
+        origin: site.origin,
+        granted: catalog_interface.Granted.ProvidedImplementation(
+          capability_definition: site.provided.capability_definition,
+          for_type: impl_interface.for_type.copy(),
+        ),
+        dependency: declaration_table.locate_package(member_table, default_table, site.provided.impl_definition),
+        used_capabilities: impl_interface.impl_uses.copy(),
+      ),
+    ]
+    None => []
+  }
+}
+
+fn list_required_bounds(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
+  intrinsic_table: names.IntrinsicTable,
+  site: InstantiationSite,
+) -> Result[List[interface.RequiredBound], catalog_interface.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  match site {
+    TargetInstantiation(target, ..) => match target {
+      Function(callee, instantiation) =>
+        match interface.read_signature(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, callee)? {
+          Some(signature) => Ok(interface.list_required_bounds_of_parameters(signature.generics, types.make_signature_substitution(signature, instantiation)))
+          None => Ok([])
+        }
+      TraitMethod(trait_reference, name, self_type, instantiation, ..) =>
+        match read_method_signature(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, owner: trait_reference.trait_definition, name: name)? {
+          Some(signature) => {
+            let trait_generics = match interface.find_trait_interface(interface_table, trait_reference.trait_definition) {
+              Some(trait_interface) => trait_interface.trait_generics.copy()
+              None => []
+            }
+            let substitution = types.combine_substitutions(
+              types.make_signature_substitution(signature, instantiation),
+              right: types.make_trait_substitution(trait_generics, self_type, trait_reference),
+            )
+            Ok(interface.list_required_bounds_of_parameters(signature.generics, substitution))
+          }
+          None => Ok([])
+        }
+      CapabilityMethod(capability_definition, name, instantiation) =>
+        match read_method_signature(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, owner: capability_definition, name: name)? {
+          Some(signature) => Ok(interface.list_required_bounds_of_parameters(signature.generics, types.make_signature_substitution(signature, instantiation)))
+          None => Ok([])
+        }
+      Intrinsic(..) | Indirect(_) => Ok([])
+    }
+    TypeInstantiation(type_value, ..) => match type_value {
+      Named(definition, arguments) => match interface.find_type_interface(interface_table, definition) {
+        Some(type_interface) =>
+          Ok(interface.list_required_bounds_of_parameters(type_interface.type_generics, types.make_substitution(type_interface.type_generics, arguments)))
+        None => Ok([])
+      }
+      _ => Ok([])
+    }
+  }
+}
+
+fn normalize_trait_arguments(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
+  intrinsic_table: names.IntrinsicTable,
+  bounds: interface.Bounds,
+  trait_reference: types.TraitReference,
+) -> Result[types.TraitReference, catalog_interface.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  var arguments: List[types.Argument] = []
+  for argument in trait_reference.trait_arguments {
+    match argument {
+      Type(value_type) =>
+        mut arguments.push(
+          types.Argument.Type(
+            value: interface.normalize(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, bounds, value_type)?,
+          ),
+        )
+      Value(_) => mut arguments.push(argument.copy())
+    }
+  }
+  Ok(types.TraitReference(trait_definition: trait_reference.trait_definition, trait_arguments: own arguments, associated: []))
+}
+
+fn list_instantiation_requirements(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
+  intrinsic_table: names.IntrinsicTable,
+  bounds: interface.Bounds,
+  site: InstantiationSite,
+) -> Result[List[interface.GrantRequirement], catalog_interface.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  let origin = match site {
+    TargetInstantiation(origin, ..) | TypeInstantiation(origin, ..) => origin
+  }
+  var requirements: List[interface.GrantRequirement] = []
+  for required in list_required_bounds(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, site)? {
+    let subject = interface.normalize(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, bounds, required.argument)?
+    if types.contains_unsolved(subject) {
+      continue
+    }
+    let wanted = normalize_trait_arguments(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, bounds, required.bound)?
+    let found = interface.find_evidence(
+      interface_table,
+      declaration_table,
+      member_table,
+      default_table,
+      impl_table,
+      intrinsic_table,
+      bounds,
+      type_value: subject,
+      wanted: wanted,
+    )?
+    if found is Some(evidence) {
+      let evidence_uses = interface.list_evidence_uses(
+        interface_table,
+        declaration_table,
+        member_table,
+        default_table,
+        impl_table,
+        intrinsic_table,
+        bounds,
+        evidence,
+      )?
+      mut requirements.append(interface.list_evidence_grant_requirements(declaration_table, member_table, default_table, origin, evidence_uses))
+    }
+  }
+  Ok(own requirements)
+}
+
+public fn list_body_grant_requirements(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
+  intrinsic_table: names.IntrinsicTable,
+  definition_id: names.DefinitionId,
+  form: core.Definition,
+) -> Result[List[interface.GrantRequirement], catalog_interface.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  let elaborated = interface_table.read_elaborated(definition_id)
+  let bounds = interface.Bounds.of_known(elaborated.scope.bounds)
+  let declaration = declaration_table.read_declaration(definition_id)
+  var callee_collector = CalleeCollector(callees: [], provides: [])
+  walk_capability_checked_parts(mut callee_collector, definition_kind: declaration.kind, elaborated: elaborated, form: form)
+  var requirements: List[interface.GrantRequirement] = []
+  for callee_site in callee_collector.callees {
+    mut requirements.append(
+      list_callee_requirements(
+        interface_table,
+        declaration_table,
+        member_table,
+        default_table,
+        impl_table,
+        intrinsic_table,
+        package: declaration.module_path.package,
+        site: callee_site,
+      )?,
+    )
+  }
+  for provide_site in callee_collector.provides {
+    mut requirements.append(list_provide_requirements(interface_table, declaration_table, member_table, default_table, provide_site))
+  }
+  var instantiation_collector = InstantiationCollector(sites: [])
+  core_walk.walk_definition(mut instantiation_collector, form)
+  for instantiation_site in instantiation_collector.sites {
+    mut requirements.append(
+      list_instantiation_requirements(interface_table, declaration_table, member_table, default_table, impl_table, intrinsic_table, bounds, instantiation_site)?,
+    )
+  }
+  Ok(own requirements)
+}
