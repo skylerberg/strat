@@ -49,6 +49,16 @@ module In_order = struct
   let pure value =
     { slots = 0; origin = None; evaluate = (fun ~count:_ ~index:_ ~loans:_ -> Some value) }
 
+  let is_direct_mut_place (place : Mir.place) =
+    match place.root with
+    | Local _ ->
+        List.for_all
+          (function
+            | Mir.Field _ | Mir.Tuple_element _ -> true
+            | Mir.Variant_field _ | Mir.Element _ | Mir.Range _ -> false)
+          place.projections
+    | Constant _ | Literal _ -> false
+
   let evaluate_operand_with builder evaluate type_ origin =
     {
       slots = 1;
@@ -60,6 +70,7 @@ module In_order = struct
             let value = Emitter.hold_operand builder value type_ origin in
             (match value with
             | Immediate _ | Take _ -> ()
+            | Borrow { mode = Mut; place; _ } when is_direct_mut_place place -> ()
             | _ ->
                 if index < count - 1 then
                   loans := Emitter.start_loan builder value Read Operand_evaluation origin :: !loans);
