@@ -366,7 +366,7 @@ let find_method_contract (environment : State.environment) (trait : Types.trait_
       match Lazy.force (find_callee environment path).known_clauses with
       | Some (Written _, _) -> find_function_contract environment path
       | Some (Inherited _, _) | None -> find_declared_contract path)
-  | Bound -> find_declared_contract declaration
+  | Derived_for_tuple _ | Bound -> find_declared_contract declaration
 
 let find_integer_literal (formula : Mir.formula) =
   match formula.value with

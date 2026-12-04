@@ -121,7 +121,7 @@ let rec resolve_target (symbolic_state : State.symbolic_state) (written : _ Mir.
             ( path,
               Contracts.bind_generics symbolic_state.environment path instantiation
                 ~fixed:substitution )
-        | Bound -> (declaration, declaration_substitution)
+        | Derived_for_tuple _ | Bound -> (declaration, declaration_substitution)
       in
       Definition
         {

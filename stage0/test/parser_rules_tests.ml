@@ -460,11 +460,15 @@ let () =
       let _, diagnostics = Parse_support.parse_body "let different = a != (b)" in
       if Support.list_codes diagnostics <> [] then
         Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)));
-  Harness.test "a tuple" (fun () ->
-      Parse_support.expect_body_error "let pair = (1, 2)" ~code:Tuple ~at:"(" ~occurrence:2;
-      Parse_support.expect_body_error "let first = pair.0" ~code:Tuple ~at:"0";
-      Parse_support.expect_body_error "let pair: (Int64, String) = make()" ~code:Tuple ~at:"("
-        ~occurrence:2);
+  Harness.test "a tuple field access" (fun () ->
+      Parse_support.expect_body_error "let first = pair.0" ~code:Tuple ~at:"0");
+  Harness.test "anonymous tuple expression and type" (fun () ->
+      let _, expr_diagnostics = Parse_support.parse_body "let pair = (1, 2)" in
+      if Support.list_codes expr_diagnostics <> [] then
+        Harness.fail "got [%s]" (String.concat "; " (Support.list_codes expr_diagnostics));
+      let _, type_diagnostics = Parse_support.parse_body "let pair: (Int64, String) = make()" in
+      if Support.list_codes type_diagnostics <> [] then
+        Harness.fail "got [%s]" (String.concat "; " (Support.list_codes type_diagnostics)));
   Harness.test "a ** b" (fun () ->
       Parse_support.expect_body_error "let square = x ** 2" ~code:Power_operator ~at:"**";
       Parse_support.expect_recovered_statements "let y = a + x ** 2" [ "(let y (+ a error))" ]);

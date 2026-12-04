@@ -62,6 +62,7 @@ let rec show_type_expression (type_ : Syntax.type_expression) =
   | Self_type (Some name) -> "Self." ^ name.text
   | Associated (parameter, name) -> parameter.text ^ "." ^ name.text
   | Function_type function_type_ -> show_function_type function_type_
+  | Tuple_type elements -> "(" ^ String.concat ", " (list show_type_expression elements) ^ ")"
   | View_type viewed -> "view " ^ show_type_expression viewed
   | Type_error -> "error"
 
@@ -229,6 +230,7 @@ and show_expression (value : Syntax.expression) =
   | Echo inner -> make_form "echo" [ show_expression inner ]
   | Return inner -> make_form "return" [ show_optional show_expression inner ]
   | Parenthesized inner -> make_form "paren" [ show_expression inner ]
+  | Tuple_expression items -> make_form "tuple" (list show_expression items)
   | List items -> make_form "list" (list show_expression items)
   | Map entries ->
       make_form "map"

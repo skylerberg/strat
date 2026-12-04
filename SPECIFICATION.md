@@ -437,13 +437,39 @@ fn length(span: Span) -> UInt64
 }
 ```
 
-- A tuple type is a record whose fields are in the order they are declared,
+- A named tuple type is a record whose fields are in the order they are declared,
   and a tuple pattern matches them by position (see [Patterns](#patterns)).
-- A tuple type has two or more fields. It is constructed as a function is
+- A named tuple type has two or more fields. It is constructed as a function is
   called ([Calls and arguments](#calls-and-arguments)): positional arguments
   in field order, then labeled ones in any order. A positional argument that
   is a variable named like another field is an error. It is read, updated
   with `with`, and matched in parentheses by name like any record.
+
+#### Anonymous tuples
+
+```truss
+fn sum_and_difference(left: Int64, right: Int64) -> (Int64, Int64)
+  requires left >= -1000 && left <= 1000
+  requires right >= -1000 && right <= 1000
+{
+  (left + right, left - right)
+}
+```
+
+- An anonymous tuple type `(T1, T2, ...)` has two or more element types and
+  may appear anywhere a type is written.
+- An anonymous tuple expression `(e1, e2, ...)` constructs a value of the
+  corresponding tuple type, passing each element as an owned value (or as a
+  view when the expected element type is a view).
+- An anonymous tuple has no field names and no indexed field access (`value.0`
+  is an error). Its elements are accessed only by destructuring with a
+  parenthesized pattern `(p1, p2, ...)` in any pattern position, or with a
+  bare tuple pattern `p1, p2, ...` in `let`, `var`, or `for`.
+- `view (T1, T2, ...)` normalizes to `(view T1, view T2, ...)`.
+- An anonymous tuple implements `Plain`, `Copyable`, `Storable`, `Equal`,
+  `Ordered`, `Encode`, and `Hash` whenever all of its element types do.
+  `Ordered` and `Hash.tiebreak` compare elements lexicographically, and
+  `Hash.hash` hashes each element in order.
 
 ### Recursive types
 
@@ -473,7 +499,8 @@ type           = path_type
                | "Self" [ "." UPPER_NAME ]
                | UPPER_NAME "." UPPER_NAME
                | function_type
-               | "(" function_type { function_type_clause } ")" ;
+               | "(" function_type { function_type_clause } ")"
+               | "(" type "," type { "," type } [ "," ] ")" ;
 
 path_type      = [ module_path "." ] UPPER_NAME [ type_arguments ] ;
 type_arguments = "[" type_argument { "," type_argument } [ "," ] "]" ;
@@ -2012,9 +2039,11 @@ match status_code {
   structural equality ([Equality](#equality)). For `match` exhaustiveness,
   only constants without function calls expose their concrete value.
 - Range patterns match integers and characters.
-- A tuple pattern matches a tuple type, one pattern per field in declaration
-  order, without parentheses, and only as the entire pattern of `let`,
-  `var`, or `for`.
+- A tuple pattern matches a named tuple type or an anonymous tuple, one
+  pattern per field or element in order, without parentheses, and only as the
+  entire pattern of `let`, `var`, or `for`. A parenthesized pattern
+  `(p1, p2, ...)` also matches an anonymous tuple by position anywhere a
+  pattern is written, with no field labels and no `..`.
 - In a tuple pattern, a bare name matching a different field of the type is
   an error.
 - Every alternative of an or-pattern binds the same names, with the same
@@ -2471,6 +2500,7 @@ primary    = INTEGER | FLOAT | STRING | TAGGED_STRING
            | LOWER_NAME
            | UPPER_NAME
            | "(" expression ")"
+           | "(" expression "," expression { "," expression } [ "," ] ")"
            | "[" list(expression) "]"
            | "[" ":" "]"
            | "[" map_entry { "," map_entry } [ "," ] "]"

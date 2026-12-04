@@ -104,6 +104,9 @@ let rec project_static_value (value : Lowered.static_value) (projections : Mir.p
   | Field name :: rest, Static_record fields ->
       let* field = List.assoc_opt name fields in
       project_static_value field rest
+  | Tuple_element index :: rest, Static_record fields ->
+      let* field = List.assoc_opt (string_of_int index) fields in
+      project_static_value field rest
   | Variant_field { variant; field } :: rest, Static_variant (built, fields) when built = variant ->
       let* field = List.assoc_opt field fields in
       project_static_value field rest
@@ -217,6 +220,11 @@ and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
         match variant with
         | Some variant -> Some (Lowered.Static_variant (variant, fields))
         | None -> Some (Static_record fields))
+    | Tuple elements ->
+        let* values = collect_all (List.map fold_operand elements) in
+        Some
+          (Lowered.Static_record
+             (List.mapi (fun index value -> (string_of_int index, value)) values))
     | Array elements ->
         let* elements = collect_all (List.map fold_operand elements) in
         Some (Lowered.Static_array elements)

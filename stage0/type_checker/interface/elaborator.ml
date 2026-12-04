@@ -286,6 +286,7 @@ let rec elaborate_type context (written : Syntax.type_expression) : Types.ty =
       match elaborate_function_type context function_type with
       | Ok elaborated -> Types.Function elaborated
       | Error report -> Types.Error report)
+  | Tuple_type elements -> Types.Tuple (List.map (elaborate_type context) elements)
   | View_type viewed -> (
       match elaborate_type context viewed with
       | (Types.Error _ | Types.Hole) as unknown -> unknown

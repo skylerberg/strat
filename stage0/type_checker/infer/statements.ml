@@ -209,7 +209,8 @@ and assigns_through_index state env (written : Syntax.statement) (target : Synta
         ( State.find_evidence state base_type trait,
           Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name )
       with
-      | Some (Interface.Impls.Evidence (Impl _ | Derived_for_view _ | Bound)), Some _ ->
+      | ( Some (Interface.Impls.Evidence (Impl _ | Derived_for_view _ | Derived_for_tuple _ | Bound)),
+          Some _ ) ->
           let index = make_trait Index in
           let make_parameter parameter_name type_ : Types.parameter_info =
             { name = parameter_name; mode = Own; type_; has_default = false }

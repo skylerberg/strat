@@ -363,6 +363,11 @@ let inherits_method (impl : Types.impl_interface) (declared : Types.trait_method
 type method_code =
   | Method_of_impl of { impl : Path.t; substitution : Types.substitution }
   | Declaration_for_view
+  | Synthesized_for_tuple of {
+      trait : Path.t;
+      elements : Types.ty list;
+      element_evidences : Types.evidence list;
+    }
 
 let locate_method lookups (evidence : Types.evidence) ~name =
   match evidence with
@@ -375,6 +380,12 @@ let locate_method lookups (evidence : Types.evidence) ~name =
       | Some _ -> Some (Method_of_impl { impl = viewed; substitution })
       | None ->
           raise_bug "`%s` declares no method `%s`" (Path.show viewed_impl.implements.trait) name)
+  | Derived_for_tuple { trait = trait_path; elements; element_evidences } -> (
+      let trait = Definition.read_trait_interface lookups trait_path in
+      match Definition.find_method_of_trait trait ~name with
+      | Some declared when declared.provided -> Some Declaration_for_view
+      | Some _ -> Some (Synthesized_for_tuple { trait = trait_path; elements; element_evidences })
+      | None -> raise_bug "`%s` declares no method `%s`" (Path.show trait_path) name)
   | Bound -> None
 
 type obligation =
@@ -398,6 +409,7 @@ let holds_array lookups type_ =
               (Types.list_instance_field_types interface arguments)
         | None -> false)
     | Parameter _ | Projection _ -> true
+    | Tuple elements -> List.exists (visit ~enclosing) elements
     | Function _ | Never | Integer | Variable _ | Hole | Error _ -> false
   in
   visit ~enclosing:[] type_
@@ -441,6 +453,41 @@ let rec find_evidence lookups ~(list_bounds : bounds) ?(depth = 0) ?(checks_cond
         match type_ with
         | Types.Error _ | Types.Hole | Types.Variable _ -> Some (Accepted type_)
         | Types.Never | Types.Integer | Types.Function _ -> None
+        | Types.Tuple elements ->
+            if
+              wanted.trait_arguments = []
+              && (Well_known.is Equal wanted.trait
+                 || Well_known.is Ordered wanted.trait
+                 || Well_known.is Hash wanted.trait || Well_known.is Encode wanted.trait)
+            then
+              let rec collect evidences accepted = function
+                | [] -> (
+                    match accepted with
+                    | Some error_type -> Some (Accepted error_type)
+                    | None ->
+                        Some
+                          (Evidence
+                             (Derived_for_tuple
+                                {
+                                  trait = wanted.trait;
+                                  elements;
+                                  element_evidences = List.rev evidences;
+                                })))
+                | element :: rest -> (
+                    match
+                      find_evidence lookups ~list_bounds ~depth:(depth + 1) ~checks_conditions
+                        element wanted
+                    with
+                    | Some (Evidence evidence) -> collect (evidence :: evidences) accepted rest
+                    | Some (Accepted error_type) ->
+                        let accepted =
+                          match accepted with Some _ -> accepted | None -> Some error_type
+                        in
+                        collect evidences accepted rest
+                    | Some Built_in | None -> None)
+              in
+              collect [] None elements
+            else None
         | Types.Parameter _ | Types.Projection _ ->
             if list_matching_bounds lookups ~list_bounds type_ wanted <> [] then
               Some (Evidence Bound)
@@ -639,7 +686,7 @@ and decide_property_trait lookups ~list_bounds trait type_ =
           then Properties.Holds
           else Properties.Depends_on open_type
       | Types.Error _ | Types.Hole | Types.Variable _ -> Properties.Depends_on type_
-      | Types.Function _ | Types.Never | Types.Integer -> Properties.Fails)
+      | Types.Tuple _ | Types.Function _ | Types.Never | Types.Integer -> Properties.Fails)
   else None
 
 and list_matching_bounds lookups ~list_bounds (type_ : Types.ty) (wanted : Types.trait_reference) =
@@ -724,7 +771,7 @@ and project_declared_type lookups ~list_bounds ?defining type_ (trait : Types.tr
           with
           | Some fixed -> Some fixed
           | None -> Some (Types.Projection { base = type_; trait; name }))
-      | Some Built_in -> None
+      | Some (Built_in | Evidence (Derived_for_tuple _)) -> None
       | Some (Accepted unknown) -> Some unknown
       | None -> None)
 
@@ -755,7 +802,7 @@ and project_capability_set lookups ~list_bounds ?(depth = 0) type_ (trait : Type
                     (List.assoc_opt name interface.capability_sets)))
         | None -> Types.no_capabilities)
     | Some (Evidence Bound) | Some (Accepted (Types.Variable _)) | None -> projection
-    | Some (Built_in | Accepted _) -> Types.no_capabilities
+    | Some (Built_in | Evidence (Derived_for_tuple _) | Accepted _) -> Types.no_capabilities
 
 and normalize_capabilities lookups ~list_bounds ?depth (capabilities : Types.capability_set) =
   let reads_an_impl : Types.capability -> bool = function
@@ -845,6 +892,18 @@ and decide_bound_condition lookups ~list_bounds ~depth (bound : Types.bound_cond
                      (list_required_bounds interface.impl_generics substitution))
             | None -> None)
         | _ -> None)
+  | Types.Tuple elements ->
+      if holds () then Some []
+      else if
+        bound.bound.trait_arguments = []
+        && (Well_known.is Equal bound.bound.trait
+           || Well_known.is Ordered bound.bound.trait
+           || Well_known.is Hash bound.bound.trait
+           || Well_known.is Encode bound.bound.trait)
+      then
+        decide_condition lookups ~list_bounds ~depth:(depth + 1)
+          (List.map (fun element -> { Types.subject = element; bound = bound.bound }) elements)
+      else None
   | Types.Function _ | Types.Never | Types.Integer -> if holds () then Some [] else None
 
 and normalize lookups ~list_bounds ?defining (type_ : Types.ty) : Types.ty =
@@ -882,6 +941,8 @@ and normalize_view lookups ~list_bounds ?defining (viewed : Types.ty) : Types.ty
   | Types.Parameter _ | Types.Projection _ ->
       if Properties.decide_property lookups ~list_bounds ~normalize Plain viewed = Holds then viewed
       else Types.make_view viewed
+  | Types.Tuple elements ->
+      Types.Tuple (List.map (normalize_view lookups ~list_bounds ?defining) elements)
   | Types.Named { path; arguments } -> (
       if
         Properties.decide_property lookups ~list_bounds ~normalize Plain viewed = Holds
@@ -1035,7 +1096,7 @@ module Conformance = struct
   let make_expected_signature = make_expected_signature
 end
 
-let resolve_evidence lookups substitution ~self_type ~trait (evidence : Types.evidence) :
+let rec resolve_evidence lookups substitution ~self_type ~trait (evidence : Types.evidence) :
     Types.evidence =
   match Types.substitute_evidence substitution evidence with
   | Bound -> (
@@ -1047,6 +1108,18 @@ let resolve_evidence lookups substitution ~self_type ~trait (evidence : Types.ev
       with
       | Some (Evidence evidence) -> evidence
       | Some (Built_in | Accepted _) | None -> Bound)
+  | Derived_for_tuple { trait = tuple_trait; elements; element_evidences } ->
+      let normalize type_ = normalize lookups ~list_bounds:list_no_bounds type_ in
+      let elements = List.map normalize elements in
+      let tuple_trait_reference = Types.make_trait_reference ~arguments:[] tuple_trait in
+      let element_evidences =
+        List.map2
+          (fun element_type element_evidence ->
+            resolve_evidence lookups Types.no_substitution ~self_type:element_type
+              ~trait:tuple_trait_reference element_evidence)
+          elements element_evidences
+      in
+      Derived_for_tuple { trait = tuple_trait; elements; element_evidences }
   | (Impl _ | Derived_for_view _) as evidence -> evidence
 
 let read_scope (lookups : Lookups.t) (key : Names.key) : Environment.known_bounds Environment.scope
@@ -1184,6 +1257,7 @@ let rec holds_function_accepting ?(enclosing = []) lookups (stored : Types.funct
       | Some { shape = Todo_type; _ } -> true
       | None -> false)
   | Parameter _ | Projection _ -> true
+  | Tuple elements -> List.exists (holds_function_accepting ~enclosing lookups stored) elements
   | Never | Integer | Variable _ | Hole | Error _ -> false
 
 let holds_function_accepting lookups stored type_ = holds_function_accepting lookups stored type_

@@ -95,7 +95,7 @@ let check_callee_grants checking (origin : Core.origin) (callee : Core.operand C
                 (Signatures.read state.signatures state.lookups.interface
                    (Method { owner = impl; name }))
           | Some _ | None -> ())
-      | Impl _ | Derived_for_view _ | Bound -> ())
+      | Impl _ | Derived_for_view _ | Derived_for_tuple _ | Bound -> ())
   | Capability_method _ | Intrinsic _ | Indirect _ -> ()
 
 let rec record_use checking scope ?(restrictions = []) (used : Types.capability_set) =
@@ -553,6 +553,7 @@ let rec can_call_capability_code (state : State.state) ~list_bounds ?(seen = [])
                  can_call_fields (Option.value ~default:[] variant.fields))
                variants
          | None -> false)
+  | Types.Tuple elements -> List.exists can_call_inside elements
   | Types.Projection _ | Types.Never | Types.Integer | Types.Variable _ | Types.Hole | Types.Error _
     ->
       false

@@ -136,7 +136,7 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Angle_brackets -> Angle_brackets
   | Qualified_variant _ -> Qualified_variant
   | Macro_call _ | Keyword_macro -> Macro_call
-  | Tuple | Tuple_field -> Tuple
+  | Tuple_field -> Tuple
   | Power_operator -> Power_operator
   | Short_declaration -> Short_declaration
   | Pipe_operator -> Pipe_operator
@@ -326,15 +326,10 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
         (Printf.sprintf "Truss has no macros, so `%s!` is not a call.%s" name
            (show_macro_advice macro))
   | Keyword_macro -> say "Truss has no macros. `todo` and `unreachable` are written without `!()`."
-  | Tuple ->
-      say
-        "Parentheses do not make a tuple: every tuple type has a name and named fields. Values \
-         that belong together go in a record or a tuple type, such as `core.Pair`, built as \
-         `core.Pair(first: a, second: b)`."
   | Tuple_field ->
       say
-        "A value has no numbered fields. Every field has a name, in a tuple type too, as in \
-         `pair.first`."
+        "A tuple has no numbered fields. Destructure an anonymous tuple with a pattern such as \
+         `let (first, second) = value`, or name a record's field."
   | Power_operator ->
       say
         "Truss has no power operator. Multiply, as in `x * x`, or call the type's own method for a \

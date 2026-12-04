@@ -7,7 +7,7 @@ let resolve_trait_method (context : Definitions.context) substitution
          evidence)
       ~name
   with
-  | Some Declaration_for_view ->
+  | Some (Declaration_for_view | Synthesized_for_tuple _) ->
       let own = Monomorphic.ground_instantiation context.monomorphic substitution instantiation in
       let of_trait =
         Ground.Type (Monomorphic.ground context.monomorphic substitution self_type)

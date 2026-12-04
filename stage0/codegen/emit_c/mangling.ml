@@ -72,6 +72,7 @@ let mangle_mode : Language.Mode.t -> string = function
 let rec mangle_ty : Ground.ty -> string = function
   | Named { path; arguments } -> mangle_path path ^ mangle_arguments arguments
   | Function function_type -> mangle_function_type function_type
+  | Tuple elements -> marker "Tuple" ^ mangle_bracketed ~close:"End" mangle_ty elements
   | Never -> marker "Never"
 
 and mangle_function_type ({ parameters; result; uses } : Ground.function_type) =

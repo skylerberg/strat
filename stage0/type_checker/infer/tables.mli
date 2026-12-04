@@ -60,6 +60,7 @@ type pattern =
       fields : (string * Syntax.pattern) list;
     }
   | Record_pattern of { type_ : Types.ty; fields : (string * Syntax.pattern) list }
+  | Tuple_pattern of Syntax.pattern list
   | Binding_pattern of { local : Syntax.id; is_var : bool; mode : Language.Mode.t }
   | Constant_pattern of Path.t
   | Literal_pattern of Z.t

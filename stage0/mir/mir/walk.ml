@@ -24,8 +24,8 @@ let list_nested_blocks (statement : Tree.statement) : Tree.block list =
       ( Assign
           {
             value =
-              ( Operand _ | Operation _ | Compare _ | Not _ | Construct _ | Array _ | Is_variant _
-              | Convert _ | Copy _ | Function_value _ | Lambda _ | Value_parameter _
+              ( Operand _ | Operation _ | Compare _ | Not _ | Construct _ | Tuple _ | Array _
+              | Is_variant _ | Convert _ | Copy _ | Function_value _ | Lambda _ | Value_parameter _
               | Specification
                   ( Result | Entry _ | Visited | Final_result | Identical _ | Applied _
                   | Method_cost _ | Map _ | Ghost_call _ | Ghost _ ) );
@@ -46,7 +46,7 @@ let rec visit_place visit origin (place : Tree.place) =
       | Range { start; stop; _ } ->
           visit_operand visit start;
           Option.iter (visit_operand visit) stop
-      | Field _ | Variant_field _ -> ())
+      | Field _ | Tuple_element _ | Variant_field _ -> ())
     place.projections
 
 and visit_operand visit : Tree.operand -> unit = function
@@ -66,7 +66,7 @@ let visit_rvalue visit origin (rvalue : Tree.rvalue) =
   let visit_operand = visit_operand visit in
   match rvalue with
   | Operand value | Not value | Convert { value; _ } | Copy value -> visit_operand value
-  | Operation { operands; _ } | Array operands -> List.iter visit_operand operands
+  | Operation { operands; _ } | Tuple operands | Array operands -> List.iter visit_operand operands
   | Compare { left; right; _ } | Specification (Identical (left, right)) ->
       visit_operand left;
       visit_operand right
@@ -250,7 +250,7 @@ let iter_formula_locals visit formula =
 
 let rec list_leading_fields : Tree.projection list -> string list = function
   | Field field :: projections -> field :: list_leading_fields projections
-  | (Variant_field _ | Element _ | Range _) :: _ | [] -> []
+  | (Tuple_element _ | Variant_field _ | Element _ | Range _) :: _ | [] -> []
 
 let append_fields (place : Tree.place) fields =
   { place with projections = place.projections @ List.map (fun field -> Tree.Field field) fields }
@@ -271,7 +271,7 @@ let classify_changed_part (changed : changed) =
     match List.drop (List.length fields) changed.place.projections with
     | [] -> changed.is_elements
     | (Element _ | Range _) :: _ -> true
-    | (Field _ | Variant_field _) :: _ -> false )
+    | (Field _ | Tuple_element _ | Variant_field _) :: _ -> false )
 
 let list_parameter_arguments (call : Tree.call) =
   List.filter (fun (argument : Tree.argument) -> not argument.is_lent_capture) call.arguments
@@ -361,7 +361,9 @@ let find_callee (statement : Tree.statement) : Tree.callee option =
 let is_in_sequence (place : Tree.place) =
   List.exists
     (fun (projection : Tree.projection) ->
-      match projection with Element _ | Range _ -> true | Field _ | Variant_field _ -> false)
+      match projection with
+      | Element _ | Range _ -> true
+      | Field _ | Tuple_element _ | Variant_field _ -> false)
     place.projections
 
 let extract_operand_type : Tree.operand -> Types.ty = function

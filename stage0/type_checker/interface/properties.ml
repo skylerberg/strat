@@ -217,6 +217,7 @@ let rec compute_conditions lookups ~facts_of ~resolve ~compute_leaf ?(in_progres
   | Types.Error _ | Types.Hole | Types.Variable _ -> Some [ type_ ]
   | Types.Function _ -> (
       match property with View | Holds_function -> None | Copyable | Plain -> Some [])
+  | Types.Tuple elements -> combine_each elements
   | Types.Parameter _ | Types.Projection _ -> (
       match strip_projections type_ with
       | root when Types.is_open_type root -> Some [ root ]
@@ -261,6 +262,7 @@ let walk_contents lookups ~(facts_of : Path.t -> Environment.type_facts) ~resolv
     in
     match type_ with
     | Types.Parameter _ | Types.Projection _ -> contained := (type_, occurrence) :: !contained
+    | Types.Tuple elements -> List.iter (step_inside In_place) elements
     | Types.Function ({ inputs; output; _ } as function_) ->
         List.iter
           (fun (_, input) ->

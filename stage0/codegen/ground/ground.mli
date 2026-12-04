@@ -1,6 +1,7 @@
 type ty =
   | Named of { path : Path.t; arguments : argument list }
   | Function of function_type
+  | Tuple of ty list
   | Never
 
 and argument = Type of ty | Value of Z.t

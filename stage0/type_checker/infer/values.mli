@@ -6,6 +6,14 @@ val check_string_literal :
   Syntax.string_literal ->
   Types.ty
 
+val check_tuple_literal :
+  State.state ->
+  State.env ->
+  ?expected:Types.ty ->
+  Syntax.expression ->
+  Syntax.expression list ->
+  Types.ty
+
 val check_list_literal :
   State.state ->
   State.env ->

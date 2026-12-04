@@ -90,17 +90,18 @@ let coalescing_follows cursor =
   | Punctuation Colon -> question.span.start > Cursor.compute_previous_stop cursor
   | _ -> false
 
-let has_comma cursor ~opener =
+let has_view_tuple_element cursor ~opener =
   let closer = Cursor.lookup_closer cursor opener in
-  let rec scan index =
-    index < closer
-    &&
-    match (Cursor.lookup_token cursor index).kind with
-    | Punctuation Comma -> true
-    | Punctuation (Open _) -> scan (Cursor.lookup_closer cursor index + 1)
-    | _ -> scan (index + 1)
+  let rec scan index at_element_start =
+    if index >= closer then false
+    else
+      match (Cursor.lookup_token cursor index).kind with
+      | Keyword View when at_element_start -> true
+      | Punctuation Comma -> scan (index + 1) true
+      | Punctuation (Open _) -> scan (Cursor.lookup_closer cursor index + 1) false
+      | _ -> scan (index + 1) false
   in
-  scan (opener + 1)
+  scan (opener + 1) true
 
 let rec parse_type_expression cursor : Syntax.type_expression =
   Cursor.run_nested cursor @@ fun cursor ->
@@ -119,7 +120,7 @@ let rec parse_type_expression cursor : Syntax.type_expression =
   | Keyword View, _, _ ->
       Cursor.advance cursor;
       Atoms.make_type_node cursor start (View_type (parse_type_expression cursor))
-  | Punctuation (Open Paren), _, _ -> parse_parenthesized_function_type cursor
+  | Punctuation (Open Paren), _, _ -> parse_parenthesized_type cursor
   | Upper _, Punctuation Dot, Upper _ ->
       let parameter = Atoms.make_name cursor (Cursor.take cursor) in
       Cursor.advance cursor;
@@ -256,25 +257,54 @@ and parse_function_type cursor ~clauses:with_clauses =
   else if List.exists is_named inputs then Cursor.report cursor span Function_type_extra_names;
   { inputs; output; clauses; may_modify_captures }
 
-and parse_parenthesized_function_type cursor =
+and parse_tuple_type_rest cursor ~closer first =
+  let rec collect acc =
+    if Cursor.index cursor >= closer then List.rev acc
+    else
+      let element = parse_type_expression cursor in
+      let acc = element :: acc in
+      if Cursor.accept_punctuation cursor Comma then collect acc
+      else if Cursor.index cursor < closer then Cursor.fail cursor (Token_punctuation (Close Paren))
+      else List.rev acc
+  in
+  if Cursor.index cursor >= closer then Cursor.fail cursor Type_name;
+  collect [ first ]
+
+and parse_parenthesized_type cursor =
   let start = Cursor.index cursor in
   let closer = Cursor.lookup_closer cursor start in
   Cursor.advance cursor;
   match
-    if (not (Cursor.is_keyword cursor Fn)) && has_comma cursor ~opener:start then
-      Habits.report_tuple cursor ~opening:(Cursor.lookup_token cursor start);
-    if not (Cursor.is_keyword cursor Fn) then Cursor.fail cursor Parenthesized_function_type;
-    let function_type = parse_function_type cursor ~clauses:true in
-    if function_type.clauses = [] && not function_type.may_modify_captures then begin
-      Cursor.report cursor (Cursor.lookup_token cursor start).span Parenthesized_type;
-      raise Cursor.Failed
-    end;
-    if Cursor.index cursor < closer then Cursor.fail cursor Function_type_clauses_end;
-    function_type
+    if Cursor.is_keyword cursor Fn then
+      let element_start = Cursor.index cursor in
+      let function_type = parse_function_type cursor ~clauses:true in
+      if
+        function_type.clauses = []
+        && (not function_type.may_modify_captures)
+        && Cursor.accept_punctuation cursor Comma
+      then
+        let first = Atoms.make_type_node cursor element_start (Function_type function_type) in
+        Syntax.Tuple_type (parse_tuple_type_rest cursor ~closer first)
+      else begin
+        if function_type.clauses = [] && not function_type.may_modify_captures then begin
+          Cursor.report cursor (Cursor.lookup_token cursor start).span Parenthesized_type;
+          raise Cursor.Failed
+        end;
+        if Cursor.index cursor < closer then Cursor.fail cursor Function_type_clauses_end;
+        Function_type function_type
+      end
+    else
+      let first = parse_type_expression cursor in
+      if Cursor.accept_punctuation cursor Comma then
+        Syntax.Tuple_type (parse_tuple_type_rest cursor ~closer first)
+      else begin
+        Cursor.report cursor (Cursor.lookup_token cursor start).span Parenthesized_type;
+        raise Cursor.Failed
+      end
   with
-  | function_type ->
+  | kind ->
       Cursor.skip_to cursor (closer + 1);
-      Atoms.make_type_node cursor start (Function_type function_type)
+      Atoms.make_type_node cursor start kind
   | exception Cursor.Failed ->
       Cursor.skip_to cursor (closer + 1);
       Atoms.make_type_node cursor start Type_error
@@ -849,6 +879,8 @@ and parse_bracket_item cursor =
       Cursor.advance cursor;
       Item_constraint (name, parse_type_expression cursor)
   | Keyword View, _ -> Item_type (parse_type_expression cursor)
+  | Punctuation (Open Paren), _ when has_view_tuple_element cursor ~opener:(Cursor.index cursor) ->
+      Item_type (parse_type_expression cursor)
   | _ -> Item (parse_expression cursor ~open_range:true)
 
 and parse_arguments cursor =
@@ -911,15 +943,28 @@ and parse_primary cursor : Syntax.expression =
       let closer = Cursor.lookup_closer cursor start in
       Cursor.advance cursor;
       match
-        let inner = parse_expression cursor in
-        if Cursor.is_punctuation cursor Comma then
-          Habits.report_tuple cursor ~opening:(Cursor.lookup_token cursor start);
-        if Cursor.index cursor < closer then Cursor.fail cursor (Token_punctuation (Close Paren));
-        inner
+        let first = parse_expression cursor in
+        if Cursor.accept_punctuation cursor Comma then (
+          if Cursor.index cursor >= closer then Cursor.fail cursor Expression;
+          let rec collect acc =
+            if Cursor.index cursor >= closer then List.rev acc
+            else
+              let element = parse_expression cursor in
+              let acc = element :: acc in
+              if Cursor.accept_punctuation cursor Comma then collect acc
+              else if Cursor.index cursor < closer then
+                Cursor.fail cursor (Token_punctuation (Close Paren))
+              else List.rev acc
+          in
+          Syntax.Tuple_expression (collect [ first ]))
+        else begin
+          if Cursor.index cursor < closer then Cursor.fail cursor (Token_punctuation (Close Paren));
+          Syntax.Parenthesized first
+        end
       with
-      | inner ->
+      | kind ->
           Cursor.skip_to cursor (closer + 1);
-          Atoms.make_expression_node cursor start (Parenthesized inner)
+          Atoms.make_expression_node cursor start kind
       | exception Cursor.Failed ->
           Cursor.skip_to cursor (closer + 1);
           Atoms.make_error_expression cursor start)

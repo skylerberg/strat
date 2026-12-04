@@ -17,4 +17,4 @@ let classify env (ty : Ground.ty) =
       | Some Handle, [] -> Handle
       | Some Shared, [ Type value ] -> Shared value
       | _ -> Shape (Memory_layout.compute_shape env ty))
-  | Function _ | Never -> Shape (Memory_layout.compute_shape env ty)
+  | Function _ | Tuple _ | Never -> Shape (Memory_layout.compute_shape env ty)

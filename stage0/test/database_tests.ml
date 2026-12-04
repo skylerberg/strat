@@ -576,6 +576,15 @@ let request_served_length ~key request =
   | status, _, errors ->
       Harness.fail "served_length exited with status %d: %s" status (String.trim errors)
 
+let served_directory_program =
+  Filename.concat (Filename.dirname Sys.executable_name) "served_directory/served_directory.exe"
+
+let request_served_directory ~key =
+  match Process.run served_directory_program [ key ] with
+  | 0, output, _ -> String.trim output
+  | status, _, errors ->
+      Harness.fail "served_directory exited with status %d: %s" status (String.trim errors)
+
 let () =
   Harness.test "a client whose background process exits without serving gets an error at once"
     (fun () ->
@@ -633,6 +642,24 @@ let () =
               (String.concat ", " running);
           if request_served_length ~key "three" <> [ "progress working"; "length 5" ] then
             Harness.fail "the running process stopped answering"));
+  Harness.test
+    "a background process runs in the root directory, so deleting the directory of the client that \
+     started it leaves the process answering" (fun () ->
+      Unix.putenv "TRUSS_CACHE" (Harness.make_scratch_directory "deleted-directory-cache");
+      let key = Harness.make_scratch_directory "deleted-directory-served" in
+      let starting_directory = Harness.make_scratch_directory "starting-client" in
+      let test_directory = Sys.getcwd () in
+      Fun.protect
+        ~finally:(fun () -> ignore (Workspace.stop_servers ()))
+        (fun () ->
+          Fun.protect
+            ~finally:(fun () -> Sys.chdir test_directory)
+            (fun () ->
+              Sys.chdir starting_directory;
+              ignore (request_served_directory ~key));
+          Unix.rmdir starting_directory;
+          let directory = request_served_directory ~key in
+          if directory <> "/" then Harness.fail "answered from %s" directory));
   Harness.test "a test executable given an argument exits at once instead of running its tests"
     (fun () ->
       Unix.putenv "TRUSS_TEST" "a name that no test has";

@@ -34,6 +34,7 @@ let rec ground context substitution (ty : Types.ty) : Ground.ty =
   | Named { path; arguments } ->
       Named { path; arguments = List.map (ground_argument context Types.no_substitution) arguments }
   | Function function_type -> Function (ground_function context Types.no_substitution function_type)
+  | Tuple elements -> Tuple (List.map (ground context Types.no_substitution) elements)
   | Never -> Never
   | Parameter parameter ->
       raise_bug "the generic parameter %s of %s is not substituted" parameter.name
@@ -66,6 +67,7 @@ and ground_function context substitution (function_type : Types.function_type) :
 
 let rec convert_ty : Ground.ty -> Types.ty = function
   | Named { path; arguments } -> Named { path; arguments = List.map convert_argument arguments }
+  | Tuple elements -> Tuple (List.map convert_ty elements)
   | Never -> Never
   | Function function_type ->
       Function
@@ -165,6 +167,12 @@ let find_builtin_shape (ty : Ground.ty) : Memory_layout.shape option =
   match ty with
   | Never -> Some (Sum [])
   | Function function_type -> Some (Builtin_records.Function_value.make_shape function_type)
+  | Tuple elements ->
+      Some
+        (Record
+           (List.mapi
+              (fun index element -> (string_of_int index, Memory_layout.Typed element))
+              elements))
   | Named { path; arguments } ->
       Option.map
         (fun builtin -> compute_named_builtin_shape ty builtin arguments)
@@ -201,7 +209,7 @@ let is_header context (ty : Ground.ty) =
           match context.find_type_interface path with
           | Some interface -> List.exists (Well_known.is View_by_value) interface.derives
           | None -> false))
-  | Function _ | Never -> false
+  | Function _ | Tuple _ | Never -> false
 
 let rec compute_shape context env (ty : Ground.ty) =
   match Ground.find_viewed ty with
@@ -217,5 +225,5 @@ let rec compute_shape context env (ty : Ground.ty) =
       match (find_builtin_shape ty, ty) with
       | Some shape, _ -> shape
       | None, Named { path; arguments } -> compute_defined_shape context path arguments
-      | None, (Never | Function _) ->
+      | None, (Never | Function _ | Tuple _) ->
           raise_bug "the unnamed type %s has no built-in shape" (Ground.to_string ty))

@@ -85,6 +85,7 @@ and kind =
       result : Types.ty;
     }
   | Construct of { variant : string option; fields : (string * expression) list }
+  | Tuple of expression list
   | Collection_literal of { elements : expression list; construction : construction }
   | Map_literal of { entries : (expression * expression) list }
   | Record_update of { base : expression; updates : (string list * expression) list }
@@ -196,6 +197,7 @@ and pattern_kind =
   | Bind of { local : local; is_var : bool; mode : Language.Mode.t; may_alias : bool }
   | Variant of { variant : string; fields : (string * pattern) list }
   | Record of (string * pattern) list
+  | Tuple_pattern of pattern list
   | Literal of pattern_constant
   | Range of { start : range_bound; stop : range_bound; inclusive : bool }
   | Equal_to of { value : pattern_constant; equal : callee }

@@ -5,7 +5,7 @@ module Place_table = Hashtbl.Make (Structural_key.Make (struct
 end))
 
 let rec take_selected_projections : Mir.projection list -> Mir.projection list = function
-  | ((Field _ | Variant_field _) as projection) :: rest ->
+  | ((Field _ | Tuple_element _ | Variant_field _) as projection) :: rest ->
       projection :: take_selected_projections rest
   | (Element _ | Range _) :: _ | [] -> []
 
@@ -52,7 +52,7 @@ and list_index_uses ~is_moving (place : Mir.place) =
           List.concat_map
             (list_operand_uses ~is_moving ~by_value:false)
             (start :: Option.to_list stop)
-      | Field _ | Variant_field _ -> [])
+      | Field _ | Tuple_element _ | Variant_field _ -> [])
     place.projections
 
 let read ~origin place = { place; origin; moves = false; operand = None; passed = None }
@@ -62,7 +62,7 @@ let list_rvalue_uses ~is_moving ~origin (rvalue : Mir.rvalue) =
   and list_read_uses = List.concat_map (list_operand_uses ~is_moving ~by_value:false) in
   match rvalue with
   | Operand operand -> list_by_value_uses [ operand ]
-  | Operation { operands; _ } | Array operands -> list_by_value_uses operands
+  | Operation { operands; _ } | Tuple operands | Array operands -> list_by_value_uses operands
   | Construct { fields; _ } -> list_by_value_uses (List.map snd fields)
   | Compare { left; right; _ } -> list_read_uses [ left; right ]
   | Not operand | Convert { value = operand; _ } | Copy operand -> list_read_uses [ operand ]

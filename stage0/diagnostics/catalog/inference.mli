@@ -114,6 +114,7 @@ type witness =
   | Integers of { low : Z.t; high : Z.t }
   | Variant of { variant : string; fields : field_witness list }
   | Record of field_witness list
+  | Tuple of witness list
 
 and field_witness = { field : string; witness : witness }
 
@@ -332,6 +333,14 @@ type t =
       fields : string list;
       given : int;
     }
+  | Anonymous_tuple_pattern_arity of {
+      at : Source.origin;
+      type_ : Types.ty;
+      expected : int;
+      actual : int;
+    }
+  | Anonymous_tuple_named_field of { at : Source.origin; type_ : Types.ty; name : string }
+  | Anonymous_tuple_rest of { at : Source.origin; type_ : Types.ty }
   | Tuple_pattern_for_record of {
       at : Source.origin;
       type_ : Types.ty;

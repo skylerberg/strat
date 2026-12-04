@@ -282,6 +282,7 @@ let grows lookups (start : Path.t) =
               @ List.concat_map list_targets arguments
           | Types.Function { inputs; output; _ } ->
               List.concat_map (fun (_, type_) -> list_targets type_) inputs @ list_targets output
+          | Types.Tuple elements -> List.concat_map list_targets elements
           | _ -> []
         in
         List.concat_map (fun (_, (field : Types.field)) -> list_targets field.field_type) fields
@@ -615,7 +616,7 @@ let list_uses (form : Core.t) =
           | Range { start; stop; _ } ->
               use_bound start;
               use_bound stop
-          | Wildcard | Bind _ | Variant _ | Record _ | Alternatives _ -> ());
+          | Wildcard | Bind _ | Variant _ | Record _ | Tuple_pattern _ | Alternatives _ -> ());
     }
     form.definition;
   !used

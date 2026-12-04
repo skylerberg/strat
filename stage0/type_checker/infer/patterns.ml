@@ -3,6 +3,7 @@ let raise_bug format = Compiler_bug.raise_bug ~stage:"Infer" format
 type constructor =
   | Variant of string
   | Record
+  | Tuple
   | Boolean of bool
   | Interval of Z.t * Z.t
   | Text of string
@@ -36,12 +37,15 @@ let read_constructor_fields context type_ constructor =
   | _ -> []
 
 let read_field_types context type_ constructor =
-  List.map
-    (fun (field : Types.field) -> field.field_type)
-    (read_constructor_fields context type_ constructor)
+  match (Types.strip_view type_, constructor) with
+  | Types.Tuple elements, Tuple -> elements
+  | _ ->
+      List.map
+        (fun (field : Types.field) -> field.field_type)
+        (read_constructor_fields context type_ constructor)
 
 let compute_arity context type_ constructor =
-  List.length (read_constructor_fields context type_ constructor)
+  List.length (read_field_types context type_ constructor)
 
 let list_constructors context type_ : (constructor * Types.ty list) list option =
   let list_types = List.map (fun (field : Types.field) -> field.field_type) in
@@ -63,6 +67,7 @@ let list_constructors context type_ : (constructor * Types.ty list) list option 
       | Some { shape = Builtin_type Bool; _ } -> Some [ (Boolean false, []); (Boolean true, []) ]
       | Some { shape = Builtin_type Unit; _ } -> Some [ (Record, []) ]
       | Some { shape = Builtin_type _ | Todo_type; _ } | None -> None)
+  | Types.Tuple elements -> Some [ (Tuple, elements) ]
   | _ -> None
 
 let rec build_space ?replace context (written : Core.pattern) : space =
@@ -78,6 +83,7 @@ let rec build_space ?replace context (written : Core.pattern) : space =
   | Variant { variant; fields } ->
       build_constructed_space ?replace context written.type_ (Variant variant) fields
   | Record fields -> build_constructed_space ?replace context written.type_ Record fields
+  | Tuple_pattern elements -> Constructed (Tuple, List.map (build_space ?replace context) elements)
   | Alternatives alternatives ->
       let alternatives =
         match replace with Some (id, only) when id = written.id -> only | _ -> alternatives
@@ -108,6 +114,7 @@ and build_value_space (value : Interface.Constants.value) : space =
       Constructed
         ( (match variant with Some name -> Variant name | None -> Record),
           List.map (fun (_, field) -> build_value_space field) fields )
+  | Tuple values -> Constructed (Tuple, List.map build_value_space values)
 
 and evaluate_range_bound context (bound : Core.range_bound) : Z.t option =
   match bound with
@@ -279,6 +286,14 @@ let rec build_witness context type_ (pattern : space) : Catalog.Inference.witnes
   | Constructed (Interval (low, high), _) -> Integers { low; high }
   | Constructed ((Text _ | Opaque_constant _ | Opaque_range _), _) ->
       raise_bug "a witness holds a constructor that no type's signature lists"
+  | Constructed (Tuple, arguments) ->
+      let elements = read_field_types context type_ Tuple in
+      let witnesses =
+        List.map2 (build_witness context) elements
+          (if List.length arguments = List.length elements then arguments
+           else List.map (fun _ -> Wild) elements)
+      in
+      Tuple witnesses
   | Constructed (((Variant _ | Record) as constructor), arguments) -> (
       let declared = read_constructor_fields context type_ constructor in
       let fields =
@@ -303,6 +318,7 @@ let rec list_or_patterns (written : Core.pattern) =
       (written, alternatives) :: List.concat_map list_or_patterns alternatives
   | Variant { fields; _ } | Record fields ->
       List.concat_map (fun (_, inner) -> list_or_patterns inner) fields
+  | Tuple_pattern elements -> List.concat_map list_or_patterns elements
   | Wildcard | Bind _ | Literal _ | Range _ | Equal_to _ -> []
 
 type shadowing = { name : string; constant : Path.t; bindings : Core.pattern list }
@@ -313,7 +329,7 @@ let list_shadowings context (patterns : Core.pattern list) =
     | Bind { local = Declared { name; _ }; _ } -> [ (name, written) ]
     | Variant { variant; fields } -> list_field_bindings written.type_ (Variant variant) fields
     | Record fields -> list_field_bindings written.type_ Record fields
-    | Alternatives alternatives -> List.concat_map list_bindings alternatives
+    | Tuple_pattern elements | Alternatives elements -> List.concat_map list_bindings elements
     | Bind _ | Wildcard | Literal _ | Range _ | Equal_to _ -> []
   and list_field_bindings type_ constructor fields =
     let has_several_fields = compute_arity context type_ constructor > 1 in
@@ -354,6 +370,8 @@ let rec substitute_constant shadowing (written : Core.pattern) : Core.pattern =
     | Variant { variant; fields } ->
         { written with kind = Variant { variant; fields = substitute_fields fields } }
     | Record fields -> { written with kind = Record (substitute_fields fields) }
+    | Tuple_pattern elements ->
+        { written with kind = Tuple_pattern (List.map (substitute_constant shadowing) elements) }
     | Alternatives alternatives ->
         { written with kind = Alternatives (List.map (substitute_constant shadowing) alternatives) }
     | Wildcard | Bind _ | Literal _ | Range _ | Equal_to _ -> written
@@ -394,7 +412,8 @@ let rec names_unevaluated_constant context (written : Core.pattern) =
         [ start; stop ]
   | Variant { fields; _ } | Record fields ->
       List.exists (fun (_, inner) -> names_unevaluated_constant context inner) fields
-  | Alternatives alternatives -> List.exists (names_unevaluated_constant context) alternatives
+  | Tuple_pattern elements | Alternatives elements ->
+      List.exists (names_unevaluated_constant context) elements
   | Wildcard | Bind _ | Literal _ | Equal_to _ -> false
 
 let check_match context (node : Core.expression) scrutinees (arms : Core.arm list) =

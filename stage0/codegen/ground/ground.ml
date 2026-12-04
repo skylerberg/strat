@@ -1,6 +1,7 @@
 type ty =
   | Named of { path : Path.t; arguments : argument list }
   | Function of function_type
+  | Tuple of ty list
   | Never
 
 and argument = Type of ty | Value of Z.t
@@ -21,7 +22,7 @@ let find_viewed = function
   | Named { path; arguments = [ Type viewed ] } when Well_known.find_builtin_type path = Some View
     ->
       Some viewed
-  | Named _ | Function _ | Never -> None
+  | Named _ | Function _ | Tuple _ | Never -> None
 
 let rec erase_views ty =
   match find_viewed ty with
@@ -38,6 +39,7 @@ let rec erase_views ty =
                     | Type argument -> Type (erase_views argument) | Value _ as value -> value)
                   arguments;
             }
+      | Tuple elements -> Tuple (List.map erase_views elements)
       | Function _ | Never -> ty)
 
 let rec to_string = function
@@ -63,6 +65,7 @@ let rec to_string = function
         "(" ^ text ^ " uses "
         ^ String.concat ", " (List.map Path.show_name function_type.uses)
         ^ ")"
+  | Tuple elements -> "(" ^ String.concat ", " (List.map to_string elements) ^ ")"
   | Never -> "Never"
 
 and show_argument = function Type ty -> to_string ty | Value value -> Z.to_string value

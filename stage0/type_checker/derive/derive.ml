@@ -102,6 +102,7 @@ and clone_type_expression writer (type_ : Syntax.type_expression) : Syntax.type_
             clauses = [];
             may_modify_captures = false;
           }
+    | Tuple_type elements -> Tuple_type (List.map (clone_type_expression writer) elements)
     | View_type inner -> View_type (clone_type_expression writer inner)
     | Type_error -> Type_error)
 

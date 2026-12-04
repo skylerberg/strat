@@ -73,13 +73,26 @@ let find_equal (environment : State.environment) (query : Query.t) ty left right
       | _ -> None)
   | _ -> None
 
-let make_equality (symbolic_state : State.symbolic_state) (ty : Types.ty) left right =
+let rec make_equality (symbolic_state : State.symbolic_state) (ty : Types.ty) left right =
   if Encoding.is_equality_identity symbolic_state.environment ty then Logic.equal left right
   else if Encoding.find_float_format ty <> None then make_float_equal left right
   else
-    match find_equal symbolic_state.environment symbolic_state.query ty left right with
-    | Some equal -> equal
-    | None -> Logic.Apply (Logic.Symbol.Equal ty, [ left; right ])
+    match Types.erase_views ty with
+    | Types.Tuple elements ->
+        Logic.conjunction
+          (List.mapi
+             (fun index element_type ->
+               let field = string_of_int index in
+               let left_field = Encoding.select_field symbolic_state.environment ty None field left
+               and right_field =
+                 Encoding.select_field symbolic_state.environment ty None field right
+               in
+               make_equality symbolic_state element_type left_field right_field)
+             elements)
+    | _ -> (
+        match find_equal symbolic_state.environment symbolic_state.query ty left right with
+        | Some equal -> equal
+        | None -> Logic.Apply (Logic.Symbol.Equal ty, [ left; right ]))
 
 let find_width (ty : Types.ty) = Option.map fst (Types.find_integer_bits ty)
 

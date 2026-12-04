@@ -146,6 +146,8 @@ let rec copy_plain_bindings form (pattern : Core.pattern) : Core.pattern =
   | Variant { variant; fields } ->
       { pattern with kind = Variant { variant; fields = copy_fields fields } }
   | Record fields -> { pattern with kind = Record (copy_fields fields) }
+  | Tuple_pattern elements ->
+      { pattern with kind = Tuple_pattern (List.map (copy_plain_bindings form) elements) }
   | Alternatives alternatives ->
       { pattern with kind = Alternatives (List.map (copy_plain_bindings form) alternatives) }
   | Wildcard | Literal _ | Range _ | Equal_to _ -> pattern
@@ -829,6 +831,7 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
               value = None;
             }
       | _ -> Return (Option.map (build_expression form env) inner))
+  | Tuple_expression items -> Tuple (List.map (build_expression form env) items)
   | List items -> (
       match elaboration with
       | Some (Converted_literal { elements = List_element element; call }) ->
@@ -1881,6 +1884,8 @@ and build_pattern_kind form type_ (written : Syntax.pattern) : Core.pattern_kind
       Variant { variant; fields = build_pattern_fields form fields }
   | (Record _ | Tuple _), Some (Record_pattern { fields; _ }) ->
       Record (build_pattern_fields form fields)
+  | (Record _ | Tuple _), Some (Tuple_pattern elements) ->
+      Tuple_pattern (List.map (build_pattern form) elements)
   | Alternatives alternatives, _ -> Alternatives (List.map (build_pattern form) alternatives)
   | (Binding _ | Qualified_constant _ | Variant _ | Record _ | Tuple _), _ ->
       raise_bug "%s is a pattern the checker did not record" (show_node written.id)

@@ -491,7 +491,7 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
   let is_implemented_by_the_view (trait : Types.trait_reference) =
     match State.find_evidence state written_receiver_type trait with
     | Some (Evidence (Derived_for_view _)) -> true
-    | Some (Evidence (Impl _ | Bound) | Built_in | Accepted _) | None -> false
+    | Some (Evidence (Impl _ | Derived_for_tuple _ | Bound) | Built_in | Accepted _) | None -> false
   in
   let keyword_mode = List.assoc_opt value.id state.keyword_modes in
   let is_lent_base =
