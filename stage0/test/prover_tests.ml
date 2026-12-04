@@ -1626,6 +1626,11 @@ let () =
       Harness.expect_string
         ~expected:(find_query Fixtures.Prover.branch_that_reads_sequence_lengths ~shows)
         (find_query Fixtures.Prover.branch_that_reads_identical_sequences ~shows));
+  Harness.test "a text literal in one branch adds nothing to the other branch's query" (fun () ->
+      let shows = "`values[at] < 200` may not hold." in
+      Harness.expect_string
+        ~expected:(find_query Fixtures.Prover.branch_that_reads_no_literal ~shows)
+        (find_query Fixtures.Prover.branch_that_reads_a_text_literal ~shows));
   Harness.test "a branch adds nothing to the query of a quantified obligation in its other branch"
     (fun () ->
       let shows =
@@ -3819,6 +3824,7 @@ let () =
           ~find_signature:(fun _ -> None)
           ~list_axioms:(fun _ -> [])
           ~is_written:(fun _ -> false)
+          ~find_subject:(fun _ -> None)
           {
             declarations =
               [

@@ -5,6 +5,7 @@ type t = {
   stated : unit Tables.Stated_table.t;
   defined_terms : Logic.term Tables.Term_table.t;
   specified_terms : unit Tables.Term_table.t;
+  subject_of_fact : Logic.term Tables.Term_table.t;
   mutable facts : Fact_list.t;
   mutable scopes : (Logic.symbol * Logic.term list ref) list;
   quantifier_facts : Logic.term list Tables.Term_table.t;
@@ -28,6 +29,7 @@ let create ~is_hidden =
     stated = Tables.Stated_table.create 64;
     defined_terms = Tables.Term_table.create 16;
     specified_terms = Tables.Term_table.create 16;
+    subject_of_fact = Tables.Term_table.create 64;
     facts = Fact_list.empty;
     scopes = [];
     quantifier_facts = Tables.Term_table.create 16;
@@ -100,10 +102,14 @@ let add_theorem query ~because theorem =
               false
           | None ->
               Tables.Term_table.replace query.defined_terms subject theorem;
+              Tables.Term_table.replace query.subject_of_fact theorem subject;
               true)
       | Specifies subject ->
           let is_subject_defined = Tables.Term_table.mem query.defined_terms subject in
-          if not is_subject_defined then Tables.Term_table.replace query.specified_terms subject ();
+          if not is_subject_defined then begin
+            Tables.Term_table.replace query.specified_terms subject ();
+            Tables.Term_table.replace query.subject_of_fact theorem subject
+          end;
           not is_subject_defined
       | Lemma | Proven_by _ | Hypothesis | Generalizes_an_execution -> true
     in
@@ -280,6 +286,7 @@ let make_obligation query ~find_signature ~list_axioms ~list_constructors ~condi
     Logic.declare_derived ~find_signature ~list_constructors ~is_hidden:(is_hidden query)
       (Logic.prune ~find_signature ~list_axioms
          ~is_written:(Tables.Term_table.mem query.written_quantifiers)
+         ~find_subject:(Tables.Term_table.find_opt query.subject_of_fact)
          {
            declarations = List.rev query.declarations;
            facts = Fact_list.list_oldest_first query.facts;
