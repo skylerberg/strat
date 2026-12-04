@@ -55,8 +55,6 @@ let rec find_index_view (state : State.state) (value : Syntax.expression) =
       Some (self_type, trait)
   | _ -> None
 
-let is_index_view state value = Option.is_some (find_index_view state value)
-
 let read_mutated_type state (value : Syntax.expression) type_ =
   match find_index_view state value with
   | Some (self_type, trait) ->
@@ -94,7 +92,8 @@ let use_mutable_index (state : State.state) ~(report_with : mutation option)
                      arguments;
                  callee_result = output;
                  is_lending = true;
-               })
+               });
+          Ok ()
       | None ->
           Option.iter
             (fun by ->
@@ -111,38 +110,37 @@ let use_mutable_index (state : State.state) ~(report_with : mutation option)
                      self_type = State.normalize_known state self_type;
                      assigns;
                    }))
-            report_with)
-  | _ -> ()
+            report_with;
+          Error ())
+  | _ -> Ok ()
 
-let rec use_mutable_indexes (state : State.state) ~(report_with : mutation option)
-    (value : Syntax.expression) =
-  match value.kind with
-  | Member (base, _) | Parenthesized base | Mode (_, base) ->
-      use_mutable_indexes state ~report_with base
-  | Bracket (base, _) ->
-      State.check_when_final state (fun () -> use_mutable_index state ~report_with value);
-      use_mutable_indexes state ~report_with base
-  | _ -> ()
-
-let rec find_viewing_base (state : State.state) (place : Syntax.expression) =
-  match place.kind with
-  | Parenthesized inner | Mode (_, inner) -> find_viewing_base state inner
-  | Member (base, _) | Bracket (base, _) -> (
-      match Option.map (State.normalize state) state.tables.types.(base.id) with
-      | Some type_ when Types.is_view type_ && not (is_index_view state base) -> Some base
-      | _ -> find_viewing_base state base)
-  | _ -> None
-
-let check_view_writes state ~(by : mutation) (value : Syntax.expression) =
-  State.check_when_final state (fun () ->
+let check_base_not_view (state : State.state) ~(report_with : mutation option)
+    ~(target : Syntax.expression) (base : Syntax.expression) =
+  match Option.map (State.normalize state) state.tables.types.(base.id) with
+  | Some type_ when Types.is_view type_ ->
       Option.iter
-        (fun (base : Syntax.expression) ->
-          State.report state (View_written { at = Written value.id; by; view = Written base.id }))
-        (find_viewing_base state value))
+        (fun by ->
+          State.report state (View_written { at = Written target.id; by; view = Written base.id }))
+        report_with;
+      Error ()
+  | Some _ | None -> Ok ()
+
+let rec check_mutated_place (state : State.state) ~(report_with : mutation option)
+    ~(target : Syntax.expression) (place : Syntax.expression) =
+  match place.kind with
+  | Parenthesized inner | Mode (_, inner) -> check_mutated_place state ~report_with ~target inner
+  | Member (base, _) | Bracket (base, _) ->
+      Result.bind (check_mutated_place state ~report_with ~target base) (fun () ->
+          Result.bind (check_base_not_view state ~report_with ~target base) (fun () ->
+              match place.kind with
+              | Bracket _ -> use_mutable_index state ~report_with place
+              | _ -> Ok ()))
+  | _ -> Ok ()
 
 let mutate state env ~(by : mutation) (value : Syntax.expression) =
   let at : Core.origin = Written value.id in
-  (match (find_immutable state env value, by) with
+  let immutable = find_immutable state env value in
+  (match (immutable, by) with
   | _ when State.is_formula env -> State.report state (Mutation_in_formula { at; by })
   | None, _ -> ()
   | Some (Captured name), _ -> State.report state (Captured_mutation { at; by; name })
@@ -160,14 +158,11 @@ let mutate state env ~(by : mutation) (value : Syntax.expression) =
       | Some (_, _, Places.Temporary) -> ()
       | Some (_, _, Places.Operation _) | None -> State.report state (Not_assignable_place { at }))
   | Some Not_a_place, Passed_mut -> ());
-  (match find_immutable state env value with
-  | None when not (State.is_formula env) -> check_view_writes state ~by value
-  | Some _ | None -> ());
-  use_mutable_indexes state value
-    ~report_with:
-      (match find_immutable state env value with
-      | None when not (State.is_formula env) -> Some by
-      | _ -> None)
+  let report_with =
+    if Option.is_none immutable && not (State.is_formula env) then Some by else None
+  in
+  State.check_when_final state (fun () ->
+      ignore (check_mutated_place state ~report_with ~target:value value))
 
 let check_keyword_operand (state : State.state) env ~(keyword : Syntax.expression) ~mutates
     (operand : Syntax.expression) =

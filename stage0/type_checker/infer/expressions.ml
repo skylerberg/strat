@@ -30,14 +30,17 @@ and check_lent_part state env (value : Syntax.expression) : Types.ty =
         | _ -> value
       in
       Hashtbl.replace state.lent_parts inner.id ();
-      let actual = check_expression state env ~expected:part inner in
+      let actual =
+        Modes.read_mutated_type state inner (check_expression state env ~expected:part inner)
+      in
       if inner != value then
-        Modes.check_keyword_operand state env ~keyword:value ~mutates:true inner;
-      (if inner == value && Modes.is_temporary state inner then
-         match State.resolve state actual with
-         | Types.Never | Types.Error _ -> ()
-         | _ -> State.report state (Lent_value { at = Written inner.id }));
-      Conversions.coerce state env inner ~actual ~expected:part;
+        Modes.check_keyword_operand state env ~keyword:value ~mutates:true inner
+      else if Modes.is_temporary state inner then
+        match State.resolve state actual with
+        | Types.Never | Types.Error _ -> ()
+        | _ -> State.report state (Lent_value { at = Written inner.id })
+      else Modes.mutate state env ~by:Passed_mut inner;
+      Conversions.coerce state env ~argument:Mut inner ~actual ~expected:part;
       actual
   | _ -> check_expression_kind state env value
 
@@ -111,7 +114,8 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
             (call_id, match mode with Mut -> Language.Mode.Mut | Own -> Language.Mode.Own)
             :: state.keyword_modes
       | None -> ());
-      let type_ = check_expression state env ?expected inner in
+      let checked = check_expression state env ?expected inner in
+      let type_ = if mode = Mut then Modes.read_mutated_type state inner checked else checked in
       Modes.check_keyword_operand state env ~keyword:value ~mutates:(mode = Mut) inner;
       type_
   | Binary { operator; left; right; _ } ->
