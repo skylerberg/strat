@@ -871,6 +871,14 @@ let rec list_premises = function
       list_conjuncts premise @ list_premises conclusion
   | _ -> []
 
+let rec list_goal_premises = function
+  | Operation (Implies, [ premise; conclusion ]) ->
+      list_conjuncts premise @ list_goal_premises conclusion
+  | Forall (variables, _, body) ->
+      let names = List.map fst variables in
+      List.filter (fun premise -> not (mentions names premise)) (list_goal_premises body)
+  | _ -> []
+
 type assumptions = { assumed : unit Term_table.t; negations : term list Term_table.t }
 
 let assume_conjuncts conjuncts =
@@ -989,7 +997,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
               List.exists (fun trigger -> List.for_all (Symbol_table.mem reached) trigger) triggers)
     | _ -> fun () -> List.exists (Symbol_table.mem reached) symbols
   in
-  let goal_assumptions = assume_conjuncts (list_premises query.goal) in
+  let goal_assumptions = assume_conjuncts (list_goal_premises query.goal) in
   let is_vacuous fact = contradicts goal_assumptions (list_premises fact) in
   let distinct =
     let alike_by_start = Hashtbl.create 64 in

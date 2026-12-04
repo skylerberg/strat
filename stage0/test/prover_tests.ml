@@ -1625,7 +1625,17 @@ let () =
       let shows = "`first.length() >= 0` may not hold." in
       Harness.expect_string
         ~expected:(find_query Fixtures.Prover.branch_that_reads_sequence_lengths ~shows)
-        (find_query Fixtures.Prover.branch_that_reads_identical_sequences ~shows))
+        (find_query Fixtures.Prover.branch_that_reads_identical_sequences ~shows));
+  Harness.test "a branch adds nothing to the query of a quantified obligation in its other branch"
+    (fun () ->
+      let shows =
+        "`0 <= key && key < self.length()` may not hold for the call to `Sequence.at` that \
+         `first[index]` makes."
+      in
+      Harness.expect_string
+        ~expected:(find_query Fixtures.Prover.quantified_assertion_beside_an_empty_branch ~shows)
+        (find_query Fixtures.Prover.quantified_assertion_beside_a_branch_about_another_sequence
+           ~shows))
 
 let () =
   Harness.test "a value or itself is itself, bit for bit" (fun () ->
