@@ -29,19 +29,16 @@ let find_header (definition : Syntax.definition) : Core.origin =
   | Type_definition { name; _ } -> Written name.id
   | _ -> Written definition.id
 
-let list_outer_packages (impl : Types.impl_interface) =
-  Path.locate_package impl.implements.trait
-  :: (match impl.for_type with Types.Named { path; _ } -> [ Path.locate_package path ] | _ -> [])
-  @ List.filter_map
-      (function
-        | Types.Type (Types.Named { path; _ }) -> Some (Path.locate_package path) | _ -> None)
-      impl.implements.trait_arguments
+let is_placed (impl : Types.impl_interface) ~package =
+  match Interface.Impls.find_placement impl ~package with
+  | Interface.Impls.Misplaced -> false
+  | Interface.Impls.By_trait_or_type | Interface.Impls.By_arguments _ -> true
 
 let check_location (declaration : Names.declaration) (definition : Syntax.definition)
     (impl : Types.impl_interface) =
   let key = declaration.key in
   let package = key.module_.package in
-  if List.mem package (list_outer_packages impl) then None
+  if is_placed impl ~package then None
   else
     Some
       (place key
@@ -519,7 +516,7 @@ let check_overlaps (lookups : Lookups.t) (declaration : Names.declaration) defin
     (impl : Types.impl_interface) =
   let package = declaration.key.module_.package in
   match Interface.Impls.find_head impl.for_type with
-  | Some type_ when List.mem package (list_outer_packages impl) ->
+  | Some type_ when is_placed impl ~package ->
       let trait = impl.implements.trait in
       let rec list_before = function
         | [] -> []
@@ -528,7 +525,7 @@ let check_overlaps (lookups : Lookups.t) (declaration : Names.declaration) defin
       in
       let earlier =
         List.filter
-          (fun (other : Types.impl_interface) -> List.mem package (list_outer_packages other))
+          (fun (other : Types.impl_interface) -> is_placed other ~package)
           (List.filter_map
              (Interface.Definition.find_impl_interface lookups.interface)
              (list_before

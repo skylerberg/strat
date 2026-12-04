@@ -118,6 +118,10 @@ type matched_impl = {
 
 val list_matching_impls : Lookups.t -> Types.ty -> Types.trait_reference -> matched_impl list
 
+type placement = By_trait_or_type | By_arguments of int list | Misplaced
+
+val find_placement : Types.impl_interface -> package:Path.package -> placement
+
 val decide_property_trait :
   Lookups.t -> list_bounds:bounds -> Path.t -> Types.ty -> Properties.decision option
 
