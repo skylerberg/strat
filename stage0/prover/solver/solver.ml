@@ -247,7 +247,7 @@ let solve solver ~find_output request =
   let answer =
     match plan with
     | Proven -> Proven
-    | Subgoals goals ->
+    | Subgoals goals -> (
         let rec solve_goals = function
           | [] -> Proven
           | attempts :: rest -> (
@@ -255,7 +255,27 @@ let solve solver ~find_output request =
               | Proven -> solve_goals rest
               | other -> other)
         in
-        solve_goals goals
+        match solve_goals goals with
+        | Unknown Out_of_steps when (not request.is_refutation) && List.length goals = 1 -> (
+            match Logic.list_conjunct_queries request.query with
+            | [] -> Unknown Out_of_steps
+            | conjuncts ->
+                let is_all_proven =
+                  List.for_all
+                    (fun conjunct ->
+                      run_attempt
+                        {
+                          Tactics.query = conjunct;
+                          mode = Default;
+                          step_limit;
+                          accepts_falsifiable = false;
+                          accepts_incomplete = false;
+                        }
+                      = Proven)
+                    conjuncts
+                in
+                if is_all_proven then Proven else Unknown Out_of_steps)
+        | other -> other)
   in
   { answer; runs = List.rev !runs }
 
