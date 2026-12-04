@@ -206,9 +206,17 @@ let read_answer ~steps output =
 type run = { input_hash : string; output : string }
 type solved = { answer : answer; runs : run list }
 
-let solve solver ~find_output request ~text ~input ~input_hash =
-  let runs = ref [] and steps = count_steps request in
-  let check_hashed input_hash input =
+let make_mode_input ~(mode : Tactics.mode) ~steps text =
+  match mode with
+  | Default -> make_input ~steps text
+  | E_matching_only -> make_e_matching_input ~steps text
+
+let solve solver ~find_output request =
+  let runs = ref [] and step_limit = count_steps request in
+  let run_attempt (attempt : Tactics.attempt) =
+    let text = Logic.show_query attempt.query in
+    let input = make_mode_input ~mode:attempt.mode ~steps:attempt.step_limit text in
+    let input_hash = hash_input input in
     let output =
       match find_output input_hash with
       | Some output -> output
@@ -217,29 +225,37 @@ let solve solver ~find_output request ~text ~input ~input_hash =
           solver.answer_query input
     in
     runs := { input_hash; output } :: !runs;
-    read_answer ~steps output
+    read_answer ~steps:attempt.step_limit output
   in
-  let check input = check_hashed (hash_input input) input in
-  let check_query query = check (make_input ~steps (Logic.show_query query)) in
-  let has_quantified_facts = List.exists Logic.has_quantifier request.query.facts in
-  let is_proven_from_ground_facts () =
-    has_quantified_facts && check_query (Logic.remove_quantified_facts request.query) = Proven
+  let rec solve_subgoal fallback = function
+    | [] -> fallback
+    | (attempt : Tactics.attempt) :: rest -> (
+        match run_attempt attempt with
+        | Proven -> Proven
+        | Falsifiable ->
+            if attempt.accepts_falsifiable then Falsifiable else solve_subgoal fallback rest
+        | Unknown reason -> (
+            let next_fallback = if attempt.accepts_falsifiable then Unknown reason else fallback in
+            match reason with
+            | Incomplete _ when attempt.accepts_incomplete -> Unknown reason
+            | Incomplete _ | Out_of_steps -> solve_subgoal next_fallback rest))
   in
-  let is_proven_by_e_matching () =
-    has_quantified_facts && check (make_e_matching_input ~steps text) = Proven
-  in
-  let is_proven_one_conjunct_at_a_time () =
-    match Logic.list_conjunct_queries request.query with
-    | [] -> false
-    | conjuncts -> List.for_all (fun conjunct -> check_query conjunct = Proven) conjuncts
+  let plan =
+    if request.is_refutation then Tactics.plan_refutation ~step_limit request.query
+    else Tactics.plan_proof ~step_limit request.query
   in
   let answer =
-    match check_hashed input_hash input with
-    | Unknown _ as undecided when request.is_refutation -> undecided
-    | Unknown _ when is_proven_from_ground_facts () -> Proven
-    | Unknown Out_of_steps when is_proven_by_e_matching () -> Proven
-    | Unknown Out_of_steps when is_proven_one_conjunct_at_a_time () -> Proven
-    | answer -> answer
+    match plan with
+    | Proven -> Proven
+    | Subgoals goals ->
+        let rec solve_goals = function
+          | [] -> Proven
+          | attempts :: rest -> (
+              match solve_subgoal (Unknown Out_of_steps) attempts with
+              | Proven -> solve_goals rest
+              | other -> other)
+        in
+        solve_goals goals
   in
   { answer; runs = List.rev !runs }
 
@@ -274,7 +290,7 @@ let solve_all ?(find_output = fun _ -> None) solver requests =
             is_claimed)
       in
       if not is_claimed then begin
-        let solved = solve solver ~find_output request ~text ~input ~input_hash in
+        let solved = solve solver ~find_output request in
         Mutex.protect lock (fun () -> Hashtbl.replace solved_by_hash input_hash (Some solved))
       end);
   Array.to_list

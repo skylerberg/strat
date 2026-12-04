@@ -990,11 +990,13 @@ let prune ~find_signature ~list_axioms ~is_written query =
       | Constant _ | Function _ | Datatype _ -> ())
     query.declarations;
   let reached = Symbol_table.create 64 in
+  let pending_symbols = ref [] in
   let rec reach symbols =
     List.iter
       (fun symbol ->
         if not (Symbol_table.mem reached symbol) then begin
           Symbol_table.replace reached symbol ();
+          pending_symbols := symbol :: !pending_symbols;
           Option.iter
             (fun body -> reach (list_declared_symbols ~is_declared body))
             (Symbol_table.find_opt bodies symbol)
@@ -1007,20 +1009,17 @@ let prune ~find_signature ~list_axioms ~is_written query =
     is_declared_function name
     || match find_signature name with Some (_ :: _, _) -> true | Some ([], _) | None -> false
   in
-  let rec needs fact symbols =
+  let rec fact_need fact symbols =
     match fact with
-    | Operation (Implies, [ _; (Forall _ as inner) ]) -> needs inner symbols
-    | Forall _ when is_written fact -> fun () -> List.exists (Symbol_table.mem reached) symbols
+    | Operation (Implies, [ _; (Forall _ as inner) ]) -> fact_need inner symbols
+    | Forall _ when is_written fact -> `Any_symbol symbols
     | Forall (variables, trigger, body) -> (
         match choose_triggers ~is_triggering variables trigger body with
-        | [] -> fun () -> List.exists (Symbol_table.mem reached) symbols
+        | [] -> `Any_symbol symbols
         | triggers ->
-            let triggers =
-              List.map (List.concat_map (list_declared_symbols ~is_declared)) triggers
-            in
-            fun () ->
-              List.exists (fun trigger -> List.for_all (Symbol_table.mem reached) trigger) triggers)
-    | _ -> fun () -> List.exists (Symbol_table.mem reached) symbols
+            `Trigger_groups
+              (List.map (List.concat_map (list_declared_symbols ~is_declared)) triggers))
+    | _ -> `Any_symbol symbols
   in
   let goal_assumptions = assume_conjuncts (list_goal_premises query.goal) in
   let is_vacuous fact = contradicts goal_assumptions (list_premises fact) in
@@ -1043,7 +1042,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
   in
   let describe fact =
     let symbols = list_declared_symbols ~is_declared fact in
-    (symbols, needs fact symbols)
+    (symbols, fact_need fact symbols)
   in
   let stated = List.map describe distinct in
   let take_axioms_of_new_symbols () =
@@ -1060,17 +1059,84 @@ let prune ~find_signature ~list_axioms ~is_written query =
   let query = { query with facts = axioms @ distinct } in
   let facts = Array.of_list (described_axioms @ stated) in
   let is_needed = Array.make (Array.length facts) false in
-  let changed = ref true in
-  while !changed do
-    changed := false;
-    Array.iteri
-      (fun index (symbols, is_ready) ->
-        if (not is_needed.(index)) && is_ready () then begin
-          is_needed.(index) <- true;
-          reach symbols;
-          changed := true
-        end)
-      facts
+  let any_waiters = Symbol_table.create 64 in
+  let group_waiters = Symbol_table.create 32 in
+  let ready_facts = ref [] in
+  let add_waiter table symbol target =
+    let existing = Option.value ~default:[] (Symbol_table.find_opt table symbol) in
+    Symbol_table.replace table symbol (target :: existing)
+  in
+  Array.iteri
+    (fun index (_, need) ->
+      match need with
+      | `Any_symbol symbols ->
+          if List.exists (Symbol_table.mem reached) symbols then
+            ready_facts := index :: !ready_facts
+          else
+            let registered = Symbol_table.create (max 4 (List.length symbols)) in
+            List.iter
+              (fun symbol ->
+                if not (Symbol_table.mem registered symbol) then begin
+                  Symbol_table.replace registered symbol ();
+                  add_waiter any_waiters symbol index
+                end)
+              symbols
+      | `Trigger_groups groups -> (
+          let rec collect_missing acc = function
+            | [] -> `Pending acc
+            | group :: rest ->
+                let seen = Symbol_table.create (max 4 (List.length group)) in
+                let missing =
+                  List.filter
+                    (fun symbol ->
+                      if Symbol_table.mem reached symbol || Symbol_table.mem seen symbol then false
+                      else begin
+                        Symbol_table.replace seen symbol ();
+                        true
+                      end)
+                    group
+                in
+                if missing = [] then `Ready else collect_missing (missing :: acc) rest
+          in
+          match collect_missing [] groups with
+          | `Ready -> ready_facts := index :: !ready_facts
+          | `Pending pending_groups ->
+              List.iter
+                (fun missing ->
+                  let remaining = ref (List.length missing) in
+                  let waiter = (index, remaining) in
+                  List.iter (fun symbol -> add_waiter group_waiters symbol waiter) missing)
+                pending_groups))
+    facts;
+  pending_symbols := [];
+  while !ready_facts <> [] || !pending_symbols <> [] do
+    while !ready_facts <> [] do
+      match !ready_facts with
+      | [] -> ()
+      | fact_index :: rest ->
+          ready_facts := rest;
+          if not is_needed.(fact_index) then begin
+            is_needed.(fact_index) <- true;
+            let symbols, _ = facts.(fact_index) in
+            reach symbols
+          end
+    done;
+    match !pending_symbols with
+    | [] -> ()
+    | symbol :: rest ->
+        pending_symbols := rest;
+        Option.iter
+          (List.iter (fun fact_index ->
+               if not is_needed.(fact_index) then ready_facts := fact_index :: !ready_facts))
+          (Symbol_table.find_opt any_waiters symbol);
+        Option.iter
+          (List.iter (fun (fact_index, remaining) ->
+               if !remaining > 0 then begin
+                 decr remaining;
+                 if !remaining = 0 && not is_needed.(fact_index) then
+                   ready_facts := fact_index :: !ready_facts
+               end))
+          (Symbol_table.find_opt group_waiters symbol)
   done;
   { query with facts = List.filteri (fun index _ -> is_needed.(index)) query.facts }
 
