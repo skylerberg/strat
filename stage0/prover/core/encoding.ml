@@ -150,9 +150,6 @@ let is_hidden_from (lookups : Lookups.t) ~(current : Path.t) (ty : Types.ty) =
       | _ -> false)
   | _ -> false
 
-let is_hidden (environment : State.environment) ty =
-  is_hidden_from environment.lookups ~current:environment.current ty
-
 let find_field_type (environment : State.environment) ty variant field =
   Option.bind (find_constructors environment ty) (fun shape ->
       Option.bind (List.assoc_opt variant shape) (List.assoc_opt field))
@@ -210,8 +207,8 @@ let list_constructors (environment : State.environment) (ty : Types.ty) =
                fields )))
       (find_representation environment ty)
 
-let test_variant (environment : State.environment) ty variant term =
-  if is_hidden environment ty then
+let test_variant (environment : State.environment) query ty variant term =
+  if Query.is_hidden query ty then
     match find_type_interface environment ty with
     | Some ({ shape = Sum variants; _ }, _) -> (
         match

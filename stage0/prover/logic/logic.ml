@@ -914,21 +914,37 @@ let conjoin_condition condition added =
   else if List.for_all (Term_table.mem assumptions.assumed) added_conjuncts then condition
   else condition &&& added
 
-let rec mentions_hidden_member ~is_hidden term =
-  let rec is_hidden_member : symbol -> bool = function
-    | Constructor { type_; _ } | Field { type_; _ } | Discriminant type_ -> is_hidden type_
-    | Named_term named | Lambda { definition = named; _ } -> mentions_hidden_member ~is_hidden named
-    | Lifted inner | Unspecified inner -> is_hidden_member inner
+module Hidden_members = struct
+  type t = { is_hidden_type : Types.ty -> bool; definition_mentions : bool Symbol_table.t }
+
+  let create ~is_hidden =
+    {
+      is_hidden_type = Structural_key.memoize is_hidden;
+      definition_mentions = Symbol_table.create 64;
+    }
+
+  let is_hidden members ty = members.is_hidden_type ty
+
+  let rec is_hidden_member members : symbol -> bool = function
+    | Constructor { type_; _ } | Field { type_; _ } | Discriminant type_ ->
+        members.is_hidden_type type_
+    | (Named_term definition | Lambda { definition; _ }) as name -> (
+        match Symbol_table.find_opt members.definition_mentions name with
+        | Some is_mentioned -> is_mentioned
+        | None ->
+            let is_mentioned = is_mentioned_in members definition in
+            Symbol_table.replace members.definition_mentions name is_mentioned;
+            is_mentioned)
+    | Lifted inner | Unspecified inner -> is_hidden_member members inner
     | _ -> false
-  in
-  let is_found = ref false in
-  iter_subterms
-    (fun ~bound:_ -> function
-      | Symbol name | Apply (name, _) | Is (name, _) ->
-          if (not !is_found) && is_hidden_member name then is_found := true
-      | Integer _ | Boolean _ | Bits _ | Operation _ | Forall _ | Exists _ -> ())
-    term;
-  !is_found
+
+  and is_mentioned_in members term =
+    exists_subterm
+      (function
+        | Symbol name | Apply (name, _) | Is (name, _) -> is_hidden_member members name
+        | Integer _ | Boolean _ | Bits _ | Operation _ | Forall _ | Exists _ -> false)
+      term
+end
 
 let prune ~find_signature ~list_axioms ~is_written query =
   let declared = Symbol_table.create 64 in

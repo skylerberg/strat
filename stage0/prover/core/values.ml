@@ -299,7 +299,7 @@ let state_field_range_of_every_result (environment : State.environment) query ty
               let range =
                 match variant with
                 | Some name ->
-                    Logic.( ==> ) (Encoding.test_variant environment ty name abstracted) range
+                    Logic.( ==> ) (Encoding.test_variant environment query ty name abstracted) range
                 | None -> range
               in
               Query.add_theorem query ~because:Lemma

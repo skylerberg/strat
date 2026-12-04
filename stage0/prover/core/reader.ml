@@ -573,7 +573,7 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
   | Is_variant { place; variant } ->
       let ty = compute_place_type symbolic_state run place in
       ( symbolic_state,
-        Encoding.test_variant symbolic_state.environment ty variant
+        Encoding.test_variant symbolic_state.environment symbolic_state.query ty variant
           (read_place symbolic_state run place) )
   | Copy copied_operand ->
       let declared =
