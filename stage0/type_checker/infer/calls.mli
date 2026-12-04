@@ -1,6 +1,13 @@
-val check_arguments_alone : State.state -> State.env -> Syntax.argument list -> Types.ty -> Types.ty
+val check_arguments_alone :
+  check_expression:State.check_expression ->
+  State.state ->
+  State.env ->
+  Syntax.argument list ->
+  Types.ty ->
+  Types.ty
 
 val check_function_value_call :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   Syntax.expression ->
@@ -9,9 +16,15 @@ val check_function_value_call :
   Types.ty
 
 val check_argument :
-  State.state -> State.env -> Syntax.expression -> Types.parameter_info -> Language.Mode.t
+  check_expression:State.check_expression ->
+  State.state ->
+  State.env ->
+  Syntax.expression ->
+  Types.parameter_info ->
+  Language.Mode.t
 
 val check_arguments :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   Argument_matching.site ->
@@ -23,32 +36,11 @@ val check_arguments :
   has_receiver:bool ->
   (Tables.argument list * string list, Types.ty) result
 
-val check_named_call :
-  State.state ->
-  State.env ->
-  ?expected:Types.ty ->
-  Syntax.expression ->
-  Path.t ->
-  Types.signature ->
-  type_arguments:Syntax.bracket_item list ->
-  Syntax.argument list ->
-  Types.ty
-
 val check_record_update :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   Syntax.expression ->
   Syntax.expression ->
   Syntax.update list ->
-  Types.ty
-
-val construct :
-  State.state ->
-  State.env ->
-  ?expected:Types.ty ->
-  ?type_arguments:Types.argument list ->
-  Syntax.expression ->
-  Path.t ->
-  string option ->
-  Syntax.argument list ->
   Types.ty

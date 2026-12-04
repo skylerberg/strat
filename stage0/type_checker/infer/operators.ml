@@ -25,9 +25,10 @@ let is_integer_operand state (operand : Syntax.expression) type_ =
     (Conversions.read_actual_head state operand type_)
     (Types.integer_types @ [ Integer ])
 
-let rec try_ state env (value : Syntax.expression) (inner : Syntax.expression) =
+let rec try_ ~(check_expression : State.check_expression) state env (value : Syntax.expression)
+    (inner : Syntax.expression) =
   State.reject_in_formula state env (Written value.id) Try_expression;
-  let inner_type = Conversions.read_checked_head state env inner in
+  let inner_type = Conversions.read_checked_head ~check_expression state env inner in
   let output =
     match env.output with
     | Some (Returns output) -> Some (Conversions.read_expected_head state output)
@@ -53,14 +54,14 @@ let rec try_ state env (value : Syntax.expression) (inner : Syntax.expression) =
   | (Types.Error _ | Types.Hole), _ -> inner_type
   | _ -> State.make_error_type state (Try_misused { at = Written value.id })
 
-and check_prefix state env ?expected (value : Syntax.expression) operator
-    (inner : Syntax.expression) =
+and check_prefix ~(check_expression : State.check_expression) state env ?expected
+    (value : Syntax.expression) operator (inner : Syntax.expression) =
   match operator with
   | Syntax.Not ->
-      Hooks.check state env inner Types.bool;
+      Conversions.check_against_type ~check_expression state env inner Types.bool;
       Types.bool
   | Complement ->
-      let type_ = Hooks.check_expression state env ?expected inner in
+      let type_ = check_expression state env ?expected inner in
       infer_integer_result state (Written value.id) type_ ~operator:Complement
   | Negate -> (
       match inner.kind with
@@ -73,7 +74,7 @@ and check_prefix state env ?expected (value : Syntax.expression) operator
           State.record state inner type_;
           type_
       | _ -> (
-          let type_ = Hooks.check_expression state env ?expected inner in
+          let type_ = check_expression state env ?expected inner in
           let resolved = Conversions.read_actual_head state inner type_ in
           match
             if State.is_within state resolved Types.number_types then
@@ -120,36 +121,37 @@ and check_literal_operands state ~left ~right =
 
 and is_hole state type_ = State.resolve state type_ = Types.Hole
 
-and check_operands state env (left : Syntax.expression) (right : Syntax.expression) =
-  let left_type = Hooks.check_expression state env left in
-  let right_type = Hooks.check_expression state env ~expected:left_type right in
+and check_operands ~(check_expression : State.check_expression) state env (left : Syntax.expression)
+    (right : Syntax.expression) =
+  let left_type = check_expression state env left in
+  let right_type = check_expression state env ~expected:left_type right in
   if is_hole state left_type || is_hole state right_type then None else Some (left_type, right_type)
 
 and is_string state (operand : Syntax.expression) type_ =
   let type_ = Conversions.read_actual_head state operand type_ in
   Types.is_well_known String (Types.strip_view type_)
 
-and check_binary state (env : State.env) ?expected (value : Syntax.expression) operator
-    (left : Syntax.expression) (right : Syntax.expression) =
+and check_binary ~(check_expression : State.check_expression) state (env : State.env) ?expected
+    (value : Syntax.expression) operator (left : Syntax.expression) (right : Syntax.expression) =
   match operator with
   | Syntax.Connective _ ->
-      Hooks.check state env left Types.bool;
-      Hooks.check state env right Types.bool;
+      Conversions.check_against_type ~check_expression state env left Types.bool;
+      Conversions.check_against_type ~check_expression state env right Types.bool;
       Types.bool
   | Operation (Bitwise _) ->
-      let left_type = Hooks.check_expression state env ?expected left in
-      let right_type = Hooks.check_expression state env ~expected:left_type right in
+      let left_type = check_expression state env ?expected left in
+      let right_type = check_expression state env ~expected:left_type right in
       check_literal_operands state ~left:left_type ~right:right_type;
       if not (State.unify state left_type right_type) then
         Failures.report_mismatch state (Written right.id) ~expected:left_type ~actual:right_type;
       infer_bitwise_result state (Written value.id) left_type
   | Operation (Shift _) ->
-      let left_type = Hooks.check_expression state env ?expected left in
-      let right_type = Hooks.check_expression state env right in
+      let left_type = check_expression state env ?expected left in
+      let right_type = check_expression state env right in
       infer_shift_result state ~left:(Core.Written left.id, left_type)
         ~right:(Core.Written right.id, right_type)
   | Comparison comparison -> (
-      match check_operands state env left right with
+      match check_operands ~check_expression state env left right with
       | None -> Types.bool
       | Some (left_type, right_type) ->
           check_literal_operands state ~left:left_type ~right:right_type;
@@ -201,7 +203,7 @@ and check_binary state (env : State.env) ?expected (value : Syntax.expression) o
             Types.bool
           end)
   | Operation (Arithmetic arithmetic) -> (
-      match check_operands state env left right with
+      match check_operands ~check_expression state env left right with
       | None -> Types.Hole
       | Some (left_type, right_type) ->
           check_literal_operands state ~left:left_type ~right:right_type;

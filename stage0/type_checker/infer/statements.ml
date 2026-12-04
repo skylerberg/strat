@@ -19,28 +19,31 @@ let statement_diverges (state : State.state) =
       | Some type_ -> Conversions.read_expected_head state type_ = Types.Never
       | None -> false)
 
-let rec check_block_value state env ?expected (written : Syntax.block) =
+let rec check_block_value ~(check_expression : State.check_expression) state env ?expected
+    (written : Syntax.block) =
   let rec infer_statements_value = function
     | [] -> Types.unit
     | [ (last : Syntax.statement) ] -> (
         match last.kind with
-        | Expression value -> Hooks.check_expression state env ?expected value
+        | Expression value -> check_expression state env ?expected value
         | _ ->
-            ignore (check_statement state env last ~last:true);
+            ignore (check_statement ~check_expression state env last ~last:true);
             if statement_diverges state last then Types.Never else Types.unit)
     | (first : Syntax.statement) :: rest ->
         ignore
           (Solver.run_in_statement state env (Written first.id) (fun () ->
-               check_statement state { env with binds_view = false } first ~last:false));
+               check_statement ~check_expression state { env with binds_view = false } first
+                 ~last:false));
         infer_statements_value rest
   in
   infer_statements_value written.statements
 
-and check_statement state env (written : Syntax.statement) ~last : unit =
+and check_statement ~(check_expression : State.check_expression) state env
+    (written : Syntax.statement) ~last : unit =
   match written.kind with
   | Expression value ->
       State.elaborate state written.id Discarded;
-      let type_ = Hooks.check_expression state env value in
+      let type_ = check_expression state env value in
       if not last then
         State.check_when_final state (fun () ->
             let final_type = State.finalize_type state type_ in
@@ -56,10 +59,10 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
             let annotated =
               Interface.Elaborator.elaborate_type (State.read_context state) annotation
             in
-            Hooks.check state env value annotated;
+            Conversions.check_against_type ~check_expression state env value annotated;
             annotated
         | None -> (
-            let type_ = Hooks.check_expression state { env with binds_view = not is_var } value in
+            let type_ = check_expression state { env with binds_view = not is_var } value in
             match written_pattern.kind with
             | Variant _ | Record _ | Tuple _ | Literal (Literal_string _) ->
                 Conversions.read_actual_head state value type_
@@ -71,7 +74,7 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
       end;
       (match else_ with
       | Some block -> (
-          let else_type = check_block_value state env block in
+          let else_type = check_block_value ~check_expression state env block in
           match Conversions.read_expected_head state else_type with
           | Types.Never -> ()
           | _ -> State.report state (Let_else_falls_through { at = Written block.id }))
@@ -88,20 +91,19 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
       Pattern_typing.check_binding_pattern state env written_pattern type_ ~is_var
         ~accepts_tuple_pattern:(Option.is_none annotation) ~mode
   | Assignment { target; operator = Assign; value }
-    when assigns_through_index state env written target value ->
+    when assigns_through_index ~check_expression state env written target value ->
       ()
   | Assignment { target = written_target; operator; value } -> (
       let target_type =
-        Modes.read_mutated_type state written_target
-          (Hooks.check_expression state env written_target)
+        Modes.read_mutated_type state written_target (check_expression state env written_target)
       in
       Modes.mutate state env ~by:Assignment written_target;
       match operator with
       | Assign ->
-          Hooks.check state env value target_type;
+          Conversions.check_against_type ~check_expression state env value target_type;
           Modes.note_owned_value state env value
       | Compound operation -> (
-          let right_type = Hooks.check_expression state env ~expected:target_type value in
+          let right_type = check_expression state env ~expected:target_type value in
           Operators.check_literal_operands state ~left:target_type ~right:right_type;
           match operation with
           | Arithmetic arithmetic ->
@@ -135,7 +137,9 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
       in
       let loop_element = ref None in
       Solver.run_in_statement state env (Written iterable.id) (fun () ->
-          let element, variable_mode = check_loop_iterable state env written ~mode inner in
+          let element, variable_mode =
+            check_loop_iterable ~check_expression state env written ~mode inner
+          in
           (match annotation with
           | Some written_annotation ->
               let annotated =
@@ -164,26 +168,26 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
           Pattern_typing.check_binding_pattern state env written_pattern element ~is_var:false
             ~accepts_tuple_pattern:(Option.is_none annotation) ~mode:variable_mode);
       List.iter
-        (check_loop_clause state
+        (check_loop_clause ~check_expression state
            { env with loop_element = Option.map (State.resolve state) !loop_element })
         clauses;
-      check_loop_body state env body
+      check_loop_body ~check_expression state env body
   | While { condition = test; clauses; body } ->
       State.reject_in_formula state env (Written written.id) While_statement;
       Solver.run_in_statement state env (Written test.id) (fun () ->
-          Hooks.check state env test Types.bool);
-      List.iter (check_loop_clause state env) clauses;
-      check_loop_body state env body
+          Conversions.check_against_type ~check_expression state env test Types.bool);
+      List.iter (check_loop_clause ~check_expression state env) clauses;
+      check_loop_body ~check_expression state env body
   | Concurrent body ->
       State.reject_in_formula state env (Written written.id) Concurrent_block;
       List.iter
         (fun (branch : Syntax.statement) ->
           Solver.run_in_statement state env (Written branch.id) (fun () ->
-              check_statement state env branch ~last:false))
+              check_statement ~check_expression state env branch ~last:false))
         body.statements
-  | Proof body -> check_loop_body state { env with specification = true } body
+  | Proof body -> check_loop_body ~check_expression state { env with specification = true } body
   | Assert { value; by = Some Evaluation } ->
-      Hooks.check state
+      Conversions.check_against_type ~check_expression state
         {
           env with
           specification = false;
@@ -194,15 +198,16 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
         }
         value Types.bool;
       Constant.check_condition state value
-  | Assert { value; by = Some Bit_vector | None } -> Hooks.check state env value Types.bool
+  | Assert { value; by = Some Bit_vector | None } ->
+      Conversions.check_against_type ~check_expression state env value Types.bool
   | Statement_error -> ()
 
-and assigns_through_index state env (written : Syntax.statement) (target : Syntax.expression)
-    (value : Syntax.expression) =
+and assigns_through_index ~(check_expression : State.check_expression) state env
+    (written : Syntax.statement) (target : Syntax.expression) (value : Syntax.expression) =
   match (target.kind, state.resolved.brackets.(target.id)) with
   | Bracket (_, [ Item { kind = Range _; _ } ]), _ -> false
   | Bracket (base, [ Item key ]), (Some Index | None) -> (
-      let base_type = Conversions.read_checked_head state env base in
+      let base_type = Conversions.read_checked_head ~check_expression state env base in
       let { Well_known.owner; name } = Well_known.locate_method Index_assign_assign in
       let trait = make_trait owner in
       match
@@ -217,12 +222,12 @@ and assigns_through_index state env (written : Syntax.statement) (target : Synta
           in
           Modes.mutate state env ~by:Assignment base;
           ignore
-            (Calls.check_argument state env key
+            (Calls.check_argument ~check_expression state env key
                (make_parameter "key"
                   (Solver.resolve_associated_type state base_type index Index_key
                      ~at:(Written key.id))));
           ignore
-            (Calls.check_argument state env value
+            (Calls.check_argument ~check_expression state env value
                (make_parameter "value"
                   (Solver.resolve_associated_type state base_type index Index_output
                      ~at:(Written value.id))));
@@ -236,19 +241,20 @@ and assigns_through_index state env (written : Syntax.statement) (target : Synta
       | _ -> false)
   | _ -> false
 
-and check_loop_body state env (body : Syntax.block) =
+and check_loop_body ~(check_expression : State.check_expression) state env (body : Syntax.block) =
   List.iter
     (fun (written : Syntax.statement) ->
       Solver.run_in_statement state env (Written written.id) (fun () ->
-          check_statement state env written ~last:false))
+          check_statement ~check_expression state env written ~last:false))
     body.statements
 
-and check_loop_clause state env (clause : Syntax.loop_clause) =
+and check_loop_clause ~(check_expression : State.check_expression) state env
+    (clause : Syntax.loop_clause) =
   Clauses.check_under_condition state ~id:clause.id clause.condition (fun () ->
       match clause.kind with
-      | Invariant value -> Clauses.check_condition state env value
-      | Loop_decreases measures -> Clauses.check_measures state env measures
-      | Loop_cost cost -> Clauses.check_cost state env cost)
+      | Invariant value -> Clauses.check_condition ~check_expression state env value
+      | Loop_decreases measures -> Clauses.check_measures ~check_expression state env measures
+      | Loop_cost cost -> Clauses.check_cost ~check_expression state env cost)
 
 and record_loop (state : State.state) (written : Syntax.statement) (loop : Tables.loop) =
   State.elaborate state written.id (Loop loop);
@@ -276,11 +282,11 @@ and find_remaining_call state cursor =
           Some (condition, call)
       | Some _ | None -> None)
 
-and check_loop_iterable state env (written : Syntax.statement) ~mode (iterable : Syntax.expression)
-    =
+and check_loop_iterable ~(check_expression : State.check_expression) state env
+    (written : Syntax.statement) ~mode (iterable : Syntax.expression) =
   match iterable.kind with
   | Range { start = Some _; stop = Some _; inclusive; _ } -> (
-      let range_type = State.normalize state (Hooks.check_expression state env iterable) in
+      let range_type = State.normalize state (check_expression state env iterable) in
       match range_type with
       | Types.Named { arguments = [ Types.Type element ]; _ } ->
           record_integer_range state ~loop:written.id ~owner:Range_of_loop ~admits_integer:false
@@ -289,7 +295,7 @@ and check_loop_iterable state env (written : Syntax.statement) ~mode (iterable :
       | _ -> State.raise_bug "a range is not of the range type")
   | _ -> (
       let at : Core.origin = Written iterable.id in
-      let checked = Conversions.read_checked_head state env iterable in
+      let checked = Conversions.read_checked_head ~check_expression state env iterable in
       let type_ =
         if mode = Language.Mode.Mut then Modes.read_mutated_type state iterable checked else checked
       in

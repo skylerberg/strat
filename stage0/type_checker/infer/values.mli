@@ -1,4 +1,5 @@
 val check_string_literal :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   ?expected:Types.ty ->
@@ -7,6 +8,7 @@ val check_string_literal :
   Types.ty
 
 val check_tuple_literal :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   ?expected:Types.ty ->
@@ -15,6 +17,7 @@ val check_tuple_literal :
   Types.ty
 
 val check_list_literal :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   ?expected:Types.ty ->
@@ -23,6 +26,7 @@ val check_list_literal :
   Types.ty
 
 val check_map_literal :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   ?expected:Types.ty ->
@@ -31,6 +35,7 @@ val check_map_literal :
   Types.ty
 
 val check_lambda :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   ?expected:Types.ty ->
@@ -41,6 +46,7 @@ val check_lambda :
   Types.ty
 
 val check_if :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   ?expected:Types.ty ->
@@ -49,9 +55,16 @@ val check_if :
   Syntax.else_branch option ->
   Types.ty
 
-val check_block : State.state -> State.env -> ?expected:Types.ty -> Syntax.block -> Types.ty
+val check_block :
+  check_expression:State.check_expression ->
+  State.state ->
+  State.env ->
+  ?expected:Types.ty ->
+  Syntax.block ->
+  Types.ty
 
 val match_ :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   ?expected:Types.ty ->
@@ -60,4 +73,9 @@ val match_ :
   Types.ty
 
 val check_collection_element :
-  State.state -> State.env -> quantifier:Syntax.expression -> Syntax.expression -> Types.ty
+  check_expression:State.check_expression ->
+  State.state ->
+  State.env ->
+  quantifier:Syntax.expression ->
+  Syntax.expression ->
+  Types.ty

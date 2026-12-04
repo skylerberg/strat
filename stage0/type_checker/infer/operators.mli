@@ -4,9 +4,16 @@ val infer_bitwise_result : State.state -> Core.origin -> Types.ty -> Types.ty
 val infer_shift_result :
   State.state -> left:Core.origin * Types.ty -> right:Core.origin * Types.ty -> Types.ty
 
-val try_ : State.state -> State.env -> Syntax.expression -> Syntax.expression -> Types.ty
+val try_ :
+  check_expression:State.check_expression ->
+  State.state ->
+  State.env ->
+  Syntax.expression ->
+  Syntax.expression ->
+  Types.ty
 
 val check_prefix :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   ?expected:Types.ty ->
@@ -27,6 +34,7 @@ val check_operator_call :
 val check_literal_operands : State.state -> left:Types.ty -> right:Types.ty -> unit
 
 val check_binary :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   ?expected:Types.ty ->
