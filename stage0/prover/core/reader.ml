@@ -555,7 +555,7 @@ let record_todo (symbolic_state : State.symbolic_state) origin =
   if symbolic_state.is_ghost then Values.note_unfinished symbolic_state
 
 let oblige_unreachable symbolic_state location =
-  Obligations.oblige symbolic_state location Unreachable_reached (Logic.Boolean false)
+  Obligations.reject symbolic_state location Unreachable_reached
 
 let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rvalue)
     ~(site : Invocation.site) =

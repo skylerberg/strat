@@ -69,4 +69,30 @@ let () =
       let query : Logic.query =
         { declarations = [ Logic.Constant (x, Logic.Int) ]; facts; goal = Logic.Boolean true }
       in
-      expect_size_limit_bug query)
+      expect_size_limit_bug query);
+  Harness.test "a comparison of two literals is the Boolean it evaluates to" (fun () ->
+      let folded =
+        [
+          Logic.less (Logic.int 1) (Logic.int 2);
+          Logic.less_equal (Logic.int 2) (Logic.int 2);
+          Logic.not_ (Logic.greater (Logic.int 0) (Logic.int 1));
+          Logic.greater_equal (Logic.int 0) (Logic.int (-1));
+          Logic.not_ (Logic.equal (Logic.int 4) (Logic.int 5));
+          Logic.not_ (Logic.equal (Logic.Boolean true) (Logic.Boolean false));
+        ]
+      in
+      if List.exists (fun term -> term <> Logic.Boolean true) folded then
+        Harness.fail "a comparison of literals stayed an operation: %s"
+          (String.concat ", " (List.map Logic.show_term folded)));
+  Harness.test "a truncated division by a positive literal tests only the dividend's sign"
+    (fun () ->
+      let x = Logic.Symbol (variable "x") in
+      let divide dividend = Logic.Operation (Div, [ dividend; Logic.int 3 ]) in
+      let expected =
+        Logic.ite
+          (Logic.greater_equal x (Logic.int 0))
+          (divide x)
+          (Logic.negate (divide (Logic.negate x)))
+      in
+      let actual = Logic.truncated_divide x (Logic.int 3) in
+      if actual <> expected then Harness.fail "divided as %s" (Logic.show_term actual))

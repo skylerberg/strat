@@ -320,10 +320,7 @@ let make_obligation query ~find_signature ~list_axioms ~list_constructors ~condi
              | Logic.Function (symbol, _, _) -> Tables.Symbol_table.find_opt query.withheld symbol
              | Constant _ | Definition _ | Datatype _ -> None)
            pruned.declarations);
-    refutation =
-      (match goal with
-      | Logic.Boolean false -> None
-      | _ -> Some (Logic.( ==> ) condition (Logic.not_ goal)));
+    refutation = Some (Logic.( ==> ) condition (Logic.not_ goal));
     has_run_result = run_facts <> [];
     failed_runs =
       List.filter_map
