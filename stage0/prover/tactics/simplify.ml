@@ -108,15 +108,17 @@ let collect_aliases_from_fact fact aliases constants definitions =
     (Logic.list_conjuncts fact)
 
 let substitute_aliases_and_constants term aliases constants =
-  Logic.map_bottom_up
-    (function
-      | Logic.Symbol symbol -> (
-          let root = resolve_alias aliases symbol in
-          match Symbol_table.find_opt constants root with
-          | Some value -> Logic.Integer value
-          | None -> Logic.Symbol root)
-      | node -> node)
-    term
+  if Symbol_table.length aliases = 0 && Symbol_table.length constants = 0 then term
+  else
+    Logic.map_bottom_up
+      (function
+        | Logic.Symbol symbol -> (
+            let root = resolve_alias aliases symbol in
+            match Symbol_table.find_opt constants root with
+            | Some value -> Logic.Integer value
+            | None -> Logic.Symbol root)
+        | node -> node)
+      term
 
 let expand_definitions term definitions =
   if Symbol_table.length definitions = 0 then term
@@ -137,24 +139,29 @@ let expand_definitions term definitions =
     expand term 0
 
 let record_linear_less_equal left right offset context =
-  let offset_big = Z.of_int offset in
-  context.edges <- { left; right; bound = Z.neg offset_big } :: context.edges;
-  let terms, constant = Logic.linearize (Logic.subtract left right) in
-  let total_constant = Z.add constant offset_big in
-  match terms with
-  | [ (atom, coefficient) ] ->
-      if Z.equal coefficient Z.one then
-        ignore (tighten_upper context.upper atom (Z.neg total_constant))
-      else if Z.equal coefficient Z.minus_one then
-        ignore (tighten_lower context.lower atom total_constant)
-  | [ (first_atom, first_coeff); (second_atom, second_coeff) ] ->
-      if Z.equal first_coeff Z.one && Z.equal second_coeff Z.minus_one then
-        context.edges <-
-          { left = first_atom; right = second_atom; bound = Z.neg total_constant } :: context.edges
-      else if Z.equal first_coeff Z.minus_one && Z.equal second_coeff Z.one then
-        context.edges <-
-          { left = second_atom; right = first_atom; bound = Z.neg total_constant } :: context.edges
-  | _ -> ()
+  if List.length context.edges >= 128 then ()
+  else begin
+    let offset_big = Z.of_int offset in
+    context.edges <- { left; right; bound = Z.neg offset_big } :: context.edges;
+    let terms, constant = Logic.linearize (Logic.subtract left right) in
+    let total_constant = Z.add constant offset_big in
+    match terms with
+    | [ (atom, coefficient) ] ->
+        if Z.equal coefficient Z.one then
+          ignore (tighten_upper context.upper atom (Z.neg total_constant))
+        else if Z.equal coefficient Z.minus_one then
+          ignore (tighten_lower context.lower atom total_constant)
+    | [ (first_atom, first_coeff); (second_atom, second_coeff) ] ->
+        if Z.equal first_coeff Z.one && Z.equal second_coeff Z.minus_one then
+          context.edges <-
+            { left = first_atom; right = second_atom; bound = Z.neg total_constant }
+            :: context.edges
+        else if Z.equal first_coeff Z.minus_one && Z.equal second_coeff Z.one then
+          context.edges <-
+            { left = second_atom; right = first_atom; bound = Z.neg total_constant }
+            :: context.edges
+    | _ -> ()
+  end
 
 let record_fact_bounds fact context =
   List.iter
@@ -307,40 +314,43 @@ let rewrite_bitvec_roundtrips term context =
 let linear_upper_bound_with_edges terms constant offset context =
   let entries = Array.of_list terms in
   let count = Array.length entries in
-  let used = Array.make count false in
-  let total = ref (Z.add constant offset) in
-  for first_index = 0 to count - 1 do
-    let first_atom, first_coeff = entries.(first_index) in
-    if (not used.(first_index)) && Z.equal first_coeff Z.one then
-      let second_index = ref 0 in
-      while !second_index < count && not used.(first_index) do
-        let second_atom, second_coeff = entries.(!second_index) in
-        if (not used.(!second_index)) && Z.equal second_coeff Z.minus_one then
-          Option.iter
-            (fun bound ->
-              total := Z.add !total bound;
-              used.(first_index) <- true;
-              used.(!second_index) <- true)
-            (difference_bound first_atom second_atom context);
-        incr second_index
-      done
-  done;
-  let rec sum index acc =
-    if index >= count then Some acc
-    else if used.(index) then sum (index + 1) acc
-    else
-      let atom, coefficient = entries.(index) in
-      if Z.gt coefficient Z.zero then
-        match Term_table.find_opt context.upper atom with
-        | Some bound -> sum (index + 1) (Z.add acc (Z.mul coefficient bound))
-        | None -> None
-      else if Z.lt coefficient Z.zero then
-        match Term_table.find_opt context.lower atom with
-        | Some bound -> sum (index + 1) (Z.add acc (Z.mul coefficient bound))
-        | None -> None
-      else sum (index + 1) acc
-  in
-  sum 0 !total
+  if count > 8 || List.length context.edges > 64 then None
+  else begin
+    let used = Array.make count false in
+    let total = ref (Z.add constant offset) in
+    for first_index = 0 to count - 1 do
+      let first_atom, first_coeff = entries.(first_index) in
+      if (not used.(first_index)) && Z.equal first_coeff Z.one then
+        let second_index = ref 0 in
+        while !second_index < count && not used.(first_index) do
+          let second_atom, second_coeff = entries.(!second_index) in
+          if (not used.(!second_index)) && Z.equal second_coeff Z.minus_one then
+            Option.iter
+              (fun bound ->
+                total := Z.add !total bound;
+                used.(first_index) <- true;
+                used.(!second_index) <- true)
+              (difference_bound first_atom second_atom context);
+          incr second_index
+        done
+    done;
+    let rec sum index acc =
+      if index >= count then Some acc
+      else if used.(index) then sum (index + 1) acc
+      else
+        let atom, coefficient = entries.(index) in
+        if Z.gt coefficient Z.zero then
+          match Term_table.find_opt context.upper atom with
+          | Some bound -> sum (index + 1) (Z.add acc (Z.mul coefficient bound))
+          | None -> None
+        else if Z.lt coefficient Z.zero then
+          match Term_table.find_opt context.lower atom with
+          | Some bound -> sum (index + 1) (Z.add acc (Z.mul coefficient bound))
+          | None -> None
+        else sum (index + 1) acc
+    in
+    sum 0 !total
+  end
 
 let is_less_equal_discharged left right offset context =
   let offset_big = Z.of_int offset in
@@ -393,11 +403,25 @@ let split_implication_premises goal =
 let rebuild_implication premises conclusion =
   List.fold_right (fun premise acc -> Logic.( ==> ) premise acc) premises conclusion
 
+let rec is_dischargeable_shape = function
+  | Logic.Boolean _ -> true
+  | Logic.Operation (And, [ left; right ]) ->
+      is_dischargeable_shape left && is_dischargeable_shape right
+  | Logic.Operation ((Less | Less_equal | Greater | Greater_equal | Equal), _) -> true
+  | _ -> false
+
+let has_bitvec_roundtrip term =
+  Logic.exists_subterm
+    (function Logic.Operation (Bv2nat, [ Logic.Operation (Int2bv _, _) ]) -> true | _ -> false)
+    term
+
 type simplified = Discharged | Remaining of Logic.query
 
 let simplify_for_proof (query : Logic.query) =
   let premises, conclusion = split_implication_premises query.goal in
   if query.facts = [] && premises = [] then Remaining query
+  else if (not (is_dischargeable_shape conclusion)) && not (has_bitvec_roundtrip conclusion) then
+    Remaining query
   else
     let context = build_bounds (query.facts @ premises) in
     let aliased_conclusion =
