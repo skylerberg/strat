@@ -337,10 +337,9 @@ let walk_definition_children visit (definition : Syntax.definition) =
               walk_block visit law.body
           | Trait_member_error -> ())
         members
-  | Impl { trait_; type_; uses; members; _ } ->
+  | Impl { trait_; type_; members } ->
       walk_path_type visit trait_;
       walk_type_head visit type_;
-      List.iter (walk_capability_reference visit) uses;
       List.iter
         (fun (member : Syntax.impl_member Syntax.node) ->
           match member.kind with
@@ -352,6 +351,10 @@ let walk_definition_children visit (definition : Syntax.definition) =
               List.iter (walk_capability_use visit) capabilities
           | Impl_member_error -> ())
         members
+  | Capability_impl { capability; type_; uses; _ } ->
+      walk_path_type visit capability;
+      walk_type_head visit type_;
+      List.iter (walk_capability_reference visit) uses
   | Capability { name; _ } -> visit.name name
   | Constant { name; type_; value } ->
       walk_definition_name visit name;

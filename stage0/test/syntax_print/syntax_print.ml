@@ -487,16 +487,9 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
                 | Trait_member_error -> "error")
               trait_members
           @ methods)
-    | Impl { trait_; type_; uses; members = impl_members; _ } ->
+    | Impl { trait_; type_; members = impl_members } ->
         make_form "impl"
-          ([
-             show_path_type trait_;
-             "for";
-             show_type_head type_;
-             (match uses with
-             | [] -> ""
-             | _ -> make_form "uses" (list show_capability_reference uses));
-           ]
+          ([ show_path_type trait_; "for"; show_type_head type_ ]
           @ show_members
               (function
                 | Syntax.Associated_definition (name, type_) ->
@@ -506,6 +499,18 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
                       (name.text :: "=" :: list show_capability_use capabilities)
                 | Impl_member_error -> "error")
               impl_members
+          @ methods)
+    | Capability_impl { capability; type_; uses; members = capability_members } ->
+        make_form "impl capability"
+          ([
+             show_path_type capability;
+             "for";
+             show_type_head type_;
+             (match uses with
+             | [] -> ""
+             | _ -> make_form "uses" (list show_capability_reference uses));
+           ]
+          @ show_members (function Syntax.Capability_member_error -> "error") capability_members
           @ methods)
     | Capability { name; members = capability_members } ->
         make_form "capability"

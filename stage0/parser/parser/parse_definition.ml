@@ -301,21 +301,33 @@ let parse_trait cursor ~name =
 
 let parse_impl cursor =
   Cursor.advance cursor;
-  (match if Cursor.is_punctuation cursor Less then Cursor.find_angle_closer cursor else None with
-  | Some closer ->
-      Habits.report_impl_parameters cursor ~opening:(Cursor.peek cursor);
-      Cursor.skip_to cursor (closer + 1)
-  | None -> ());
-  let trait_ = Parse_expression.parse_path_type cursor in
-  Cursor.expect_keyword cursor For;
-  let type_ = parse_type_head cursor in
-  let uses =
-    if Cursor.accept_keyword cursor Uses then Parse_expression.parse_capability_list cursor else []
-  in
-  let members, methods =
-    parse_members cursor ~parse_member:parse_impl_member ~error:Impl_member_error
-  in
-  (Syntax.Impl { trait_; type_; uses; members }, methods)
+  if Cursor.accept_keyword cursor Capability then begin
+    let capability = Parse_expression.parse_path_type cursor in
+    Cursor.expect_keyword cursor For;
+    let type_ = parse_type_head cursor in
+    let uses =
+      if Cursor.accept_keyword cursor Uses then Parse_expression.parse_capability_list cursor
+      else []
+    in
+    let members, methods =
+      parse_members cursor ~parse_member:parse_capability_member ~error:Capability_member_error
+    in
+    (Syntax.Capability_impl { capability; type_; uses; members }, methods)
+  end
+  else begin
+    (match if Cursor.is_punctuation cursor Less then Cursor.find_angle_closer cursor else None with
+    | Some closer ->
+        Habits.report_impl_parameters cursor ~opening:(Cursor.peek cursor);
+        Cursor.skip_to cursor (closer + 1)
+    | None -> ());
+    let trait_ = Parse_expression.parse_path_type cursor in
+    Cursor.expect_keyword cursor For;
+    let type_ = parse_type_head cursor in
+    let members, methods =
+      parse_members cursor ~parse_member:parse_impl_member ~error:Impl_member_error
+    in
+    (Syntax.Impl { trait_; type_; members }, methods)
+  end
 
 let parse_capability cursor ~name =
   let members, methods =
@@ -372,7 +384,7 @@ let parse_top_level cursor ~parse_function =
     (match (visibility, opaque, kind) with
     | _, None, _
     | Some Public_opaque, Some _, Either.Left (Syntax.Type_definition _, _)
-    | _, Some _, Left ((Impl _ | Test _ | Law_proof _), _) ->
+    | _, Some _, Left ((Impl _ | Capability_impl _ | Test _ | Law_proof _), _) ->
         ()
     | _, Some opaque, _ -> Cursor.report cursor opaque.span Misplaced_opaque);
     if not (Cursor.is_at_end cursor) then Cursor.fail cursor Line_break_after_definition;

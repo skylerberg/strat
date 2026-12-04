@@ -263,7 +263,7 @@ let check_definition cursor (definition : Syntax.definition) =
               check_block cursor (enter_specification plain) law.body
           | Associated_type _ | Associated_capability _ | Trait_member_error -> ())
         members
-  | Impl { trait_; type_; members; _ } ->
+  | Impl { trait_; type_; members } ->
       check_header_trait cursor ~is_law_proof:false trait_;
       check_generic_parameters cursor type_.generics;
       List.iter
@@ -272,6 +272,9 @@ let check_definition cursor (definition : Syntax.definition) =
           | Associated_definition (_, type_) -> check_types cursor plain type_
           | Capability_definition _ | Impl_member_error -> ())
         members
+  | Capability_impl { capability; type_; _ } ->
+      check_header_trait cursor ~is_law_proof:false capability;
+      check_generic_parameters cursor type_.generics
   | Capability _ -> ()
   | Constant { type_; value; _ } ->
       check_types cursor plain type_;

@@ -340,8 +340,10 @@ let () =
          \  { todo }\n\
           }\n")
         "types.impl_modifies" ~says:"names `log.total` in `modifies`");
-  Harness.test "a trait's impl cannot have uses" (fun () ->
-      expect_one_diagnostic Fixtures.Interface.equal_impl_with_uses "types.impl_uses");
+  Harness.test "a trait impl cannot implement a capability" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.trait_impl_for_capability "types.not_a_trait");
+  Harness.test "a capability impl cannot implement a trait" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.capability_impl_for_trait "types.not_a_capability");
   Harness.test "a capability's impl takes a receiver and may have uses" (fun () ->
       expect_no_diagnostics [ ("app.main", Fixtures.Interface.clock_impl_using_random) ]);
   Harness.test "a capability's impl method may repeat its impl's uses" (fun () ->

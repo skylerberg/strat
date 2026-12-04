@@ -1360,7 +1360,6 @@ let make_impl_top_levels ~type_item ~entry_span ~trait_path ~type_path ~generics
             trait_ = resolved_path_type writer trait_path;
             type_ =
               { path = resolved_path writer type_path; generics = impl_generics; id = id writer };
-            uses = [];
             members = [];
           };
       id = id writer;

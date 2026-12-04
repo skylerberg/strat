@@ -303,11 +303,12 @@ type definition_kind =
       requires : path_type list;
       members : trait_member node list;
     }
-  | Impl of {
-      trait_ : path_type;
+  | Impl of { trait_ : path_type; type_ : type_head; members : impl_member node list }
+  | Capability_impl of {
+      capability : path_type;
       type_ : type_head;
       uses : capability_reference list;
-      members : impl_member node list;
+      members : capability_member node list;
     }
   | Capability of { name : name; members : capability_member node list }
   | Constant of { name : definition_name; type_ : type_expression; value : expression }
