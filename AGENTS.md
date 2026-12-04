@@ -315,9 +315,6 @@ change under `stage1/` alone therefore merges without waiting for CI.
 - A change that only alters what compiles, such as a moved module or an
   edited `dune` file, needs the build and nothing else.
 - A change to documents alone needs no local check.
-- Do not build or run the stage1 driver. At its present maturity a build
-  of it takes too long for routine testing. `truss test` of a package
-  builds only the code that the package's tests reach.
 - Do not run the tests of `stage1/toolchain/probes` unless the user asks
   for them, even for a change that edits them. At present they take too
   long to run on the development machine.
