@@ -236,6 +236,25 @@ let is_disconnected client =
   | exception Unix.Unix_error (EINTR, _, _) -> false
   | exception Unix.Unix_error _ -> true
 
+let answer ~key ~handle client =
+  let input = Unix.in_channel_of_descr client in
+  let output = Unix.out_channel_of_descr client in
+  let send_unless_disconnected message = try send output message with Sys_error _ -> () in
+  match Marshal.from_channel input with
+  | exception (End_of_file | Failure _ | Sys_error _) -> ()
+  | request -> (
+      let report_progress text = send_unless_disconnected (Progress text) in
+      try
+        send_unless_disconnected
+          (Final
+             (Database.with_cancellation
+                (fun () -> is_disconnected client)
+                (fun () -> handle ~report_progress request)))
+      with
+      | Database.Cancelled -> ()
+      | failure ->
+          Printf.eprintf "Cannot answer a request for %s: %s\n%!" key (Printexc.to_string failure))
+
 let serve_on ~key ~identity ~is_alive ~collect ~list_watcher_descriptors ~propagate ~handle ~save
     ~close server_path path socket =
   let lock = Lock_file.acquire (server_path ^ ".lock") in
@@ -256,20 +275,7 @@ let serve_on ~key ~identity ~is_alive ~collect ~list_watcher_descriptors ~propag
         | exception Unix.Unix_error _ -> ()
         | client, _ ->
             last := Unix.time ();
-            let input = Unix.in_channel_of_descr client in
-            let output = Unix.out_channel_of_descr client in
-            (try
-               let request = Marshal.from_channel input in
-               let report_progress text =
-                 try send output (Progress text) with Sys_error _ -> ()
-               in
-               let response =
-                 Database.with_cancellation
-                   (fun () -> is_disconnected client)
-                   (fun () -> handle ~report_progress request)
-               in
-               send output (Final response)
-             with _ -> ());
+            answer ~key ~handle client;
             (try Unix.close client with Unix.Unix_error _ -> ());
             (try save () with failure -> prerr_endline (Printexc.to_string failure));
             Gc.compact ()));
@@ -308,18 +314,21 @@ let serve ~key ~is_alive ~collect ~list_watcher_descriptors ~propagate ~handle ~
       serve_on ~key ~identity ~is_alive ~collect ~list_watcher_descriptors ~propagate ~handle ~save
         ~close server_path path socket
 
+let locate_log directory = Filename.concat directory "server.log"
+
 let start directory program key socket =
-  let log = Filename.concat directory "server.log" in
   match Unix.fork () with
   | 0 -> (
       ignore (Unix.setsid ());
       match Unix.fork () with
       | 0 ->
-          let out = Unix.openfile log [ O_WRONLY; O_CREAT; O_APPEND ] 0o644 in
+          let out = Unix.openfile (locate_log directory) [ O_WRONLY; O_CREAT; O_APPEND ] 0o644 in
           Unix.dup2 socket Unix.stdin;
           Unix.dup2 out Unix.stdout;
           Unix.dup2 out Unix.stderr;
-          (try Unix.execv program [| program; "__serve"; key |]
+          (try
+             Unix.chdir "/";
+             Unix.execv program [| program; "__serve"; key |]
            with Unix.Unix_error (error, _, _) ->
              File_system.write_all Unix.stderr
                (Printf.sprintf "Cannot start %s: %s.\n" program (Unix.error_message error)));
@@ -372,8 +381,10 @@ let call_starting ~program ?(start_server = true) ~key ~report_progress request 
   | exception _ ->
       (try Unix.close socket with Unix.Unix_error _ -> ());
       Error
-        "the background process ended while answering; see its log in the cache's servers \
-         directory."
+        (Printf.sprintf
+           "The background process closed the connection without an answer; see %s, or try \
+            --no-server."
+           (locate_log directory))
 
 let call ?start_server ~key ~report_progress request =
   call_starting ~program:(locate_executable ()) ?start_server ~key ~report_progress request
