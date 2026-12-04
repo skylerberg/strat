@@ -1468,3 +1468,40 @@ let () =
   expect_rejected "a wrapper with an `indirect` variant cannot derive `ViewByValue`"
     "type Boxed[Value] =\n  | Empty\n  | indirect Held(value: Value)\n  derives ViewByValue\n"
     ~says:"The variant `Held` is `indirect`"
+
+let () =
+  let set_up_join app_text =
+    Support.setup
+      ~dependencies:[ ("app", "lib") ]
+      [
+        ("lib.join", "public trait Join[Left, Right] {}\n");
+        ("app.main", "use lib.join\n\ntype Local(count: Int64)\n\n" ^ app_text);
+      ]
+  in
+  let find_join packages type_ arguments =
+    Interface.Impls.find_evidence (make_interface packages)
+      ~list_bounds:Interface.Impls.list_no_bounds type_
+      {
+        trait = Top { module_ = Support.parse_module "lib.join"; name = "Join" };
+        trait_arguments = List.map (fun argument -> Types.Type argument) arguments;
+        associated = [];
+      }
+  in
+  let local = Types.make_named (app "Local") [] in
+  Harness.test "an impl that breaks the location rule implements nothing" (fun () ->
+      let packages = set_up_join "impl join.Join[Element, Int64] for Option[Element] {}\n" in
+      if Option.is_some (find_join packages (option local) [ local; int64 ]) then
+        Harness.fail "found an impl");
+  Harness.test "an impl placed by a trait argument is found through that argument" (fun () ->
+      let packages = set_up_join "impl join.Join[Local, Element] for Option[Element] {}\n" in
+      if Option.is_none (find_join packages (option int64) [ local; int64 ]) then
+        Harness.fail "no impl");
+  Harness.test "an impl placed by a trait argument is not found while that argument is unknown"
+    (fun () ->
+      let packages =
+        set_up_join
+          "type Other(count: Int64)\n\nimpl join.Join[Local, Element] for Option[Element] {}\n"
+      in
+      let other = Types.make_named (app "Other") [] in
+      if Option.is_some (find_join packages (option other) [ Types.Variable 0; other ]) then
+        Harness.fail "found an impl")
