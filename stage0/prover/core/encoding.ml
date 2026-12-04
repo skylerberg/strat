@@ -179,7 +179,7 @@ let sort_of (ty : Types.ty) : Logic.sort =
   else
     match (ty, find_float_format ty) with
     | _, Some (exponent, significand) -> Float (exponent, significand)
-    | Function function_type, _ -> Function_sort (List.length function_type.inputs)
+    | Function function_type, _ -> Function_sort (List.length function_type.parameters)
     | _ -> Type_sort ty
 
 let list_constructors (environment : State.environment) (ty : Types.ty) =

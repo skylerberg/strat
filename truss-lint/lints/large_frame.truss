@@ -1,0 +1,317 @@
+use codegen.memory_layout
+use codegen.monomorphic
+use mir.call_edges
+use mir.mir
+use mir.moves
+use mir.reachable
+use pipeline
+use standard_library.libc
+use support.path
+use support.source
+use type_checker.core
+use type_checker.core_walk
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+let smallest_reported_frame_size: UInt64 = 65536
+
+let smallest_reported_recursive_frame_size: UInt64 = 4096
+
+let largest_labeled_local_count: UInt64 = 2
+
+type FrameLocal(size: UInt64, origin: core.Origin)
+
+type FrameEstimate(size: UInt64, largest_locals: List[FrameLocal])
+
+type CallTargetCollector(targets: List[core.Target[core.Operand]])
+
+impl core_walk.Visitor for CallTargetCollector {
+  fn visit_expression(mut self, expression: core.Expression) {
+    if expression.kind is Call(call) {
+      mut self.targets.push(call.callee.target.copy())
+    }
+  }
+}
+
+fn mentions_parameter_argument(argument: types.Argument) -> Bool
+  uses RunForever
+{
+  match argument {
+    Type(type_value) => mentions_parameter(type_value)
+    Value(ValueParameter(_)) => true
+    Value(_) => false
+  }
+}
+
+fn mentions_parameter_capability(capability_use: types.CapabilityUse) -> Bool
+  uses RunForever
+{
+  let is_parameter_base = match capability_use.base {
+    CapabilityParameter(_) | CapabilityProjection(..) | CapabilityVariable(_) => true
+    BuiltIn(_) | Capability(_) | CapabilityError(_) => false
+  }
+  let is_parameter_condition = match capability_use.condition {
+    UnlessBounds(condition) =>
+      condition.any(fn(bound_condition) { mentions_parameter(bound_condition.subject) })
+    Unconditional | UnlessValues => false
+  }
+  is_parameter_base || is_parameter_condition
+}
+
+fn mentions_parameter(type_value: types.Type) -> Bool
+  uses RunForever
+{
+  match type_value {
+    Parameter(_) | Projection(..) => true
+    Named(arguments, ..) => arguments.any(fn(argument) { mentions_parameter_argument(argument) })
+    Function(function_type) =>
+      function_type.parameters.any(fn(parameter) { mentions_parameter(parameter.value) })
+        || mentions_parameter(function_type.return_type)
+        || types.list_uses(function_type.used_capabilities).any(fn(capability_use) { mentions_parameter_capability(capability_use) })
+    Tuple(elements) => elements.any(fn(element) { mentions_parameter(element) })
+    Never | Integer | Variable(_) | Hole | Error(_) => false
+  }
+}
+
+fn has_frame_storage(analysis: moves.Analysis, body: mir.GraphBody, local: UInt64) -> Bool {
+  moves.owns(analysis, local) && !body.parameters.contains(local) && !body.captures.contains(local)
+}
+
+fn list_live_locals(liveness: moves.Liveness, block: UInt64, step: UInt64, stored_locals: List[UInt64]) -> List[UInt64] {
+  var live_locals: List[UInt64] = []
+  for local in stored_locals {
+    let is_live_before = step > 0 && liveness.is_live_after(block, step: step - 1, local: local)
+    if is_live_before || liveness.is_live_after(block, step, local) {
+      mut live_locals.push(local)
+    }
+  }
+  live_locals
+}
+
+fn estimate_frame(
+  frontend: pipeline.FrontendOutput,
+  layouts: mut memory_layout.LayoutEnvironment,
+  context: monomorphic.Context,
+  bounds: interface.Bounds,
+  body: mir.GraphBody,
+) -> Option[FrameEstimate]
+  uses Panic, RunForever
+{
+  let analysis = moves.analyse_with(
+    body,
+    tracks: fn(_) { true },
+    find_passed: fn(_) { None },
+    is_moving: fn(operand_type) {
+      !is_plain_type(frontend.interface_table, frontend.declaration_table, frontend.member_table, frontend.impl_table, bounds, operand_type)
+    },
+  )
+  var stored_locals: List[UInt64] = []
+  var sizes: Map[UInt64, UInt64] = Map.with_capacity(body.locals.length())
+  for local, info in body.locals.enumerate() {
+    if has_frame_storage(analysis, body, local) {
+      if mentions_parameter(info.local_type) {
+        return None
+      }
+      mut sizes.insert(local, mut layouts.size_of(monomorphic.ground_type(context, types.Substitution.default(), info.local_type)))
+      mut stored_locals.push(local)
+    }
+  }
+  let liveness = moves.compute_live_after(analysis, body)
+  var peak_size: UInt64 = 0
+  var peak_locals: List[UInt64] = []
+  for block, basic in body.blocks.enumerate() {
+    for step in 0..basic.statements.length().saturating_add(1) {
+      let live_locals = list_live_locals(liveness, block, step, stored_locals)
+      var live_size: UInt64 = 0
+      for local in live_locals {
+        if sizes.get(local) is Some(local_size) {
+          live_size = live_size.saturating_add(local_size)
+        }
+      }
+      if live_size > peak_size {
+        peak_size = live_size
+        peak_locals = own live_locals
+      }
+    }
+  }
+  var frame_locals: List[FrameLocal] = []
+  for local in peak_locals {
+    if sizes.get(local) is Some(local_size) && body.locals.get(local) is Some(info) {
+      mut frame_locals.push(FrameLocal(size: local_size, origin: info.origin.copy()))
+    }
+  }
+  mut frame_locals.sort_by_key_stable(fn(frame_local) { frame_local.size })
+  var largest_locals: List[FrameLocal] = []
+  for frame_local in frame_locals.reversed() {
+    if largest_locals.length() < largest_labeled_local_count && frame_local.origin is Written(_) {
+      mut largest_locals.push(frame_local.copy())
+    }
+  }
+  Some(FrameEstimate(size: peak_size, own largest_locals))
+}
+
+fn list_callees(frontend: pipeline.FrontendOutput, form: core.Definition) -> List[names.DefinitionId]
+  uses Panic, RunForever
+{
+  var collector = CallTargetCollector(targets: [])
+  core_walk.walk_definition(mut collector, form)
+  var callees: List[names.DefinitionId] = []
+  for target in collector.targets {
+    let resolution = call_edges.resolve_callee(
+      frontend.interface_table,
+      frontend.declaration_table,
+      frontend.member_table,
+      frontend.impl_table,
+      frontend.intrinsic_table,
+      instance: types.Substitution.default(),
+      target: target,
+    )
+    if resolution.target is Some(callee) && !callees.contains(callee) {
+      mut callees.push(callee)
+    }
+  }
+  callees
+}
+
+fn find_cycle_step(
+  calls: Map[names.DefinitionId, List[names.DefinitionId]],
+  function: names.DefinitionId,
+) -> Option[names.DefinitionId]
+  uses RunForever
+{
+  let Some(direct_callees) = calls.get(function) else {
+    return None
+  }
+  if direct_callees.contains(function) {
+    return Some(function)
+  }
+  var first_steps: Map[names.DefinitionId, names.DefinitionId] = Map.with_capacity(16)
+  var pending: List[names.DefinitionId] = []
+  for callee in direct_callees {
+    mut first_steps.insert(callee, callee)
+    mut pending.push(callee)
+  }
+  var position: UInt64 = 0
+  while pending.get(position) is Some(current) {
+    position = position.saturating_add(1)
+    let Some(first_step) = first_steps.get(current) else {
+      continue
+    }
+    let Some(next_callees) = calls.get(current) else {
+      continue
+    }
+    for callee in next_callees {
+      if callee == function {
+        return Some(first_step)
+      }
+      if first_steps.get(callee) is None {
+        mut first_steps.insert(callee, first_step)
+        mut pending.push(callee)
+      }
+    }
+  }
+  None
+}
+
+fn locate_function_name(file_table: names.FileTable, function: names.DefinitionId) -> source.Span
+  uses Panic
+{
+  match find_signature(file_table.read_definition(function)) {
+    Some(signature) => file_table.locate(function, node: names.extract_signature_name(signature).id)
+    None => file_table.locate_definition(function)
+  }
+}
+
+fn describe_frame(
+  declaration_table: names.DeclarationTable,
+  function: names.DefinitionId,
+  size: UInt64,
+  cycle_step: Option[names.DefinitionId],
+) -> String {
+  let shown = declaration_table.show(function)
+  match cycle_step {
+    Some(step) if step == function => "`${shown}` calls itself, and its locals take about ${size} bytes of its frame in each call"
+    Some(step) =>
+      "`${shown}` calls itself through `${declaration_table.show(step)}`, and its locals take about ${size} bytes of its frame in each call"
+    None => "the locals of `${shown}` take about ${size} bytes of its frame"
+  }
+}
+
+public fn check_frame_sizes(frontend: pipeline.FrontendOutput, system: libc.System, packages: List[path.Package]) -> List[Finding]
+  uses Panic, RunForever
+{
+  var functions: List[names.DefinitionId] = []
+  for definition in list_written_definitions(frontend.declaration_table, packages) {
+    if frontend.inferences.find_checked(definition) is Some(_) {
+      mut functions.push(definition)
+    }
+  }
+  var mir_table = mir.MirTable.default()
+  reachable.lower_checked(
+    frontend.interface_table,
+    frontend.declaration_table,
+    mut mir_table,
+    frontend.inferences,
+    functions,
+    report_progress: fn(_, _, _) {},
+  )
+  let context = monomorphic.Context(
+    declaration_table: frontend.declaration_table,
+    member_table: frontend.member_table,
+    impl_table: frontend.impl_table,
+    interface_table: frontend.interface_table,
+  )
+  var layouts = memory_layout.LayoutEnvironment.create(
+    system,
+    compute_shape: fn(type_value) {
+      compute_shape_with_empty_todo_types(
+        frontend.declaration_table,
+        frontend.member_table,
+        frontend.impl_table,
+        frontend.interface_table,
+        type_value,
+      )
+    },
+  )
+  var estimates: Map[names.DefinitionId, FrameEstimate] = Map.with_capacity(functions.length())
+  var calls: Map[names.DefinitionId, List[names.DefinitionId]] = Map.with_capacity(functions.length())
+  for function in functions {
+    if mir_table.find_body_part(function) is Some(Body(code)) {
+      let bounds = interface.Bounds.of_known(frontend.interface_table.read_scope(function).bounds)
+      if estimate_frame(frontend, mut layouts, context, bounds, code.graph.body) is Some(estimate) {
+        if frontend.inferences.find_checked(function) is Some(checked) {
+          mut calls.insert(function, list_callees(frontend, checked.form))
+        }
+        mut estimates.insert(function, estimate.copy())
+      }
+    }
+  }
+  var findings: List[Finding] = []
+  for function in functions {
+    let Some(estimate) = estimates.get(function) else {
+      continue
+    }
+    if estimate.size < smallest_reported_recursive_frame_size {
+      continue
+    }
+    let cycle_step = find_cycle_step(calls, function)
+    if estimate.size < smallest_reported_frame_size && cycle_step is None {
+      continue
+    }
+    var secondary: List[Label] = []
+    for frame_local in estimate.largest_locals {
+      mut secondary.push(Label(span: frontend.file_table.locate(function, node: frame_local.origin.node()), text: "${frame_local.size} bytes"))
+    }
+    mut findings.push(
+      Finding(
+        lint: Lint.LargeFrame,
+        source_path: read_source_path(frontend.file_table, frontend.declaration_table, function),
+        message: describe_frame(frontend.declaration_table, function, estimate.size, cycle_step),
+        primary: Label(span: locate_function_name(frontend.file_table, function), text: ""),
+        secondary: own secondary,
+      ),
+    )
+  }
+  findings
+}

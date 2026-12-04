@@ -1240,7 +1240,7 @@ let holds_function = has_property Holds_function
 let rec holds_function_accepting ?(enclosing = []) lookups (stored : Types.function_type)
     (type_ : Types.ty) =
   match type_ with
-  | Function held -> List.map fst held.inputs = List.map fst stored.inputs
+  | Function held -> List.map fst held.parameters = List.map fst stored.parameters
   | Named _ when List.exists (Types.equal type_) enclosing -> false
   | Named _ when List.length enclosing > Properties.recursion_limit -> true
   | Named { path; arguments } -> (

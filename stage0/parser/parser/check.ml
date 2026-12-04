@@ -71,7 +71,7 @@ and check_types ?(parameter = false) cursor context type_ =
 
 and check_placement cursor ~top (type_ : Syntax.type_expression) =
   match type_.kind with
-  | Function_type { inputs; output; clauses; _ } ->
+  | Function_type { parameters; return_type; clauses; _ } ->
       if not top then
         List.iter
           (fun (clause : Syntax.clause) ->
@@ -81,9 +81,10 @@ and check_placement cursor ~top (type_ : Syntax.type_expression) =
             | _ -> ())
           clauses;
       List.iter
-        (fun (input : Syntax.function_input) -> check_placement cursor ~top:false input.type_)
-        inputs;
-      Option.iter (check_placement cursor ~top:false) output
+        (fun (parameter : Syntax.function_parameter) ->
+          check_placement cursor ~top:false parameter.type_)
+        parameters;
+      Option.iter (check_placement cursor ~top:false) return_type
   | Path_type path -> check_path_placement cursor path
   | Tuple_type elements -> List.iter (check_placement cursor ~top:false) elements
   | View_type viewed -> check_placement cursor ~top:false viewed

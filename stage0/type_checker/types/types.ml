@@ -27,8 +27,8 @@ and trait_reference = {
 }
 
 and function_type = {
-  inputs : (Language.Mode.t * ty) list;
-  output : ty;
+  parameters : (Language.Mode.t * ty) list;
+  return_type : ty;
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
@@ -448,9 +448,9 @@ and substitute_trait substitution (trait : trait_reference) =
 and substitute_function substitution (function_type : function_type) =
   {
     function_type with
-    inputs =
-      List.map (fun (mode, type_) -> (mode, substitute substitution type_)) function_type.inputs;
-    output = substitute substitution function_type.output;
+    parameters =
+      List.map (fun (mode, type_) -> (mode, substitute substitution type_)) function_type.parameters;
+    return_type = substitute substitution function_type.return_type;
     uses = substitute_capabilities substitution function_type.uses;
   }
 
@@ -527,14 +527,15 @@ let rec map ?(map_capabilities = Fun.id) transform type_ =
           if mapped_base == base && mapped_reference == reference then type_
           else Projection { base = mapped_base; trait = mapped_reference; name }
       | Function function_type ->
-          let inputs = map_preserving_sharing (map_second map) function_type.inputs
-          and output = map function_type.output
+          let parameters = map_preserving_sharing (map_second map) function_type.parameters
+          and return_type = map function_type.return_type
           and uses = map_capabilities function_type.uses in
           if
-            inputs == function_type.inputs && output == function_type.output
+            parameters == function_type.parameters
+            && return_type == function_type.return_type
             && uses == function_type.uses
           then type_
-          else Function { function_type with inputs; output; uses }
+          else Function { function_type with parameters; return_type; uses }
       | Tuple elements ->
           let mapped = map_preserving_sharing map elements in
           if mapped == elements then type_ else Tuple mapped
@@ -564,8 +565,8 @@ let rec exists ?(resolve = Fun.id) transform type_ =
   match type_ with
   | Named { arguments; _ } -> List.exists argument_exists arguments
   | Projection { base; trait = reference; _ } -> exists base || trait_exists reference
-  | Function { inputs; output; _ } ->
-      List.exists (fun (_, type_) -> exists type_) inputs || exists output
+  | Function { parameters; return_type; _ } ->
+      List.exists (fun (_, type_) -> exists type_) parameters || exists return_type
   | Tuple elements -> List.exists exists elements
   | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
 
@@ -573,7 +574,7 @@ let rec holds_modifying_function type_ =
   may_modify_captures type_
   ||
   match type_ with
-  | Function { output; _ } -> holds_modifying_function output
+  | Function { return_type; _ } -> holds_modifying_function return_type
   | Named { arguments; _ } ->
       List.exists
         (function Type type_ -> holds_modifying_function type_ | Value _ -> false)
@@ -609,8 +610,9 @@ let rec contains_unsolved = function
   | Variable _ | Hole -> true
   | Named { arguments; _ } -> List.exists is_unsolved_argument arguments
   | Projection { base; trait; _ } -> contains_unsolved base || is_unsolved_trait trait
-  | Function { inputs; output; _ } ->
-      List.exists (fun (_, type_) -> contains_unsolved type_) inputs || contains_unsolved output
+  | Function { parameters; return_type; _ } ->
+      List.exists (fun (_, type_) -> contains_unsolved type_) parameters
+      || contains_unsolved return_type
   | Tuple elements -> List.exists contains_unsolved elements
   | Parameter _ | Never | Integer | Error _ -> false
 
@@ -769,15 +771,17 @@ and show_output = function
 
 and show_function (function_type : function_type) =
   let has_modifies = function_type.modifies <> [] in
-  let inputs =
+  let parameters =
     String.concat ", "
       (List.mapi
          (fun index (written, type_) ->
            let prefix = if has_modifies then Printf.sprintf "input%d: " index else "" in
            prefix ^ Language.Mode.show_prefix written ^ show type_)
-         function_type.inputs)
+         function_type.parameters)
   in
-  let base = Printf.sprintf "fn(%s)%s" inputs (show_output (Returns function_type.output)) in
+  let base =
+    Printf.sprintf "fn(%s)%s" parameters (show_output (Returns function_type.return_type))
+  in
   let uses = List.map show_capability function_type.uses in
   let modifies =
     List.map
@@ -1002,13 +1006,13 @@ let add_impl_generics_and_uses ~impl_generics ~impl_uses (signature : signature)
 let make_function_type (signature : signature) =
   match signature.output with
   | Lends _ -> None
-  | Returns output ->
+  | Returns return_type ->
       Some
         {
-          inputs =
+          parameters =
             Option.to_list signature.receiver
             @ List.map (fun parameter -> (parameter.mode, parameter.type_)) signature.parameters;
-          output;
+          return_type;
           uses =
             replace_capabilities
               (function Capability_unless_values capability -> Some [ capability ] | _ -> None)

@@ -541,7 +541,7 @@ let emit_call builder (call : Mir.call) origin =
     emit builder (Arguments { borrowed_arguments; view_arguments }) origin;
   let can_store_in target (other : Mir.operand) =
     match find_operand_type other with
-    | Some (Types.Function stored) when not (Context.is_view builder.context stored.output) ->
+    | Some (Types.Function stored) when not (Context.is_view builder.context stored.return_type) ->
         Context.holds_function_accepting builder.context stored target
     | _ -> true
   in

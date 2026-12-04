@@ -77,7 +77,7 @@ let describe : Package.t -> Nodes.description = function
                 `indirect` variant."
                name (Types.show recursive) name);
         ]
-  | Function_input_field { field; type_name } ->
+  | Function_parameter_field { field; type_name } ->
       make Not_strictly_positive (Build.at field)
         [
           Text
@@ -86,7 +86,7 @@ let describe : Package.t -> Nodes.description = function
                 whose input contains `%s`. %s"
                type_name type_name not_strictly_positive);
         ]
-  | Associated_function_input { member; name; recursive } ->
+  | Associated_function_parameter { member; name; recursive } ->
       make Not_strictly_positive (Build.at member)
         [
           Text

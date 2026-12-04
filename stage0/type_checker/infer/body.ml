@@ -116,8 +116,10 @@ let check_callback_contracts state env (written : Syntax.parameter list)
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
-      | Named_parameter { name; type_ = { kind = Function_type { inputs; clauses; _ }; _ }; _ }
-        when List.for_all (fun (input : Syntax.function_input) -> Option.is_some input.name) inputs
+      | Named_parameter { name; type_ = { kind = Function_type { parameters; clauses; _ }; _ }; _ }
+        when List.for_all
+               (fun (parameter : Syntax.function_parameter) -> Option.is_some parameter.name)
+               parameters
              && List.exists
                   (fun (clause : Syntax.clause) ->
                     match clause.kind with Requires _ | Ensures _ -> true | _ -> false)
@@ -129,11 +131,12 @@ let check_callback_contracts state env (written : Syntax.parameter list)
           with
           | Some { type_ = Types.Function elaborated; _ } ->
               List.iter2
-                (fun (input : Syntax.function_input) (mode, type_) ->
+                (fun (parameter : Syntax.function_parameter) (mode, type_) ->
                   Option.iter
-                    (fun input_name -> State.declare state input_name type_ ~binding:Let ~mode)
-                    input.name)
-                inputs elaborated.inputs;
+                    (fun parameter_name ->
+                      State.declare state parameter_name type_ ~binding:Let ~mode)
+                    parameter.name)
+                parameters elaborated.parameters;
               let check_clause env (value : Syntax.expression) =
                 Solver.run_in_statement state env (Written value.id) (fun () ->
                     Conversions.check_against_type ~check_expression:Expressions.check_expression
@@ -144,7 +147,7 @@ let check_callback_contracts state env (written : Syntax.parameter list)
                   match clause.kind with
                   | Requires value -> check_clause env value
                   | Ensures value ->
-                      check_clause { env with output = Some (Returns elaborated.output) } value
+                      check_clause { env with output = Some (Returns elaborated.return_type) } value
                   | _ -> ())
                 clauses
           | _ -> ())

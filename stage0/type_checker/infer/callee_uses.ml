@@ -36,7 +36,7 @@ let find_result_type signatures (interface : Interface.Lookups.t)
       Some (Types.substitute substitution output)
   | Indirect function_value, _ -> (
       match compute_operand_type function_value with
-      | Types.Function { output; _ } -> Some output
+      | Types.Function { return_type; _ } -> Some return_type
       | _ -> None)
 
 let compute signatures (interface : Interface.Lookups.t) ~list_bounds

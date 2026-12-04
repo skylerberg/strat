@@ -237,7 +237,7 @@ let lower_nested_function (state : Lowering.state) ~(function_type : Ground.func
         Emit_c.Ir_builder.allocate_local builder (Raw (Nullable_pointer Opaque))
       in
       Lowering.set_result_slot inner
-        (Convention.classify_result state.context.env function_type.result);
+        (Convention.classify_result state.context.env function_type.return_type);
       let parameter_places =
         List.map
           (fun ((mode : Language.Mode.t), ty) ->
@@ -305,10 +305,10 @@ let lower_indirect_call state ~(function_type : Ground.function_type) ~(value : 
            arguments = passed;
            result =
              Convention.make_destination
-               (Convention.classify_result state.context.env function_type.result)
+               (Convention.classify_result state.context.env function_type.return_type)
                destination;
          });
-    if function_type.result = Never then Lowering.emit_unreachable_block state
+    if function_type.return_type = Never then Lowering.emit_unreachable_block state
 
 let begin_output state =
   let output = Lowering.allocate_temporary state Writing.output_ty in

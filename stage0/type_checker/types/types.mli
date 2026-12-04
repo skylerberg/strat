@@ -27,8 +27,8 @@ and trait_reference = {
 }
 
 and function_type = {
-  inputs : (Language.Mode.t * ty) list;
-  output : ty;
+  parameters : (Language.Mode.t * ty) list;
+  return_type : ty;
   uses : capability_set;
   costs : cost list;
   modifies : modified list;

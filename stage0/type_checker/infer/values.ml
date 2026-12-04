@@ -451,25 +451,25 @@ and check_lambda ~(check_expression : State.check_expression) (state : State.sta
   in
   let check_as (function_type : Types.function_type) =
     List.iter2
-      (fun ((parameter : Syntax.lambda_parameter), annotation) (mode, input) ->
-        Option.iter (check_parameter_annotation state ~mode ~input) annotation;
-        require_decided_parameter state parameter input;
-        Pattern_typing.check_parameter_pattern state env parameter.pattern input ~mode)
+      (fun ((parameter : Syntax.lambda_parameter), annotation) (mode, parameter_type) ->
+        Option.iter (check_parameter_annotation state ~mode ~input:parameter_type) annotation;
+        require_decided_parameter state parameter parameter_type;
+        Pattern_typing.check_parameter_pattern state env parameter.pattern parameter_type ~mode)
       (List.combine parameters annotations)
-      function_type.inputs;
-    let output = function_type.output in
-    let lambda_env = { env with output = Some (Returns output) } in
+      function_type.parameters;
+    let return_type = function_type.return_type in
+    let lambda_env = { env with output = Some (Returns return_type) } in
     let body_type =
-      Statements.check_block_value ~check_expression state lambda_env ~expected:output body
+      Statements.check_block_value ~check_expression state lambda_env ~expected:return_type body
     in
     Conversions.convert state lambda_env ?expression:(find_block_value body) (Written body.id)
-      ~actual:body_type ~expected:output;
+      ~actual:body_type ~expected:return_type;
     Types.Function function_type
   in
   let result =
     match Option.map (Conversions.read_expected_head state) expected with
     | Some (Types.Function function_type)
-      when List.length function_type.inputs = List.length parameters ->
+      when List.length function_type.parameters = List.length parameters ->
         check_as function_type
     | Some (Types.Function function_type) ->
         make_untyped
@@ -479,16 +479,16 @@ and check_lambda ~(check_expression : State.check_expression) (state : State.sta
                   at = Written value.id;
                   given = List.length parameters;
                   function_type = Types.Function function_type;
-                  expected = List.length function_type.inputs;
+                  expected = List.length function_type.parameters;
                 }))
     | Some ((Types.Error _ | Types.Hole) as unknown) -> make_untyped unknown
     | _ ->
         check_as
           {
-            inputs =
+            parameters =
               list_annotated_inputs ~make_unannotated:(fun () ->
                   Unify.make_fresh_type state.unifier);
-            output = Unify.make_fresh_type state.unifier;
+            return_type = Unify.make_fresh_type state.unifier;
             uses = Unify.make_fresh_capability_variable state.unifier;
             costs = [];
             modifies = [];

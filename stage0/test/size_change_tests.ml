@@ -23,11 +23,11 @@ let option_of element : Types.ty =
 
 let view_of inner : Types.ty = Types.make_view inner
 
-let function_type inputs output : Types.ty =
+let function_type parameters return_type : Types.ty =
   Function
     {
-      inputs = List.map (fun ty -> (Language.Mode.Read, ty)) inputs;
-      output;
+      parameters = List.map (fun ty -> (Language.Mode.Read, ty)) parameters;
+      return_type;
       uses = Types.no_capabilities;
       costs = [];
       modifies = [];

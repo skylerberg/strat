@@ -188,8 +188,8 @@ let call_libc (symbolic_state : State.symbolic_state) ~(site : Invocation.site)
 
 let measure_type element : Types.function_type =
   {
-    inputs = [ (Language.Mode.Read, element) ];
-    output = Types.Integer;
+    parameters = [ (Language.Mode.Read, element) ];
+    return_type = Types.Integer;
     uses = Types.no_capabilities;
     costs = [];
     modifies = [];

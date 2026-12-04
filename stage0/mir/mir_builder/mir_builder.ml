@@ -110,15 +110,15 @@ let find_contract (definition : Core.definition) : Mir.contract option =
                (List.mapi
                   (fun position (parameter : Core.parameter) ->
                     match parameter.callback_contract with
-                    | Some { inputs; requires; ensures } ->
+                    | Some { parameters; requires; ensures } ->
                         [
                           ( position,
                             {
-                              Mir.inputs;
+                              Mir.parameters;
                               requires = List.map (Builder.of_specification ~entry_locals) requires;
                               ensures =
                                 List.map
-                                  (Builder.of_specification ~entry_locals:(entry_locals @ inputs))
+                                  (Builder.of_specification ~entry_locals:(entry_locals @ parameters))
                                   ensures;
                             } );
                         ]

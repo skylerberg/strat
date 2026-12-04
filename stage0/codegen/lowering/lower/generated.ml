@@ -361,7 +361,7 @@ let build_adapter context (item : Lowered.Item.t) ~(function_ : Path.t) ~instant
   let state = make_generated_state context ~item ~definition:function_ ~substitution in
   let builder = state.builder in
   let environment = Emit_c.Ir_builder.allocate_local builder (Raw (Nullable_pointer Opaque)) in
-  Lowering.set_result_slot state (Convention.classify_result context.env ty.result);
+  Lowering.set_result_slot state (Convention.classify_result context.env ty.return_type);
   let parameter_places =
     List.map
       (fun ((mode : Language.Mode.t), ty) ->
@@ -375,10 +375,10 @@ let build_adapter context (item : Lowered.Item.t) ~(function_ : Path.t) ~instant
     (Lowered.Item.make_code function_ instantiation)
     ~signature ~substitution
     ~arguments:(List.map (fun ((_, place), mode, ty) -> (mode, ty, place)) parameter_places)
-    ~destination:(choose_result_place state ty.result)
+    ~destination:(choose_result_place state ty.return_type)
     ~site:None ();
   Emit_c.Ir_builder.build state.builder
-    (Lowering.finish_function state ~returns:(ty.result <> Never) ~first:[ environment ]
+    (Lowering.finish_function state ~returns:(ty.return_type <> Never) ~first:[ environment ]
        ~rest:
          (List.filter_map (fun ((arrives, _), _, _) -> arrives) parameter_places @ [ capabilities ])
        ())

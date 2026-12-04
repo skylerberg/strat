@@ -83,8 +83,8 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
   let work =
     Types.Function
       {
-        inputs = [ (Read, work_item) ];
-        output = Types.unit;
+        parameters = [ (Read, work_item) ];
+        return_type = Types.unit;
         uses = Types.make_capability_set [ Built_in Run_forever ];
         costs = [];
         modifies = [];
@@ -235,8 +235,8 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
       | Runtime Shared_update ->
           let change : Types.function_type =
             {
-              inputs = [ (Mut, value); (Own, make_parameter_type "Input") ];
-              output = make_parameter_type "Result";
+              parameters = [ (Mut, value); (Own, make_parameter_type "Input") ];
+              return_type = make_parameter_type "Result";
               uses = Types.make_capability_set [ Built_in Run_forever ];
               costs = [];
               modifies = [];

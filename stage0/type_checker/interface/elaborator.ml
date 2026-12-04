@@ -640,29 +640,33 @@ and elaborate_parameter_type context (written : Syntax.type_expression) : Types.
 
 and elaborate_function_type context (written : Syntax.function_type) :
     (Types.function_type, Catalog.reported) Stdlib.result =
-  let inputs =
-    List.map
-      (fun (input : Syntax.function_input) ->
-        let mode = elaborate_mode input.mode in
-        (mode, elaborate_type context input.type_))
-      written.inputs
-  in
-  let output =
-    match written.output with Some output -> elaborate_type context output | None -> Types.unit
-  in
   let parameters =
-    List.map2
-      (fun (input : Syntax.function_input) (mode, type_) ->
-        { name = Option.map (fun (name : Syntax.name) -> name.text) input.name; mode; type_ })
-      written.inputs inputs
+    List.map
+      (fun (parameter : Syntax.function_parameter) ->
+        let mode = elaborate_mode parameter.mode in
+        (mode, elaborate_type context parameter.type_))
+      written.parameters
   in
-  let uses, modifies_entries = elaborate_common_clauses context ~parameters written.clauses in
+  let return_type =
+    match written.return_type with
+    | Some return_type -> elaborate_type context return_type
+    | None -> Types.unit
+  in
+  let named_parameters =
+    List.map2
+      (fun (parameter : Syntax.function_parameter) (mode, type_) ->
+        { name = Option.map (fun (name : Syntax.name) -> name.text) parameter.name; mode; type_ })
+      written.parameters parameters
+  in
+  let uses, modifies_entries =
+    elaborate_common_clauses context ~parameters:named_parameters written.clauses
+  in
   match elaborate_costs context written.clauses with
   | Ok costs ->
       Ok
         {
-          inputs;
-          output;
+          parameters;
+          return_type;
           uses;
           costs = List.sort_uniq compare costs;
           modifies = List.sort_uniq compare (list_modified_parts modifies_entries);
