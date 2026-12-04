@@ -257,14 +257,12 @@ let find_lambda_definition (symbolic_state : State.symbolic_state)
     let explored, supposed = Facts.suppose symbolic_state "explored" in
     let mark = Query.mark symbolic_state.query in
     let evaluated =
-      try
-        run_lambda_body
-          ~enter:(fun inside -> bind_parameters inside written.code entries)
-          (State.without_obligations
-             (State.with_bound (State.with_result (State.stop_counting supposed) None) bound_names))
-          ~lambdas:written.lambdas written.code
-          ~type_:(Encoding.substitute_type symbolic_state function_type.return_type)
-      with Facts.Unsupported _ -> None
+      run_lambda_body
+        ~enter:(fun inside -> bind_parameters inside written.code entries)
+        (State.without_obligations
+           (State.with_bound (State.with_result (State.stop_counting supposed) None) bound_names))
+        ~lambdas:written.lambdas written.code
+        ~type_:(Encoding.substitute_type symbolic_state function_type.return_type)
     in
     let quantified = List.map (fun (name, _, _) -> name) symbolic_state.binders in
     let enclosing_parameters =

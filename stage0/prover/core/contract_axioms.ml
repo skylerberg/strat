@@ -199,7 +199,6 @@ let find_readable_clause (query : Query.t) mark clause inside =
          && not (Query.mentions_hidden_field query term) ->
       Some term
   | _ -> None
-  | exception Facts.Unsupported _ -> None
 
 let axiomatize (outer : State.symbolic_state) symbol parameters make =
   let query = outer.query in

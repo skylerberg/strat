@@ -223,11 +223,7 @@ let spend_operation (symbolic_state : State.symbolic_state) ~potential_change ~h
   let change = Option.map Lazy.from_fun potential_change in
   spend symbolic_state (fun counter ->
       let ({ amount; counted } : Costs.charge) = charge_of counter in
-      let find_change () =
-        match Option.map Lazy.force change with
-        | change -> change
-        | exception Facts.Unsupported _ -> None
-      in
+      let find_change () = Option.map Lazy.force change in
       let amount =
         match (counted, counter.amortized) with
         | No_potential, false -> amount

@@ -74,31 +74,29 @@ let make_law_fact ?below (symbolic_state : State.symbolic_state) source ~substit
                  bind_law_parameters outside source ~substitution law
                    (List.map (fun symbol -> Logic.Symbol symbol) symbols)
                in
-               try
-                 Option.map
-                   (fun smaller ->
-                     let premise =
-                       Logic.conjunction
-                         (List.map
-                            (fun clause -> snd (Validity.read_specification inside clause))
-                            law.requires)
-                     in
-                     let valid =
-                       Logic.conjunction
-                         (List.map2
-                            (fun symbol ty ->
-                              Logic.( &&& )
-                                (Encoding.make_in_range ty (Logic.Symbol symbol))
-                                (Validity.make_validity inside ~assuming:true
-                                   ~includes_part_predicates:true ty (Logic.Symbol symbol)))
-                            symbols types)
-                     in
-                     let _, holds = Validity.read_specification inside law.states in
-                     Logic.forall
-                       ( List.map2 (fun symbol ty -> (symbol, Encoding.sort_of ty)) symbols types,
-                         Logic.( ==> ) (Logic.conjunction [ valid; smaller; premise ]) holds ))
-                   (bound_law_parameters outside symbols types ~below)
-               with Facts.Unsupported _ -> None)))
+               Option.map
+                 (fun smaller ->
+                   let premise =
+                     Logic.conjunction
+                       (List.map
+                          (fun clause -> snd (Validity.read_specification inside clause))
+                          law.requires)
+                   in
+                   let valid =
+                     Logic.conjunction
+                       (List.map2
+                          (fun symbol ty ->
+                            Logic.( &&& )
+                              (Encoding.make_in_range ty (Logic.Symbol symbol))
+                              (Validity.make_validity inside ~assuming:true
+                                 ~includes_part_predicates:true ty (Logic.Symbol symbol)))
+                          symbols types)
+                   in
+                   let _, holds = Validity.read_specification inside law.states in
+                   Logic.forall
+                     ( List.map2 (fun symbol ty -> (symbol, Encoding.sort_of ty)) symbols types,
+                       Logic.( ==> ) (Logic.conjunction [ valid; smaller; premise ]) holds ))
+                 (bound_law_parameters outside symbols types ~below))))
   end
 
 let list_applied_functions term =
