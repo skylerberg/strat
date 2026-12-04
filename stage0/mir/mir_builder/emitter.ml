@@ -15,7 +15,7 @@ type scope = {
 
 type task_exit = Exit_return of Mir.operand option | Exit_break | Exit_continue
 type group = { winner : Mir.local; mutable exits : (Mir.local option * (unit -> Mir.block)) list }
-type enclosing_loop = { depth : int; tasks_around : int }
+type enclosing_loop = { depth : int; tasks_around : int; mutable has_break : bool }
 
 type t = {
   infos : (Mir.local, Mir.local_info) Hashtbl.t;
@@ -382,11 +382,17 @@ let run_in_value_scope builder origin (build : unit -> Mir.operand option) =
       | _ -> value)
 
 let run_in_loop builder build =
-  builder.loops <-
-    { depth = List.length builder.scopes; tasks_around = List.length builder.tasks }
-    :: builder.loops;
+  let loop =
+    {
+      depth = List.length builder.scopes;
+      tasks_around = List.length builder.tasks;
+      has_break = false;
+    }
+  in
+  builder.loops <- loop :: builder.loops;
   build ();
-  builder.loops <- List.tl builder.loops
+  builder.loops <- List.tl builder.loops;
+  loop.has_break
 
 let obtain_group builder (task : Mir.task) origin =
   let key = group_key task in
@@ -644,12 +650,15 @@ let return_ builder value origin =
   | tasks -> leave_tasks builder tasks (Exit_return value) origin
 
 let break_ builder origin =
-  match (builder.loops, list_tasks_left builder `Break) with
-  | loop :: _, [] ->
-      leave_scopes builder ~depth:loop.depth origin;
-      jump builder Break origin
-  | _ :: _, tasks -> leave_tasks builder tasks Exit_break origin
-  | [], _ -> raise_bug "a `break` outside a loop"
+  match builder.loops with
+  | loop :: _ -> (
+      loop.has_break <- true;
+      match list_tasks_left builder `Break with
+      | [] ->
+          leave_scopes builder ~depth:loop.depth origin;
+          jump builder Break origin
+      | tasks -> leave_tasks builder tasks Exit_break origin)
+  | [] -> raise_bug "a `break` outside a loop"
 
 let continue_ builder origin =
   match (builder.loops, list_tasks_left builder `Continue) with

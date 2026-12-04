@@ -1,16 +1,5 @@
 let raise_bug format = Compiler_bug.raise_bug ~stage:"MIR" format
 
-let rec holds_break (block : Mir.block) =
-  List.exists
-    (fun (statement : Mir.statement) ->
-      match statement.kind with
-      | Jump Break -> true
-      | While _ | For _ -> false
-      | Basic _ | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Yield _
-      | Jump (Return _ | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) ->
-          List.exists holds_break (Mir.list_nested_blocks statement))
-    block.statements
-
 let project (place : Mir.place) projection =
   { place with projections = place.projections @ [ projection ] }
 
@@ -1420,12 +1409,14 @@ and lower_statement builder (node : Core.statement) =
                   Some (find_compared tested condition.statements)
                 else None
               in
+              let has_break = ref false in
               let body =
                 Emitter.build_block builder (fun () ->
-                    Emitter.run_in_loop builder (fun () ->
-                        ignore
-                          (Emitter.run_in_guarded_block builder scope tested.origin (fun () ->
-                               lower_block builder body)));
+                    has_break :=
+                      Emitter.run_in_loop builder (fun () ->
+                          ignore
+                            (Emitter.run_in_guarded_block builder scope tested.origin (fun () ->
+                                 lower_block builder body)));
                     if Emitter.reaches builder then Some Emitter.unit_value else None)
               in
               let failed =
@@ -1437,7 +1428,7 @@ and lower_statement builder (node : Core.statement) =
                 (While { loop; condition; body; failed = failed.statements; compared })
                 origin;
               match condition.value with
-              | Some (Immediate { value = Boolean true; _ }) when not (holds_break body) ->
+              | Some (Immediate { value = Boolean true; _ }) when not !has_break ->
                   Emitter.jump builder Unreachable origin
               | _ -> ())
           | None -> ()
@@ -1508,32 +1499,33 @@ and lower_for_loop ?cursor_type ?(elements = ref None) ?matched builder ~origin
   let bindings = ref None in
   let body =
     Emitter.build_block builder (fun () ->
-        Emitter.run_in_loop builder (fun () ->
-            each (fun () ->
-                bindings :=
-                  Some
-                    (Emitter.build_block builder (fun () ->
-                         (match iteration with
-                         | Mir.Pull { cursor; _ } ->
-                             ignore
-                               (Emitter.start_loan builder
-                                  (Borrow
-                                     {
-                                       place = cursor;
-                                       type_ = Option.value ~default:pattern.type_ cursor_type;
-                                       mode = Read;
-                                       origin;
-                                     })
-                                  Read Loop_body origin)
-                         | Range _ -> ());
-                         (match iteration with
-                         | Range _ ->
-                             bind_or_match ?matched ~owned:true builder pattern
-                               (Emitter.make_local_place part) ~origin
-                         | Pull _ ->
-                             bind_or_match ?matched builder pattern (Emitter.make_local_place part)
-                               ~origin);
-                         Some Emitter.unit_value))));
+        ignore
+          (Emitter.run_in_loop builder (fun () ->
+               each (fun () ->
+                   bindings :=
+                     Some
+                       (Emitter.build_block builder (fun () ->
+                            (match iteration with
+                            | Mir.Pull { cursor; _ } ->
+                                ignore
+                                  (Emitter.start_loan builder
+                                     (Borrow
+                                        {
+                                          place = cursor;
+                                          type_ = Option.value ~default:pattern.type_ cursor_type;
+                                          mode = Read;
+                                          origin;
+                                        })
+                                     Read Loop_body origin)
+                            | Range _ -> ());
+                            (match iteration with
+                            | Range _ ->
+                                bind_or_match ?matched ~owned:true builder pattern
+                                  (Emitter.make_local_place part) ~origin
+                            | Pull _ ->
+                                bind_or_match ?matched builder pattern
+                                  (Emitter.make_local_place part) ~origin);
+                            Some Emitter.unit_value)))));
         if Emitter.reaches builder then Some Emitter.unit_value else None)
   in
   let bindings =
