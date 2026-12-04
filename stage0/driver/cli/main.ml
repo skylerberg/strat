@@ -1,18 +1,18 @@
 type command =
   | In_client of (unit -> Outcome.t)
   | In_project of {
-      directory : string;
+      package_directory : string;
       has_no_server_flag : bool;
       is_timed : bool;
       run : unit -> Outcome.t;
     }
 
+let resolve_directory ~from directory =
+  if Filename.is_relative directory then Filename.concat from directory else directory
+
 let directory_option =
-  let make_absolute directory =
-    if Filename.is_relative directory then Filename.concat (Sys.getcwd ()) directory else directory
-  in
   Cmdliner.Term.(
-    const make_absolute
+    const (fun directory -> resolve_directory ~from:(Sys.getcwd ()) directory)
     $ Cmdliner.Arg.(
         value & opt dir "."
         & info [ "C" ] ~docv:"DIRECTORY"
@@ -46,13 +46,16 @@ let make_client_term run =
             run ()))
     $ directory_option $ run)
 
-let make_project_term ?(is_timed = false) run =
+let make_package_term ?(is_timed = false) package_directory run =
   Cmdliner.Term.(
-    const (fun directory json has_no_server_flag run ->
+    const (fun directory package_directory json has_no_server_flag run ->
+        let package_directory =
+          Option.fold package_directory ~none:directory ~some:(resolve_directory ~from:directory)
+        in
         let is_timed = is_timed && not json in
         In_project
           {
-            directory;
+            package_directory;
             has_no_server_flag;
             is_timed;
             run =
@@ -60,9 +63,13 @@ let make_project_term ?(is_timed = false) run =
                 Sys.chdir directory;
                 Output.set_json json;
                 Output.set_timed is_timed;
-                run ());
+                run ~package_directory ());
           })
-    $ directory_option $ json_flag $ no_server_flag $ run)
+    $ directory_option $ package_directory $ json_flag $ no_server_flag $ run)
+
+let make_project_term ?is_timed run =
+  make_package_term ?is_timed (Cmdliner.Term.const None)
+    Cmdliner.Term.(const (fun run ~package_directory:_ -> run) $ run)
 
 let make_paths_argument items =
   Cmdliner.Arg.(
@@ -188,12 +195,12 @@ let build =
          $ dev $ skip_proofs_flag $ output))
 
 let install =
-  let path =
+  let package_directory =
     Cmdliner.Arg.(
       value
-      & opt (some dir) None
-      & info [ "path" ] ~docv:"DIRECTORY"
-          ~doc:"Install the package from $(docv) instead of the current directory.")
+      & pos 0 (some string) None
+      & info [] ~docv:"DIRECTORY"
+          ~doc:"Install the package in $(docv) instead of the package in the current directory.")
   in
   let root =
     Cmdliner.Arg.(
@@ -224,10 +231,11 @@ let install =
           "The install directory is $(b,--root)/bin, else $(b,TRUSS_BIN), else \
            $(b,TRUSS_HOME)/bin, else $(b,HOME)/.truss/bin.";
       ]
-    (make_project_term ~is_timed:true
+    (make_package_term ~is_timed:true package_directory
        Cmdliner.Term.(
-         const (fun path root name () -> Program_command.install ~path ~root ~name)
-         $ path $ root $ name))
+         const (fun root name ~package_directory () ->
+             Program_command.install ~package_directory ~root ~name)
+         $ root $ name))
 
 let show =
   let paths =
@@ -766,9 +774,9 @@ let run_client argv =
     (match parse_command_line arguments with
     | Error status -> Outcome.Exit status
     | Ok (In_client run) -> run_here run
-    | Ok (In_project { directory; has_no_server_flag; is_timed; run }) ->
+    | Ok (In_project { package_directory; has_no_server_flag; is_timed; run }) ->
         let outcome =
-          match Workspace.find_project_root directory with
+          match Workspace.find_project_root package_directory with
           | Some root when uses_server ~has_no_server_flag -> (
               match
                 (Workspace.call ~key:root ~report_progress:Output.eprint
