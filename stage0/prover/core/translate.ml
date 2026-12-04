@@ -396,8 +396,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
     when condition = []
          && lookups.may_abort environment.node
          && Types.states_no_allocation declared.costs ->
-      Obligations.oblige start Whole_definition (May_not_return_under_no_allocation This_method)
-        (Logic.Boolean false)
+      Obligations.reject start Whole_definition (May_not_return_under_no_allocation This_method)
   | Some _ | None -> ());
   let output = Option.map (Encoding.substitute_type start) output in
   let start =

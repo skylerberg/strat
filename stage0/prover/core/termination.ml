@@ -147,7 +147,7 @@ let makes_size_change_obligations (symbolic_state : State.symbolic_state) =
 
 let oblige_call_without_decrease (symbolic_state : State.symbolic_state) location
     (call : Size_change.call) =
-  Obligations.oblige symbolic_state location
+  Obligations.reject symbolic_state location
     (Recursion_without_smaller_part
        {
          call =
@@ -161,7 +161,6 @@ let oblige_call_without_decrease (symbolic_state : State.symbolic_state) locatio
          passage = call.passage;
          is_self_call = Path.equal call.callee symbolic_state.environment.node;
        })
-    (Logic.Boolean false)
 
 let check_size_change (symbolic_state : State.symbolic_state) location ~origin ~callee =
   if makes_size_change_obligations symbolic_state then
@@ -226,9 +225,8 @@ let check_recursive_call (symbolic_state : State.symbolic_state) location ~origi
            })
         (compare_measures symbolic_state ~callee_entry callee_measures)
   | ([], _ :: _ | _ :: _, []) when callee_entry.terminates ->
-      Obligations.oblige symbolic_state location
+      Obligations.reject symbolic_state location
         (Recursion_may_not_end { call = { at = location; callee = Some path }; is_self_call })
-        (Logic.Boolean false)
   | [], _ :: _ | _ :: _, [] -> ()
 
 let compute_rank (symbolic_state : State.symbolic_state) (ranks : State.ranked_value list)
@@ -300,9 +298,8 @@ let find_induction_premise (symbolic_state : State.symbolic_state) (clauses : St
 
 let find_recursive_callee (symbolic_state : State.symbolic_state) location group_member =
   let reject target impl =
-    Obligations.oblige symbolic_state location
-      (Recursion_through_impl { call = { at = location; callee = Some target }; impl })
-      (Logic.Boolean false);
+    Obligations.reject symbolic_state location
+      (Recursion_through_impl { call = { at = location; callee = Some target }; impl });
     None
   in
   match group_member with
@@ -316,17 +313,15 @@ let reject_uncompared_recursion (symbolic_state : State.symbolic_state) location
   if symbolic_state.terminates then
     Option.iter
       (fun callee ->
-        Obligations.oblige symbolic_state location
-          (Uncompared_recursion { call = { at = location; callee = Some callee } })
-          (Logic.Boolean false))
+        Obligations.reject symbolic_state location
+          (Uncompared_recursion { call = { at = location; callee = Some callee } }))
       recursive_callee
 
 let reject_recursion_through_higher_order_argument (symbolic_state : State.symbolic_state) location
     (statement : Mir.statement) =
   let environment = symbolic_state.environment in
   let reject recursion =
-    Obligations.oblige symbolic_state location (Recursion_through_argument recursion)
-      (Logic.Boolean false)
+    Obligations.reject symbolic_state location (Recursion_through_argument recursion)
   in
   let reject_passing (argument : Call_edges.higher_order_argument) code =
     let recursive =
@@ -409,9 +404,7 @@ let require_measure (symbolic_state : State.symbolic_state) location ~loop ~is_m
   if symbolic_state.terminates && not is_measured then
     match Obligations.find_ruled_out symbolic_state with
     | Some { capability = Built_in Run_forever; condition } ->
-        Obligations.oblige symbolic_state location
-          (Unmeasured_loop_where_ruled_out { condition })
-          (Logic.Boolean false)
+        Obligations.reject symbolic_state location (Unmeasured_loop_where_ruled_out { condition })
     | Some _ | None -> Facts.raise_bug "%s has no measure in a body that terminates" loop
 
 let check_loop_measure (symbolic_state : State.symbolic_state) location measure =

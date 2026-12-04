@@ -955,13 +955,18 @@ and normalize lookups ~list_bounds ?defining (type_ : Types.ty) : Types.ty =
           Some (normalize_view lookups ~list_bounds ?defining (normalize (Types.strip_view type_)))
       | Types.Projection { base; trait; name } -> (
           let base = normalize base in
-          let trait = read_declaring_type_trait lookups ~base trait name in
+          let trait =
+            Types.map_trait normalize (read_declaring_type_trait lookups ~base trait name)
+          in
           match base with
           | Types.Hole -> Some (Types.Projection { base; trait; name })
           | Types.Error _ -> Some base
           | Types.Parameter _ | Types.Projection _ -> (
               match project_declared_type base trait name with
-              | Some (Types.Projection _ as projection) -> Some projection
+              | Some (Types.Projection projection) ->
+                  Some
+                    (Types.Projection
+                       { projection with trait = Types.map_trait normalize projection.trait })
               | Some fixed when not (Types.is_error fixed) -> Some (normalize fixed)
               | _ -> Some (Types.Projection { base; trait; name }))
           | _ -> (

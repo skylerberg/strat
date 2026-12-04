@@ -1630,7 +1630,17 @@ let () =
       let shows = "`values[at] < 200` may not hold." in
       Harness.expect_string
         ~expected:(find_query Fixtures.Prover.branch_that_reads_no_literal ~shows)
-        (find_query Fixtures.Prover.branch_that_reads_a_text_literal ~shows))
+        (find_query Fixtures.Prover.branch_that_reads_a_text_literal ~shows));
+  Harness.test "a branch adds nothing to the query of a quantified obligation in its other branch"
+    (fun () ->
+      let shows =
+        "`0 <= key && key < self.length()` may not hold for the call to `Sequence.at` that \
+         `first[index]` makes."
+      in
+      Harness.expect_string
+        ~expected:(find_query Fixtures.Prover.quantified_assertion_beside_an_empty_branch ~shows)
+        (find_query Fixtures.Prover.quantified_assertion_beside_a_branch_about_another_sequence
+           ~shows))
 
 let () =
   Harness.test "a value or itself is itself, bit for bit" (fun () ->
@@ -3829,7 +3839,7 @@ let () =
       in
       if pruned.facts <> [ under_one_test; under_later_arm ] then
         Harness.fail "kept %s" (String.concat ", " (List.map Logic.show_term pruned.facts)));
-  Harness.test "mentions_hidden_member finds a hidden field inside a named term" (fun () ->
+  Harness.test "Hidden_members finds a hidden field inside a named term" (fun () ->
       let counter =
         Types.make_named (Top { module_ = Support.parse_module "lib.numbers"; name = "Counter" }) []
       in
@@ -3839,10 +3849,34 @@ let () =
             [ Logic.Symbol (Logic.Symbol.Variable { label = "value"; numbers = [] }) ] )
       in
       let named = Logic.Symbol (Logic.Symbol.Named_term count_of_value) in
-      if not (Logic.mentions_hidden_member ~is_hidden:(Types.equal counter) named) then
+      let hiding_counter = Logic.Hidden_members.create ~is_hidden:(Types.equal counter) in
+      if not (Logic.Hidden_members.is_mentioned_in hiding_counter named) then
         Harness.fail "a hidden field inside a named term is missed";
-      if Logic.mentions_hidden_member ~is_hidden:(fun _ -> false) named then
+      let hiding_nothing = Logic.Hidden_members.create ~is_hidden:(fun _ -> false) in
+      if Logic.Hidden_members.is_mentioned_in hiding_nothing named then
         Harness.fail "a visible field is reported hidden");
+  Harness.test "Hidden_members decides each type's visibility once" (fun () ->
+      let counter =
+        Types.make_named (Top { module_ = Support.parse_module "lib.numbers"; name = "Counter" }) []
+      in
+      let count_of label =
+        Logic.Apply
+          ( Logic.Symbol.Field { type_ = counter; variant = None; field = "count" },
+            [ Logic.Symbol (Logic.Symbol.Variable { label; numbers = [] }) ] )
+      in
+      let compared = Logic.less_equal (count_of "first") (count_of "second") in
+      let named = Logic.Symbol (Logic.Symbol.Named_term (count_of "third")) in
+      let decisions = ref 0 in
+      let members =
+        Logic.Hidden_members.create ~is_hidden:(fun _ ->
+            incr decisions;
+            false)
+      in
+      List.iter
+        (fun term -> ignore (Logic.Hidden_members.is_mentioned_in members term))
+        [ compared; named; compared; named ];
+      ignore (Logic.Hidden_members.is_hidden members counter);
+      if !decisions <> 1 then Harness.fail "decided the visibility of one type %d times" !decisions);
   Harness.test
     "conjoin_condition gives false for a contradiction and keeps a condition that holds the \
      conjunct" (fun () ->

@@ -342,9 +342,7 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
       ~may_abort:symbolic_state.environment.lookups.may_abort
   in
   if symbolic_state.makes_obligations && Types.states_no_allocation function_type.costs && may_abort
-  then
-    Obligations.oblige symbolic_state location (May_not_return_under_no_allocation This_lambda)
-      (Logic.Boolean false);
+  then Obligations.reject symbolic_state location (May_not_return_under_no_allocation This_lambda);
   let states_application = Callbacks.is_in_the_logic function_type && not may_abort in
   let link_logic_value term =
     Option.iter

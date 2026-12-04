@@ -455,7 +455,11 @@ let not_ = function
   | Operation (Not, [ inner ]) -> inner
   | other -> Operation (Not, [ other ])
 
-let equal left right = if left = right then Boolean true else Operation (Equal, [ left; right ])
+let equal left right =
+  match (left, right) with
+  | Integer x, Integer y -> Boolean (Z.equal x y)
+  | Boolean x, Boolean y -> Boolean (x = y)
+  | _ -> if left = right then Boolean true else Operation (Equal, [ left; right ])
 
 let ite condition then_ else_ =
   match condition with
@@ -485,10 +489,15 @@ let multiply left right =
   | (Integer x, _ | _, Integer x) when Z.equal x Z.zero -> Integer Z.zero
   | _ -> Operation (Multiply, [ left; right ])
 
-let less left right = Operation (Less, [ left; right ])
-let less_equal left right = Operation (Less_equal, [ left; right ])
-let greater left right = Operation (Greater, [ left; right ])
-let greater_equal left right = Operation (Greater_equal, [ left; right ])
+let compare_integers operator holds_for_order left right =
+  match (left, right) with
+  | Integer x, Integer y -> Boolean (holds_for_order (Z.compare x y))
+  | _ -> Operation (operator, [ left; right ])
+
+let less = compare_integers Less (fun order -> order < 0)
+let less_equal = compare_integers Less_equal (fun order -> order <= 0)
+let greater = compare_integers Greater (fun order -> order > 0)
+let greater_equal = compare_integers Greater_equal (fun order -> order >= 0)
 let conjunction terms = List.fold_left ( &&& ) (Boolean true) terms
 let disjunction terms = List.fold_left ( ||| ) (Boolean false) terms
 
@@ -871,6 +880,14 @@ let rec list_premises = function
       list_conjuncts premise @ list_premises conclusion
   | _ -> []
 
+let rec list_goal_premises = function
+  | Operation (Implies, [ premise; conclusion ]) ->
+      list_conjuncts premise @ list_goal_premises conclusion
+  | Forall (variables, _, body) ->
+      let names = List.map fst variables in
+      List.filter (fun premise -> not (mentions names premise)) (list_goal_premises body)
+  | _ -> []
+
 type assumptions = { assumed : unit Term_table.t; negations : term list Term_table.t }
 
 let assume_conjuncts conjuncts =
@@ -914,21 +931,37 @@ let conjoin_condition condition added =
   else if List.for_all (Term_table.mem assumptions.assumed) added_conjuncts then condition
   else condition &&& added
 
-let rec mentions_hidden_member ~is_hidden term =
-  let rec is_hidden_member : symbol -> bool = function
-    | Constructor { type_; _ } | Field { type_; _ } | Discriminant type_ -> is_hidden type_
-    | Named_term named | Lambda { definition = named; _ } -> mentions_hidden_member ~is_hidden named
-    | Lifted inner | Unspecified inner -> is_hidden_member inner
+module Hidden_members = struct
+  type t = { is_hidden_type : Types.ty -> bool; definition_mentions : bool Symbol_table.t }
+
+  let create ~is_hidden =
+    {
+      is_hidden_type = Structural_key.memoize is_hidden;
+      definition_mentions = Symbol_table.create 64;
+    }
+
+  let is_hidden members ty = members.is_hidden_type ty
+
+  let rec is_hidden_member members : symbol -> bool = function
+    | Constructor { type_; _ } | Field { type_; _ } | Discriminant type_ ->
+        members.is_hidden_type type_
+    | (Named_term definition | Lambda { definition; _ }) as name -> (
+        match Symbol_table.find_opt members.definition_mentions name with
+        | Some is_mentioned -> is_mentioned
+        | None ->
+            let is_mentioned = is_mentioned_in members definition in
+            Symbol_table.replace members.definition_mentions name is_mentioned;
+            is_mentioned)
+    | Lifted inner | Unspecified inner -> is_hidden_member members inner
     | _ -> false
-  in
-  let is_found = ref false in
-  iter_subterms
-    (fun ~bound:_ -> function
-      | Symbol name | Apply (name, _) | Is (name, _) ->
-          if (not !is_found) && is_hidden_member name then is_found := true
-      | Integer _ | Boolean _ | Bits _ | Operation _ | Forall _ | Exists _ -> ())
-    term;
-  !is_found
+
+  and is_mentioned_in members term =
+    exists_subterm
+      (function
+        | Symbol name | Apply (name, _) | Is (name, _) -> is_hidden_member members name
+        | Integer _ | Boolean _ | Bits _ | Operation _ | Forall _ | Exists _ -> false)
+      term
+end
 
 let remove_unused_definitions ~is_used_outside_facts kept =
   let entries = Array.of_list kept in
@@ -943,7 +976,8 @@ let remove_unused_definitions ~is_used_outside_facts kept =
         defined;
       List.iter
         (fun symbol ->
-          if defined <> Some symbol then Symbol_table.replace use_counts symbol (count_uses symbol + 1))
+          if defined <> Some symbol then
+            Symbol_table.replace use_counts symbol (count_uses symbol + 1))
         symbols)
     entries;
   let is_removed = Array.make (Array.length entries) false in
@@ -1026,7 +1060,7 @@ let prune ~find_signature ~list_axioms ~is_written ~find_subject query =
               List.exists (fun trigger -> List.for_all (Symbol_table.mem reached) trigger) triggers)
     | _ -> fun () -> List.exists (Symbol_table.mem reached) symbols
   in
-  let goal_assumptions = assume_conjuncts (list_premises query.goal) in
+  let goal_assumptions = assume_conjuncts (list_goal_premises query.goal) in
   let is_vacuous fact = contradicts goal_assumptions (list_premises fact) in
   let distinct =
     let alike_by_start = Hashtbl.create 64 in
