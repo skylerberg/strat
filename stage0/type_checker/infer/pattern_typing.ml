@@ -167,6 +167,45 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                 (State.make_error_type state
                    (Not_a_record_pattern
                       { at = Written written.id; type_ = State.make_shown state type_ })))
+      | Types.Tuple elements -> (
+          let rec extract patterns (remaining : Syntax.pattern_field list) =
+            match remaining with
+            | [] -> Some (List.rev patterns)
+            | field :: rest -> (
+                match field.kind with
+                | Field inner -> extract (inner :: patterns) rest
+                | Named_field (name, inner) ->
+                    State.report state
+                      (Anonymous_tuple_named_field { at = Written name.id; type_; name = name.text });
+                    extract (inner :: patterns) rest
+                | Rest ->
+                    State.report state (Anonymous_tuple_rest { at = Written field.id; type_ });
+                    ignore (extract patterns rest);
+                    None)
+          in
+          let check_each type_ =
+            List.iter
+              (fun (field : Syntax.pattern_field) ->
+                match field.kind with
+                | Syntax.Field inner | Named_field (_, inner) -> recurse inner type_
+                | Rest -> ())
+              fields
+          in
+          match extract [] fields with
+          | Some patterns when List.length patterns = List.length elements ->
+              List.iter2 (fun inner element -> recurse inner element) patterns elements;
+              state.tables.patterns.(written.id) <- Some (Tuple_pattern patterns)
+          | Some patterns ->
+              check_each
+                (State.make_error_type state
+                   (Anonymous_tuple_pattern_arity
+                      {
+                        at = Written written.id;
+                        type_;
+                        expected = List.length elements;
+                        actual = List.length patterns;
+                      }))
+          | None -> check_each (Types.Error Catalog.reported_elsewhere))
       | Types.Error _ | Types.Hole -> check_unknown type_
       | _ ->
           check_unknown
@@ -182,6 +221,16 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
       in
       match type_ with
       | Types.Error _ | Types.Hole -> check_each type_
+      | Types.Tuple elements ->
+          if List.length elements = List.length patterns then begin
+            List.iter2 (fun inner element -> recurse inner element) patterns elements;
+            state.tables.patterns.(written.id) <- Some (Tuple_pattern patterns)
+          end
+          else
+            check_each
+              (State.make_error_type state
+                 (Anonymous_tuple_pattern_arity
+                    { at; type_; expected = List.length elements; actual = List.length patterns }))
       | Types.Named { path; arguments } when Members.is_tuple_type state.lookups path -> (
           match Members.find_fields state.lookups path arguments with
           | Some declared when List.length declared = List.length patterns ->

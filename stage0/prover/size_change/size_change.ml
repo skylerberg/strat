@@ -65,7 +65,8 @@ let relate_place state (place : Mir.place) =
       let bounds = Option.value (Locals.find_opt local state.bounds) ~default:[] in
       if
         List.exists
-          (function Mir.Field _ | Variant_field _ | Element _ -> true | Range _ -> false)
+          (function
+            | Mir.Field _ | Tuple_element _ | Variant_field _ | Element _ -> true | Range _ -> false)
           place.projections
       then strengthen bounds
       else bounds
@@ -79,8 +80,8 @@ let relate_rvalue state : Mir.rvalue -> bound list = function
   | Operand value | Copy value | Convert { conversion = To_view; value; _ } ->
       relate_operand state value
   | Convert { conversion = Widen | To_integer | From_integer; _ }
-  | Operation _ | Compare _ | Not _ | Construct _ | Array _ | Is_variant _ | Function_value _
-  | Lambda _ | Value_parameter _ | Specification _ ->
+  | Operation _ | Compare _ | Not _ | Construct _ | Tuple _ | Array _ | Is_variant _
+  | Function_value _ | Lambda _ | Value_parameter _ | Specification _ ->
       []
 
 let assign state local bounds =
@@ -216,6 +217,7 @@ let rec mentions ?(allow_projection_base = false) parameter (ty : Types.ty) =
   | Function { inputs; output; _ } ->
       mentions ~allow_projection_base parameter output
       || List.exists (fun (_, input) -> mentions ~allow_projection_base parameter input) inputs
+  | Tuple elements -> List.exists (mentions ~allow_projection_base parameter) elements
   | Never | Integer | Variable _ | Hole | Error _ -> false
 
 and mentions_argument ?(allow_projection_base = false) parameter : Types.argument -> bool = function
@@ -264,6 +266,11 @@ let rec classify interface ~parameter ~visiting (ty : Types.ty) =
                 (Types.list_instance_field_types type_interface arguments)
           | Some _ | None -> Out_of_reach ty)
     | Function { output; _ } -> if mentions parameter output then Out_of_reach ty else Consumed
+    | Tuple elements ->
+        List.fold_left
+          (fun occurrence element ->
+            combine occurrence (enclose (classify interface ~parameter ~visiting element)))
+          Absent elements
     | Projection _ | Never | Integer | Variable _ | Hole | Error _ -> Out_of_reach ty
 
 type holding_node =
@@ -324,6 +331,7 @@ let classify_holding interface ~heads (root : Types.ty) =
                   let output = discover ~visiting output in
                   let inputs = List.map (fun (_, input) -> discover ~visiting input) inputs in
                   Function_node { ty; inputs; output }
+              | Tuple elements -> Enclosing (List.map (discover ~visiting) elements)
               | Projection _ -> Constant (Out_of_reach ty)
               | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> Constant Absent
             in
@@ -639,7 +647,7 @@ let find_signature_callee interface instance (callee : _ Mir.target)
       match Interface.Impls.resolve_evidence interface instance ~self_type ~trait evidence with
       | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } ->
           Some (Path.Method { owner = impl; name })
-      | Bound -> resolution.callee)
+      | Derived_for_tuple _ | Bound -> resolution.callee)
   | Function _ | Capability_method _ | Intrinsic _ | Indirect _ -> resolution.callee
 
 let rec bind_generics substitution (generics : Types.generic list) arguments =
@@ -666,7 +674,7 @@ let make_call_substitution interface instance (signature : Types.signature) (cal
       match Interface.Impls.resolve_evidence interface instance ~self_type ~trait evidence with
       | Impl { substitution; _ } | Derived_for_view { substitution; _ } ->
           bind_remaining substitution instantiation.type_arguments
-      | Bound ->
+      | Derived_for_tuple _ | Bound ->
           let self_type = Types.substitute instance self_type in
           let trait = Types.substitute_trait instance trait in
           let owner =
@@ -738,7 +746,7 @@ let find_projection_alternatives walk (signature : Types.signature) call_substit
                 | Absent | Consumed | Out_of_reach _ -> None)
             | Some _ | None -> None)
         | None -> None)
-    | Bound -> None
+    | Derived_for_tuple _ | Bound -> None
 
 let list_function_argument_alternatives walk (signature : Types.signature) call_substitution
     arguments ty =

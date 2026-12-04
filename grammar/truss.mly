@@ -266,6 +266,7 @@ type_clause:
 type_expression:
   | plain_type { () }
   | LPAREN function_type nonempty_list(function_type_clause) RPAREN { () }
+  | LPAREN type_expression COMMA comma_list1(type_expression) RPAREN { () }
 
 parameter_type:
   | plain_type { () }
@@ -610,6 +611,7 @@ primary:
   | BREAK { () } | CONTINUE { () } | SELF { () } | SELF_TYPE { () }
   | upper_name { () }
   | LPAREN expression RPAREN { () }
+  | LPAREN expression COMMA comma_list1(expression) RPAREN { () }
   | LBRACKET comma_list(expression) RBRACKET { () }
   | LBRACKET COLON RBRACKET { () }
   | LBRACKET map_entries RBRACKET { () }

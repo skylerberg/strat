@@ -28,6 +28,7 @@ let rec walk_type_expression visit (type_ : Syntax.type_expression) =
         inputs;
       Option.iter (walk_type_expression visit) output;
       List.iter (walk_clause visit) clauses
+  | Tuple_type elements -> List.iter (walk_type_expression visit) elements
   | View_type viewed -> walk_type_expression visit viewed
   | Type_error -> ()
 
@@ -152,7 +153,7 @@ let walk_expression_children visit (value : Syntax.expression) =
           walk_type_expression visit type_);
       visit.expression body
   | Return value -> Option.iter visit.expression value
-  | List items -> List.iter visit.expression items
+  | Tuple_expression items | List items -> List.iter visit.expression items
   | Map entries ->
       List.iter
         (fun (key, value) ->

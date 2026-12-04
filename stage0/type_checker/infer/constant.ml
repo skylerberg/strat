@@ -59,7 +59,7 @@ let rec find_offending_expression (state : State.state) ~bound (value : Syntax.e
         ->
           find_first (List.map (fun (argument : Tables.argument) -> argument.expression) arguments)
       | _ -> Some value)
-  | List items -> find_first items
+  | Tuple_expression items | List items -> find_first items
   | Map entries -> find_first (List.concat_map (fun (key, item) -> [ key; item ]) entries)
   | _ -> Some value
 
@@ -149,6 +149,8 @@ let rec find_part_that_is_not_data (state : State.state) ~visited ~allows_parame
             (Types.list_instance_field_types
                (Interface.Definition.read_type_interface state.lookups.interface path)
                arguments))
+  | Tuple elements ->
+      List.find_map (find_part_that_is_not_data state ~visited ~allows_parameters) elements
   | Parameter _ | Projection _ ->
       if allows_parameters then None else Some Catalog.Inference.Type_parameter
   | Never | Integer | Variable _ | Hole | Error _ -> None

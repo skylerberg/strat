@@ -1,5 +1,8 @@
 let is_datatype ty =
-  match Types.strip_view ty with Named _ as ty -> Types.find_builtin ty = None | _ -> false
+  match Types.strip_view ty with
+  | Named _ as ty -> Types.find_builtin ty = None
+  | Tuple _ -> true
+  | _ -> false
 
 let list_entry_values (entry : State.symbolic_state) (parameters : Mir.parameter list) =
   List.concat

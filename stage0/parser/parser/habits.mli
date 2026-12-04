@@ -11,7 +11,6 @@ val report_angle_brackets : Cursor.t -> opening:Token.t -> unit
 val report_qualified_variant : Cursor.t -> qualifier_start:int -> variant:Syntax.name -> unit
 val report_macro_call : Cursor.t -> name:Syntax.name -> bang:Token.t -> unit
 val report_keyword_macro : Cursor.t -> bang:Token.t -> unit
-val report_tuple : Cursor.t -> opening:Token.t -> 'a
 val report_tuple_field : Cursor.t -> field:Token.t -> 'a
 val report_power_operator : Cursor.t -> operator:Token.t -> unit
 val report_short_declaration : Cursor.t -> operator:Token.t -> unit

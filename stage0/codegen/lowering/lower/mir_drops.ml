@@ -97,6 +97,7 @@ let rec drop_path state (path : Moves.path) =
                  (List.map
                     (function
                       | Mir.Field field -> "." ^ field
+                      | Tuple_element index -> Printf.sprintf ".%d" index
                       | Variant_field { variant; field } -> Printf.sprintf ".(%s).%s" variant field
                       | Element _ -> "[_]"
                       | Range _ -> "[_.._]")
@@ -129,7 +130,15 @@ and drop_parts state (path : Moves.path) =
   in
   match (Memory_layout.of_type state.context.env ty).form with
   | Struct fields ->
-      List.iter (fun (field : Memory_layout.field) -> drop_child (Field field.name)) fields
+      List.iter
+        (fun (field : Memory_layout.field) ->
+          let projection : Mir.projection =
+            match ty with
+            | Ground.Tuple _ -> Tuple_element (int_of_string field.name)
+            | _ -> Field field.name
+          in
+          drop_child projection)
+        fields
   | Tagged _ | Niche_encoded _ -> (
       let depth = List.length path.projections in
       let inside = Moves.list_inside frame.moves path in

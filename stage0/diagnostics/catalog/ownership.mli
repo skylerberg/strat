@@ -6,7 +6,7 @@ type root =
   | Constant of Path.t
   | Environment
 
-type step = Field of string | Indexed
+type step = Field of string | Tuple_element of int | Indexed
 type place = { root : root; steps : step list }
 type verb = Be_used | Be_passed_mut | Be_assigned | Be_moved
 type lender = Loop | Provide_block | Rest_of_statement | Earlier_operand | Alias of root

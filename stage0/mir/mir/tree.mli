@@ -29,6 +29,7 @@ and root =
 
 and projection =
   | Field of string
+  | Tuple_element of int
   | Variant_field of { variant : string; field : string }
   | Element of { node : node; index : operand; sequence : Types.ty; origin : Source.origin }
   | Range of {
@@ -96,6 +97,7 @@ type rvalue =
   | Compare of { comparison : Language.Comparison.t; left : operand; right : operand }
   | Not of operand
   | Construct of { variant : string option; fields : (string * operand) list; type_ : Types.ty }
+  | Tuple of operand list
   | Array of operand list
   | Is_variant of { place : place; variant : string }
   | Convert of {

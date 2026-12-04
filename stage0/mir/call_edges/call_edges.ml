@@ -27,18 +27,25 @@ let list_trait_methods interface trait =
       Path.Method { owner = trait; name = declared.method_name })
     (Interface.Definition.read_trait_interface interface trait).methods
 
-let find_method_of_evidence (interface : Interface.Lookups.t) ~trait (evidence : Types.evidence)
-    (declared : Types.trait_method) =
-  Option.map
-    (function
-      | Interface.Impls.Declaration_for_view ->
-          Path.Method { owner = trait; name = declared.method_name }
-      | Method_of_impl { impl; _ } -> Path.Method { owner = impl; name = declared.method_name })
-    (Interface.Impls.locate_method interface evidence ~name:declared.method_name)
+let rec list_methods_of_evidence_for_method (interface : Interface.Lookups.t) ~trait
+    (evidence : Types.evidence) (declared : Types.trait_method) =
+  match Interface.Impls.locate_method interface evidence ~name:declared.method_name with
+  | Some Interface.Impls.Declaration_for_view ->
+      [ Path.Method { owner = trait; name = declared.method_name } ]
+  | Some (Method_of_impl { impl; _ }) ->
+      [ Path.Method { owner = impl; name = declared.method_name } ]
+  | Some (Synthesized_for_tuple { trait = tuple_trait; element_evidences; _ }) ->
+      Path.Method { owner = tuple_trait; name = declared.method_name }
+      :: List.concat_map
+           (fun element_evidence ->
+             list_methods_of_evidence_for_method interface ~trait:tuple_trait element_evidence
+               declared)
+           element_evidences
+  | None -> []
 
 let list_methods_of_evidence (interface : Interface.Lookups.t) ~trait (evidence : Types.evidence) =
-  List.filter_map
-    (find_method_of_evidence interface ~trait evidence)
+  List.concat_map
+    (list_methods_of_evidence_for_method interface ~trait evidence)
     (Interface.Definition.read_trait_interface interface trait).methods
 
 let is_self_of_enclosing_trait (type_ : Types.ty) =
@@ -68,8 +75,10 @@ type assumption = {
   assumed : Types.ty * Types.trait_reference;
 }
 
-let list_bounds_that_evidence_assumes interface : Types.evidence -> assumption list = function
+let rec list_bounds_that_evidence_assumes interface : Types.evidence -> assumption list = function
   | Bound -> []
+  | Derived_for_tuple { element_evidences; _ } ->
+      List.concat_map (list_bounds_that_evidence_assumes interface) element_evidences
   | Impl { impl; substitution } | Derived_for_view { viewed = impl; substitution } ->
       let impl_interface = Interface.Definition.read_impl_interface interface impl in
       List.map
@@ -118,7 +127,7 @@ let list_impls_of_bounds interface roots =
       (fun (bound : satisfied_bound) ->
         match bound.evidence with
         | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } -> Some impl
-        | Bound -> None)
+        | Derived_for_tuple _ | Bound -> None)
       satisfied,
     assumptions )
 
@@ -127,7 +136,7 @@ let list_methods_of_satisfied_bound interface { satisfied; of_type; evidence; _ 
   | Bound ->
       if is_self_of_enclosing_trait of_type then list_trait_methods interface satisfied.trait
       else []
-  | Impl _ | Derived_for_view _ ->
+  | Impl _ | Derived_for_view _ | Derived_for_tuple _ ->
       list_methods_of_evidence interface ~trait:satisfied.trait evidence
 
 let list_code_of_impl_for interface bound =
@@ -256,7 +265,7 @@ let resolve_callee (interface : Interface.Lookups.t) instance (callee : _ Mir.ta
         }
       in
       match Interface.Impls.locate_method interface evidence ~name with
-      | Some Declaration_for_view -> declared (Some declaration)
+      | Some (Declaration_for_view | Synthesized_for_tuple _) -> declared (Some declaration)
       | Some (Method_of_impl { impl; substitution }) ->
           let method_ = Path.Method { owner = impl; name } in
           {
@@ -318,7 +327,7 @@ let resolve_node (lookups : lookups) (declaration : Path.t) instance =
           ~trait Bound
       with
       | Impl { impl; _ } -> Some (Path.Method { owner = impl; name })
-      | Derived_for_view _ | Bound -> None
+      | Derived_for_view _ | Derived_for_tuple _ | Bound -> None
     in
     match Interface.find_form_origin lookups.interface method_ with
     | Some (Inherited key, _) when Path.equal key.path declaration -> Some method_
@@ -359,8 +368,8 @@ let list_statement_edges interface instance (statement : Mir.statement) =
       ( Assign
           {
             value =
-              ( Operand _ | Operation _ | Compare _ | Not _ | Construct _ | Array _ | Is_variant _
-              | Convert _ | Copy _ | Lambda _ | Value_parameter _ | Specification _ );
+              ( Operand _ | Operation _ | Compare _ | Not _ | Construct _ | Tuple _ | Array _
+              | Is_variant _ | Convert _ | Copy _ | Lambda _ | Value_parameter _ | Specification _ );
             _;
           }
       | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _
@@ -403,7 +412,7 @@ let find_assumed_laws (interface : Interface.Lookups.t) ~is_assumed_by_the_calle
     (fun (impl, is_assumed_by_the_callee) ->
       { impl; trait = satisfied; type_ = of_type; origin = None; is_assumed_by_the_callee })
     (match evidence with
-    | Bound -> None
+    | Bound | Derived_for_tuple _ -> None
     | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } ->
         if states_laws interface satisfied.trait then
           Some (impl, is_assumed_by_the_callee || is_assumed_by_an_impl)
@@ -838,7 +847,7 @@ let find_implementing (interface : Interface.Lookups.t) (trait : Types.trait_ref
     Interface.Impls.resolve_evidence interface Types.no_substitution ~self_type ~trait Bound
   with
   | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } -> Some impl
-  | Bound -> None
+  | Derived_for_tuple _ | Bound -> None
 
 let find_proven_impl (lookups : lookups) path =
   match Interface.Definition.find_interface lookups.interface path with

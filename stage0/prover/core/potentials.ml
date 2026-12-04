@@ -575,7 +575,7 @@ let compute_enclosing_change ~(before : State.symbolic_state) ~(after : State.sy
          let base = { place with Mir.projections = prefix } in
          ( prefix @ [ projection ],
            match projection with
-           | Field _ | Variant_field _ ->
+           | Field _ | Tuple_element _ | Variant_field _ ->
                Logic.add total
                  (Counters.count_declared_potential before.environment before.query
                     ~of_:(place_type after base)

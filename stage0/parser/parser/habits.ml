@@ -44,10 +44,6 @@ let report_macro_call cursor ~(name : Syntax.name) ~(bang : Token.t) =
 
 let report_keyword_macro cursor ~(bang : Token.t) = Cursor.report cursor bang.span Keyword_macro
 
-let report_tuple cursor ~(opening : Token.t) =
-  Cursor.report cursor opening.span Tuple;
-  raise Cursor.Failed
-
 let report_tuple_field cursor ~(field : Token.t) =
   Cursor.report cursor field.span Tuple_field;
   raise Cursor.Failed
@@ -99,7 +95,7 @@ let report_as_conversion cursor ~(as_token : Token.t) ~(target : Syntax.type_exp
   | Path_type { path = { modules = []; last = { text = "Float64"; _ }; _ }; arguments = []; _ } ->
       report_float Float64
   | Type_error -> Cursor.report cursor as_token.span As_unknown_conversion
-  | Path_type _ | Self_type _ | Associated _ | Function_type _ | View_type _ ->
+  | Path_type _ | Self_type _ | Associated _ | Function_type _ | Tuple_type _ | View_type _ ->
       report Library_conversion
 
 let report_elif cursor ~(elif_token : Token.t) = Cursor.report cursor elif_token.span Elif

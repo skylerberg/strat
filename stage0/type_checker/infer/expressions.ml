@@ -191,6 +191,7 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
   | Parenthesized inner ->
       let type_ = check_expression state env ?expected inner in
       type_
+  | Tuple_expression items -> Values.check_tuple_literal state env ?expected value items
   | List items -> Values.check_list_literal state env ?expected value items
   | Map entries -> Values.check_map_literal state env ?expected value entries
   | Lambda { parameters; modified_captures; body } ->

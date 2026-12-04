@@ -141,7 +141,7 @@ and list_extended_by (value : Core.expression) =
   | Construct { fields; _ } -> List.concat_map (fun (_, field) -> list_extended_by field) fields
   | Record_update { base; updates } ->
       list_extended_by base @ List.concat_map (fun (_, update) -> list_extended_by update) updates
-  | Collection_literal { elements; construction = Array } ->
+  | Tuple elements | Collection_literal { elements; construction = Array } ->
       List.concat_map list_extended_by elements
   | Convert { conversion = To_view; value = { kind = Use viewed; _ } } ->
       list_extended_by_base viewed
@@ -251,6 +251,9 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
     | Construct { variant; fields } ->
         let* fields = construct_fields builder fields in
         hold (Construct { variant; fields; type_ = node.type_ })
+    | Tuple elements ->
+        let* elements = lower_operands builder elements in
+        hold (Tuple elements)
     | Collection_literal { elements; construction = Array } ->
         let* elements = lower_operands builder elements in
         hold (Array elements)
@@ -843,6 +846,7 @@ and collect_owned_bindings (pattern : Core.pattern) : Core.local list =
   | Bind { local; mode = Own; _ } -> [ local ]
   | Variant { fields; _ } | Record fields ->
       List.concat_map (fun (_, inner) -> collect_owned_bindings inner) fields
+  | Tuple_pattern elements -> List.concat_map collect_owned_bindings elements
   | Alternatives (first :: _) -> collect_owned_bindings first
   | Alternatives [] | Wildcard | Literal _ | Range _ | Equal_to _ | Bind { mode = Read | Mut; _ } ->
       []
@@ -1101,6 +1105,10 @@ and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
       List.iter
         (fun (field, inner) -> test builder inner (project scrutinee (Field field)) ~branch_on)
         fields
+  | Tuple_pattern elements ->
+      List.iteri
+        (fun index inner -> test builder inner (project scrutinee (Tuple_element index)) ~branch_on)
+        elements
   | Literal value ->
       branch
         (Emitter.hold builder Types.bool origin
@@ -1220,6 +1228,10 @@ and bind ?(owned = false) ?(defer_owned = false) ?(only_owned = false) ?(is_loca
         fields
   | Record fields ->
       List.iter (fun (field, inner) -> bind builder inner (project scrutinee (Field field))) fields
+  | Tuple_pattern elements ->
+      List.iteri
+        (fun index inner -> bind builder inner (project scrutinee (Tuple_element index)))
+        elements
   | Alternatives _ -> raise_bug "alternatives are expanded before they are bound"
 
 and expand_patterns (patterns : Core.pattern list) : Core.pattern list list =
@@ -1232,6 +1244,10 @@ and expand_patterns (patterns : Core.pattern list) : Core.pattern list list =
           (expand_fields fields)
     | Record fields ->
         List.map (fun fields -> { pattern with kind = Record fields }) (expand_fields fields)
+    | Tuple_pattern elements ->
+        List.map
+          (fun elements -> { pattern with kind = Tuple_pattern elements })
+          (expand_patterns elements)
     | _ -> [ pattern ]
   and expand_fields fields =
     List.fold_right

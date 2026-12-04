@@ -123,7 +123,6 @@ type problem =
   | Qualified_variant of { variant : string }
   | Macro_call of { name : string; macro : macro }
   | Keyword_macro
-  | Tuple
   | Tuple_field
   | Power_operator
   | Short_declaration

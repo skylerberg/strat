@@ -121,7 +121,7 @@ let convert (state : State.state) (env : State.env) ?argument
   in
   let is_known : Types.ty -> bool = function
     | Variable _ | Error _ | Hole | Never -> false
-    | Named _ | Parameter _ | Projection _ | Function _ | Integer -> true
+    | Named _ | Parameter _ | Projection _ | Function _ | Tuple _ | Integer -> true
   in
   let find_list_of_array ~wanted_list =
     match Types.find_list_of_array actual_type with

@@ -288,6 +288,13 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
         List.map (fun (name, field) -> (name, Mir_places.lower_operand state field)) fields
       in
       assign (Build { ty = built; variant; fields })
+  | Tuple elements ->
+      let fields =
+        List.mapi
+          (fun index element -> (string_of_int index, Mir_places.lower_operand state element))
+          elements
+      in
+      assign (Build { ty; variant = None; fields })
   | Array elements ->
       List.iteri
         (fun index element ->

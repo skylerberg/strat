@@ -86,6 +86,7 @@ let rec compute_place_type (symbolic_state : State.symbolic_state) run (place : 
       in
       match List.nth place.Mir.projections (List.length place.Mir.projections - 1) with
       | Field field -> find_field_type None field
+      | Tuple_element index -> find_field_type None (string_of_int index)
       | Variant_field { variant; field } -> find_field_type (Some variant) field
       | Element _ -> Intrinsics.find_sequence_element symbolic_state base_type
       | Range _ -> (
@@ -163,6 +164,7 @@ let rec read_resolved (symbolic_state : State.symbolic_state) run (place : Mir.p
         ( prefix @ [ projection ],
           match projection with
           | Field field -> project_field None field
+          | Tuple_element index -> project_field None (string_of_int index)
           | Variant_field { variant; field } -> project_field (Some variant) field
           | Element { node; index; origin; _ } ->
               Intrinsics.read_sequence_element symbolic_state base_type term
@@ -228,6 +230,7 @@ let write_resolved (symbolic_state : State.symbolic_state) run (place : Mir.plac
         in
         match projection with
         | Field field -> replace_part None field
+        | Tuple_element index -> replace_part None (string_of_int index)
         | Variant_field { variant; field } -> replace_part (Some variant) field
         | Element { node; index; origin; _ } ->
             let index = read_index symbolic_state run index in
@@ -615,6 +618,9 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
   | Construct { variant; fields; type_ } ->
       Values.apply_construct symbolic_state { site with type_ } variant
         (List.map (fun (name, field) -> (name, translate_operand field)) fields)
+  | Tuple elements ->
+      Values.apply_construct symbolic_state site None
+        (List.mapi (fun index element -> (string_of_int index, translate_operand element)) elements)
   | Array elements ->
       Values.apply_list_literal symbolic_state site (List.map translate_operand elements)
   | Lambda { body; _ } ->

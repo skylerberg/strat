@@ -659,7 +659,7 @@ let compute_method_cost (symbolic_state : State.symbolic_state) (metric : Langua
 
 let has_method_cost (environment : State.environment) (definition : Callee.definition) =
   match definition.trait_method with
-  | Some { evidence = Bound; _ } -> true
+  | Some { evidence = Bound | Derived_for_tuple _; _ } -> true
   | Some { evidence = Impl _ | Derived_for_view _; _ } -> (
       match Contracts.read_signature environment definition.path with
       | Some (signature : Types.signature) -> Types.terminates signature.uses

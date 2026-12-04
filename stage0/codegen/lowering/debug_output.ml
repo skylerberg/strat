@@ -9,7 +9,7 @@ let classify_form (ty : Ground.ty) : form =
       | Some String -> Text
       | Some List -> Sequence
       | _ -> Structure)
-  | Function _ | Never -> Structure
+  | Function _ | Tuple _ | Never -> Structure
 
 let int64 = Ground.make_builtin Int64
 let uint64 = Ground.make_builtin UInt64
@@ -117,6 +117,17 @@ let build_debug env ty =
       | Named { path; _ }, Record fields ->
           write_fields (Path.show_name path) fields (fun field ->
               Lowered.project value (Field field))
+      | Tuple _, Record fields ->
+          write_output_text "(";
+          List.iteri
+            (fun index (field, member) ->
+              match member with
+              | Memory_layout.Typed field_ty ->
+                  if index > 0 then write_output_text ", ";
+                  emit_output_call field_ty (Lowered.project value (Field field))
+              | Raw _ -> ())
+            fields;
+          write_output_text ")"
       | _, Array (element, count) ->
           write_list element
             ~index_element:(fun index -> Lowered.project value (Index index))

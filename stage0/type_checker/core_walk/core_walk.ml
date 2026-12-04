@@ -72,7 +72,7 @@ let walk_expression_children visit (node : Core.expression) =
       List.iter visit.pattern parameters;
       walk_block_children visit body
   | Construct { fields; _ } -> List.iter (fun (_, value) -> visit.expression value) fields
-  | Collection_literal { elements; _ } -> List.iter visit.expression elements
+  | Tuple elements | Collection_literal { elements; _ } -> List.iter visit.expression elements
   | Map_literal { entries } ->
       List.iter
         (fun (key, value) ->
@@ -180,7 +180,7 @@ let walk_pattern_children visit (node : Core.pattern) =
   | Variant { fields; _ } | Record fields ->
       List.iter (fun (_, inner) -> visit.pattern inner) fields
   | Equal_to { equal; _ } -> visit.callee equal
-  | Alternatives alternatives -> List.iter visit.pattern alternatives
+  | Tuple_pattern elements | Alternatives elements -> List.iter visit.pattern elements
 
 let make_deep_visitor visit =
   let rec deep =
@@ -255,7 +255,7 @@ let rec binds_variable (pattern : Core.pattern) =
   | Bind { is_var; _ } -> is_var
   | Variant { fields; _ } | Record fields ->
       List.exists (fun (_, inner) -> binds_variable inner) fields
-  | Alternatives alternatives -> List.exists binds_variable alternatives
+  | Tuple_pattern elements | Alternatives elements -> List.exists binds_variable elements
   | Wildcard | Literal _ | Range _ | Equal_to _ -> false
 
 let make_functional_check (is_functional : bool ref) =

@@ -23,12 +23,16 @@ let decide_move context (place : Place.t) ~origin ~type_ ~is_returned ~is_captur
         (match owned_scrutinee with
         | Some scrutinee -> Returned_view_of_scrutinee { at = origin; place = shown; scrutinee }
         | None -> Returned_unowned { at = origin; place = shown; views_literal })
-  else if List.exists (function Place.Element _ | Range _ -> true | Field _ -> false) place.steps
+  else if
+    List.exists
+      (function Place.Element _ | Range _ -> true | Field _ | Tuple_element _ -> false)
+      place.steps
   then
     match List.rev place.steps with
     | Range _ :: _ ->
         Refused (Moved_range { at = origin; place = shown; view_type = Types.make_view type_ })
-    | Element _ :: _ | Field _ :: _ | [] -> Refused (Moved_element { at = origin; place = shown })
+    | Element _ :: _ | Field _ :: _ | Tuple_element _ :: _ | [] ->
+        Refused (Moved_element { at = origin; place = shown })
   else
     match (root_mode, place.root) with
     | Read, Constant _ -> Refused (Moved_constant { at = origin; place = shown })
@@ -53,6 +57,7 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
               List.map
                 (function
                   | Mir.Field field | Variant_field { field; _ } -> Place.Field field
+                  | Mir.Tuple_element index -> Place.Tuple_element index
                   | Element _ | Range _ ->
                       Compiler_bug.raise_bug ~stage:"Ownership"
                         "a moved path through an element or a range")

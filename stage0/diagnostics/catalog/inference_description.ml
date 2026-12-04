@@ -288,6 +288,8 @@ let rec show_witness : Inference.witness -> string = function
   | Record [ only ] -> Printf.sprintf "(%s)" (show_witness only.witness)
   | Variant { variant; fields } -> Printf.sprintf "%s(%s)" variant (show_fields fields)
   | Record fields -> Printf.sprintf "(%s)" (show_fields fields)
+  | Tuple elements when List.for_all (fun element -> element = Inference.Any) elements -> "_"
+  | Tuple elements -> Printf.sprintf "(%s)" (String.concat ", " (List.map show_witness elements))
 
 and show_fields fields =
   String.concat ", "
@@ -1090,6 +1092,26 @@ let describe : Inference.t -> Nodes.description = function
               "`%s` has %d fields, %s, so its tuple pattern has %d patterns, not %d. `_` skips a \
                field."
               (Types.show type_) (List.length fields) (show_names fields) (List.length fields) given))
+  | Anonymous_tuple_pattern_arity { at = origin; type_; expected; actual } ->
+      make Arity (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` has %d elements, so its pattern has %d patterns, not %d. `_` skips an element."
+              (Types.show type_) expected expected actual))
+  | Anonymous_tuple_named_field { at = origin; type_; name } ->
+      make Unknown_label (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` is an anonymous tuple and has no named field `%s`. Match its elements by \
+               position."
+              (Types.show type_) name))
+  | Anonymous_tuple_rest { at = origin; type_ } ->
+      make Arity (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` is an anonymous tuple, so `..` cannot skip elements. Write `_` for each \
+               ignored element."
+              (Types.show type_)))
   | Tuple_pattern_for_record { at = origin; type_; fields; form } -> (
       match form with
       | Some form ->

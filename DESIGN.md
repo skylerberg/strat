@@ -257,6 +257,7 @@ by position to meaningful names: `for word, count in counts`.
 | A tuple pattern must be the entire pattern of a `let`, `var`, or `for`. | Without parentheses it cannot nest, and in `match` arms or lambda parameters commas already separate distinct values. |
 | A tuple type is constructed positionally, then by label. | Field order is part of its API and construction names the type explicitly. Patterns infer their type from the scrutinee, so parenthesized patterns still match by name. |
 | In a tuple pattern or positional tuple construction, a bare name matching a different field is an error. | Catches swapped arguments or bindings such as `for value, key in ports` or `Span(end, start)`. |
+| Anonymous tuples `(T1, T2)` have no field access (`value.0` is an error) and are accessed only by destructuring. | Returning multiple unrelated values without anonymous tuples forces wrapper structs that spread through callers as god objects. Disallowing `.0` forces callers to destructure immediately into named bindings. |
 
 ### Recursive types
 
@@ -1785,7 +1786,7 @@ ARM64 program targets ARMv8.0 on Linux and Apple silicon on macOS.
 |---|---|
 | Comments | [Comments](#comments) |
 | Numeric literal suffixes | [Number literals](#number-literals) |
-| Tuples without a name, such as `(Int64, String)` | Naming by position lets users mix up which is which. A [tuple type](#tuple-types) has a name and named fields, and matches by position only in a tuple pattern. |
+| Indexed tuple field access (`value.0`) | [Tuple types](#tuple-types) |
 | Type aliases | A type name always means one type. |
 | A garbage collector, lifetimes, stored references, and mutable global state | [Values and ownership](#values-and-ownership) |
 | Destructors | [Handles](#handles) |

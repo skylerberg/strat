@@ -443,6 +443,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
         List.iter (fun (_, input) -> check_type subject input) inputs;
         check_capabilities subject uses;
         check_type subject output
+    | Tuple elements -> List.iter (check_type subject) elements
     | Never | Integer -> ()
     | Variable _ | Hole | Error _ ->
         report "%s has the type `%s`, which is not fully inferred" subject (Types.show ty)
@@ -479,6 +480,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
             List.iter
               (fun (_, inner) -> check_argument "an `impl`'s type argument" inner)
               (Types.list_arguments substitution)
+        | Derived_for_tuple { elements; _ } -> List.iter (check_type "a tuple's element") elements
         | Bound -> ())
     | Intrinsic { type_arguments; _ } ->
         List.iter (check_argument "an intrinsic's type argument") type_arguments
@@ -624,6 +626,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
     | Bind { local; mode; _ } -> [ (local, pattern.type_, mode) ]
     | Variant { fields; _ } | Record fields ->
         List.concat_map (fun (_, inner) -> list_bindings inner) fields
+    | Tuple_pattern elements -> List.concat_map list_bindings elements
     | Alternatives (first :: _) -> list_bindings first
     | Alternatives [] | Wildcard | Literal _ | Range _ | Equal_to _ -> []
   in

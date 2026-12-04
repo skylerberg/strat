@@ -46,6 +46,15 @@ let list_roots ~(owns : Tree.local -> bool) ~(is_view : Types.ty -> bool) (body 
                       Option.bind (find_operand_place operand) (fun (place, holds_view) ->
                           if holds_view then Some (place, true) else None))
                 fields
+          | Tuple elements when holds_view ->
+              List.filter_map
+                (fun (element : Tree.operand) ->
+                  match element with
+                  | Borrow { place; _ } -> Some (place, false)
+                  | operand ->
+                      Option.bind (find_operand_place operand) (fun (place, holds_view) ->
+                          if holds_view then Some (place, true) else None))
+                elements
           | _ -> raise Computed)
       | Basic (Lend { part; call }) when part = local ->
           if holds_view then list_receiver_places call @ list_viewed_by call
