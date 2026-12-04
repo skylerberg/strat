@@ -7,6 +7,7 @@ val decide_move :
   type_:Types.ty ->
   is_returned:bool ->
   is_captured:bool ->
+  is_inside_view:bool ->
   verdict
 
 val analyse : Context.context -> Mir.Graph.body -> Moves.t
