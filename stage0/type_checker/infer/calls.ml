@@ -156,10 +156,8 @@ and check_passed ~(check_expression : State.check_expression) state env (value :
     match written.kind with
     | Parenthesized inner -> list_tail_expressions inner
     | Block body -> list_block_tail_expressions body
-    | If { then_; else_ = Some (Else else_); _ } ->
+    | If { then_; else_ = Some else_; _ } ->
         list_block_tail_expressions then_ @ list_block_tail_expressions else_
-    | If { then_; else_ = Some (Else_if branch); _ } ->
-        list_block_tail_expressions then_ @ list_tail_expressions branch
     | Match { arms; _ } ->
         List.concat_map
           (fun (arm : Syntax.arm) ->

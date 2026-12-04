@@ -730,7 +730,7 @@ let () =
         "(fn ((sum: Int64) ((Point x ..): mut Point)) (block (+ sum x)))");
   Harness.test "if, else if, and else" (fun () ->
       expect_expression "if a { 1 } else if b { 2 } else { 3 }"
-        "(if a (block 1) (if b (block 2) (block 3)))");
+        "(if a (block 1) (block (if b (block 2) (block 3))))");
   Harness.test "provide" (fun () ->
       expect_expression "provide mut files, DiscardLog() { run() }"
         "(provide ((mut files) (call DiscardLog)) (block (call run)))");
