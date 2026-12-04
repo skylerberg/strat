@@ -310,6 +310,7 @@ let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~appli
         (fun defining_term (clause : Mir.formula) ->
           if is_kept clause && not (is_in_axiom clauses clause) then
             match Validity.read_specification ensures_state clause with
+            | _, term when Query.mentions_hidden_field after.query term -> defining_term
             | _, term -> (
                 Facts.assume after (Logic.( ==> ) call.required term);
                 match (applied, defining_term) with

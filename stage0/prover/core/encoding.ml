@@ -134,6 +134,25 @@ let find_constructors (environment : State.environment) ty =
       Option.bind (find_visible_type_entry environment ty) (fun visible ->
           Lazy.force visible.constructors)
 
+let find_representation (environment : State.environment) ty =
+  match find_constructors environment ty with
+  | Some constructors -> Some constructors
+  | None ->
+      Option.bind (find_type_interface environment ty) (fun (interface, substitution) ->
+          unpack_constructors interface substitution)
+
+let is_hidden_from (lookups : Lookups.t) ~(current : Path.t) (ty : Types.ty) =
+  match Types.erase_views ty with
+  | Named { path; _ } as erased when Types.find_builtin erased = None -> (
+      match Interface.Definition.find_interface lookups.interface path with
+      | Some (Interface.Environment.Type_interface interface) ->
+          interface.opaque && Path.locate_package path <> Path.locate_package current
+      | _ -> false)
+  | _ -> false
+
+let is_hidden (environment : State.environment) ty =
+  is_hidden_from environment.lookups ~current:environment.current ty
+
 let find_field_type (environment : State.environment) ty variant field =
   Option.bind (find_constructors environment ty) (fun shape ->
       Option.bind (List.assoc_opt variant shape) (List.assoc_opt field))
@@ -162,10 +181,7 @@ let find_storage_element = function
 
 let find_storage_wrapper ?(visible_only = true) (environment : State.environment) (ty : Types.ty) =
   let constructors =
-    if visible_only then find_constructors environment ty
-    else
-      Option.bind (find_type_interface environment ty) (fun (interface, substitution) ->
-          unpack_constructors interface substitution)
+    if visible_only then find_constructors environment ty else find_representation environment ty
   in
   match constructors with
   | Some [ (None, [ (field, field_type) ]) ] ->
@@ -192,7 +208,22 @@ let list_constructors (environment : State.environment) (ty : Types.ty) =
                (fun (field, field_type) ->
                  (make_selector_symbol ty variant field, sort_of field_type))
                fields )))
-      (find_constructors environment ty)
+      (find_representation environment ty)
+
+let test_variant (environment : State.environment) ty variant term =
+  if is_hidden environment ty then
+    match find_type_interface environment ty with
+    | Some ({ shape = Sum variants; _ }, _) -> (
+        match
+          List.find_index
+            (fun (declared : Types.variant) -> declared.variant_name = variant)
+            variants
+        with
+        | Some index ->
+            Logic.equal (Logic.Apply (Logic.Symbol.Discriminant ty, [ term ])) (Logic.int index)
+        | None -> Facts.raise_bug "`%s` has no variant `%s`" (Types.show ty) variant)
+    | _ -> Facts.raise_bug "a variant test of `%s`, which has no variants" (Types.show ty)
+  else Logic.Is (make_constructor_symbol ty (Some variant), term)
 
 let rec is_equality_identity (environment : State.environment) ?(seen = []) (ty : Types.ty) =
   ignore seen;
@@ -288,7 +319,7 @@ let select_field (environment : State.environment) ty variant field term =
   | _ -> Logic.Apply (make_selector_symbol ty variant field, [ term ])
 
 let replace_field (environment : State.environment) ty variant field whole new_value =
-  match Option.bind (find_constructors environment ty) (List.assoc_opt variant) with
+  match Option.bind (find_representation environment ty) (List.assoc_opt variant) with
   | Some fields ->
       Logic.Apply
         ( make_constructor_symbol ty variant,
@@ -296,7 +327,7 @@ let replace_field (environment : State.environment) ty variant field whole new_v
             (fun (name, _) ->
               if name = field then new_value else select_field environment ty variant name whole)
             fields )
-  | None -> Facts.raise_unsupported Whole_definition (Fields_of ty)
+  | None -> Facts.raise_bug "a write to the field `%s` of `%s`" field (Types.show ty)
 
 let rec find_part (environment : State.environment) ty term = function
   | [] -> Some (ty, term)
