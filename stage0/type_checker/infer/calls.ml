@@ -331,159 +331,6 @@ and check_arguments state env site (value : Syntax.expression)
               order,
             left_out )
 
-and check_named_call state env ?expected (value : Syntax.expression) path
-    (signature : Types.signature) ~type_arguments arguments =
-  let instance = Instantiation.instantiate state ~written:value.id ~declared_on:path signature in
-  match Name_lookup.check_explicit_type_arguments state value instance type_arguments with
-  | Error error -> check_arguments_alone state env arguments error
-  | Ok () -> (
-      (match (expected, instance.signature.output) with
-      | Some expected, Returns output -> State.unify_as_hint state output expected
-      | _ -> ());
-      match
-        check_arguments state env Argument_matching.Call value instance.signature.parameters
-          ~declared:instance.declared.parameters ~flatten:instance.flatten arguments
-          ~has_receiver:false
-      with
-      | Error error -> error
-      | Ok (checked, left_out) ->
-          let callee =
-            match Intrinsic.find_operation path with
-            | Some operation ->
-                Tables.Intrinsic
-                  { operation; type_arguments = instance.instantiation.type_arguments }
-            | None -> Tables.Function { path; instantiation = instance.instantiation }
-          in
-          Name_lookup.finish_call state env value path callee instance checked left_out)
-
-and construct state env ?expected ?type_arguments (value : Syntax.expression) type_path variant
-    arguments =
-  let type_arguments =
-    match type_arguments with
-    | Some written -> written
-    | None -> Instantiation.instantiate_type state ~written:value.id type_path
-  in
-  let type_ = Types.Named { path = type_path; arguments = type_arguments } in
-  let viewed_header =
-    match Option.map (State.normalize state) expected with
-    | Some expected -> (
-        match Types.find_viewed expected with
-        | Some (Types.Named { path; _ } as viewed)
-          when path = type_path && State.is_header state viewed ->
-            Some viewed
-        | Some _ | None -> None)
-    | None -> None
-  in
-  (match (viewed_header, expected) with
-  | Some viewed, _ -> State.unify_as_hint state type_ viewed
-  | None, Some expected -> State.unify_as_hint state type_ expected
-  | None, None -> ());
-  let report_unknown_variant variant =
-    Error
-      (State.make_error_type state
-         (Unknown_variant
-            { at = Written value.id; type_ = State.normalize_known state type_; variant }))
-  in
-  let fields =
-    match variant with
-    | None -> Result.map snd (find_record_fields state (Core.Written value.id) type_)
-    | Some variant -> (
-        match Members.find_variants state.lookups type_path type_arguments with
-        | Some variants -> (
-            match
-              List.find_opt
-                (fun (written : Types.variant) -> written.variant_name = variant)
-                variants
-            with
-            | Some { fields = Some fields; _ } -> Ok fields
-            | Some { fields = None; _ } ->
-                Error
-                  (State.make_error_type state
-                     (Variant_without_fields { at = Written value.id; variant }))
-            | None -> report_unknown_variant variant)
-        | None -> report_unknown_variant variant)
-  in
-  let opaque_error = find_opaque_error state (Core.Written value.id) type_path type_ in
-  let fields =
-    if Hashtbl.mem state.lent_parts value.id then
-      Error (State.make_error_type state (Lent_value { at = Written value.id }))
-    else fields
-  in
-  let fields =
-    match viewed_header with
-    | Some _ ->
-        Result.map
-          (List.map (fun (field : Types.field) ->
-               { field with field_type = State.normalize state (Types.make_view field.field_type) }))
-          fields
-    | None -> fields
-  in
-  let built = match viewed_header with Some _ -> Types.make_view type_ | None -> type_ in
-  match fields with
-  | Error error -> check_arguments_alone state env arguments error
-  | Ok fields -> (
-      let parameters = make_field_parameters ~keeps_unlisted:false fields in
-      let site =
-        match variant with
-        | None when Members.is_tuple_type state.lookups type_path ->
-            Argument_matching.Tuple_construction
-              (Type_named (Types.Named { path = type_path; arguments = [] }))
-        | _ ->
-            Argument_matching.Construction
-              (match variant with
-              | Some variant -> Variant_name variant
-              | None -> Type_named (Types.Named { path = type_path; arguments = [] }))
-      in
-      match
-        ( check_arguments state env site value parameters ~declared:parameters
-            ~flatten:(Solver.flatten state (Bound { at = Written value.id; of_type = None }))
-            arguments ~has_receiver:false,
-          opaque_error )
-      with
-      | Error error, _ | Ok _, Some error -> error
-      | Ok (checked, left_out), None ->
-          State.elaborate state value.id
-            (Call
-               {
-                 callee = Constructor { type_ = type_path; variant; type_arguments };
-                 arguments = checked;
-                 omitted_defaults = left_out;
-                 callee_result = built;
-                 is_lending = false;
-               });
-          built)
-
-and find_record_fields state at type_ =
-  match State.normalize state type_ with
-  | Types.Named { path; arguments } as type_ -> (
-      match Members.find_fields state.lookups path arguments with
-      | Some fields -> Ok (path, fields)
-      | None -> Error (report_not_a_record state at type_))
-  | (Types.Error _ | Types.Hole) as unknown -> Error unknown
-  | type_ -> Error (report_not_a_record state at type_)
-
-and report_not_a_record state at type_ =
-  State.make_error_type state
-    (Not_a_record_construction { at; type_ = State.normalize_known state type_ })
-
-and find_opaque_error state at type_path type_ =
-  if Members.are_fields_visible state.lookups ~package:state.package type_path then None
-  else
-    Some
-      (State.make_error_type state
-         (Opaque_construction { at; type_ = State.normalize_known state type_ }))
-
-and make_field_parameters ~keeps_unlisted (fields : Types.field list) =
-  List.map
-    (fun (field : Types.field) ->
-      {
-        Types.name = field.field_name;
-        mode = Own;
-        type_ = field.field_type;
-        has_default = keeps_unlisted || field.field_has_default;
-      })
-    fields
-
 and check_record_update state env (value : Syntax.expression) (base : Syntax.expression) updates =
   let base_type = Conversions.read_checked_head state env base in
   (match List.assoc_opt value.id state.keyword_modes with
@@ -505,13 +352,15 @@ and check_record_update state env (value : Syntax.expression) (base : Syntax.exp
 
 and check_updates state env (value : Syntax.expression) ~at record_type
     (updates : (Syntax.name list * Syntax.expression) list) =
-  match find_record_fields state at (Conversions.read_actual_head state value record_type) with
+  match
+    Callees.find_record_fields state at (Conversions.read_actual_head state value record_type)
+  with
   | Error unknown ->
       ignore (check_arguments_alone state env (List.map make_update_argument updates) unknown);
       []
   | Ok (path, fields) ->
-      ignore (find_opaque_error state at path record_type);
-      let parameters = make_field_parameters ~keeps_unlisted:true fields in
+      ignore (Callees.find_opaque_error state at path record_type);
+      let parameters = Callees.make_field_parameters ~keeps_unlisted:true fields in
       let groups = group_updates updates in
       let { matched; unmatched; error; _ } =
         match_arguments state

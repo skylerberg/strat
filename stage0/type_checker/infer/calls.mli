@@ -23,32 +23,10 @@ val check_arguments :
   has_receiver:bool ->
   (Tables.argument list * string list, Types.ty) result
 
-val check_named_call :
-  State.state ->
-  State.env ->
-  ?expected:Types.ty ->
-  Syntax.expression ->
-  Path.t ->
-  Types.signature ->
-  type_arguments:Syntax.bracket_item list ->
-  Syntax.argument list ->
-  Types.ty
-
 val check_record_update :
   State.state ->
   State.env ->
   Syntax.expression ->
   Syntax.expression ->
   Syntax.update list ->
-  Types.ty
-
-val construct :
-  State.state ->
-  State.env ->
-  ?expected:Types.ty ->
-  ?type_arguments:Types.argument list ->
-  Syntax.expression ->
-  Path.t ->
-  string option ->
-  Syntax.argument list ->
   Types.ty
