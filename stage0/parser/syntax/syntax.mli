@@ -126,7 +126,7 @@ and expression_kind =
   | Map of (expression * expression) list
   | Lambda of {
       parameters : lambda_parameter list;
-      modified_captures : expression list;
+      modified_captures : modified_capture list;
       body : block;
     }
   | If of { condition : expression; then_ : block; else_ : block option }
@@ -138,6 +138,8 @@ and expression_kind =
 
 and lambda_parameter = { pattern : pattern; annotation : parameter_annotation option }
 and parameter_annotation = { mode : mode option; type_ : type_expression; id : id }
+and modified_capture = modified_capture_kind node
+and modified_capture_kind = Capture_self | Capture_name of name
 
 and string_literal = {
   tag : path option;
