@@ -5,6 +5,7 @@ type t = {
   stated : unit Tables.Stated_table.t;
   defined_terms : Logic.term Tables.Term_table.t;
   specified_terms : unit Tables.Term_table.t;
+  subject_of_fact : Logic.term Tables.Term_table.t;
   mutable facts : Fact_list.t;
   mutable scopes : (Logic.symbol * Logic.term list ref) list;
   quantifier_facts : Logic.term list Tables.Term_table.t;
@@ -17,7 +18,7 @@ type t = {
   mutable holes : (Names.key * Obligation.location) list;
   runs : (Catalog.Codegen.evaluated * Obligation.run) Tables.Symbol_table.t;
   private_state : Private_state.t;
-  is_hidden : Types.ty -> bool;
+  hidden_members : Logic.Hidden_members.t;
 }
 
 let create ~is_hidden =
@@ -28,6 +29,7 @@ let create ~is_hidden =
     stated = Tables.Stated_table.create 64;
     defined_terms = Tables.Term_table.create 16;
     specified_terms = Tables.Term_table.create 16;
+    subject_of_fact = Tables.Term_table.create 64;
     facts = Fact_list.empty;
     scopes = [];
     quantifier_facts = Tables.Term_table.create 16;
@@ -40,7 +42,7 @@ let create ~is_hidden =
     holes = [];
     runs = Tables.Symbol_table.create 4;
     private_state = Private_state.create ();
-    is_hidden;
+    hidden_members = Logic.Hidden_members.create ~is_hidden;
   }
 
 let read_private_state query key = Private_state.read query.private_state key
@@ -65,7 +67,10 @@ let declare query (declaration : Logic.declaration) =
 
 let find_argument_sorts query symbol = Tables.Symbol_table.find_opt query.declared symbol
 let is_defined query symbol = Tables.Symbol_table.mem query.definitions symbol
-let mentions_hidden_field query term = Logic.mentions_hidden_member ~is_hidden:query.is_hidden term
+let is_hidden query ty = Logic.Hidden_members.is_hidden query.hidden_members ty
+
+let mentions_hidden_field query term =
+  Logic.Hidden_members.is_mentioned_in query.hidden_members term
 
 let add_fact query fact =
   if not (mentions_hidden_field query fact) then query.facts <- Fact_list.add fact query.facts
@@ -82,26 +87,33 @@ type reason =
 
 let add_theorem query ~because theorem =
   if not (mentions_hidden_field query theorem) then
-    match because with
-    | Defines subject -> (
-        if Tables.Term_table.mem query.specified_terms subject then
-          Compiler_bug.raise_bug ~stage:"Prover"
-            "`%s` is defined by `%s` after a fact about it was stated, which may contradict it"
-            (Logic.show_term subject) (Logic.show_term theorem);
-        match Tables.Term_table.find_opt query.defined_terms subject with
-        | Some earlier ->
-            if earlier <> theorem then
-              Compiler_bug.raise_bug ~stage:"Prover" "`%s` is defined by `%s` and again by `%s`"
-                (Logic.show_term subject) (Logic.show_term earlier) (Logic.show_term theorem)
-        | None ->
-            Tables.Term_table.replace query.defined_terms subject theorem;
-            add_fact query theorem)
-    | Specifies subject ->
-        if not (Tables.Term_table.mem query.defined_terms subject) then begin
-          Tables.Term_table.replace query.specified_terms subject ();
-          add_fact query theorem
-        end
-    | Lemma | Proven_by _ | Hypothesis | Generalizes_an_execution -> add_fact query theorem
+    let is_added =
+      match because with
+      | Defines subject -> (
+          if Tables.Term_table.mem query.specified_terms subject then
+            Compiler_bug.raise_bug ~stage:"Prover"
+              "`%s` is defined by `%s` after a fact about it was stated, which may contradict it"
+              (Logic.show_term subject) (Logic.show_term theorem);
+          match Tables.Term_table.find_opt query.defined_terms subject with
+          | Some earlier ->
+              if earlier <> theorem then
+                Compiler_bug.raise_bug ~stage:"Prover" "`%s` is defined by `%s` and again by `%s`"
+                  (Logic.show_term subject) (Logic.show_term earlier) (Logic.show_term theorem);
+              false
+          | None ->
+              Tables.Term_table.replace query.defined_terms subject theorem;
+              Tables.Term_table.replace query.subject_of_fact theorem subject;
+              true)
+      | Specifies subject ->
+          let is_subject_defined = Tables.Term_table.mem query.defined_terms subject in
+          if not is_subject_defined then begin
+            Tables.Term_table.replace query.specified_terms subject ();
+            Tables.Term_table.replace query.subject_of_fact theorem subject
+          end;
+          not is_subject_defined
+      | Lemma | Proven_by _ | Hypothesis | Generalizes_an_execution -> true
+    in
+    if is_added then query.facts <- Fact_list.add theorem query.facts
 
 let define query defined value =
   add_theorem query ~because:(Defines defined) (Logic.equal defined value)
@@ -271,9 +283,10 @@ let rec state_value (declarations : Logic.declaration list) (term : Logic.term) 
 let make_obligation query ~find_signature ~list_axioms ~list_constructors ~condition location
     obligation goal : Obligation.t =
   let pruned =
-    Logic.declare_derived ~find_signature ~list_constructors ~is_hidden:query.is_hidden
+    Logic.declare_derived ~find_signature ~list_constructors ~is_hidden:(is_hidden query)
       (Logic.prune ~find_signature ~list_axioms
          ~is_written:(Tables.Term_table.mem query.written_quantifiers)
+         ~find_subject:(Tables.Term_table.find_opt query.subject_of_fact)
          {
            declarations = List.rev query.declarations;
            facts = Fact_list.list_oldest_first query.facts;
@@ -326,10 +339,7 @@ let make_obligation query ~find_signature ~list_axioms ~list_constructors ~condi
              | Logic.Function (symbol, _, _) -> Tables.Symbol_table.find_opt query.withheld symbol
              | Constant _ | Definition _ | Datatype _ -> None)
            pruned.declarations);
-    refutation =
-      (match goal with
-      | Logic.Boolean false -> None
-      | _ -> Some (Logic.( ==> ) condition (Logic.not_ goal)));
+    refutation = Some (Logic.( ==> ) condition (Logic.not_ goal));
     has_run_result = run_facts <> [];
     failed_runs =
       List.filter_map

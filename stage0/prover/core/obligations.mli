@@ -23,6 +23,14 @@ val oblige :
   Logic.term ->
   unit
 
+val reject :
+  ?cited:Names.key * Source.origin ->
+  ?holds_when:Types.condition ->
+  State.symbolic_state ->
+  Obligation.location ->
+  Catalog.Prover.obligation ->
+  unit
+
 type deferred
 
 val make_deferred :

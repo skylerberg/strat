@@ -5,6 +5,7 @@ use support.language
 use support.source
 use syntax
 use syntax.walk
+use type_checker.front_diagnostics
 use type_checker.interface
 use type_checker.interface_diagnostics
 use type_checker.names
@@ -43,7 +44,9 @@ type ElaboratedModifiesPart(
   parameter: String,
   root_type: types.Type,
   names: List[syntax.Node[syntax.Name]],
-  part: types.Modified,
+  position: UInt64,
+  field_names: List[String],
+  is_elements: Bool,
 )
 
 type SignatureElaboration(
@@ -318,11 +321,148 @@ fn is_part_root_resolved(context: Elaborator, value: syntax.Node[syntax.Expressi
   }
 }
 
+fn is_written_part_within(container: ElaboratedModifiesPart, part: ElaboratedModifiesPart) -> Bool {
+  container.position == part.position
+    && part.field_names.starts_with(container.field_names)
+    && (!container.is_elements || (part.is_elements && container.field_names == part.field_names))
+}
+
+fn find_field_in_syntax(
+  table: interface.InterfaceTable,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  resolutions: resolve.ResolutionTable,
+  definition: names.DefinitionId,
+  arguments: List[types.Argument],
+  field_name: String,
+) -> Option[(types.FieldIndex, types.Type)]
+  uses Panic, RunForever
+{
+  if file_table.find_definition(definition) is Some(written_definition) {
+    if written_definition.syntax is TypeDefinition(generics, body: Fields(fields), ..) {
+      for index in 0..fields.length() {
+        if fields[index].syntax.name.syntax.text == field_name {
+          let resolved = match resolutions.find_section(definition, resolve.Section.Interface) {
+            Some(ResolvedSection(resolution)) => resolution.resolved.copy()
+            _ => return None
+          }
+          var field_context = create_elaborator(resolved, interface.Scope.default())
+          let field_type = elaborate_type(
+            table,
+            file_table,
+            declaration_table,
+            member_table,
+            resolutions,
+            mut field_context,
+            fields[index].syntax.annotation,
+          )
+          var generic_parameters: List[types.Generic] = List.with_capacity(generics.length())
+          for generic_index in 0..generics.length() {
+            let kind = match generics[generic_index].syntax {
+              TypeParameter(..) => types.GenericKind.TypeGeneric(bounds: [])
+              ValueParameter(..) => types.GenericKind.ValueGeneric
+            }
+            mut generic_parameters.push(
+              types.Generic(
+                generic: names.GenericParameter(
+                  owner: definition,
+                  slot: names.GenericParameterSlot.Generic(index: generic_index),
+                ),
+                kind: own kind,
+              ),
+            )
+          }
+          let instantiated = if generic_parameters.length() == arguments.length() {
+            types.substitute(types.make_substitution(generic_parameters, arguments), field_type)
+          } else {
+            own field_type
+          }
+          return Some((types.FieldIndex(index: index), own instantiated))
+        }
+      }
+    }
+  }
+  None
+}
+
+fn resolve_modifies_field_indices(
+  table: interface.InterfaceTable,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  resolutions: resolve.ResolutionTable,
+  root_type: types.Type,
+  field_names: List[String],
+) -> Option[List[types.FieldIndex]]
+  uses Panic, RunForever
+{
+  if field_names.is_empty() {
+    return Some([])
+  }
+  if interface.find_field_path_indices(table, root_type, field_names) is Some(indices) {
+    return Some(own indices)
+  }
+  var current = types.strip_view(root_type)
+  var indices: List[types.FieldIndex] = List.with_capacity(field_names.length())
+  for field_name in field_names {
+    match current {
+      Named(definition, arguments) => {
+        let next = match interface.find_type_interface(table, definition) {
+          Some(type_interface) => match types.instantiate_fields(
+            type_interface.shape,
+            type_interface.type_generics,
+            arguments,
+          ) {
+            Some(fields) => {
+              var matched: Option[(types.FieldIndex, types.Type)] = None
+              for index in 0..fields.length() {
+                if fields[index].field_name == field_name {
+                  matched = Some((types.FieldIndex(index: index), fields[index].field_type.copy()))
+                  break
+                }
+              }
+              own matched
+            }
+            None => None
+          }
+          None => find_field_in_syntax(
+            table,
+            file_table,
+            declaration_table,
+            member_table,
+            resolutions,
+            definition,
+            arguments,
+            field_name,
+          )
+        }
+        match own next {
+          Some((field_index, field_type)) => {
+            mut indices.push(field_index)
+            current = types.strip_view(field_type)
+          }
+          None => return None
+        }
+      }
+      _ => return None
+    }
+  }
+  Some(own indices)
+}
+
 fn elaborate_modifies(
+  table: interface.InterfaceTable,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  resolutions: resolve.ResolutionTable,
   context: mut Elaborator,
   parameters: List[ClauseParameter],
   clauses: List[syntax.Node[syntax.Clause]],
-) -> List[interface.ModifiesEntry] {
+) -> List[interface.ModifiesEntry]
+  uses Panic, RunForever
+{
   var all_entries: List[interface.ModifiesEntry] = []
   for clause in clauses {
     match clause.syntax {
@@ -369,15 +509,15 @@ fn elaborate_modifies(
                   }
                   all_ok = false
                 }
-                Some(position), Some(info) if info.mode != language.Mode.Mut => {
+                Some(_), Some(info) if info.mode != language.Mode.Mut => {
                   let _ = interface.record_diagnostic(
                     mut context.diagnostics,
                     interface_diagnostics.InterfaceDiagnostic.ReadOnlyPart(
                       origin: value.id,
                       parameter: split.root.copy(),
-                      part: types.Modified(
-                        position,
-                        field_path: own field_names,
+                      shown: front_diagnostics.show_modified_part(
+                        root: split.root,
+                        fields: field_names,
                         is_elements: split.is_elements,
                       ),
                     ),
@@ -401,11 +541,9 @@ fn elaborate_modifies(
                       parameter: split.root.copy(),
                       root_type: info.parameter_type.copy(),
                       names: split.fields.copy(),
-                      part: types.Modified(
-                        position,
-                        field_path: own field_names,
-                        is_elements: split.is_elements,
-                      ),
+                      position,
+                      field_names: own field_names,
+                      is_elements: split.is_elements,
                     ),
                   )
                 }
@@ -419,15 +557,24 @@ fn elaborate_modifies(
         if all_ok {
           for index in 0..elaborated_parts.length() {
             let current = elaborated_parts[index]
-            var container_found: Option[types.Modified] = None
+            var container_found: Option[String] = None
             for other_index in 0..elaborated_parts.length() {
-              let other = elaborated_parts[other_index].part
+              let other = elaborated_parts[other_index]
+              let is_same = other.position == current.position
+                && other.field_names == current.field_names
+                && other.is_elements == current.is_elements
               if
                 other_index != index
-                  && types.is_part_within(container: other, part: current.part)
-                  && (other != current.part || other_index < index)
+                  && is_written_part_within(container: other, part: current)
+                  && (!is_same || other_index < index)
               {
-                container_found = Some(other.copy())
+                container_found = Some(
+                  front_diagnostics.show_modified_part(
+                    root: other.parameter,
+                    fields: other.field_names,
+                    is_elements: other.is_elements,
+                  ),
+                )
                 break
               }
             }
@@ -437,8 +584,11 @@ fn elaborate_modifies(
                   mut context.diagnostics,
                   interface_diagnostics.InterfaceDiagnostic.RepeatedPart(
                     origin: current.expression.id,
-                    parameter: current.parameter.copy(),
-                    part: current.part.copy(),
+                    shown: front_diagnostics.show_modified_part(
+                      root: current.parameter,
+                      fields: current.field_names,
+                      is_elements: current.is_elements,
+                    ),
                     container: own container,
                   ),
                 )
@@ -457,12 +607,29 @@ fn elaborate_modifies(
                     parameter: current.parameter.copy(),
                     root_type: current.root_type.copy(),
                     fields: own modified_fields,
-                    is_elements: current.part.is_elements,
+                    is_elements: current.is_elements,
                   ),
                 )
-                mut all_entries.push(
-                  interface.ModifiesEntry(origin: current.expression.id, part: current.part.copy()),
-                )
+                if resolve_modifies_field_indices(
+                  table,
+                  file_table,
+                  declaration_table,
+                  member_table,
+                  resolutions,
+                  current.root_type,
+                  current.field_names,
+                ) is Some(indices) {
+                  mut all_entries.push(
+                    interface.ModifiesEntry(
+                      origin: current.expression.id,
+                      part: types.Modified(
+                        position: current.position,
+                        field_path: own indices,
+                        is_elements: current.is_elements,
+                      ),
+                    ),
+                  )
+                }
               }
             }
           }
@@ -1670,7 +1837,16 @@ fn elaborate_function_type(
     written.clauses,
   )
   report_time_of_run_forever(mut context.diagnostics, used_capabilities, written.clauses)
-  let modifies_entries = elaborate_modifies(mut context, clause_parameters, written.clauses)
+  let modifies_entries = elaborate_modifies(
+    table,
+    file_table,
+    declaration_table,
+    member_table,
+    resolutions,
+    mut context,
+    clause_parameters,
+    written.clauses,
+  )
   var modified_parts = list_modified_parts(modifies_entries)
   mut modified_parts.sort()
   mut modified_parts.deduplicate()
@@ -2067,7 +2243,16 @@ fn elaborate_signature(
     written.clauses,
   )
   report_time_of_run_forever(mut context.diagnostics, used_capabilities, written.clauses)
-  let modifies_entries = elaborate_modifies(mut context, clause_parameters, written.clauses)
+  let modifies_entries = elaborate_modifies(
+    table,
+    file_table,
+    declaration_table,
+    member_table,
+    resolutions,
+    mut context,
+    clause_parameters,
+    written.clauses,
+  )
   report_time_of_parameters_that_run_forever(mut context.diagnostics, context.resolved, parameters, written.clauses)
   var capability_parameters: List[names.GenericParameter] = []
   var capability_seen: Set[names.GenericParameter] = Set.with_capacity(8)
@@ -2216,6 +2401,28 @@ fn elaborate_fields(
     )
   }
   fields
+}
+
+type SelfDefinedAssociatedSearch(
+  table: view interface.InterfaceTable,
+  for_type: view types.Type,
+  trait_definition: names.DefinitionId,
+  is_self_defined: Bool,
+)
+
+impl types.TypeVisitor for SelfDefinedAssociatedSearch {
+  capability Uses = RunForever
+
+  fn visit_type(mut self, type_value: types.Type) -> types.Descent
+    uses RunForever
+  {
+    if !self.is_self_defined && type_value is Projection(base, trait_reference, name) {
+      self.is_self_defined = base == self.for_type
+        && find_declaring_trait_in_header(self.table, trait_reference.trait_definition, name, is_capability: false)
+          == Some(self.trait_definition)
+    }
+    if self.is_self_defined { types.Descent.SkipParts } else { types.Descent.VisitParts }
+  }
 }
 
 fn elaborate_container(
@@ -2382,23 +2589,14 @@ fn elaborate_container(
             mut context,
             written_type,
           )
-          let is_self_defined = types.type_exists(
-            fn(candidate) {
-              match candidate {
-                Projection(base, trait_reference, name: proj_name) =>
-                  base == head.for_type
-                    && find_declaring_trait_in_header(
-                      table,
-                      trait_reference.trait_definition,
-                      proj_name,
-                      is_capability: false,
-                    ) == Some(implements_base.trait_definition)
-                _ => false
-              }
-            },
-            elaborated_type,
+          var search = SelfDefinedAssociatedSearch(
+            table: table,
+            for_type: head.for_type,
+            trait_definition: implements_base.trait_definition,
+            is_self_defined: false,
           )
-          let final_type = if is_self_defined {
+          types.walk_type(mut search, elaborated_type)
+          let final_type = if search.is_self_defined {
             report_error_type(
               mut context.diagnostics,
               interface_diagnostics.InterfaceDiagnostic.SelfDefinedAssociated(
@@ -3220,20 +3418,26 @@ public fn build_interfaces(
       _ => {}
     }
   }
-  var constants_first: List[names.DefinitionId] = []
+  var ordered_ids: List[names.DefinitionId] = List.with_capacity(definition_ids.length())
   for definition_id in definition_ids {
     if file_table.read_definition(definition_id).syntax is Constant(..) {
-      mut constants_first.push(definition_id)
+      mut ordered_ids.push(definition_id)
     }
   }
   for definition_id in definition_ids {
-    if !(file_table.read_definition(definition_id).syntax is Constant(..)) {
-      mut constants_first.push(definition_id)
+    if file_table.read_definition(definition_id).syntax is TypeDefinition(..) {
+      mut ordered_ids.push(definition_id)
     }
   }
-  for index in 0..constants_first.length() {
-    report_progress("elaborating interfaces", index, constants_first.length())
-    let definition_id = constants_first[index]
+  for definition_id in definition_ids {
+    match file_table.read_definition(definition_id).syntax {
+      Constant(..) | TypeDefinition(..) => {}
+      _ => mut ordered_ids.push(definition_id)
+    }
+  }
+  for index in 0..ordered_ids.length() {
+    report_progress("elaborating interfaces", index, ordered_ids.length())
+    let definition_id = ordered_ids[index]
     let elaborated = elaborate_definition(
       table,
       file_table,

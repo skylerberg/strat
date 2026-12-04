@@ -23,12 +23,11 @@ val sort_of : Types.ty -> Logic.sort
 val sequence_path : Path.t
 val make_sequence_type : Types.ty -> Types.ty
 val is_hidden_from : Lookups.t -> current:Path.t -> Types.ty -> bool
-val is_hidden : State.environment -> Types.ty -> bool
 
 val list_constructors :
   State.environment -> Types.ty -> (Logic.symbol * (Logic.symbol * Logic.sort) list) list option
 
-val test_variant : State.environment -> Types.ty -> string -> Logic.term -> Logic.term
+val test_variant : State.environment -> Query.t -> Types.ty -> string -> Logic.term -> Logic.term
 val is_equality_identity : State.environment -> ?seen:Types.ty list -> Types.ty -> bool
 val make_in_range : Types.ty -> Logic.term -> Logic.term
 

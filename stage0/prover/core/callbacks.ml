@@ -532,8 +532,8 @@ let read_named_function (symbolic_state : State.symbolic_state) (site : Invocati
         && Types.states_no_allocation function_type.costs
         && may_abort
       then
-        Obligations.oblige symbolic_state location
-          (May_not_return_under_no_allocation (Named_function path)) (Logic.Boolean false);
+        Obligations.reject symbolic_state location
+          (May_not_return_under_no_allocation (Named_function path));
       let symbol = Logic.Symbol.Function_value { callee = path; type_arguments } in
       Query.declare symbolic_state.query (Logic.Constant (symbol, Encoding.sort_of type_));
       let term = Logic.Symbol symbol in
