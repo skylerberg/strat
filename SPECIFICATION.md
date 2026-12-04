@@ -3476,6 +3476,11 @@ and the prelude changes only with a language version.
   updated, or matched on.
 - Outside its package, an opaque type's invariant is neither assumed nor
   proven; external callers rely on the contracts of its public functions.
+- A contract may read an opaque type's fields and test its variants. Outside
+  the type's package, a proof treats each field as an unknown function of
+  the value and learns no fact from a clause or a constant that reads one.
+  A caller there can prove a `requires` or a `cost` clause that reads a
+  hidden field only if the clause holds whatever the field's value.
 - Public signatures cannot mention private or `internal` types; non-opaque
   public types cannot have fields of private or `internal` types.
 - `requires` and `cost` clauses on public functions, public trait or

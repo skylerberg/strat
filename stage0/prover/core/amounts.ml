@@ -460,10 +460,12 @@ let find_static_bound (symbolic_state : State.symbolic_state) (metric : Language
                      (make_static_state symbolic_state clauses.callee ~substitution)
                      amount)
               in
-              Some
-                (match counter.counting with
-                | Units -> Costs.reduce_constants bound
-                | At_most | Exactly -> bound)
+              if Query.mentions_hidden_field symbolic_state.query bound then None
+              else
+                Some
+                  (match counter.counting with
+                  | Units -> Costs.reduce_constants bound
+                  | At_most | Exactly -> bound)
             with Facts.Unsupported _ -> None)
         | (Units | At_most | Exactly), (Order_of _ | At_most _ | Exactly _) -> None)
     clauses.costs
@@ -549,7 +551,10 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
                   (drop_parameter_branches parameter_symbols spent))
         | None -> None
       in
-      try find_spent () with Facts.Unsupported _ -> None)
+      match find_spent () with
+      | Some bound when Query.mentions_hidden_field symbolic_state.query bound -> None
+      | spent -> spent
+      | exception Facts.Unsupported _ -> None)
   | _ -> None
 
 let find_method_cost_bound (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)

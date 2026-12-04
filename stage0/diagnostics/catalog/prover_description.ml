@@ -785,13 +785,7 @@ let show_construct = function
   | Range_of type_ -> Printf.sprintf "a range of `%s`" (Types.show type_)
   | Unreadable_cursor type_ ->
       Printf.sprintf "a loop over `%s`, whose `next` the prover cannot read" (Types.show type_)
-  | Field field -> Printf.sprintf "the field `%s`" field
   | Alternatives_binding_mut -> "a name that the alternatives of a pattern bind `mut`, here"
-  | Hidden_field_of type_ ->
-      Printf.sprintf "a field of `%s`, whose fields the prover does not see" (Types.show type_)
-  | Fields_of type_ -> Printf.sprintf "the fields of `%s`" (Types.show type_)
-  | Hidden_variant_of type_ ->
-      Printf.sprintf "a variant of `%s`, which the prover does not see" (Types.show type_)
   | Nonreturning_specification_call -> "a call in a specification that never returns"
   | Literal_of type_ -> Printf.sprintf "a literal of `%s`" (Types.show type_)
   | Unreadable_function_value -> "a function the prover cannot read, used as a value"

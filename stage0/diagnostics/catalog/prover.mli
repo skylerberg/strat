@@ -166,11 +166,7 @@ type construct =
   | Shift_of of Types.ty
   | Range_of of Types.ty
   | Unreadable_cursor of Types.ty
-  | Field of string
   | Alternatives_binding_mut
-  | Hidden_field_of of Types.ty
-  | Fields_of of Types.ty
-  | Hidden_variant_of of Types.ty
   | Nonreturning_specification_call
   | Literal_of of Types.ty
   | Unreadable_function_value

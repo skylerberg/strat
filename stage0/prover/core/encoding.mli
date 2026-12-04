@@ -8,7 +8,8 @@ val find_visible_type :
 val find_constructors :
   State.environment -> Types.ty -> (string option * (string * Types.ty) list) list option
 
-val find_field_type : State.environment -> Types.ty -> string option -> string -> Types.ty option
+val find_representation :
+  State.environment -> Types.ty -> (string option * (string * Types.ty) list) list option
 
 val find_declared_fields :
   State.environment -> Types.ty -> ((string option * string) * Types.ty) list option
@@ -21,10 +22,13 @@ val find_storage_wrapper :
 val sort_of : Types.ty -> Logic.sort
 val sequence_path : Path.t
 val make_sequence_type : Types.ty -> Types.ty
+val is_hidden_from : Lookups.t -> current:Path.t -> Types.ty -> bool
+val is_hidden : State.environment -> Types.ty -> bool
 
 val list_constructors :
   State.environment -> Types.ty -> (Logic.symbol * (Logic.symbol * Logic.sort) list) list option
 
+val test_variant : State.environment -> Types.ty -> string -> Logic.term -> Logic.term
 val is_equality_identity : State.environment -> ?seen:Types.ty list -> Types.ty -> bool
 val make_in_range : Types.ty -> Logic.term -> Logic.term
 
