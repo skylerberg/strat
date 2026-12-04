@@ -245,7 +245,11 @@ and show_expression (value : Syntax.expression) =
       make_form "fn"
         [
           make_form "" (list show_lambda_parameter parameters);
-          make_form "modifies" (list show_expression modified_captures);
+          make_form "modifies"
+            (list
+               (fun (modified : Syntax.modified_capture) ->
+                 match modified.kind with Capture_self -> "self" | Capture_name name -> name.text)
+               modified_captures);
           show_block body;
         ]
   | If { condition; then_; else_ } ->
