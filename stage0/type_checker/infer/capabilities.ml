@@ -520,7 +520,7 @@ let rec can_call_capability_code (state : State.state) ~list_bounds ?(seen = [])
       | Types.Value _ -> false)
   in
   match type_ with
-  | Types.Function { uses; inputs; output; _ } ->
+  | Types.Function { uses; parameters; return_type; _ } ->
       Types.exists_capability
         (function
           | Types.Built_in _ -> false
@@ -530,8 +530,8 @@ let rec can_call_capability_code (state : State.state) ~list_bounds ?(seen = [])
           | Capability_unless _ | Capability_unless_values _ ->
               State.raise_bug "a capability's base has a condition")
         uses
-      || List.exists (fun (_, input) -> can_call_inside input) inputs
-      || can_call_inside output
+      || List.exists (fun (_, parameter) -> can_call_inside parameter) parameters
+      || can_call_inside return_type
   | Types.Parameter parameter ->
       List.exists has_a_method_that_uses (Interface.Properties.Bounds.list list_bounds parameter)
   | Types.Named { path; arguments = type_arguments } -> (

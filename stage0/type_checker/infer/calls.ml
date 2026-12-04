@@ -51,10 +51,11 @@ let rec check_function_value_call ~(check_expression : State.check_expression) s
     (value : Syntax.expression) (callee : Syntax.expression) arguments =
   let callee_type = Conversions.read_checked_head ~check_expression state env callee in
   match callee_type with
-  | Types.Function function_type when List.length function_type.inputs <> List.length arguments ->
+  | Types.Function function_type when List.length function_type.parameters <> List.length arguments
+    ->
       check_arguments_alone ~check_expression state env arguments
         (make_arity_error state Argument_matching.Call ~has_receiver:false value
-           ~parameter_count:(List.length function_type.inputs)
+           ~parameter_count:(List.length function_type.parameters)
            ~argument_count:(List.length arguments))
   | Types.Function function_type -> (
       if function_type.may_modify_captures then check_modifying_function_use state callee;
@@ -70,10 +71,10 @@ let rec check_function_value_call ~(check_expression : State.check_expression) s
       let checked =
         List.mapi
           (fun index (argument : Syntax.argument) ->
-            let mode, input = List.nth function_type.inputs index in
+            let mode, parameter = List.nth function_type.parameters index in
             let mode =
               check_passed ~check_expression state env argument.value
-                ~recipient:Catalog.Inference.Function_value ~mode input
+                ~recipient:Catalog.Inference.Function_value ~mode parameter
             in
             { Tables.expression = argument.value; core_argument_index = index; mode })
           arguments
@@ -81,7 +82,7 @@ let rec check_function_value_call ~(check_expression : State.check_expression) s
       match label_errors with
       | error :: _ -> error
       | [] ->
-          let result = function_type.output in
+          let result = function_type.return_type in
           State.elaborate state value.id
             (Call
                {

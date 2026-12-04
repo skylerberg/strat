@@ -79,18 +79,20 @@ and show_type_argument = function
   | Count_name name -> name.text
   | Constraint (name, type_) -> name.text ^ " = " ^ show_type_expression type_
 
-and show_function_type { inputs; output; clauses; may_modify_captures } =
+and show_function_type { parameters; return_type; clauses; may_modify_captures } =
   make_form "fn"
     ([
        make_form ""
          (List.map
-            (fun (input : Syntax.function_input) ->
-              (match input.name with Some name -> name.text ^ ": " | None -> "")
-              ^ (match input.mode with Some input_mode -> show_mode input_mode ^ " " | None -> "")
-              ^ show_type_expression input.type_)
-            inputs);
+            (fun (parameter : Syntax.function_parameter) ->
+              (match parameter.name with Some name -> name.text ^ ": " | None -> "")
+              ^ (match parameter.mode with
+                | Some parameter_mode -> show_mode parameter_mode ^ " "
+                | None -> "")
+              ^ show_type_expression parameter.type_)
+            parameters);
      ]
-    @ [ show_optional (fun output -> "-> " ^ show_type_expression output) output ]
+    @ [ show_optional (fun return_type -> "-> " ^ show_type_expression return_type) return_type ]
     @ list show_clause clauses
     @ if may_modify_captures then [ make_form "modifies" [ "captures" ] ] else [])
 

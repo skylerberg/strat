@@ -86,19 +86,19 @@ and clone_type_expression writer (type_ : Syntax.type_expression) : Syntax.type_
     | Path_type path -> Syntax.Path_type (clone_path_type writer path)
     | Self_type name -> Self_type (Option.map (clone_name writer) name)
     | Associated (base, member) -> Associated (clone_name writer base, clone_name writer member)
-    | Function_type { inputs; output; clauses = _; may_modify_captures = _ } ->
+    | Function_type { parameters; return_type; clauses = _; may_modify_captures = _ } ->
         Function_type
           {
-            inputs =
+            parameters =
               List.map
-                (fun (input : Syntax.function_input) : Syntax.function_input ->
+                (fun (parameter : Syntax.function_parameter) : Syntax.function_parameter ->
                   {
-                    name = Option.map (clone_name writer) input.name;
-                    mode = input.mode;
-                    type_ = clone_type_expression writer input.type_;
+                    name = Option.map (clone_name writer) parameter.name;
+                    mode = parameter.mode;
+                    type_ = clone_type_expression writer parameter.type_;
                   })
-                inputs;
-            output = Option.map (clone_type_expression writer) output;
+                parameters;
+            return_type = Option.map (clone_type_expression writer) return_type;
             clauses = [];
             may_modify_captures = false;
           }

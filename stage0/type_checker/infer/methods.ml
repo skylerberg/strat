@@ -101,10 +101,12 @@ let check_callback_ensures ~(check_expression : State.check_expression) state en
          | _ -> false -> (
       let expected =
         List.concat_map
-          (fun ((mode : Language.Mode.t), input) ->
-            match mode with Mut -> [ input; input ] | Read | Own -> [ input ])
-          function_type.inputs
-        @ if Types.equal function_type.output Types.unit then [] else [ function_type.output ]
+          (fun ((mode : Language.Mode.t), parameter) ->
+            match mode with Mut -> [ parameter; parameter ] | Read | Own -> [ parameter ])
+          function_type.parameters
+        @
+        if Types.equal function_type.return_type Types.unit then []
+        else [ function_type.return_type ]
       in
       match List.find_map (fun (argument : Syntax.argument) -> argument.label) arguments with
       | _ when not env.specification ->
@@ -122,8 +124,8 @@ let check_callback_ensures ~(check_expression : State.check_expression) state en
                {
                  at;
                  name = last.text;
-                 inputs = List.map fst function_type.inputs;
-                 has_result = not (Types.equal function_type.output Types.unit);
+                 inputs = List.map fst function_type.parameters;
+                 has_result = not (Types.equal function_type.return_type Types.unit);
                  given = List.length arguments;
                })
       | None ->

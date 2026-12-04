@@ -214,9 +214,9 @@ let rec mentions ?(allow_projection_base = false) parameter (ty : Types.ty) =
         | true, Parameter other when other = parameter -> false
         | _ -> mentions ~allow_projection_base parameter base)
       || mentions_trait ~allow_projection_base parameter trait
-  | Function { inputs; output; _ } ->
-      mentions ~allow_projection_base parameter output
-      || List.exists (fun (_, input) -> mentions ~allow_projection_base parameter input) inputs
+  | Function { parameters; return_type; _ } ->
+      mentions ~allow_projection_base parameter return_type
+      || List.exists (fun (_, item) -> mentions ~allow_projection_base parameter item) parameters
   | Tuple elements -> List.exists (mentions ~allow_projection_base parameter) elements
   | Never | Integer | Variable _ | Hole | Error _ -> false
 
@@ -265,7 +265,8 @@ let rec classify interface ~parameter ~visiting (ty : Types.ty) =
                 Absent
                 (Types.list_instance_field_types type_interface arguments)
           | Some _ | None -> Out_of_reach ty)
-    | Function { output; _ } -> if mentions parameter output then Out_of_reach ty else Consumed
+    | Function { return_type; _ } ->
+        if mentions parameter return_type then Out_of_reach ty else Consumed
     | Tuple elements ->
         List.fold_left
           (fun occurrence element ->
@@ -327,9 +328,9 @@ let classify_holding interface ~heads (root : Types.ty) =
                              (discover ~visiting:next_visiting)
                              (Types.list_instance_field_types type_interface arguments))
                     | None -> Opaque_elements { ty; elements = list_element_indices arguments })
-              | Function { inputs; output; _ } ->
-                  let output = discover ~visiting output in
-                  let inputs = List.map (fun (_, input) -> discover ~visiting input) inputs in
+              | Function { parameters; return_type; _ } ->
+                  let output = discover ~visiting return_type in
+                  let inputs = List.map (fun (_, item) -> discover ~visiting item) parameters in
                   Function_node { ty; inputs; output }
               | Tuple elements -> Enclosing (List.map (discover ~visiting) elements)
               | Projection _ -> Constant (Out_of_reach ty)
@@ -688,7 +689,7 @@ let make_call_substitution interface instance (signature : Types.signature) (cal
 
 let find_function_inputs (ty : Types.ty) =
   match Types.strip_view ty with
-  | Function { inputs; _ } -> List.map (fun (_, input) -> Types.strip_view input) inputs
+  | Function { parameters; _ } -> List.map (fun (_, item) -> Types.strip_view item) parameters
   | _ -> []
 
 let find_projection_alternatives walk (signature : Types.signature) call_substitution arguments

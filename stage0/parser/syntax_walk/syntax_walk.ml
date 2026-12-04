@@ -20,13 +20,13 @@ let rec walk_type_expression visit (type_ : Syntax.type_expression) =
   | Associated (base, key) ->
       visit.name base;
       visit.name key
-  | Function_type { inputs; output; clauses; _ } ->
+  | Function_type { parameters; return_type; clauses; _ } ->
       List.iter
-        (fun (input : Syntax.function_input) ->
-          Option.iter visit.name input.name;
-          walk_type_expression visit input.type_)
-        inputs;
-      Option.iter (walk_type_expression visit) output;
+        (fun (parameter : Syntax.function_parameter) ->
+          Option.iter visit.name parameter.name;
+          walk_type_expression visit parameter.type_)
+        parameters;
+      Option.iter (walk_type_expression visit) return_type;
       List.iter (walk_clause visit) clauses
   | Tuple_type elements -> List.iter (walk_type_expression visit) elements
   | View_type viewed -> walk_type_expression visit viewed

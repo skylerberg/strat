@@ -5,7 +5,12 @@ type ty =
   | Never
 
 and argument = Type of ty | Value of Z.t
-and function_type = { parameters : (Language.Mode.t * ty) list; result : ty; uses : Path.t list }
+
+and function_type = {
+  parameters : (Language.Mode.t * ty) list;
+  return_type : ty;
+  uses : Path.t list;
+}
 
 type instantiation = {
   type_arguments : argument list;
@@ -54,12 +59,12 @@ let rec to_string = function
           (fun (mode, ty) -> Language.Mode.show_prefix mode ^ to_string ty)
           function_type.parameters
       in
-      let result =
-        match function_type.result with
+      let return_type =
+        match function_type.return_type with
         | Named { path; arguments = [] } when Well_known.find_builtin_type path = Some Unit -> ""
         | ty -> " -> " ^ to_string ty
       in
-      let text = "fn(" ^ String.concat ", " parameters ^ ")" ^ result in
+      let text = "fn(" ^ String.concat ", " parameters ^ ")" ^ return_type in
       if function_type.uses = [] then text
       else
         "(" ^ text ^ " uses "

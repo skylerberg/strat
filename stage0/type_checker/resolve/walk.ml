@@ -285,11 +285,12 @@ let rec resolve_type_expression state scope (type_ : Syntax.type_expression) =
   | Self_type _ -> ()
   | Associated (base, member) ->
       resolve_associated_base state scope base member Catalog.Resolve.Associated_type
-  | Function_type { inputs; output; clauses; _ } ->
+  | Function_type { parameters; return_type; clauses; _ } ->
       List.iter
-        (fun (input : Syntax.function_input) -> resolve_type_expression state scope input.type_)
-        inputs;
-      Option.iter (resolve_type_expression state scope) output;
+        (fun (parameter : Syntax.function_parameter) ->
+          resolve_type_expression state scope parameter.type_)
+        parameters;
+      Option.iter (resolve_type_expression state scope) return_type;
       let has_callback_contract =
         List.exists
           (fun (clause : Syntax.clause) ->
@@ -298,13 +299,13 @@ let rec resolve_type_expression state scope (type_ : Syntax.type_expression) =
       in
       let named, _ =
         List.fold_left
-          (fun (scope, own_inputs) (input : Syntax.function_input) ->
-            match input.name with
-            | None -> (scope, own_inputs)
+          (fun (scope, own_parameters) (parameter : Syntax.function_parameter) ->
+            match parameter.name with
+            | None -> (scope, own_parameters)
             | Some name when has_callback_contract ->
-                (declare_parameter state scope name, own_inputs)
+                (declare_parameter state scope name, own_parameters)
             | Some name ->
-                (match String_map.find_opt name.text own_inputs with
+                (match String_map.find_opt name.text own_parameters with
                 | Some existing ->
                     report state
                       (Shadowed { name = Written name.id; written = name.text; existing })
@@ -317,8 +318,8 @@ let rec resolve_type_expression state scope (type_ : Syntax.type_expression) =
                         (Value_local name.id, Catalog.Resolve.Parameter)
                         scope.values;
                   },
-                  String_map.add name.text Catalog.Resolve.Parameter own_inputs ))
-          (scope, String_map.empty) inputs
+                  String_map.add name.text Catalog.Resolve.Parameter own_parameters ))
+          (scope, String_map.empty) parameters
       in
       List.iter (resolve_clause state named) clauses
   | Tuple_type elements -> List.iter (resolve_type_expression state scope) elements
@@ -852,11 +853,11 @@ let rec list_generic_capabilities (type_ : Syntax.type_expression) : Syntax.name
               list_generic_capabilities argument
           | Count _ | Count_name _ -> [])
         path.arguments
-  | Function_type { inputs; output; clauses; _ } ->
+  | Function_type { parameters; return_type; clauses; _ } ->
       List.concat_map
-        (fun (input : Syntax.function_input) -> list_generic_capabilities input.type_)
-        inputs
-      @ Option.fold ~none:[] ~some:list_generic_capabilities output
+        (fun (parameter : Syntax.function_parameter) -> list_generic_capabilities parameter.type_)
+        parameters
+      @ Option.fold ~none:[] ~some:list_generic_capabilities return_type
       @ list_used_generic_capabilities clauses
   | Tuple_type elements -> List.concat_map list_generic_capabilities elements
   | View_type viewed -> list_generic_capabilities viewed

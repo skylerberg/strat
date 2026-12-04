@@ -216,7 +216,7 @@ let () =
       let work : Ground.function_type =
         {
           parameters = [ (Read, Codegen_support.uint64) ];
-          result = Codegen_support.unit;
+          return_type = Codegen_support.unit;
           uses = [];
         }
       in

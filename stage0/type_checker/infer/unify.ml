@@ -125,8 +125,8 @@ and zonk_trait unifier (trait : Types.trait_reference) =
 and zonk_function unifier (function_type : Types.function_type) =
   {
     function_type with
-    inputs = List.map (fun (mode, type_) -> (mode, zonk unifier type_)) function_type.inputs;
-    output = zonk unifier function_type.output;
+    parameters = List.map (fun (mode, type_) -> (mode, zonk unifier type_)) function_type.parameters;
+    return_type = zonk unifier function_type.return_type;
     uses = zonk_capabilities unifier function_type.uses;
   }
 
@@ -201,9 +201,9 @@ let list_unknowns unifier (type_ : Types.ty) =
     | Projection { base; trait = reference; _ } ->
         collect base;
         collect_trait reference
-    | Function { inputs; output; _ } ->
-        List.iter (fun (_, type_) -> collect type_) inputs;
-        collect output
+    | Function { parameters; return_type; _ } ->
+        List.iter (fun (_, type_) -> collect type_) parameters;
+        collect return_type
     | Tuple elements -> List.iter collect elements
     | Parameter _ | Never | Integer | Hole | Error _ -> ()
   and collect_argument = function
@@ -294,12 +294,12 @@ let rec unify ?(modulo_views = false) ?(is_header = fun _ -> false) ?(is_nested 
       List.sort_uniq compare left.costs = List.sort_uniq compare right.costs
       && List.sort_uniq compare left.modifies = List.sort_uniq compare right.modifies
       && left.may_modify_captures = right.may_modify_captures
-      && List.length left.inputs = List.length right.inputs
+      && List.length left.parameters = List.length right.parameters
       && List.for_all2
            (fun (left_mode, left) (right_mode, right) ->
              left_mode = right_mode && unify unifier left right)
-           left.inputs right.inputs
-      && unify unifier left.output right.output
+           left.parameters right.parameters
+      && unify unifier left.return_type right.return_type
       && unify_capabilities unifier left.uses right.uses
   | Projection left, Projection right ->
       left.name = right.name

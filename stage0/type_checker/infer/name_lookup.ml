@@ -109,8 +109,8 @@ and check_variant_value state (value : Syntax.expression) type_path variant ~arg
             (Bound { at = Written value.id; of_type = None })
             (Types.Function
                {
-                 inputs = [ (Language.Mode.Own, field.field_type) ];
-                 output = type_;
+                 parameters = [ (Language.Mode.Own, field.field_type) ];
+                 return_type = type_;
                  uses = Types.no_capabilities;
                  costs =
                    [
