@@ -773,7 +773,6 @@ let show_construct = function
       Printf.sprintf "the %s of a function that is not a trait's method"
         (Language.Metric.show metric)
   | Calls_target -> "this `calls` target"
-  | Unsolved_size -> "an unsolved size"
   | Elements_of type_ -> Printf.sprintf "the elements of `%s`" (Types.show type_)
   | Sequence_elements -> "the elements of a sequence"
   | Function_value_costs -> "a function value's costs"
@@ -791,9 +790,6 @@ let show_construct = function
   | Hidden_field_of type_ ->
       Printf.sprintf "a field of `%s`, whose fields the prover does not see" (Types.show type_)
   | Fields_of type_ -> Printf.sprintf "the fields of `%s`" (Types.show type_)
-  | Constant_assignment -> "assigning to a constant"
-  | Float_literal_without_type -> "a float literal without a float type"
-  | Lent_part_outside_lending_method -> "a lent part outside a lending method's body"
   | Hidden_variant_of type_ ->
       Printf.sprintf "a variant of `%s`, which the prover does not see" (Types.show type_)
   | Nonreturning_specification_call -> "a call in a specification that never returns"

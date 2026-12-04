@@ -158,7 +158,6 @@ type construct =
   | Potential_of_elements
   | Metric_of_non_trait_method of Language.Metric.t
   | Calls_target
-  | Unsolved_size
   | Elements_of of Types.ty
   | Sequence_elements
   | Function_value_costs
@@ -171,9 +170,6 @@ type construct =
   | Alternatives_binding_mut
   | Hidden_field_of of Types.ty
   | Fields_of of Types.ty
-  | Constant_assignment
-  | Float_literal_without_type
-  | Lent_part_outside_lending_method
   | Hidden_variant_of of Types.ty
   | Nonreturning_specification_call
   | Literal_of of Types.ty

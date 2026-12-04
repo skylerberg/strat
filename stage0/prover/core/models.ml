@@ -88,7 +88,7 @@ let substitute_value_term (value : Types.value) =
   | Known number -> Logic.Integer number
   | Value_parameter parameter ->
       Logic.Symbol (Logic.Symbol.Generic_value { owner = parameter.owner; name = parameter.name })
-  | Value_variable _ -> Facts.raise_unsupported Whole_definition Unsolved_size
+  | Value_variable _ -> Facts.raise_bug "a value the checker left undecided"
   | Value_error _ -> Facts.raise_bug "a value with an error, which no proof reaches"
 
 let is_model_built_from_contents : Path.t -> bool = function
