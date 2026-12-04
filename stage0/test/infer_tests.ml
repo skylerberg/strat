@@ -3227,3 +3227,17 @@ let () =
       expect_one_diagnostic Fixtures.Infer.view_field_lent_without_mut_keyword "types.wrong_mode");
   Harness.test "a mut match on a mutable map entry binds mutable fields" (fun () ->
       expect_fine Fixtures.Infer.mut_match_on_a_mutable_map_entry)
+
+let () =
+  Harness.test "`copy()` of a wrapper of views requires its owned form to be `Copyable`" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.copy_of_an_option_of_a_viewed_handle "types.no_impl");
+  Harness.test "`copy()` of a wrapper of a viewed type parameter requires a `Copyable` bound"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.copy_of_an_option_of_a_viewed_type_parameter
+        "types.no_impl")
+
+let () =
+  Harness.test "a `for` loop cannot advance a cursor bound by `let`" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.cursor_bound_by_let_iterated "types.wrong_mode");
+  Harness.test "a `for` loop cannot advance a read-only cursor parameter" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.read_only_cursor_parameter_iterated "types.wrong_mode")
