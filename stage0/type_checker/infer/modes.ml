@@ -27,16 +27,18 @@ let find_immutable_name state (name : Syntax.name) =
   | Some (Definition _ | Law_parameter _) -> Some (Read_only name.text)
   | _ -> None
 
+let find_immutable_self (state : State.state) (env : State.env) : immutable option =
+  match state.lambdas with
+  | lambda :: _ when List.mem state.definition.id lambda.State.modified -> None
+  | _ :: _ -> Some (Captured "self")
+  | [] -> if env.self_mode = Language.Mode.Mut then None else Some (Read_only "self")
+
 let rec find_immutable state (env : State.env) (value : Syntax.expression) : immutable option =
   match value.kind with
   | Name name -> find_immutable_name state name
   | Member (_, name) when Option.is_some (State.find_target state name) ->
       find_immutable_name state name
-  | Self_value -> (
-      match state.lambdas with
-      | lambda :: _ when List.mem state.definition.id lambda.State.modified -> None
-      | _ :: _ -> Some (Captured "self")
-      | [] -> if env.self_mode = Language.Mode.Mut then None else Some (Read_only "self"))
+  | Self_value -> find_immutable_self state env
   | Member (base, _) | Bracket (base, _) | Parenthesized base -> find_immutable state env base
   | Mode (Mut, inner) when Option.is_some (Places.find_keyword_operation inner) ->
       find_immutable state env inner

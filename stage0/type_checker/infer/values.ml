@@ -375,7 +375,7 @@ and check_map_literal ~(check_expression : State.check_expression) state env ?ex
         map from_entries From_entries_from_entries;
       map
 
-and check_modified_capture (state : State.state) env (target : Syntax.expression) =
+and check_modified_capture (state : State.state) env (target : Syntax.modified_capture) =
   let at : Source.origin = Written target.id in
   let refuse declaration name ~is_captured =
     State.report state (Unmodifiable_capture { at; name; is_captured });
@@ -391,7 +391,7 @@ and check_modified_capture (state : State.state) env (target : Syntax.expression
     declaration
   in
   match target.kind with
-  | Name name -> (
+  | Capture_name name -> (
       match State.find_target state name with
       | Some (Local id) -> (
           let type_ =
@@ -405,18 +405,17 @@ and check_modified_capture (state : State.state) env (target : Syntax.expression
           | None -> accept_lent_capture (Some id) name.text type_
           | Some _ -> refuse (Some id) name.text ~is_captured:false)
       | _ -> refuse None name.text ~is_captured:false)
-  | Self_value -> (
+  | Capture_self -> (
       let self = Some state.definition.id in
-      match (Modes.find_immutable state env target, env.self) with
+      match (Modes.find_immutable_self state env, env.self) with
       | None, Some self_type -> accept_lent_capture self "self" self_type
       | None, None -> self
       | Some (Captured _), _ -> refuse self "self" ~is_captured:true
       | Some _, _ -> refuse self "self" ~is_captured:false)
-  | _ -> State.raise_bug "a lambda lists a modified capture that is neither a name nor `self`"
 
 and check_lambda ~(check_expression : State.check_expression) (state : State.state) env ?expected
     (value : Syntax.expression) (parameters : Syntax.lambda_parameter list)
-    (modified_captures : Syntax.expression list) body =
+    (modified_captures : Syntax.modified_capture list) body =
   let modified =
     List.sort_uniq compare (List.filter_map (check_modified_capture state env) modified_captures)
   in
