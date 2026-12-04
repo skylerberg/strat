@@ -112,6 +112,8 @@ type state = {
   annotatable : (Syntax.id, unit) Hashtbl.t;
 }
 
+type check_expression = state -> env -> ?expected:Types.ty -> Syntax.expression -> Types.ty
+
 val add_diagnostic : state -> Catalog.Inference.t -> Catalog.reported
 val report : state -> Catalog.Inference.t -> unit
 val record_diagnostic : state -> Catalog.diagnostic -> Catalog.reported

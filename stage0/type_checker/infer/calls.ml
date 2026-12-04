@@ -5,15 +5,16 @@ type matching = {
   error : Types.ty option;
 }
 
-let check_arguments_alone state env (arguments : Syntax.argument list) (unknown : Types.ty) =
+let check_arguments_alone ~(check_expression : State.check_expression) state env
+    (arguments : Syntax.argument list) (unknown : Types.ty) =
   (match unknown with
   | Types.Error _ | Types.Hole -> ()
   | _ -> State.raise_bug "arguments without parameters checked against `%s`" (Types.show unknown));
   List.iter
     (fun (argument : Syntax.argument) ->
       match argument.value.kind with
-      | Lambda _ -> ignore (Hooks.check_expression state env ~expected:unknown argument.value)
-      | _ -> ignore (State.unify state (Hooks.check_expression state env argument.value) unknown))
+      | Lambda _ -> ignore (check_expression state env ~expected:unknown argument.value)
+      | _ -> ignore (State.unify state (check_expression state env argument.value) unknown))
     arguments;
   unknown
 
@@ -46,12 +47,12 @@ let rec check_modifying_function_use (state : State.state) (written : Syntax.exp
       State.report state
         (Copied_modifying_function { at = Written written.id; copy = Computed_copy })
 
-let rec check_function_value_call state env (value : Syntax.expression) (callee : Syntax.expression)
-    arguments =
-  let callee_type = Conversions.read_checked_head state env callee in
+let rec check_function_value_call ~(check_expression : State.check_expression) state env
+    (value : Syntax.expression) (callee : Syntax.expression) arguments =
+  let callee_type = Conversions.read_checked_head ~check_expression state env callee in
   match callee_type with
   | Types.Function function_type when List.length function_type.inputs <> List.length arguments ->
-      check_arguments_alone state env arguments
+      check_arguments_alone ~check_expression state env arguments
         (make_arity_error state Argument_matching.Call ~has_receiver:false value
            ~parameter_count:(List.length function_type.inputs)
            ~argument_count:(List.length arguments))
@@ -71,8 +72,8 @@ let rec check_function_value_call state env (value : Syntax.expression) (callee 
           (fun index (argument : Syntax.argument) ->
             let mode, input = List.nth function_type.inputs index in
             let mode =
-              check_passed state env argument.value ~recipient:Catalog.Inference.Function_value
-                ~mode input
+              check_passed ~check_expression state env argument.value
+                ~recipient:Catalog.Inference.Function_value ~mode input
             in
             { Tables.expression = argument.value; core_argument_index = index; mode })
           arguments
@@ -91,17 +92,21 @@ let rec check_function_value_call state env (value : Syntax.expression) (callee 
                  is_lending = false;
                });
           result)
-  | Types.Error _ | Types.Hole -> check_arguments_alone state env arguments callee_type
+  | Types.Error _ | Types.Hole ->
+      check_arguments_alone ~check_expression state env arguments callee_type
   | _ ->
-      check_arguments_alone state env arguments
+      check_arguments_alone ~check_expression state env arguments
         (State.make_error_type state
            (Not_callable { at = Written callee.id; callee = State.make_shown state callee_type }))
 
-and check_argument state env value (parameter : Types.parameter_info) =
-  check_passed state env value ~recipient:(Catalog.Inference.Named_parameter parameter.name)
-    ~mode:parameter.mode parameter.type_
+and check_argument ~(check_expression : State.check_expression) state env value
+    (parameter : Types.parameter_info) =
+  check_passed ~check_expression state env value
+    ~recipient:(Catalog.Inference.Named_parameter parameter.name) ~mode:parameter.mode
+    parameter.type_
 
-and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Language.Mode.t) type_ =
+and check_passed ~(check_expression : State.check_expression) state env (value : Syntax.expression)
+    ~recipient ~(mode : Language.Mode.t) type_ =
   let inner =
     match value.kind with
     | Mode (_, inner) when Option.is_none (Places.find_keyword_operation inner) -> inner
@@ -209,7 +214,7 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
         else type_
     | Mut | Own -> type_
   in
-  let checked = Hooks.check_expression state env ~expected inner in
+  let checked = check_expression state env ~expected inner in
   let actual = if mode = Mut then Modes.read_mutated_type state inner checked else checked in
   if inner != value then begin
     State.record state value actual;
@@ -281,12 +286,13 @@ and match_arguments state site (value : Syntax.expression) (parameters : Types.p
       (match argument_error with Some _ -> argument_error | None -> List.nth_opt missing_errors 0);
   }
 
-and check_arguments state env site (value : Syntax.expression)
-    (parameters : Types.parameter_info list) ~(declared : Types.parameter_info list) ~flatten
-    (arguments : Syntax.argument list) ~has_receiver =
+and check_arguments ~(check_expression : State.check_expression) state env site
+    (value : Syntax.expression) (parameters : Types.parameter_info list)
+    ~(declared : Types.parameter_info list) ~flatten (arguments : Syntax.argument list)
+    ~has_receiver =
   if List.length arguments > List.length parameters then
     Error
-      (check_arguments_alone state env arguments
+      (check_arguments_alone ~check_expression state env arguments
          (make_arity_error state site ~has_receiver value ~parameter_count:(List.length parameters)
             ~argument_count:(List.length arguments)))
   else
@@ -305,7 +311,7 @@ and check_arguments state env site (value : Syntax.expression)
     let check ((argument : Syntax.argument), index) =
       let parameter = List.nth parameters index in
       let parameter = { parameter with type_ = flatten parameter.type_ } in
-      let mode = check_argument state env argument.value parameter in
+      let mode = check_argument ~check_expression state env argument.value parameter in
       {
         Tables.expression = argument.value;
         core_argument_index = (if has_receiver then index + 1 else index);
@@ -318,7 +324,7 @@ and check_arguments state env site (value : Syntax.expression)
     let late = List.map check late in
     let lambdas = List.map check lambdas in
     match (error, unmatched) with
-    | Some error, _ -> Error (check_arguments_alone state env unmatched error)
+    | Some error, _ -> Error (check_arguments_alone ~check_expression state env unmatched error)
     | None, _ :: _ -> State.raise_bug "an argument has no parameter, and no diagnostic says why"
     | None, [] ->
         let order = List.map (fun ((argument : Syntax.argument), _) -> argument.value.id) matched in
@@ -331,8 +337,9 @@ and check_arguments state env site (value : Syntax.expression)
               order,
             left_out )
 
-and check_record_update state env (value : Syntax.expression) (base : Syntax.expression) updates =
-  let base_type = Conversions.read_checked_head state env base in
+and check_record_update ~(check_expression : State.check_expression) state env
+    (value : Syntax.expression) (base : Syntax.expression) updates =
+  let base_type = Conversions.read_checked_head ~check_expression state env base in
   (match List.assoc_opt value.id state.keyword_modes with
   | None -> Modes.note_owned_value state env base
   | Some Mut when Places.is_place state.State.resolved state.State.tables base ->
@@ -347,16 +354,23 @@ and check_record_update state env (value : Syntax.expression) (base : Syntax.exp
   in
   State.elaborate state value.id
     (Record_update
-       { paths = check_updates state env value ~at:(Core.Written value.id) base_type written });
+       {
+         paths =
+           check_updates ~check_expression state env value ~at:(Core.Written value.id) base_type
+             written;
+       });
   base_type
 
-and check_updates state env (value : Syntax.expression) ~at record_type
-    (updates : (Syntax.name list * Syntax.expression) list) =
+and check_updates ~(check_expression : State.check_expression) state env (value : Syntax.expression)
+    ~at record_type (updates : (Syntax.name list * Syntax.expression) list) =
   match
     Callees.find_record_fields state at (Conversions.read_actual_head state value record_type)
   with
   | Error unknown ->
-      ignore (check_arguments_alone state env (List.map make_update_argument updates) unknown);
+      ignore
+        (check_arguments_alone ~check_expression state env
+           (List.map make_update_argument updates)
+           unknown);
       []
   | Ok (path, fields) ->
       ignore (Callees.find_opaque_error state at path record_type);
@@ -367,7 +381,9 @@ and check_updates state env (value : Syntax.expression) ~at record_type
           (Construction (Type_named (State.zonk state record_type)))
           value parameters (List.map fst groups)
       in
-      Option.iter (fun error -> ignore (check_arguments_alone state env unmatched error)) error;
+      Option.iter
+        (fun error -> ignore (check_arguments_alone ~check_expression state env unmatched error))
+        error;
       List.concat_map
         (fun ((argument : Syntax.argument), index) ->
           let declared = List.nth parameters index in
@@ -379,7 +395,7 @@ and check_updates state env (value : Syntax.expression) ~at record_type
           in
           match List.assq argument groups with
           | [] ->
-              ignore (check_argument state env argument.value parameter);
+              ignore (check_argument ~check_expression state env argument.value parameter);
               [ (argument.value.id, [ parameter.name ]) ]
           | nested ->
               let at =
@@ -387,7 +403,7 @@ and check_updates state env (value : Syntax.expression) ~at record_type
               in
               List.map
                 (fun (id, path) -> (id, parameter.name :: path))
-                (check_updates state env value ~at parameter.type_ nested))
+                (check_updates ~check_expression state env value ~at parameter.type_ nested))
         matched
 
 and make_update_argument ((path : Syntax.name list), value) : Syntax.argument =

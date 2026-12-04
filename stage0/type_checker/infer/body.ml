@@ -37,13 +37,18 @@ let check_block state (env : State.env) (written : Syntax.block) =
         Solver.run_in_statement state env (Written last.id) (fun () ->
             match (last.kind, env.output) with
             | Expression _, Some (Returns output) when State.resolve state output = Types.unit ->
-                Statements.check_statement state env last ~last:false
-            | Expression value, Some (Returns output) -> Expressions.check state env value output
+                Statements.check_statement ~check_expression:Expressions.check_expression state env
+                  last ~last:false
+            | Expression value, Some (Returns output) ->
+                Conversions.check_against_type ~check_expression:Expressions.check_expression state
+                  env value output
             | Expression value, Some (Lends part) ->
                 State.mark_lent_tails state value;
-                Expressions.check state env value part
+                Conversions.check_against_type ~check_expression:Expressions.check_expression state
+                  env value part
             | _, Some (Returns output) ->
-                Statements.check_statement state env last ~last:true;
+                Statements.check_statement ~check_expression:Expressions.check_expression state env
+                  last ~last:true;
                 if
                   not
                     (Statements.statement_diverges state last || State.unify state output Types.unit)
@@ -51,10 +56,13 @@ let check_block state (env : State.env) (written : Syntax.block) =
                   State.report state
                     (Last_statement_without_value
                        { statement = Written last.id; output = State.normalize_known state output })
-            | _ -> Statements.check_statement state env last ~last:false)
+            | _ ->
+                Statements.check_statement ~check_expression:Expressions.check_expression state env
+                  last ~last:false)
     | (first : Syntax.statement) :: rest ->
         Solver.run_in_statement state env (Written first.id) (fun () ->
-            Statements.check_statement state env first ~last:false);
+            Statements.check_statement ~check_expression:Expressions.check_expression state env
+              first ~last:false);
         check_statements rest
   in
   Solver.run_in_statement state env (Written written.id) (fun () ->
@@ -83,15 +91,21 @@ let check_clauses state env ~uses (clauses : Syntax.clause list) =
     (fun (clause : Syntax.clause) ->
       Clauses.check_under_condition state ~id:clause.id clause.condition (fun () ->
           match clause.kind with
-          | Requires value | Ensures value -> Clauses.check_condition state env value
-          | Decreases measures -> Clauses.check_measures state env measures
+          | Requires value | Ensures value ->
+              Clauses.check_condition ~check_expression:Expressions.check_expression state env value
+          | Decreases measures ->
+              Clauses.check_measures ~check_expression:Expressions.check_expression state env
+                measures
           | Cost cost ->
-              Clauses.check_cost state env cost;
+              Clauses.check_cost ~check_expression:Expressions.check_expression state env cost;
               if cost.resource = Metric Time then Clauses.check_time_terminates state clause ~uses
           | Uses uses ->
               List.iter
                 (fun (use : Syntax.capability_use) ->
-                  List.iter (Clauses.check_condition state env) use.unless_values)
+                  List.iter
+                    (Clauses.check_condition ~check_expression:Expressions.check_expression state
+                       env)
+                    use.unless_values)
                 uses
           | Modifies _ | Clause_error -> ()))
     clauses
@@ -122,7 +136,8 @@ let check_callback_contracts state env (written : Syntax.parameter list)
                 inputs elaborated.inputs;
               let check_clause env (value : Syntax.expression) =
                 Solver.run_in_statement state env (Written value.id) (fun () ->
-                    Expressions.check state env value Types.bool)
+                    Conversions.check_against_type ~check_expression:Expressions.check_expression
+                      state env value Types.bool)
               in
               List.iter
                 (fun (clause : Syntax.clause) ->
@@ -230,8 +245,11 @@ let check_contract_parts (state : State.state)
           match clause.kind with
           | Type_invariant value ->
               Solver.run_in_statement state env (Written value.id) (fun () ->
-                  Expressions.check state env value Types.bool)
-          | Potential value -> Clauses.check_integer state env value ~subject:Potential
+                  Conversions.check_against_type ~check_expression:Expressions.check_expression
+                    state env value Types.bool)
+          | Potential value ->
+              Clauses.check_integer ~check_expression:Expressions.check_expression state env value
+                ~subject:Potential
           | Derives _ -> ())
         clauses;
       let check_defaults (fields : Syntax.field list) (lowered_fields : Types.field list) =
@@ -246,7 +264,9 @@ let check_contract_parts (state : State.state)
                 with
                 | Some elaborated ->
                     Solver.run_in_statement state constant_expression (Written value.id) (fun () ->
-                        Expressions.check state constant_expression value elaborated.field_type);
+                        Conversions.check_against_type
+                          ~check_expression:Expressions.check_expression state constant_expression
+                          value elaborated.field_type);
                     Constant.check_value state value
                 | None -> ())
             | _ -> ())
@@ -288,7 +308,8 @@ let check_contract_parts (state : State.state)
               List.iter
                 (fun (requirement : Syntax.expression) ->
                   Solver.run_in_statement state env (Written requirement.id) (fun () ->
-                      Expressions.check state env requirement Types.bool))
+                      Conversions.check_against_type ~check_expression:Expressions.check_expression
+                        state env requirement Types.bool))
                 law.requires;
               if not (has_syntax_error (Member_body index)) then
                 check_block state { env with output = Some (Returns Types.bool) } law.body
@@ -302,7 +323,8 @@ let check_contract_parts (state : State.state)
         }
       in
       Solver.run_in_statement state env (Written value.id) (fun () ->
-          Expressions.check state env value constant.constant_type);
+          Conversions.check_against_type ~check_expression:Expressions.check_expression state env
+            value constant.constant_type);
       Constant.check_value state value
     end
   | Theorem { parameters; clauses; _ }, Theorem_interface signature ->
