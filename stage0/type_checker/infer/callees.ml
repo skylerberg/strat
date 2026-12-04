@@ -512,15 +512,20 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
         | Trait_method (trait, _) -> is_implemented_by_the_view trait
         | Type_method _ | List_method _ -> false
       in
+      let is_view_for_receiver (receiver : Language.Mode.t) =
+        match receiver with
+        | Mut ->
+            Types.is_view
+              (State.normalize state (Modes.read_mutated_type state base written_receiver_type))
+        | Read | Own -> is_view_receiver
+      in
       match method_receiver with
       | None ->
           Unknown
             (report_wrong_receiver
                ~wanted:(Option.value ~default:Language.Mode.Read keyword_mode)
                ~expected:None)
-      | Some ((Mut | Own) as receiver)
-        when is_view_receiver && (not view_implements)
-             && not (receiver = Mut && Modes.is_index_view state base) ->
+      | Some ((Mut | Own) as receiver) when is_view_for_receiver receiver && not view_implements ->
           Rejected
             (State.make_error_type state
                (View_receiver { at = Written member.id; name = member.text; receiver }))
