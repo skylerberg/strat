@@ -4,7 +4,9 @@ let holds_where_lent (clause : Mir.formula) =
 let lend_part (symbolic_state : State.symbolic_state) origin ~handed ~write_back =
   let location = Facts.locate symbolic_state origin in
   match symbolic_state.lent_part_type with
-  | None -> Facts.raise_unsupported location Lent_part_outside_lending_method
+  | None ->
+      Facts.raise_bug "`%s` lends a part outside a lending method"
+        (Names.show_key symbolic_state.source.key)
   | Some part_type ->
       let lent = State.with_result symbolic_state (Some handed) in
       Validity.check_valid lent location part_type handed ~deep:true ~moment:Part_lent;

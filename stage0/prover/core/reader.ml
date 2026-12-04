@@ -212,6 +212,11 @@ let read_place (symbolic_state : State.symbolic_state) run (place : Mir.place) =
             later
       | [] -> Facts.raise_bug "a place that is no place")
 
+let find_written_local (place : Mir.place) =
+  match place.Mir.root with
+  | Local local -> local
+  | Constant _ | Literal _ -> Facts.raise_bug "a write to a place rooted at a constant or a literal"
+
 let write_resolved (symbolic_state : State.symbolic_state) run (place : Mir.place) ~check_element
     new_value =
   let rec rebuild prefix whole = function
@@ -255,17 +260,15 @@ let write_resolved (symbolic_state : State.symbolic_state) run (place : Mir.plac
             Intrinsics.write_sequence_range symbolic_state base_type whole ~start ~stop
               ~range_type:part_type (rebuilt viewed))
   in
-  match place.Mir.root with
-  | Constant _ | Literal _ -> Facts.raise_unsupported Whole_definition Constant_assignment
-  | Local local ->
-      if place.Mir.projections <> [] then Hashtbl.replace run.changed_in_place local ();
-      let whole =
-        if place.Mir.projections = [] then new_value
-        else rebuild [] (read_root symbolic_state run place.Mir.root) place.Mir.projections
-      in
-      State.bind symbolic_state (Locals.make_key run.infos local)
-        (Encoding.substitute_type symbolic_state run.infos.(local).type_)
-        whole
+  let local = find_written_local place in
+  if place.Mir.projections <> [] then Hashtbl.replace run.changed_in_place local ();
+  let whole =
+    if place.Mir.projections = [] then new_value
+    else rebuild [] (read_root symbolic_state run place.Mir.root) place.Mir.projections
+  in
+  State.bind symbolic_state (Locals.make_key run.infos local)
+    (Encoding.substitute_type symbolic_state run.infos.(local).type_)
+    whole
 
 let write_alternatives (symbolic_state : State.symbolic_state) run alternatives ~check_element
     new_value =
@@ -278,18 +281,14 @@ let write_alternatives (symbolic_state : State.symbolic_state) run alternatives 
       List.fold_left
         (fun symbolic_state (condition, (place : Mir.place)) ->
           let written = write_resolved (State.restrict symbolic_state condition) place in
-          match place.Mir.root with
-          | Constant _ | Literal _ -> symbolic_state
-          | Local local -> (
-              let key = Locals.make_key run.infos local in
-              match
-                (Locals.find_opt key written.locals, Locals.find_opt key symbolic_state.locals)
-              with
-              | Some after, Some before ->
-                  State.bind symbolic_state key
-                    (Encoding.substitute_type symbolic_state run.infos.(local).type_)
-                    (Logic.ite condition after before)
-              | _ -> symbolic_state))
+          let local = find_written_local place in
+          let key = Locals.make_key run.infos local in
+          match (Locals.find_opt key written.locals, Locals.find_opt key symbolic_state.locals) with
+          | Some after, Some before ->
+              State.bind symbolic_state key
+                (Encoding.substitute_type symbolic_state run.infos.(local).type_)
+                (Logic.ite condition after before)
+          | _ -> symbolic_state)
         symbolic_state alternatives
 
 let write_through (symbolic_state : State.symbolic_state) run (place : Mir.place) ~check_element
@@ -417,7 +416,7 @@ let read_operand (symbolic_state : State.symbolic_state) run (operand : Mir.oper
       | Float number -> (
           match Encoding.find_float_format ty with
           | Some format -> Logic.make_float_literal format number
-          | None -> Facts.raise_unsupported Whole_definition Float_literal_without_type)
+          | None -> Facts.raise_bug "a float literal of `%s`" (Types.show ty))
       | Boolean truth -> Logic.Boolean truth)
 
 let compute_operand_type (symbolic_state : State.symbolic_state) operand =
@@ -528,17 +527,15 @@ let bind_parts (symbolic_state : State.symbolic_state) run =
     (fun key parts (symbolic_state : State.symbolic_state) ->
       match (key, Locals.find_opt key symbolic_state.types, List.rev parts) with
       | Locals.Mir_local _, _, _ -> symbolic_state
-      | _, Some ty, (first_condition, first) :: later -> (
+      | _, Some ty, (first_condition, first) :: later ->
           let read condition =
             read_place (State.without_obligations (State.restrict symbolic_state condition)) run
           in
-          try
-            State.bind symbolic_state key ty
-              (List.fold_left
-                 (fun otherwise (condition, part) ->
-                   Logic.ite condition (read condition part) otherwise)
-                 (read first_condition first) later)
-          with Facts.Unsupported _ -> symbolic_state)
+          State.bind symbolic_state key ty
+            (List.fold_left
+               (fun otherwise (condition, part) ->
+                 Logic.ite condition (read condition part) otherwise)
+               (read first_condition first) later)
       | _ -> symbolic_state)
     symbolic_state.aliases symbolic_state
 
