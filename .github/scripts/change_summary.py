@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import json
 import posixpath
 import re
 import subprocess
@@ -10,8 +9,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import ClassVar, Generic, TypeVar
 
-SECTION_BEGIN = "<!-- change summary -->"
-SECTION_END = "<!-- /change summary -->"
+import pull_request_description
+
+SECTION = "change summary"
 
 PARTS = [
     "Source",
@@ -82,8 +82,8 @@ class OwnerRow:
     source: LineCount = field(default_factory=LineCount)
 
 
-def run(command: list[str], stdin: bytes | None = None) -> str:
-    return subprocess.run(command, input=stdin, stdout=subprocess.PIPE, check=True).stdout.decode()
+def run(command: list[str]) -> str:
+    return subprocess.run(command, stdout=subprocess.PIPE, check=True).stdout.decode()
 
 
 def is_test_code(path: str) -> bool:
@@ -398,25 +398,6 @@ def summarize(base: str, head: str) -> str:
     return "\n\n".join("\n".join(section) for section in sections if section)
 
 
-def splice(body: str, section: str) -> str:
-    begin = body.find(SECTION_BEGIN)
-    if begin == -1:
-        text = body.rstrip()
-        return f"{text}\n\n{section}" if text else section
-    end = body.find(SECTION_END, begin)
-    suffix = "" if end == -1 else body[end + len(SECTION_END) :]
-    return body[:begin] + section + suffix
-
-
-def write_into_description(pull_request: str, summary: str) -> None:
-    endpoint = f"repos/{{owner}}/{{repo}}/pulls/{pull_request}"
-    body = json.loads(run(["gh", "api", endpoint]))["body"] or ""
-    updated = splice(body, f"{SECTION_BEGIN}\n{summary}\n{SECTION_END}")
-    if updated != body:
-        request = json.dumps({"body": updated}).encode()
-        run(["gh", "api", "--method", "PATCH", endpoint, "--input", "-", "--silent"], request)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Summarize the lines that a change adds and removes, and the source lines, not counting "
@@ -432,7 +413,7 @@ def main() -> None:
     arguments = parser.parse_args()
     summary = summarize(arguments.base, arguments.head)
     if arguments.pull_request:
-        write_into_description(arguments.pull_request, summary)
+        pull_request_description.write_section(arguments.pull_request, SECTION, summary)
     else:
         print(summary)
 
