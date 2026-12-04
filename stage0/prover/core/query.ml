@@ -280,14 +280,26 @@ let make_obligation query ~find_signature ~list_axioms ~list_constructors ~condi
            goal = Logic.( ==> ) condition goal;
          })
   in
+  let mentioned = Tables.Symbol_table.create 64 in
+  let note_constants term =
+    List.iter
+      (fun name -> Tables.Symbol_table.replace mentioned name ())
+      (Logic.list_free_constants term)
+  in
+  List.iter note_constants (pruned.goal :: pruned.facts);
+  List.iter
+    (function
+      | Logic.Definition { body; _ } -> note_constants body
+      | Constant _ | Function _ | Datatype _ -> ())
+    pruned.declarations;
   let runs =
     List.filter_map
       (function
-        | Logic.Constant (symbol, sort) ->
+        | Logic.Constant (symbol, sort) when Tables.Symbol_table.mem mentioned symbol ->
             Option.map
               (fun (evaluated, run) -> (symbol, sort, evaluated, run))
               (Tables.Symbol_table.find_opt query.runs symbol)
-        | Function _ | Definition _ | Datatype _ -> None)
+        | Constant _ | Function _ | Definition _ | Datatype _ -> None)
       pruned.declarations
   in
   let run_facts =

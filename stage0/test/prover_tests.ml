@@ -469,6 +469,30 @@ let () =
     (fun () ->
       expect_proven_trusting_compiled_code Fixtures.Prover.computed_constants ~code:"prover.ensures"
         ~count:6);
+  Harness.test "an obligation that does not read a computed constant does not trust compiled code"
+    (fun () ->
+      let database =
+        Support.make_database
+          (Support.setup [ ("app.main", Fixtures.Prover.assertion_after_a_computed_constant) ])
+      in
+      let trusts code =
+        List.filter_map
+          (fun (state : Database.proof_state) ->
+            if state.site.code = code then Some (state.is_proven, state.trusts_compiled_code)
+            else None)
+          (Support.list_proof_states database (Support.parse_file "app.main"))
+      in
+      let show states =
+        String.concat ", "
+          (List.map
+             (fun (is_proven, trusts) ->
+               Printf.sprintf "proven %b, trusts compiled code %b" is_proven trusts)
+             states)
+      in
+      match (trusts "prover.ensures", trusts "prover.assertion") with
+      | [ (true, true) ], [ (true, false) ] -> ()
+      | ensured, asserted ->
+          Harness.fail "ensures: [%s]; assertion: [%s]" (show ensured) (show asserted));
   Harness.test
     "code that reads a dependency's computed constant knows its value, and trusts compiled code"
     (fun () ->
