@@ -1775,6 +1775,7 @@ fn List[Element: Ordered].sort(mut self)
   cost time O(self.length() * log(self.length()) * time(Element.compare))
 
 fn List[Element].zip[Other](self, other: List[Other]) -> Zipped[Element, Other]
+  uses Panic unless self.length() == other.length()
 ```
 
 - A method is declared as `fn Type.name`. A method whose first parameter is

@@ -1536,7 +1536,7 @@ let () =
       expect_type text "name" ~occurrence:2 "view String";
       expect_type text "count" ~occurrence:4 "Int64";
       expect_type text "index" ~occurrence:2 "UInt64";
-      expect_type text "byte" ~occurrence:4 "UInt8");
+      expect_type text "byte" ~occurrence:5 "UInt8");
   Harness.test "a tuple pattern names the fields in their order" (fun () ->
       expect_one_diagnostic Fixtures.Infer.tuple_pattern_names_fields_out_of_order
         "types.out_of_order" ~says:"`value` here would bind the field `key`");
