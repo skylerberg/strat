@@ -91,6 +91,9 @@ let allocate_local builder ?name ?(is_zeroed = false) ty =
 let lookup_local_type builder local = (Dynarray.get builder.locals local).ty
 let lookup_current_function builder = Dynarray.get builder.functions builder.function_
 
+let list_environment builder nested_index =
+  C_types.read_environment (lookup_current_function builder).code.emission.types nested_index
+
 let start builder block =
   Dynarray.set builder.owners block (Some builder.function_);
   Dynarray.set builder.bodies block (make_empty_body ());
