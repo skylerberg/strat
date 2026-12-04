@@ -265,8 +265,7 @@ let rec state_potential_type (symbolic_state : State.symbolic_state) (declared :
               Facts.run_in_axiom_scope symbolic_state [ symbol ] (fun scope ->
                   match compute_declared_potential scope ty value with
                   | amount when not (Query.mentions_fresh_since query mark amount) -> `Ok amount
-                  | _ -> `Needs_ground
-                  | exception Facts.Unsupported _ -> `Unsupported)
+                  | _ -> `Needs_ground)
             in
             let facts =
               List.filter (fun fact -> not (Query.mentions_fresh_since query mark fact)) facts
@@ -277,7 +276,6 @@ let rec state_potential_type (symbolic_state : State.symbolic_state) (declared :
               | _ -> Logic.( ==> ) (Logic.conjunction facts) conclusion
             in
             match declared_result with
-            | `Unsupported -> Quantified
             | `Needs_ground -> Needs_ground
             | `Ok declared_potential -> (
                 match shape with
@@ -414,20 +412,18 @@ let compute_potential (symbolic_state : State.symbolic_state) (declared : Types.
         if status = Needs_ground && not (Logic.mentions symbolic_state.bound term) then
           Facts.run_once_at_top_level symbolic_state (Potential_of held) begin fun top_level ->
               match Encoding.find_constructors top_level.environment ty with
-              | Some shape -> (
-                  try
-                    let declared_potential = compute_declared_potential top_level ty term in
-                    let declared_fields =
-                      Option.value ~default:[]
-                        (Encoding.find_declared_fields top_level.environment declared)
-                    in
-                    let parts =
-                      choose_by_variant ty term shape
-                        (sum_selected_parts top_level.environment top_level.query declared term
-                           declared_fields)
-                    in
-                    Facts.define top_level held (Logic.add declared_potential parts)
-                  with Facts.Unsupported _ -> ())
+              | Some shape ->
+                  let declared_potential = compute_declared_potential top_level ty term in
+                  let declared_fields =
+                    Option.value ~default:[]
+                      (Encoding.find_declared_fields top_level.environment declared)
+                  in
+                  let parts =
+                    choose_by_variant ty term shape
+                      (sum_selected_parts top_level.environment top_level.query declared term
+                         declared_fields)
+                  in
+                  Facts.define top_level held (Logic.add declared_potential parts)
               | None -> ()
             end;
         held
@@ -481,24 +477,22 @@ let compute_elements_potential (environment : State.environment) (query : Query.
         decr remaining_nodes;
         let ty = Types.erase_views declared in
         match Encoding.find_constructors environment ty with
-        | Some [ (None, fields) ] -> (
+        | Some [ (None, fields) ] ->
             let declared_fields =
               Option.value ~default:[] (Encoding.find_declared_fields environment declared)
             in
-            try
-              List.fold_left
-                (fun total (field, erased_field_type) ->
-                  let field_type =
-                    Option.value ~default:erased_field_type
-                      (List.assoc_opt (None, field) declared_fields)
-                  in
-                  if List.exists (Types.equal field_type) (declared :: enclosing) then total
-                  else
-                    Logic.add total
-                      (sum_elements ~enclosing:(declared :: enclosing) field_type
-                         (Encoding.select_field environment ty None field term)))
-                Costs.zero fields
-            with Facts.Unsupported _ -> Costs.zero)
+            List.fold_left
+              (fun total (field, erased_field_type) ->
+                let field_type =
+                  Option.value ~default:erased_field_type
+                    (List.assoc_opt (None, field) declared_fields)
+                in
+                if List.exists (Types.equal field_type) (declared :: enclosing) then total
+                else
+                  Logic.add total
+                    (sum_elements ~enclosing:(declared :: enclosing) field_type
+                       (Encoding.select_field environment ty None field term)))
+              Costs.zero fields
         | Some _ -> Costs.zero
         | None -> (
             match (find_potential_clause environment ty, find_buffer environment query ty) with
@@ -541,17 +535,14 @@ let assume_element_potential_change (symbolic_state : State.symbolic_state) (seq
     ~before ~after ~replaced ~written =
   if symbolic_state.spent <> [] then
     match find_buffer symbolic_state.environment symbolic_state.query sequence with
-    | Some { element; model_of; _ } -> (
-        try
-          if has_potential symbolic_state.environment symbolic_state.query element then
-            let sum term = sum_element_potentials symbolic_state.query element (model_of term) in
-            Facts.assume symbolic_state
-              (Logic.equal (sum after)
-                 (Logic.add
-                    (Logic.subtract (sum before)
-                       (compute_potential symbolic_state element replaced))
-                    (compute_potential symbolic_state element written)))
-        with Facts.Unsupported _ -> ())
+    | Some { element; model_of; _ } ->
+        if has_potential symbolic_state.environment symbolic_state.query element then
+          let sum term = sum_element_potentials symbolic_state.query element (model_of term) in
+          Facts.assume symbolic_state
+            (Logic.equal (sum after)
+               (Logic.add
+                  (Logic.subtract (sum before) (compute_potential symbolic_state element replaced))
+                  (compute_potential symbolic_state element written)))
     | None -> ()
 
 let spend_declared_potential (symbolic_state : State.symbolic_state) ty term =

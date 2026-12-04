@@ -4606,6 +4606,16 @@ let () =
         "prover.requires")
 
 let () =
+  Harness.test "an ensures that the prover cannot read stops the proof of its caller" (fun () ->
+      let source = Fixtures.Prover.caller_of_an_ensures_with_an_intrinsic_at_a_type_parameter in
+      let caller = Support.locate_occurrence ~sub:"fn twice" ~occurrence:1 source in
+      match check_in_standard source with
+      | [ { code; span; _ } ]
+        when Diagnostic.Code.name code = "prover.unsupported" && span.start >= caller ->
+          ()
+      | actual -> Harness.fail "codes [%s]" (String.concat "; " (Support.list_codes actual)))
+
+let () =
   Harness.test "a float converted to a type parameter is unsupported, not unchecked" (fun () ->
       expect_not_proven_in_standard Fixtures.Prover.float_converted_to_a_type_parameter
         "prover.unsupported");

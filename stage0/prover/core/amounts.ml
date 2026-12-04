@@ -15,9 +15,6 @@ let list_call_amounts query = List.rev (Query.read_private_state query private_s
 let is_plain (environment : State.environment) ty =
   Interface.Impls.is_plain environment.lookups.interface ~list_bounds:environment.bounds ty
 
-let may_hold_potential (environment : State.environment) (query : Query.t) ty =
-  try Potentials.has_potential environment query ty with Facts.Unsupported _ -> true
-
 let declare_bounded_amount (symbolic_state : State.symbolic_state) bound =
   let amount = Facts.declare_fresh symbolic_state "spent" Logic.Int in
   Facts.assume symbolic_state Logic.(less_equal (int 0) amount &&& less_equal amount bound);
@@ -452,21 +449,19 @@ let find_static_bound (symbolic_state : State.symbolic_state) (metric : Language
       else
         match (counter.counting, cost.bound) with
         | (Units, Order_of amount | (At_most | Exactly), (At_most amount | Exactly amount))
-          when is_static ~has_own_generics amount -> (
-            try
-              let bound =
-                snd
-                  (Validity.read_specification
-                     (make_static_state symbolic_state clauses.callee ~substitution)
-                     amount)
-              in
-              if Query.mentions_hidden_field symbolic_state.query bound then None
-              else
-                Some
-                  (match counter.counting with
-                  | Units -> Costs.reduce_constants bound
-                  | At_most | Exactly -> bound)
-            with Facts.Unsupported _ -> None)
+          when is_static ~has_own_generics amount ->
+            let bound =
+              snd
+                (Validity.read_specification
+                   (make_static_state symbolic_state clauses.callee ~substitution)
+                   amount)
+            in
+            if Query.mentions_hidden_field symbolic_state.query bound then None
+            else
+              Some
+                (match counter.counting with
+                | Units -> Costs.reduce_constants bound
+                | At_most | Exactly -> bound)
         | (Units | At_most | Exactly), (Order_of _ | At_most _ | Exactly _) -> None)
     clauses.costs
 
@@ -553,13 +548,12 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
       in
       match find_spent () with
       | Some bound when Query.mentions_hidden_field symbolic_state.query bound -> None
-      | spent -> spent
-      | exception Facts.Unsupported _ -> None)
+      | spent -> spent)
   | _ -> None
 
 let find_method_cost_bound (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)
     (method_ : Path.t) ~trait_arguments self_type =
-  let holds ty = may_hold_potential symbolic_state.environment symbolic_state.query ty in
+  let holds ty = Potentials.has_potential symbolic_state.environment symbolic_state.query ty in
   let includes_created_potential = metric = Time in
   match method_ with
   | Method { owner = trait; name } -> (
@@ -674,7 +668,7 @@ let has_method_cost (environment : State.environment) (definition : Callee.defin
 let list_held_types (environment : State.environment) (query : Query.t) (values : State.passed list)
     ~result_type =
   List.filter
-    (may_hold_potential environment query)
+    (Potentials.has_potential environment query)
     (result_type
     :: List.filter_map
          (fun (passed : State.passed) ->
@@ -702,7 +696,7 @@ let spend_copy ?literal (symbolic_state : State.symbolic_state) ~(declared : Typ
   if
     symbolic_state.spent = []
     || is_plain symbolic_state.environment ty
-       && not (may_hold_potential symbolic_state.environment symbolic_state.query declared)
+       && not (Potentials.has_potential symbolic_state.environment symbolic_state.query declared)
   then symbolic_state
   else
     let declare_copy_cost_of metric copied =

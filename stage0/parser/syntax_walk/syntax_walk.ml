@@ -169,7 +169,10 @@ let walk_expression_children visit (value : Syntax.expression) =
               walk_type_expression visit annotation.type_)
             parameter.annotation)
         parameters;
-      List.iter visit.expression modified_captures;
+      List.iter
+        (fun (modified : Syntax.modified_capture) ->
+          match modified.kind with Capture_self -> () | Capture_name name -> visit.name name)
+        modified_captures;
       walk_block visit body
   | If { condition; then_; else_ } ->
       visit.expression condition;

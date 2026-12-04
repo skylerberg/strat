@@ -316,7 +316,6 @@ let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~appli
                 match (applied, defining_term) with
                 | Some { application; _ }, None -> Contract_axioms.find_definition application term
                 | (Some _ | None), _ -> defining_term)
-            | exception Facts.Unsupported _ -> defining_term
           else defining_term)
         defining_term clauses.ensures)
     None
