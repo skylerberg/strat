@@ -307,47 +307,6 @@ and check_explicit_type_arguments ?(head = 0) state (value : Syntax.expression) 
           in
           match errors with [] -> Ok () | error :: _ -> Error error)
 
-and finish_call (state : State.state) env (value : Syntax.expression) path callee
-    (instance : Instantiation.instance) arguments left_out =
-  let result = Types.extract_result_type instance.signature.output in
-  State.elaborate state value.id
-    (Call
-       {
-         callee;
-         arguments;
-         omitted_defaults = left_out;
-         callee_result = result;
-         is_lending = Types.is_lending instance.signature.output;
-       });
-  Option.value (reject_specification_call state env value path instance.signature) ~default:result
-
-and reject_specification_call state (env : State.env) (value : Syntax.expression) (path : Path.t)
-    (signature : Types.signature) =
-  if (not signature.specification_only) || env.specification then None
-  else
-    let specification_type =
-      List.find_map Types.find_specification_only_type
-        (Types.extract_result_type signature.output
-        :: List.map (fun (parameter : Types.parameter_info) -> parameter.type_) signature.parameters
-        )
-    in
-    Some
-      (Types.Error
-         (State.report_specification_only state
-            (Specification_call_in_code
-               {
-                 at = Written value.id;
-                 callee = path;
-                 call =
-                   (match
-                      ( Interface.Definition.find_interface state.lookups.interface path,
-                        specification_type )
-                    with
-                   | Some (Theorem_interface _), _ -> Theorem_call
-                   | _, Some specification_type -> Mentions specification_type
-                   | _, None -> Specification_function_call);
-               })))
-
 and list_implemented_trait_lookups ?checks_conditions (state : State.state) self_type name =
   List.filter_map
     (fun (lookup : Path.t Names.lookup) ->
