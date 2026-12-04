@@ -1,0 +1,272 @@
+use codegen.c_compiler
+use packages.project
+use packages.standard_sources
+use pipeline
+use standard.arguments
+use standard.files
+use support.path
+use truss_lint.lints
+use truss_lint.report
+use truss_lint.status_line
+use type_checker.names
+
+type Options(directory: Option[String], format: report.Format, color: report.ColorChoice)
+
+fn build_parser() -> arguments.Parser {
+  arguments.Parser.new(
+    name: "truss_lint",
+    about: "Report the lints too-many-parameters and large-type in a project's packages.",
+  ).option(
+    name: "directory",
+    help: "Lint the packages in this directory instead of the current one.",
+    short: Some(Character"C"),
+  ).option(
+    name: "format",
+    help: "How to show findings: full, with the source (the default); concise, one line each; or json.",
+  ).option(
+    name: "color",
+    help: "When to color the output: auto (the default), always, or never.",
+  )
+}
+
+fn list_user_arguments(arguments: List[String]) -> List[String] {
+  var user_arguments: List[String] = []
+  for index, argument in arguments.enumerate() {
+    if index > 0 {
+      mut user_arguments.push(argument.copy())
+    }
+  }
+  user_arguments
+}
+
+fn report_usage_error(parser: arguments.Parser, error: arguments.Error) -> ExitCode
+  uses Console
+{
+  Console.print_error("error: ${error}\n${parser.usage()}")
+  ExitCode(2)
+}
+
+fn parse_options(arguments: List[String]) -> Result[Options, ExitCode]
+  uses Console
+{
+  let parser = build_parser()
+  let parsed = match parser.parse(list_user_arguments(arguments)) {
+    Ok(value) => own value
+    Err(HelpRequested) => {
+      Console.print(parser.help())
+      return Err(ExitCode.success)
+    }
+    Err(error) => return Err(report_usage_error(parser, error))
+  }
+  let format = match parsed.value_as[report.Format]("format") {
+    Ok(Some(chosen)) => chosen
+    Ok(None) => report.Format.Full
+    Err(error) => return Err(report_usage_error(parser, error))
+  }
+  let color = match parsed.value_as[report.ColorChoice]("color") {
+    Ok(Some(chosen)) => chosen
+    Ok(None) => report.ColorChoice.Auto
+    Err(error) => return Err(report_usage_error(parser, error))
+  }
+  let directory = match parsed.value("directory") {
+    Some(written) => Some(written.copy())
+    None => None
+  }
+  Ok(Options(own directory, format, color))
+}
+
+fn report_cannot_run(message: String, is_colored: Bool) -> ExitCode
+  uses Console, status_line.StatusLine
+{
+  status_line.StatusLine.clear()
+  Console.print_error(report.show_error(message, is_colored))
+  ExitCode(2)
+}
+
+fn resolve_real_path(file_path: files.Path) -> files.Path
+  uses FileRead
+{
+  match FileRead.resolve(file_path) {
+    Ok(resolved) => own resolved
+    Err(_) => file_path.normalized()
+  }
+}
+
+fn list_target_packages(loaded: project.Project, root: files.Path, directory: files.Path) -> List[path.Package]
+  uses RunForever
+{
+  let relative_directory = match directory.relative_to(root) {
+    Some(relative) => match relative.text() {
+      Some(text) if text != "." => text.copy()
+      _ => ""
+    }
+    None => ""
+  }
+  var target_packages: List[path.Package] = []
+  for manifest_entry in project.list_target_packages(loaded, relative_directory) {
+    mut target_packages.push(manifest_entry.package.name.copy())
+  }
+  target_packages
+}
+
+fn count_target_files(loaded: project.Project, target_packages: List[path.Package]) -> UInt64 {
+  var file_count: UInt64 = 0
+  for package in loaded.packages {
+    if target_packages.contains(package.name) {
+      file_count = file_count.saturating_add(package.files.length())
+    }
+  }
+  file_count
+}
+
+fn group_by_file(
+  program: names.Program,
+  findings: own List[lints.Finding],
+  root: files.Path,
+  working_directory: files.Path,
+) -> List[report.FileFindings]
+  uses Panic
+{
+  var files: List[report.FileFindings] = []
+  var current_group: Option[report.FileFindings] = None
+  for finding in own findings {
+    let file_source = program.read_file_of(finding.definition).file_source
+    let is_same_file = current_group is Some(group) && group.file_source.path == file_source.path
+    if !is_same_file {
+      if mut current_group.take() is Some(group) {
+        mut files.push(own group)
+      }
+      current_group = Some(
+        report.FileFindings(
+          shown_path: report.show_path(root, working_directory, relative_path: file_source.path),
+          file_source: file_source.copy(),
+          findings: [],
+        ),
+      )
+    }
+    match mut current_group {
+      Some(group) => mut group.findings.push(own finding)
+      None => {}
+    }
+  }
+  if mut current_group.take() is Some(group) {
+    mut files.push(own group)
+  }
+  files
+}
+
+fn show_frontend_progress(progress: pipeline.Progress)
+  uses status_line.StatusLine
+{
+  match progress {
+    Step(activity, completed, total) => status_line.StatusLine.show_progress(activity, completed, total)
+    Activity(text) => status_line.StatusLine.show_activity(text)
+    StageAbandoned => status_line.StatusLine.clear()
+    Building(_) | StageEnded => {}
+  }
+}
+
+fn lint_project(options: Options, is_output_colored: Bool, is_error_colored: Bool) -> ExitCode
+  uses Console, Environment, FileRead, Panic, RunForever, status_line.StatusLine
+{
+  status_line.StatusLine.show_activity("loading")
+  let working_directory = match Environment.current_directory() {
+    Ok(directory) => resolve_real_path(directory)
+    Err(error) => return report_cannot_run("could not determine the current directory: ${error}", is_error_colored)
+  }
+  let directory = match options.directory {
+    Some(written) => resolve_real_path(working_directory.join(written))
+    None => working_directory.copy()
+  }
+  let loaded = match project.discover_project(directory) {
+    Ok(Some(discovered)) => own discovered
+    Ok(None) => return report_cannot_run("no `truss.toml` found in this directory or any parent", is_error_colored)
+    Err(error) => return report_cannot_run("could not load the project: ${error}", is_error_colored)
+  }
+  if project.has_errors(loaded) {
+    return report_cannot_run("the project's manifests have errors; `truss check` reports them", is_error_colored)
+  }
+  let root = match loaded.root {
+    Some(project_root) => project_root.copy()
+    None => directory.copy()
+  }
+  let target_packages = list_target_packages(loaded, root, directory)
+  if target_packages.is_empty() {
+    return report_cannot_run("no packages found in this directory", is_error_colored)
+  }
+  let standard_package = match standard_sources.load_standard_package(root) {
+    Ok(standard_loaded) => own standard_loaded
+    Err(message) => return report_cannot_run(message, is_error_colored)
+  }
+  var all_packages = [own standard_package]
+  mut all_packages.append_items(loaded.packages)
+  let checked = pipeline.check_frontend(
+    all_packages,
+    target_packages,
+    report_progress: fn(progress) { show_frontend_progress(progress) },
+  )
+  let Ok(frontend) = own checked else {
+    return report_cannot_run("the packages have errors; `truss check` reports them", is_error_colored)
+  }
+  if pipeline.has_errors(frontend.diagnostics) {
+    return report_cannot_run("the packages have errors; `truss check` reports them", is_error_colored)
+  }
+  let system = match c_compiler.host_system() {
+    Ok(host) => own host
+    Err(message) => return report_cannot_run(message, is_error_colored)
+  }
+  let findings = lints.list_findings(
+    frontend.program,
+    frontend.interface_table,
+    system,
+    target_packages,
+    report_progress: fn(completed, total) { status_line.StatusLine.show_progress("linting", completed, total) },
+  )
+  let has_findings = !findings.is_empty()
+  let files = group_by_file(frontend.program, own findings, root, working_directory)
+  let shown = report.render(files, options.format, is_output_colored, linted_file_count: count_target_files(loaded, target_packages))
+  status_line.StatusLine.clear()
+  Console.print(shown)
+  status_line.StatusLine.finish()
+  if has_findings {
+    ExitCode.failure
+  } else {
+    ExitCode.success
+  }
+}
+
+fn measure_terminal_width() -> UInt64
+  uses Console, Handles
+{
+  match Console.terminal().size() {
+    Ok(size) if size.columns > 1 => UInt64.from(size.columns) - 1
+    _ => 79
+  }
+}
+
+fn main(arguments: List[String]) -> ExitCode
+  uses Clock, Console, Environment, FileRead, Handles, Panic, RunForever
+{
+  let started = Clock.monotonic()
+  let options = match parse_options(arguments) {
+    Ok(parsed) => own parsed
+    Err(code) => return code
+  }
+  let color_environment = report.ColorEnvironment.read()
+  let is_error_terminal = Console.error_output().is_terminal()
+  let is_output_colored = report.decide_coloring(
+    options.color,
+    is_terminal: Console.output().is_terminal(),
+    environment: color_environment,
+  )
+  let is_error_colored = report.decide_coloring(options.color, is_terminal: is_error_terminal, environment: color_environment)
+  var terminal_status_line = status_line.TerminalStatusLine.create(
+    is_shown: is_error_terminal && !color_environment.is_dumb_terminal(),
+    is_colored: is_error_colored,
+    width: measure_terminal_width(),
+    started: started,
+  )
+  provide mut terminal_status_line {
+    lint_project(options, is_output_colored, is_error_colored)
+  }
+}
