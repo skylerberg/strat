@@ -443,10 +443,9 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
                 | [] -> []
                 | first :: rest -> List.filter (fun part -> List.for_all (List.mem part) rest) first
               in
-              Obligations.oblige ~holds_when:cost.holds_when head location
+              Obligations.reject ~holds_when:cost.holds_when head location
                 (Unbounded_iteration_cost
-                   (explain_unbounded_iteration head cost.counter ~changed:loop.changed ~parts))
-                (Logic.Boolean false)))
+                   (explain_unbounded_iteration head cost.counter ~changed:loop.changed ~parts))))
     loop.costs
 
 let leave ~(clause_at : State.symbolic_state) (exit_ : State.symbolic_state) loop ~iterations ~most

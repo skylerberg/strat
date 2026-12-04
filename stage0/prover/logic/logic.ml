@@ -455,7 +455,11 @@ let not_ = function
   | Operation (Not, [ inner ]) -> inner
   | other -> Operation (Not, [ other ])
 
-let equal left right = if left = right then Boolean true else Operation (Equal, [ left; right ])
+let equal left right =
+  match (left, right) with
+  | Integer x, Integer y -> Boolean (Z.equal x y)
+  | Boolean x, Boolean y -> Boolean (x = y)
+  | _ -> if left = right then Boolean true else Operation (Equal, [ left; right ])
 
 let ite condition then_ else_ =
   match condition with
@@ -485,10 +489,15 @@ let multiply left right =
   | (Integer x, _ | _, Integer x) when Z.equal x Z.zero -> Integer Z.zero
   | _ -> Operation (Multiply, [ left; right ])
 
-let less left right = Operation (Less, [ left; right ])
-let less_equal left right = Operation (Less_equal, [ left; right ])
-let greater left right = Operation (Greater, [ left; right ])
-let greater_equal left right = Operation (Greater_equal, [ left; right ])
+let compare_integers operator holds_for_order left right =
+  match (left, right) with
+  | Integer x, Integer y -> Boolean (holds_for_order (Z.compare x y))
+  | _ -> Operation (operator, [ left; right ])
+
+let less = compare_integers Less (fun order -> order < 0)
+let less_equal = compare_integers Less_equal (fun order -> order <= 0)
+let greater = compare_integers Greater (fun order -> order > 0)
+let greater_equal = compare_integers Greater_equal (fun order -> order >= 0)
 let conjunction terms = List.fold_left ( &&& ) (Boolean true) terms
 let disjunction terms = List.fold_left ( ||| ) (Boolean false) terms
 
