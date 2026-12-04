@@ -930,7 +930,44 @@ let rec mentions_hidden_member ~is_hidden term =
     term;
   !is_found
 
-let prune ~find_signature ~list_axioms ~is_written query =
+let remove_unused_definitions ~is_used_outside_facts kept =
+  let entries = Array.of_list kept in
+  let use_counts = Symbol_table.create 64 and definitions_of = Symbol_table.create 16 in
+  let count_uses symbol = Option.value (Symbol_table.find_opt use_counts symbol) ~default:0 in
+  Array.iteri
+    (fun index (_, symbols, defined) ->
+      Option.iter
+        (fun defined ->
+          Symbol_table.replace definitions_of defined
+            (index :: Option.value (Symbol_table.find_opt definitions_of defined) ~default:[]))
+        defined;
+      List.iter
+        (fun symbol ->
+          if defined <> Some symbol then Symbol_table.replace use_counts symbol (count_uses symbol + 1))
+        symbols)
+    entries;
+  let is_removed = Array.make (Array.length entries) false in
+  let rec remove_definitions_of defined =
+    if (not (is_used_outside_facts defined)) && count_uses defined = 0 then
+      List.iter
+        (fun index ->
+          if not is_removed.(index) then begin
+            is_removed.(index) <- true;
+            let _, symbols, _ = entries.(index) in
+            List.iter
+              (fun symbol ->
+                if symbol <> defined then begin
+                  Symbol_table.replace use_counts symbol (count_uses symbol - 1);
+                  remove_definitions_of symbol
+                end)
+              symbols
+          end)
+        (Option.value (Symbol_table.find_opt definitions_of defined) ~default:[])
+  in
+  Symbol_table.iter (fun defined _ -> remove_definitions_of defined) definitions_of;
+  List.filteri (fun index _ -> not is_removed.(index)) (List.map (fun (fact, _, _) -> fact) kept)
+
+let prune ~find_signature ~list_axioms ~is_written ~find_subject query =
   let declared = Symbol_table.create 64 in
   let bodies = Symbol_table.create 8 in
   List.iter
@@ -1039,7 +1076,32 @@ let prune ~find_signature ~list_axioms ~is_written query =
         end)
       facts
   done;
-  { query with facts = List.filteri (fun index _ -> is_needed.(index)) query.facts }
+  let find_defined_symbol fact =
+    match (fact, find_subject fact) with
+    | (Forall _ | Operation (Implies, [ _; Forall _ ])), _ | _, None -> None
+    | _, Some (Symbol name | Apply (name, _)) when is_declared name -> Some name
+    | _, Some _ -> None
+  in
+  let used_outside_facts = Symbol_table.create 64 in
+  List.iter
+    (fun symbol -> Symbol_table.replace used_outside_facts symbol ())
+    (list_declared_symbols ~is_declared query.goal
+    @ List.concat_map
+        (function
+          | Definition { body; _ } -> list_declared_symbols ~is_declared body
+          | Constant _ | Function _ | Datatype _ -> [])
+        query.declarations);
+  let kept =
+    List.filter_map
+      (fun ((fact, (symbols, _)), is_kept) ->
+        if is_kept then Some (fact, symbols, find_defined_symbol fact) else None)
+      (List.combine (List.combine query.facts (Array.to_list facts)) (Array.to_list is_needed))
+  in
+  {
+    query with
+    facts =
+      remove_unused_definitions ~is_used_outside_facts:(Symbol_table.mem used_outside_facts) kept;
+  }
 
 let declare_derived ~find_signature ~list_constructors ~is_hidden query =
   let declared = Symbol_table.create 64 in
@@ -1181,6 +1243,7 @@ let list_conjunct_queries query =
             ~find_signature:(fun _ -> None)
             ~list_axioms:(fun _ -> [])
             ~is_written:(fun _ -> false)
+            ~find_subject:(fun _ -> None)
             { query with goal })
         goals
 

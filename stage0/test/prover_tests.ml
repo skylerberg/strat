@@ -1625,7 +1625,12 @@ let () =
       let shows = "`first.length() >= 0` may not hold." in
       Harness.expect_string
         ~expected:(find_query Fixtures.Prover.branch_that_reads_sequence_lengths ~shows)
-        (find_query Fixtures.Prover.branch_that_reads_identical_sequences ~shows))
+        (find_query Fixtures.Prover.branch_that_reads_identical_sequences ~shows));
+  Harness.test "a text literal in one branch adds nothing to the other branch's query" (fun () ->
+      let shows = "`values[at] < 200` may not hold." in
+      Harness.expect_string
+        ~expected:(find_query Fixtures.Prover.branch_that_reads_no_literal ~shows)
+        (find_query Fixtures.Prover.branch_that_reads_a_text_literal ~shows))
 
 let () =
   Harness.test "a value or itself is itself, bit for bit" (fun () ->
@@ -3809,6 +3814,7 @@ let () =
           ~find_signature:(fun _ -> None)
           ~list_axioms:(fun _ -> [])
           ~is_written:(fun _ -> false)
+          ~find_subject:(fun _ -> None)
           {
             declarations =
               [

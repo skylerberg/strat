@@ -69,4 +69,29 @@ let () =
       let query : Logic.query =
         { declarations = [ Logic.Constant (x, Logic.Int) ]; facts; goal = Logic.Boolean true }
       in
-      expect_size_limit_bug query)
+      expect_size_limit_bug query);
+  Harness.test
+    "a definition is pruned when no other fact and not the goal uses the symbol it defines"
+    (fun () ->
+      let shared = variable "shared" and defined = variable "defined" in
+      let definition =
+        Logic.equal (Logic.Symbol defined) (Logic.add (Logic.Symbol shared) (Logic.int 1))
+      and about_defined = Logic.greater (Logic.Symbol defined) (Logic.int 0) in
+      let prune facts =
+        (Logic.prune
+           ~find_signature:(fun _ -> None)
+           ~list_axioms:(fun _ -> [])
+           ~is_written:(fun _ -> false)
+           ~find_subject:(fun fact ->
+             if fact = definition then Some (Logic.Symbol defined) else None)
+           {
+             declarations =
+               [ Logic.Constant (shared, Logic.Int); Logic.Constant (defined, Logic.Int) ];
+             facts;
+             goal = Logic.greater_equal (Logic.Symbol shared) (Logic.int 0);
+           })
+          .facts
+      in
+      if prune [ definition ] <> [] then Harness.fail "kept a definition of an unused symbol";
+      if prune [ definition; about_defined ] <> [ definition; about_defined ] then
+        Harness.fail "dropped a definition that links the goal to a fact about its symbol")
