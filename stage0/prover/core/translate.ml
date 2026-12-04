@@ -50,7 +50,8 @@ let start_proof ?blocked_holders ?proven_laws (lookups : Lookups.t) (source : St
   State.make_empty_state
     (make_environment lookups ?blocked_holders ?proven_laws ~home:source.key ~current
        ~terminates:false ~measures:[] ~inherits_precondition:false)
-    (Query.create ()) source
+    (Query.create ~is_hidden:(Encoding.is_hidden_from lookups ~current))
+    source
 
 let is_capability_implementation (lookups : Lookups.t) (path : Path.t) =
   match path with
@@ -590,7 +591,7 @@ let check_return entered ({ symbolic_state; returned; return_origin } : State.fu
 let translate_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source : State.source)
     ~path =
   run_blocking @@ fun ?blocked_holders () ->
-  let query = Query.create () in
+  let query = Query.create ~is_hidden:(Encoding.is_hidden_from lookups ~current:path) in
   let entered =
     enter_function ~substitution ~condition ?ruled_out ?blocked_holders lookups source ~path query
   in

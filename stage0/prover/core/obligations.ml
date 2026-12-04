@@ -83,7 +83,7 @@ let oblige_isolated ?cited ?(transform = Fun.id) (symbolic_state : State.symboli
     (symbolic_state.makes_obligations || is_in_law_proof symbolic_state)
     && not (is_skipped_by_policy symbolic_state obligation)
   then begin
-    let isolated_query = Query.create () in
+    let isolated_query = Query.create ~is_hidden:(Encoding.is_hidden symbolic_state.environment) in
     let isolated_base =
       State.without_obligations
         (State.make_empty_state ~substitution:symbolic_state.substitution ~is_ghost:true

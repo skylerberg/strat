@@ -914,6 +914,22 @@ let conjoin_condition condition added =
   else if List.for_all (Term_table.mem assumptions.assumed) added_conjuncts then condition
   else condition &&& added
 
+let rec mentions_hidden_member ~is_hidden term =
+  let rec is_hidden_member : symbol -> bool = function
+    | Constructor { type_; _ } | Field { type_; _ } | Discriminant type_ -> is_hidden type_
+    | Named_term named | Lambda { definition = named; _ } -> mentions_hidden_member ~is_hidden named
+    | Lifted inner | Unspecified inner -> is_hidden_member inner
+    | _ -> false
+  in
+  let is_found = ref false in
+  iter_subterms
+    (fun ~bound:_ -> function
+      | Symbol name | Apply (name, _) | Is (name, _) ->
+          if (not !is_found) && is_hidden_member name then is_found := true
+      | Integer _ | Boolean _ | Bits _ | Operation _ | Forall _ | Exists _ -> ())
+    term;
+  !is_found
+
 let prune ~find_signature ~list_axioms ~is_written query =
   let declared = Symbol_table.create 64 in
   let bodies = Symbol_table.create 8 in
@@ -1025,7 +1041,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
   done;
   { query with facts = List.filteri (fun index _ -> is_needed.(index)) query.facts }
 
-let declare_derived ~find_signature ~list_constructors query =
+let declare_derived ~find_signature ~list_constructors ~is_hidden query =
   let declared = Symbol_table.create 64 in
   List.iter
     (function
@@ -1047,16 +1063,44 @@ let declare_derived ~find_signature ~list_constructors query =
     | Type_sort ty as sort ->
         if not (Sort_table.mem reached sort) then begin
           Sort_table.replace reached sort ();
-          Option.iter
-            (fun constructors ->
-              derived := Datatype (ty, constructors) :: !derived;
-              List.iter
-                (fun (_, fields) -> List.iter (fun (_, sort) -> reach_sort sort) fields)
-                constructors)
-            (list_constructors ty)
+          if not (is_hidden ty) then
+            Option.iter
+              (fun constructors ->
+                derived := Datatype (ty, constructors) :: !derived;
+                List.iter
+                  (fun (_, fields) -> List.iter (fun (_, sort) -> reach_sort sort) fields)
+                  constructors)
+              (list_constructors ty)
         end
   in
+  let reach_hidden_member type_ name =
+    if not (Symbol_table.mem declared name) then begin
+      Symbol_table.replace declared name ();
+      let sort = Type_sort type_ in
+      reach_sort sort;
+      Option.iter
+        (List.iter (fun (constructor, fields) ->
+             if constructor = name then begin
+               List.iter (fun (_, field_sort) -> reach_sort field_sort) fields;
+               derived :=
+                 (match fields with
+                 | [] -> Constant (name, sort)
+                 | _ -> Function (name, List.map snd fields, sort))
+                 :: !derived
+             end;
+             List.iter
+               (fun (selector, field_sort) ->
+                 if selector = name then begin
+                   reach_sort field_sort;
+                   derived := Function (name, [ sort ], field_sort) :: !derived
+                 end)
+               fields))
+        (list_constructors type_)
+    end
+  in
   let reach_symbol : symbol -> unit = function
+    | (Constructor { type_; _ } | Field { type_; _ }) as name when is_hidden type_ ->
+        reach_hidden_member type_ name
     | Constructor { type_; _ } | Field { type_; _ } -> reach_sort (Type_sort type_)
     | Unit -> reach_sort (Type_sort Types.unit)
     | name ->

@@ -3160,6 +3160,33 @@ let () =
       | [ { code; _ } ] when Diagnostic.Code.name code = "prover.ensures" -> ()
       | actual -> Harness.fail "%s" (String.concat "; " (Support.list_codes actual)))
 
+let expect_codes_across library program expected =
+  match Support.list_codes (check_across library program) with
+  | codes when codes = expected -> ()
+  | codes -> Harness.fail "codes [%s]" (String.concat "; " codes)
+
+let () =
+  Harness.test "a requires on a hidden field fails at a caller in another package" (fun () ->
+      expect_codes_across Fixtures.Prover.public_counter_with_contracts_on_its_count
+        Fixtures.Prover.counter_taken_after_its_start [ "prover.requires" ]);
+  Harness.test "a requires on a hidden variant fails at a caller in another package" (fun () ->
+      expect_codes_across Fixtures.Prover.public_shape_with_contracts_on_its_variants
+        Fixtures.Prover.side_of_another_packages_square [ "prover.requires" ]);
+  Harness.test "a cost on a hidden field fails the cost clause of a caller in another package"
+    (fun () ->
+      expect_codes_across Fixtures.Prover.public_counter_with_a_cost_on_its_count
+        Fixtures.Prover.walks_bounded_by_a_public_size [ "prover.cost" ]);
+  Harness.test "an ensures on a hidden field gives a caller in another package no fact" (fun () ->
+      expect_codes_across Fixtures.Prover.public_counter_with_contracts_on_its_count
+        Fixtures.Prover.value_of_another_packages_counter [ "prover.ensures" ]);
+  Harness.test "a type that derives Hash over another package's opaque type is proven" (fun () ->
+      expect_codes_across Fixtures.Prover.public_node_id_deriving_hash
+        Fixtures.Prover.node_deriving_hash_over_another_packages_node_id []);
+  Harness.test "a caller in another package reads a constant whose initializer reads a hidden field"
+    (fun () ->
+      expect_codes_across Fixtures.Prover.public_constant_reading_a_hidden_field
+        Fixtures.Prover.another_packages_constant_read [])
+
 let () =
   Harness.test "a caller in another package reads its callee's contract" (fun () ->
       match check_across public_doubling Fixtures.Prover.twice_through_another_packages_double with
@@ -3796,6 +3823,20 @@ let () =
       in
       if pruned.facts <> [ under_one_test; under_later_arm ] then
         Harness.fail "kept %s" (String.concat ", " (List.map Logic.show_term pruned.facts)));
+  Harness.test "mentions_hidden_member finds a hidden field inside a named term" (fun () ->
+      let counter =
+        Types.make_named (Top { module_ = Support.parse_module "lib.numbers"; name = "Counter" }) []
+      in
+      let count_of_value =
+        Logic.Apply
+          ( Logic.Symbol.Field { type_ = counter; variant = None; field = "count" },
+            [ Logic.Symbol (Logic.Symbol.Variable { label = "value"; numbers = [] }) ] )
+      in
+      let named = Logic.Symbol (Logic.Symbol.Named_term count_of_value) in
+      if not (Logic.mentions_hidden_member ~is_hidden:(Types.equal counter) named) then
+        Harness.fail "a hidden field inside a named term is missed";
+      if Logic.mentions_hidden_member ~is_hidden:(fun _ -> false) named then
+        Harness.fail "a visible field is reported hidden");
   Harness.test
     "conjoin_condition gives false for a contradiction and keeps a condition that holds the \
      conjunct" (fun () ->
@@ -3836,6 +3877,7 @@ let () =
           ~find_signature:(function
             | Logic.Symbol.Integer_log -> Some ([ Logic.Int; Logic.Int ], Logic.Int) | _ -> None)
           ~list_constructors:(fun _ -> None)
+          ~is_hidden:(fun _ -> false)
           {
             declarations = [ Logic.Constant (free, Logic.Int) ];
             facts = [ quantified ];

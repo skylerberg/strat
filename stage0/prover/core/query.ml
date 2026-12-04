@@ -17,9 +17,10 @@ type t = {
   mutable holes : (Names.key * Obligation.location) list;
   runs : (Catalog.Codegen.evaluated * Obligation.run) Tables.Symbol_table.t;
   private_state : Private_state.t;
+  is_hidden : Types.ty -> bool;
 }
 
-let create () =
+let create ~is_hidden =
   {
     declarations = [];
     declared = Tables.Symbol_table.create 64;
@@ -39,6 +40,7 @@ let create () =
     holes = [];
     runs = Tables.Symbol_table.create 4;
     private_state = Private_state.create ();
+    is_hidden;
   }
 
 let read_private_state query key = Private_state.read query.private_state key
@@ -63,7 +65,11 @@ let declare query (declaration : Logic.declaration) =
 
 let find_argument_sorts query symbol = Tables.Symbol_table.find_opt query.declared symbol
 let is_defined query symbol = Tables.Symbol_table.mem query.definitions symbol
-let add_fact query fact = query.facts <- Fact_list.add fact query.facts
+let mentions_hidden_field query term = Logic.mentions_hidden_member ~is_hidden:query.is_hidden term
+
+let add_fact query fact =
+  if not (mentions_hidden_field query fact) then query.facts <- Fact_list.add fact query.facts
+
 let assume query ~under fact = add_fact query (Logic.( ==> ) under fact)
 
 type reason =
@@ -75,26 +81,27 @@ type reason =
   | Generalizes_an_execution
 
 let add_theorem query ~because theorem =
-  match because with
-  | Defines subject -> (
-      if Tables.Term_table.mem query.specified_terms subject then
-        Compiler_bug.raise_bug ~stage:"Prover"
-          "`%s` is defined by `%s` after a fact about it was stated, which may contradict it"
-          (Logic.show_term subject) (Logic.show_term theorem);
-      match Tables.Term_table.find_opt query.defined_terms subject with
-      | Some earlier ->
-          if earlier <> theorem then
-            Compiler_bug.raise_bug ~stage:"Prover" "`%s` is defined by `%s` and again by `%s`"
-              (Logic.show_term subject) (Logic.show_term earlier) (Logic.show_term theorem)
-      | None ->
-          Tables.Term_table.replace query.defined_terms subject theorem;
-          add_fact query theorem)
-  | Specifies subject ->
-      if not (Tables.Term_table.mem query.defined_terms subject) then begin
-        Tables.Term_table.replace query.specified_terms subject ();
-        add_fact query theorem
-      end
-  | Lemma | Proven_by _ | Hypothesis | Generalizes_an_execution -> add_fact query theorem
+  if not (mentions_hidden_field query theorem) then
+    match because with
+    | Defines subject -> (
+        if Tables.Term_table.mem query.specified_terms subject then
+          Compiler_bug.raise_bug ~stage:"Prover"
+            "`%s` is defined by `%s` after a fact about it was stated, which may contradict it"
+            (Logic.show_term subject) (Logic.show_term theorem);
+        match Tables.Term_table.find_opt query.defined_terms subject with
+        | Some earlier ->
+            if earlier <> theorem then
+              Compiler_bug.raise_bug ~stage:"Prover" "`%s` is defined by `%s` and again by `%s`"
+                (Logic.show_term subject) (Logic.show_term earlier) (Logic.show_term theorem)
+        | None ->
+            Tables.Term_table.replace query.defined_terms subject theorem;
+            add_fact query theorem)
+    | Specifies subject ->
+        if not (Tables.Term_table.mem query.defined_terms subject) then begin
+          Tables.Term_table.replace query.specified_terms subject ();
+          add_fact query theorem
+        end
+    | Lemma | Proven_by _ | Hypothesis | Generalizes_an_execution -> add_fact query theorem
 
 let define query defined value =
   add_theorem query ~because:(Defines defined) (Logic.equal defined value)
@@ -129,7 +136,10 @@ let run_in_scope query symbols run =
 
 let add_scoped_fact query ~bound term =
   let named = List.filter (fun name -> Logic.mentions [ name ] term) bound in
-  if List.for_all (fun name -> List.mem_assoc name query.scopes) named then
+  if
+    (not (mentions_hidden_field query term))
+    && List.for_all (fun name -> List.mem_assoc name query.scopes) named
+  then
     match List.find_opt (fun (name, _) -> List.mem name named) query.scopes with
     | Some (_, facts) -> facts := term :: !facts
     | None -> ()
@@ -261,7 +271,7 @@ let rec state_value (declarations : Logic.declaration list) (term : Logic.term) 
 let make_obligation query ~find_signature ~list_axioms ~list_constructors ~condition location
     obligation goal : Obligation.t =
   let pruned =
-    Logic.declare_derived ~find_signature ~list_constructors
+    Logic.declare_derived ~find_signature ~list_constructors ~is_hidden:query.is_hidden
       (Logic.prune ~find_signature ~list_axioms
          ~is_written:(Tables.Term_table.mem query.written_quantifiers)
          {

@@ -80,9 +80,15 @@ let rec compute_place_type (symbolic_state : State.symbolic_state) run (place : 
       in
       let base_type = compute_place_type symbolic_state run base in
       let find_field_type variant field =
-        match Encoding.find_field_type symbolic_state.environment base_type variant field with
+        match
+          Option.bind
+            (Option.bind
+               (Encoding.find_representation symbolic_state.environment base_type)
+               (List.assoc_opt variant))
+            (List.assoc_opt field)
+        with
         | Some field_type -> Encoding.substitute_type symbolic_state field_type
-        | None -> Facts.raise_unsupported Whole_definition (Field field)
+        | None -> Facts.raise_bug "`%s` has no field `%s`" (Types.show base_type) field
       in
       match List.nth place.Mir.projections (List.length place.Mir.projections - 1) with
       | Field field -> find_field_type None field
@@ -155,8 +161,6 @@ let rec read_resolved (symbolic_state : State.symbolic_state) run (place : Mir.p
         let base_type = compute_place_type symbolic_state run base in
         let projected = { place with Mir.projections = prefix @ [ projection ] } in
         let project_field variant field =
-          if Encoding.find_constructors symbolic_state.environment base_type = None then
-            Facts.raise_unsupported Whole_definition (Hidden_field_of base_type);
           Values.project_field symbolic_state base_type variant field
             (compute_place_type symbolic_state run projected)
             term
@@ -568,12 +572,9 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
   | Not inner -> (symbolic_state, Logic.not_ (translate_operand inner))
   | Is_variant { place; variant } ->
       let ty = compute_place_type symbolic_state run place in
-      if Encoding.find_constructors symbolic_state.environment ty = None then
-        Facts.raise_unsupported location (Hidden_variant_of ty);
       ( symbolic_state,
-        Logic.Is
-          (Encoding.make_constructor_symbol ty (Some variant), read_place symbolic_state run place)
-      )
+        Encoding.test_variant symbolic_state.environment ty variant
+          (read_place symbolic_state run place) )
   | Copy copied_operand ->
       let declared =
         Encoding.substitute_declared_type symbolic_state (Mir.extract_operand_type copied_operand)

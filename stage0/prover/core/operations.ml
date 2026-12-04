@@ -522,8 +522,5 @@ let translate_primitive_operation (symbolic_state : State.symbolic_state) ~(site
   | (Leading_zeros | Trailing_zeros | Count_ones), ty :: _, [ value ]
     when Encoding.find_bounds ty <> None ->
       translate_bit_count symbolic_state operation ty value ~fallback
-  | Discriminant, ty :: _, [ value ] ->
-      if Encoding.find_constructors symbolic_state.environment ty = None then
-        Facts.raise_unsupported location (Hidden_variant_of ty);
-      Logic.Apply (Logic.Symbol.Discriminant ty, [ value ])
+  | Discriminant, ty :: _, [ value ] -> Logic.Apply (Logic.Symbol.Discriminant ty, [ value ])
   | _ -> translate_float_or_bit_operation symbolic_state ~site operation types operands ~fallback
