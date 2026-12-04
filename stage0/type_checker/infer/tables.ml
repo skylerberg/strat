@@ -68,6 +68,7 @@ type pattern =
       fields : (string * Syntax.pattern) list;
     }
   | Record_pattern of { type_ : Types.ty; fields : (string * Syntax.pattern) list }
+  | Tuple_pattern of Syntax.pattern list
   | Binding_pattern of { local : Syntax.id; is_var : bool; mode : Language.Mode.t }
   | Constant_pattern of Path.t
   | Literal_pattern of Z.t
@@ -283,7 +284,9 @@ let map ~map_type ~map_argument ~map_capabilities (tables : t) : t =
       map_entries tables.patterns (function
         | Variant_pattern pattern -> Variant_pattern { pattern with type_ = map_type pattern.type_ }
         | Record_pattern pattern -> Record_pattern { pattern with type_ = map_type pattern.type_ }
-        | (Binding_pattern _ | Constant_pattern _ | Literal_pattern _) as pattern -> pattern);
+        | (Tuple_pattern _ | Binding_pattern _ | Constant_pattern _ | Literal_pattern _) as pattern
+          ->
+            pattern);
     elaborations = map_entries tables.elaborations map_elaboration;
   }
 
@@ -342,7 +345,8 @@ let list_arguments_at (tables : t) id =
     | Some (Local_value _ | Value_parameter _ | Specification_value) | None -> [])
   @ (match patterns.(id) with
     | Some (Variant_pattern { type_; _ } | Record_pattern { type_; _ }) -> [ Types.Type type_ ]
-    | Some (Binding_pattern _ | Constant_pattern _ | Literal_pattern _) | None -> [])
+    | Some (Tuple_pattern _ | Binding_pattern _ | Constant_pattern _ | Literal_pattern _) | None ->
+        [])
   @ Option.fold ~none:[] ~some:list_condition conditions.(id)
   @
   match elaborations.(id) with

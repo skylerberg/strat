@@ -159,4 +159,19 @@ let () =
 let () =
   Harness.test "character literals and ranges cover their values" (fun () ->
       expect_one_diagnostic Fixtures.Patterns.character_range_and_literal_arms
-        "patterns.unreachable_arm")
+        "patterns.unreachable_arm");
+  Harness.test "a missing case in an anonymous tuple match is named" (fun () ->
+      let actual = read_message Fixtures.Patterns.anonymous_tuple_match_missing_case in
+      let expected = "`(false, true)` is not covered" in
+      if not (String.includes ~affix:expected actual) then Harness.fail "message %S" actual);
+  Harness.test "an anonymous tuple pattern with wrong arity is rejected" (fun () ->
+      expect_one_diagnostic Fixtures.Patterns.anonymous_tuple_pattern_arity "types.arity");
+  Harness.test "an anonymous tuple pattern with named fields is rejected" (fun () ->
+      let packages =
+        Support.setup [ ("app.main", Fixtures.Patterns.anonymous_tuple_named_field) ]
+      in
+      match Support.list_codes (Support.run_check ~check packages "app.main") with
+      | [ "types.unknown_label"; "types.unknown_label" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
+  Harness.test "an anonymous tuple pattern with rest is rejected" (fun () ->
+      expect_one_diagnostic Fixtures.Patterns.anonymous_tuple_rest "types.arity")

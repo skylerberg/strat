@@ -7,6 +7,7 @@ type context = {
 }
 
 val ground : context -> Types.substitution -> Types.ty -> Ground.ty
+val convert_ty : Ground.ty -> Types.ty
 val ground_argument : context -> Types.substitution -> Types.argument -> Ground.argument
 val list_capabilities : context -> Types.substitution -> Types.capability_set -> Path.t list
 val convert_capability_arguments : Ground.instantiation -> (string * Types.capability_set) list

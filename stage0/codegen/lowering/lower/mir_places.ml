@@ -138,7 +138,7 @@ let lower_range state place start stop ~sequence ~origin =
   let range_type : Ground.ty =
     match ground_sequence state sequence with
     | Named { path; _ } as text when Well_known.is String path -> text
-    | Named _ | Function _ | Never ->
+    | Named _ | Function _ | Tuple _ | Never ->
         Named { path = Well_known.make_path List; arguments = [ Type element ] }
   in
   Targets.lower_borrowed_sequence state range_type
@@ -158,6 +158,7 @@ let rec lower_place state (written : Mir.place) : Lowered.place =
       let place = Lowering.read_through_view state place in
       match projection with
       | Field field -> Lowered.project place (Field field)
+      | Tuple_element index -> Lowered.project place (Field (string_of_int index))
       | Variant_field { variant; field } -> Lowered.project place (Variant_field { variant; field })
       | Element { index; sequence; origin; _ } ->
           lower_element state place (lower_index state index) ~sequence ~origin
@@ -211,6 +212,7 @@ let make_body_frame (state : Lowering.state) ?owner ?returns_into ?lending
               (Memory_layout.compute_shape state.context.env ty, (projection : Mir.projection))
             with
             | Record fields, Field name -> List.assoc_opt name fields
+            | Record fields, Tuple_element index -> List.assoc_opt (string_of_int index) fields
             | Sum variants, Variant_field { variant; field } ->
                 Option.bind
                   (List.find_opt
@@ -599,7 +601,8 @@ let reads (value : Mir.rvalue) local =
   match value with
   | Operand operand | Not operand | Copy operand -> is_in_operand operand
   | Convert { value; _ } -> is_in_operand value
-  | Operation { operands; _ } | Array operands -> List.exists is_in_operand operands
+  | Operation { operands; _ } | Tuple operands | Array operands ->
+      List.exists is_in_operand operands
   | Compare { left; right; _ } -> is_in_operand left || is_in_operand right
   | Construct { fields; _ } -> List.exists (fun (_, field) -> is_in_operand field) fields
   | Is_variant { place; _ } -> is_in_place place

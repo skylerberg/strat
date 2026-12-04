@@ -268,6 +268,20 @@ let decide_implements state (goal : State.goal) trait =
             | None when has_unknowns state [ Types.Type subject ] -> Waits
             | None -> Fails Unmet)
         | None -> select state goal trait ~subject ~wanted)
+  | Types.Tuple elements, None, _, None ->
+      if has_unknowns state wanted.trait_arguments then Waits
+      else if
+        wanted.trait_arguments = []
+        && (Well_known.is Equal wanted.trait
+           || Well_known.is Ordered wanted.trait
+           || Well_known.is Hash wanted.trait || Well_known.is Encode wanted.trait)
+      then
+        match State.find_evidence state subject wanted with
+        | Some _ -> Holds
+        | None when has_unknowns state (List.map (fun element -> Types.Type element) elements) ->
+            Waits
+        | None -> Fails Unmet
+      else Fails Unmet
   | (Types.Parameter _ | Projection _), None, _, None ->
       decide_by_bounds state goal trait ~subject ~wanted
   | (Types.Function _ | Never | Integer | Error _), None, _, None -> Fails Unmet

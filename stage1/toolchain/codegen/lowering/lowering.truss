@@ -2,8 +2,11 @@ use codegen.emit_c
 use codegen.ground
 use codegen.lowered
 use codegen.memory_layout
+use codegen.monomorphic
+use mir.mir
 use standard_library.well_known
 use support.language
+use type_checker.core
 use type_checker.interface
 use type_checker.names
 use type_checker.types
@@ -16,6 +19,292 @@ public type LoweredItem =
 public type Unbuildable =
   | Unsupported(unsupported: Unsupported)
   | TodoTypes(todo_types: List[names.DefinitionId])
+
+type SynthesizedTupleMethod(
+  trait_definition: names.DefinitionId,
+  name: String,
+  elements: List[ground.Type],
+)
+
+fn find_synthesized_tuple_method(
+  context: LoweringContext,
+  definition: names.DefinitionId,
+  instantiation: ground.Instantiation,
+) -> Option[SynthesizedTupleMethod] {
+  if instantiation.type_arguments.length() != 1 {
+    return None
+  }
+  let elements = match instantiation.type_arguments[0] {
+    Type(Tuple(elements)) => elements.copy()
+    _ => return None
+  }
+  match context.member_table.find_method_member(context.declaration_table, definition) {
+    Some(member) => {
+      let trait_definition = member.owner
+      if names.is_well_known(well_known.Item.Equal, trait_definition)
+        || names.is_well_known(well_known.Item.Ordered, trait_definition)
+        || names.is_well_known(well_known.Item.Hash, trait_definition)
+      {
+        match interface.find_trait_method(context.interface_table, trait_definition, member.name) {
+          Some(declared) if !declared.is_provided => Some(
+            SynthesizedTupleMethod(
+              trait_definition,
+              name: member.name.copy(),
+              elements: own elements,
+            ),
+          )
+          _ => None
+        }
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+fn emit_tuple_return(
+  state: LoweringState,
+  builder: mut emit_c.IrBuilder,
+  rvalue: own lowered.Rvalue,
+)
+  uses Panic
+{
+  if find_result_place(state) is Some(target) {
+    mut builder.emit(lowered.Statement.Assign(place: own target, rvalue: own rvalue))
+  }
+  mut builder.finish(make_return_terminator(state))
+}
+
+fn call_tuple_element_method(
+  context: LoweringContext,
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  trait_definition: names.DefinitionId,
+  name: String,
+  element_type: ground.Type,
+  places: List[lowered.Place],
+  destination: lowered.Place,
+)
+  uses Panic, RunForever
+{
+  let callee = mir.Callee(
+    target: core.Target.TraitMethod(
+      trait_reference: types.make_trait_reference(trait_definition, arguments: []),
+      name: name.copy(),
+      self_type: monomorphic.convert_type(element_type),
+      instantiation: types.Instantiation.default(),
+      evidence: types.Evidence.Bound,
+    ),
+    used_capabilities: types.no_capabilities(),
+  )
+  lower_call_with_places(
+    context,
+    mut state,
+    mut cache,
+    mut layout_env,
+    mut builder,
+    callee,
+    places,
+    destination,
+    site: None,
+  )
+}
+
+fn lower_tuple_method(
+  context: LoweringContext,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  item: lowered.Item,
+  code: CodeInfo,
+  definition: names.DefinitionId,
+  method_info: SynthesizedTupleMethod,
+) -> Result[emit_c.Fragment, Unbuildable]
+  uses Panic, RunForever
+{
+  var state = enter_item_state(code)
+  var builder = make_item_builder(context, item, code)
+  let classified = classify_output(context, mut layout_env, code.substitution, code.result)
+  set_result_slot(mut state, mut builder, classified.call_result)
+  let signature = read_signature(context, definition)
+  var parameter_locals: List[UInt64] = []
+  var parameter_types: List[ground.Type] = []
+  var parameter_places: List[lowered.Place] = []
+  for param in list_interface_parameters(signature) {
+    let param_type = ground_in_state(context, state, param.parameter_type)
+    let allocated = allocate_parameter(
+      mut state,
+      mut cache,
+      mut layout_env,
+      mut builder,
+      in_scope: false,
+      name: None,
+      is_owned: param.mode == language.Mode.Own,
+      mode: param.mode,
+      type_value: param_type,
+    )
+    if allocated.arrives is Some(arrives) {
+      mut parameter_locals.push(arrives)
+    }
+    mut parameter_types.push(own param_type)
+    mut parameter_places.push(own allocated.place)
+  }
+  if parameter_places.length() != 2 || parameter_types.length() != 2 {
+    Panic.crash("Lower: synthesized tuple method `${method_info.name}` has unexpected arity")
+  }
+  let self_place = parameter_places[0].copy()
+  let second_type = parameter_types[1].copy()
+  let second_place = parameter_places[1].copy()
+  let entry_block = mut builder.allocate_block()
+  mut builder.start(entry_block)
+  let trait_definition = method_info.trait_definition
+  let name = method_info.name
+  let elements = method_info.elements
+  if names.is_well_known(well_known.Item.Equal, trait_definition) && name == "equal" {
+    let bool_type = ground.make_builtin(language.BuiltinType.Bool)
+    for index in 0..elements.length() {
+      let field = "${index}"
+      let is_equal = allocate_binding(mut state, mut cache, layout_env, mut builder, bool_type)
+      call_tuple_element_method(
+        context,
+        mut state,
+        mut cache,
+        mut layout_env,
+        mut builder,
+        trait_definition,
+        name,
+        element_type: elements[index],
+        places: [
+          lowered.project(self_place, lowered.Projection.Field(name: field.copy())),
+          lowered.project(second_place, lowered.Projection.Field(name: field.copy())),
+        ],
+        destination: is_equal,
+      )
+      let next_block = mut builder.allocate_block()
+      let mismatch_block = mut builder.allocate_block()
+      mut builder.branch(
+        emit_c.Condition.Holds(operand: lowered.Operand.Copy(place: own is_equal)),
+        yes: next_block,
+        no: mismatch_block,
+      )
+      mut builder.start(mismatch_block)
+      emit_tuple_return(
+        state,
+        mut builder,
+        lowered.Rvalue.Use(operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: false))),
+      )
+      mut builder.start(next_block)
+    }
+    emit_tuple_return(
+      state,
+      mut builder,
+      lowered.Rvalue.Use(operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: true))),
+    )
+  } else if (names.is_well_known(well_known.Item.Ordered, trait_definition) && name == "compare")
+    || (names.is_well_known(well_known.Item.Hash, trait_definition) && name == "tiebreak")
+  {
+    let ordering_type = ground.Type.Named(
+      definition: names.make_well_known_id(well_known.Item.Ordering),
+      arguments: [],
+    )
+    let bool_type = ground.make_builtin(language.BuiltinType.Bool)
+    if elements.is_empty() {
+      Panic.crash("Lower: empty synthesized tuple in `${name}`")
+    }
+    let last_index = elements.length() - 1
+    for index in 0..elements.length() {
+      let field = "${index}"
+      let ordering = allocate_binding(mut state, mut cache, layout_env, mut builder, ordering_type)
+      call_tuple_element_method(
+        context,
+        mut state,
+        mut cache,
+        mut layout_env,
+        mut builder,
+        trait_definition,
+        name,
+        element_type: elements[index],
+        places: [
+          lowered.project(self_place, lowered.Projection.Field(name: field.copy())),
+          lowered.project(second_place, lowered.Projection.Field(name: field.copy())),
+        ],
+        destination: ordering,
+      )
+      if index == last_index {
+        emit_tuple_return(
+          state,
+          mut builder,
+          lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: own ordering)),
+        )
+      } else {
+        let is_equal = mut builder.emit_value(
+          lowered.Type.Value(type_value: bool_type.copy()),
+          lowered.Rvalue.IsVariant(place: ordering.copy(), variant: "Equal"),
+        )
+        let next_block = mut builder.allocate_block()
+        let done_block = mut builder.allocate_block()
+        mut builder.branch(
+          emit_c.Condition.Holds(operand: own is_equal),
+          yes: next_block,
+          no: done_block,
+        )
+        mut builder.start(done_block)
+        emit_tuple_return(
+          state,
+          mut builder,
+          lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: own ordering)),
+        )
+        mut builder.start(next_block)
+      }
+    }
+  } else if names.is_well_known(well_known.Item.Hash, trait_definition) && name == "hash" {
+    var current = second_place.copy()
+    for index in 0..elements.length() {
+      let field = "${index}"
+      let next_hasher = allocate_binding(mut state, mut cache, layout_env, mut builder, second_type)
+      call_tuple_element_method(
+        context,
+        mut state,
+        mut cache,
+        mut layout_env,
+        mut builder,
+        trait_definition,
+        name,
+        element_type: elements[index],
+        places: [
+          lowered.project(self_place, lowered.Projection.Field(name: field.copy())),
+          current.copy(),
+        ],
+        destination: next_hasher,
+      )
+      current = own next_hasher
+    }
+    emit_tuple_return(
+      state,
+      mut builder,
+      lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: own current)),
+    )
+  } else {
+    Panic.crash(
+      "Lower: unsupported synthesized tuple method `${context.declaration_table.show(trait_definition)}.${name}`",
+    )
+  }
+  match state.unsupported {
+    Some(unsupported) => Err(Unbuildable.Unsupported(unsupported: unsupported.copy()))
+    None => Ok(
+      finish_item(
+        context.declaration_table,
+        state,
+        mut layout_env,
+        mut builder,
+        classified.returns,
+        rest: own parameter_locals,
+      ),
+    )
+  }
+}
 
 fn lower_source_code(
   context: LoweringContext,
@@ -36,6 +325,17 @@ fn lower_source_code(
     code.used_capabilities,
   )
   code.assumed = assumed.copy()
+  if find_synthesized_tuple_method(context, definition, instantiation) is Some(method_info) {
+    return lower_tuple_method(
+      context,
+      mut cache,
+      mut layout_env,
+      item,
+      code,
+      definition,
+      method_info,
+    )
+  }
   var state = enter_item_state(code)
   var builder = make_item_builder(context, item, code)
   let classified = classify_output(context, mut layout_env, code.substitution, code.result)

@@ -70,6 +70,11 @@ val list_associated_type_bounds :
 type method_code =
   | Method_of_impl of { impl : Path.t; substitution : Types.substitution }
   | Declaration_for_view
+  | Synthesized_for_tuple of {
+      trait : Path.t;
+      elements : Types.ty list;
+      element_evidences : Types.evidence list;
+    }
 
 val locate_method : Lookups.t -> Types.evidence -> name:string -> method_code option
 

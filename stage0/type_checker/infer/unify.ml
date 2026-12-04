@@ -93,6 +93,7 @@ let rec zonk unifier (type_ : Types.ty) : Types.ty =
   | Projection { base; trait; name } ->
       Projection { base = zonk base; trait = zonk_trait unifier trait; name }
   | Function function_type -> Function (zonk_function unifier function_type)
+  | Tuple elements -> Tuple (List.map zonk elements)
   | type_ -> type_
 
 and zonk_argument unifier = function
@@ -203,6 +204,7 @@ let list_unknowns unifier (type_ : Types.ty) =
     | Function { inputs; output; _ } ->
         List.iter (fun (_, type_) -> collect type_) inputs;
         collect output
+    | Tuple elements -> List.iter collect elements
     | Parameter _ | Never | Integer | Hole | Error _ -> ()
   and collect_argument = function
     | Types.Type type_ -> collect type_
@@ -233,7 +235,7 @@ let rec unify ?(modulo_views = false) ?(is_header = fun _ -> false) ?(is_nested 
   in
   let is_known : Types.ty -> bool = function
     | Variable _ | Error _ | Hole -> false
-    | Named _ | Parameter _ | Projection _ | Function _ | Never | Integer -> true
+    | Named _ | Parameter _ | Projection _ | Function _ | Tuple _ | Never | Integer -> true
   in
   let is_scalar : Types.ty -> bool = function
     | Variable index -> Option.is_some (find_domain unifier index)
@@ -284,6 +286,9 @@ let rec unify ?(modulo_views = false) ?(is_header = fun _ -> false) ?(is_nested 
   | Named left, Named right ->
       Path.equal left.path right.path
       && unify_arguments ~modulo_views ~is_header unifier left.arguments right.arguments
+  | Tuple left, Tuple right ->
+      List.length left = List.length right
+      && List.for_all2 (unify ~modulo_views ~is_header ~is_nested:true unifier) left right
   | Parameter left, Parameter right -> left = right
   | Function left, Function right ->
       List.sort_uniq compare left.costs = List.sort_uniq compare right.costs

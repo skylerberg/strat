@@ -171,7 +171,9 @@ let find_place context (place : Place.t) : Catalog.Ownership.place =
     steps =
       List.map
         (function
-          | Place.Field name -> Catalog.Ownership.Field name | Element _ | Range _ -> Indexed)
+          | Place.Field name -> Catalog.Ownership.Field name
+          | Tuple_element index -> Tuple_element index
+          | Element _ | Range _ -> Indexed)
         place.steps;
   }
 
@@ -188,7 +190,9 @@ let note_owned_scrutinee context (body : Mir.Graph.body) ~bound ~(viewed : Mir.p
       | Source { local = scrutinee; _ }
         when classify_binding_mode context (Local scrutinee) = Own
              && List.for_all
-                  (function Mir.Field _ | Variant_field _ -> true | Element _ | Range _ -> false)
+                  (function
+                    | Mir.Field _ | Tuple_element _ | Variant_field _ -> true
+                    | Element _ | Range _ -> false)
                   viewed.projections ->
           Local_table.replace context.owned_scrutinees binding
             { scrutinee; is_part = viewed.projections <> [] }

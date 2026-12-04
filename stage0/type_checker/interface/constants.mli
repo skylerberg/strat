@@ -3,6 +3,7 @@ type value = Constant_value.t =
   | Boolean of bool
   | Text of string
   | Constructed of { type_ : Path.t; variant : string option; fields : (string * value) list }
+  | Tuple of value list
 
 type outcome = Constant_value.outcome =
   | Known of value

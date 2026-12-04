@@ -71,6 +71,11 @@ let rec list_evidence_uses lookups ~list_bounds (evidence : Impls.solution) =
                  | Some nested -> list_evidence_uses lookups ~list_bounds nested
                  | None -> [])
                (Impls.list_required_bounds interface.impl_generics substitution))
+  | Evidence (Derived_for_tuple { element_evidences; _ }) ->
+      List.concat_map
+        (fun element_evidence ->
+          list_evidence_uses lookups ~list_bounds (Evidence element_evidence))
+        element_evidences
   | _ -> []
 
 let list_missing_in_impls lookups ~package impls =

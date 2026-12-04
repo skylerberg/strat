@@ -89,7 +89,7 @@ and show_capability_arguments arguments =
 
 let find_type_definition : Ground.ty -> Path.t option = function
   | Named { path; _ } -> Some path
-  | Function _ | Never -> None
+  | Function _ | Tuple _ | Never -> None
 
 let rec find_definition : t -> Path.t option = function
   | Constant { path = Default { owner = path; _ } | path; _ }

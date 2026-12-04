@@ -153,6 +153,7 @@ let make_place (root : Place.root) (projections : Mir.projection list) : Place.t
     (fun (place : Place.t) (projection : Mir.projection) ->
       match projection with
       | Field field -> { place with steps = place.steps @ [ Field field ] }
+      | Tuple_element index -> { place with steps = place.steps @ [ Tuple_element index ] }
       | Variant_field _ -> place
       | Element { node; _ } -> { place with steps = place.steps @ [ Element node ] }
       | Range { node; _ } -> { place with steps = place.steps @ [ Range node ] })
@@ -225,6 +226,13 @@ let is_inside_view builder (place : Mir.place) =
         match find_field_type type_ ~variant:None field with
         | Some field_type -> walk field_type rest
         | None -> false)
+    | Tuple_element index :: rest -> (
+        match Types.strip_view (normalize type_) with
+        | Types.Tuple elements -> (
+            match List.nth_opt elements index with
+            | Some element_type -> walk element_type rest
+            | None -> false)
+        | _ -> false)
     | Variant_field { variant; field } :: rest -> (
         match find_field_type type_ ~variant:(Some variant) field with
         | Some field_type -> walk field_type rest
@@ -246,7 +254,7 @@ let access_place builder (place : Mir.place) ~(borrowed_as : Types.ty option) =
   let ranges_an_owner =
     match List.rev place.projections with
     | Range { sequence; _ } :: _ -> not (Types.is_view sequence)
-    | (Element _ | Field _ | Variant_field _) :: _ | [] -> false
+    | (Element _ | Field _ | Tuple_element _ | Variant_field _) :: _ | [] -> false
   in
   match (track_place builder place, borrowed_as) with
   | Some tracked, None when ranges_an_owner -> Views [ Borrow_of tracked ]
@@ -408,7 +416,7 @@ let find_place_type builder (place : Mir.place) =
   let rec collect_fields = function
     | [] -> Some []
     | Mir.Field field :: rest -> Option.map (fun fields -> field :: fields) (collect_fields rest)
-    | (Variant_field _ | Element _ | Range _) :: _ -> None
+    | (Tuple_element _ | Variant_field _ | Element _ | Range _) :: _ -> None
   in
   match (base_type, collect_fields place.projections) with
   | Some base_type, Some field_path -> (
@@ -620,6 +628,12 @@ let compute_rvalue_held builder (value : Mir.rvalue) : held =
         {
           views = List.concat_map (list_given_views builder) supplied;
           lent = List.concat_map (list_lent_places builder) supplied;
+        }
+  | Tuple elements ->
+      Value
+        {
+          views = List.concat_map (list_given_views builder) elements;
+          lent = List.concat_map (list_lent_places builder) elements;
         }
   | Array elements -> make_value (List.concat_map (list_given_views builder) elements)
   | Lambda { captures = []; _ } -> make_value []

@@ -5,6 +5,7 @@ type ty =
   | Parameter of parameter
   | Projection of { base : ty; trait : trait_reference; name : string }
   | Function of function_type
+  | Tuple of ty list
   | Never
   | Integer
   | Variable of int
@@ -168,6 +169,7 @@ val substitute_substitution : substitution -> substitution -> substitution
 type evidence =
   | Impl of { impl : Path.t; substitution : substitution }
   | Derived_for_view of { viewed : Path.t; substitution : substitution }
+  | Derived_for_tuple of { trait : Path.t; elements : ty list; element_evidences : evidence list }
   | Bound
 
 val substitute_evidence : substitution -> evidence -> evidence

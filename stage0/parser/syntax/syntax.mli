@@ -24,6 +24,7 @@ and type_kind =
   | Self_type of name option
   | Associated of name * name
   | Function_type of function_type
+  | Tuple_type of type_expression list
   | View_type of type_expression
   | Type_error
 
@@ -120,6 +121,7 @@ and expression_kind =
   | Echo of expression
   | Return of expression option
   | Parenthesized of expression
+  | Tuple_expression of expression list
   | List of expression list
   | Map of (expression * expression) list
   | Lambda of {

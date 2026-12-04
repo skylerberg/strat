@@ -120,6 +120,7 @@ let rec list_mentioned_paths = function
   | Types.Function { inputs; output; _ } ->
       List.concat_map (fun (_, type_) -> list_mentioned_paths type_) inputs
       @ list_mentioned_paths output
+  | Types.Tuple elements -> List.concat_map list_mentioned_paths elements
   | Types.Projection { base; _ } -> list_mentioned_paths base
   | _ -> []
 

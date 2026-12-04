@@ -51,6 +51,7 @@ and show_expression (node : Core.expression) =
               (match evidence with
               | Impl { impl; _ } -> Path.show impl
               | Derived_for_view { viewed; _ } -> "a view of " ^ Path.show viewed
+              | Derived_for_tuple { trait; _ } -> "a tuple impl of " ^ Path.show trait
               | Bound -> "a bound")
         | _ -> ""
       in
@@ -335,7 +336,7 @@ let () =
                  (Core_lint.show_target method_) (Types.show self_type)
                  (match evidence with
                  | Bound -> "a bound"
-                 | Impl _ | Derived_for_view _ -> "an impl"))
+                 | Impl _ | Derived_for_view _ | Derived_for_tuple _ -> "an impl"))
         | Method_cost { metric; method_ } ->
             Some
               (Printf.sprintf "%s(%s)" (Language.Metric.show metric) (Core_lint.show_target method_))

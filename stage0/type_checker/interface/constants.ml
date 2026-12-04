@@ -3,6 +3,7 @@ type value = Constant_value.t =
   | Boolean of bool
   | Text of string
   | Constructed of { type_ : Path.t; variant : string option; fields : (string * value) list }
+  | Tuple of value list
 
 type outcome = Constant_value.outcome =
   | Known of value
@@ -32,8 +33,13 @@ let find_integer resolved (written : Syntax.type_expression) =
                (Types.make_named (Well_known.make_builtin_type_path builtin) [])))
   | _ -> None
 
-let fits (resolved : Resolve.resolved) (written : Syntax.type_expression) value =
+let rec fits (resolved : Resolve.resolved) (written : Syntax.type_expression) value =
   match written.kind with
+  | Tuple_type types -> (
+      match value with
+      | Tuple values when List.length types = List.length values ->
+          List.for_all2 (fits resolved) types values
+      | _ -> false)
   | Path_type { path; _ } -> (
       match (resolved.names.(path.last.id), value) with
       | Some (Type_parameter _), _ -> true
@@ -82,7 +88,7 @@ let apply_bitwise (bitwise : Syntax.bitwise) left right =
   | Bit_xor -> Z.logxor left right
 
 let stop_at_operator = function
-  | Text _ | Constructed _ -> Calls_function
+  | Text _ | Constructed _ | Tuple _ -> Calls_function
   | Integer _ | Boolean _ -> Unevaluated
 
 type scope = { lookups : Lookups.elaboration; visiting : Path.t list; resolved : Resolve.resolved }
@@ -106,6 +112,7 @@ let rec evaluate scope ~integer (expression : Syntax.expression) : outcome =
   | Bracket (base, _) when scope.resolved.brackets.(expression.id) = Some Type_arguments ->
       evaluate scope ~integer base
   | Call (callee, arguments) -> evaluate_call scope callee arguments
+  | Tuple_expression elements -> evaluate_tuple scope elements
   | Bracket _ | Quantified _ | Range _ | List _ | Map _ -> Calls_function
   | Float _ | Todo | Unreachable | Break | Continue | Self_value | Self_type_value | Try _ | With _
   | Mode _ | Is _ | Echo _ | Return _ | Lambda _ | If _ | Match _ | Provide _ | Block _ | Resolved _
@@ -183,7 +190,7 @@ and evaluate_name scope (expression : Syntax.expression) =
               match List.assoc_opt member.text fields with
               | Some field -> Known field
               | None -> Unevaluated)
-          | Integer _ | Boolean _ | Text _ -> Unevaluated))
+          | Integer _ | Boolean _ | Text _ | Tuple _ -> Unevaluated))
   | _ -> Unevaluated
 
 and construct_variant scope type_ variant =
@@ -202,6 +209,15 @@ and evaluate_call scope callee arguments =
           construct scope type_ (Some variant.text) arguments
       | _ -> Calls_function)
   | _ -> Calls_function
+
+and evaluate_tuple scope (elements : Syntax.expression list) =
+  let rec collect values = function
+    | [] -> Known (Tuple (List.rev values))
+    | element :: rest ->
+        let* value = evaluate scope ~integer:None element in
+        collect (value :: values) rest
+  in
+  collect [] elements
 
 and construct scope type_ variant (arguments : Syntax.argument list) =
   match find_constructor_fields scope.lookups type_ variant with

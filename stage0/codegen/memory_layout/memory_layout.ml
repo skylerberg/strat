@@ -401,6 +401,7 @@ let list_shape_types : shape -> Ground.ty list = function
 let list_contained_types env (ty : Ground.ty) =
   match ty with
   | Function _ | Never -> []
+  | Tuple elements -> elements
   | Named { arguments; _ } ->
       List.filter_map (function Ground.Type argument -> Some argument | Value _ -> None) arguments
       @ list_shape_types (compute_shape env ty)
@@ -417,7 +418,7 @@ let is_view env ty =
           match (ty, Type_table.find_opt env.decided_views ty) with
           | Function _, _ -> true
           | _, Some decided -> decided
-          | (Named _ | Never), None ->
+          | (Named _ | Tuple _ | Never), None ->
               Option.is_some (Ground.find_viewed ty)
               || List.exists reaches_view (list_contained_types env ty)
         end
@@ -476,4 +477,5 @@ let rec erase_copied_views env (ty : Ground.ty) : Ground.ty =
                     | Value _ as value -> value)
                   arguments;
             }
+      | Tuple elements -> Tuple (List.map (erase_copied_views env) elements)
       | Function _ | Never -> ty)

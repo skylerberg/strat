@@ -6,7 +6,7 @@ let rec list_place_locals (place : Mir.place) =
         | Element { index; _ } -> list_operand_locals index
         | Range { start; stop; _ } ->
             list_operand_locals start @ Option.fold ~none:[] ~some:list_operand_locals stop
-        | Field _ | Variant_field _ -> [])
+        | Field _ | Tuple_element _ | Variant_field _ -> [])
       place.projections
 
 and list_operand_locals : Mir.operand -> Mir.local list = function
@@ -26,7 +26,8 @@ let list_written (place : Mir.place) =
 
 let rec list_rvalue_locals : Mir.rvalue -> Mir.local list = function
   | Operand value | Not value | Convert { value; _ } | Copy value -> list_operand_locals value
-  | Operation { operands; _ } | Array operands -> List.concat_map list_operand_locals operands
+  | Operation { operands; _ } | Tuple operands | Array operands ->
+      List.concat_map list_operand_locals operands
   | Compare { left; right; _ } -> list_operand_locals left @ list_operand_locals right
   | Construct { fields; _ } -> List.concat_map (fun (_, field) -> list_operand_locals field) fields
   | Is_variant { place; _ } -> list_place_locals place
@@ -172,6 +173,7 @@ let check definition (body : Mir.Graph.body) =
                     | Compare _ -> "compare"
                     | Not _ -> "not"
                     | Construct _ -> "construct"
+                    | Tuple _ -> "tuple"
                     | Array _ -> "array"
                     | Is_variant _ -> "is_variant"
                     | Convert _ -> "convert"

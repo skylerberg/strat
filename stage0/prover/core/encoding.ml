@@ -127,24 +127,32 @@ let find_visible_type (environment : State.environment) ty =
     (find_visible_type_entry environment ty)
 
 let find_constructors (environment : State.environment) ty =
-  Option.bind (find_visible_type_entry environment ty) (fun visible ->
-      Lazy.force visible.constructors)
+  match Types.erase_views ty with
+  | Types.Tuple elements ->
+      Some [ (None, List.mapi (fun index element -> (string_of_int index, element)) elements) ]
+  | _ ->
+      Option.bind (find_visible_type_entry environment ty) (fun visible ->
+          Lazy.force visible.constructors)
 
 let find_field_type (environment : State.environment) ty variant field =
   Option.bind (find_constructors environment ty) (fun shape ->
       Option.bind (List.assoc_opt variant shape) (List.assoc_opt field))
 
 let find_declared_fields (environment : State.environment) (declared : Types.ty) =
-  Option.map
-    (fun (interface, substitution) ->
-      match unpack_constructors ~erase_views:false interface substitution with
-      | Some constructors ->
-          List.concat_map
-            (fun (variant, fields) ->
-              List.map (fun (field, field_type) -> ((variant, field), field_type)) fields)
-            constructors
-      | None -> [])
-    (find_type_interface environment declared)
+  match declared with
+  | Types.Tuple elements ->
+      Some (List.mapi (fun index element -> ((None, string_of_int index), element)) elements)
+  | _ ->
+      Option.map
+        (fun (interface, substitution) ->
+          match unpack_constructors ~erase_views:false interface substitution with
+          | Some constructors ->
+              List.concat_map
+                (fun (variant, fields) ->
+                  List.map (fun (field, field_type) -> ((variant, field), field_type)) fields)
+                constructors
+          | None -> [])
+        (find_type_interface environment declared)
 
 let find_storage_element = function
   | Types.Named { path; arguments = [ Types.Type element ] }
@@ -186,9 +194,13 @@ let list_constructors (environment : State.environment) (ty : Types.ty) =
                fields )))
       (find_constructors environment ty)
 
-let is_equality_identity (_environment : State.environment) ?(seen = []) (ty : Types.ty) =
+let rec is_equality_identity (environment : State.environment) ?(seen = []) (ty : Types.ty) =
   ignore seen;
   is_numeric ty || is_bool ty || Types.is_builtin Character ty || Types.equal ty Types.unit
+  ||
+  match Types.erase_views ty with
+  | Types.Tuple elements -> List.for_all (is_equality_identity environment) elements
+  | _ -> false
 
 let make_in_range ty term =
   match Types.list_value_ranges ty with
@@ -264,7 +276,7 @@ let find_impl (environment : State.environment) (trait : Types.trait_reference) 
   with
   | Impl { impl; substitution } | Derived_for_view { viewed = impl; substitution } ->
       Some (impl, substitution)
-  | Bound -> None
+  | Derived_for_tuple _ | Bound -> None
 
 let select_field (environment : State.environment) ty variant field term =
   match (term, find_constructors environment ty) with

@@ -321,6 +321,7 @@ let rec resolve_type_expression state scope (type_ : Syntax.type_expression) =
           (scope, String_map.empty) inputs
       in
       List.iter (resolve_clause state named) clauses
+  | Tuple_type elements -> List.iter (resolve_type_expression state scope) elements
   | View_type viewed -> resolve_type_expression state scope viewed
   | Type_error -> ()
 
@@ -592,7 +593,7 @@ and resolve_expression state scope (value : Syntax.expression) =
       in
       resolve_expression state inner body
   | Return inner -> Option.iter (resolve_expression state scope) inner
-  | List items -> List.iter (resolve_expression state scope) items
+  | List items | Tuple_expression items -> List.iter (resolve_expression state scope) items
   | Map entries ->
       List.iter
         (fun (key, item) ->
@@ -861,6 +862,7 @@ let rec list_generic_capabilities (type_ : Syntax.type_expression) : Syntax.name
         inputs
       @ Option.fold ~none:[] ~some:list_generic_capabilities output
       @ list_used_generic_capabilities clauses
+  | Tuple_type elements -> List.concat_map list_generic_capabilities elements
   | View_type viewed -> list_generic_capabilities viewed
   | Self_type _ | Associated _ | Type_error -> []
 

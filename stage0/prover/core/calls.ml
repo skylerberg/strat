@@ -507,6 +507,11 @@ let find_compiler_given_result (symbolic_state : State.symbolic_state)
   | Some Equal_equal, _, [ left; right ]
     when Encoding.is_equality_identity symbolic_state.environment self_type ->
       Some (Without_contract (Some (symbolic_state, Logic.equal left right)))
+  | Some Equal_equal, _, [ left; right ]
+    when match Types.erase_views self_type with Types.Tuple _ -> true | _ -> false ->
+      Some
+        (Without_contract
+           (Some (symbolic_state, Operations.make_equality symbolic_state self_type left right)))
   | _ -> None
 
 let call_function_value (symbolic_state : State.symbolic_state) (site : Invocation.site) ~through

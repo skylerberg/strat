@@ -94,6 +94,15 @@ let rec find_static state (value : Syntax.expression) : static_ option =
       | Some (Error error) -> Some (Static_type error))
   | _, Some { target = Definition (Capability, path); _ } -> Some (Static_capability path)
   | Parenthesized inner, None -> find_static state inner
+  | Tuple_expression elements, None ->
+      let rec collect resolved = function
+        | [] -> Some (Static_type (Types.Tuple (List.rev resolved)))
+        | element :: rest -> (
+            match find_static state element with
+            | Some (Static_type type_) -> collect (type_ :: resolved) rest
+            | _ -> None)
+      in
+      collect [] elements
   | _ -> None
 
 and check_named_type state (value : Syntax.expression) path type_arguments =

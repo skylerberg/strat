@@ -5,6 +5,7 @@ type ty =
   | Parameter of parameter
   | Projection of { base : ty; trait : trait_reference; name : string }
   | Function of function_type
+  | Tuple of ty list
   | Never
   | Integer
   | Variable of int
@@ -393,6 +394,9 @@ let rec substitute substitution type_ =
             if substituted_base == base && substituted_trait == trait then type_
             else Projection { base = substituted_base; trait = substituted_trait; name })
     | Function function_type -> Function (substitute_function substitution function_type)
+    | Tuple elements ->
+        let substituted = map_preserving_sharing (substitute substitution) elements in
+        if substituted == elements then type_ else Tuple substituted
     | Never | Integer | Variable _ | Hole | Error _ -> type_
 
 and substitute_argument substitution argument =
@@ -467,13 +471,21 @@ let substitute_substitution outer =
 type evidence =
   | Impl of { impl : Path.t; substitution : substitution }
   | Derived_for_view of { viewed : Path.t; substitution : substitution }
+  | Derived_for_tuple of { trait : Path.t; elements : ty list; element_evidences : evidence list }
   | Bound
 
-let substitute_evidence outer = function
+let rec substitute_evidence outer = function
   | Impl { impl; substitution } ->
       Impl { impl; substitution = substitute_substitution outer substitution }
   | Derived_for_view { viewed; substitution } ->
       Derived_for_view { viewed; substitution = substitute_substitution outer substitution }
+  | Derived_for_tuple { trait; elements; element_evidences } ->
+      Derived_for_tuple
+        {
+          trait;
+          elements = List.map (substitute outer) elements;
+          element_evidences = List.map (substitute_evidence outer) element_evidences;
+        }
   | Bound -> Bound
 
 let extract_result_type = function Returns type_ | Lends type_ -> type_
@@ -523,6 +535,9 @@ let rec map ?(map_capabilities = Fun.id) transform type_ =
             && uses == function_type.uses
           then type_
           else Function { function_type with inputs; output; uses }
+      | Tuple elements ->
+          let mapped = map_preserving_sharing map elements in
+          if mapped == elements then type_ else Tuple mapped
       | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> type_)
 
 let rec erase_views type_ = map (fun type_ -> Option.map erase_views (find_viewed type_)) type_
@@ -551,6 +566,7 @@ let rec exists ?(resolve = Fun.id) transform type_ =
   | Projection { base; trait = reference; _ } -> exists base || trait_exists reference
   | Function { inputs; output; _ } ->
       List.exists (fun (_, type_) -> exists type_) inputs || exists output
+  | Tuple elements -> List.exists exists elements
   | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
 
 let rec holds_modifying_function type_ =
@@ -562,6 +578,7 @@ let rec holds_modifying_function type_ =
       List.exists
         (function Type type_ -> holds_modifying_function type_ | Value _ -> false)
         arguments
+  | Tuple elements -> List.exists holds_modifying_function elements
   | Projection _ | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
 
 let is_specification_only = function
@@ -594,6 +611,7 @@ let rec contains_unsolved = function
   | Projection { base; trait; _ } -> contains_unsolved base || is_unsolved_trait trait
   | Function { inputs; output; _ } ->
       List.exists (fun (_, type_) -> contains_unsolved type_) inputs || contains_unsolved output
+  | Tuple elements -> List.exists contains_unsolved elements
   | Parameter _ | Never | Integer | Error _ -> false
 
 and is_unsolved_argument = function
@@ -717,6 +735,7 @@ and show = function
   | Parameter { name; _ } -> name
   | Projection { base; name; _ } -> show base ^ "." ^ name
   | Function function_type -> show_function function_type
+  | Tuple elements -> "(" ^ String.concat ", " (List.map show elements) ^ ")"
   | Never -> "Never"
   | Integer -> "Integer"
   | Variable _ | Hole | Error _ -> "_"

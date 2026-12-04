@@ -5,7 +5,7 @@ let takes_literal (state : State.state) (collection : Types.ty) (trait : Types.t
         Interface.Impls.find_evidence state.lookups.interface
           ~list_bounds:(State.lookup_bounds state) ~checks_conditions:false collection trait
       with
-      | Some (Evidence (Impl _ | Derived_for_view _ | Bound)) -> true
+      | Some (Evidence (Impl _ | Derived_for_view _ | Derived_for_tuple _ | Bound)) -> true
       | Some (Built_in | Accepted _) | None -> false)
   | _ -> false
 
@@ -217,6 +217,12 @@ and could_match_viewable state ~viewed actual =
               | Types.Value _, Types.Value _ -> true
               | _ -> false)
             expected_arguments actual_arguments
+      | Types.Tuple expected_elements, Types.Tuple actual_elements
+        when List.length expected_elements = List.length actual_elements ->
+          List.for_all2
+            (fun expected_element actual_element ->
+              could_match_viewable state ~viewed:expected_element actual_element)
+            expected_elements actual_elements
       | _ -> Types.equal (Types.erase_views expected) (Types.erase_views actual))
 
 and check_owned_elements state env (values : Syntax.expression list) expected =
@@ -246,6 +252,28 @@ and check_owned_elements state env (values : Syntax.expression list) expected =
         checked;
       List.iter (fun item -> check_owned state env item expected) deferred
   | _ -> List.iter (fun item -> check_owned state env item expected) values
+
+and check_tuple_literal state env ?expected (_value : Syntax.expression) items =
+  let expected_elements =
+    Option.bind expected (fun expected ->
+        match Types.strip_view (Conversions.read_expected_head state expected) with
+        | Types.Tuple elements when List.length elements = List.length items -> Some elements
+        | _ -> None)
+  in
+  match expected_elements with
+  | Some elements ->
+      List.iter2 (fun item element -> check_owned state env item element) items elements;
+      Types.Tuple elements
+  | None ->
+      let element_types =
+        List.map
+          (fun item ->
+            let actual = Hooks.check_expression state env item in
+            Modes.note_owned_value state env item;
+            actual)
+          items
+      in
+      Types.Tuple element_types
 
 and check_list_literal state env ?expected (value : Syntax.expression) items =
   let check_items element = check_owned_elements state env items element in

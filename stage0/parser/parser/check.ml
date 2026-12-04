@@ -85,6 +85,7 @@ and check_placement cursor ~top (type_ : Syntax.type_expression) =
         inputs;
       Option.iter (check_placement cursor ~top:false) output
   | Path_type path -> check_path_placement cursor path
+  | Tuple_type elements -> List.iter (check_placement cursor ~top:false) elements
   | View_type viewed -> check_placement cursor ~top:false viewed
   | Self_type _ | Associated _ | Type_error -> ()
 
@@ -167,6 +168,7 @@ and check_trait_argument cursor ~is_law_proof (type_ : Syntax.type_expression) =
   | Path_type path -> check_trait_arguments cursor ~is_law_proof path
   | Function_type _ -> report cursor type_.id (Function_type_argument { is_law_proof })
   | Associated _ | Self_type (Some _) -> report_associated_type ()
+  | Tuple_type elements -> List.iter (check_trait_argument cursor ~is_law_proof) elements
   | View_type viewed -> check_trait_argument cursor ~is_law_proof viewed
   | Self_type None | Type_error -> ()
 

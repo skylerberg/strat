@@ -13,7 +13,10 @@ let show_root = function
 let show_place place =
   show_root place.Ownership.root
   @ List.map
-      (function Ownership.Field name -> Description.Text ("." ^ name) | Indexed -> Text "[...]")
+      (function
+        | Ownership.Field name -> Description.Text ("." ^ name)
+        | Tuple_element index -> Text (Printf.sprintf " (element %d)" index)
+        | Indexed -> Text "[...]")
       place.steps
 
 let code_of pieces = (Description.Text "`" :: pieces) @ [ Text "`" ]
@@ -371,7 +374,7 @@ let describe : Ownership.t -> Nodes.description = function
                   with a method such as `remove`."
                  (match List.rev place.steps with
                  | Indexed :: _ -> "an element"
-                 | Field _ :: _ | [] -> "part of an element"));
+                 | Field _ :: _ | Tuple_element _ :: _ | [] -> "part of an element"));
           ])
   | Moved_range { at = origin; place; view_type } ->
       make Not_owned (Build.at origin)
