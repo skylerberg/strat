@@ -175,7 +175,7 @@ and parse_function_type cursor ~clauses:with_clauses =
   Cursor.expect_keyword cursor Fn;
   if not (Cursor.is_punctuation cursor (Open Paren)) then
     Cursor.fail cursor Open_paren_in_function_type;
-  let inputs =
+  let parameters =
     Cursor.parse_bracketed cursor
       ~parse_item:(fun cursor ->
         let name =
@@ -187,7 +187,7 @@ and parse_function_type cursor ~clauses:with_clauses =
           | _ -> None
         in
         let mode = Atoms.parse_mode cursor in
-        ({ name; mode; type_ = parse_type_expression cursor } : Syntax.function_input))
+        ({ name; mode; type_ = parse_type_expression cursor } : Syntax.function_parameter))
       ~recover:(fun span ->
         {
           name = None;
@@ -195,7 +195,7 @@ and parse_function_type cursor ~clauses:with_clauses =
           type_ = { kind = Type_error; id = Cursor.allocate_id cursor span };
         })
   in
-  let output =
+  let return_type =
     if Cursor.accept_punctuation cursor Arrow then Some (parse_type_expression cursor) else None
   in
   let written_clauses = if with_clauses then parse_clauses cursor ~in_function_type:true else [] in
@@ -247,18 +247,18 @@ and parse_function_type cursor ~clauses:with_clauses =
           )
       | Requires _ | Ensures _ | Decreases _ | Modifies _ | Uses _ | Clause_error -> ())
     clauses;
-  let is_named (input : Syntax.function_input) = Option.is_some input.name in
-  let needs_named_inputs =
+  let is_named (parameter : Syntax.function_parameter) = Option.is_some parameter.name in
+  let needs_named_parameters =
     List.exists (fun (clause : Syntax.clause) ->
         match clause.kind with Requires _ | Ensures _ | Modifies _ -> true | _ -> false)
   in
   let span = (Cursor.lookup_token cursor start).span in
-  if needs_named_inputs clauses then
-    begin if not (List.for_all is_named inputs) then
+  if needs_named_parameters clauses then
+    begin if not (List.for_all is_named parameters) then
       Cursor.report cursor span Function_type_needs_names
     end
-  else if List.exists is_named inputs then Cursor.report cursor span Function_type_extra_names;
-  { inputs; output; clauses; may_modify_captures }
+  else if List.exists is_named parameters then Cursor.report cursor span Function_type_extra_names;
+  { parameters; return_type; clauses; may_modify_captures }
 
 and parse_tuple_type_rest cursor ~closer first =
   let rec collect acc =

@@ -60,8 +60,8 @@ and ground_function context substitution (function_type : Types.function_type) :
     parameters =
       List.map
         (fun (yield_mode, ty) -> (yield_mode, ground context Types.no_substitution ty))
-        function_type.inputs;
-    result = ground context Types.no_substitution function_type.output;
+        function_type.parameters;
+    return_type = ground context Types.no_substitution function_type.return_type;
     uses = list_capabilities context Types.no_substitution function_type.uses;
   }
 
@@ -72,9 +72,9 @@ let rec convert_ty : Ground.ty -> Types.ty = function
   | Function function_type ->
       Function
         {
-          inputs =
+          parameters =
             List.map (fun (yield_mode, ty) -> (yield_mode, convert_ty ty)) function_type.parameters;
-          output = convert_ty function_type.result;
+          return_type = convert_ty function_type.return_type;
           uses = Types.make_capability_set (List.map Types.make_capability function_type.uses);
           costs = [];
           modifies = [];

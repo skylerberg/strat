@@ -281,8 +281,9 @@ let grows lookups (start : Path.t) =
                      else [])
                    arguments)
               @ List.concat_map list_targets arguments
-          | Types.Function { inputs; output; _ } ->
-              List.concat_map (fun (_, type_) -> list_targets type_) inputs @ list_targets output
+          | Types.Function { parameters; return_type; _ } ->
+              List.concat_map (fun (_, type_) -> list_targets type_) parameters
+              @ list_targets return_type
           | Types.Tuple elements -> List.concat_map list_targets elements
           | _ -> []
         in
@@ -366,14 +367,14 @@ let check_recursion lookups ~list_contained (declaration : Names.declaration)
                   name.text)
           (find_first In_place)
       in
-      let function_input =
+      let function_parameter =
         Option.map
           (fun field ->
             place key
-              (Function_input_field { field = find_field body field; type_name = name.text }))
-          (find_first Function_input)
+              (Function_parameter_field { field = find_field body field; type_name = name.text }))
+          (find_first Function_parameter)
       in
-      Option.to_list in_place @ Option.to_list function_input
+      Option.to_list in_place @ Option.to_list function_parameter
   | _ -> []
 
 let check_associated_types (lookups : Lookups.t) ~list_contained (declaration : Names.declaration)
@@ -413,8 +414,8 @@ let check_associated_types (lookups : Lookups.t) ~list_contained (declaration : 
         (fun (recursive, (occurrence : Interface.Properties.occurrence)) ->
           match occurrence with
           | In_place -> Some (place key (Associated_type_in_place { member; name; recursive }))
-          | Function_input ->
-              Some (place key (Associated_function_input { member; name; recursive }))
+          | Function_parameter ->
+              Some (place key (Associated_function_parameter { member; name; recursive }))
           | Indirect -> None)
         (List.sort_uniq compare
            (List.filter_map

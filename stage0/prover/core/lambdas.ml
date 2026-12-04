@@ -237,7 +237,7 @@ let compute_range_clause (symbolic_state : State.symbolic_state)
                    Validity.make_validity inner ~assuming:true ~includes_ranges:true
                      (Encoding.substitute_type inner input)
                      entry)
-                 function_type.inputs entries),
+                 function_type.parameters entries),
             Logic.conjunction (List.map snd (Callbacks.read_requires inner_stated entries)) ))
     in
     let domain = Logic.( &&& ) are_valid required in
@@ -263,7 +263,7 @@ let find_lambda_definition (symbolic_state : State.symbolic_state)
           (State.without_obligations
              (State.with_bound (State.with_result (State.stop_counting supposed) None) bound_names))
           ~lambdas:written.lambdas written.code
-          ~type_:(Encoding.substitute_type symbolic_state function_type.output)
+          ~type_:(Encoding.substitute_type symbolic_state function_type.return_type)
       with Facts.Unsupported _ -> None
     in
     let quantified = List.map (fun (name, _, _) -> name) symbolic_state.binders in
@@ -332,7 +332,7 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
     | Types.Function function_type -> function_type
     | _ -> Facts.raise_bug "a lambda of type %s" (Types.show ty)
   in
-  if List.length written.code.parameters <> List.length function_type.inputs then
+  if List.length written.code.parameters <> List.length function_type.parameters then
     Facts.raise_bug "a lambda whose parameters do not match %s" (Types.show ty);
   let may_abort =
     Call_edges.body_may_abort
@@ -366,7 +366,7 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
       let called, supposed = Facts.suppose symbolic_state "called" in
       let inside = State.with_result supposed None in
       let start = Query.mark symbolic_state.query in
-      let arguments = Callbacks.declare_arguments inside function_type.inputs in
+      let arguments = Callbacks.declare_arguments inside function_type.parameters in
       List.iter
         (fun (_, required) -> Facts.assume inside required)
         (Callbacks.read_requires stated arguments);
@@ -398,7 +398,7 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
                | Mut, Source { local; _ } ->
                    Some (index, local, Encoding.substitute_type symbolic_state input)
                | _ -> None)
-             (List.combine written.code.parameters function_type.inputs))
+             (List.combine written.code.parameters function_type.parameters))
       in
       let read_exits (exit_ : State.symbolic_state) =
         List.filter_map
@@ -430,7 +430,7 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
           (fun (exit_ : State.function_exit) -> (exit_.symbolic_state, exit_.returned))
           returns
       in
-      let output_type = Encoding.substitute_type symbolic_state function_type.output in
+      let output_type = Encoding.substitute_type symbolic_state function_type.return_type in
       List.iter
         (fun ((exit_ : State.symbolic_state), returned) ->
           Option.iter

@@ -360,7 +360,7 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
       Targets.lower_nested_function state ~function_type
         ~output:
           (match types_ty with
-          | Some (Types.Function function_type) -> Some (Types.Returns function_type.output)
+          | Some (Types.Function function_type) -> Some (Types.Returns function_type.return_type)
           | _ -> None)
         ~captures:
           (List.map

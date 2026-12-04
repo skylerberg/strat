@@ -77,7 +77,7 @@ let lower_shared_update state ~shared ~input ~change ~destination ~site =
   in
   let value_ty, result_ty =
     match function_type.parameters with
-    | (_, value_ty) :: _ -> (value_ty, function_type.result)
+    | (_, value_ty) :: _ -> (value_ty, function_type.return_type)
     | [] -> Definitions.raise_bug "shared_update with a function that takes no value"
   in
   let pointer = Lowered.Copy (Builtin_records.Shared.project_value shared) in

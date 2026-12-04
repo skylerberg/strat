@@ -306,13 +306,13 @@ let build_built_in_call built_in (arguments : Core.expression list) : Core.kind 
 let build_trait_method_value form (value : Syntax.expression) (trait_method : Tables.trait_method) :
     Core.kind =
   match read_type form value with
-  | Types.Function { inputs; output; _ } ->
+  | Types.Function { parameters; return_type; _ } ->
       let origin = make_rewrite_origin value.id in
-      let parameters =
-        List.map (fun (mode, type_) -> (mode, type_, allocate_synthetic_local form)) inputs
+      let bound_parameters =
+        List.map (fun (mode, type_) -> (mode, type_, allocate_synthetic_local form)) parameters
       in
       let arguments =
-        List.map (fun (_, type_, local) -> make_local_use form ~origin type_ local) parameters
+        List.map (fun (_, type_, local) -> make_local_use form ~origin type_ local) bound_parameters
       in
       let callee : Tables.callee = Trait_method trait_method in
       let call : Core.kind =
@@ -324,7 +324,7 @@ let build_trait_method_value form (value : Syntax.expression) (trait_method : Ta
                  ~arguments:
                    (List.map2
                       (fun (mode, _, _) argument -> Operands.build_argument mode argument)
-                      parameters arguments)
+                      bound_parameters arguments)
                  ~is_lending:false)
       in
       Lambda
@@ -333,11 +333,14 @@ let build_trait_method_value form (value : Syntax.expression) (trait_method : Ta
             List.map
               (fun (mode, type_, local) ->
                 make_binding form ~origin ~is_var:false ~mode type_ local)
-              parameters;
+              bound_parameters;
           captures = [];
           body =
-            { statements = []; value = Some (make_synthetic_expression form ~origin output call) };
-          result = output;
+            {
+              statements = [];
+              value = Some (make_synthetic_expression form ~origin return_type call);
+            };
+          result = return_type;
         }
   | type_ -> raise_bug "a method named as a value of type `%s`" (Types.show type_)
 
@@ -349,7 +352,7 @@ let build_function_value form (value : Syntax.expression) : Core.kind =
 
 let build_variant_value form (value : Syntax.expression) type_path variant : Core.kind =
   match read_type form value with
-  | Types.Function { output = Types.Named { arguments; _ } as variant_type; _ } ->
+  | Types.Function { return_type = Types.Named { arguments; _ } as variant_type; _ } ->
       let origin = make_rewrite_origin value.id in
       let fields =
         List.map
@@ -865,7 +868,7 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
       in
       let result =
         match read_type form value with
-        | Types.Function function_type -> function_type.output
+        | Types.Function function_type -> function_type.return_type
         | type_ -> raise_bug "a lambda of type `%s`" (Types.show type_)
       in
       let body = build_block form { env with output = Some (Returns result) } body in
@@ -1972,14 +1975,15 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
                 default;
                 callback_contract =
                   (match type_.kind with
-                  | Function_type { inputs; clauses; _ }
+                  | Function_type { parameters; clauses; _ }
                     when List.exists
                            (fun (clause : Syntax.clause) ->
                              match clause.kind with Requires _ | Ensures _ -> true | _ -> false)
                            clauses
                          && List.for_all
-                              (fun (input : Syntax.function_input) -> Option.is_some input.name)
-                              inputs ->
+                              (fun (parameter : Syntax.function_parameter) ->
+                                Option.is_some parameter.name)
+                              parameters ->
                       let list_clauses select =
                         List.filter_map
                           (fun (clause : Syntax.clause) ->
@@ -1988,14 +1992,15 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
                       in
                       Some
                         {
-                          inputs =
+                          parameters =
                             List.filter_map
-                              (fun (input : Syntax.function_input) ->
+                              (fun (parameter : Syntax.function_parameter) ->
                                 Option.map
-                                  (fun (input_name : Syntax.name) : Core.local ->
-                                    Declared { origin = input_name.id; name = input_name.text })
-                                  input.name)
-                              inputs;
+                                  (fun (parameter_name : Syntax.name) : Core.local ->
+                                    Declared
+                                      { origin = parameter_name.id; name = parameter_name.text })
+                                  parameter.name)
+                              parameters;
                           requires =
                             list_clauses (function
                               | Syntax.Requires value -> Some value

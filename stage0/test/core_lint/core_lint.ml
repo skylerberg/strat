@@ -128,7 +128,8 @@ let instantiate context (target : Core.operand Core.target) =
       | None -> None)
   | Indirect function_value -> (
       match read_operand_type function_value with
-      | Function { inputs; output; _ } -> Some (List.map snd inputs, Types.Returns output)
+      | Function { parameters; return_type; _ } ->
+          Some (List.map snd parameters, Types.Returns return_type)
       | _ -> None)
 
 let check_call_types context (node : Core.expression) (call : Core.call) =
@@ -439,10 +440,10 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
     | Projection { base; trait = reference; _ } ->
         check_type subject base;
         check_trait subject reference
-    | Function { inputs; output; uses; _ } ->
-        List.iter (fun (_, input) -> check_type subject input) inputs;
+    | Function { parameters; return_type; uses; _ } ->
+        List.iter (fun (_, parameter) -> check_type subject parameter) parameters;
         check_capabilities subject uses;
-        check_type subject output
+        check_type subject return_type
     | Tuple elements -> List.iter (check_type subject) elements
     | Never | Integer -> ()
     | Variable _ | Hole | Error _ ->
@@ -517,7 +518,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
           | Value value -> value.type_
         in
         match function_type with
-        | Function { inputs; _ } -> Some (List.map (fun (mode, _) -> (mode, false)) inputs)
+        | Function { parameters; _ } -> Some (List.map (fun (mode, _) -> (mode, false)) parameters)
         | _ -> None)
   in
   let check_arguments_fit (call : Core.call) =

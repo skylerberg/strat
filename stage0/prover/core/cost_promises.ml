@@ -134,7 +134,7 @@ let total_over_seeds (symbolic_state : State.symbolic_state) bound =
     | Some _ | None -> Facts.raise_bug "`core.seed_total` takes no measure of a seed"
   in
   let seed_sort =
-    match measure_type.inputs with
+    match measure_type.parameters with
     | [ (_, seed_type) ] -> Encoding.sort_of seed_type
     | _ -> Facts.raise_bug "a measure of a seed takes one seed"
   in

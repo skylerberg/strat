@@ -37,13 +37,13 @@ and type_argument =
   | Constraint of name * type_expression
 
 and function_type = {
-  inputs : function_input list;
-  output : type_expression option;
+  parameters : function_parameter list;
+  return_type : type_expression option;
   clauses : clause list;
   may_modify_captures : bool;
 }
 
-and function_input = { name : name option; mode : mode option; type_ : type_expression }
+and function_parameter = { name : name option; mode : mode option; type_ : type_expression }
 and generic_parameter = generic_kind node
 
 and generic_kind =

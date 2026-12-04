@@ -31,21 +31,21 @@ let bind_own (symbolic_state : State.symbolic_state) own =
     symbolic_state own
 
 let apply_function (function_type : Types.function_type) callee arguments =
-  let inputs = List.map (fun (_, input) -> Encoding.sort_of input) function_type.inputs in
-  let output = Encoding.sort_of function_type.output in
+  let inputs = List.map (fun (_, input) -> Encoding.sort_of input) function_type.parameters in
+  let output = Encoding.sort_of function_type.return_type in
   let value_sort = Encoding.sort_of (Types.Function function_type) in
   let symbol = Logic.Symbol.Apply ((value_sort :: inputs) @ [ output ]) in
   Logic.Apply (symbol, callee :: arguments)
 
 let returns_value (function_type : Types.function_type) =
-  not (Types.equal function_type.output Types.unit)
+  not (Types.equal function_type.return_type Types.unit)
 
 let make_input_variables (function_type : Types.function_type) ~label ~numbers =
   List.mapi
     (fun index (_, input) ->
       ( Query.make_variable (label ^ ".argument") ~numbers:(numbers @ [ index ]),
         Encoding.sort_of input ))
-    function_type.inputs
+    function_type.parameters
 
 type relation_variables = {
   inputs : (Logic.symbol * Logic.sort) list;
@@ -68,11 +68,14 @@ let make_relation_variables (function_type : Types.function_type) ~label ~number
                 ( Query.make_variable (label ^ ".changed") ~numbers:(numbers @ [ index ]),
                   Encoding.sort_of input ) )
         | Read | Own -> None)
-      (List.mapi (fun index input -> (index, input)) function_type.inputs)
+      (List.mapi (fun index input -> (index, input)) function_type.parameters)
   in
   let returned =
     if returns_value function_type then
-      [ (Query.make_variable (label ^ ".result") ~numbers, Encoding.sort_of function_type.output) ]
+      [
+        ( Query.make_variable (label ^ ".result") ~numbers,
+          Encoding.sort_of function_type.return_type );
+      ]
     else []
   in
   let entries = List.map (fun (name, _) -> Logic.Symbol name) inputs in
@@ -98,15 +101,15 @@ let make_callback_ensures (function_type : Types.function_type) callee ~entries 
          (fun ((mode : Language.Mode.t), input) ->
            let sort = Encoding.sort_of input in
            match mode with Mut -> [ sort; sort ] | Read | Own -> [ sort ])
-         function_type.inputs
-    @ if returns_value function_type then [ Encoding.sort_of function_type.output ] else []
+         function_type.parameters
+    @ if returns_value function_type then [ Encoding.sort_of function_type.return_type ] else []
   in
   let arguments =
     List.concat
       (List.map2
          (fun ((mode : Language.Mode.t), _) (entry, exit_) ->
            match mode with Mut -> [ entry; exit_ ] | Read | Own -> [ entry ])
-         function_type.inputs (List.combine entries exits))
+         function_type.parameters (List.combine entries exits))
     @ if returns_value function_type then [ result ] else []
   in
   let symbol = Logic.Symbol.Callback_ensures sorts in
@@ -125,7 +128,7 @@ let apply_callback_ensures (function_type : Types.function_type) values =
   in
   match values with
   | callee :: arguments -> (
-      let entries, exits, rest = split function_type.inputs arguments ~entries:[] ~exits:[] in
+      let entries, exits, rest = split function_type.parameters arguments ~entries:[] ~exits:[] in
       match rest with
       | [ result ] -> make_callback_ensures function_type callee ~entries ~exits ~result
       | [] when not (returns_value function_type) ->
@@ -139,7 +142,7 @@ let is_in_the_logic (function_type : Types.function_type) =
   && (not function_type.may_modify_captures)
   && List.for_all
        (fun (mode, input) -> mode <> Language.Mode.Mut && not (Types.may_modify_captures input))
-       function_type.inputs
+       function_type.parameters
 
 let declare_arguments (symbolic_state : State.symbolic_state) inputs =
   List.map
@@ -168,9 +171,9 @@ let declare_results (symbolic_state : State.symbolic_state) (function_type : Typ
             Validity.assume_valid symbolic_state input exit_;
             exit_
         | Read | Own -> entry)
-      (List.combine function_type.inputs entries)
+      (List.combine function_type.parameters entries)
   in
-  let output = Encoding.substitute_type symbolic_state function_type.output in
+  let output = Encoding.substitute_type symbolic_state function_type.return_type in
   let result = Encoding.arrive symbolic_state "result" output in
   Validity.assume_valid symbolic_state output result;
   (exits, result)
@@ -190,17 +193,17 @@ let read_clauses (source : State.source) inside clauses =
 
 let read_requires (stated : parameter_contract) arguments =
   match stated with
-  | Some (source, inside, { inputs; requires; _ }) ->
+  | Some (source, inside, { parameters; requires; _ }) ->
       let at = State.without_obligations (State.at_entry inside) in
-      read_clauses source (bind_inputs at inputs arguments) requires
+      read_clauses source (bind_inputs at parameters arguments) requires
   | None -> []
 
 let read_ensures (stated : parameter_contract) ~entries ~exits ~result =
   match stated with
-  | Some (source, inside, { inputs; ensures; _ }) ->
+  | Some (source, inside, { parameters; ensures; _ }) ->
       let at = State.without_obligations (State.at_entry inside) in
-      let at = State.snapshot_entry (bind_inputs at inputs entries) in
-      let at = State.with_result (bind_inputs at inputs exits) (Some result) in
+      let at = State.snapshot_entry (bind_inputs at parameters entries) in
+      let at = State.with_result (bind_inputs at parameters exits) (Some result) in
       read_clauses source at ensures
   | None -> []
 
@@ -307,7 +310,7 @@ let check_escaping (symbolic_state : State.symbolic_state) location known
     ignore
       (oblige_known_requires supposed location known
          ~use:(Not_called (Used_as_value (Types.Function function_type)))
-         (declare_arguments supposed function_type.inputs))
+         (declare_arguments supposed function_type.parameters))
 
 let check_read (symbolic_state : State.symbolic_state) term =
   if symbolic_state.makes_obligations && not symbolic_state.is_reading_callback then
@@ -360,7 +363,7 @@ let check_passed (symbolic_state : State.symbolic_state) ~at ~havoc_modified (ca
                   | None -> Types.list_function_modified_parts expected position)
               | _ -> Types.list_function_modified_parts expected position)
         in
-        let entries = declare_arguments supposed expected.inputs in
+        let entries = declare_arguments supposed expected.parameters in
         Specification.refine supposed location
           ~by:
             (Option.map
@@ -396,7 +399,7 @@ let check_impl_contract (symbolic_state : State.symbolic_state) ~havoc_modified 
   let check_direction ~label ~refined ~by ~locate_requires ~describe_requires ~locate_ensures
       ~describe_ensures =
     let _, supposed = Facts.suppose symbolic_state label in
-    let entries = declare_arguments supposed function_type.inputs in
+    let entries = declare_arguments supposed function_type.parameters in
     let (refined : Specification.t) = refined supposed in
     let at_call =
       State.restrict supposed (Logic.conjunction (List.map snd (refined.list_requires entries)))
@@ -483,7 +486,7 @@ let state_relation (symbolic_state : State.symbolic_state) (function_type : Type
                  Logic.( &&& )
                    (Encoding.make_in_range input entry)
                    (Validity.make_validity inside ~assuming:true input entry))
-               function_type.inputs entries
+               function_type.parameters entries
             @ List.map snd (list_requires inside known entries)),
           List.map snd (list_ensures inside known ~entries ~exits ~result) ))
   in
@@ -505,12 +508,12 @@ let state_definition (symbolic_state : State.symbolic_state) (function_type : Ty
   let sorts = List.map snd parameters in
   let symbol =
     Contract_axioms.declare_function symbolic_state.query ~path ~type_arguments ~sorts
-      ~result_type:function_type.output
+      ~result_type:function_type.return_type
   in
   let value = Logic.Apply (symbol, inputs) in
   Contract_axioms.state_contract symbolic_state
     { symbol; sorts; term = value; is_limited = false }
-    contract ~substitution_of ~result_type:function_type.output ~group_member
+    contract ~substitution_of ~result_type:function_type.return_type ~group_member
     ~is_on_bound_values:true;
   Facts.add_theorem symbolic_state ~because:(Defines term)
     (Logic.forall (parameters, Logic.equal (apply_function function_type term inputs) value))

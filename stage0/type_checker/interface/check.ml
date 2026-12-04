@@ -117,9 +117,9 @@ let check_bounds (state : Checking.state) =
 
 let rec list_mentioned_paths = function
   | Types.Named { path; arguments } -> path :: List.concat_map list_argument_paths arguments
-  | Types.Function { inputs; output; _ } ->
-      List.concat_map (fun (_, type_) -> list_mentioned_paths type_) inputs
-      @ list_mentioned_paths output
+  | Types.Function { parameters; return_type; _ } ->
+      List.concat_map (fun (_, type_) -> list_mentioned_paths type_) parameters
+      @ list_mentioned_paths return_type
   | Types.Tuple elements -> List.concat_map list_mentioned_paths elements
   | Types.Projection { base; _ } -> list_mentioned_paths base
   | _ -> []

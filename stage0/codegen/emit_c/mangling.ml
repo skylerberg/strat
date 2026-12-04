@@ -75,11 +75,11 @@ let rec mangle_ty : Ground.ty -> string = function
   | Tuple elements -> marker "Tuple" ^ mangle_bracketed ~close:"End" mangle_ty elements
   | Never -> marker "Never"
 
-and mangle_function_type ({ parameters; result; uses } : Ground.function_type) =
+and mangle_function_type ({ parameters; return_type; uses } : Ground.function_type) =
   marker "Fn"
   ^ String.concat ""
       (List.map (fun (mode, ty) -> mangle_mode mode ^ mangle_ty ty ^ marker "And") parameters)
-  ^ marker "Returns" ^ mangle_ty result
+  ^ marker "Returns" ^ mangle_ty return_type
   ^ mangle_prefixed "Uses" mangle_path uses
   ^ marker "End"
 

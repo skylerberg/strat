@@ -146,13 +146,13 @@ let has_bound lookups ~list_bounds type_ trait =
     (list_known_bounds lookups ~list_bounds type_)
 
 type property = Types.property = Copyable | Plain | View | Holds_function
-type occurrence = Environment.occurrence = In_place | Indirect | Function_input
+type occurrence = Environment.occurrence = In_place | Indirect | Function_parameter
 type requirement = Environment.requirement = Never | Requires of Types.ty list
 type exposure = Environment.exposure = Always | If_any of Types.ty list
 
 let compose_occurrences outer inner =
   match (outer, inner) with
-  | Function_input, _ | _, Function_input -> Function_input
+  | Function_parameter, _ | _, Function_parameter -> Function_parameter
   | In_place, In_place -> In_place
   | _ -> Indirect
 
@@ -263,12 +263,14 @@ let walk_contents lookups ~(facts_of : Path.t -> Environment.type_facts) ~resolv
     match type_ with
     | Types.Parameter _ | Types.Projection _ -> contained := (type_, occurrence) :: !contained
     | Types.Tuple elements -> List.iter (step_inside In_place) elements
-    | Types.Function ({ inputs; output; _ } as function_) ->
+    | Types.Function ({ parameters; return_type; _ } as function_) ->
         List.iter
-          (fun (_, input) ->
-            step_inside (if Types.terminates function_.uses then Function_input else Indirect) input)
-          inputs;
-        step_inside Indirect output
+          (fun (_, parameter) ->
+            step_inside
+              (if Types.terminates function_.uses then Function_parameter else Indirect)
+              parameter)
+          parameters;
+        step_inside Indirect return_type
     | Types.Named { path; arguments } -> (
         match Well_known.find_builtin_type path with
         | Some Array -> List.iter (step_inside In_place) (list_type_arguments arguments)

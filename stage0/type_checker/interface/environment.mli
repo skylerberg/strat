@@ -59,7 +59,7 @@ type header = {
   container_applications : (Syntax.id * Types.application) list;
 }
 
-type occurrence = In_place | Indirect | Function_input
+type occurrence = In_place | Indirect | Function_parameter
 type requirement = Never | Requires of Types.ty list
 type exposure = Always | If_any of Types.ty list
 

@@ -286,7 +286,11 @@ let () =
       if not (String.includes ~affix:expected c_file) then
         Codegen_support.fail "no %S in:\n%s" expected c_file);
   let callback =
-    ({ parameters = [ (Read, Codegen_support.int32) ]; result = Codegen_support.int32; uses = [] }
+    ({
+       parameters = [ (Read, Codegen_support.int32) ];
+       return_type = Codegen_support.int32;
+       uses = [];
+     }
       : Ground.function_type)
   in
   Codegen_support.test "a lambda reads a local of its caller through its environment" (fun () ->
@@ -1485,7 +1489,11 @@ let () =
       expect_declarations returned_as_view ~declared:[ 1; 2 ] ~undeclared:[];
       Codegen_support.expect_status 7 [ identity; returned_as_view ]);
   let callback =
-    ({ parameters = [ (Read, Codegen_support.int32) ]; result = Codegen_support.int32; uses = [] }
+    ({
+       parameters = [ (Read, Codegen_support.int32) ];
+       return_type = Codegen_support.int32;
+       uses = [];
+     }
       : Ground.function_type)
   in
   let pass_beside_lambda viewed =

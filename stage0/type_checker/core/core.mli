@@ -212,7 +212,7 @@ type parameter = {
 }
 
 and callback_contract = {
-  inputs : local list;
+  parameters : local list;
   requires : expression list;
   ensures : expression list;
 }

@@ -39,7 +39,7 @@ let capabilities = Lowered.Raw (Nullable_pointer Opaque)
 
 let make_function_value_signature env (function_type : Ground.function_type) : Lowered.signature =
   let result_ty, returns =
-    match function_type.result with
+    match function_type.return_type with
     | Never -> (Nothing, false)
     | ty -> (classify_result env ty, true)
   in

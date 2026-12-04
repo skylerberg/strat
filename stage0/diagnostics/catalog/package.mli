@@ -23,8 +23,8 @@ type t =
   | Variant_in_place of { variant : Source.origin }
   | Record_in_place of { header : Source.origin }
   | Associated_type_in_place of { member : Source.origin; name : string; recursive : Types.ty }
-  | Function_input_field of { field : Source.origin; type_name : string }
-  | Associated_function_input of { member : Source.origin; name : string; recursive : Types.ty }
+  | Function_parameter_field of { field : Source.origin; type_name : string }
+  | Associated_function_parameter of { member : Source.origin; name : string; recursive : Types.ty }
   | Growing_type of { header : Source.origin }
   | Instantiation_cycle of { header : Source.origin }
   | Duplicate_test of { name : string }
