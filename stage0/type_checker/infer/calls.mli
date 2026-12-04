@@ -1,6 +1,13 @@
-val check_arguments_alone : State.state -> State.env -> Syntax.argument list -> Types.ty -> Types.ty
+val check_arguments_alone :
+  check_expression:State.check_expression ->
+  State.state ->
+  State.env ->
+  Syntax.argument list ->
+  Types.ty ->
+  Types.ty
 
 val check_function_value_call :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   Syntax.expression ->
@@ -9,9 +16,15 @@ val check_function_value_call :
   Types.ty
 
 val check_argument :
-  State.state -> State.env -> Syntax.expression -> Types.parameter_info -> Language.Mode.t
+  check_expression:State.check_expression ->
+  State.state ->
+  State.env ->
+  Syntax.expression ->
+  Types.parameter_info ->
+  Language.Mode.t
 
 val check_arguments :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   Argument_matching.site ->
@@ -24,6 +37,7 @@ val check_arguments :
   (Tables.argument list * string list, Types.ty) result
 
 val check_record_update :
+  check_expression:State.check_expression ->
   State.state ->
   State.env ->
   Syntax.expression ->

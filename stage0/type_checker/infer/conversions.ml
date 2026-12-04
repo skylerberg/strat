@@ -10,8 +10,9 @@ let read_expected_head state type_ = read_head state type_
 let read_actual_head state (value : Syntax.expression) type_ =
   read_head state ~default_at:(Written value.id) type_
 
-let read_checked_head state env (value : Syntax.expression) =
-  read_actual_head state value (Hooks.check_expression state env value)
+let read_checked_head ~(check_expression : State.check_expression) state env
+    (value : Syntax.expression) =
+  read_actual_head state value (check_expression state env value)
 
 let holds_view_for_owner (state : State.state) ~view ~owner =
   let is_copyable =
@@ -169,3 +170,8 @@ let convert (state : State.state) (env : State.env) ?argument
 
 let coerce state env ?argument (value : Syntax.expression) ~actual ~expected =
   convert state env ?argument ~expression:value (Written value.id) ~actual ~expected
+
+let check_against_type ~(check_expression : State.check_expression) state env
+    (value : Syntax.expression) expected =
+  let actual = check_expression state env ~expected value in
+  coerce state env value ~actual ~expected

@@ -57,11 +57,11 @@ let require_decided_parameter (state : State.state) (parameter : Syntax.lambda_p
       in
       List.iter (fun unknown -> Unify.poison state.unifier unknown reported) undecided
 
-let rec check_string_literal state env ?expected (value : Syntax.expression)
-    (literal : Syntax.string_literal) =
+let rec check_string_literal ~(check_expression : State.check_expression) state env ?expected
+    (value : Syntax.expression) (literal : Syntax.string_literal) =
   let interpolations =
     List.map
-      (fun (interpolated, _) -> (interpolated, Hooks.check_expression state env interpolated))
+      (fun (interpolated, _) -> (interpolated, check_expression state env interpolated))
       literal.rest
   in
   match literal.tag with
@@ -183,8 +183,9 @@ let rec check_string_literal state env ?expected (value : Syntax.expression)
           tag_type
       | _ -> State.make_error_type state (Tag_not_a_type { at = Written tag.last.id }))
 
-and check_owned state env (value : Syntax.expression) expected =
-  let actual = Hooks.check_expression state env ~expected value in
+and check_owned ~(check_expression : State.check_expression) state env (value : Syntax.expression)
+    expected =
+  let actual = check_expression state env ~expected value in
   Modes.infer_view_of_borrowed_place state env value ~actual ~expected;
   Conversions.coerce state env value ~actual ~expected;
   Modes.note_owned_value state env value
@@ -225,11 +226,12 @@ and could_match_viewable state ~viewed actual =
             expected_elements actual_elements
       | _ -> Types.equal (Types.erase_views expected) (Types.erase_views actual))
 
-and check_owned_elements state env (values : Syntax.expression list) expected =
+and check_owned_elements ~(check_expression : State.check_expression) state env
+    (values : Syntax.expression list) expected =
   match Conversions.read_expected_head state expected with
   | Types.Variable undecided when values <> [] ->
       let deferred, direct = List.partition is_deferred_element values in
-      let checked = List.map (fun item -> (item, Hooks.check_expression state env item)) direct in
+      let checked = List.map (fun item -> (item, check_expression state env item)) direct in
       let find_view_candidate (item, actual) =
         let actual = State.normalize state actual in
         if Types.is_view actual then Some actual
@@ -250,10 +252,11 @@ and check_owned_elements state env (values : Syntax.expression list) expected =
           Conversions.coerce state env item ~actual ~expected;
           Modes.note_owned_value state env item)
         checked;
-      List.iter (fun item -> check_owned state env item expected) deferred
-  | _ -> List.iter (fun item -> check_owned state env item expected) values
+      List.iter (fun item -> check_owned ~check_expression state env item expected) deferred
+  | _ -> List.iter (fun item -> check_owned ~check_expression state env item expected) values
 
-and check_tuple_literal state env ?expected (_value : Syntax.expression) items =
+and check_tuple_literal ~(check_expression : State.check_expression) state env ?expected
+    (_value : Syntax.expression) items =
   let expected_elements =
     Option.bind expected (fun expected ->
         match Types.strip_view (Conversions.read_expected_head state expected) with
@@ -262,21 +265,24 @@ and check_tuple_literal state env ?expected (_value : Syntax.expression) items =
   in
   match expected_elements with
   | Some elements ->
-      List.iter2 (fun item element -> check_owned state env item element) items elements;
+      List.iter2
+        (fun item element -> check_owned ~check_expression state env item element)
+        items elements;
       Types.Tuple elements
   | None ->
       let element_types =
         List.map
           (fun item ->
-            let actual = Hooks.check_expression state env item in
+            let actual = check_expression state env item in
             Modes.note_owned_value state env item;
             actual)
           items
       in
       Types.Tuple element_types
 
-and check_list_literal state env ?expected (value : Syntax.expression) items =
-  let check_items element = check_owned_elements state env items element in
+and check_list_literal ~(check_expression : State.check_expression) state env ?expected
+    (value : Syntax.expression) items =
+  let check_items element = check_owned_elements ~check_expression state env items element in
   let from_elements =
     Types.make_trait_reference ~arguments:[] (Well_known.make_path From_elements)
   in
@@ -318,19 +324,20 @@ and check_list_literal state env ?expected (value : Syntax.expression) items =
       check_items element;
       Types.make_named (Well_known.make_path List) [ element ]
 
-and check_map_literal state env ?expected (value : Syntax.expression) entries =
+and check_map_literal ~(check_expression : State.check_expression) state env ?expected
+    (value : Syntax.expression) entries =
   let check_entries key value_type =
     match
       (Conversions.read_expected_head state key, Conversions.read_expected_head state value_type)
     with
     | Types.Variable _, _ | _, Types.Variable _ ->
-        check_owned_elements state env (List.map fst entries) key;
-        check_owned_elements state env (List.map snd entries) value_type
+        check_owned_elements ~check_expression state env (List.map fst entries) key;
+        check_owned_elements ~check_expression state env (List.map snd entries) value_type
     | _ ->
         List.iter
           (fun (entry_key, entry_value) ->
-            check_owned state env entry_key key;
-            check_owned state env entry_value value_type)
+            check_owned ~check_expression state env entry_key key;
+            check_owned ~check_expression state env entry_value value_type)
           entries
   in
   let from_entries = Types.make_trait_reference ~arguments:[] (Well_known.make_path From_entries) in
@@ -407,8 +414,9 @@ and check_modified_capture (state : State.state) env (target : Syntax.expression
       | Some _, _ -> refuse self "self" ~is_captured:false)
   | _ -> State.raise_bug "a lambda lists a modified capture that is neither a name nor `self`"
 
-and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
-    (parameters : Syntax.lambda_parameter list) (modified_captures : Syntax.expression list) body =
+and check_lambda ~(check_expression : State.check_expression) (state : State.state) env ?expected
+    (value : Syntax.expression) (parameters : Syntax.lambda_parameter list)
+    (modified_captures : Syntax.expression list) body =
   let modified =
     List.sort_uniq compare (List.filter_map (check_modified_capture state env) modified_captures)
   in
@@ -438,7 +446,7 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
         Pattern_typing.check_pattern state env parameter.pattern type_ ~mode)
       parameters
       (list_annotated_inputs ~make_unannotated:(fun () -> unknown));
-    ignore (Statements.check_block_value state env body);
+    ignore (Statements.check_block_value ~check_expression state env body);
     unknown
   in
   let check_as (function_type : Types.function_type) =
@@ -451,7 +459,9 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
       function_type.inputs;
     let output = function_type.output in
     let lambda_env = { env with output = Some (Returns output) } in
-    let body_type = Statements.check_block_value state lambda_env ~expected:output body in
+    let body_type =
+      Statements.check_block_value ~check_expression state lambda_env ~expected:output body
+    in
     Conversions.convert state lambda_env ?expression:(find_block_value body) (Written body.id)
       ~actual:body_type ~expected:output;
     Types.Function function_type
@@ -520,15 +530,17 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
        });
   result
 
-and check_if state env ?expected (test : Syntax.expression) then_ else_ =
+and check_if ~(check_expression : State.check_expression) state env ?expected
+    (test : Syntax.expression) then_ else_ =
   let condition_type =
-    Solver.run_in_statement state env (Written test.id) (fun () ->
-        Hooks.check_expression state env test)
+    Solver.run_in_statement state env (Written test.id) (fun () -> check_expression state env test)
   in
   Conversions.coerce state env test ~actual:condition_type ~expected:Types.bool;
   match else_ with
   | None ->
-      let then_type = Statements.check_block_value state env ~expected:Types.unit then_ in
+      let then_type =
+        Statements.check_block_value ~check_expression state env ~expected:Types.unit then_
+      in
       (match Conversions.read_expected_head state then_type with
       | Types.Never -> ()
       | _ ->
@@ -536,15 +548,15 @@ and check_if state env ?expected (test : Syntax.expression) then_ else_ =
             Failures.report_mismatch state (Written then_.id) ~expected:Types.unit ~actual:then_type);
       Types.unit
   | Some branch ->
-      let then_type = Statements.check_block_value state env ?expected then_ in
+      let then_type = Statements.check_block_value ~check_expression state env ?expected then_ in
       let else_type, else_span, else_end =
         match branch with
         | Syntax.Else block ->
-            ( Statements.check_block_value state env ?expected block,
+            ( Statements.check_block_value ~check_expression state env ?expected block,
               Core.Written block.id,
               find_block_value block )
         | Else_if branch_expression ->
-            ( Hooks.check_expression state env ?expected branch_expression,
+            ( check_expression state env ?expected branch_expression,
               Core.Written branch_expression.id,
               Some branch_expression )
       in
@@ -554,8 +566,9 @@ and check_if state env ?expected (test : Syntax.expression) then_ else_ =
           (else_type, else_span, else_end);
         ]
 
-and check_block state env ?expected (body : Syntax.block) =
-  let type_ = Statements.check_block_value state env ?expected body in
+and check_block ~(check_expression : State.check_expression) state env ?expected
+    (body : Syntax.block) =
+  let type_ = Statements.check_block_value ~check_expression state env ?expected body in
   join state env ~expected [ (type_, Core.Written body.id, find_block_value body) ]
 
 and find_block_value (written : Syntax.block) =
@@ -610,13 +623,13 @@ and join state env ~expected branches =
             rest;
           first)
 
-and match_ state env ?expected scrutinees arms =
+and match_ ~(check_expression : State.check_expression) state env ?expected scrutinees arms =
   let types =
     List.map
       (fun (scrutinee : Syntax.expression) ->
         ( scrutinee,
           Solver.run_in_statement state env (Written scrutinee.id) (fun () ->
-              Hooks.check_expression state env scrutinee) ))
+              check_expression state env scrutinee) ))
       scrutinees
   in
   let branch_types =
@@ -643,24 +656,27 @@ and match_ state env ?expected scrutinees arms =
                 ~mode:
                   (Places.classify_scrutinee_mode state.State.resolved state.State.tables scrutinee))
             arm.patterns types;
-        Option.iter (fun guard -> Hooks.check state env guard Types.bool) arm.guard;
-        ( check_arm_value state env ?expected arm.body,
+        Option.iter
+          (fun guard -> Conversions.check_against_type ~check_expression state env guard Types.bool)
+          arm.guard;
+        ( check_arm_value ~check_expression state env ?expected arm.body,
           Core.Written arm.body.id,
           match arm.body.kind with Expression value -> Some value | _ -> None ))
       arms
   in
   join state env ~expected branch_types
 
-and check_arm_value state env ?expected (body : Syntax.statement) =
+and check_arm_value ~(check_expression : State.check_expression) state env ?expected
+    (body : Syntax.statement) =
   match body.kind with
-  | Expression value -> Hooks.check_expression state env ?expected value
+  | Expression value -> check_expression state env ?expected value
   | _ ->
-      ignore (Statements.check_statement state env body ~last:false);
+      ignore (Statements.check_statement ~check_expression state env body ~last:false);
       Types.unit
 
-and check_collection_element state env ~(quantifier : Syntax.expression)
-    (collection : Syntax.expression) =
-  let collection_type = Conversions.read_checked_head state env collection in
+and check_collection_element ~(check_expression : State.check_expression) state env
+    ~(quantifier : Syntax.expression) (collection : Syntax.expression) =
+  let collection_type = Conversions.read_checked_head ~check_expression state env collection in
   match (collection.kind, collection_type) with
   | ( Range { start = Some _; stop = Some _; inclusive; _ },
       Types.Named { path; arguments = [ Types.Type element ] } )

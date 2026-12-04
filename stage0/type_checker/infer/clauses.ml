@@ -2,22 +2,25 @@ let run_in_specification state (env : State.env) (value : Syntax.expression) che
   let env = { env with specification = true } in
   Solver.run_in_statement state env (Written value.id) (fun () -> check env)
 
-let check_condition state env value =
-  run_in_specification state env value (fun env -> Hooks.check state env value Types.bool)
+let check_condition ~check_expression state env value =
+  run_in_specification state env value (fun env ->
+      Conversions.check_against_type ~check_expression state env value Types.bool)
 
-let require_integer state env (value : Syntax.expression) ~subject =
+let require_integer ~(check_expression : State.check_expression) state env
+    (value : Syntax.expression) ~subject =
   ignore
-    (Solver.require_within state (Hooks.check_expression state env value)
+    (Solver.require_within state (check_expression state env value)
        (Types.integer_types @ [ Language.Builtin_type.Integer ]) ~reason:(fun excluded ->
          State.add_diagnostic state
            (Not_an_integer
               { at = Written value.id; subject; excluded = State.make_shown state excluded })))
 
-let check_integer state env (value : Syntax.expression) ~subject =
-  run_in_specification state env value (fun env -> require_integer state env value ~subject)
+let check_integer ~check_expression state env (value : Syntax.expression) ~subject =
+  run_in_specification state env value (fun env ->
+      require_integer ~check_expression state env value ~subject)
 
-let check_measures state env measures =
-  List.iter (check_integer state env ~subject:Decreases_measure) measures
+let check_measures ~check_expression state env measures =
+  List.iter (check_integer ~check_expression state env ~subject:Decreases_measure) measures
 
 let check_resource state (resource : Syntax.resource) =
   let check_capability (path : Syntax.path_type) (method_ : Syntax.name option) =
@@ -71,13 +74,13 @@ let check_cost_operand state (cost : Syntax.cost) (operand : Interface.Elaborato
   | Exactly _ -> State.report state (Upper_bound_in_exact_bound { at; operand = described })
   | Big_o _ | At_most _ -> ()
 
-let check_cost state env (cost : Syntax.cost) =
+let check_cost ~check_expression state env (cost : Syntax.cost) =
   check_resource state cost.resource;
   match cost.bound with
   | Big_o bound | At_most bound | Exactly bound ->
       List.iter (check_cost_operand state cost)
         (Interface.Elaborator.list_cost_operands (State.read_context state) bound);
-      check_integer state env bound ~subject:Cost_bound
+      check_integer ~check_expression state env bound ~subject:Cost_bound
 
 let check_time_terminates state (clause : Syntax.clause) ~uses =
   match Types.find_unless (Built_in Run_forever) uses with
