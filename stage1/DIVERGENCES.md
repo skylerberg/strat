@@ -136,7 +136,6 @@ probe, so the test has nothing to read.
 | "a local used as two types is one error, at the second use" | stage1 reports a mismatch at every later use. | Regression |
 | "a lending method lends a place in each branch, and a diverging branch lends nothing" | stage1 rejects the lend of a diverging branch with `types.lent_value`. | Regression |
 | "an `own` loop over an `IntoCursor` impl whose `Cursor` is no cursor reports only the impl" | stage1 also reports `types.not_iterable` at the loop. | Regression |
-| "an associated type in a cost operand that two traits declare is ambiguous" | stage1 reports the ambiguity twice at the same operand. | Regression |
 | "an operator chooses the impl by both operands" | stage1's core form holds no call at the operator's node, so the impl that both operands choose is not recorded there. | Regression |
 | "an ordering on Self in a trait's law is its compare" | stage1's core form of `<` on `Self` calls another method than the trait's `compare`. | Regression |
 
