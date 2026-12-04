@@ -863,6 +863,27 @@ let () =
       | Some output when Types.equal output int64 -> ()
       | Some output -> Harness.fail "output %s" (Types.show output)
       | None -> Harness.fail "no impl");
+  Harness.test "normalizing a projection normalizes its trait's arguments" (fun () ->
+      let packages = Support.setup [] in
+      let element_of_list : Types.ty =
+        Projection { base = list int64; trait = trait "Iterable" []; name = "Element" }
+      in
+      let projection : Types.ty =
+        Projection
+          {
+            base = Parameter { owner = app "f"; name = "Value" };
+            trait = trait "Add" [ element_of_list ];
+            name = "Output";
+          }
+      in
+      match
+        Interface.Impls.normalize (make_interface packages)
+          ~list_bounds:Interface.Impls.list_no_bounds projection
+      with
+      | Projection { trait = { trait_arguments = [ Type argument ]; _ }; _ }
+        when Types.equal argument int64 ->
+          ()
+      | normalized -> Harness.fail "normalized to %s" (Types.show normalized));
   Harness.test "Int64 does not implement Add[Int32]" (fun () ->
       let packages = Support.setup [] in
       if
