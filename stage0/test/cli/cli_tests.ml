@@ -2966,12 +2966,14 @@ let () =
       List.iter
         (fun affix -> if not (String.includes ~affix output) then fail "no %S in %S" affix output)
         [ "\027[1;33mwarning[usage.unused_function]\027[0m"; "\027[1;33m2 warnings\027[0m" ]);
-  test "install builds the package's program into --root/bin and runs it" (fun () ->
-      let package_dir =
+  test
+    "install builds the program of the package in the directory it names, from -C, into --root/bin"
+    (fun () ->
+      let parent =
         make_directory
           [
-            ("truss.toml", make_manifest "demo_app");
-            ( "main.truss",
+            ("demo/truss.toml", make_manifest "demo_app");
+            ( "demo/main.truss",
               "fn main(arguments: List[String]) -> ExitCode\n\
               \  uses Console\n\
                {\n\
@@ -2981,24 +2983,31 @@ let () =
           ]
       in
       let install_root = Harness.make_scratch_directory "install-root" in
-      let status, output = run_truss [ "install"; "--path"; package_dir; "--root"; install_root ] in
+      let install arguments =
+        run_truss ([ "install"; "-C"; parent; "demo"; "--root"; install_root ] @ arguments)
+      in
+      let status, output = install [] in
       if status <> 0 then fail "install exited %d:\n%s" status output;
       let binary = Filename.concat (Filename.concat install_root "bin") "demo-app" in
       if not (Sys.file_exists binary) then fail "expected installed binary at %s" binary;
       let run_status, run_out, run_err = Process.run binary [] in
       if run_status <> 0 || run_out <> "installed ok\n" then
         fail "installed binary exited %d: out=%S err=%S" run_status run_out run_err;
-      let custom_status, custom_output =
-        run_truss [ "install"; "--path"; package_dir; "--root"; install_root; "--name"; "demo-cli" ]
-      in
+      let custom_status, custom_output = install [ "--name"; "demo-cli" ] in
       if custom_status <> 0 then fail "custom install exited %d:\n%s" custom_status custom_output;
       let custom_binary = Filename.concat (Filename.concat install_root "bin") "demo-cli" in
       if not (Sys.file_exists custom_binary) then fail "expected %s" custom_binary;
-      let bad_status, bad_output =
-        run_truss [ "install"; "--path"; package_dir; "--root"; install_root; "--name"; "a/b" ]
-      in
+      let bad_status, bad_output = install [ "--name"; "a/b" ] in
       if bad_status <> 2 || not (String.includes ~affix:"Invalid binary name" bad_output) then
-        fail "invalid name exited %d: %s" bad_status bad_output)
+        fail "invalid name exited %d: %s" bad_status bad_output);
+  test "install reports a package directory that does not exist" (fun () ->
+      let package = make_package [ ("main.truss", "fn main() {}\n") ] in
+      let install_root = Harness.make_scratch_directory "install-root" in
+      let status, output =
+        run_truss [ "install"; "-C"; package; "missing"; "--root"; install_root ]
+      in
+      if status <> 2 || not (String.includes ~affix:"/missing: no such directory." output) then
+        fail "exited with %d: %s" status output)
 
 let () =
   test "a default argument computed by running is run again after the code it runs changes"

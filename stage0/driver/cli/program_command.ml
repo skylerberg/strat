@@ -147,8 +147,8 @@ let is_directory_on_path directory =
 let default_binary_name package =
   String.map (function '_' -> '-' | character -> character) (Path.show_package package)
 
-let install ~path ~root ~name =
-  let snapshot, packages = Command_packages.load (Option.value path ~default:".") in
+let install ~package_directory ~root ~name =
+  let snapshot, packages = Command_packages.load package_directory in
   let package = Command_packages.require_one packages in
   let binary_name =
     validate_binary_name (Option.value name ~default:(default_binary_name package))
