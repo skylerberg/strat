@@ -296,16 +296,16 @@ let run_in_loop state ~continue_ ~break_ ~depth body =
   state.loops <- List.tl state.loops
 
 let find_place_type state (place : Lowered.place) =
-  let raise_environment_place _ =
-    Definitions.raise_bug "a place in an environment, whose type lowering does not track"
-  in
-  let rec find_projected_type (ty : Lowered.ty) = function
-    | [] -> Some ty
-    | _ :: _ when match ty with Environment _ | Evidence _ -> true | _ -> false -> None
-    | projection :: rest ->
+  let rec find_projected_type (ty : Lowered.ty) projections =
+    match (ty, projections) with
+    | _, [] -> Some ty
+    | Evidence _, _ :: _ -> None
+    | _, projection :: rest ->
         Option.bind
-          (Lowered.find_projection_type state.context.env ~list_environment:raise_environment_place
-             ty projection) (fun ty -> find_projected_type ty rest)
+          (Lowered.find_projection_type state.context.env
+             ~list_environment:(Emit_c.Ir_builder.list_environment state.builder)
+             ty projection)
+          (fun ty -> find_projected_type ty rest)
   in
   match place with
   | _ ->
