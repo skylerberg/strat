@@ -329,6 +329,38 @@ let list_candidate_impls lookups ~head (wanted : Types.trait_reference) =
 let list_impl_variables (impl : Types.impl_interface) =
   List.map (fun (generic : Types.generic) -> generic.generic) impl.impl_generics
 
+type placement = By_trait_or_type | By_arguments of int list | Misplaced
+
+let find_placement (impl : Types.impl_interface) ~package =
+  let is_in_package path = Path.locate_package path = package in
+  let is_type_in_package =
+    match impl.for_type with Types.Named { path; _ } -> is_in_package path | _ -> false
+  in
+  if is_in_package impl.implements.trait || is_type_in_package then By_trait_or_type
+  else
+    match
+      List.filter_map Fun.id
+        (List.mapi
+           (fun index -> function
+             | Types.Type (Types.Named { path; _ }) when is_in_package path -> Some index
+             | _ -> None)
+           impl.implements.trait_arguments)
+    with
+    | [] -> Misplaced
+    | positions -> By_arguments positions
+
+let admits_reference placement (wanted : Types.trait_reference) =
+  match placement with
+  | By_trait_or_type -> true
+  | Misplaced -> false
+  | By_arguments positions ->
+      List.exists
+        (fun index ->
+          match List.nth_opt wanted.trait_arguments index with
+          | Some (Types.Type argument) -> not (Types.is_open_type argument)
+          | _ -> false)
+        positions
+
 type matched_impl = {
   impl_path : Path.t;
   impl : Types.impl_interface;
@@ -339,13 +371,20 @@ let list_matching_impls lookups type_ (wanted : Types.trait_reference) =
   List.filter_map
     (fun impl_path ->
       Option.bind (Definition.find_impl_interface lookups impl_path) (fun impl ->
-          let variables = list_impl_variables impl in
-          Option.map
-            (fun substitution -> { impl_path; impl; substitution })
-            (Option.bind (match_type ~variables Types.no_substitution impl.for_type type_)
-               (fun substitution ->
-                 match_arguments ~variables substitution impl.implements.trait_arguments
-                   wanted.trait_arguments))))
+          if
+            not
+              (admits_reference
+                 (find_placement impl ~package:(Path.locate_package impl_path))
+                 wanted)
+          then None
+          else
+            let variables = list_impl_variables impl in
+            Option.map
+              (fun substitution -> { impl_path; impl; substitution })
+              (Option.bind (match_type ~variables Types.no_substitution impl.for_type type_)
+                 (fun substitution ->
+                   match_arguments ~variables substitution impl.implements.trait_arguments
+                     wanted.trait_arguments))))
     (Option.fold ~none:[]
        ~some:(fun head -> list_candidate_impls lookups ~head wanted)
        (find_head type_))
