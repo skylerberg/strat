@@ -391,3 +391,12 @@ sqlite3 "$MAIN/stage1/toolchain/.truss/database.sqlite" \
   its first check starts cold.
 - Nothing else needs copying. The database stores paths relative to the
   project's root, and `truss` writes `.truss/.gitignore` itself.
+
+## God objects
+
+God objects like `Context`, `State`, or `Environment` destroy encapsulation by
+passing large, often stateful, objects through many callers. A signature should
+show exactly its parameters, its effects, and its return type. Large god objects
+destroy the contract. Our current implementation has many of these and we need
+to work to them apart into their logical components. We must not add more values
+to them and we must not introduce new god objects.
