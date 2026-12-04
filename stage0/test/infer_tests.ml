@@ -3191,4 +3191,20 @@ let () =
   Harness.test "a lambda cannot assign a function that may modify its captures" (fun () ->
       expect_one_diagnostic Fixtures.Infer.lambda_assigning_a_listed_function "types.not_assignable");
   Harness.test "a function whose parameter may modify its captures is bound by a let" (fun () ->
-      expect_fine Fixtures.Infer.function_taking_a_capture_modifying_parameter_bound_by_let)
+      expect_fine Fixtures.Infer.function_taking_a_capture_modifying_parameter_bound_by_let);
+  Harness.test "a field destructured from a view element of a mut loop is not assignable" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.view_element_fields_destructured_by_a_mut_loop
+        "types.not_assignable");
+  Harness.test "a field of an index whose output is a view is not assignable" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.field_written_through_an_index_of_views
+        "types.not_assignable");
+  Harness.test "a mut method cannot be called on an index whose output is a view" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.mut_method_called_on_an_index_of_views
+        "types.wrong_receiver");
+  Harness.test "a field destructured from a view field of a mut match is not assignable" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.view_field_destructured_by_a_mut_match
+        "types.not_assignable");
+  Harness.test "a field of a view cannot be lent without a mut keyword" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.view_field_lent_without_mut_keyword "types.wrong_mode");
+  Harness.test "a mut match on a mutable map entry binds mutable fields" (fun () ->
+      expect_fine Fixtures.Infer.mut_match_on_a_mutable_map_entry)
