@@ -70,7 +70,7 @@ val run_extending_to_current_scope : t -> Core.id list -> (unit -> 'a) -> 'a
 val run_deferring : t -> (unit -> 'a) -> 'a * Mir.local list
 val with_compound_target : t -> Mir.place -> (unit -> 'a) -> 'a
 val compound_target : t -> Mir.place option
-val run_in_loop : t -> (unit -> unit) -> unit
+val run_in_loop : t -> (unit -> unit) -> bool
 val run_in_task : t -> Mir.task -> (unit -> 'a) -> 'a
 val start_group : t -> Core.id -> Core.origin -> unit
 val resume_group : t -> Core.id -> Core.origin -> unit

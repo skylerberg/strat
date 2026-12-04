@@ -421,7 +421,8 @@ let contains_break (body : Syntax.block) =
       statement =
         (fun statement ->
           match statement.kind with
-          | For _ | While _ -> ()
+          | For { iterable; _ } -> visit.expression iterable
+          | While { condition; _ } -> visit.expression condition
           | _ -> walk_statement_children visit statement);
       expression =
         (fun value ->

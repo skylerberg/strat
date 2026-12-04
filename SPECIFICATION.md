@@ -2276,7 +2276,9 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
 - A `for` loop's type annotation specifies the element type without
   converting: `for index: UInt8 in 0..10` and
   `for (index, element): Indexed[UInt8] in data.enumerate()`.
-- `while true` with no `break` has type `Never`.
+- `while true` that no `break` leaves has type `Never`.
+- A loop's condition and iterable are evaluated outside its body, so a
+  `break` or `continue` in them belongs to the enclosing loop.
 - `invariant` holds on loop entry (before each iteration) and on loop exit.
 - **Loop proofs preserve unmodified parts:** the loop modifies only places
   assigned, passed `mut`, lent `mut`, or named by callees' `modifies`. At
