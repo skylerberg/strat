@@ -397,3 +397,11 @@ show exactly its parameters, its effects, and its return type. Large god objects
 destroy the contract. Our current implementation has many of these and we need
 to work to them apart into their logical components. We must not add more values
 to them and we must not introduce new god objects.
+
+## Crash messages
+
+A crash message shows what is already in scope. Never add a parameter, a
+field, or a lookup to a function so that its crash message can show
+more: the message then shapes the signature of every caller. Where no
+declaration table is in scope, name a definition by its ID, and render a
+type with `types.show_unnamed` or an item with `lowered.show_item_unnamed`.
