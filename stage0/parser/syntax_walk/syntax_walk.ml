@@ -171,13 +171,10 @@ let walk_expression_children visit (value : Syntax.expression) =
         parameters;
       List.iter visit.expression modified_captures;
       walk_block visit body
-  | If { condition; then_; else_ } -> (
+  | If { condition; then_; else_ } ->
       visit.expression condition;
       walk_block visit then_;
-      match else_ with
-      | Some (Else body) -> walk_block visit body
-      | Some (Else_if value) -> visit.expression value
-      | None -> ())
+      Option.iter (walk_block visit) else_
   | Match { scrutinees; arms } ->
       List.iter visit.expression scrutinees;
       List.iter

@@ -247,13 +247,7 @@ and show_expression (value : Syntax.expression) =
           show_block body;
         ]
   | If { condition; then_; else_ } ->
-      let else_ =
-        match else_ with
-        | Some (Else body) -> show_block body
-        | Some (Else_if value) -> show_expression value
-        | None -> ""
-      in
-      make_form "if" [ show_expression condition; show_block then_; else_ ]
+      make_form "if" [ show_expression condition; show_block then_; show_optional show_block else_ ]
   | Match { scrutinees; arms } ->
       make_form "match" (make_form "" (list show_expression scrutinees) :: list show_arm arms)
   | Provide { implementations; body } ->

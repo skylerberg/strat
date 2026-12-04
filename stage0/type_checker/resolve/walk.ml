@@ -616,11 +616,7 @@ and resolve_expression state scope (value : Syntax.expression) =
   | If { condition = test; then_; else_ } ->
       let inner = resolve_condition state scope test in
       resolve_block state inner then_;
-      Option.iter
-        (function
-          | Syntax.Else block_ -> resolve_block state scope block_
-          | Else_if branch -> resolve_expression state scope branch)
-        else_
+      Option.iter (resolve_block state scope) else_
   | Match { scrutinees; arms } ->
       List.iter (resolve_expression state scope) scrutinees;
       List.iter (resolve_arm state scope) arms

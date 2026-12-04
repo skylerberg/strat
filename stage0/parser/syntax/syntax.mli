@@ -129,7 +129,7 @@ and expression_kind =
       modified_captures : expression list;
       body : block;
     }
-  | If of { condition : expression; then_ : block; else_ : else_branch option }
+  | If of { condition : expression; then_ : block; else_ : block option }
   | Match of { scrutinees : expression list; arms : arm list }
   | Provide of { implementations : expression list; body : block }
   | Block of block
@@ -158,7 +158,6 @@ and bracket_item =
 and update = update_kind node
 and update_kind = Update of { path : name list; value : expression } | Update_error
 and binder = Binder_in of pattern * expression | Binder_type of name * type_expression
-and else_branch = Else of block | Else_if of expression
 and block = { statements : statement list; id : id }
 and statement = statement_kind node
 

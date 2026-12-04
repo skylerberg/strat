@@ -182,9 +182,9 @@ let check_unreachable context (definition : Syntax.definition) =
           match value.kind with
           | Block block | Lambda { body = block; _ } | Provide { body = block; _ } ->
               check_block context block
-          | If { then_; else_; _ } -> (
+          | If { then_; else_; _ } ->
               check_block context then_;
-              match else_ with Some (Else block) -> check_block context block | _ -> ())
+              Option.iter (check_block context) else_
           | _ -> ());
       statement =
         (fun written ->
