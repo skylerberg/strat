@@ -184,7 +184,14 @@ val declare_derived :
   query ->
   query
 
-val mentions_hidden_member : is_hidden:(Types.ty -> bool) -> term -> bool
+module Hidden_members : sig
+  type t
+
+  val create : is_hidden:(Types.ty -> bool) -> t
+  val is_hidden : t -> Types.ty -> bool
+  val is_mentioned_in : t -> term -> bool
+end
+
 val list_conjunct_queries : query -> query list
 val show_term : term -> string
 val show_query : query -> string
