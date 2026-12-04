@@ -5597,3 +5597,24 @@ let () =
   Harness.test
     "an amortized reserve pays for the copy with the slack that setting the capacity spends"
     (fun () -> expect_proven_in_standard Fixtures.Prover.reserve_paid_by_the_slack_it_spends)
+
+let () =
+  Harness.test
+    "a lambda that spends its parameter's potential through an amortized callee has no plain \
+     constant bound" (fun () ->
+      expect_not_proven Fixtures.Prover.plain_lambda_type_spending_its_parameter "prover.cost");
+  Harness.test
+    "a plain constant bound is not proven where an amortized callee spends a parameter moved into \
+     a local" (fun () ->
+      expect_not_proven Fixtures.Prover.plain_bound_spending_a_parameter_moved_into_a_local
+        "prover.cost");
+  Harness.test
+    "a plain constant bound is not proven where a capability's user spends a provided parameter's \
+     potential" (fun () ->
+      expect_not_proven Fixtures.Prover.plain_provide_of_a_parameter_spent_by_a_capability_user
+        "prover.cost");
+  Harness.test
+    "a plain constant bound is not proven where an amortized callee spends potential moved from \
+     another parameter" (fun () ->
+      expect_not_proven Fixtures.Prover.plain_bound_spending_potential_moved_from_another_parameter
+        "prover.cost")
