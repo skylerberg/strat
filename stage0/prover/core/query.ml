@@ -114,15 +114,18 @@ let define query defined value =
 
 type mark = { declaration_count : int; fact_count : int; fresh_count : int }
 
+let count_declarations query =
+  Tables.Symbol_table.length query.declared + Tables.Symbol_table.length query.definitions
+
 let mark query =
   {
-    declaration_count = List.length query.declarations;
+    declaration_count = count_declarations query;
     fact_count = Fact_list.count query.facts;
     fresh_count = query.fresh;
   }
 
 let list_declarations_since query mark =
-  List.take (List.length query.declarations - mark.declaration_count) query.declarations
+  List.take (count_declarations query - mark.declaration_count) query.declarations
 
 let list_facts_since query mark = Fact_list.list_newest_since query.facts ~count:mark.fact_count
 let holds query ~under goal = Fact_list.holds query.facts ~under goal
@@ -222,9 +225,11 @@ let is_made_between query since until name =
     (Tables.Symbol_table.find_opt query.fresh_order name)
 
 let mentions_fresh_since query since =
-  let is_fresh_after name = is_made_between query since (mark query) name = Some true in
   Logic.exists_subterm (function
-    | Logic.Symbol name | Logic.Apply (name, _) -> is_fresh_after name
+    | Logic.Symbol name | Logic.Apply (name, _) -> (
+        match Tables.Symbol_table.find_opt query.fresh_order name with
+        | Some order -> order > since.fresh_count
+        | None -> false)
     | _ -> false)
 
 let rec state_value (declarations : Logic.declaration list) (term : Logic.term) (sort : Logic.sort)
