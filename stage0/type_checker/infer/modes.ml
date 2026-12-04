@@ -129,13 +129,12 @@ let rec check_mutated_place (state : State.state) ~(report_with : mutation optio
     ~(target : Syntax.expression) (place : Syntax.expression) =
   match place.kind with
   | Parenthesized inner | Mode (_, inner) -> check_mutated_place state ~report_with ~target inner
-  | Member (base, _) ->
-      Result.bind (check_mutated_place state ~report_with ~target base) (fun () ->
-          check_base_not_view state ~report_with ~target base)
-  | Bracket (base, _) ->
+  | Member (base, _) | Bracket (base, _) ->
       Result.bind (check_mutated_place state ~report_with ~target base) (fun () ->
           Result.bind (check_base_not_view state ~report_with ~target base) (fun () ->
-              use_mutable_index state ~report_with place))
+              match place.kind with
+              | Bracket _ -> use_mutable_index state ~report_with place
+              | _ -> Ok ()))
   | _ -> Ok ()
 
 let mutate state env ~(by : mutation) (value : Syntax.expression) =
