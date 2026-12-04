@@ -362,7 +362,7 @@ let rec make_typed_validity ?(includes_part_predicates = false)
           Logic.( &&& ) invariants
             (Logic.conjunction
                (map_parts environment ty term (make_part_validity symbolic_state ~includes_ranges)))
-      | exception Facts.Unsupported _ -> Logic.Apply (Logic.Symbol.Valid ty, [ term ]))
+      )
   | Some _, _ when has_predicate symbolic_state ty -> Logic.Apply (Logic.Symbol.Valid ty, [ term ])
   | Some _, _
     when (includes_ranges && has_bounded_scalar environment ty)
@@ -402,8 +402,7 @@ and state_predicate (symbolic_state : State.symbolic_state) ty =
           when (not (Query.mentions_fresh_since query mark invariants))
                && not (Query.mentions_hidden_field query invariants) ->
             Some invariants
-        | _ -> None
-        | exception Facts.Unsupported _ -> None)
+        | _ -> None)
   in
   let facts = List.filter (fun fact -> not (Query.mentions_fresh_since query mark fact)) facts in
   (match Logic.nest_under_conditions (Option.to_list invariants @ facts) with
