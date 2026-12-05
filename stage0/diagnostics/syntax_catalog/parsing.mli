@@ -85,6 +85,14 @@ type range_part = Range_start | Range_stop
 type chain = Range_chain | Comparison_chain | Implication_chain
 type float_type = Float32 | Float64
 
+type proof_function_syntax =
+  | Proof_mut_parameter
+  | Proof_own_parameter
+  | Proof_lends
+  | Proof_uses
+  | Proof_cost
+  | Proof_modifies
+
 type problem =
   | Unexpected of { expected : expected; found : Token.kind }
   | Reserved_word of { word : string }
@@ -92,6 +100,7 @@ type problem =
   | Chain_too_long of { limit : int }
   | Misspelled_cost_word of { category : cost_word; words : string list; found : string }
   | Echo_in_specification
+  | Not_in_proof_function of proof_function_syntax
   | Loop_exit_outside_loop of loop_exit
   | Loop_exit_across_lambda of loop_exit
   | Misplaced_callback_requires

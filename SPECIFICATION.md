@@ -3323,9 +3323,10 @@ A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
   `let ratio: Float32 = 0.75`).
 - A `proof fn` (including a `proof fn` method in a trait or `impl`) is never
   compiled, is callable and usable as a value only in specifications and
-  proofs, and has a specification as its body. A trait method and its `impl`
-  method must agree on `proof fn`, except in an `impl` for a proof-only type
-  such as `Sequence`, where every method is `proof fn`.
+  proofs, and has a specification as its body. A `proof fn` cannot declare
+  `uses`, `cost`, `modifies`, `lends mut`, or `mut`/`own` parameters. A trait
+  method and its `impl` method must agree on `proof fn`, except in an `impl`
+  for a proof-only type such as `Sequence`, where every method is `proof fn`.
 - Runtime declarations (`fn`, `let` constants, and `type` fields) and runtime
   bodies cannot mention proof-only types (`Integer`, `Sequence`, `FiniteSet`,
   `FiniteMap`, or types containing them such as `List[Integer]`).

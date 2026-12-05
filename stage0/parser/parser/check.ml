@@ -208,6 +208,30 @@ let check_function_name cursor (name : Syntax.definition_name) =
   if name.text = "old" then report cursor name.id Function_named_old
   else if name.text = "identical" then report cursor name.id Function_named_identical
 
+let check_proof_signature cursor (signature : Syntax.signature) =
+  let reject_mode id = function
+    | Some Syntax.Mut -> report cursor id (Not_in_proof_function Proof_mut_parameter)
+    | Some Syntax.Own -> report cursor id (Not_in_proof_function Proof_own_parameter)
+    | None -> ()
+  in
+  List.iter
+    (fun (parameter : Syntax.parameter) ->
+      match parameter.kind with
+      | Self_parameter mode | Named_parameter { mode; _ } -> reject_mode parameter.id mode
+      | Parameter_error -> ())
+    signature.parameters;
+  (match signature.result with
+  | Some (Lends type_) -> report cursor type_.id (Not_in_proof_function Proof_lends)
+  | Some (Returns _) | None -> ());
+  List.iter
+    (fun (clause : Syntax.clause) ->
+      match clause.kind with
+      | Uses _ -> report cursor clause.id (Not_in_proof_function Proof_uses)
+      | Cost _ -> report cursor clause.id (Not_in_proof_function Proof_cost)
+      | Modifies _ -> report cursor clause.id (Not_in_proof_function Proof_modifies)
+      | Requires _ | Ensures _ | Decreases _ | Clause_error -> ())
+    signature.clauses
+
 let check_signature cursor (signature : Syntax.signature) =
   check_function_name cursor signature.name;
   Syntax_walk.walk_definition_name (make_specification_visitor cursor) signature.name;
@@ -217,7 +241,8 @@ let check_signature cursor (signature : Syntax.signature) =
   (match signature.result with
   | Some (Returns type_ | Lends type_) -> check_types cursor plain type_
   | None -> ());
-  check_clauses cursor signature.clauses
+  check_clauses cursor signature.clauses;
+  if signature.is_proof then check_proof_signature cursor signature
 
 let check_function_definition cursor (definition : Syntax.function_definition) =
   check_signature cursor definition.signature;
