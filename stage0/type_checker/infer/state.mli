@@ -54,7 +54,7 @@ type frame = {
   mutable reported_unmet_bounds : (Types.ty * Types.trait_reference * Catalog.reported) list;
   mutable compiled_expressions : int list;
   mutable compiled_bindings : int list;
-  mutable specification_only_report : Catalog.reported option;
+  mutable proof_only_report : Catalog.reported option;
   origin : Core.origin;
 }
 
@@ -127,7 +127,7 @@ val mark_lent_tails : state -> Syntax.expression -> unit
 val read_current_frame : state -> frame
 val record : state -> Syntax.expression -> Types.ty -> unit
 val note_compiled_expression : state -> env -> Syntax.expression -> unit
-val report_specification_only : state -> Catalog.Inference.t -> Catalog.reported
+val report_proof_only : state -> Catalog.Inference.t -> Catalog.reported
 val check_compiled_binding : state -> Syntax.id -> unit
 val check_compiled_expression : state -> Syntax.id -> unit
 val reduce_condition : state -> Types.condition -> Types.condition option

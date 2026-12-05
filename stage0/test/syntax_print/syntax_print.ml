@@ -424,7 +424,7 @@ let show_law ({ name; parameters; requires; body } : Syntax.law) =
 
 let show_function_definition (definition : Syntax.function_definition) =
   make_form
-    (if definition.signature.is_proof then "proof fn" else "fn")
+    (if definition.signature.is_proof_fn then "proof fn" else "fn")
     (show_signature definition.signature @ [ show_block definition.body ])
 
 let show_field (field : Syntax.field) =
@@ -447,7 +447,7 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
     match definition.kind with
     | Function function_ -> show_function_definition function_
     | Method_declaration declared ->
-        make_form (if declared.is_proof then "proof fn" else "fn") (show_signature declared)
+        make_form (if declared.is_proof_fn then "proof fn" else "fn") (show_signature declared)
     | Type_definition { is_tuple; name; generics = parameters; body; clauses } ->
         let body =
           match body with

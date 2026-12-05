@@ -631,7 +631,7 @@ let run_in_statement (state : State.state) (env : State.env) origin body =
       reported_unmet_bounds = [];
       compiled_expressions = [];
       compiled_bindings = [];
-      specification_only_report = None;
+      proof_only_report = None;
       origin;
     }
   in

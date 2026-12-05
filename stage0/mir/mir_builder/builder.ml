@@ -463,7 +463,7 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
     | Quantified { quantifier; binder = Over_elements { pattern; elements }; body } ->
         lower_quantifier_loop builder node quantifier body (fun ~matched ~loop ~each ->
             lower_elements_loop ~matched builder ~origin ~pattern ~elements ~loop ~each)
-    | Collection_literal { elements; construction = Specification_only } ->
+    | Collection_literal { elements; construction = Proof_only } ->
         let* elements = lower_operands builder elements in
         hold (Array elements)
     | Map_literal { entries } ->

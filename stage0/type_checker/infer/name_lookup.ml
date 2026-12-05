@@ -178,10 +178,9 @@ and check_field state (value : Syntax.expression) base_type (member : Syntax.nam
 
 and check_function_value state (env : State.env) (value : Syntax.expression) ~callee
     (instance : Instantiation.instance) =
-  if instance.signature.specification_only && not env.specification then
+  if instance.signature.is_proof_only && not env.specification then
     Types.Error
-      (State.report_specification_only state
-         (Proof_function_as_value { at = Written value.id; callee }))
+      (State.report_proof_only state (Proof_function_as_value { at = Written value.id; callee }))
   else
     match Types.make_function_type instance.signature with
     | Some function_type -> instance.flatten (Types.Function function_type)

@@ -2126,11 +2126,9 @@ let () =
   Harness.test "a trait method without a body has its clauses checked" (fun () ->
       expect_one_diagnostic Fixtures.Infer.trait_method_ensuring_a_sum_with_true "types.no_impl");
   Harness.test "a quantifier over a type in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.quantifier_over_int64_in_a_body
-        "types.specification_only");
+      expect_one_diagnostic Fixtures.Infer.quantifier_over_int64_in_a_body "types.proof_only");
   Harness.test "a quantifier over a type in a test" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.quantifier_over_a_type_in_a_test
-        "types.specification_only");
+      expect_one_diagnostic Fixtures.Infer.quantifier_over_a_type_in_a_test "types.proof_only");
   Harness.test "a quantifier's range from an Integer to a UInt64 is a range of Integer" (fun () ->
       let text = Fixtures.Infer.range_in_a_specification_from_an_integer_to_a_uint64 in
       expect_fine text;
@@ -2139,28 +2137,26 @@ let () =
       expect_one_diagnostic Fixtures.Infer.quantifier_over_a_float_range "types.not_iterable";
       expect_fine Fixtures.Infer.quantifier_over_a_character_range);
   Harness.test "a local of type Integer in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.integer_local_in_a_body "types.specification_only"
+      expect_one_diagnostic Fixtures.Infer.integer_local_in_a_body "types.proof_only"
         ~says:"`big` has the type `Integer`");
   Harness.test "a local whose type holds Integer in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.list_of_integers_in_a_body "types.specification_only"
+      expect_one_diagnostic Fixtures.Infer.list_of_integers_in_a_body "types.proof_only"
         ~says:"which holds `Integer`");
   Harness.test "a model in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.model_of_a_list_in_a_body "types.specification_only"
+      expect_one_diagnostic Fixtures.Infer.model_of_a_list_in_a_body "types.proof_only"
         ~says:"`Sequence[Int64]`");
   Harness.test "a range of a model is a Sequence with Integer bounds" (fun () ->
       let text = Fixtures.Infer.range_of_a_model in
       expect_fine text;
       expect_type text "items.model()[1..]" "Sequence[Int64]");
   Harness.test "a field of type Integer" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.box_of_an_integer "types.specification_only");
+      expect_one_diagnostic Fixtures.Infer.box_of_an_integer "types.proof_only");
   Harness.test "a variant's field of type Sequence" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.variant_holding_a_sequence "types.specification_only");
+      expect_one_diagnostic Fixtures.Infer.variant_holding_a_sequence "types.proof_only");
   Harness.test "a constant of type Integer is rejected" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.integer_constant_read_in_requires
-        "types.specification_only");
+      expect_one_diagnostic Fixtures.Infer.integer_constant_read_in_requires "types.proof_only");
   Harness.test "a constant of type Integer in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.integer_constant_read_in_a_body
-        "types.specification_only");
+      expect_one_diagnostic Fixtures.Infer.integer_constant_read_in_a_body "types.proof_only");
   Harness.test "a default of a function for specifications only is a specification" (fun () ->
       expect_fine Fixtures.Infer.specification_function_with_a_default);
   Harness.test "a loop clause of a compiled body reads a Sequence" (fun () ->
@@ -2174,21 +2170,21 @@ let () =
       expect_one_diagnostic Fixtures.Infer.theorem_as_a_value "types.not_a_value"
         ~says:"is a theorem, so it is not a value");
   Harness.test "a theorem call in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.body_calling_a_theorem "types.specification_only"
+      expect_one_diagnostic Fixtures.Infer.body_calling_a_theorem "types.proof_only"
         ~says:"is a theorem");
   Harness.test "a theorem is called in a theorem and in a proof block" (fun () ->
       expect_fine Fixtures.Infer.theorem_called_by_a_theorem_and_a_proof_block);
   Harness.test "a call of a proof fn in a compiled body is reported once" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.body_calling_a_specification_function
-        "types.specification_only" ~says:"`scaled` is a `proof fn`");
+      expect_one_diagnostic Fixtures.Infer.body_calling_a_specification_function "types.proof_only"
+        ~says:"`scaled` is a `proof fn`");
   Harness.test "a plain fn cannot mention a proof-only type in its signature" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.plain_fn_with_integer_parameter
-        "types.specification_only" ~says:"Declare the function as `proof fn`");
+      expect_one_diagnostic Fixtures.Infer.plain_fn_with_integer_parameter "types.proof_only"
+        ~says:"Declare the function as `proof fn`");
   Harness.test "a proof fn over runtime types cannot be called in a compiled body" (fun () ->
       expect_one_diagnostic Fixtures.Infer.proof_fn_over_runtime_types_called_in_body
-        "types.specification_only" ~says:"`is_positive` is a `proof fn`");
+        "types.proof_only" ~says:"`is_positive` is a `proof fn`");
   Harness.test "a proof fn cannot be used as a value in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.proof_fn_as_value_in_body "types.specification_only"
+      expect_one_diagnostic Fixtures.Infer.proof_fn_as_value_in_body "types.proof_only"
         ~says:"`is_positive` is a `proof fn`");
   Harness.test "a proof fn over runtime types works in specifications and has a proof body"
     (fun () -> expect_fine Fixtures.Infer.proof_fn_over_runtime_types_in_specification);
@@ -2447,7 +2443,7 @@ let () =
         "types.not_callable");
   Harness.test "`.ensures` appears only in specifications" (fun () ->
       expect_one_diagnostic "fn f(visit: fn(Int64) -> Int64) -> Bool {\n  visit.ensures(1, 2)\n}\n"
-        "types.specification_only");
+        "types.proof_only");
   Harness.test "`.ensures` takes each input, a mut input twice, and then the result" (fun () ->
       expect_one_diagnostic
         "fn f(visit: fn(Int64) -> Int64) -> Bool\n  ensures visit.ensures(1)\n{\n  todo\n}\n"
@@ -2768,7 +2764,7 @@ let () =
         ~at:("if true { true } else { false }", 1));
   Harness.test "the condition of an assertion by evaluation is code, in a theorem too" (fun () ->
       expect_one_diagnostic Fixtures.Infer.assertion_by_evaluation_over_a_whole_type
-        "types.specification_only")
+        "types.proof_only")
 
 let () =
   Harness.test "a bit-vector assertion names only integers and booleans" (fun () ->

@@ -566,12 +566,12 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
 
 let reject_specification_call state (env : State.env) (value : Syntax.expression) (path : Path.t)
     (signature : Types.signature) =
-  if (not signature.specification_only) || env.specification then None
+  if (not signature.is_proof_only) || env.specification then None
   else
     Some
       (Types.Error
-         (State.report_specification_only state
-            (Specification_call_in_code
+         (State.report_proof_only state
+            (Proof_only_call_in_code
                {
                  at = Written value.id;
                  callee = path;

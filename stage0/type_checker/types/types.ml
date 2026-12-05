@@ -582,18 +582,18 @@ let rec holds_modifying_function type_ =
   | Tuple elements -> List.exists holds_modifying_function elements
   | Projection _ | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
 
-let is_specification_only = function
+let is_proof_only = function
   | Integer -> true
   | Named { path = Top { module_; _ }; _ } -> module_ = Well_known.specification
   | _ -> false
 
-let find_specification_only_type type_ =
+let find_proof_only_type type_ =
   let specification_type = ref None in
   ignore
     (exists
        (fun part ->
-         if is_specification_only part then specification_type := Some part;
-         is_specification_only part)
+         if is_proof_only part then specification_type := Some part;
+         is_proof_only part)
        type_);
   !specification_type
 
@@ -870,7 +870,7 @@ let list_capture_free_parameters parameters =
 
 let never_allocates (function_type : function_type) =
   states_no_allocation function_type.costs
-  || Option.is_some (find_specification_only_type (Function function_type))
+  || Option.is_some (find_proof_only_type (Function function_type))
 
 type signature = {
   generics : generic list;
@@ -881,7 +881,7 @@ type signature = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
-  specification_only : bool;
+  is_proof_only : bool;
   capture_free_parameters : string list;
 }
 

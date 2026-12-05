@@ -55,7 +55,7 @@ type frame = {
   mutable reported_unmet_bounds : (Types.ty * Types.trait_reference * Catalog.reported) list;
   mutable compiled_expressions : int list;
   mutable compiled_bindings : int list;
-  mutable specification_only_report : Catalog.reported option;
+  mutable proof_only_report : Catalog.reported option;
   origin : Core.origin;
 }
 
@@ -165,21 +165,20 @@ let note_compiled_expression state env (value : Syntax.expression) =
     let frame = read_current_frame state in
     frame.compiled_expressions <- value.id :: frame.compiled_expressions
 
-let report_specification_only state diagnostic =
+let report_proof_only state diagnostic =
   let frame = read_current_frame state in
-  match frame.specification_only_report with
+  match frame.proof_only_report with
   | Some report -> report
   | None ->
       let report = add_diagnostic state diagnostic in
-      frame.specification_only_report <- Some report;
+      frame.proof_only_report <- Some report;
       report
 
-let reject_specification_only_type state ~subject at type_ =
+let reject_proof_only_type state ~subject at type_ =
   Option.map
     (fun specification_type ->
-      report_specification_only state
-        (Specification_only_type { at; subject; type_; specification_type }))
-    (Types.find_specification_only_type type_)
+      report_proof_only state (Proof_only_type { at; subject; type_; specification_type }))
+    (Types.find_proof_only_type type_)
 
 let with_mode (state : state) mode run =
   let enclosing = state.unifier.mode in
@@ -279,7 +278,7 @@ let check_compiled_binding state (id : Syntax.id) =
   match state.tables.local_types.(id) with
   | Some type_ -> (
       match
-        reject_specification_only_type state ~subject:(Binding_subject (Written id)) (Written id)
+        reject_proof_only_type state ~subject:(Binding_subject (Written id)) (Written id)
           (normalize state type_)
       with
       | Some report ->
@@ -295,8 +294,7 @@ let check_compiled_expression state (id : Syntax.id) =
   Option.iter
     (fun type_ ->
       ignore
-        (reject_specification_only_type state ~subject:Value_subject (Written id)
-           (normalize state type_)))
+        (reject_proof_only_type state ~subject:Value_subject (Written id) (normalize state type_)))
     state.tables.types.(id)
 
 let find_domain state type_ =

@@ -958,7 +958,7 @@ let run_find_aborts database (row : Store.definition) =
           (Call_edges.list_callees_that_run lookups path)
       in
       ( Value
-          ((not (Call_edges.is_specification_only lookups path))
+          ((not (Call_edges.is_proof_only lookups path))
           && (Call_edges.has_abort_site lookups path || has_aborting_callee ())),
         [] ))
 

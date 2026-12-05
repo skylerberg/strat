@@ -536,9 +536,9 @@ let find_code (lookups : lookups) path =
   | Some { form = Body code | Initializer code; _ } -> Some code.tree
   | Some { form = No_code; _ } | None -> None
 
-let is_specification_only (lookups : lookups) path =
+let is_proof_only (lookups : lookups) path =
   match Interface.Impls.read_signature lookups.interface path with
-  | Some signature -> signature.specification_only
+  | Some signature -> signature.is_proof_only
   | None -> false
 
 let list_run_statements (lookups : lookups) path =
@@ -557,7 +557,7 @@ let list_invariant_clauses (lookups : lookups) type_ =
 let is_abort_site (lookups : lookups) instance (statement : Mir.statement) =
   let states_no_allocation declaration =
     match Interface.Impls.read_signature lookups.interface declaration with
-    | Some signature -> signature.specification_only || Types.states_no_allocation signature.costs
+    | Some signature -> signature.is_proof_only || Types.states_no_allocation signature.costs
     | None -> false
   in
   match statement.kind with

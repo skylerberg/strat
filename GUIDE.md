@@ -1796,7 +1796,7 @@ specifications and proofs.
 A `proof fn` may accept and return runtime types, proof-only types, or both.
 Plain `fn` declarations, `let` constants, and `type` fields cannot mention
 proof-only types, and runtime code cannot call a `proof fn` or use one as a
-value (`error[types.specification_only]`).
+value (`error[types.proof_only]`).
 
 A `proof fn` may also be a method on a type, a trait, or an `impl`. A trait
 method and its `impl` method must agree on `proof fn`: `core.Model.model` and
