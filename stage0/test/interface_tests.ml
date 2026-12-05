@@ -1474,6 +1474,8 @@ let () =
     \  derives ViewByValue\n";
   expect_accepted "a header with an `indirect` variant derives `ViewByValue`"
     "type Chain =\n  | End\n  | indirect Link(label: String, next: Chain)\n  derives ViewByValue\n";
+  expect_accepted "a header whose field nests a wrapper in a wrapper derives `ViewByValue`"
+    "type Label(text: Option[Option[String]])\n  derives ViewByValue\n";
   expect_rejected "an opaque type that holds its type parameter directly cannot be a wrapper"
     "public opaque type Tagged[Value](value: Value)\n  derives ViewByValue\n"
     ~says:"other packages cannot see the hidden field";
