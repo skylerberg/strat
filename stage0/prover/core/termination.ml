@@ -209,15 +209,14 @@ let compare_measures (symbolic_state : State.symbolic_state) ~(callee_entry : St
   let before, after = pair_measures (read_entry symbolic_state).entry_measures after in
   Logic.decreases_lexicographically before after
 
-let check_recursive_call (symbolic_state : State.symbolic_state) location ~origin ~path
+let check_measured_recursion (symbolic_state : State.symbolic_state) location ~edge
     (clauses : State.clauses) ~is_self_call ~(callee_entry : State.symbolic_state) =
   match (symbolic_state.environment.measures, clauses.decreases) with
-  | [], [] -> check_size_change symbolic_state location ~origin ~callee:path
   | _ :: _, (_ :: _ as callee_measures) ->
       Obligations.oblige symbolic_state location
         (Measure_may_not_decrease
            {
-             call = { at = location; callee = None };
+             edge;
              measures =
                List.map
                  (fun (measure : Mir.formula) -> Facts.quote symbolic_state.source measure.origin)
@@ -225,9 +224,17 @@ let check_recursive_call (symbolic_state : State.symbolic_state) location ~origi
            })
         (compare_measures symbolic_state ~callee_entry callee_measures)
   | ([], _ :: _ | _ :: _, []) when callee_entry.terminates ->
-      Obligations.reject symbolic_state location
-        (Recursion_may_not_end { call = { at = location; callee = Some path }; is_self_call })
-  | [], _ :: _ | _ :: _, [] -> ()
+      Obligations.reject symbolic_state location (Recursion_may_not_end { edge; is_self_call })
+  | [], _ | _, [] -> ()
+
+let check_recursive_call (symbolic_state : State.symbolic_state) location ~origin ~path
+    (clauses : State.clauses) ~is_self_call ~(callee_entry : State.symbolic_state) =
+  match (symbolic_state.environment.measures, clauses.decreases) with
+  | [], [] -> check_size_change symbolic_state location ~origin ~callee:path
+  | _ :: _, _ | _, _ :: _ ->
+      check_measured_recursion symbolic_state location
+        ~edge:(Direct_call { at = location; callee = Some path })
+        clauses ~is_self_call ~callee_entry
 
 let compute_rank (symbolic_state : State.symbolic_state) (ranks : State.ranked_value list)
     (component : Size_change.component) =
@@ -324,6 +331,11 @@ let reject_recursion_through_higher_order_argument (symbolic_state : State.symbo
     Obligations.reject symbolic_state location (Recursion_through_argument recursion)
   in
   let reject_passing (argument : Call_edges.higher_order_argument) code =
+    let impl_methods =
+      match argument with
+      | Function_value path -> List.filter (fun target -> not (Path.equal target path)) code
+      | Dictionary | Handler -> code
+    in
     let recursive =
       List.filter
         (fun target ->
@@ -332,7 +344,7 @@ let reject_recursion_through_higher_order_argument (symbolic_state : State.symbo
           match argument with
           | Handler -> true
           | Dictionary | Function_value _ -> environment.measures <> [])
-        code
+        impl_methods
     in
     (match argument with
     | Dictionary | Function_value _ ->
@@ -343,10 +355,6 @@ let reject_recursion_through_higher_order_argument (symbolic_state : State.symbo
               ~callee)
           code
     | Handler -> ());
-    (match argument with
-    | Function_value path when List.exists (Path.equal path) recursive ->
-        reject (Function_value path)
-    | Function_value _ | Dictionary | Handler -> ());
     List.iter
       (fun owner ->
         reject

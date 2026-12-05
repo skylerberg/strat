@@ -40,8 +40,9 @@ type passage =
   | Dictionary of { owner : Path.t; incomparable : incomparable option }
   | Function_value of Path.t
 
+type recursive_edge = Direct_call of call | Function_value of Path.t
+
 type higher_order_recursion =
-  | Function_value of Path.t
   | Dictionary_through_call of { call : call; owner : Path.t }
   | Dictionary_through_name of { path : Path.t; owner : Path.t }
   | Handler of Path.t
@@ -95,9 +96,9 @@ type obligation =
   | Bit_vector_assertion_may_fail of { clause : quoted }
   | Desugared_assertion_may_fail of { call : call }
   | Recursion_without_smaller_part of { call : call; passage : passage; is_self_call : bool }
-  | Recursion_may_not_end of { call : call; is_self_call : bool }
+  | Recursion_may_not_end of { edge : recursive_edge; is_self_call : bool }
   | Uncompared_recursion of { call : call }
-  | Measure_may_not_decrease of { call : call; measures : quoted list }
+  | Measure_may_not_decrease of { edge : recursive_edge; measures : quoted list }
   | Recursion_through_impl of { call : call; impl : recursion_impl }
   | Recursion_through_argument of higher_order_recursion
   | Constant_cycle of { cyclic : Path.t; dependency : dependency }

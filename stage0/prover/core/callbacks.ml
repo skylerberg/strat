@@ -312,6 +312,23 @@ let check_escaping (symbolic_state : State.symbolic_state) location known
          ~use:(Not_called (Used_as_value (Types.Function function_type)))
          (declare_arguments supposed function_type.parameters))
 
+let check_named_recursion (symbolic_state : State.symbolic_state) location
+    (known : State.known_function) (stated : Specification.t) (function_type : Types.function_type)
+    =
+  match known with
+  | Named { path; contract; substitution_of; group_member = Some member; _ }
+    when symbolic_state.makes_obligations ->
+      let _, supposed = Facts.suppose symbolic_state "called" in
+      let entries = declare_arguments supposed function_type.parameters in
+      let invoked = Specification.assume_requires supposed stated entries in
+      let clauses = contract.callee_clauses in
+      Termination.check_measured_recursion invoked location ~edge:(Function_value path) clauses
+        ~is_self_call:(Path.equal member symbolic_state.environment.node)
+        ~callee_entry:
+          (Contracts.make_entry_state invoked clauses ~arguments:(number entries)
+             ~substitution:(substitution_of clauses))
+  | Named _ | Own _ -> ()
+
 let check_read (symbolic_state : State.symbolic_state) term =
   if symbolic_state.makes_obligations && not symbolic_state.is_reading_callback then
     match find_typed symbolic_state term with
@@ -339,6 +356,9 @@ let check_passed (symbolic_state : State.symbolic_state) ~at ~havoc_modified (ca
         specify_parameter
           (Callee.find_callback symbolic_state callee passed.position ~known:arguments)
       in
+      Option.iter
+        (fun known -> check_named_recursion symbolic_state location known stated expected)
+        known;
       if stated.has_ensures || Option.fold ~none:false ~some:has_requires known then begin
         let _, supposed = Facts.suppose symbolic_state "called" in
         let unpromised : Catalog.Prover.unpromised =
@@ -377,7 +397,11 @@ let check_passed (symbolic_state : State.symbolic_state) ~at ~havoc_modified (ca
           ~describe_ensures:(fun promise -> Callback_promise { promise; unpromised })
       end
   | _, Types.Function passed_type ->
-      Option.iter (fun known -> check_escaping symbolic_state location known passed_type) known
+      Option.iter
+        (fun known ->
+          check_named_recursion symbolic_state location known (specify_parameter None) passed_type;
+          check_escaping symbolic_state location known passed_type)
+        known
   | _, _ -> ()
 
 let check_impl_contract (symbolic_state : State.symbolic_state) ~havoc_modified ~parameter
@@ -525,8 +549,10 @@ let read_named_function (symbolic_state : State.symbolic_state) (site : Invocati
   match (find_named symbolic_state path instantiation, type_) with
   | ( Some (Named { contract; substitution_of; type_arguments; group_member; may_abort; _ } as known),
       Types.Function function_type ) ->
-      if symbolic_state.makes_obligations && not is_argument then
-        check_escaping symbolic_state location known function_type;
+      if symbolic_state.makes_obligations && not is_argument then begin
+        check_named_recursion symbolic_state location known (specify_parameter None) function_type;
+        check_escaping symbolic_state location known function_type
+      end;
       if
         symbolic_state.makes_obligations
         && Types.states_no_allocation function_type.costs

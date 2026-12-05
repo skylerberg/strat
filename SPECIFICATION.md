@@ -1339,7 +1339,8 @@ fn serve(listener: mut Listener)
   | Edge closing the cycle | Requirement |
   |---|---|
   | Direct call, written `impl` method, or trait call on `Self` | Size-change termination, or `decreases` on every function in the cycle |
-  | Higher-order code passed to a generic function | Size-change termination (`decreases` is not tracked through generic code) |
+  | Function named as a value | As for a direct call (below) |
+  | `impl` passed for a bound | Size-change termination (`decreases` is not tracked through a bound) |
   | Derived or inherited trait method | Rejected |
   | `provide` | Rejected |
 
@@ -1350,6 +1351,26 @@ fn serve(listener: mut Listener)
   `self.children == other.children` passes `Tree`'s `Equal` `impl` to
   `List.equal`, which invokes it only on child elements, so size-change
   termination succeeds.
+- **A function named as a value is compared as the lambda that calls it.**
+  Where a function with `decreases` passes a function of its cycle as an
+  argument, the passed function's measure must be below the caller's
+  measure at entry for every input that meets the `requires` of the
+  parameter's function type ([Callback contracts](#callback-contracts)).
+  Named anywhere else, its measure must be below for every input. Below,
+  `apply_below` invokes `step` only on a level below `limit`, so
+  `count_down` decreases `level`:
+
+  ```truss
+  fn apply_below(limit: UInt64, step: (fn(level: UInt64) -> UInt64 requires level < limit)) -> UInt64 {
+    if limit == 0 { 0 } else { step(limit - 1) }
+  }
+
+  fn count_down(level: UInt64) -> UInt64
+    decreases level
+  {
+    apply_below(limit: level, step: count_down)
+  }
+  ```
 - **Induction hypothesis for structural recursion:** Proofs in a structurally
   recursive group without `decreases` may assume callees' contracts on
   strictly smaller arguments along the termination order.
