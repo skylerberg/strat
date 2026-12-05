@@ -136,7 +136,7 @@ let list_owned_evaluations (interface : Interface.Lookups.t) path ~(body : Mir.b
     ~(defaults : Mir.code Mir.default list) : Catalog.Codegen.evaluated list =
   let initializer_evaluations =
     match body with
-    | Initializer code when Cycles.is_computed_constant interface path code.tree ->
+    | Initializer code when Cycles.is_computed_constant code.tree ->
         [ Catalog.Codegen.Constant path ]
     | Initializer _ | Body _ | No_code -> []
   in
@@ -148,7 +148,7 @@ let list_owned_evaluations (interface : Interface.Lookups.t) path ~(body : Mir.b
           let default_path =
             Path.Default { owner = path; variant = default.variant; name = default.name }
           in
-          if Cycles.is_computed_constant interface default_path default.value.tree then
+          if Cycles.is_computed_constant default.value.tree then
             Some (Catalog.Codegen.Constant default_path)
           else None)
         defaults

@@ -319,15 +319,9 @@ let check_contract_parts (state : State.state)
           | Associated_type _ | Associated_capability _ | Trait_member_error -> ())
         members
   | Constant { value; _ }, Constant_interface constant -> begin
-      let env =
-        {
-          constant_expression with
-          specification = Option.is_some (Types.find_specification_only_type constant.constant_type);
-        }
-      in
-      Solver.run_in_statement state env (Written value.id) (fun () ->
-          Conversions.check_against_type ~check_expression:Expressions.check_expression state env
-            value constant.constant_type);
+      Solver.run_in_statement state constant_expression (Written value.id) (fun () ->
+          Conversions.check_against_type ~check_expression:Expressions.check_expression state
+            constant_expression value constant.constant_type);
       Constant.check_value state value
     end
   | Theorem { parameters; clauses; _ }, Theorem_interface signature ->

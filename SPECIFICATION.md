@@ -912,7 +912,7 @@ public let word: Regex = Regex"[a-z]+"
 ## Functions
 
 ```ebnf
-function      = "fn" function_name [ generics ] parameters [ result ]
+function      = [ "proof" ] "fn" function_name [ generics ] parameters [ result ]
                 { clause } body ;
 function_name = LOWER_NAME | type_head "." LOWER_NAME ;
 type_head     = [ module_path "." ] UPPER_NAME [ generics ] ;
@@ -1490,7 +1490,7 @@ fn List[Element].push(mut self, item: own Element)
 #### Expected costs
 
 ```truss
-fn parity(value: UInt64) -> Integer
+proof fn parity(value: UInt64) -> Integer
   ensures result == value % 2
 {
   value % 2
@@ -3284,9 +3284,8 @@ A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
   declare this) or mentions a specification-only type, since a value of
   such a type never runs. Specifications needing properties of allocating calls
   reference the call made in code or reason through `core.Model`.
-- Proof blocks, loop clauses, theorems, and functions mentioning
-  specification-only types never run, so they never allocate and theorems
-  always expose their `ensures`.
+- Proof blocks, loop clauses, theorems, and `proof fn` declarations never
+  run, so they never allocate and theorems always expose their `ensures`.
 - Specifications must be well defined (all preconditions, value-conditioned
   capability predicates, and index bounds must hold). `&&`, `||`, `==>`,
   and `if` evaluate left to right.
@@ -3309,7 +3308,7 @@ A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
   variable is in range (iterating `List`/`Array` elements or `element(i)`
   for `0..count()`; non-matching patterns are skipped).
 - Type-domain quantifiers (`forall x: T => ...`) appear only in
-  specifications and specification-only functions. A quantifier's body
+  specifications and `proof fn` bodies. A quantifier's body
   extends to the end of the enclosing expression.
 - **Exact integer arithmetic:** Specifications compute over `Integer` (an
   arbitrary-precision, specification-only prelude type containing all
@@ -3322,10 +3321,14 @@ A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
   unconstrained). Using an undecided float literal or open runtime type in
   a specification is an error until annotated (e.g.,
   `let ratio: Float32 = 0.75`).
-- Any function or constant whose signature mentions a specification-only
-  type is specification-only (never compiled, callable only from
-  specifications). Runtime code and type fields cannot hold
-  specification-only types (including nested ones such as `List[Integer]`).
+- A `proof fn` (including a `proof fn` method in a trait or `impl`) is never
+  compiled, is callable and usable as a value only in specifications and
+  proofs, and has a specification as its body. A trait method and its `impl`
+  method must agree on `proof fn`, except in an `impl` for a proof-only type
+  such as `Sequence`, where every method is `proof fn`.
+- Runtime declarations (`fn`, `let` constants, and `type` fields) and runtime
+  bodies cannot mention proof-only types (`Integer`, `Sequence`, `FiniteSet`,
+  `FiniteMap`, or types containing them such as `List[Integer]`).
 - Float arithmetic in specifications follows IEEE 754.
 
 The prelude types `Sequence`, `FiniteSet`, and `FiniteMap` exist

@@ -1525,4 +1525,10 @@ let () =
       in
       let other = Types.make_named (app "Other") [] in
       if Option.is_some (find_join packages (option other) [ Types.Variable 0; other ]) then
-        Harness.fail "found an impl")
+        Harness.fail "found an impl");
+  Harness.test "an impl method must match its trait's proof modifier" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.impl_method_missing_proof_modifier
+        "types.signature_mismatch"
+        ~says:
+          "`measure` must have the signature `proof fn measure(self) -> Int64` that `Measure` \
+           declares.")

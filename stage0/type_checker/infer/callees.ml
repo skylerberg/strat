@@ -568,12 +568,6 @@ let reject_specification_call state (env : State.env) (value : Syntax.expression
     (signature : Types.signature) =
   if (not signature.specification_only) || env.specification then None
   else
-    let specification_type =
-      List.find_map Types.find_specification_only_type
-        (Types.extract_result_type signature.output
-        :: List.map (fun (parameter : Types.parameter_info) -> parameter.type_) signature.parameters
-        )
-    in
     Some
       (Types.Error
          (State.report_specification_only state
@@ -582,13 +576,9 @@ let reject_specification_call state (env : State.env) (value : Syntax.expression
                  at = Written value.id;
                  callee = path;
                  call =
-                   (match
-                      ( Interface.Definition.find_interface state.lookups.interface path,
-                        specification_type )
-                    with
-                   | Some (Theorem_interface _), _ -> Theorem_call
-                   | _, Some specification_type -> Mentions specification_type
-                   | _, None -> Specification_function_call);
+                   (match Interface.Definition.find_interface state.lookups.interface path with
+                   | Some (Theorem_interface _) -> Theorem_call
+                   | _ -> Proof_function_call);
                })))
 
 let finish_call state env (value : Syntax.expression) completion arguments left_out =

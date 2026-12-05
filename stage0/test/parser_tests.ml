@@ -849,4 +849,14 @@ let () =
       expect_type "(fn(Item) modifies captures)" "(fn (Item) (modifies captures))");
   Harness.test "a function type modifies captures and parts of its inputs" (fun () ->
       expect_type "(fn(items: mut List[Item]) modifies items[..], captures)"
-        "(fn (items: mut List[Item]) (modifies ([] items (.. _ _))) (modifies captures))")
+        "(fn (items: mut List[Item]) (modifies ([] items (.. _ _))) (modifies captures))");
+  Harness.test "proof functions" (fun () ->
+      Parse_support.expect_definition "public proof fn is_valid(x: Int64) -> Bool { x > 0 }"
+        "(public (proof fn is_valid ((x: Int64)) -> Bool (block (> x 0))))";
+      Parse_support.expect_definition "proof fn Box.measure(self) -> Int64 { 0 }"
+        "(proof fn Box.measure (self) -> Int64 (block 0))";
+      Parse_support.expect_definition "trait Measure {\n  proof fn measure(self) -> Int64\n}"
+        "(trait Measure (proof fn measure (self) -> Int64))";
+      Parse_support.expect_definition
+        "impl Measure for Box {\n  proof fn measure(self) -> Int64 { 0 }\n}"
+        "(impl Measure for Box (proof fn measure (self) -> Int64 (block 0)))")

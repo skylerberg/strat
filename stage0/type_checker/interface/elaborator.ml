@@ -1001,6 +1001,21 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
     Types.signature * Environment.modifies_entry list =
   let own = elaborate_generics context owner written.generics in
   let generics_ = head @ own in
+  let reject_specification_only_in_signature ~at type_ =
+    if written.is_proof then type_
+    else
+      match Types.find_specification_only_type type_ with
+      | None -> type_
+      | Some specification_type ->
+          report_error_type context
+            (Specification_only_type { at; type_ = specification_type; place = Signature_place })
+  in
+  let self_type =
+    match (self_type, written.name) with
+    | Some self, Member_name (head, _) ->
+        Some (reject_specification_only_in_signature ~at:(Written head.id) self)
+    | self_type, _ -> self_type
+  in
   let receiver =
     match written.parameters with
     | { kind = Self_parameter mode; _ } :: _ ->
@@ -1013,21 +1028,25 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
         match parameter.kind with
         | Named_parameter { name; mode; type_; default } ->
             let mode = elaborate_mode mode in
-            Some
-              {
-                Types.name = name.text;
-                mode;
-                type_ = elaborate_parameter_type context type_;
-                has_default = Option.is_some default;
-              }
+            let type_ =
+              reject_specification_only_in_signature ~at:(Written type_.id)
+                (elaborate_parameter_type context type_)
+            in
+            Some { Types.name = name.text; mode; type_; has_default = Option.is_some default }
         | Self_parameter _ | Parameter_error -> None)
       written.parameters
   in
   let output =
     match written.result with
     | None -> Types.Returns Types.unit
-    | Some (Returns result) -> Types.Returns (elaborate_type context result)
-    | Some (Lends result) -> Types.Lends (elaborate_type context result)
+    | Some (Returns result) ->
+        Types.Returns
+          (reject_specification_only_in_signature ~at:(Written result.id)
+             (elaborate_type context result))
+    | Some (Lends result) ->
+        Types.Lends
+          (reject_specification_only_in_signature ~at:(Written result.id)
+             (elaborate_type context result))
   in
   let clause_parameters =
     Option.to_list (Option.map (fun (mode, type_) -> { name = Some "self"; mode; type_ }) receiver)
@@ -1056,11 +1075,7 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
       uses;
       costs = list_constant_costs written.clauses;
       modifies = list_modified_parts modifies_entries;
-      specification_only =
-        Well_known.is Model owner
-        || Types.mentions_specification_only_type parameters output
-        || Option.is_some
-             (Option.bind receiver (fun (_, self) -> Types.find_specification_only_type self));
+      specification_only = written.is_proof;
       capture_free_parameters = Types.list_capture_free_parameters parameters;
     },
     modifies_entries )
@@ -1115,7 +1130,8 @@ let elaborate_fields context (written : Syntax.field list) =
             | None -> field_type
             | Some specification_type ->
                 report_error_type context
-                  (Specification_only_field { at = Written type_.id; type_ = specification_type })
+                  (Specification_only_type
+                     { at = Written type_.id; type_ = specification_type; place = Field_place })
           in
           Some
             { Types.field_name = name.text; field_type; field_has_default = Option.is_some default }
@@ -1611,8 +1627,20 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                     let _, self_type = elaborate_type_head context path head in
                     { context with self_type = Some self_type }
               in
-              make_elaborated_interface context
-                (Constant_interface { constant_type = elaborate_type context type_ })
+              let constant_type =
+                let elaborated = elaborate_type context type_ in
+                match Types.find_specification_only_type elaborated with
+                | None -> elaborated
+                | Some specification_type ->
+                    report_error_type context
+                      (Specification_only_type
+                         {
+                           at = Written type_.id;
+                           type_ = specification_type;
+                           place = Constant_place;
+                         })
+              in
+              make_elaborated_interface context (Constant_interface { constant_type })
           | Test { uses; _ } ->
               make_elaborated_interface context
                 (Test_interface
@@ -1630,13 +1658,19 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                    })
           | Theorem { name; generics; parameters; clauses; _ } ->
               let signature : Syntax.signature =
-                { name = Plain_name name; generics; parameters; result = None; clauses }
+                {
+                  is_proof = true;
+                  name = Plain_name name;
+                  generics;
+                  parameters;
+                  result = None;
+                  clauses;
+                }
               in
               let elaborated, _ =
                 elaborate_signature context ~owner:path ~head:[] ~self_type:None signature
               in
-              make_elaborated_interface context
-                (Theorem_interface { elaborated with specification_only = true })
+              make_elaborated_interface context (Theorem_interface elaborated)
           | Law_proof { trait_; law; type_; _ } -> (
               let generics, for_type = elaborate_type_head context path type_ in
               match elaborate_trait_reference context trait_ with

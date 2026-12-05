@@ -221,7 +221,9 @@ let check_signature cursor (signature : Syntax.signature) =
 
 let check_function_definition cursor (definition : Syntax.function_definition) =
   check_signature cursor definition.signature;
-  check_block cursor { plain with is_function_body = true } definition.body
+  check_block cursor
+    { plain with is_function_body = true; is_specification = definition.signature.is_proof }
+    definition.body
 
 let check_fields cursor (fields : Syntax.field list) =
   List.iter

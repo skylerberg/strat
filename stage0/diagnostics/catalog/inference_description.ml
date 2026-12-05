@@ -1014,14 +1014,14 @@ let describe : Inference.t -> Nodes.description = function
                  "`%s` is a theorem, so it is called only in specifications and proofs, which are \
                   not compiled."
                  name
-           | Mentions specification_type ->
+           | Proof_function_call ->
                Printf.sprintf
-                 "`%s` mentions `%s`, which exists only in specifications, so it is called only in \
-                  specifications."
-                 name (Types.show specification_type)
-           | Specification_function_call ->
-               Printf.sprintf
-                 "`%s` is for specifications only, so it is called only in specifications." name))
+                 "`%s` is a `proof fn`, so it is called only in specifications and proofs." name))
+  | Proof_function_as_value { at = origin; callee } ->
+      make Specification_only (Build.at origin)
+        (say
+           (Printf.sprintf "`%s` is a `proof fn`, so it is used only in specifications and proofs."
+              (Build.show_callee callee)))
   | Not_an_integer_operand { at = origin; operator; excluded } ->
       make No_impl (Build.at origin)
         (say

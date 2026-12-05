@@ -73,7 +73,7 @@ type not_callee =
 type not_data = Function_type | Handle | Shared_state | Type_parameter
 type empty_literal = Empty_list | Empty_map
 type integer_operator = Bitwise | Shift | Complement
-type specification_call = Theorem_call | Mentions of Types.ty | Specification_function_call
+type specification_call = Theorem_call | Proof_function_call
 type specification_subject = Binding_subject of Source.origin | Value_subject
 
 type undetermined =
@@ -307,6 +307,7 @@ type t =
   | Type_for_value_argument of { at : Source.origin }
   | Value_for_type_argument of { at : Source.origin }
   | Specification_call_in_code of { at : Source.origin; callee : Path.t; call : specification_call }
+  | Proof_function_as_value of { at : Source.origin; callee : Path.t }
   | Not_an_integer_operand of { at : Source.origin; operator : integer_operator; excluded : shown }
   | Shift_amount_not_unsigned of { at : Source.origin; excluded : shown }
   | Try_error_mismatch of { at : Source.origin; output_error : Types.ty; error : Types.ty }

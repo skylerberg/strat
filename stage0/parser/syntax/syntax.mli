@@ -241,6 +241,7 @@ and parameter_kind =
 type result = Returns of type_expression | Lends of type_expression
 
 type signature = {
+  is_proof : bool;
   name : definition_name;
   generics : generic_parameter list;
   parameters : parameter list;
