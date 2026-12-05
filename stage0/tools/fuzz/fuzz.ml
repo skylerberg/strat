@@ -153,7 +153,7 @@ let judge : Diagnostic.Code.t -> verdict = function
   | Parser
       ( Let_else_brace | Nesting_too_deep | Repeated_clause | Function_type_names | Misplaced_assert
       | Misplaced_proof | Misplaced_loop_exit | Echo_in_specification | Reserved_specification_name
-        )
+      | Not_in_proof_function )
   | Lexer _ | Resolve _ | Package _ | Prover _ | Capabilities _ | Ownership _ | Usage _ | Patterns _
   | Types _ | Too_many_diagnostics ->
       Grammar_accepts
