@@ -23,7 +23,6 @@ val check_measured_recursion :
   Obligation.location ->
   edge:Catalog.Prover.recursive_edge ->
   State.clauses ->
-  is_self_call:bool ->
   callee_entry:State.symbolic_state ->
   unit
 
@@ -33,7 +32,6 @@ val check_recursive_call :
   origin:Source.origin ->
   path:Path.t ->
   State.clauses ->
-  is_self_call:bool ->
   callee_entry:State.symbolic_state ->
   unit
 

@@ -295,28 +295,19 @@ let describe_obligation = function
           say
             (Printf.sprintf "Naming `%s` as a value reaches back here, and %s" (Path.show path)
                without_smaller_part))
-  | Recursion_may_not_end { edge = Direct_call call; is_self_call = true } ->
-      describe_recursive_call call
-      @ [
-          Text
-            " may not end: give the function a `decreases` clause for the prover to show that the \
-             recursion ends.";
-        ]
-  | Recursion_may_not_end { edge = Direct_call call; is_self_call = false } ->
+  | Recursion_may_not_end { edge = Direct_call call } ->
       capitalize (describe_call call)
       @ [
           Text
             " may not end: it calls back here, and both need a `decreases` clause for the prover \
              to show that the recursion ends.";
         ]
-  | Recursion_may_not_end { edge = Function_value path; is_self_call } ->
+  | Recursion_may_not_end { edge = Function_value path } ->
       say
         (Printf.sprintf
-           "Naming `%s` as a value reaches back here, and the recursion may not end: %s for the \
-            prover to show that the recursion ends."
-           (Path.show path)
-           (if is_self_call then "give the function a `decreases` clause"
-            else "both functions need a `decreases` clause"))
+           "Naming `%s` as a value reaches back here, and the recursion may not end: both \
+            functions need a `decreases` clause for the prover to show that the recursion ends."
+           (Path.show path))
   | Uncompared_recursion { call } ->
       capitalize (describe_call call)
       @ [
@@ -326,7 +317,7 @@ let describe_obligation = function
         ]
   | Measure_may_not_decrease { edge; measures } ->
       (match edge with
-        | Direct_call call -> capitalize (describe_call { call with callee = None })
+        | Direct_call call -> capitalize (describe_call call)
         | Function_value path ->
             [ Description.Text (Printf.sprintf "Naming `%s` as a value" (Path.show path)) ])
       @ Description.Text " may not decrease `"

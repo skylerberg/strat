@@ -96,7 +96,7 @@ type obligation =
   | Bit_vector_assertion_may_fail of { clause : quoted }
   | Desugared_assertion_may_fail of { call : call }
   | Recursion_without_smaller_part of { call : call; passage : passage; is_self_call : bool }
-  | Recursion_may_not_end of { edge : recursive_edge; is_self_call : bool }
+  | Recursion_may_not_end of { edge : recursive_edge }
   | Uncompared_recursion of { call : call }
   | Measure_may_not_decrease of { edge : recursive_edge; measures : quoted list }
   | Recursion_through_impl of { call : call; impl : recursion_impl }

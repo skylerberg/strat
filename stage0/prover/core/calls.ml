@@ -73,9 +73,8 @@ let oblige_preconditions (symbolic_state : State.symbolic_state) (callee : Calle
     (contract : State.contract) ~location ~origin ~path ~substitution_of ~recursive_callee
     ~read_entry_state =
   Option.iter
-    (fun recursive ->
+    (fun _ ->
       Termination.check_recursive_call symbolic_state location ~origin ~path contract.callee_clauses
-        ~is_self_call:(Path.equal recursive symbolic_state.environment.node)
         ~callee_entry:(read_entry_state symbolic_state contract.callee_clauses))
     recursive_callee;
   let oblige_each (clauses : State.clauses) (entry : State.symbolic_state) requirements
