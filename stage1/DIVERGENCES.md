@@ -156,7 +156,6 @@ probe, so the test has nothing to read.
 | "a specification learns nothing from a function value that may abort" | As above. | Regression |
 | "a specification learns nothing from a result past the allocation limit" | As above. | Regression |
 | "a specification-only function learns nothing from a function that may abort" | As above. | Regression |
-| "a var changed through a field passed mut must meet its invariant" | stage1 does not check a type's invariant after a field of a `var` is changed through a `mut` argument. | Regression |
 | "an ensures that an early return breaks is reported at the `?` that returns" | stage1 reports the failed `ensures` without citing the clause. | Regression |
 | "an ensures that the `else` of a `let ... else` breaks is reported at its `return`" | stage1 also reports a failure at the binding, and cites no clause. | Regression |
 | "concurrent early exits preserve invariants of disjoint fields and allow sibling races" | stage1 reports the `ensures` at two returns where stage0 reports it at one. | Regression |
