@@ -3019,6 +3019,36 @@ let () =
       expect_one_termination_failure
         ~says:"Naming `app.main.has_negative` as a value reaches back here"
         Fixtures.Prover.tree_searched_through_a_function_that_makes_its_argument);
+  Harness.test "a function named as a value decreases its measure under its parameter's requires"
+    (fun () ->
+      expect_proven
+        Fixtures.Prover.count_down_named_where_the_requires_of_its_parameter_bounds_its_level);
+  Harness.test "a function named as a value may not decrease where its parameter's requires allows"
+    (fun () ->
+      expect_one_termination_failure
+        ~says:"Naming `app.main.count_down` as a value may not decrease `level`."
+        Fixtures.Prover.count_down_named_where_the_requires_of_its_parameter_allows_its_level);
+  Harness.test
+    "a parameter's requires bounds a named function's measure by a mut argument as passed"
+    (fun () ->
+      expect_proven
+        Fixtures.Prover.drain_named_where_the_requires_of_its_parameter_reads_a_mut_parameter);
+  Harness.test "a function named into a local decreases its measure for every input" (fun () ->
+      expect_one_termination_failure
+        ~says:"Naming `app.main.count_down` as a value may not decrease `level`."
+        Fixtures.Prover.count_down_named_into_a_local);
+  Harness.test "a function without a measure named by a function with one may not end" (fun () ->
+      if
+        not
+          (List.exists
+             (String.includes
+                ~affix:
+                  "Naming `app.main.count_up` as a value reaches back here, and the recursion may \
+                   not end: both functions need a `decreases` clause")
+             (list_termination_messages Fixtures.Prover.count_up_named_by_a_function_with_a_measure))
+      then Harness.fail "expected the naming of count_up to be rejected");
+  Harness.test "a type's method named as a value decreases its measure like a function" (fun () ->
+      expect_proven Fixtures.Prover.level_method_named_where_the_requires_of_its_parameter_bounds_it);
   Harness.test "a compare that compares lists of its own type ends through `max` and `min`"
     (fun () ->
       expect_codes Fixtures.Prover.tree_compare_comparing_its_lists_of_children

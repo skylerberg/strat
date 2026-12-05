@@ -95,6 +95,7 @@ module Code : sig
     | Misplaced_loop_exit
     | Echo_in_specification
     | Reserved_specification_name
+    | Not_in_proof_function
 
   type resolve =
     | Unknown_name

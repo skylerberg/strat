@@ -722,6 +722,51 @@ fn oblige_known_requires(
   Ok(conjoin_quoted_terms(mut query.arena, required))
 }
 
+fn has_measured_recursion(environment: ProofEnvironment, known: KnownFunction) -> Bool {
+  match known {
+    NamedFunction(contract, group_member: Some(_), ..) =>
+      !environment.measures.is_empty() || !contract.callee_clauses.decreases_clauses.is_empty()
+    NamedFunction(group_member: None, ..) | OwnCallback(..) => false
+  }
+}
+
+fn check_named_recursion(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  invoked: SymbolicState,
+  location: diagnostics.Location,
+  known: KnownFunction,
+  entries: List[logic.Term],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let NamedFunction(function, contract, substitutions, group_member: Some(_), ..) = known else {
+    return Ok(Unit)
+  }
+  let clauses = contract.callee_clauses
+  let callee_entry = make_entry_state(
+    scope,
+    invoked.condition,
+    clauses,
+    number_terms(entries),
+    apply_clause_substitution(substitutions, clauses.inherited, clauses.bindings),
+  )
+  check_measured_recursion(
+    mut query,
+    context,
+    environment,
+    scope,
+    symbolic_state: invoked,
+    location: location,
+    decreases_clauses: clauses.decreases_clauses,
+    callee_scope: callee_entry.scope,
+    callee_entry: callee_entry.symbolic_state,
+    edge: diagnostics.RecursiveEdge.FunctionValue(function),
+  )
+}
+
 fn check_escaping_callback(
   query: mut Query,
   context: ProverContext,
@@ -734,9 +779,11 @@ fn check_escaping_callback(
 ) -> Result[Unit, ProverAbort]
   uses Panic, RunForever
 {
-  if known_has_requires(known) {
+  let checks_requires = known_has_requires(known)
+  let checks_recursion = has_measured_recursion(environment, known)
+  if scope.makes_obligations && (checks_requires || checks_recursion) {
     let supposed = suppose(mut query, scope, symbolic_state, label: "called").symbolic_state
-    let args = declare_callback_arguments(
+    let entries = declare_callback_arguments(
       mut query,
       context,
       environment,
@@ -744,21 +791,35 @@ fn check_escaping_callback(
       symbolic_state: supposed,
       inputs: function_type.parameters,
     )?
-    let _ = oblige_known_requires(
-      mut query,
-      context,
-      environment,
-      scope,
-      symbolic_state: supposed,
-      location: location,
-      known: known,
-      use_kind: CallbackUse.NotCalledUse(
-        use_kind: diagnostics.FunctionUse.UsedAsValue(
-          type_value: types.Type.Function(function_type: function_type.copy()),
+    if checks_recursion {
+      check_named_recursion(
+        mut query,
+        context,
+        environment,
+        scope,
+        invoked: supposed,
+        location: location,
+        known: known,
+        entries: entries,
+      )?
+    }
+    if checks_requires {
+      let _ = oblige_known_requires(
+        mut query,
+        context,
+        environment,
+        scope,
+        symbolic_state: supposed,
+        location: location,
+        known: known,
+        use_kind: CallbackUse.NotCalledUse(
+          use_kind: diagnostics.FunctionUse.UsedAsValue(
+            type_value: types.Type.Function(function_type: function_type.copy()),
+          ),
         ),
-      ),
-      arguments: args,
-    )?
+        arguments: entries,
+      )?
+    }
   }
   Ok(Unit)
 }
@@ -811,6 +872,9 @@ fn check_passed_callback(
 ) -> Result[Unit, ProverAbort]
   uses Panic, RunForever
 {
+  if !scope.makes_obligations {
+    return Ok(Unit)
+  }
   let known = find_known_callback(query.named_callbacks, scope.callbacks, passed.term)
   let location = locate_source(scope.source, match passed.origin {
       Some(origin) => origin
@@ -836,13 +900,13 @@ fn check_passed_callback(
         Some(known_fn) => known_has_requires(known_fn)
         None => false
       }
-      if has_ensures || known_requires {
+      let checks_contract = has_ensures || known_requires
+      let checks_recursion = match known {
+        Some(known_fn) => has_measured_recursion(environment, known_fn)
+        None => false
+      }
+      if checks_contract || checks_recursion {
         let supposed = suppose(mut query, scope, symbolic_state, label: "called").symbolic_state
-        let unpromised = match known {
-          Some(NamedFunction(function, ..)) => diagnostics.Unpromised.EnsuresMayNotPromise(promiser: function)
-          Some(OwnCallback(name, ..)) => diagnostics.Unpromised.TypeMayNotPromise(name: name.copy())
-          None => diagnostics.Unpromised.NothingPromises
-        }
         let entries = declare_callback_arguments(
           mut query,
           context,
@@ -854,96 +918,115 @@ fn check_passed_callback(
         let refined_requires = read_parameter_requires(mut query, context, environment, stated, arguments: entries)?
         let refined_req_term = conjoin_quoted_terms(mut query.arena, refined_requires)
         let at_call = restrict_state(mut query.arena, supposed.copy(), refined_req_term)
-        let returned_opt = match known {
-          Some(known_fn) => {
-            let required = oblige_known_requires(
+        if checks_recursion && known is Some(known_function) {
+          check_named_recursion(
+            mut query,
+            context,
+            environment,
+            scope,
+            invoked: at_call,
+            location: location,
+            known: known_function,
+            entries: entries,
+          )?
+        }
+        if checks_contract {
+          let unpromised = match known {
+            Some(NamedFunction(function, ..)) => diagnostics.Unpromised.EnsuresMayNotPromise(promiser: function)
+            Some(OwnCallback(name, ..)) => diagnostics.Unpromised.TypeMayNotPromise(name: name.copy())
+            None => diagnostics.Unpromised.NothingPromises
+          }
+          let returned_opt = match known {
+            Some(known_fn) => {
+              let required = oblige_known_requires(
+                mut query,
+                context,
+                environment,
+                scope,
+                symbolic_state: at_call,
+                location: location,
+                known: known_fn,
+                use_kind: CallbackUse.NotCalledUse(use_kind: diagnostics.FunctionUse.PassedForParameter),
+                arguments: entries,
+              )?
+              Some(restrict_unless_proven(mut query.arena, scope, at_call.copy(), precondition: required))
+            }
+            None => None
+          }
+          if has_ensures {
+            let declared = declare_callback_results(
               mut query,
               context,
+              environment,
+              scope,
+              symbolic_state: supposed,
+              inputs: expected.parameters,
+              output: expected.return_type,
+              list_modified: fn(inner_query: mut Query, position: UInt64) {
+                match known {
+                  Some(NamedFunction(function, ..)) =>
+                    list_callee_modified_parts(mut inner_query.callees, inner_query.current, context, function, position)
+                  Some(OwnCallback(..)) => match find_typed_callback(
+                    inner_query.named_callbacks,
+                    scope.callbacks,
+                    passed.term,
+                  ) {
+                    Some(typed) => types.list_modified_parts(typed.function_type.modified_parts, position)
+                    None => types.list_modified_parts(expected.modified_parts, position)
+                  }
+                  None => match passed.value_type {
+                    Function(passed_type) => match types.list_modified_parts(passed_type.modified_parts, position) {
+                      Some(parts) => Some(own parts)
+                      None => types.list_modified_parts(expected.modified_parts, position)
+                    }
+                    _ => types.list_modified_parts(expected.modified_parts, position)
+                  }
+                }
+              },
+              entries: entries,
+            )?
+            if known is Some(known_fn) && returned_opt is Some(returned) {
+              let by_ensures = list_known_ensures(
+                mut query,
+                context,
+                environment,
+                scope,
+                symbolic_state: returned,
+                known: known_fn,
+                entries: entries,
+                exits: declared.exits,
+                result_term: declared.result,
+              )?
+              assume_quoted_clauses(
+                mut query.arena,
+                mut query.facts,
+                mut query.scopes,
+                bound: scope.bound,
+                path_condition: returned.condition,
+                clauses: by_ensures,
+              )
+            }
+            let refined_ensures = read_parameter_ensures(
+              mut query,
+              context,
+              environment,
+              stated,
+              entries,
+              declared.exits,
+              declared.result,
+            )?
+            oblige_quoted_clauses(
+              mut query,
               environment,
               scope,
               symbolic_state: at_call,
               location: location,
-              known: known_fn,
-              use_kind: CallbackUse.NotCalledUse(use_kind: diagnostics.FunctionUse.PassedForParameter),
-              arguments: entries,
-            )?
-            Some(restrict_unless_proven(mut query.arena, scope, at_call.copy(), precondition: required))
-          }
-          None => None
-        }
-        if has_ensures {
-          let declared = declare_callback_results(
-            mut query,
-            context,
-            environment,
-            scope,
-            symbolic_state: supposed,
-            inputs: expected.parameters,
-            output: expected.return_type,
-            list_modified: fn(inner_query: mut Query, position: UInt64) {
-              match known {
-                Some(NamedFunction(function, ..)) =>
-                  list_callee_modified_parts(mut inner_query.callees, inner_query.current, context, function, position)
-                Some(OwnCallback(..)) => match find_typed_callback(
-                  inner_query.named_callbacks,
-                  scope.callbacks,
-                  passed.term,
-                ) {
-                  Some(typed) => types.list_modified_parts(typed.function_type.modified_parts, position)
-                  None => types.list_modified_parts(expected.modified_parts, position)
-                }
-                None => match passed.value_type {
-                  Function(passed_type) => match types.list_modified_parts(passed_type.modified_parts, position) {
-                    Some(parts) => Some(own parts)
-                    None => types.list_modified_parts(expected.modified_parts, position)
-                  }
-                  _ => types.list_modified_parts(expected.modified_parts, position)
-                }
-              }
-            },
-            entries: entries,
-          )?
-          if known is Some(known_fn) && returned_opt is Some(returned) {
-            let by_ensures = list_known_ensures(
-              mut query,
-              context,
-              environment,
-              scope,
-              symbolic_state: returned,
-              known: known_fn,
-              entries: entries,
-              exits: declared.exits,
-              result_term: declared.result,
-            )?
-            assume_quoted_clauses(
-              mut query.arena,
-              mut query.facts,
-              mut query.scopes,
-              bound: scope.bound,
-              path_condition: returned.condition,
-              clauses: by_ensures,
+              clauses: refined_ensures,
+              describe: fn(promise: diagnostics.Quoted) {
+                diagnostics.Obligation.CallbackPromise(promise: promise, unpromised: unpromised.copy())
+              },
             )
           }
-          let refined_ensures = read_parameter_ensures(
-            mut query,
-            context,
-            environment,
-            stated,
-            entries,
-            declared.exits,
-            declared.result,
-          )?
-          oblige_quoted_clauses(
-            mut query,
-            environment,
-            scope,
-            symbolic_state: at_call,
-            location: location,
-            clauses: refined_ensures,
-            describe: fn(promise: diagnostics.Quoted) {
-              diagnostics.Obligation.CallbackPromise(promise: promise, unpromised: unpromised.copy())
-            },
-          )
         }
       }
       Ok(Unit)

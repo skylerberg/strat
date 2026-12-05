@@ -344,7 +344,26 @@ let () =
       Parse_support.expect_body_error Fixtures.Parser_rules.assert_in_a_provide_block
         ~code:Misplaced_assert ~at:"assert");
   Harness.test "echo in a proof" (fun () ->
-      Parse_support.expect_body_error "proof {\n  echo x\n}" ~code:Echo_in_specification ~at:"echo")
+      Parse_support.expect_body_error "proof {\n  echo x\n}" ~code:Echo_in_specification ~at:"echo");
+  Harness.test "a proof fn cannot take mut or own parameters" (fun () ->
+      Parse_support.expect_error "proof fn f(x: mut Int64) -> Int64 { x }"
+        ~code:Not_in_proof_function ~at:"x: mut Int64";
+      Parse_support.expect_error "proof fn f(x: own Int64) -> Int64 { x }"
+        ~code:Not_in_proof_function ~at:"x: own Int64";
+      Parse_support.expect_error "proof fn Box.f(mut self) -> Int64 { 0 }"
+        ~code:Not_in_proof_function ~at:"mut self";
+      Parse_support.expect_error "proof fn Box.f(own self) -> Int64 { 0 }"
+        ~code:Not_in_proof_function ~at:"own self");
+  Harness.test "a proof fn cannot use lends mut" (fun () ->
+      Parse_support.expect_error "proof fn Box.f(self) lends mut Int64 { self.value }"
+        ~code:Not_in_proof_function ~at:"Int64");
+  Harness.test "a proof fn cannot declare uses, cost, or modifies" (fun () ->
+      Parse_support.expect_error "proof fn f() uses Panic {}" ~code:Not_in_proof_function
+        ~at:"uses Panic";
+      Parse_support.expect_error "proof fn f() cost time O(1) {}" ~code:Not_in_proof_function
+        ~at:"cost time O(1)";
+      Parse_support.expect_error "proof fn f(x: Int64) modifies x {}" ~code:Not_in_proof_function
+        ~at:"modifies x")
 
 let () =
   Harness.test "an error in a statement leaves the next one parsed" (fun () ->
