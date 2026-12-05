@@ -239,7 +239,10 @@ and parse_function_type cursor ~clauses:with_clauses =
   List.iter
     (fun (clause : Syntax.clause) ->
       match clause.kind with
-      | Cost { bound = Big_o amount | At_most amount | Exactly amount; _ } -> (
+      | Cost { amortized; expected; bound = Big_o amount | At_most amount | Exactly amount; _ } -> (
+          let clause_span = Cursor.read_span cursor clause.id |> Cursor.make_file_span cursor in
+          if amortized then Cursor.report cursor clause_span Amortized_function_type_cost;
+          if expected then Cursor.report cursor clause_span Expected_function_type_cost;
           match amount.kind with
           | Integer _ -> ()
           | _ ->

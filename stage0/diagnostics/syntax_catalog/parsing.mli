@@ -164,6 +164,8 @@ type problem =
   | Empty_type_arguments
   | Function_type_condition
   | Function_type_cost_bound
+  | Amortized_function_type_cost
+  | Expected_function_type_cost
   | Function_type_needs_names
   | Function_type_extra_names
   | Parenthesized_type

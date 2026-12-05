@@ -212,6 +212,8 @@ module Code = struct
     | Unlisted_capture
     | Copied_modifying_function
     | Misplaced_captures_clause
+    | Potential_requires_opaque
+    | Amortized_without_potential
 
   type patterns = Not_covered | Unreachable_arm | Unreachable_alternative | Refutable
 
@@ -515,6 +517,8 @@ module Code = struct
     | Unlisted_capture -> "unlisted_capture"
     | Copied_modifying_function -> "copied_modifying_function"
     | Misplaced_captures_clause -> "misplaced_captures_clause"
+    | Potential_requires_opaque -> "potential_requires_opaque"
+    | Amortized_without_potential -> "amortized_without_potential"
 
   let name_patterns_code code =
     match code with

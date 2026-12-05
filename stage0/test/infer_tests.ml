@@ -2254,7 +2254,16 @@ let () =
         "A `potential` is an integer, not `String`." );
     ];
   Harness.test "the arguments of log and power and a potential of integers check cleanly" (fun () ->
-      expect_fine Fixtures.Infer.integer_logs_powers_and_potentials)
+      expect_fine Fixtures.Infer.integer_logs_powers_and_potentials);
+  Harness.test "constructing a type with cost potential outside its methods is an error" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.construct_potential_type_outside_methods
+        "types.private_field" ~says:"declares `cost potential`, so only its own methods"
+        ~at:("Bucket(count", 2));
+  Harness.test "mutating a field of a type with cost potential outside its methods is an error"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.mutate_potential_type_field_outside_methods
+        "types.not_assignable" ~says:"declares `cost potential`, so only its own methods"
+        ~at:("bucket.count", 1))
 
 let identity = Fixtures.Infer.identity
 

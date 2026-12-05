@@ -8,7 +8,7 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Discriminant ty -> Some ([ Encoding.sort_of ty ], Int)
   | From_discriminant ty -> Some ([ Int ], Encoding.sort_of ty)
   | Valid ty | Hidden_invariants ty -> Some ([ Encoding.sort_of ty ], Bool)
-  | Rank ty | Capacity ty | Slack ty | Potential ty -> Some ([ Encoding.sort_of ty ], Int)
+  | Rank ty | Capacity ty -> Some ([ Encoding.sort_of ty ], Int)
   | Model (Named { arguments = [ Type element ]; _ } as ty) ->
       Some ([ Encoding.sort_of ty ], Encoding.sort_of (Encoding.make_sequence_type element))
   | Function { callee; type_arguments = [ Type element ] }
@@ -20,7 +20,6 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Callback_cost { sort; _ } -> Some ([ sort ], Int)
   | Bit_count _ | Integer_log -> Some ([ Int ], Int)
   | Integer_power -> Some ([ Int; Int ], Int)
-  | Potential_measure _ -> Some ([], Function_sort 1)
   | Literal { type_; _ } -> Some ([], Encoding.sort_of type_)
   | Block_bytes _ | Method_cost _ | Libc_number _ | Generic_value _ -> Some ([], Int)
   | System _ -> Some ([], Bool)

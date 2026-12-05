@@ -196,6 +196,8 @@ type t =
   | Derives_inferred of { at : Source.origin; written : Source.origin Description.range }
   | Field_not_derivable of { at : Source.origin; written : Source.origin Description.range }
   | Potential_not_plain of { at : Source.origin }
+  | Potential_requires_opaque of { at : Source.origin }
+  | Amortized_without_potential of { at : Source.origin }
   | View_by_value_field of {
       at : Source.origin;
       field : string;

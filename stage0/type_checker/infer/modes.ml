@@ -125,6 +125,23 @@ let check_base_not_view (state : State.state) ~(report_with : mutation option)
       Error ()
   | Some _ | None -> Ok ()
 
+let check_field_not_potential (state : State.state) ~(report_with : mutation option)
+    ~(target : Syntax.expression) (place : Syntax.expression) =
+  match state.tables.resolutions.(place.id) with
+  | Some (Field_access { type_; _ }) -> (
+      match Types.strip_view (State.normalize state type_) with
+      | Types.Named { path; _ } as owner_type
+        when State.declares_potential state path && State.find_owning_type state <> Some path ->
+          Option.iter
+            (fun by ->
+              State.report state
+                (Potential_field_mutation
+                   { at = Written target.id; by; type_ = State.normalize_known state owner_type }))
+            report_with;
+          Error ()
+      | _ -> Ok ())
+  | _ -> Ok ()
+
 let rec check_mutated_place (state : State.state) ~(report_with : mutation option)
     ~(target : Syntax.expression) (place : Syntax.expression) =
   match place.kind with
@@ -134,6 +151,7 @@ let rec check_mutated_place (state : State.state) ~(report_with : mutation optio
           Result.bind (check_base_not_view state ~report_with ~target base) (fun () ->
               match place.kind with
               | Bracket _ -> use_mutable_index state ~report_with place
+              | Member _ -> check_field_not_potential state ~report_with ~target place
               | _ -> Ok ()))
   | _ -> Ok ()
 

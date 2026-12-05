@@ -161,7 +161,8 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Mixed_collection | Tuple_pattern_annotation | Rest_not_last ->
       Unexpected_token
   | Function_type_condition | Value_condition_in_when -> Misplaced_condition
-  | Function_type_cost_bound -> Function_type_cost_bound
+  | Function_type_cost_bound | Amortized_function_type_cost | Expected_function_type_cost ->
+      Function_type_cost_bound
   | Function_type_needs_names | Function_type_extra_names -> Function_type_names
   | Misplaced_potential -> Misplaced_potential
   | Inclusive_range_without_end | Open_range_outside_brackets _ | Open_range_comma
@@ -444,6 +445,14 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
          or `<= 2`, since the type holds a number and not an expression. State a bound that \
          depends on a value in the enclosing function's own `cost` clause, which names the \
          callback's cost as `time(visit)`."
+  | Amortized_function_type_cost ->
+      say
+        "A function type's `cost` is never `amortized`: callers treat amortized bounds like \
+         ordinary `O(...)` bounds."
+  | Expected_function_type_cost ->
+      say
+        "A function type's `cost` is never `expected`: callers treat expected bounds like ordinary \
+         `O(...)` bounds."
   | Function_type_needs_names ->
       say
         "A function type with `requires`, `ensures`, or `modifies` names every input, as in \

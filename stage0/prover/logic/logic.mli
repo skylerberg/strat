@@ -29,9 +29,6 @@ module Symbol : sig
     | Capacity of Types.ty
     | Range_of of Types.ty
     | Model of Types.ty
-    | Slack of Types.ty
-    | Potential of Types.ty
-    | Potential_measure of Types.ty
     | Block_bytes of { type_ : Types.ty; variant : string option }
     | Callback_cost of { metric : Language.Metric.t; sort : sort }
     | Method_cost of {

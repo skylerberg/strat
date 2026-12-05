@@ -98,43 +98,40 @@ let rec check_name (state : State.state) (env : State.env) (value : Syntax.expre
 and check_variant_value state (value : Syntax.expression) type_path variant ~arguments =
   let type_ = Types.Named { path = type_path; arguments } in
   state.tables.resolutions.(value.id) <- Some (Variant_value { type_; variant });
-  match Members.find_variants state.lookups type_path arguments with
-  | Some variants -> (
-      match
-        List.find_opt (fun (written : Types.variant) -> written.variant_name = variant) variants
-      with
-      | Some { fields = None; _ } -> type_
-      | Some { fields = Some [ field ]; _ } ->
-          Solver.flatten state
-            (Bound { at = Written value.id; of_type = None })
-            (Types.Function
-               {
-                 parameters = [ (Language.Mode.Own, field.field_type) ];
-                 return_type = type_;
-                 uses = Types.no_capabilities;
-                 costs =
-                   [
-                     {
-                       amortized = false;
-                       expected = false;
-                       resource = Metric Time;
-                       bound = Order_of;
-                     };
-                   ];
-                 modifies = [];
-                 may_modify_captures = false;
-               })
-      | Some { fields = Some fields; _ } ->
-          State.make_error_type state
-            (Variant_with_fields_as_function
-               {
-                 at = Written value.id;
-                 variant;
-                 fields = List.map (fun (field : Types.field) -> field.field_name) fields;
-               })
-      | None ->
-          State.make_error_type state (Unknown_variant { at = Written value.id; type_; variant }))
-  | None -> State.make_error_type state (No_variants { at = Written value.id; type_ })
+  if State.declares_potential state type_path && State.find_owning_type state <> Some type_path then
+    State.make_error_type state
+      (Potential_construction
+         { at = Core.Written value.id; type_ = State.normalize_known state type_ })
+  else
+    match Members.find_variants state.lookups type_path arguments with
+    | Some variants -> (
+        match
+          List.find_opt (fun (written : Types.variant) -> written.variant_name = variant) variants
+        with
+        | Some { fields = None; _ } -> type_
+        | Some { fields = Some [ field ]; _ } ->
+            Solver.flatten state
+              (Bound { at = Written value.id; of_type = None })
+              (Types.Function
+                 {
+                   parameters = [ (Language.Mode.Own, field.field_type) ];
+                   return_type = type_;
+                   uses = Types.no_capabilities;
+                   costs = [ { resource = Metric Time; bound = Order_of } ];
+                   modifies = [];
+                   may_modify_captures = false;
+                 })
+        | Some { fields = Some fields; _ } ->
+            State.make_error_type state
+              (Variant_with_fields_as_function
+                 {
+                   at = Written value.id;
+                   variant;
+                   fields = List.map (fun (field : Types.field) -> field.field_name) fields;
+                 })
+        | None ->
+            State.make_error_type state (Unknown_variant { at = Written value.id; type_; variant }))
+    | None -> State.make_error_type state (No_variants { at = Written value.id; type_ })
 
 and check_field state (value : Syntax.expression) base_type (member : Syntax.name) =
   let report_unknown () =

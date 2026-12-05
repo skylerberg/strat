@@ -452,10 +452,6 @@ let () =
       expect_signature_mismatch
         Fixtures.Interface.walk_impl_dropping_the_time_clause_of_its_callback
         ~declared:"`each(self, visit: (fn(Int64) cost time O(1)))`");
-  Harness.test "an impl's callback type cannot drop `amortized` from its trait's cost" (fun () ->
-      expect_signature_mismatch
-        Fixtures.Interface.walk_impl_dropping_amortized_from_the_cost_of_its_callback
-        ~declared:"`each(self, visit: (fn(Int64) cost amortized time O(1)))`");
   Harness.test "an impl's callback type cannot bound the allocations that its trait's does not"
     (fun () ->
       expect_signature_mismatch
@@ -1533,4 +1529,10 @@ let () =
         "types.signature_mismatch"
         ~says:
           "`measure` must have the signature `proof fn measure(self) -> Int64` that `Measure` \
-           declares.")
+           declares.");
+  Harness.test "a public type with cost potential must be opaque" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.public_non_opaque_type_with_potential
+        "types.potential_requires_opaque" ~says:"must be `public opaque type`");
+  Harness.test "cost amortized is rejected outside methods of a type with cost potential" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.amortized_free_function
+        "types.amortized_without_potential" ~says:"declares `cost potential`")

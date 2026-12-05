@@ -2,7 +2,6 @@ type call_amount = {
   call : Catalog.Prover.quoted;
   callee : Path.t;
   states_cost : bool;
-  counts_potential : bool;
   counter : Costs.counter;
   amount : Logic.term;
 }
@@ -35,10 +34,6 @@ val spend_contract_call :
   Callee.definition ->
   State.contract ->
   State.passed list ->
-  changed:(int * Logic.term) list ->
-  result:Logic.term ->
-  result_type:Types.ty ->
-  final:Logic.term option ->
   is_recursive:bool ->
   bind_state:(State.clauses -> State.symbolic_state) ->
   State.symbolic_state
@@ -47,22 +42,12 @@ val spend_call_without_a_contract :
   State.symbolic_state -> Callee.t -> State.passed list -> State.symbolic_state
 
 val spend_indirect_call :
-  before:State.symbolic_state ->
   after:State.symbolic_state ->
   location:Obligation.location ->
   Types.function_type ->
   Logic.term ->
   State.passed list ->
-  changed:(int * Logic.term) list ->
-  result_type:Types.ty ->
-  result:Logic.term ->
   State.symbolic_state
 
 val spend_intrinsic :
-  State.symbolic_state ->
-  Intrinsic.operation ->
-  State.passed list ->
-  changed:(int * Logic.term) list ->
-  result_type:Types.ty ->
-  result:Logic.term ->
-  State.symbolic_state
+  State.symbolic_state -> Intrinsic.operation -> State.passed list -> State.symbolic_state

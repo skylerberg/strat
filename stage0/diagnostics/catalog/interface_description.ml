@@ -485,6 +485,18 @@ let describe : Interface.t -> Nodes.description = function
            "A type that declares a `cost potential` is not `Plain`: an implicit copy would \
             duplicate the potential, and a caller could spend it twice. Derive `Copyable`, whose \
             `copy()` pays for the potential of the copy.")
+  | Potential_requires_opaque { at = origin } ->
+      make Potential_requires_opaque (Build.at origin)
+        (say
+           "A public type that declares a `cost potential` must be `public opaque type`, so other \
+            packages cannot construct it or mutate its fields without accounting for its \
+            potential.")
+  | Amortized_without_potential { at = origin } ->
+      make Amortized_without_potential (Build.at origin)
+        (say
+           "`cost amortized` is allowed only on methods of a type that declares `cost potential`. \
+            Callers treat an amortized bound like an ordinary `O(...)` bound, so write `cost` \
+            without `amortized`.")
   | View_by_value_field { at = origin; field; field_type; failure } ->
       let shown = Types.show field_type in
       make Cannot_derive (Build.at origin)

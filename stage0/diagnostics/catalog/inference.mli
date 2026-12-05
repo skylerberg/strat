@@ -156,6 +156,7 @@ type t =
   | Variant_without_fields of { at : Source.origin; variant : string }
   | Not_a_record_construction of { at : Source.origin; type_ : Types.ty }
   | Opaque_construction of { at : Source.origin; type_ : Types.ty }
+  | Potential_construction of { at : Source.origin; type_ : Types.ty }
   | Mut_base_of_with of { at : Source.origin }
   | Unknown_label of { label : Source.origin; written : string; owner : owner option }
   | Positional_after_labeled of { argument : Source.origin }
@@ -259,6 +260,7 @@ type t =
   | Ambiguous_method_call of { at : Source.origin; type_ : Types.ty; name : string }
   | Index_not_mutable of { at : Source.origin; by : mutation; self_type : Types.ty; assigns : bool }
   | View_written of { at : Source.origin; by : mutation; view : Source.origin }
+  | Potential_field_mutation of { at : Source.origin; by : mutation; type_ : Types.ty }
   | Mutation_in_formula of { at : Source.origin; by : mutation }
   | Captured_mutation of { at : Source.origin; by : mutation; name : string }
   | Unmodifiable_capture of { at : Source.origin; name : string; is_captured : bool }

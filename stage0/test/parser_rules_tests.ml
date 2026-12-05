@@ -276,9 +276,12 @@ let () =
       Parse_support.expect_error "fn f()\n  cost amortized allocations <= 0\n{}"
         ~code:Amortized_bound ~at:"amortized";
       Parse_support.expect_error "fn f(visit: fn())\n  cost amortized calls(visit) O(1)\n{}"
-        ~code:Amortized_bound ~at:"amortized";
-      Parse_support.expect_error "fn f(visit: (fn() cost amortized allocations == 0)) {}"
         ~code:Amortized_bound ~at:"amortized");
+  Harness.test "a function type's cost is neither amortized nor expected" (fun () ->
+      Parse_support.expect_error "fn f(visit: (fn() cost amortized time O(1))) {}"
+        ~code:Function_type_cost_bound ~at:"cost";
+      Parse_support.expect_error "fn f(visit: (fn() cost expected time O(1))) {}"
+        ~code:Function_type_cost_bound ~at:"cost");
   Harness.test "a loop's cost is not expected" (fun () ->
       Parse_support.expect_body_error "while a\n  cost expected time O(1)\n{}" ~code:Loop_cost_bound
         ~at:"cost");

@@ -67,12 +67,6 @@ type unbounded =
       counts_units : bool;
     }
   | Changing_cost of { is_amortized : bool; call : quoted; values : changed_part list }
-  | Uncounted_potential of {
-      metric : Language.Metric.t;
-      callee : Path.t;
-      call : quoted;
-      is_editable : bool;
-    }
   | Unbounded_iteration
 
 type postcondition_moment = At_return | Where_lent | At_lend_end
@@ -156,7 +150,6 @@ type obligation =
   | Generated_check_may_fail of { check : Ghost.generated_check; moment : moment option }
 
 type construct =
-  | Potential_of_elements
   | Metric_of_non_trait_method of Language.Metric.t
   | Calls_target
   | Elements_of of Types.ty
