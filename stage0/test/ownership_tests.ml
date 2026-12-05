@@ -201,7 +201,41 @@ let () =
   Harness.test "the fields of a constructor are evaluated in the order written" (fun () ->
       expect_fine (functions ^ Fixtures.Ownership.counted_built_with_count_first));
   Harness.test "an operand that is a copy does not view its place" (fun () ->
-      expect_fine (functions ^ Fixtures.Ownership.copied_operand_beside_a_bump))
+      expect_fine (functions ^ Fixtures.Ownership.copied_operand_beside_a_bump));
+  Harness.test "a later argument can mutate or read a local passed `mut` to the outer call"
+    (fun () ->
+      expect_fine
+        (functions
+       ^ "fn f(items: mut List[Int64]) {\n\
+         \  measure(mut items, count: grow(mut items))\n\
+         \  measure(mut items, count: items.length())\n\
+          }\n"));
+  Harness.test "a later argument can mutate a direct field passed `mut` to the outer call"
+    (fun () ->
+      expect_fine
+        (functions
+       ^ "type Holder(items: List[Int64])\n\
+          fn f(holder: mut Holder) {\n\
+         \  measure(mut holder.items, count: grow(mut holder.items))\n\
+          }\n"));
+  Harness.test "a later argument cannot move a local passed `mut` to the outer call" (fun () ->
+      expect_one_diagnostic
+        (functions
+       ^ "fn consume(items: own List[Int64]) -> UInt64 { items.length() }\n\
+          fn f(items: own List[Int64]) {\n\
+         \  var owned = own items\n\
+         \  measure(mut owned, count: consume(own owned))\n\
+          }\n")
+        "ownership.use_after_move");
+  Harness.test "a later argument cannot return a view of a local passed `mut` to the outer call"
+    (fun () ->
+      expect_one_diagnostic
+        (functions
+       ^ "fn view_of(items: List[Int64]) -> view List[Int64] { items }\n\
+          fn f(items: mut List[Int64]) {\n\
+         \  take(mut items, viewed: view_of(items))\n\
+          }\n")
+        "ownership.conflicting_loan")
 
 let () =
   let shelf = Fixtures.Ownership.shelf in
