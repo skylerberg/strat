@@ -114,6 +114,7 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Nesting_too_deep _ | Chain_too_long _ -> Nesting_too_deep
   | Misspelled_cost_word _ -> Cost_word
   | Echo_in_specification -> Echo_in_specification
+  | Not_in_proof_function _ -> Not_in_proof_function
   | Loop_exit_outside_loop _ | Loop_exit_across_lambda _ -> Misplaced_loop_exit
   | Misplaced_callback_requires | Misplaced_callback_ensures -> Misplaced_callback_contract
   | Misplaced_proof -> Misplaced_proof
@@ -225,6 +226,15 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
            (String.concat ", " (List.map (fun word -> "`" ^ word ^ "`") words))
            found)
   | Echo_in_specification -> say "`echo` is not allowed in specifications, which never run."
+  | Not_in_proof_function syntax ->
+      say
+        (match syntax with
+        | Proof_mut_parameter -> "A `proof fn` parameter cannot be `mut`: a `proof fn` never runs."
+        | Proof_own_parameter -> "A `proof fn` parameter cannot be `own`: a `proof fn` never runs."
+        | Proof_lends -> "A `proof fn` cannot use `lends mut`: a `proof fn` never runs."
+        | Proof_uses -> "A `proof fn` cannot declare `uses`: a `proof fn` never runs."
+        | Proof_cost -> "A `proof fn` cannot declare `cost`: a `proof fn` never runs."
+        | Proof_modifies -> "A `proof fn` cannot declare `modifies`: a `proof fn` never runs.")
   | Loop_exit_outside_loop word ->
       say (Printf.sprintf "`%s` is only allowed in a loop." (show_loop_exit word))
   | Loop_exit_across_lambda word ->

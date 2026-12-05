@@ -303,14 +303,36 @@ let oblige_known_requires (symbolic_state : State.symbolic_state) location
     arguments
     ~describe:(describe_requirement location known ~use)
 
+let has_measured_recursion (symbolic_state : State.symbolic_state) : State.known_function -> bool =
+  function
+  | Named { contract; group_member = Some _; _ } ->
+      symbolic_state.environment.measures <> [] || contract.callee_clauses.decreases <> []
+  | Named { group_member = None; _ } | Own _ -> false
+
+let check_named_recursion (invoked : State.symbolic_state) location (known : State.known_function)
+    entries =
+  match known with
+  | Named { path; contract; substitution_of; group_member = Some _; _ } ->
+      let clauses = contract.callee_clauses in
+      Termination.check_measured_recursion invoked location ~edge:(Function_value path) clauses
+        ~callee_entry:
+          (Contracts.make_entry_state invoked clauses ~arguments:(number entries)
+             ~substitution:(substitution_of clauses))
+  | Named { group_member = None; _ } | Own _ -> ()
+
 let check_escaping (symbolic_state : State.symbolic_state) location known
     (function_type : Types.function_type) =
-  if has_requires known then
+  let checks_requires = has_requires known in
+  let checks_recursion = has_measured_recursion symbolic_state known in
+  if symbolic_state.makes_obligations && (checks_requires || checks_recursion) then begin
     let _, supposed = Facts.suppose symbolic_state "called" in
-    ignore
-      (oblige_known_requires supposed location known
-         ~use:(Not_called (Used_as_value (Types.Function function_type)))
-         (declare_arguments supposed function_type.parameters))
+    let entries = declare_arguments supposed function_type.parameters in
+    if checks_recursion then check_named_recursion supposed location known entries;
+    if checks_requires then
+      ignore
+        (oblige_known_requires supposed location known
+           ~use:(Not_called (Used_as_value (Types.Function function_type))) entries)
+  end
 
 let check_read (symbolic_state : State.symbolic_state) term =
   if symbolic_state.makes_obligations && not symbolic_state.is_reading_callback then
@@ -329,56 +351,69 @@ let check_read (symbolic_state : State.symbolic_state) term =
 
 let check_passed (symbolic_state : State.symbolic_state) ~at ~havoc_modified (callee : Callee.t)
     (passed : State.passed) ~arguments =
-  let known = find_known symbolic_state passed.term in
-  let location = Facts.locate symbolic_state (Option.value passed.origin ~default:at) in
-  match
-    (Callee.find_parameter_type symbolic_state.environment callee passed.position, passed.type_)
-  with
-  | Some (Types.Function expected), _ ->
-      let stated =
-        specify_parameter
-          (Callee.find_callback symbolic_state callee passed.position ~known:arguments)
-      in
-      if stated.has_ensures || Option.fold ~none:false ~some:has_requires known then begin
-        let _, supposed = Facts.suppose symbolic_state "called" in
-        let unpromised : Catalog.Prover.unpromised =
-          match known with
-          | Some (Named { path; _ }) -> Ensures_may_not_promise path
-          | Some (Own { name; _ }) -> Type_may_not_promise name
-          | None -> Nothing_promises
+  if not symbolic_state.makes_obligations then ()
+  else
+    let known = find_known symbolic_state passed.term in
+    let location = Facts.locate symbolic_state (Option.value passed.origin ~default:at) in
+    match
+      (Callee.find_parameter_type symbolic_state.environment callee passed.position, passed.type_)
+    with
+    | Some (Types.Function expected), _ ->
+        let stated =
+          specify_parameter
+            (Callee.find_callback symbolic_state callee passed.position ~known:arguments)
         in
-        let list_modified position =
-          match known with
-          | Some (Named { path; _ }) ->
-              Contracts.list_modified_parts symbolic_state.environment path position
-          | Some (Own _) -> (
-              match find_typed symbolic_state passed.term with
-              | Some (known_type, _) -> Types.list_function_modified_parts known_type position
-              | None -> Types.list_function_modified_parts expected position)
-          | None -> (
-              match passed.type_ with
-              | Types.Function passed_type -> (
-                  match Types.list_function_modified_parts passed_type position with
-                  | Some _ as parts -> parts
+        let checks_contract =
+          stated.has_ensures || Option.fold ~none:false ~some:has_requires known
+        in
+        let checks_recursion =
+          Option.fold ~none:false ~some:(has_measured_recursion symbolic_state) known
+        in
+        if checks_contract || checks_recursion then begin
+          let _, supposed = Facts.suppose symbolic_state "called" in
+          let entries = declare_arguments supposed expected.parameters in
+          let at_call = Specification.assume_requires supposed stated entries in
+          if checks_recursion then
+            Option.iter (fun known -> check_named_recursion at_call location known entries) known;
+          if checks_contract then begin
+            let unpromised : Catalog.Prover.unpromised =
+              match known with
+              | Some (Named { path; _ }) -> Ensures_may_not_promise path
+              | Some (Own { name; _ }) -> Type_may_not_promise name
+              | None -> Nothing_promises
+            in
+            let list_modified position =
+              match known with
+              | Some (Named { path; _ }) ->
+                  Contracts.list_modified_parts symbolic_state.environment path position
+              | Some (Own _) -> (
+                  match find_typed symbolic_state passed.term with
+                  | Some (known_type, _) -> Types.list_function_modified_parts known_type position
                   | None -> Types.list_function_modified_parts expected position)
-              | _ -> Types.list_function_modified_parts expected position)
-        in
-        let entries = declare_arguments supposed expected.parameters in
-        Specification.refine supposed location
-          ~by:
-            (Option.map
-               (fun known ->
-                 ( specify_known known,
-                   describe_requirement location known ~use:(Not_called Passed_for_parameter) ))
-               known)
-          stated entries
-          ~havoc:(fun () ->
-            declare_results supposed expected ~havoc_modified ~list_modified entries)
-          ~describe_ensures:(fun promise -> Callback_promise { promise; unpromised })
-      end
-  | _, Types.Function passed_type ->
-      Option.iter (fun known -> check_escaping symbolic_state location known passed_type) known
-  | _, _ -> ()
+              | None -> (
+                  match passed.type_ with
+                  | Types.Function passed_type -> (
+                      match Types.list_function_modified_parts passed_type position with
+                      | Some _ as parts -> parts
+                      | None -> Types.list_function_modified_parts expected position)
+                  | _ -> Types.list_function_modified_parts expected position)
+            in
+            Specification.refine at_call location
+              ~by:
+                (Option.map
+                   (fun known ->
+                     ( specify_known known,
+                       describe_requirement location known ~use:(Not_called Passed_for_parameter) ))
+                   known)
+              stated entries
+              ~havoc:(fun () ->
+                declare_results supposed expected ~havoc_modified ~list_modified entries)
+              ~describe_ensures:(fun promise -> Callback_promise { promise; unpromised })
+          end
+        end
+    | _, Types.Function passed_type ->
+        Option.iter (fun known -> check_escaping symbolic_state location known passed_type) known
+    | _, _ -> ()
 
 let check_impl_contract (symbolic_state : State.symbolic_state) ~havoc_modified ~parameter
     ~function_type ~(own : Mir.callback) ~(trait : parameter_contract) =

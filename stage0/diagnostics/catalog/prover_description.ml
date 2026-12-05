@@ -295,20 +295,19 @@ let describe_obligation = function
           say
             (Printf.sprintf "Naming `%s` as a value reaches back here, and %s" (Path.show path)
                without_smaller_part))
-  | Recursion_may_not_end { call; is_self_call = true } ->
-      describe_recursive_call call
-      @ [
-          Text
-            " may not end: give the function a `decreases` clause for the prover to show that the \
-             recursion ends.";
-        ]
-  | Recursion_may_not_end { call; is_self_call = false } ->
+  | Recursion_may_not_end { edge = Direct_call call } ->
       capitalize (describe_call call)
       @ [
           Text
             " may not end: it calls back here, and both need a `decreases` clause for the prover \
              to show that the recursion ends.";
         ]
+  | Recursion_may_not_end { edge = Function_value path } ->
+      say
+        (Printf.sprintf
+           "Naming `%s` as a value reaches back here, and the recursion may not end: both \
+            functions need a `decreases` clause for the prover to show that the recursion ends."
+           (Path.show path))
   | Uncompared_recursion { call } ->
       capitalize (describe_call call)
       @ [
@@ -316,8 +315,11 @@ let describe_obligation = function
             " may not end: it calls back here, and the prover reads the call without the callee's \
              `decreases` clause.";
         ]
-  | Measure_may_not_decrease { call; measures } ->
-      capitalize (describe_call call)
+  | Measure_may_not_decrease { edge; measures } ->
+      (match edge with
+        | Direct_call call -> capitalize (describe_call call)
+        | Function_value path ->
+            [ Description.Text (Printf.sprintf "Naming `%s` as a value" (Path.show path)) ])
       @ Description.Text " may not decrease `"
         :: join ", " (List.map (fun measure -> [ quote_in measure ]) measures)
       @ [ Text "`." ]
@@ -328,13 +330,6 @@ let describe_obligation = function
             " reaches back here through code that its `impl` inherits from its trait. No measure \
              can be stated for that code, so the recursion cannot be shown to end.";
         ]
-  | Recursion_through_argument (Function_value path) ->
-      say
-        (Printf.sprintf
-           "Naming `%s` as a value reaches back here, and no `decreases` clause is compared \
-            through a function value, so the recursion cannot be shown to end: write it as a \
-            direct call, or leave out the `decreases` clauses for the prover to compare parts."
-           (Path.show path))
   | Recursion_through_argument (Dictionary_through_call { call; owner }) ->
       capitalize (describe_call call)
       @ [

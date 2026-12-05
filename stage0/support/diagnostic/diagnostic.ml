@@ -95,6 +95,7 @@ module Code = struct
     | Misplaced_loop_exit
     | Echo_in_specification
     | Reserved_specification_name
+    | Not_in_proof_function
 
   type resolve =
     | Unknown_name
@@ -395,6 +396,7 @@ module Code = struct
     | Misplaced_loop_exit -> "misplaced_loop_exit"
     | Echo_in_specification -> "echo_in_specification"
     | Reserved_specification_name -> "reserved_specification_name"
+    | Not_in_proof_function -> "not_in_proof_function"
 
   let resolve_name code =
     match code with

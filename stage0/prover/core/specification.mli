@@ -7,6 +7,8 @@ type t = {
   has_ensures : bool;
 }
 
+val assume_requires : State.symbolic_state -> t -> Logic.term list -> State.symbolic_state
+
 val oblige_requires :
   State.symbolic_state ->
   Obligation.location ->
