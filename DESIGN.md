@@ -793,7 +793,8 @@ tests.
 | Rule | Reason |
 |---|---|
 | Structural recursion needs no annotation; other recursion states `decreases`. | An explicit clause for non-structural recursion is more predictable than inferring arbitrary measures, as in Lean. |
-| `decreases` is not tracked through callbacks passed to generic code. | Parametricity tracks sub-values, not arithmetic relationships between arbitrary measures. |
+| A function named as a value is compared as the lambda that calls it. | Both pass the same code, so the prover accepts both or neither. The `requires` of the parameter's function type holds at every invocation, so the comparison stays modular. |
+| `decreases` is not tracked through an `impl` passed for a bound. | Parametricity tracks sub-values, and a bound states no `requires` that relates its methods' inputs to the caller's measure. |
 | Recursion through a derived or inherited trait method is rejected. | Neither declares a measure for the `impl`, and re-proving a trait's provided body per `impl` breaks modular verification. Writing the method in the `impl` supplies the measure. |
 | Comparison-bounded `while` loops and `FiniteCursor` `for` loops have default measures. | Loops counting toward a bound (including `&&`-guarded bounds checks) default to the distance between bounds, as in Dafny, and `FiniteCursor` supplies `remaining()` once for every loop. |
 | Explicit `decreases` measures are always checked, even with `RunForever`. | A written measure is a contract; declaring `RunForever` for one loop must not silently disable termination checks on other loops. |

@@ -18,13 +18,20 @@ val find_law_induction_premise :
 
 val reject_unreached_calls_without_decrease : State.symbolic_state -> unit
 
+val check_measured_recursion :
+  State.symbolic_state ->
+  Obligation.location ->
+  edge:Catalog.Prover.recursive_edge ->
+  State.clauses ->
+  callee_entry:State.symbolic_state ->
+  unit
+
 val check_recursive_call :
   State.symbolic_state ->
   Obligation.location ->
   origin:Source.origin ->
   path:Path.t ->
   State.clauses ->
-  is_self_call:bool ->
   callee_entry:State.symbolic_state ->
   unit
 
