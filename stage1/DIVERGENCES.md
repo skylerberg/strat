@@ -192,7 +192,7 @@ probe, so the test has nothing to read.
 | "a release unit puts each call on the line of the Truss call" | stage1's release unit puts a call's `#line` on the line of the enclosing function, not the line of the Truss call. | Regression |
 | "moving a definition changes only the line numbers of its release unit" | As above. | Regression |
 | "every C line of an allocating assignment is on the line of its Truss call" | stage1 puts the allocation of an allocating assignment on the line before the Truss call's. | Regression |
-| "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration" | stage1 rejects the caller's `mut grid.broken() + 1` with `types.mismatched_integers`, which says that it combines `Int64` with `Int64`. | Regression |
+| "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration" | stage1 accepts the lending method since it stopped reporting `types.lent_value` at a diverging tail. Whether the code it generates meets the claim has not been checked. | Regression |
 | "a call of a lending method that never lends compiles, and the code after it is unreachable" | As above. | Regression |
 | "a program whose capability method lends is not built yet" | stage1 stops with the compiler bug "capability method current cannot lend" instead of refusing the build. | Regression |
 | "a program waits for the signals it is sent" | stage1's program ends with the signal it is sent instead of waiting for it. | Regression |
