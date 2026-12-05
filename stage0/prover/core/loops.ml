@@ -257,14 +257,12 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
     else None
   in
   let entry_model = find_model symbolic_state in
-  let contract =
-    match next.target with
-    | Definition { trait_method = Some _; contract = Some contract; _ } -> contract
-    | Definition { trait_method = Some _; contract = None; _ } ->
-        Facts.raise_unsupported location (Unreadable_cursor cursor_type)
-    | Definition _ | Function_value | Intrinsic _ ->
-        Facts.raise_bug "a loop over `%s` pulls no `Cursor`" (Types.show cursor_type)
-  in
+  (match next.target with
+  | Definition { trait_method = Some _; contract = Some _; _ } -> ()
+  | Definition { trait_method = Some _; contract = None; _ } ->
+      Facts.raise_unsupported location (Unreadable_cursor cursor_type)
+  | Definition _ | Function_value | Intrinsic _ ->
+      Facts.raise_bug "a loop over `%s` pulls no `Cursor`" (Types.show cursor_type));
   let option_type =
     Types.Named { path = Well_known.make_path Option; arguments = [ Types.Type element_type ] }
   in
@@ -288,25 +286,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
       entry_measure
     |> Option.to_list
   in
-  let next_costs =
-    List.concat_map
-      (fun (clauses : State.clauses) -> clauses.costs)
-      (Contracts.list_clause_sets contract)
-  in
-  let states_only_amortized_cost =
-    List.exists
-      (fun (cost : Mir.cost) ->
-        cost.amortized
-        && not
-             (List.exists
-                (fun (other : Mir.cost) -> (not other.amortized) && other.resource = cost.resource)
-                next_costs))
-      next_costs
-  in
-  let holds =
-    if states_only_amortized_cost then for_loop.compute_changed_in symbolic_state
-    else for_loop.compute_changed_by_body symbolic_state
-  in
+  let holds = for_loop.compute_changed_by_body symbolic_state in
   let start, head, iterations, (before, count) =
     start_loop ~holds symbolic_state ~entry clauses
       ~changed:(for_loop.compute_changed_in symbolic_state) ~bind_parts:for_loop.bind_parts

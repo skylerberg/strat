@@ -248,12 +248,7 @@ let write_resolved (symbolic_state : State.symbolic_state) run (place : Mir.plac
             in
             let element = rebuilt replaced in
             if rest <> [] then check_element symbolic_state ~origin part_type element;
-            let after =
-              Intrinsics.write_sequence_element symbolic_state base_type whole index element
-            in
-            Potentials.assume_element_potential_change symbolic_state base_type ~before:whole ~after
-              ~replaced ~written:element;
-            after
+            Intrinsics.write_sequence_element symbolic_state base_type whole index element
         | Range { node; start; stop; origin; _ } ->
             let _, viewed, start, stop =
               Intrinsics.apply_range symbolic_state ~node { origin; type_ = part_type } ~base_type
@@ -843,31 +838,17 @@ and read_provide (symbolic_state : State.symbolic_state) run origin target provi
         ~deep:true
         ~moment:(When_passed { at = location; callee = None }))
     provided;
-  let provider_potential =
-    lazy
-      (List.fold_left
-         (fun total (implementation : Mir.provided) ->
-           Logic.add total
-             (Potentials.compute_potential symbolic_state
-                (Encoding.substitute_type symbolic_state implementation.type_)
-                (read_operand (State.without_obligations symbolic_state) run implementation.value)))
-         Costs.zero provided)
-  in
   State.run_providing symbolic_state provided (fun ~pop inside_provide ->
       let refresh (inside : State.symbolic_state) =
         pop
-          (Potentials.spend_provided
-             (List.fold_left
-                (fun symbolic_state place ->
-                  let root =
-                    { (expand_place symbolic_state run place) with Mir.projections = [] }
-                  in
-                  refresh_place symbolic_state
-                    (compute_place_type symbolic_state run root)
-                    (make_passed_place run root))
-                inside
-                (Mir.list_mut_provided_places provided))
-             provider_potential)
+          (List.fold_left
+             (fun symbolic_state place ->
+               let root = { (expand_place symbolic_state run place) with Mir.projections = [] } in
+               refresh_place symbolic_state
+                 (compute_place_type symbolic_state run root)
+                 (make_passed_place run root))
+             inside
+             (Mir.list_mut_provided_places provided))
       in
       let read = read_providing run ~refresh (fun () -> read_block inside_provide run body) in
       write_assignment run target (Option.map (fun (after, term) -> (refresh after, term)) read))

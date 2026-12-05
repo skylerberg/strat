@@ -50,7 +50,7 @@ and capability =
 and condition = bound_condition list
 and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = capability list
-and cost = { amortized : bool; expected : bool; resource : resource; bound : cost_bound }
+and cost = { resource : resource; bound : cost_bound }
 and modified = { position : int; field_path : string list; is_elements : bool }
 
 and resource =
@@ -126,7 +126,6 @@ let states_no_allocation costs =
   List.exists
     (fun (cost : cost) ->
       cost.resource = Metric Allocations
-      && (not cost.amortized)
       &&
       match cost.bound with
       | No_more_than limit | Exactly_cost limit -> Z.equal limit Z.zero
@@ -680,9 +679,7 @@ let costs_imply ~(provided : cost list) ~(required : cost list) =
     (fun (required : cost) ->
       List.exists
         (fun (provided : cost) ->
-          provided.resource = required.resource
-          && provided.amortized = required.amortized
-          && bound_implies provided.bound required.bound)
+          provided.resource = required.resource && bound_implies provided.bound required.bound)
         provided)
     required
 
@@ -799,9 +796,7 @@ and show_function (function_type : function_type) =
           | No_more_than value -> "<= " ^ Z.to_string value
           | Exactly_cost value -> "== " ^ Z.to_string value
         in
-        Printf.sprintf "cost %s%s %s"
-          (if cost.amortized then "amortized " else "")
-          (show_resource cost.resource) bound)
+        Printf.sprintf "cost %s %s" (show_resource cost.resource) bound)
       function_type.costs
   in
   match (uses, modifies, costs) with

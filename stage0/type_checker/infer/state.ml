@@ -496,3 +496,23 @@ let find_local state (name : Syntax.name) =
 
 let find_local_type state (name : Syntax.name) =
   Option.map (fun (local : local) -> resolve state local.type_) (find_local state name)
+
+let find_owning_type (state : state) =
+  match state.lookups.interface.find_container state.key with
+  | Some container -> (
+      match
+        ( state.lookups.names.read_definition container,
+          state.lookups.interface.read_interface container )
+      with
+      | { kind = Impl _; _ }, Impl_interface { for_type = Types.Named { path; _ }; _ } -> Some path
+      | _ -> None)
+  | None -> (
+      match (state.definition.kind, state.key.path) with
+      | Type_definition _, path -> Some path
+      | _, Method { owner; _ } -> Some owner
+      | _ -> None)
+
+let declares_potential (state : state) path =
+  match Interface.Definition.find_type_interface state.lookups.interface path with
+  | Some interface -> interface.declares_potential
+  | None -> false

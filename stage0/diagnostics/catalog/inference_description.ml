@@ -430,6 +430,12 @@ let describe : Inference.t -> Nodes.description = function
         (say
            (Printf.sprintf "`%s` is opaque, so only its own package can build it."
               (Types.show type_)))
+  | Potential_construction { at = origin; type_ } ->
+      make Private_field (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` declares `cost potential`, so only its own methods can construct it."
+              (Types.show type_)))
   | Mut_base_of_with { at = origin } ->
       make Wrong_mode (Build.at origin)
         (say "`with` takes ownership of its base, so the base is passed `own`, not `mut`.")
@@ -790,6 +796,12 @@ let describe : Inference.t -> Nodes.description = function
         :: say
              "` is a view, and a view is read-only, so nothing is written through it. Write \
               through the place that it views.")
+  | Potential_field_mutation { at = origin; by; type_ } ->
+      make (code_of_mutation by) (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` declares `cost potential`, so only its own methods can mutate its fields."
+              (Types.show type_)))
   | Mutation_in_formula { at = origin; by } ->
       make Not_in_specification (Build.at origin)
         (say

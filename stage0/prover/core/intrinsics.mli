@@ -1,6 +1,3 @@
-val keeps_potential : Intrinsic.operation -> bool
-val make_buffer_slack : Types.ty -> Logic.term -> Logic.term
-
 val havoc_modified_parts :
   State.symbolic_state -> Types.ty -> Logic.term -> Types.modified list -> Logic.term option
 

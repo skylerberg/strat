@@ -334,9 +334,4 @@ let havoc (symbolic_state : State.symbolic_state) (changed : State.changed_part 
   (after, preserved)
 
 let forget_changes (symbolic_state : State.symbolic_state) (changed : State.changed_part list) =
-  let after, _ = havoc symbolic_state changed in
-  let roots =
-    List.sort_uniq compare
-      (List.map (fun (part : State.changed_part) -> (part.root, part.declared_root_type)) changed)
-  in
-  Potentials.spend_forgotten roots ~before:symbolic_state ~after
+  fst (havoc symbolic_state changed)

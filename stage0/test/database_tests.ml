@@ -1656,9 +1656,9 @@ let () =
     [
       ( "app.main",
         Printf.sprintf
-          "use standard.core\n\n\
+          "let items: Set[Int64] = [1]\n\
            type Pair(first: UInt64%s)\n\n\
-           let point: Pair = Pair(first: core.seed().point%s)\n"
+           let point: Pair = Pair(first: items.length()%s)\n"
           fields arguments );
     ]
   in
@@ -1689,7 +1689,7 @@ let () =
      program starts reaches no item through the constant's outdated evaluation" (fun () ->
       let lookups =
         lower_after_edit
-          (make_point_program ~fields:", second: UInt64" ~arguments:", second: core.seed().scale")
+          (make_point_program ~fields:", second: UInt64" ~arguments:", second: items.length()")
       in
       match lookups.list_linked Development [ point ] with
       | [ Evaluated { item; _ } ] when Lowered.Item.equal item point -> ()

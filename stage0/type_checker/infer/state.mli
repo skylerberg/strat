@@ -203,3 +203,5 @@ val find_head : state -> Syntax.expression -> Resolve.head option
 val make_shown : state -> Types.ty -> Catalog.Inference.shown
 val find_local_type : state -> Syntax.name -> Types.ty option
 val find_local : state -> Syntax.name -> local option
+val find_owning_type : state -> Path.t option
+val declares_potential : state -> Path.t -> bool

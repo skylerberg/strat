@@ -1451,9 +1451,7 @@ argument-independent upper bound.
   value, making any enclosing bound that mentions it unbounded.
 - A trait method with its own generic or capability parameters supplies a
   callee cost term only when its bound is an integer literal.
-- `time(...)` is undefined for a method that mutates or returns a type with
-  potential (except derived `Default`, whose body cost includes its value's
-  potential), or for an `impl` method that may diverge. `allocations(...)`
+- `time(...)` is undefined for an `impl` method that may diverge. `allocations(...)`
   and `allocated_bytes(...)` are undefined when the `impl` states no bound
   on that resource.
 - A function with an `==` cost bound may call a callback only if the
@@ -1476,37 +1474,28 @@ fn List[Element].push(mut self, item: own Element)
   cost amortized time O(1)
 ```
 
-- A `cost potential` is a non-negative integer expression over a type's
-  fields. A value's total potential is its own potential plus the potential
-  of its parts; `copy()` pays for the copy's potential. Views hold no
-  potential (potential stays with the owner, so `List[view String]` holds
-  only the list's own potential).
-- **Potential follows ownership:** `own` transfers it, `mut` lends it (with
-  the callee's bound accounting for changes), and read-only access leaves it
-  unchanged.
-- Types with `cost potential` (directly or in fields) cannot be `Plain`; a
-  type parameter bounded by `Plain` has zero potential.
-- `cost amortized` applies only to `O(...)` bounds on `time`, `allocations`,
-  or `allocated_bytes` (never `calls`, `<=`, or `==`). It guarantees that
-  actual cost plus the net potential increase of mutated or returned values
-  is `O(f)`.
-- A function may state both a plain bound and an amortized bound on the same
-  resource; callers use whichever kind matches their own clause.
-- **Amortized callers** count an amortized callee at its declared amortized
-  bound without inspecting its potential changes. For a callee with only a
-  plain bound, they add the callee's bound plus the net potential change of
-  values the call mutates, consumes, or returns. They also count potential
-  introduced directly by value construction and field writes.
-- **Plain callers** count a callee's plain bound when present. A callee may
-  state several plain bounds on one resource; each holds, so a call counts
-  the least of them. When calling
-  an amortized-only callee, they count its bound plus any net potential
-  spent (potential saved by one call may offset potential spent by a later
-  call, but never pays for caller steps). Pushing onto a freshly created
-  empty list therefore satisfies a plain bound.
-- **Capability method `O(...)` bounds** (plain or amortized) include changes
-  in the provider's potential, checked in the `impl`. A `provide` block's
-  enclosing plain bound pays for the provider's initial potential on entry.
+- A `cost potential` is a non-negative integer expression over a type's own
+  fields.
+- A `public` type that declares `cost potential` must be `public opaque type`.
+  Only the type's own methods (associated functions, `self` methods, and trait
+  `impl` methods on the type, including derived `Copyable` and `Default`) may
+  construct it or mutate its fields.
+- Types with `cost potential` (directly or in fields) cannot be `Plain`, since
+  an implicit copy would duplicate potential without paying for it. Explicit
+  `copy()` is a method of the type and pays for the copy's potential.
+- `cost amortized` is allowed only on methods of a type that declares
+  `cost potential`, and applies only to `O(...)` bounds on `time`,
+  `allocations`, or `allocated_bytes` (never `calls`, `<=`, or `==`).
+- Inside a method of a type `T` with `cost potential`, constructing a `T`
+  charges its potential, and mutating a field of a `T` charges the change in
+  `T`'s potential. A `cost amortized` clause accounts for signed potential
+  changes (so a decrease in potential pays for work). A non-amortized `O(...)`
+  clause on a method of `T` charges only non-negative potential increases.
+- **All callers treat `cost amortized` bounds identically to ordinary `O(...)`
+  bounds.** Neither callers nor container types interact with another type's
+  potential. An `O(...)` bound on any function therefore bounds amortized
+  asymptotic cost over a program execution, while `<=`, `==`, and `calls(...)`
+  bounds remain worst-case.
 
 #### Expected costs
 
@@ -1560,10 +1549,10 @@ fn probe(count: UInt64) -> UInt64
   `t` with `core.seed()` replaced by `s`. A theorem called in a `proof`
   block, such as `core.seed_total_is_bounded`, bounds each
   `core.seed_total`.
-- Callers count a callee's plain bound, never its expected bound. A function
-  may state a worst-case plain bound beside one that names `core.seed()`,
-  such as `O(log(n))` beside `O(1 + collisions(core.seed()))`, and callers
-  count the least of them.
+- Callers treat a callee's `cost expected` bound identically to an ordinary
+  `O(...)` bound, counting the least of all stated `O(...)` bounds on that
+  resource. `core.seed()` is internal to `standard` so user code cannot observe
+  the seed to construct adversarial inputs.
 
 ### Function types
 
@@ -1594,8 +1583,8 @@ fn for_each(items: List[Item], visit: (fn(Item) modifies captures uses generic G
   functions whose modified parts for each constrained `mut` parameter are a
   subset of its `modifies` clause.** A function type omitting `modifies`
   for a `mut` parameter accepts any function for that parameter.
-- Function-type cost bounds match only bounds of the same kind (plain with
-  plain, amortized with amortized).
+- Function-type cost bounds cannot be `amortized` or `expected`; any `O(...)`
+  bound on the same resource satisfies an `O(...)` function-type cost bound.
 - Clauses written after a definition's return type belong to the definition,
   not the return type.
 - `requires` and `ensures` in a function type define a callback contract
@@ -1765,7 +1754,7 @@ function type, plus the terms `time(visit)`, `allocations(visit)`,
   | Named function | Constant for `time O(n)`; `n` for `allocations`/`allocated_bytes` `<= n` or `== n` (literal `n`) | Holds when its `ensures` holds |
   | Caller's parameter | Caller's own cost term | Caller's own `visit.ensures` |
 
-  Unbounded or `amortized` callbacks provide no value for the corresponding
+  Unbounded callbacks provide no value for the corresponding
   cost term, leaving any caller bound referencing that term unbounded.
 - **Laws over callback behavior are written as implications over
   `visit.ensures`,** so callbacks satisfying the law inherit the conclusion

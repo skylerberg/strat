@@ -29,9 +29,6 @@ module Symbol = struct
     | Capacity of Types.ty
     | Range_of of Types.ty
     | Model of Types.ty
-    | Slack of Types.ty
-    | Potential of Types.ty
-    | Potential_measure of Types.ty
     | Block_bytes of { type_ : Types.ty; variant : string option }
     | Callback_cost of { metric : Language.Metric.t; sort : sort }
     | Method_cost of {
@@ -397,9 +394,6 @@ let rec show_symbol : symbol -> string = function
   | Capacity ty -> "capacity." ^ Types.show ty
   | Range_of sequence -> "range_of." ^ Types.show sequence
   | Model ty -> "model." ^ Types.show ty
-  | Slack ty -> "slack." ^ Types.show ty
-  | Potential ty -> "potential." ^ Types.show ty
-  | Potential_measure ty -> "potential.measure." ^ Types.show ty
   | Block_bytes { type_; variant } -> "bytes." ^ Types.show type_ ^ "." ^ show_variant variant
   | Callback_cost { metric; sort } -> Language.Metric.show metric ^ "." ^ show_sort sort
   | Method_cost { metric; method_; trait_arguments; self_type } ->

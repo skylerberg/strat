@@ -94,11 +94,16 @@ let find_record_fields state at type_ =
   | type_ -> Error (report_not_a_record type_)
 
 let find_opaque_error (state : State.state) at type_path type_ =
-  if Members.are_fields_visible state.lookups ~package:state.package type_path then None
-  else
+  if not (Members.are_fields_visible state.lookups ~package:state.package type_path) then
     Some
       (State.make_error_type state
          (Opaque_construction { at; type_ = State.normalize_known state type_ }))
+  else if State.declares_potential state type_path && State.find_owning_type state <> Some type_path
+  then
+    Some
+      (State.make_error_type state
+         (Potential_construction { at; type_ = State.normalize_known state type_ }))
+  else None
 
 let make_field_parameters ~keeps_unlisted (fields : Types.field list) =
   List.map

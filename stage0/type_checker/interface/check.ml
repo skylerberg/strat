@@ -614,6 +614,25 @@ let check_proof_bounds (state : Checking.state) (written : Syntax.type_head)
       (List.combine generics impl.impl_generics)
   end
 
+let check_amortized_clauses (state : Checking.state) ~(owner : Path.t option)
+    (clauses : Syntax.clause list) =
+  let owner_declares_potential =
+    match owner with
+    | Some path -> (
+        match Definition.find_type_interface state.lookups path with
+        | Some interface -> interface.declares_potential
+        | None -> false)
+    | None -> false
+  in
+  if not owner_declares_potential then
+    List.iter
+      (fun (clause : Syntax.clause) ->
+        match clause.kind with
+        | Cost { amortized = true; _ } ->
+            Checking.report state (Amortized_without_potential { at = Written clause.id })
+        | _ -> ())
+      clauses
+
 let check (state : Checking.state) =
   let lookups = state.lookups in
   let elaboration = state.elaboration in
@@ -628,7 +647,16 @@ let check (state : Checking.state) =
         (Function { signature; _ } | Method_declaration signature),
         Function_interface written ) -> (
         let name = Names.extract_signature_name signature in
-        match (elaboration.names.read_definition container, lookups.read_interface container) with
+        let container_definition = elaboration.names.read_definition container in
+        let container_interface = lookups.read_interface container in
+        let owner =
+          match (container_definition, container_interface) with
+          | { kind = Impl _; _ }, Impl_interface { for_type = Types.Named { path; _ }; _ } ->
+              Some path
+          | _ -> None
+        in
+        check_amortized_clauses state ~owner signature.clauses;
+        match (container_definition, container_interface) with
         | { kind = Trait _; _ }, Trait_interface trait ->
             let has_body = match definition.kind with Function _ -> true | _ -> false in
             let is_restated =
@@ -645,6 +673,8 @@ let check (state : Checking.state) =
         | _ -> ())
     | Some _, _, _ -> ()
     | None, Function { signature; _ }, Function_interface elaborated ->
+        let owner = match state.key.path with Method { owner; _ } -> Some owner | _ -> None in
+        check_amortized_clauses state ~owner signature.clauses;
         (match signature.name with
         | Member_name (head, _) -> check_method_location state head
         | Plain_name name ->
@@ -690,6 +720,14 @@ let check (state : Checking.state) =
               variants
         | Type_todo -> ());
         check_derives state interface clauses resolved;
+        if interface.declares_potential && visibility = Public then
+          List.iter
+            (fun (clause : Syntax.type_clause) ->
+              match clause.kind with
+              | Potential _ ->
+                  Checking.report state (Potential_requires_opaque { at = Written clause.id })
+              | _ -> ())
+            clauses;
         if visibility = Public then
           check_private_in_public state ~visibility
             (List.concat_map list_mentioned_paths (Types.list_field_types interface))

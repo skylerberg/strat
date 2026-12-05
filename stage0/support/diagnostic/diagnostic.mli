@@ -212,6 +212,8 @@ module Code : sig
     | Unlisted_capture
     | Copied_modifying_function
     | Misplaced_captures_clause
+    | Potential_requires_opaque
+    | Amortized_without_potential
 
   type patterns = Not_covered | Unreachable_arm | Unreachable_alternative | Refutable
 
