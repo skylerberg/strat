@@ -130,8 +130,6 @@ probe, so the test has nothing to read.
 | "a capability parameter takes no written type argument" | As above. | Regression |
 | "a variant that its type does not have is one error" | As above. | Regression |
 | "explicit type arguments give exactly the function's own" | As above. | Regression |
-| "a constant of another type is not a type argument in an expression" | stage1 reports `types.cannot_infer` besides the mismatch of the constant. | Regression |
-| "a constant whose value calls a function is one error as a type argument" | stage1 also reports `types.cannot_infer` at the type argument. | Regression |
 | "a goal whose output cannot be inferred reports no later failure" | stage1 reports `types.unknown_member` before `types.cannot_infer`, in the other order. | Neutral |
 | "a local used as two types is one error, at the second use" | stage1 reports a mismatch at every later use. | Regression |
 | "a lending method lends a place in each branch, and a diverging branch lends nothing" | stage1 rejects the lend of a diverging branch with `types.lent_value`. | Regression |
