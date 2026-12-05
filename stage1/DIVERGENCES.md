@@ -150,7 +150,6 @@ probe, so the test has nothing to read.
 | "a law and a recursion that reach an impl through an associated type's bound are found" | stage1 does not find that the proof of a law assumes that law, so it reports no `prover.circular_proof`. | Regression |
 | "a law is not proven through a derived impl that assumes its argument's laws" | As above. | Regression |
 | "a law is not proven through a generic function named as a value" | As above. | Regression |
-| "a law is not proven through a generic function that assumes its bound's laws" | As above. | Regression |
 | "a law is not proven through a generic impl that assumes its bound's laws" | As above. | Regression |
 | "a law proof that assumes laws proven from its own law is an error" | As above. | Regression |
 | "a lambda whose body may not return gives no fact where it is not called" | stage1 learns the contract of a call that may not return, and proves the assertion that stage0 reports. | Regression |
