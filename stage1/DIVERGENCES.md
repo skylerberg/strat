@@ -191,7 +191,6 @@ probe, so the test has nothing to read.
 | "every C line of an allocating assignment is on the line of its Truss call" | stage1 puts the allocation of an allocating assignment on the line before the Truss call's. | Regression |
 | "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration" | stage1 accepts the lending method since it stopped reporting `types.lent_value` at a diverging tail. Whether the code it generates meets the claim has not been checked. | Regression |
 | "a call of a lending method that never lends compiles, and the code after it is unreachable" | As above. | Regression |
-| "a program whose capability method lends is not built yet" | stage1 stops with the compiler bug "capability method current cannot lend" instead of refusing the build. | Regression |
 | "a program waits for the signals it is sent" | stage1's program ends with the signal it is sent instead of waiting for it. | Regression |
 | "Shared's operations need Tasks except directly in a method of a capability's impl, and its value must be Storable" | stage1 reports only the unmet `Storable` bound, and not the uses of `Tasks` outside a method of a capability's impl. | Regression |
 | "the modules' tests build" | stage1 rejects the standard library's module tests with `types.not_a_value` at methods with type arguments, and with `types.lent_value`. | Regression |
