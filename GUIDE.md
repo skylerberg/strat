@@ -1812,12 +1812,17 @@ type BoundedCounter(value: UInt64, limit: UInt64)
 impl core.Model for BoundedCounter {
   type Value = Integer
 
-  proof fn model(self) -> Integer {
+  proof fn model(self) -> Integer
+    ensures result == self.value
+  {
     self.value
   }
 }
 
-proof fn is_sorted(items: view List[Int64]) -> Bool {
+proof fn is_sorted(items: List[Int64]) -> Bool
+  ensures result == (forall index in 0..items.length() =>
+    index == 0 || items[index - 1] <= items[index])
+{
   forall index in 0..items.length() =>
     index == 0 || items[index - 1] <= items[index]
 }
