@@ -434,7 +434,10 @@ and parse_condition_atoms cursor =
         let bounds = parse_bounds cursor in
         `Bound { Syntax.subject; bounds; id = Cursor.allocate_id_from cursor start }
       end
-      else `Value (parse_binary cursor ~level:(rank_binary (Connective And) + 1) ~open_range:false))
+      else
+        `Value
+          (Cursor.run_nested cursor (fun cursor ->
+               parse_binary cursor ~level:(rank_binary (Connective And) + 1) ~open_range:false)))
 
 and parse_expression_list cursor =
   Cursor.parse_separated cursor ~separator:Comma (fun cursor -> parse_expression cursor)

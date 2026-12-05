@@ -244,6 +244,15 @@ let () =
         ^ "y" ^ String.make 300 ')' ^ " => todo\n  }\n}"
       in
       if list_too_deep text <> [ "parser.nesting_too_deep" ] then Harness.fail "no nesting error");
+  Harness.test "values in nested loop conditions count toward the limit" (fun () ->
+      let text =
+        "fn f() {\n"
+        ^ String.concat "" (List.init 300 (fun _ -> "match x {\n_ => while y invariant z when "))
+        ^ "true"
+        ^ String.concat "" (List.init 300 (fun _ -> " {}\n}\n"))
+        ^ "}"
+      in
+      if list_too_deep text <> [ "parser.nesting_too_deep" ] then Harness.fail "no nesting error");
   Harness.test "nested prefix operators count toward the limit" (fun () ->
       let text = "fn f() {\n  let x = " ^ String.make 300 '!' ^ "y\n}" in
       if list_too_deep text <> [ "parser.nesting_too_deep" ] then Harness.fail "no nesting error");
