@@ -1671,6 +1671,9 @@ let () =
          "types.wrong_mode");
    Harness.test "an assignment through an index calls `assign` without `IndexMut`" (fun () ->
        expect_fine (readings ^ assign ^ Fixtures.Infer.assignment_through_an_index_of_readings));
+   Harness.test "an assignment through an index of a field calls `assign` without `IndexMut`"
+     (fun () ->
+       expect_fine (readings ^ assign ^ Fixtures.Infer.assignment_through_an_index_of_a_field));
    Harness.test "a compound assignment through an index needs `IndexMut`" (fun () ->
        expect_one_diagnostic ~says:"Assign the whole element with `=`."
          (readings ^ assign ^ Fixtures.Infer.compound_assignment_through_an_index_of_readings)
