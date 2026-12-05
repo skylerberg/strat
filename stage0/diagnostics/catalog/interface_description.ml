@@ -30,7 +30,7 @@ let show_signature (signature : Types.signature) =
     (Types.show_output signature.output)
 
 let show_named_signature name (signature : Types.signature) =
-  (if signature.specification_only then "proof fn " else "") ^ name ^ show_signature signature
+  (if signature.is_proof_only then "proof fn " else "") ^ name ^ show_signature signature
 
 let show_property : Types.property -> string = function
   | Copyable -> "is `Copyable`"
@@ -708,8 +708,8 @@ let describe : Interface.t -> Nodes.description = function
         (say
            (Printf.sprintf "`%s` does not implement `%s`, so it has no law of it to keep."
               (Types.show for_type) (Types.show_trait trait)))
-  | Specification_only_type { at = origin; type_; place } ->
-      make Specification_only (Build.at origin)
+  | Proof_only_type { at = origin; type_; place } ->
+      make Proof_only (Build.at origin)
         (say
            (match place with
            | Field_place ->

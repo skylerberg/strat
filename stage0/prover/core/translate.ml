@@ -240,7 +240,7 @@ type entered_function = {
 type run = {
   environment : State.environment;
   signature : Types.signature option;
-  is_specification_only : bool;
+  is_proof_only : bool;
   available : Types.capability_set;
 }
 
@@ -251,9 +251,9 @@ let make_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source :
       (Types.map_signature (Types.substitute_erased substitution))
       (Interface.Impls.read_signature lookups.interface path)
   in
-  let is_specification_only =
+  let is_proof_only =
     match signature with
-    | Some (signature : Types.signature) -> signature.specification_only
+    | Some (signature : Types.signature) -> signature.is_proof_only
     | None -> false
   in
   let uses =
@@ -269,7 +269,7 @@ let make_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source :
          (Types.list_capabilities
             (Conditions.decide_available lookups ~current:path ~condition uses)))
   in
-  let terminates = is_specification_only || not (Types.may_use (Built_in Run_forever) available) in
+  let terminates = is_proof_only || not (Types.may_use (Built_in Run_forever) available) in
   let keeps : State.kept =
     match (ruled_out, condition) with
     | Some capability, _ -> Capabilities [ capability ]
@@ -311,7 +311,7 @@ let make_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source :
       ~inherits_precondition:
         (Option.is_some (Interface.Impls.find_implemented_method lookups.interface path))
   in
-  { environment; signature; is_specification_only; available }
+  { environment; signature; is_proof_only; available }
 
 let resolve_clause_sets (environment : State.environment) (query : Query.t) (source : State.source)
     ~path (contract : Mir.contract) =
@@ -345,13 +345,13 @@ let resolve_clause_sets (environment : State.environment) (query : Query.t) (sou
 
 let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~substitution ~condition
     (contract : Mir.contract) =
-  let { environment; signature; is_specification_only; available } = run in
+  let { environment; signature; is_proof_only; available } = run in
   let lookups = environment.lookups and parameters = contract.parameters in
   let output = match signature with Some { output = Returns ty; _ } -> Some ty | _ -> None in
   let start =
     bind_parameters
-      (State.make_empty_state ~substitution ~is_ghost:is_specification_only ~available environment
-         query source)
+      (State.make_empty_state ~substitution ~is_ghost:is_proof_only ~available environment query
+         source)
       parameters
   in
   let start =

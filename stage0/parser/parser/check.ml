@@ -242,12 +242,12 @@ let check_signature cursor (signature : Syntax.signature) =
   | Some (Returns type_ | Lends type_) -> check_types cursor plain type_
   | None -> ());
   check_clauses cursor signature.clauses;
-  if signature.is_proof then check_proof_signature cursor signature
+  if signature.is_proof_fn then check_proof_signature cursor signature
 
 let check_function_definition cursor (definition : Syntax.function_definition) =
   check_signature cursor definition.signature;
   check_block cursor
-    { plain with is_function_body = true; is_specification = definition.signature.is_proof }
+    { plain with is_function_body = true; is_specification = definition.signature.is_proof_fn }
     definition.body
 
 let check_fields cursor (fields : Syntax.field list) =

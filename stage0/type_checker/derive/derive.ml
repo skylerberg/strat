@@ -1153,7 +1153,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
   let make_order_method ~trait ~name =
     let signature : Syntax.signature =
       {
-        is_proof = false;
+        is_proof_fn = false;
         name = Plain_name (lower_name writer name);
         generics = [];
         parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
@@ -1193,7 +1193,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
         in
         let signature : Syntax.signature =
           {
-            is_proof = false;
+            is_proof_fn = false;
             name = Plain_name (lower_name writer "equal");
             generics = [];
             parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
@@ -1209,7 +1209,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
     | Encode_encoding ->
         let signature : Syntax.signature =
           {
-            is_proof = true;
+            is_proof_fn = true;
             name = Plain_name (lower_name writer "encoding");
             generics = [];
             parameters = [ self_parameter () ];
@@ -1229,7 +1229,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
     | Hash_hash ->
         let signature : Syntax.signature =
           {
-            is_proof = false;
+            is_proof_fn = false;
             name = Plain_name (lower_name writer "hash");
             generics = [];
             parameters =
@@ -1248,7 +1248,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
     | Default_default ->
         let signature : Syntax.signature =
           {
-            is_proof = false;
+            is_proof_fn = false;
             name = Plain_name (lower_name writer "default");
             generics = [];
             parameters = [];
@@ -1271,7 +1271,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
         let sink_type = parameter_type writer (upper_name writer unwritable_sink_parameter) in
         let signature : Syntax.signature =
           {
-            is_proof = false;
+            is_proof_fn = false;
             name = Plain_name (lower_name writer "serialize");
             generics = [ sink_parameter ];
             parameters = [ self_parameter (); named_parameter ~mode:Mut "sink" sink_type ];
@@ -1299,7 +1299,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
         in
         let signature : Syntax.signature =
           {
-            is_proof = false;
+            is_proof_fn = false;
             name = Plain_name (lower_name writer "deserialize");
             generics = [ source_parameter ];
             parameters = [ named_parameter ~mode:Mut "source" source_type ];

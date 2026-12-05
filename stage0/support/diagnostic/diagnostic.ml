@@ -154,7 +154,7 @@ module Code = struct
     | Not_a_record
     | Not_a_tuple_type
     | Unknown_variant
-    | Specification_only
+    | Proof_only
     | Not_in_specification
     | Decided_in_specification
     | Not_structural
@@ -460,7 +460,7 @@ module Code = struct
     | Not_a_tuple_type -> "not_a_tuple_type"
     | Unknown_variant -> "unknown_variant"
     | Not_structural -> "not_structural"
-    | Specification_only -> "specification_only"
+    | Proof_only -> "proof_only"
     | Not_in_specification -> "not_in_specification"
     | Decided_in_specification -> "decided_in_specification"
     | Wrong_receiver -> "wrong_receiver"

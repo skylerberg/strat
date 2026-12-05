@@ -57,7 +57,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
       uses = Types.make_capability_set (list_uses operation);
       costs = [];
       modifies = [];
-      specification_only = false;
+      is_proof_only = false;
       capture_free_parameters = [];
     }
   in
@@ -185,17 +185,14 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
         ~output:(Returns (Types.make_view (make_parameter_type "Wrapper")))
         [ input "storage" (make_storage_type element) ]
   | Buffer Storage_model ->
-      {
-        (with_storage ~output:(Returns (make_sequence_type element)) []) with
-        specification_only = true;
-      }
+      { (with_storage ~output:(Returns (make_sequence_type element)) []) with is_proof_only = true }
   | Buffer Array_model ->
       {
         (make_array_signature
            ~make_output:(fun _ -> Returns (make_sequence_type element))
            (fun array -> [ input "array" array ]))
         with
-        specification_only = true;
+        is_proof_only = true;
       }
   | Buffer Storage_address -> with_storage ~output:(Returns uint64) []
   | Runtime Crash -> make ~output:(Returns Types.Never) [ input "message" Types.string_type ]

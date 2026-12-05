@@ -201,8 +201,7 @@ let may_abort (environment : State.environment) (definition : definition) =
      && Path.equal definition.path definition.declaration
      && not
           (match Contracts.read_signature environment definition.declaration with
-          | Some signature ->
-              signature.specification_only || Types.states_no_allocation signature.costs
+          | Some signature -> signature.is_proof_only || Types.states_no_allocation signature.costs
           | None -> false)
 
 let find_parameter_type (environment : State.environment) (callee : t) index =

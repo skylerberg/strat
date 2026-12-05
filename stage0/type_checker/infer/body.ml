@@ -180,7 +180,7 @@ let check_defaults state env (written : Syntax.parameter list) (signature : Type
 let make_function_env (signature : Types.signature) : State.env =
   {
     output = Some signature.output;
-    specification = signature.specification_only;
+    specification = signature.is_proof_only;
     self = Option.map snd signature.receiver;
     self_mode = classify_self_mode signature;
     loop_element = None;
@@ -201,7 +201,7 @@ let check_function_contract state (written : Syntax.signature) (signature : Type
   let env = make_function_env signature in
   declare_parameters state written.parameters signature;
   check_defaults state
-    { constant_expression with specification = signature.specification_only }
+    { constant_expression with specification = signature.is_proof_only }
     written.parameters signature;
   check_callback_contracts state env written.parameters signature;
   check_clauses state env ~uses:signature.uses written.clauses

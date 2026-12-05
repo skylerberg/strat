@@ -154,7 +154,7 @@ module Code : sig
     | Not_a_record
     | Not_a_tuple_type
     | Unknown_variant
-    | Specification_only
+    | Proof_only
     | Not_in_specification
     | Decided_in_specification
     | Not_structural

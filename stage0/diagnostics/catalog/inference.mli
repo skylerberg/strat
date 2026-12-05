@@ -73,8 +73,8 @@ type not_callee =
 type not_data = Function_type | Handle | Shared_state | Type_parameter
 type empty_literal = Empty_list | Empty_map
 type integer_operator = Bitwise | Shift | Complement
-type specification_call = Theorem_call | Proof_function_call
-type specification_subject = Binding_subject of Source.origin | Value_subject
+type proof_only_call = Theorem_call | Proof_function_call
+type proof_only_subject = Binding_subject of Source.origin | Value_subject
 
 type undetermined =
   | Binding_type
@@ -308,7 +308,7 @@ type t =
   | Type_argument_count of { at : Source.origin; expected : int; given : int }
   | Type_for_value_argument of { at : Source.origin }
   | Value_for_type_argument of { at : Source.origin }
-  | Specification_call_in_code of { at : Source.origin; callee : Path.t; call : specification_call }
+  | Proof_only_call_in_code of { at : Source.origin; callee : Path.t; call : proof_only_call }
   | Proof_function_as_value of { at : Source.origin; callee : Path.t }
   | Not_an_integer_operand of { at : Source.origin; operator : integer_operator; excluded : shown }
   | Shift_amount_not_unsigned of { at : Source.origin; excluded : shown }
@@ -403,9 +403,9 @@ type t =
   | Lambda_arity of { at : Source.origin; given : int; function_type : Types.ty; expected : int }
   | Arm_pattern_count of { at : Source.origin; given : int; expected : int }
   | Not_iterable_quantifier of { at : Source.origin; type_ : shown }
-  | Specification_only_type of {
+  | Proof_only_type of {
       at : Source.origin;
-      subject : specification_subject;
+      subject : proof_only_subject;
       type_ : Types.ty;
       specification_type : Types.ty;
     }

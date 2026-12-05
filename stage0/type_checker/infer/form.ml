@@ -517,18 +517,18 @@ let convert_to_operation : Syntax.operation -> Intrinsic.scalar = function
 
 let is_executable form (condition : Core.expression) =
   let executable = ref true in
-  let is_specification_only (callee : Core.callee) =
+  let is_proof_only (callee : Core.callee) =
     match callee.target with
     | Function { path; _ } -> (
         match Instantiation.find_function_signature form.signatures form.lookups path with
-        | Some signature -> signature.specification_only
+        | Some signature -> signature.is_proof_only
         | _ -> false)
     | Trait_method { trait; name; _ } -> (
         match
           Signatures.read form.signatures form.lookups.interface
             (Method { owner = trait.trait; name })
         with
-        | Some signature -> signature.specification_only
+        | Some signature -> signature.is_proof_only
         | None -> false)
     | Capability_method _ | Intrinsic _ | Indirect _ -> false
   in
@@ -545,7 +545,7 @@ let is_executable form (condition : Core.expression) =
           | Convert { conversion = To_integer | From_integer; _ } ->
               executable := false
           | _ -> ());
-      callee = (fun callee -> if is_specification_only callee then executable := false);
+      callee = (fun callee -> if is_proof_only callee then executable := false);
     }
     condition;
   !executable
@@ -1408,7 +1408,7 @@ and build_collection_literal form (value : Syntax.expression) (elements : Core.e
   | Types.Named { path; _ } when Well_known.find_builtin_type path = Some Array ->
       Collection_literal { elements; construction = Array }
   | Types.Named { path; _ } when Well_known.is Sequence path || Well_known.is Finite_set path ->
-      Collection_literal { elements; construction = Specification_only }
+      Collection_literal { elements; construction = Proof_only }
   | type_ -> raise_bug "a collection literal of type `%s`" (Types.show type_)
 
 and build_converted_literal form (value : Syntax.expression) ~(element : Types.ty)

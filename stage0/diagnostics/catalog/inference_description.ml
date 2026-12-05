@@ -615,7 +615,7 @@ let describe : Inference.t -> Nodes.description = function
         (say "`Self` is a type. Build a value of it, or call one of its methods.")
   | Quantifier_over_type_in_code { at = origin; quantifier } ->
       let keyword = match quantifier with Forall -> "forall" | Exists -> "exists" in
-      make Specification_only (Build.at origin)
+      make Proof_only (Build.at origin)
         (say
            (Printf.sprintf
               "`%s` over a whole type cannot run, so it is only for specifications and the bodies \
@@ -674,7 +674,7 @@ let describe : Inference.t -> Nodes.description = function
       make Not_callable (Build.at origin)
         (say (Printf.sprintf "`%s` is not a function or a type, so it cannot be called." name))
   | Callback_ensures_in_code { at = origin; name } ->
-      make Specification_only (Build.at origin)
+      make Proof_only (Build.at origin)
         (say
            (Printf.sprintf
               "`%s.ensures` names the postcondition of the function passed for `%s`, so it appears \
@@ -1016,9 +1016,9 @@ let describe : Inference.t -> Nodes.description = function
   | Value_for_type_argument { at = origin } ->
       make Argument_kind (Build.at origin)
         (say "A `UInt64` value is given where a type argument is expected.")
-  | Specification_call_in_code { at = origin; callee; call } ->
+  | Proof_only_call_in_code { at = origin; callee; call } ->
       let name = Build.show_callee callee in
-      make Specification_only (Build.at origin)
+      make Proof_only (Build.at origin)
         (say
            (match call with
            | Theorem_call ->
@@ -1030,7 +1030,7 @@ let describe : Inference.t -> Nodes.description = function
                Printf.sprintf
                  "`%s` is a `proof fn`, so it is called only in specifications and proofs." name))
   | Proof_function_as_value { at = origin; callee } ->
-      make Specification_only (Build.at origin)
+      make Proof_only (Build.at origin)
         (say
            (Printf.sprintf "`%s` is a `proof fn`, so it is used only in specifications and proofs."
               (Build.show_callee callee)))
@@ -1304,13 +1304,13 @@ let describe : Inference.t -> Nodes.description = function
         (say
            (Printf.sprintf "A quantifier cannot go over %s: it does not implement `core.Iterable`."
               (show_shown type_)))
-  | Specification_only_type { at = origin; subject; type_; specification_type } ->
+  | Proof_only_type { at = origin; subject; type_; specification_type } ->
       let subject =
         match subject with
         | Binding_subject binding -> [ Description.Text "`"; Build.quote binding; Text "`" ]
         | Value_subject -> [ Text "This value" ]
       in
-      make Specification_only (Build.at origin)
+      make Proof_only (Build.at origin)
         (subject
         @ say
             (if Types.equal type_ specification_type then
