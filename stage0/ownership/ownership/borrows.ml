@@ -229,18 +229,26 @@ let check_body context (actions : Actions.t) moves =
                   then begin
                     let reported = ref false in
                     let check_pair (owner : Actions.borrowed_argument) exclusive also =
-                      if not !reported then
-                        check_disjoint context exclusive also ~on_overlap:(fun () ->
-                            reported := true;
-                            Context.report context
-                              (Arguments_overlap
-                                 {
-                                   at = Context.cover_with_mode_keyword context second.origin;
-                                   exclusive = Context.find_place context exclusive;
-                                   access = owner.access;
-                                   also = Context.find_place context also;
-                                   call = here.origin;
-                                 }))
+                      List.iter
+                        (fun exclusive_place ->
+                          List.iter
+                            (fun also_place ->
+                              if not !reported then
+                                check_disjoint context exclusive_place also_place
+                                  ~on_overlap:(fun () ->
+                                    reported := true;
+                                    Context.report context
+                                      (Arguments_overlap
+                                         {
+                                           at =
+                                             Context.cover_with_mode_keyword context second.origin;
+                                           exclusive = Context.find_place context exclusive;
+                                           access = owner.access;
+                                           also = Context.find_place context also;
+                                           call = here.origin;
+                                         })))
+                            (Dataflow.list_aliased_places context here.views also))
+                        (Dataflow.list_aliased_places context here.views exclusive)
                     in
                     List.iter
                       (fun exclusive -> check_pair first exclusive second.place)
