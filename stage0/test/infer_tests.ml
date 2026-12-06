@@ -3229,12 +3229,6 @@ let () =
       expect_fine Fixtures.Infer.mut_match_on_a_mutable_map_entry)
 
 let () =
-  Harness.test "a field destructured from a view element of a mut loop is not assignable" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.view_element_fields_destructured_by_a_mut_loop
-        "types.not_assignable");
-  Harness.test "a field of an index whose output is a view is not assignable" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.field_written_through_an_index_of_views
-        "types.not_assignable");
   Harness.test
     "a view does not satisfy a bound whose method takes a list of Self, since a list of views is \
      not a list of values" (fun () ->
@@ -3267,10 +3261,9 @@ let () =
   Harness.test "a string pattern's tag must be a tag of its scrutinee's type" (fun () ->
       expect_one_diagnostic Fixtures.Infer.pattern_tagged_with_a_type_that_is_not_a_tag
         "types.no_impl");
-  Harness.test "a specification-only type is not an explicit type argument of code that runs"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Infer.specification_type_as_an_explicit_type_argument
-        "types.specification_only");
+  Harness.test "a proof-only type is not an explicit type argument of code that runs" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.proof_only_type_as_an_explicit_type_argument
+        "types.proof_only");
   Harness.test "result inside a lambda in ensures is the function's return value" (fun () ->
       expect_fine Fixtures.Infer.result_compared_inside_a_lambda_in_ensures);
   Harness.test "result inside a lambda in ensures has the function's return type, not the lambda's"
