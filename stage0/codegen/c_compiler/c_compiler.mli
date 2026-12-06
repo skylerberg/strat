@@ -11,10 +11,11 @@ val find :
 
 val make_fingerprint : t -> Profile.t -> string
 
-type source = { name : string; text_hash : string; read_text : unit -> string }
+type contents = Code | Data
+type source = { name : string; contents : contents; text_hash : string; read_text : unit -> string }
 
 val hash_text : string -> string
-val make_source : name:string -> string -> source
+val make_source : name:string -> contents -> string -> source
 
 type progress = Compiling of { compiled : int; total : int } | Linking of { objects : int }
 
