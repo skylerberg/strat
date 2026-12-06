@@ -398,14 +398,28 @@ let () =
   Codegen_support.test
     "a product that is proven not to overflow is one signed multiplication after its obligation"
     (fun () ->
-      let unit_text = render_unit ~profile:Release Fixtures.Source.calls_on_two_lines "multiply" in
-      let lines = String.split_on_char '\n' unit_text in
-      let find_position affix = List.find_index (fun line -> String.includes ~affix line) lines in
-      match (find_position "TRUSS_CHECK_OBLIGATION(", find_position " = ((int64_t)(l") with
+      let dev_text =
+        render_unit ~profile:Development Fixtures.Source.calls_on_two_lines "multiply"
+      in
+      let dev_lines = String.split_on_char '\n' dev_text in
+      let find_position lines affix =
+        List.find_index (fun line -> String.includes ~affix line) lines
+      in
+      (match
+         ( find_position dev_lines "TRUSS_CHECK_OBLIGATION(",
+           find_position dev_lines " = ((int64_t)(l" )
+       with
       | Some obligation, Some product when obligation < product ->
-          let product_line = List.nth lines product in
+          let product_line = List.nth dev_lines product in
           if
             (not (String.includes ~affix:" * l" product_line))
             || String.includes ~affix:"uint64_t" product_line
           then Codegen_support.fail "the product is not one signed multiplication: %s" product_line
-      | _ -> Codegen_support.fail "no signed multiplication after an obligation in:\n%s" unit_text)
+      | _ -> Codegen_support.fail "no signed multiplication after an obligation in:\n%s" dev_text);
+      let release_text =
+        render_unit ~profile:Release Fixtures.Source.calls_on_two_lines "multiply"
+      in
+      if String.includes ~affix:"TRUSS_CHECK_OBLIGATION(" release_text then
+        Codegen_support.fail "obligation check emitted in release unit:\n%s" release_text;
+      if not (String.includes ~affix:" = ((int64_t)(l" release_text) then
+        Codegen_support.fail "no signed multiplication in release unit:\n%s" release_text)

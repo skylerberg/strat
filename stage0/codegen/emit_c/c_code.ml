@@ -257,17 +257,22 @@ let render_failure_operand (emission : Emission.t) fc operand =
   | Some (text, _) -> text
   | None -> C_runtime.raise_bug "an operand of zero size"
 
-let render_failure_arguments (emission : Emission.t) fc ~message ~length ~site ~reported =
+let render_failure_arguments ?(development_only = false) (emission : Emission.t) fc ~message ~length
+    ~site ~reported =
   [
     render_failure_operand emission fc message;
     render_failure_operand emission fc length;
     (match reported with
+    | Some (Lowered.Constant (Site reported_site)) ->
+        C_values.render_cast (Text "void *")
+          (Emission.render_site ~development_only emission reported_site)
     | Some reported -> render_failure_operand emission fc reported
-    | None -> Emission.render_site emission site);
+    | None -> Emission.render_site ~development_only emission site);
   ]
 
-let render_panic_arguments (emission : Emission.t) fc ~message ~length ~site ~reported ~trace =
-  render_failure_arguments emission fc ~message ~length ~site ~reported
+let render_panic_arguments ?(development_only = false) (emission : Emission.t) fc ~message ~length
+    ~site ~reported ~trace =
+  render_failure_arguments ~development_only emission fc ~message ~length ~site ~reported
   @ [ render_failure_operand emission fc (Option.value trace ~default:(Lowered.Constant Null)) ]
 
 let render_statement (emission : Emission.t) fc (statement : Lowered.statement) : C_text.t =
@@ -313,12 +318,14 @@ let render_statement (emission : Emission.t) fc (statement : Lowered.statement) 
           | None -> render_call_statement call)
       | Discarded | Written _ -> render_call_statement call)
   | Check_obligation { violation; message; site; reported; trace } ->
-      render_call_statement
-        (render_runtime_call "TRUSS_CHECK_OBLIGATION"
-           (C_values.render_comparison emission fc violation
-           :: render_panic_arguments emission fc ~message:(Constant (Bytes message))
-                ~length:(Lowered.make_uint64_constant (String.length message))
-                ~site ~reported ~trace))
+      Development_only
+        (render_call_statement
+           (render_runtime_call "TRUSS_CHECK_OBLIGATION"
+              (C_values.render_comparison emission fc violation
+              :: render_panic_arguments ~development_only:true emission fc
+                   ~message:(Constant (Bytes message))
+                   ~length:(Lowered.make_uint64_constant (String.length message))
+                   ~site ~reported ~trace)))
   | Drop place -> (
       match C_values.render_place emission fc place with
       | None -> C_text.empty

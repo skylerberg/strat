@@ -164,7 +164,6 @@ let render_reference ?item ?name_local (reference : C_text.reference) =
       | None -> C_runtime.raise_bug "local %d is named outside the function that holds it" local)
   | Helper helper -> C_runtime.render_helper_name helper
   | Item item -> render_mangled (mangle_item item)
-  | Byte_constant index -> render_part "Bytes" index
   | Nested_function index -> render_part "Nested" index
   | Nested_body index -> render_part "NestedBody" index
   | Static index -> render_part "Static" index
