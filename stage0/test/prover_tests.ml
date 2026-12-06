@@ -4801,6 +4801,9 @@ let () =
   let is_preserved_invariant (obligation : Prover.Obligation.t) =
     match obligation.obligation with Preserved_invariant _ -> true | _ -> false
   in
+  let is_assertion (obligation : Prover.Obligation.t) =
+    match obligation.obligation with Assertion_may_fail _ -> true | _ -> false
+  in
   let expect_obligation_count ~function_name text ~is_counted expected =
     match List.length (List.filter is_counted (list_obligations ~function_name text)) with
     | actual when actual = expected -> ()
@@ -4820,13 +4823,34 @@ let () =
   Harness.test "a value known valid on each path poses no query after the paths join" (fun () ->
       expect_obligation_count ~function_name:"pick"
         Fixtures.Prover.bag_chosen_on_two_paths_then_passed ~is_counted:is_invariant 0);
+  Harness.test "a value built on each branch of an `if` poses no query after the `if`" (fun () ->
+      expect_obligation_count ~function_name:"pick"
+        Fixtures.Prover.bag_made_on_each_branch_then_passed ~is_counted:is_invariant 0);
   Harness.test "a value known valid before a join that names its path condition stays known valid"
     (fun () ->
       expect_obligation_count ~function_name:"measure"
         Fixtures.Prover.bag_made_before_a_join_that_names_its_path ~is_counted:is_invariant 0);
+  Harness.test "a fact from before a join that names its path condition discharges an assertion"
+    (fun () ->
+      expect_obligation_count ~function_name:"check_after_join"
+        Fixtures.Prover.assertion_after_a_join_that_names_its_path ~is_counted:is_assertion 0);
   Harness.test "a field of a valid value poses no query when it is passed" (fun () ->
       expect_obligation_count ~function_name:"count"
         Fixtures.Prover.field_of_a_shelf_passed_to_a_call ~is_counted:is_invariant 0);
+  Harness.test "a variant field of a matched valid value poses no query when it is passed"
+    (fun () ->
+      expect_obligation_count ~function_name:"count"
+        Fixtures.Prover.variant_field_of_an_option_bag_passed ~is_counted:is_invariant 0);
+  Harness.test "wrapping a valid value in a variant poses no query when it is returned" (fun () ->
+      expect_obligation_count ~function_name:"wrap"
+        Fixtures.Prover.variant_field_of_an_option_bag_passed ~is_counted:is_invariant 0);
+  Harness.test "a constant poses no query for its invariant when it is passed" (fun () ->
+      expect_obligation_count ~function_name:"measure" Fixtures.Prover.constant_bag_passed_to_a_call
+        ~is_counted:is_invariant 0);
+  Harness.test "a value pulled from a cursor poses no query for its invariant in the loop body"
+    (fun () ->
+      expect_obligation_count ~function_name:"trim_pieces"
+        Fixtures.Prover.string_pulled_from_a_cursor_passed ~is_counted:is_invariant 0);
   Harness.test "a value valid on entry to a loop poses no query where the loop passes it" (fun () ->
       expect_obligation_count ~function_name:"reset_each"
         Fixtures.Prover.bag_reset_in_each_iteration ~is_counted:is_invariant 0);

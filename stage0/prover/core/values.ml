@@ -355,6 +355,7 @@ let evaluate_constant (symbolic_state : State.symbolic_state) path substitution 
           Query.declare top_level.query (Logic.Constant (symbol, sort));
           let _, defined_value = Lambdas.run_code ~obliges_witnesses:false empty code ~type_:ty in
           Query.define top_level.query (Logic.Symbol symbol) defined_value;
+          Validity.assume_valid top_level ty (Logic.Symbol symbol);
           if Types.is_empty_substitution substitution && Cycles.is_computed_constant code then
             note_run top_level (Constant path) symbol);
       Logic.Symbol symbol

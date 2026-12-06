@@ -339,7 +339,6 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
       oblige_next_gives_the_model after location ~element:element_type ~has_another ~pulled:element
         ~model ~model_after
   | _ -> ());
-  Validity.assume_valid inside element_type element;
   let through = Intrinsics.append_element inside element_type before element in
   let advance (target : State.symbolic_state) =
     let now = cursor_access.read after in
@@ -352,6 +351,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
       (Loop_costs.spend_step (advance (State.restrict head has_another)))
       symbolic_state.visited
   in
+  Validity.assume_valid inside element_type element;
   let ends, breaks = for_loop.run_body inside element in
   finish_loop symbolic_state ~at:for_loop.for_at clauses
     (Termination.read_loop_measure clauses ~head)

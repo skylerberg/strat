@@ -42,7 +42,7 @@ let merge_known_on_paths (paths : (Logic.term * State.symbolic_state) list) =
   in
   (aliases, lends)
 
-let name_path_condition (symbolic_state : State.symbolic_state) condition =
+let name_path_condition (symbolic_state : State.symbolic_state) ~parent condition =
   match condition with
   | Logic.Boolean _ | Logic.Symbol _ -> condition
   | _ when (not symbolic_state.makes_obligations) || Logic.mentions symbolic_state.bound condition
@@ -51,6 +51,7 @@ let name_path_condition (symbolic_state : State.symbolic_state) condition =
   | _ ->
       let path = Facts.declare_fresh symbolic_state "path" Logic.Bool in
       Facts.define symbolic_state path condition;
+      Query.note_path_parent symbolic_state.query ~child:path ~parent;
       path
 
 let assume_valid_on_every_path (joined : State.symbolic_state) ty
@@ -228,7 +229,9 @@ let join_either ~(outer : State.symbolic_state) ~condition
             after.condition == entered.condition
             && after_otherwise.condition == entered_otherwise.condition
           then outer.condition
-          else name_path_condition outer (Logic.( ||| ) after.condition after_otherwise.condition))
+          else
+            name_path_condition outer ~parent:outer.condition
+              (Logic.( ||| ) after.condition after_otherwise.condition))
        [ (condition, after, None); (Logic.not_ condition, after_otherwise, None) ])
 
 let branch (symbolic_state : State.symbolic_state) condition ~then_ ~else_ ~choose =
@@ -265,12 +268,15 @@ let join ?value_type symbolic_states =
   | [] -> None
   | [ (symbolic_state, value) ] -> Some (symbolic_state, value)
   | (first, _) :: _ ->
+      let conditions =
+        List.map
+          (fun ((symbolic_state : State.symbolic_state), _) -> symbolic_state.condition)
+          symbolic_states
+      in
       let condition =
         name_path_condition first
-          (Logic.disjunction
-             (List.map
-                (fun ((symbolic_state : State.symbolic_state), _) -> symbolic_state.condition)
-                symbolic_states))
+          ~parent:(Query.find_common_parent first.query conditions)
+          (Logic.disjunction conditions)
       in
       Some
         (merge ?value_type ~condition
