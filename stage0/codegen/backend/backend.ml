@@ -206,6 +206,7 @@ let make_batch_source backend ~lock ~make_worker_env index items : C_compiler.so
   | [ (item, text_hash) ] ->
       {
         name = Lowered.Item.to_string item;
+        contents = Code;
         text_hash;
         read_text =
           (fun () ->
@@ -216,6 +217,7 @@ let make_batch_source backend ~lock ~make_worker_env index items : C_compiler.so
       let text_hash = C_compiler.hash_text (String.concat "" ("batch-v1:" :: List.map snd items)) in
       {
         name = Printf.sprintf "batch %d (%d items)" index (List.length items);
+        contents = Code;
         text_hash;
         read_text =
           (fun () ->
@@ -256,11 +258,11 @@ let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
         Mutex.protect lock (fun () -> Memory_layout.compute_shape base_env ty))
   in
   let sources =
-    C_compiler.make_source ~name:"the runtime" (Startup.render_runtime ~tests)
+    C_compiler.make_source ~name:"the runtime" Code (Startup.render_runtime ~tests)
     :: List.mapi (make_batch_source backend ~lock ~make_worker_env) batches
     @ [
-        C_compiler.make_source ~name:"startup" startup;
-        C_compiler.make_source ~name:"sites"
+        C_compiler.make_source ~name:"startup" Code startup;
+        C_compiler.make_source ~name:"sites" Data
           (Emit_c.render_sites_file ~resolve_position:(resolve_position backend)
              (List.concat_map (fun (_, _, sites) -> sites) linked));
       ]
