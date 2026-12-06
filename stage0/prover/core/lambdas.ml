@@ -430,13 +430,12 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
       List.iter
         (fun ((exit_ : State.symbolic_state), returned) ->
           Option.iter
-            (fun term ->
-              Validity.check_valid exit_ location output_type term ~deep:true ~moment:Lambda_result)
+            (fun term -> Validity.check_valid exit_ location output_type term ~moment:Lambda_result)
             returned;
           List.iter
             (fun (local, lent_type, moment) ->
               Option.iter
-                (fun term -> Validity.check_valid exit_ location lent_type term ~deep:true ~moment)
+                (fun term -> Validity.check_valid exit_ location lent_type term ~moment)
                 (Locals.find_opt (Core_local local) exit_.locals))
             (List.map
                (fun (_, local, input_type) ->

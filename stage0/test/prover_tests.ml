@@ -1579,6 +1579,11 @@ let () =
       expect_not_proven
         (span ^ Fixtures.Prover.span_passed_after_breaking_its_invariant)
         "prover.invariant");
+  Harness.test "a value broken on one path must meet its invariant when passed after the join"
+    (fun () ->
+      expect_not_proven
+        (span ^ Fixtures.Prover.span_broken_on_one_path_then_passed)
+        "prover.invariant" ~at:("use_span(range)", 1));
   Harness.test "a private mut self method assumes and preserves its invariant" (fun () ->
       expect_proven (span ^ Fixtures.Prover.private_mut_method_assumes_and_preserves_invariant));
   Harness.test "a private mut self method must preserve its invariant on return" (fun () ->
@@ -4746,19 +4751,29 @@ let () =
     (fun () -> expect_proven (ticker ^ Fixtures.Prover.tick_twice_of_a_countdown_in_constant_time))
 
 let () =
-  let list_obligations text =
+  let list_obligations ~function_name text =
     let packages = Support.setup [ ("app.main", text) ] in
-    let key = List.hd (Support.list_declarations packages (Support.parse_module "app.main")) in
+    let module_ = Support.parse_module "app.main" in
     match
-      Support.read_proofs (Support.make_database packages) (Support.parse_file "app.main") key.key
+      List.find_opt
+        (fun (declaration : Names.declaration) ->
+          declaration.key.path = Path.Top { module_; name = function_name })
+        (Support.list_declarations packages module_)
     with
-    | Obligations { obligations; _ } -> obligations
-    | _ -> Harness.fail "no obligations"
+    | None -> Harness.fail "the program declares no %s" function_name
+    | Some declaration -> (
+        match
+          Support.read_proofs (Support.make_database packages) (Support.parse_file "app.main")
+            declaration.key
+        with
+        | Obligations { obligations; _ } -> obligations
+        | _ -> Harness.fail "no obligations")
   in
   Harness.test "an untriggered fact that the program writes is named when the solver gives up"
     (fun () ->
       let obligations =
-        list_obligations Fixtures.Prover.index_after_a_push_under_an_untriggered_requires
+        list_obligations ~function_name:"pick"
+          Fixtures.Prover.index_after_a_push_under_an_untriggered_requires
       in
       if
         not
@@ -4769,7 +4784,7 @@ let () =
   Harness.test "a call in an ensures poses no query for an invariant that the return proved"
     (fun () ->
       let obligations =
-        list_obligations
+        list_obligations ~function_name:"clear"
           Fixtures.Prover.ensures_calling_a_predicate_on_a_mut_parameter_with_an_invariant
       in
       if
@@ -4780,8 +4795,49 @@ let () =
             | _ -> false)
           obligations
       then Harness.fail "the argument's invariant is posed again");
+  let is_invariant (obligation : Prover.Obligation.t) =
+    match obligation.obligation with Invariant_may_fail _ -> true | _ -> false
+  in
+  let is_preserved_invariant (obligation : Prover.Obligation.t) =
+    match obligation.obligation with Preserved_invariant _ -> true | _ -> false
+  in
+  let expect_obligation_count ~function_name text ~is_counted expected =
+    match List.length (List.filter is_counted (list_obligations ~function_name text)) with
+    | actual when actual = expected -> ()
+    | actual -> Harness.fail "%d obligations, expected %d" actual expected
+  in
+  Harness.test "a `mut` argument poses no query for the invariant that the callee's return proved"
+    (fun () ->
+      expect_obligation_count ~function_name:"add_twice"
+        Fixtures.Prover.bag_passed_after_a_call_that_changes_it ~is_counted:is_invariant 0);
+  Harness.test "a receiver poses no query for its invariant when the lent part was valid at the end"
+    (fun () ->
+      expect_obligation_count ~function_name:"refill"
+        Fixtures.Prover.holder_passed_after_its_lend_ends ~is_counted:is_invariant 0);
+  Harness.test "a value returned where it is built poses its invariant once" (fun () ->
+      expect_obligation_count ~function_name:"make_bag"
+        Fixtures.Prover.bag_returned_where_it_is_built ~is_counted:is_invariant 1);
+  Harness.test "a value known valid on each path poses no query after the paths join" (fun () ->
+      expect_obligation_count ~function_name:"pick"
+        Fixtures.Prover.bag_chosen_on_two_paths_then_passed ~is_counted:is_invariant 0);
+  Harness.test "a value known valid before a join that names its path condition stays known valid"
+    (fun () ->
+      expect_obligation_count ~function_name:"measure"
+        Fixtures.Prover.bag_made_before_a_join_that_names_its_path ~is_counted:is_invariant 0);
+  Harness.test "a field of a valid value poses no query when it is passed" (fun () ->
+      expect_obligation_count ~function_name:"count"
+        Fixtures.Prover.field_of_a_shelf_passed_to_a_call ~is_counted:is_invariant 0);
+  Harness.test "a value valid on entry to a loop poses no query where the loop passes it" (fun () ->
+      expect_obligation_count ~function_name:"reset_each"
+        Fixtures.Prover.bag_reset_in_each_iteration ~is_counted:is_invariant 0);
+  Harness.test "an iteration that ends with a value known valid poses no preserved invariant"
+    (fun () ->
+      expect_obligation_count ~function_name:"reset_each"
+        Fixtures.Prover.bag_reset_in_each_iteration ~is_counted:is_preserved_invariant 0);
   Harness.test "an untriggered fact of the standard library is not named" (fun () ->
-      let obligations = list_obligations Fixtures.Prover.list_index_from_a_map in
+      let obligations =
+        list_obligations ~function_name:"group" Fixtures.Prover.list_index_from_a_map
+      in
       if
         not
           (List.exists

@@ -363,7 +363,7 @@ let evaluate_constant (symbolic_state : State.symbolic_state) path substitution 
 let check_built (symbolic_state : State.symbolic_state) (site : Invocation.site) ty term =
   Validity.check_valid symbolic_state
     (Facts.locate symbolic_state site.origin)
-    ty term ~deep:false ~moment:Built_here
+    ty term ~moment:Built_here
 
 let apply_construct (symbolic_state : State.symbolic_state) (site : Invocation.site) variant
     (field_terms : (string * Logic.term) list) =

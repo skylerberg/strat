@@ -331,7 +331,7 @@ let translate_buffer_operation (symbolic_state : State.symbolic_state) ~(site : 
       in
       Validity.check_valid symbolic_state
         (Facts.locate symbolic_state site.origin)
-        result_type built ~deep:false ~moment:Built_here;
+        result_type built ~moment:Built_here;
       built
   | Storage_address -> (
       match find_scalar_bytes element with
