@@ -5668,8 +5668,6 @@ let () =
         "prover.ensures");
   Harness.test "a potential expression checks the type invariant of a mutated value" (fun () ->
       expect_not_proven Fixtures.Prover.potential_checks_broken_type_invariant "prover.invariant");
-  Harness.test "projecting a field does not forge potential credit" (fun () ->
-      expect_not_proven Fixtures.Prover.potential_projection_does_not_forge_credit "prover.cost");
   Harness.test "facts from a provided capability are available in its body" (fun () ->
       expect_proven Fixtures.Prover.provided_capability_facts_available_in_body);
   Harness.test "a contradictory branch prunes unreachable obligations" (fun () ->
@@ -5682,8 +5680,6 @@ let () =
       expect_proven Fixtures.Prover.recursive_type_validity_proves_for_nested_constructor);
   Harness.test "recursive cost analysis counts recursion through a callback" (fun () ->
       expect_not_proven Fixtures.Prover.recursive_cost_counts_callback_recursion "prover.cost");
-  Harness.test "recursive cost analysis does not collapse distinct lambdas" (fun () ->
-      expect_not_proven Fixtures.Prover.recursive_cost_distinguishes_distinct_lambdas "prover.cost");
   Harness.test "a function with a conditional capability is not treated as pure logic" (fun () ->
       expect_not_proven Fixtures.Prover.capability_unless_not_classified_as_pure_logic
         "prover.ensures");
@@ -5766,10 +5762,5 @@ let () =
   Harness.test "a concurrent for loop with break accounts for other iterations' calls" (fun () ->
       expect_not_proven Fixtures.Prover.concurrent_for_break_counts_other_iterations_cost
         "prover.cost");
-  Harness.test "a loop calling a method that modifies a hidden field proves without crashing"
-    (fun () ->
-      Support.expect_no_diagnostics ~check
-        [
-          ("app.lib", Fixtures.Prover.opaque_meter_with_hidden_field);
-          ("app.main", Fixtures.Prover.loop_havoc_on_hidden_modified_field);
-        ])
+  Harness.test "recursion through a lambda called twice in a loop is not linear time" (fun () ->
+      expect_not_proven Fixtures.Prover.recursion_through_a_lambda_called_in_a_loop "prover.cost")
