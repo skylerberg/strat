@@ -188,10 +188,15 @@ let list_presumed_lines unit_text =
           line := number;
           file := name;
           None
-      | None ->
-          let presumed = { text; file = !file; line = !line } in
-          incr line;
-          Some presumed)
+      | None -> (
+          match Scanf.sscanf_opt text "#line %d%!" (fun number -> number) with
+          | Some number ->
+              line := number;
+              None
+          | None ->
+              let presumed = { text; file = !file; line = !line } in
+              incr line;
+              Some presumed))
     (String.split_on_char '\n' unit_text)
 
 let render_unit ~profile source name =
@@ -221,7 +226,16 @@ let () =
       let unit_text = render_unit ~profile:Release Fixtures.Source.calls_on_two_lines "scale" in
       expect_presumed_at unit_text ~affix:(calls "scale") ~line:1;
       expect_presumed_at unit_text ~affix:(calls "multiply") ~line:2;
-      expect_presumed_at unit_text ~affix:(calls "offset") ~line:3)
+      expect_presumed_at unit_text ~affix:(calls "offset") ~line:3;
+      let file_directives =
+        List.length
+          (List.filter
+             (fun line -> String.includes ~affix:"\"example/main.truss\"" line)
+             (String.split_on_char '\n' unit_text))
+      in
+      if file_directives <> 1 then
+        Codegen_support.fail "expected one #line directive with filename, got %d:\n%s"
+          file_directives unit_text)
 
 let () =
   Codegen_support.test "a development unit has no line control" (fun () ->
