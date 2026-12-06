@@ -30,6 +30,7 @@ val hash : fragment -> string
 type position = { file : string; line : int; column : int }
 
 val render_file :
+  ?shared_types:bool ->
   Memory_layout.env ->
   Profile.t ->
   resolve_position:(Lowered.site -> position) ->
@@ -37,6 +38,7 @@ val render_file :
   string
 
 val render_units :
+  ?shared_types:bool ->
   Memory_layout.env ->
   Profile.t ->
   resolve_position:(Lowered.site -> position) ->
@@ -54,6 +56,7 @@ val render_unit :
   fragment ->
   string
 
+val render_types_header : Memory_layout.env -> Profile.t -> fragment list -> string
 val shared_structs : string
 val render_sites_file : resolve_position:(Lowered.site -> position) -> Lowered.site list -> string
 

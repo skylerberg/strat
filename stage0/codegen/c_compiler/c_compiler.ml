@@ -169,12 +169,18 @@ let make_flags_fingerprint compiler flags =
 let make_fingerprint compiler profile =
   make_flags_fingerprint compiler (list_compile_flags compiler profile Code)
 
-type source = { name : string; contents : contents; text_hash : string; read_text : unit -> string }
+type source = {
+  name : string;
+  contents : contents;
+  uses_header : bool;
+  text_hash : string;
+  read_text : unit -> string;
+}
 
 let hash_text = Blake3.derive_key ~context:"truss 2026-11-22 translation unit text"
 
-let make_source ~name contents text =
-  { name; contents; text_hash = hash_text text; read_text = (fun () -> text) }
+let make_source ?(uses_header = false) ~name contents text =
+  { name; contents; uses_header; text_hash = hash_text text; read_text = (fun () -> text) }
 
 let derive_object_key = Blake3.derive_key ~context:"truss 2026-11-22 object key"
 
@@ -201,7 +207,39 @@ let make_job compiler profile (source : source) =
 
 let partial_objects = Atomic.make 0
 
-let compile_job compiler profile ~on_compiled { source; flags; object_path; is_missing } =
+let with_precompiled_header compiler profile text body =
+  let base =
+    Filename.concat compiler.objects
+      (Printf.sprintf "types.%d.%d" (Unix.getpid ()) (Atomic.fetch_and_add partial_objects 1))
+  in
+  let header_path = base ^ ".h" in
+  let compiled_path, header_flags =
+    if is_clang compiler then
+      let pch_path = header_path ^ ".pch" in
+      (pch_path, [ "-include-pch"; pch_path ])
+    else (header_path ^ ".gch", [ "-include"; header_path ])
+  in
+  File_system.write header_path text;
+  let flags = list_compile_flags compiler profile Code @ list_compilation_directory_flags profile in
+  match
+    Process.run compiler.command (flags @ [ "-x"; "c-header"; header_path; "-o"; compiled_path ])
+  with
+  | 0, _, _ ->
+      let outcome =
+        Fun.protect
+          ~finally:(fun () -> try Sys.remove compiled_path with Sys_error _ -> ())
+          (fun () -> body header_flags)
+      in
+      (if Result.is_ok outcome && Option.is_none (find_variable kept_source_variable) then
+         try Sys.remove header_path with Sys_error _ -> ());
+      outcome
+  | _, out, err ->
+      Error
+        (Printf.sprintf "shared types header does not compile (kept as %s):\n%s%s" header_path out
+           err)
+
+let compile_job compiler profile ~header_flags ~on_compiled
+    { source; flags; object_path; is_missing } =
   if not is_missing then begin
     (try Unix.utimes object_path 0. 0. with Unix.Unix_error _ -> ());
     Ok object_path
@@ -215,9 +253,12 @@ let compile_job compiler profile ~on_compiled { source; flags; object_path; is_m
         (Atomic.fetch_and_add partial_objects 1)
     in
     let partial = base ^ ".o" in
+    let applied_header_flags = if source.uses_header then header_flags else [] in
     let result =
       match
-        compile compiler (flags @ list_compilation_directory_flags profile) ~text ~output:partial
+        compile compiler
+          (flags @ list_compilation_directory_flags profile @ applied_header_flags)
+          ~text ~output:partial
       with
       | Ok () ->
           Sys.rename partial object_path;
@@ -270,10 +311,11 @@ let run_parallel jobs run_job =
 
 type progress = Compiling of { compiled : int; total : int } | Linking of { objects : int }
 
-let compile_objects ?(report_progress = ignore) compiler profile sources =
+let compile_objects ?(report_progress = ignore) ?shared_header compiler profile sources =
   File_system.make_directory compiler.objects;
   let jobs = List.map (make_job compiler profile) sources in
   let missing = List.length (List.filter (fun job -> job.is_missing) jobs) in
+  let needs_header = List.exists (fun job -> job.is_missing && job.source.uses_header) jobs in
   let compiled = Atomic.make 0 in
   let lock = Mutex.create () in
   let report () =
@@ -281,18 +323,24 @@ let compile_objects ?(report_progress = ignore) compiler profile sources =
         report_progress (Compiling { compiled = Atomic.get compiled; total = missing }))
   in
   if missing > 0 then report ();
-  let results =
-    run_parallel jobs
-      (compile_job compiler profile ~on_compiled:(fun () ->
-           Atomic.incr compiled;
-           report ()))
+  let run_with_header header_flags =
+    let results =
+      run_parallel jobs
+        (compile_job compiler profile ~header_flags ~on_compiled:(fun () ->
+             Atomic.incr compiled;
+             report ()))
+    in
+    List.fold_right
+      (fun result acc ->
+        match (result, acc) with
+        | Ok path, Ok paths -> Ok (path :: paths)
+        | Error message, _ | _, Error message -> Error message)
+      results (Ok [])
   in
-  List.fold_right
-    (fun result acc ->
-      match (result, acc) with
-      | Ok path, Ok paths -> Ok (path :: paths)
-      | Error message, _ | _, Error message -> Error message)
-    results (Ok [])
+  match (needs_header, shared_header) with
+  | true, Some read_header ->
+      with_precompiled_header compiler profile (read_header ()) run_with_header
+  | _ -> run_with_header []
 
 let quote_response_word path =
   let buffer = Buffer.create (String.length path + 2) in
@@ -334,8 +382,9 @@ let link_with_dsym_bundle compiler flags ~objects ~output ~bundle =
   File_system.remove lto_objects;
   result
 
-let build_executable ?(report_progress = ignore) ?dsym_bundle compiler profile ~sources ~output =
-  match compile_objects ~report_progress compiler profile sources with
+let build_executable ?(report_progress = ignore) ?dsym_bundle ?shared_header compiler profile
+    ~sources ~output =
+  match compile_objects ~report_progress ?shared_header compiler profile sources with
   | Error message -> Error message
   | Ok objects -> (
       report_progress (Linking { objects = List.length objects });
@@ -372,5 +421,6 @@ module For_testing = struct
       (list_compile_flags compiler profile Code @ list_compilation_directory_flags profile)
       ~text ~output
 
-  let compile_objects compiler profile sources = compile_objects compiler profile sources
+  let compile_objects ?shared_header compiler profile sources =
+    compile_objects ?shared_header compiler profile sources
 end

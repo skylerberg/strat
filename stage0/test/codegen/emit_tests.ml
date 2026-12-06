@@ -531,7 +531,22 @@ let () =
       if (not (String.starts_with ~prefix:"truss__T_" pair_name)) || String.length pair_name <> 29
       then Codegen_support.fail "expected short hashed type name, got %S" pair_name;
       if not (String.includes ~affix:expected c_file) then
-        Codegen_support.fail "no %S in:\n%s" expected c_file);
+        Codegen_support.fail "no %S in:\n%s" expected c_file;
+      let env = Codegen_support.make_shape_env ~extra:[ pair_shape ] () in
+      let fragment = holder env in
+      let header = Emit_c.render_types_header env Development [ fragment ] in
+      let shared_unit =
+        Emit_c.render_file ~shared_types:true env Development
+          ~resolve_position:(fun _ -> failwith "a development unit resolves no site")
+          [ (fragment, External) ]
+      in
+      let pair_struct = Printf.sprintf "struct %s {" pair_name in
+      if not (String.includes ~affix:pair_struct header) then
+        Codegen_support.fail "shared header lacks Pair struct:\n%s" header;
+      if String.includes ~affix:pair_struct shared_unit then
+        Codegen_support.fail "batch unit repeated Pair struct:\n%s" shared_unit;
+      if String.includes ~affix:"truss_runtime_panic" shared_unit then
+        Codegen_support.fail "batch unit repeated runtime declarations:\n%s" shared_unit);
   Codegen_support.test "byte constants emit inline C string literals with no static array"
     (fun () ->
       let printer =
