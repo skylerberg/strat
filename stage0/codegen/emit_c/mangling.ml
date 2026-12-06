@@ -149,6 +149,8 @@ let render_mangled mangled =
   if String.length name <= limit then name
   else String.sub name 0 prefix_length ^ marker "Hash" ^ Blake3.hash_to_hex ~digits:32 name
 
+let render_type_name key = "truss_" ^ marker "T" ^ Blake3.hash_to_hex ~digits:20 (mangle_key key)
+
 let render_reference ?item ?name_local (reference : C_text.reference) =
   let render_part word index =
     match item with
@@ -166,7 +168,7 @@ let render_reference ?item ?name_local (reference : C_text.reference) =
   | Nested_function index -> render_part "Nested" index
   | Nested_body index -> render_part "NestedBody" index
   | Static index -> render_part "Static" index
-  | Type_name key -> render_mangled (mangle_key key)
+  | Type_name key -> render_type_name key
   | Site { definition; offset } ->
       render_mangled
         (marker "Site" ^ mangle_path definition ^ marker "Offset" ^ mangle_number offset)
