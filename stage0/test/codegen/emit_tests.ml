@@ -514,17 +514,22 @@ let () =
                  (Return None);
              ])
       in
+      let env = Codegen_support.make_shape_env ~extra:[ pair_shape ] () in
+      let fragment = holder env in
       let c_file =
-        render_c_file
-          (Codegen_support.make_shape_env ~extra:[ pair_shape ] ())
-          [ (holder, External) ]
+        Emit_c.render_file env Development
+          ~resolve_position:(fun _ -> failwith "a development unit resolves no site")
+          [ (fragment, External) ]
       in
+      let layouts_file = Emit_c.render_layouts_file env [ fragment ] in
       let expected =
         "_Static_assert(sizeof(truss__Type_test__Pair) == 16 && _Alignof(truss__Type_test__Pair) \
          == 8, \"layout\");"
       in
-      if not (String.includes ~affix:expected c_file) then
-        Codegen_support.fail "no %S in:\n%s" expected c_file);
+      if String.includes ~affix:"_Static_assert" c_file then
+        Codegen_support.fail "layout assertion emitted in unit file:\n%s" c_file;
+      if not (String.includes ~affix:expected layouts_file) then
+        Codegen_support.fail "no %S in:\n%s" expected layouts_file);
   Codegen_support.test "emitting the same program twice gives the same C" (fun () ->
       let program = [ (bump, Emit_c.External) ] in
       Codegen_support.expect_string

@@ -239,6 +239,25 @@ let make_batch_source backend ~lock ~make_worker_env index items : C_compiler.so
               fragments);
       }
 
+let make_layouts_source backend ~lock ~make_worker_env sorted_units : C_compiler.source =
+  let text_hash =
+    C_compiler.hash_text
+      (String.concat ""
+         ("layouts-v1:" :: List.map (fun (_, text_hash, _) -> text_hash) sorted_units))
+  in
+  {
+    name = "layouts";
+    contents = Data;
+    text_hash;
+    read_text =
+      (fun () ->
+        let fragments =
+          Mutex.protect lock (fun () ->
+              List.map (fun (item, _, _) -> compile_fragment backend item) sorted_units)
+        in
+        Emit_c.render_layouts_file (make_worker_env ()) fragments);
+  }
+
 let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
   let linked = list_linked backend roots in
   let startup = startup ~initializers:(order_initializers backend linked) in
@@ -265,6 +284,7 @@ let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
         C_compiler.make_source ~name:"sites" Data
           (Emit_c.render_sites_file ~resolve_position:(resolve_position backend)
              (List.concat_map (fun (_, _, sites) -> sites) linked));
+        make_layouts_source backend ~lock ~make_worker_env sorted_units;
       ]
   in
   match

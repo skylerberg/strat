@@ -161,6 +161,67 @@ let write_segment writer ({ site; text } : C_text.segment) =
   in
   write_from 0
 
+let render_type_definitions types local_types buffer =
+  let definitions = ref C_types.Keys.empty in
+  let define_key key =
+    match Key_table.find_opt local_types key with
+    | Some defined -> defined
+    | None -> C_types.map_defined render_type_text (C_types.define types key)
+  in
+  let rec close () =
+    let pending =
+      List.filter (fun key -> not (C_types.Keys.mem key !definitions)) (C_types.list_keys types)
+    in
+    if pending <> [] then begin
+      List.iter
+        (fun key -> definitions := C_types.Keys.add key (define_key key) !definitions)
+        pending;
+      close ()
+    end
+  in
+  close ();
+  let keys = C_types.list_keys types in
+  let read_defined key = C_types.Keys.find key !definitions in
+  List.iter
+    (fun key ->
+      match (read_defined key).definition with
+      | Struct _ ->
+          Buffer.add_string buffer
+            (Printf.sprintf "typedef struct %s %s;\n"
+               (Mangling.render_reference (Type_name key))
+               (Mangling.render_reference (Type_name key)))
+      | Typedef _ | Code_typedef _ -> ())
+    keys;
+  let emitted = ref C_types.Keys.empty in
+  let rec emit_typedef key =
+    if not (C_types.Keys.mem key !emitted) then
+      match (read_defined key).definition with
+      | Struct _ -> ()
+      | (Typedef _ | Code_typedef _) as definition ->
+          emitted := C_types.Keys.add key () !emitted;
+          List.iter emit_typedef (read_defined key).references;
+          Buffer.add_string buffer
+            (match definition with
+            | Typedef c_type ->
+                Printf.sprintf "typedef %s %s;\n" c_type (Mangling.render_reference (Type_name key))
+            | Code_typedef text -> text
+            | Struct _ -> "")
+  in
+  List.iter emit_typedef keys;
+  let rec emit key =
+    if not (C_types.Keys.mem key !emitted) then begin
+      emitted := C_types.Keys.add key () !emitted;
+      match (read_defined key).definition with
+      | Struct { body; holds } ->
+          List.iter emit holds;
+          Buffer.add_string buffer
+            (Printf.sprintf "struct %s {\n%s};\n" (Mangling.render_reference (Type_name key)) body)
+      | Typedef _ | Code_typedef _ -> ()
+    end
+  in
+  List.iter emit keys;
+  keys
+
 let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragment * linkage) list)
     =
   let types = C_types.create env ~owner:None in
@@ -204,26 +265,6 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
           end)
         fragment.prototypes)
     fragments;
-  let definitions = ref C_types.Keys.empty in
-  let define_key key =
-    match Key_table.find_opt local_types key with
-    | Some defined -> defined
-    | None -> C_types.map_defined render_type_text (C_types.define types key)
-  in
-  let rec close () =
-    let pending =
-      List.filter (fun key -> not (C_types.Keys.mem key !definitions)) (C_types.list_keys types)
-    in
-    if pending <> [] then begin
-      List.iter
-        (fun key -> definitions := C_types.Keys.add key (define_key key) !definitions)
-        pending;
-      close ()
-    end
-  in
-  close ();
-  let keys = C_types.list_keys types in
-  let read_defined key = C_types.Keys.find key !definitions in
   let buffer = Buffer.create 4096 in
   Buffer.add_string buffer C_runtime.runtime_declarations;
   Buffer.add_string buffer
@@ -242,62 +283,7 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
   List.iter
     (fun (helper, text) -> if List.mem helper helpers_used then Buffer.add_string buffer text)
     C_runtime.helpers;
-  List.iter
-    (fun key ->
-      match (read_defined key).definition with
-      | Struct _ ->
-          Buffer.add_string buffer
-            (Printf.sprintf "typedef struct %s %s;\n"
-               (Mangling.render_reference (Type_name key))
-               (Mangling.render_reference (Type_name key)))
-      | Typedef _ | Code_typedef _ -> ())
-    keys;
-  let emitted = ref C_types.Keys.empty in
-  let rec emit_typedef key =
-    if not (C_types.Keys.mem key !emitted) then
-      match (read_defined key).definition with
-      | Struct _ -> ()
-      | (Typedef _ | Code_typedef _) as definition ->
-          emitted := C_types.Keys.add key () !emitted;
-          List.iter emit_typedef (read_defined key).references;
-          Buffer.add_string buffer
-            (match definition with
-            | Typedef c_type ->
-                Printf.sprintf "typedef %s %s;\n" c_type (Mangling.render_reference (Type_name key))
-            | Code_typedef text -> text
-            | Struct _ -> "")
-  in
-  List.iter emit_typedef keys;
-  let rec emit key =
-    if not (C_types.Keys.mem key !emitted) then begin
-      emitted := C_types.Keys.add key () !emitted;
-      match (read_defined key).definition with
-      | Struct { body; holds } ->
-          List.iter emit holds;
-          Buffer.add_string buffer
-            (Printf.sprintf "struct %s {\n%s};\n" (Mangling.render_reference (Type_name key)) body)
-      | Typedef _ | Code_typedef _ -> ()
-    end
-  in
-  List.iter emit keys;
-  List.iter
-    (fun key ->
-      let layout =
-        match key with
-        | C_text.Type ty -> Some (Memory_layout.of_type env ty)
-        | Block (ty, variant) -> Some (Memory_layout.lay_out_block env ty variant)
-        | Code _ | Environment _ | Evidence _ | Capabilities _ -> None
-      in
-      Option.iter
-        (fun (layout : Memory_layout.t) ->
-          Buffer.add_string buffer
-            (Printf.sprintf "_Static_assert(sizeof(%s) == %d && _Alignof(%s) == %d, \"layout\");\n"
-               (Mangling.render_reference (Type_name key))
-               layout.size
-               (Mangling.render_reference (Type_name key))
-               layout.alignment))
-        layout)
-    keys;
+  ignore (render_type_definitions types local_types buffer);
   List.iter
     (fun site ->
       Buffer.add_string buffer
@@ -409,6 +395,34 @@ let render_sites_file ~resolve_position:resolve sites =
             (List.assoc position.file file_symbols)
             (String.length position.file) position.line position.column)
         positions)
+
+let render_layouts_file env (fragments : fragment list) =
+  let types = C_types.create env ~owner:None in
+  List.iter
+    (fun (fragment : fragment) -> List.iter (C_types.register types) fragment.types)
+    fragments;
+  let buffer = Buffer.create 4096 in
+  Buffer.add_string buffer C_runtime.runtime_declarations;
+  let keys = render_type_definitions types (Key_table.create 0) buffer in
+  List.iter
+    (fun key ->
+      let layout =
+        match key with
+        | C_text.Type ty -> Some (Memory_layout.of_type env ty)
+        | Block (ty, variant) -> Some (Memory_layout.lay_out_block env ty variant)
+        | Code _ | Environment _ | Evidence _ | Capabilities _ -> None
+      in
+      Option.iter
+        (fun (layout : Memory_layout.t) ->
+          Buffer.add_string buffer
+            (Printf.sprintf "_Static_assert(sizeof(%s) == %d && _Alignof(%s) == %d, \"layout\");\n"
+               (Mangling.render_reference (Type_name key))
+               layout.size
+               (Mangling.render_reference (Type_name key))
+               layout.alignment))
+        layout)
+    keys;
+  Buffer.contents buffer
 
 module For_testing = struct
   let render_name ~item reference = Mangling.render_reference ~item reference

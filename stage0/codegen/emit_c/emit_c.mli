@@ -56,6 +56,7 @@ val render_unit :
 
 val shared_structs : string
 val render_sites_file : resolve_position:(Lowered.site -> position) -> Lowered.site list -> string
+val render_layouts_file : Memory_layout.env -> fragment list -> string
 
 module For_testing : sig
   val render_c : fragment -> string
