@@ -5564,3 +5564,12 @@ let () =
   Harness.test "a type invariant checks preconditions of calls inside it" (fun () ->
       expect_codes Fixtures.Prover.type_invariant_checks_call_preconditions
         [ "prover.ensures"; "prover.invariant" ])
+
+let () =
+  Harness.test "a loop calling a method that modifies a hidden field proves without crashing"
+    (fun () ->
+      Support.expect_no_diagnostics ~check
+        [
+          ("app.lib", Fixtures.Prover.meter_with_a_hidden_field);
+          ("app.main", Fixtures.Prover.loop_modifying_a_hidden_field);
+        ])
