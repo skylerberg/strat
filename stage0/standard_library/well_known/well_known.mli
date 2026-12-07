@@ -8,7 +8,7 @@ type t =
   | After_no_words
   | After_concatenation
   | Concatenation_preserves_divergence
-  | Encodings_diverge
+  | Join_encodings_preserves_laws
   | Seed
   | Run_seed
   | Seed_total

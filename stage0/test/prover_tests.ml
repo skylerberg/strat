@@ -300,6 +300,19 @@ let () =
     "the laws of a derived `Hash` over a sum of fieldless variants and variants with large fields \
      are proven" (fun () ->
       expect_proven Fixtures.Prover.derived_hash_of_a_sum_of_fieldless_and_field_variants);
+  Harness.test "derived Encode law proofs emit no assertion obligations" (fun () ->
+      let database =
+        Support.make_database
+          (Support.setup
+             [ ("app.main", Fixtures.Prover.derived_hash_of_a_sum_of_fieldless_and_field_variants) ])
+      in
+      let assertions =
+        List.filter
+          (fun ((site : Database.proof_site), _) -> site.code = "prover.assertion")
+          (Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ]))
+      in
+      if assertions <> [] then
+        Harness.fail "expected 0 assertion obligations, got %d" (List.length assertions));
   Harness.test "an encoding that skips a field breaks the injective law of `Encode`" (fun () ->
       expect_not_proven Fixtures.Prover.hash_writing_one_of_two_fields "prover.law"
         ~says:"Encode.encoding_is_injective");
