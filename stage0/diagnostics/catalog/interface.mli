@@ -179,8 +179,7 @@ type t =
       bound : Types.trait_reference;
     }
   | Private_in_public of { at : Source.origin; path : Path.t }
-  | Method_outside_package of { at : Source.origin; owner : Path.t; package : Path.package }
-  | Method_outside_module of { at : Source.origin; owner : Path.t }
+  | Method_outside_module of { at : Source.origin; owner : Path.t; home : Path.module_ }
   | System_not_provided of { at : Source.origin; recipient : recipient }
   | No_real_implementation of {
       at : Source.origin;

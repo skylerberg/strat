@@ -864,7 +864,7 @@ a temporary, which is an error.
 
 ```ebnf
 constant      = "let" constant_name ":" type "=" expression ;
-constant_name = LOWER_NAME | type_head "." LOWER_NAME ;
+constant_name = LOWER_NAME | member_head "." LOWER_NAME ;
 ```
 
 ```truss
@@ -914,7 +914,8 @@ public let word: Regex = Regex"[a-z]+"
 ```ebnf
 function      = [ "proof" ] "fn" function_name [ generics ] parameters [ result ]
                 { clause } body ;
-function_name = LOWER_NAME | type_head "." LOWER_NAME ;
+function_name = LOWER_NAME | member_head "." LOWER_NAME ;
+member_head   = UPPER_NAME [ generics ] ;
 type_head     = [ module_path "." ] UPPER_NAME [ generics ] ;
 
 parameters    = "(" list(parameter) ")" ;
@@ -1801,9 +1802,7 @@ fn List[Element].zip[Other](self, other: List[Other]) -> Zipped[Element, Other]
 - The type's generic parameters (with any additional bounds needed by the
   method) appear before `.`, and the method exists only when those bounds
   hold. The method's own generic parameters follow its name.
-- A method must be defined in its type's package, where the type is visible.
-  From another module in the package, qualify the type with its module:
-  `fn hourly.Forecast.summary(self) -> String`.
+- A method or member constant must be defined in its type's module.
 - **Truss has no overloading.** Every method on a type or trait has a unique
   name.
 
@@ -2956,7 +2955,7 @@ trait Ordered: Equal {
   by that method's body (conditionally under the subtrait `impl`'s bounds,
   if any). Callers through either the subtrait bound or the concrete type
   receive the added clauses.
-- **A restating subtrait can be implemented only in the package that owns
+- **A restating subtrait can be implemented only in the module that owns
   the type's supertrait `impl`,** and cannot restate a derived or
   compiler-provided `impl`.
 - **Provided methods:** A trait method with a body is inherited by every
@@ -2972,7 +2971,7 @@ trait Ordered: Equal {
   written for a concrete type (no blanket `impl`s).
 - A generic `impl` places bounds on the implementing type's parameters, as
   in `impl Display for List[Element: Display]`.
-- An `impl` must live in the package of the trait, the implementing type, or
+- An `impl` must live in the module of the trait, the implementing type, or
   the outermost type of one of the trait's type arguments.
 - Trait arguments in an `impl` cannot contain function types,
   associated types (such as `Items.Element` or `Self.Output`), or

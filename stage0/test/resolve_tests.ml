@@ -625,12 +625,12 @@ let () =
       match (Support.make_names packages).find_key (Method { owner; name = "get" }) with
       | Some { path = Method { name = "get"; _ }; _ } -> ()
       | None | Some _ -> Harness.fail "method `Counter.get` not found");
-  Harness.test "a method can be written in another file of its type's package" (fun () ->
+  Harness.test "a method can be written in another file of its type's module" (fun () ->
       let packages =
         setup
           [
             ("app.main", "public type Counter(count: Int64)\n");
-            ("app.extra", Fixtures.Resolve.counter_method_in_another_file);
+            ("app.main/extra", Fixtures.Resolve.counter_method_in_another_file);
           ]
       in
       let owner = Path.Top { module_ = parse_module "app.main"; name = "Counter" } in
@@ -649,16 +649,15 @@ let () =
           Harness.fail "resolved the broken body: %s" (String.concat "; " (list_codes reported)))
 
 let () =
-  Harness.test "a method in another file of its type's package is resolved, and its import counts"
-    (fun () ->
+  Harness.test "a method in another file of its type's module is resolved" (fun () ->
       let packages =
         setup
           [
             ("app.main", "public type Counter(count: Int64)\n");
-            ("app.extra", Fixtures.Resolve.counter_method_in_another_file_reading_missing);
+            ("app.main/extra", Fixtures.Resolve.counter_method_in_another_file_reading_missing);
           ]
       in
-      match list_codes (list_diagnostics packages "app.extra") with
+      match list_codes (list_diagnostics packages "app.main/extra") with
       | [ "resolve.unknown_name" ] -> ()
       | reported -> Harness.fail "found [%s]" (String.concat "; " reported));
   Harness.test "an import used only in a part the parser could not read is not unused" (fun () ->
@@ -774,7 +773,9 @@ let () =
         setup [ ("app.main", Fixtures.Resolve.method_of_standard_intrinsic_outside_standard) ]
       in
       (match Support.list_declarations packages (parse_module "app.main") with
-      | [ { key = { path = Method { owner; _ }; _ }; _ } ] when not (Path.is_resolved owner) -> ()
+      | [ _; { key = { path = Impl { for_type; _ }; _ }; _ } ] when not (Path.is_resolved for_type)
+        ->
+          ()
       | declarations ->
           Harness.fail "declared [%s]"
             (String.concat "; "

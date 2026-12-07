@@ -5,8 +5,8 @@ let () =
          {}"
         "(fn List[Element: Ordered].least (mut self (by: Order (= (. Order Ascending)))) lends mut \
          Element (block))";
-      Parse_support.expect_definition "fn hourly.Forecast.summary(self) -> String { todo }"
-        "(fn hourly.Forecast.summary (self) -> String (block todo))");
+      Parse_support.expect_error "fn hourly.Forecast.summary(self) -> String { todo }"
+        ~code:Unexpected_token ~at:".");
   Harness.test "clauses in the order written" (fun () ->
       Parse_support.expect_definition Fixtures.Parser_rules.clauses_in_the_order_written
         "(fn f ((x: Int64)) -> Int64 (ensures (> result x)) (requires (> x 0)) (decreases x 1) \

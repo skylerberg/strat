@@ -367,8 +367,8 @@ let describe : Interface.t -> Nodes.description = function
         (say
            (Printf.sprintf
               "`%s` adds clauses to `%s.%s`, and the body of that method proves them, so `%s` is \
-               implemented for `%s` in the package that writes the `impl` of `%s` for it. This \
-               package writes none."
+               implemented for `%s` in the module that writes the `impl` of `%s` for it. This \
+               module writes none."
               (Path.show_name trait) (Path.show declared.trait) name (Path.show_name trait)
               (Types.show for_type) (Types.show_trait declared)))
   | Undeclared_method { at = origin; trait; name } ->
@@ -427,19 +427,13 @@ let describe : Interface.t -> Nodes.description = function
               "This public definition mentions `%s`, which other packages cannot name. Make `%s` \
                public, or this definition not."
               (Path.show path) (Path.show path)))
-  | Method_outside_package { at = origin; owner; package } ->
-      make Method_outside_package (Build.at origin)
+  | Method_outside_module { at = origin; owner; home } ->
+      make Method_outside_module (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` is defined in the package `%s`, so its methods and constants must be too. A \
-               function of this package can take it as a parameter instead."
-              (Path.show owner) (Path.show_package package)))
-  | Method_outside_module { at = origin; owner } ->
-      make Method_outside_package (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`%s` is private to its module, so its methods and constants must be in that module."
-              (Path.show owner)))
+              "`%s` is defined in the module `%s`, so its methods and constants must be too. A \
+               function of this module can take it as a parameter instead."
+              (Path.show owner) (Path.show_module home)))
   | System_not_provided { at = origin; recipient } ->
       make No_real_implementation (Build.at origin)
         (say
