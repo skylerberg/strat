@@ -3590,4 +3590,42 @@ let () =
           if not (String.includes ~affix:"2 tests pass" output) then
             Harness.fail "expected 2 tests to pass, got:\n%s" output
       | status, output, errors ->
-          Harness.fail "exited with status %d (stdout: %S, stderr: %S)" status output errors)
+          Harness.fail "exited with status %d (stdout: %S, stderr: %S)" status output errors);
+  Harness.test
+    "adding and removing a use for an extension trait updates Check_body and Check_imports"
+    (fun () ->
+      let ext =
+        ( "app.ext",
+          "public trait Extended {\n\
+          \  fn doubled(self) -> Int64\n\
+           }\n\n\
+           impl Extended for Int64 {\n\
+          \  fn doubled(self) -> Int64 {\n\
+          \    self\n\
+          \  }\n\
+           }\n" )
+      in
+      let without_use =
+        [ ext; ("app.main", "public fn caller(x: Int64) -> Int64 {\n  x.doubled()\n}\n") ]
+      and with_use =
+        [
+          ext;
+          ("app.main", "use app.ext\n\npublic fn caller(x: Int64) -> Int64 {\n  x.doubled()\n}\n");
+        ]
+      and with_unused_use =
+        [ ext; ("app.main", "use app.ext\n\npublic fn caller(x: Int64) -> Int64 {\n  x\n}\n") ]
+      in
+      let hot = build without_use in
+      let main_file = Support.parse_file "app.main" in
+      (match Support.list_codes (Database.list_file_diagnostics hot main_file) with
+      | [ "types.unknown_member" ] -> ()
+      | codes -> Harness.fail "before use: [%s]" (String.concat "; " codes));
+      ignore (propagate hot ~before:without_use ~after:with_use);
+      (match Database.list_file_diagnostics hot main_file with
+      | [] -> ()
+      | diagnostics ->
+          Harness.fail "with use: [%s]" (String.concat "; " (Support.list_codes diagnostics)));
+      ignore (propagate hot ~before:with_use ~after:with_unused_use);
+      match Support.list_codes (Database.list_file_diagnostics hot main_file) with
+      | [ "resolve.unused_import" ] -> ()
+      | codes -> Harness.fail "after removing call: [%s]" (String.concat "; " codes))

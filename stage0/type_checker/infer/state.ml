@@ -90,6 +90,8 @@ type state = {
   order : Source.Node_order.t;
   signatures : Signatures.t;
   visible_packages : Path.package list Lazy.t;
+  imports : (string * Path.module_) list Lazy.t;
+  mutable used_imports : string list;
   tables : Tables.t;
   mutable diagnostics : Catalog.diagnostic list;
   unifier : Unify.t;
@@ -118,6 +120,13 @@ type check_expression = state -> env -> ?expected:Types.ty -> Syntax.expression 
 let record_diagnostic state (diagnostic : Catalog.diagnostic) =
   state.diagnostics <- diagnostic :: state.diagnostics;
   Catalog.make_reported diagnostic
+
+let record_used_imports state names =
+  List.iter
+    (fun name ->
+      if not (List.mem name state.used_imports) then
+        state.used_imports <- name :: state.used_imports)
+    names
 
 let add_diagnostic state diagnostic = record_diagnostic state (Catalog.Inference diagnostic)
 let report state diagnostic = ignore (add_diagnostic state diagnostic)

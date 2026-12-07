@@ -1,7 +1,87 @@
 type resolved_method =
   | Type_method of Path.t
   | List_method of Path.t
-  | Trait_method of Types.trait_reference * Types.trait_method
+  | Trait_method of Types.trait_reference * Types.trait_method * string list
+
+type trait_visibility = Visible_trait | Hidden_trait of Names.visibility
+type trait_provenance = Always_in_scope | Imported of string list
+type scoped_trait = { visibility : trait_visibility; provenance : trait_provenance }
+type declaring_trait = { scoped : scoped_trait; method_ : Types.trait_method; is_direct : bool }
+
+let merge_provenance first second =
+  match (first, second) with
+  | Always_in_scope, _ | _, Always_in_scope -> Always_in_scope
+  | Imported left, Imported right ->
+      Imported (left @ List.filter (fun alias -> not (List.mem alias left)) right)
+
+let add_direct_trait entries trait visibility provenance =
+  Path.Map.update trait
+    (function
+      | None -> Some { visibility; provenance }
+      | Some existing ->
+          Some
+            {
+              visibility = existing.visibility;
+              provenance = merge_provenance existing.provenance provenance;
+            })
+    entries
+
+let lookup_trait_visibility (state : State.state) (trait : Path.t) =
+  match trait with
+  | Path.Top { module_; name } -> (
+      match
+        Names.lookup_in state.lookups.names.symbols ~from:state.key.module_ module_ name
+          ~is_kind:(fun (kind : Names.named) -> kind = Trait)
+      with
+      | Visible _ -> Some Visible_trait
+      | Hidden (_, visibility) -> Some (Hidden_trait visibility)
+      | Absent -> None)
+  | _ -> None
+
+let collect_direct_traits (state : State.state) ~visible_packages self_type =
+  let entries =
+    List.fold_left
+      (fun entries trait -> add_direct_trait entries trait Visible_trait Always_in_scope)
+      Path.Map.empty Resolve.Prelude.trait_paths
+  in
+  let entries =
+    List.fold_left
+      (fun entries (trait, _) -> add_direct_trait entries trait Visible_trait Always_in_scope)
+      entries
+      (state.lookups.names.list_module_traits state.key.module_)
+  in
+  let entries =
+    match Types.strip_view (State.normalize state self_type) with
+    | Types.Named { path = type_path; _ } ->
+        let home = Well_known.locate_home_module type_path in
+        if not (List.mem home.package visible_packages) then entries
+        else
+          List.fold_left
+            (fun entries (trait, impl_path) ->
+              if Path.locate_module impl_path <> home || Path.Map.mem trait entries then entries
+              else
+                match lookup_trait_visibility state trait with
+                | Some visibility -> add_direct_trait entries trait visibility Always_in_scope
+                | None -> entries)
+            entries
+            (state.lookups.names.list_impls_of_type home.package type_path)
+    | _ -> entries
+  in
+  List.fold_left
+    (fun entries (alias, imported_module) ->
+      if not (List.mem imported_module.Path.package visible_packages) then entries
+      else
+        List.fold_left
+          (fun entries (trait, raw_visibility) ->
+            let visibility =
+              if Names.is_visible ~from:state.key.module_ imported_module raw_visibility then
+                Visible_trait
+              else Hidden_trait raw_visibility
+            in
+            add_direct_trait entries trait visibility (Imported [ alias ]))
+          entries
+          (state.lookups.names.list_module_traits imported_module))
+    entries (Lazy.force state.imports)
 
 let make_method_owner state type_ : Catalog.Inference.method_owner =
   Type_owner
@@ -204,43 +284,50 @@ and check_static_member state env (value : Syntax.expression) type_ (member : Sy
             Members.lookup_member state (Member_constant { owner = path; name = member.text })
         | _ -> Absent
       in
-      match (constant, resolve_method state type_ member.text) with
-      | Visible constant, _ ->
+      match constant with
+      | Visible constant ->
           state.tables.resolutions.(value.id) <-
             Some (Global { path = constant; instantiation = Types.no_instantiation });
           Interface.Definition.read_constant_type state.lookups.interface constant
-      | _, Error traits ->
-          State.make_error_type state
-            (Ambiguous_static_method
-               {
-                 at = Written member.id;
-                 type_ = State.normalize_known state type_;
-                 name = member.text;
-                 traits;
-               })
-      | _, Ok (Names.Visible (Type_method method_path)) -> (
-          match
-            Instantiation.find_function_signature state.signatures state.lookups method_path
-          with
-          | Some signature ->
-              let instance =
-                Instantiation.instantiate state ~written:value.id ~declared_on:method_path signature
-              in
-              (match instance.signature.receiver with
-              | Some (_, receiver) -> ignore (State.unify state receiver type_)
-              | None -> ());
-              state.tables.resolutions.(value.id) <-
-                Some (Global { path = method_path; instantiation = instance.instantiation });
-              check_function_value state env value ~callee:method_path instance
-          | None -> State.raise_bug "the method `%s` has no signature" (Path.show method_path))
-      | _, Ok (Visible (Trait_method (trait, method_))) ->
-          check_trait_method_value state env value ~self_type:type_ trait method_
-      | _, Ok (Visible (List_method (Method { owner = Top { name; _ }; _ }))) ->
-          report_no_member (Some name)
-      | _, Ok (Visible (List_method _)) -> report_no_member None
-      | Hidden hidden, _ | _, Ok (Hidden hidden) ->
-          Members.make_hidden_error state (Written member.id) hidden
-      | Absent, Ok Absent -> report_no_member None)
+      | Hidden _ | Absent -> (
+          match resolve_method state type_ member.text with
+          | Error (traits, used_imports) ->
+              State.record_used_imports state used_imports;
+              State.make_error_type state
+                (Ambiguous_static_method
+                   {
+                     at = Written member.id;
+                     type_ = State.normalize_known state type_;
+                     name = member.text;
+                     traits;
+                   })
+          | Ok (Names.Visible (Type_method method_path)) -> (
+              match
+                Instantiation.find_function_signature state.signatures state.lookups method_path
+              with
+              | Some signature ->
+                  let instance =
+                    Instantiation.instantiate state ~written:value.id ~declared_on:method_path
+                      signature
+                  in
+                  (match instance.signature.receiver with
+                  | Some (_, receiver) -> ignore (State.unify state receiver type_)
+                  | None -> ());
+                  state.tables.resolutions.(value.id) <-
+                    Some (Global { path = method_path; instantiation = instance.instantiation });
+                  check_function_value state env value ~callee:method_path instance
+              | None -> State.raise_bug "the method `%s` has no signature" (Path.show method_path))
+          | Ok (Visible (Trait_method (trait, method_, used_imports))) ->
+              State.record_used_imports state used_imports;
+              check_trait_method_value state env value ~self_type:type_ trait method_
+          | Ok (Visible (List_method (Method { owner = Top { name; _ }; _ }))) ->
+              report_no_member (Some name)
+          | Ok (Visible (List_method _)) -> report_no_member None
+          | Ok (Hidden hidden) -> Members.make_hidden_error state (Written member.id) hidden
+          | Ok Absent -> (
+              match constant with
+              | Hidden hidden -> Members.make_hidden_error state (Written member.id) hidden
+              | Visible _ | Absent -> report_no_member None)))
   | Types.Error _ | Types.Hole -> type_
   | _ -> report_no_member None
 
@@ -312,46 +399,116 @@ and check_explicit_type_arguments ?(head = 0) state (value : Syntax.expression) 
 
 and list_implemented_trait_lookups ?checks_conditions (state : State.state) self_type name =
   let visible_packages = Lazy.force state.visible_packages in
+  let direct_traits = collect_direct_traits state ~visible_packages self_type in
+  let direct_interfaces =
+    Path.Map.fold
+      (fun trait entry collected ->
+        match Interface.Definition.find_trait_interface state.lookups.interface trait with
+        | Some interface -> (trait, entry, interface) :: collected
+        | None -> collected)
+      direct_traits []
+  in
+  let declaring =
+    List.fold_left
+      (fun declaring (trait, (entry : scoped_trait), (interface : Types.trait_interface)) ->
+        match Interface.Definition.find_method_of_trait interface ~name with
+        | Some method_ -> Path.Map.add trait { scoped = entry; method_; is_direct = true } declaring
+        | None -> declaring)
+      Path.Map.empty direct_interfaces
+  in
+  let needs_supertrait_update declaring (sub_provenance : trait_provenance) super =
+    match Path.Map.find_opt super declaring with
+    | None -> true
+    | Some { scoped = { provenance = Always_in_scope; _ }; _ } -> false
+    | Some { scoped = { provenance = Imported _; _ }; is_direct; _ } -> (
+        match sub_provenance with Always_in_scope -> true | Imported _ -> not is_direct)
+  in
+  let declaring =
+    List.fold_left
+      (fun declaring (subtrait, (entry : scoped_trait), (interface : Types.trait_interface)) ->
+        if entry.visibility <> Visible_trait then declaring
+        else
+          let matching_supertraits =
+            List.filter_map
+              (fun (required : Types.trait_reference) ->
+                if
+                  Path.equal required.trait subtrait
+                  || not (needs_supertrait_update declaring entry.provenance required.trait)
+                then None
+                else
+                  Option.map
+                    (fun method_ -> (required.trait, method_))
+                    (Interface.Definition.find_trait_method state.lookups.interface required.trait
+                       ~name))
+              interface.supertraits
+          in
+          if matching_supertraits = [] then declaring
+          else
+            let subtrait_reference = Instantiation.make_fresh_trait_reference state subtrait in
+            if
+              Option.is_none
+                (State.find_evidence ~checks_conditions:true ~visible_packages state self_type
+                   subtrait_reference)
+            then declaring
+            else
+              List.fold_left
+                (fun declaring (super, method_) ->
+                  match Path.Map.find_opt super declaring with
+                  | Some existing ->
+                      let scoped =
+                        {
+                          existing.scoped with
+                          provenance = merge_provenance existing.scoped.provenance entry.provenance;
+                        }
+                      in
+                      Path.Map.add super { existing with scoped } declaring
+                  | None -> (
+                      match lookup_trait_visibility state super with
+                      | Some visibility ->
+                          Path.Map.add super
+                            {
+                              scoped = { visibility; provenance = entry.provenance };
+                              method_;
+                              is_direct = false;
+                            }
+                            declaring
+                      | None -> declaring))
+                declaring matching_supertraits)
+      declaring direct_interfaces
+  in
   List.filter_map
-    (fun (lookup : Path.t Names.lookup) ->
-      match lookup with
-      | Visible trait | Hidden (trait, _) ->
-          let reference = Instantiation.make_fresh_trait_reference state trait in
-          if
-            Option.is_some
-              (State.find_evidence ?checks_conditions ~visible_packages state self_type reference)
-          then Some (Names.map_visible (fun _ -> reference) lookup)
-          else None
-      | Absent -> None)
-    (Names.list_declaring_trait_lookups state.lookups.names ~visible_packages
-       ~from:state.key.module_ name)
-
-and lookup_trait_method (state : State.state) name (candidate : Types.trait_reference Names.lookup)
-    : (Types.trait_reference * Types.trait_method) Names.lookup =
-  match candidate with
-  | Visible trait -> (
-      match Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name with
-      | Some method_ -> Visible (trait, method_)
-      | None -> Absent)
-  | Hidden (trait, visibility) -> (
-      match Interface.Definition.find_trait_method state.lookups.interface trait ~name with
-      | Some _ -> Hidden (Method { owner = trait; name }, visibility)
-      | None -> Absent)
-  | Absent -> Absent
+    (fun (trait, ({ scoped = { visibility; provenance }; method_; _ } : declaring_trait)) ->
+      let reference = Instantiation.make_fresh_trait_reference state trait in
+      match State.find_evidence ?checks_conditions ~visible_packages state self_type reference with
+      | Some _ -> (
+          match visibility with
+          | Visible_trait ->
+              let used_imports =
+                match provenance with Always_in_scope -> [] | Imported aliases -> aliases
+              in
+              Some (Names.Visible (reference, method_, used_imports))
+          | Hidden_trait raw_visibility ->
+              Some (Names.Hidden (Path.Method { owner = trait; name }, raw_visibility)))
+      | None -> None)
+    (Path.Map.bindings declaring)
 
 and find_method_of_an_unmet_impl state receiver_type name =
   match
     List.filter_map
       (function Names.Visible candidate -> Some candidate | Hidden _ | Absent -> None)
-      (List.map (lookup_trait_method state name)
-         (list_implemented_trait_lookups ~checks_conditions:false state receiver_type name))
+      (list_implemented_trait_lookups ~checks_conditions:false state receiver_type name)
   with
   | [ candidate ] -> Some candidate
   | _ -> None
 
 and list_trait_candidates (state : State.state) self_type name =
   let list_bound_candidates bounds =
-    List.map (fun bound -> Names.Visible bound) (merge_bounds_by_trait state bounds)
+    List.filter_map
+      (fun (bound : Types.trait_reference) ->
+        Option.map
+          (fun method_ -> Names.Visible (bound, method_, []))
+          (Interface.Definition.find_trait_method state.lookups.interface bound.trait ~name))
+      (merge_bounds_by_trait state bounds)
   in
   match (self_type, list_meeting_closures state self_type) with
   | (Types.Parameter _ | Types.Projection _), _ ->
@@ -403,7 +560,7 @@ and merge_bounds_by_trait state = function
       :: merge_bounds_by_trait state other_traits
 
 and resolve_method ?(dot = false) state self_type name :
-    (resolved_method Names.lookup, Types.trait_reference list) Result.t =
+    (resolved_method Names.lookup, Types.trait_reference list * string list) Result.t =
   let inherent =
     match self_type with
     | Types.Named { path; _ } ->
@@ -412,62 +569,69 @@ and resolve_method ?(dot = false) state self_type name :
           (Members.lookup_method state path name)
     | _ -> Absent
   in
-  let trait_lookups =
-    List.map (lookup_trait_method state name) (list_trait_candidates state self_type name)
-  in
-  let visible_traits =
-    let all =
-      List.filter_map
-        (function Names.Visible candidate -> Some candidate | _ -> None)
-        trait_lookups
-    in
-    if not dot then all
-    else
-      match
-        List.filter
-          (fun (_, (method_ : Types.trait_method)) -> Option.is_some method_.method_receiver)
-          all
-      with
-      | _ :: _ as instance -> instance
-      | [] -> all
-  in
-  match (inherent, visible_traits) with
-  | Visible method_, _ -> Ok (Visible method_)
-  | _, _ :: _ :: _ -> Error (List.map fst visible_traits)
-  | _, [ (trait, method_) ] -> Ok (Visible (Trait_method (trait, method_)))
-  | (Hidden _ | Absent), [] -> (
-      let forwarded =
-        match Types.find_list_of_array self_type with
-        | Some (Types.Named { path = list_path; _ }) -> (
-            match Members.lookup_method state list_path name with
-            | Visible method_path -> (
-                match
-                  Instantiation.find_function_signature state.signatures state.lookups method_path
-                with
-                | Some { receiver = Some ((Read | Mut), _); _ } ->
-                    Names.Visible (List_method method_path)
-                | Some _ | None -> Absent)
-            | Hidden hidden -> Hidden hidden
-            | Absent -> Absent)
-        | _ -> Absent
+  match inherent with
+  | Visible method_ -> Ok (Visible method_)
+  | Hidden _ | Absent -> (
+      let trait_lookups = list_trait_candidates state self_type name in
+      let visible_traits =
+        let all =
+          List.filter_map
+            (function Names.Visible candidate -> Some candidate | Hidden _ | Absent -> None)
+            trait_lookups
+        in
+        if not dot then all
+        else
+          match
+            List.filter
+              (fun (_, (method_ : Types.trait_method), _) -> Option.is_some method_.method_receiver)
+              all
+          with
+          | _ :: _ as instance -> instance
+          | [] -> all
       in
-      match forwarded with
-      | Visible _ -> Ok forwarded
-      | Hidden _ | Absent ->
-          let hidden =
-            match inherent with
-            | Hidden hidden -> Some hidden
-            | Visible _ | Absent -> (
-                match
-                  List.find_map
-                    (function Names.Hidden hidden -> Some hidden | Visible _ | Absent -> None)
-                    trait_lookups
-                with
-                | Some hidden -> Some hidden
-                | None -> (
-                    match forwarded with Hidden hidden -> Some hidden | Visible _ | Absent -> None))
+      match visible_traits with
+      | _ :: _ :: _ ->
+          Error
+            ( List.map (fun (trait, _, _) -> trait) visible_traits,
+              List.concat_map (fun (_, _, used_imports) -> used_imports) visible_traits )
+      | [ (trait, method_, used_imports) ] ->
+          Ok (Visible (Trait_method (trait, method_, used_imports)))
+      | [] -> (
+          let forwarded =
+            match Types.find_list_of_array self_type with
+            | Some (Types.Named { path = list_path; _ }) -> (
+                match Members.lookup_method state list_path name with
+                | Visible method_path -> (
+                    match
+                      Instantiation.find_function_signature state.signatures state.lookups
+                        method_path
+                    with
+                    | Some { receiver = Some ((Read | Mut), _); _ } ->
+                        Names.Visible (List_method method_path)
+                    | Some _ | None -> Absent)
+                | Hidden hidden -> Hidden hidden
+                | Absent -> Absent)
+            | _ -> Absent
           in
-          Ok (match hidden with Some hidden -> Hidden hidden | None -> Absent))
+          match forwarded with
+          | Visible _ -> Ok forwarded
+          | Hidden _ | Absent ->
+              let hidden =
+                match inherent with
+                | Hidden hidden -> Some hidden
+                | Visible _ | Absent -> (
+                    match
+                      List.find_map
+                        (function Names.Hidden hidden -> Some hidden | Visible _ | Absent -> None)
+                        trait_lookups
+                    with
+                    | Some hidden -> Some hidden
+                    | None -> (
+                        match forwarded with
+                        | Hidden hidden -> Some hidden
+                        | Visible _ | Absent -> None))
+              in
+              Ok (match hidden with Some hidden -> Hidden hidden | None -> Absent)))
 
 and instantiate_trait_method state ~written ~self_type (trait : Types.trait_reference)
     (method_ : Types.trait_method) =

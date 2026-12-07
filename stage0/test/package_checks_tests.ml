@@ -403,10 +403,20 @@ let () =
       match Support.list_codes (check packages (Support.parse_file "app.main")) with
       | [] -> ()
       | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
-  Harness.test "an impl in the type's package counts the type's private method of another module"
+  Harness.test
+    "an impl in another module of the type's package does not clash with a private inherent method"
+    (fun () ->
+      Support.expect_no_diagnostics ~check
+        [
+          ("app.shapes", Fixtures.Package_checks.shape_with_a_private_measure);
+          ( "app.main",
+            Fixtures.Package_checks.impl_naming_a_method_after_a_private_one_of_another_module );
+        ]);
+  Harness.test
+    "an impl in another module of the type's package clashes with an internal inherent method"
     (fun () ->
       expect_one_diagnostic
-        ~others:[ ("app.shapes", Fixtures.Package_checks.shape_with_a_private_measure) ]
+        ~others:[ ("app.shapes", Fixtures.Package_checks.shape_with_an_internal_measure) ]
         Fixtures.Package_checks.impl_naming_a_method_after_a_private_one_of_another_module
         "package.method_name_clash" ~says:"a `measure` of its own");
   Harness.test "impls whose heads unify only through an infinite type do not overlap" (fun () ->
