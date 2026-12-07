@@ -56,7 +56,7 @@ let list_discriminant_axioms (environment : State.environment) ty =
                  Logic.forall ~trigger:[ discriminant_of_value ]
                    ( [ (value, sort) ],
                      Logic.equal
-                       (Logic.Is (constructor, Logic.Symbol value))
+                       (Logic.is constructor (Logic.Symbol value))
                        (Logic.equal discriminant_of_value (Logic.int index)) )
                in
                if is_fieldless variant then

@@ -13,7 +13,6 @@ type module_declarations = {
   definitions : declared_definition list;
   imports : (Path.file * import list) list;
   impls : ((Path.t * Path.t) * Path.t) list;
-  law_proofs : (Names.law_proof_name * Names.key) list;
   diagnostics : (Names.key * Catalog.diagnostic) list;
 }
 

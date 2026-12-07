@@ -519,12 +519,57 @@ let () =
           (Codegen_support.make_shape_env ~extra:[ pair_shape ] ())
           [ (holder, External) ]
       in
-      let expected =
-        "_Static_assert(sizeof(truss__Type_test__Pair) == 16 && _Alignof(truss__Type_test__Pair) \
-         == 8, \"layout\");"
+      let pair_name =
+        Emit_c.For_testing.render_name
+          ~item:(Codegen_support.code_item "holder")
+          (Type_name (Type Codegen_support.pair))
       in
+      let expected =
+        Printf.sprintf "_Static_assert(sizeof(%s) == 16 && _Alignof(%s) == 8, \"layout\");"
+          pair_name pair_name
+      in
+      if (not (String.starts_with ~prefix:"truss__T_" pair_name)) || String.length pair_name <> 29
+      then Codegen_support.fail "expected short hashed type name, got %S" pair_name;
       if not (String.includes ~affix:expected c_file) then
-        Codegen_support.fail "no %S in:\n%s" expected c_file);
+        Codegen_support.fail "no %S in:\n%s" expected c_file;
+      let env = Codegen_support.make_shape_env ~extra:[ pair_shape ] () in
+      let fragment = holder env in
+      let header = Emit_c.render_types_header env Development [ fragment ] in
+      let shared_unit =
+        Emit_c.render_file ~shared_types:true env Development
+          ~resolve_position:(fun _ -> failwith "a development unit resolves no site")
+          [ (fragment, External) ]
+      in
+      let pair_struct = Printf.sprintf "struct %s {" pair_name in
+      if not (String.includes ~affix:pair_struct header) then
+        Codegen_support.fail "shared header lacks Pair struct:\n%s" header;
+      if String.includes ~affix:pair_struct shared_unit then
+        Codegen_support.fail "batch unit repeated Pair struct:\n%s" shared_unit;
+      if String.includes ~affix:"truss_runtime_panic" shared_unit then
+        Codegen_support.fail "batch unit repeated runtime declarations:\n%s" shared_unit);
+  Codegen_support.test "byte constants emit inline C string literals with no static array"
+    (fun () ->
+      let printer =
+        Codegen_support.define_function "printer"
+          (Codegen_support.function_ []
+             [
+               Codegen_support.block
+                 [
+                   Echo
+                     {
+                       text = Constant (Bytes "index out of bounds");
+                       length = Lowered.make_uint64_constant 19;
+                       site = { definition = Codegen_support.definition "printer"; offset = 0 };
+                     };
+                 ]
+                 (Return None);
+             ])
+      in
+      let c_file = render_c_file (Codegen_support.make_shape_env ()) [ (printer, External) ] in
+      if not (String.includes ~affix:"((void *)\"index out of bounds\")" c_file) then
+        Codegen_support.fail "expected inline string literal in:\n%s" c_file;
+      if String.includes ~affix:"static const uint8_t" c_file then
+        Codegen_support.fail "unexpected static byte array in:\n%s" c_file);
   Codegen_support.test "emitting the same program twice gives the same C" (fun () ->
       let program = [ (bump, Emit_c.External) ] in
       Codegen_support.expect_string
@@ -623,7 +668,6 @@ let () =
             (Emit_c.For_testing.render_name ~item:greet part)
             (Emit_c.make_symbol (Codegen_support.code_item function_name)))
         [
-          (Byte_constant 0, "greet_bytes_0");
           (Static 0, "greet_static_0");
           (Nested_function 0, "greet_Nested_0");
           (Nested_body 0, "greet_Nested_0_body");

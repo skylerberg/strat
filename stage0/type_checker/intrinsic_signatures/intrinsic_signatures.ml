@@ -9,6 +9,11 @@ let make_sequence_type element =
 
 let list_uses : Intrinsic.operation -> Types.capability list = function
   | Runtime (Shared_update | Shared_key) -> [ Capability (Well_known.make_path Tasks) ]
+  | Runtime (Sqlite Open) ->
+      [ Capability (Well_known.make_path File_read); Capability (Well_known.make_path File_write) ]
+  | Runtime (Sqlite Open_read_only) -> [ Capability (Well_known.make_path File_read) ]
+  | Runtime (Sqlite (Exec | Step)) -> [ Built_in Run_forever ]
+  | Runtime (Sqlite _) -> []
   | Runtime
       ( Libc
           ( Write | Read | Open | Close | Dup2 | Errno | Clock_gettime | Getentropy | Getenv
@@ -296,3 +301,40 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
         @ presence)
   | Runtime (Libc_number number) ->
       make ~output:(Returns (make_libc_scalar_type (Libc.classify_number number))) []
+  | Runtime (Sqlite operation) -> (
+      let bytes = make_storage_type (Types.make_builtin UInt8) in
+      let int32 = Types.make_builtin Int32 in
+      let int64 = Types.make_builtin Int64 in
+      let float64 = Types.make_builtin Float64 in
+      match operation with
+      | Open | Open_read_only ->
+          make ~output:(Returns int32) [ input "path" bytes; input ~mode:Mut "out_handle" uint64 ]
+      | Open_memory -> make ~output:(Returns int32) [ input ~mode:Mut "out_handle" uint64 ]
+      | Close -> make ~output:(Returns int32) [ input "database" uint64 ]
+      | Busy_timeout ->
+          make ~output:(Returns int32) [ input "database" uint64; input "milliseconds" int32 ]
+      | Exec -> make ~output:(Returns int32) [ input "database" uint64; input "sql" bytes ]
+      | Prepare ->
+          make ~output:(Returns int32)
+            [ input "database" uint64; input "sql" bytes; input ~mode:Mut "out_statement" uint64 ]
+      | Finalize | Reset | Step | Column_count ->
+          make ~output:(Returns int32) [ input "statement" uint64 ]
+      | Bind_null | Column_type ->
+          make ~output:(Returns int32) [ input "statement" uint64; input "index" int32 ]
+      | Bind_int64 ->
+          make ~output:(Returns int32)
+            [ input "statement" uint64; input "index" int32; input "value" int64 ]
+      | Bind_float64 ->
+          make ~output:(Returns int32)
+            [ input "statement" uint64; input "index" int32; input "value" float64 ]
+      | Bind_text | Bind_blob ->
+          make ~output:(Returns int32)
+            [ input "statement" uint64; input "index" int32; input "value" bytes ]
+      | Column_int64 ->
+          make ~output:(Returns int64) [ input "statement" uint64; input "index" int32 ]
+      | Column_float64 ->
+          make ~output:(Returns float64) [ input "statement" uint64; input "index" int32 ]
+      | Column_text | Column_blob ->
+          make ~output:(Returns bytes) [ input "statement" uint64; input "index" int32 ]
+      | Changes | Last_insert_rowid -> make ~output:(Returns int64) [ input "database" uint64 ]
+      | Errmsg -> make ~output:(Returns bytes) [ input "database" uint64; input "code" int32 ])

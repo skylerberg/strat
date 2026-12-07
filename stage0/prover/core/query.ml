@@ -128,6 +128,12 @@ let list_declarations_since query mark =
   List.take (count_declarations query - mark.declaration_count) query.declarations
 
 let list_facts_since query mark = Fact_list.list_newest_since query.facts ~count:mark.fact_count
+
+let note_path_parent query ~child ~parent =
+  query.facts <- Fact_list.note_path_parent ~child ~parent query.facts
+
+let encloses query condition ~inner = Fact_list.encloses query.facts condition ~inner
+let find_common_parent query conditions = Fact_list.find_common_parent query.facts conditions
 let holds query ~under goal = Fact_list.holds query.facts ~under goal
 
 let run_once query stated make =
@@ -261,7 +267,7 @@ let rec state_value (declarations : Logic.declaration list) (term : Logic.term) 
               constructors
           with
           | Some (constructor, selectors) ->
-              Logic.Is (constructor, term)
+              Logic.is constructor term
               :: List.concat_map
                    (fun ((selector : Logic.symbol), field_sort) ->
                      match selector with

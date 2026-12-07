@@ -373,10 +373,8 @@ let walk_definition_children visit (definition : Syntax.definition) =
       List.iter (walk_parameter visit) parameters;
       List.iter (walk_clause visit) clauses;
       walk_block visit body
-  | Law_proof { trait_; law; type_; body } ->
-      walk_path_type visit trait_;
+  | Law_proof { law; body } ->
       visit.name law;
-      walk_type_head visit type_;
       walk_block visit body
   | Definition_error { name; _ } -> Option.iter (walk_definition_name visit) name
 

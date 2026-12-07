@@ -110,7 +110,6 @@ definition:
   | visibility_opt constant { () }
   | test_definition { () }
   | visibility_opt theorem_definition { () }
-  | law_proof { () }
 
 visibility:
   | PUBLIC { () }
@@ -392,6 +391,7 @@ impl_member:
   | method_signature newline_opt block { () }
   | TYPE upper_name EQ type_expression { () }
   | CAPABILITY upper_name EQ separated_nonempty_list(COMMA, capability_use) { () }
+  | PROOF lower_name newline_opt block { () }
 
 capability_impl_member:
   | method_signature newline_opt block { () }
@@ -411,9 +411,6 @@ test_definition:
 
 theorem_definition:
   | THEOREM lower_name generics_opt parameters list(clause) newline_opt block { () }
-
-law_proof:
-  | PROOF implemented_trait DOT lower_name FOR type_head newline_opt block { () }
 
 block:
   | LBRACE newline_separated(statement) RBRACE { () }

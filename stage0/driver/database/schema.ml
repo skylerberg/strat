@@ -78,10 +78,6 @@ let tables =
         ("impl_type", "package, type, trait");
         ("impl_module", "module");
       ];
-    keyed_by_id "law_proof"
-      "definition INTEGER PRIMARY KEY, package TEXT NOT NULL, module INTEGER NOT NULL, trait \
-       INTEGER NOT NULL, law TEXT NOT NULL, type INTEGER NOT NULL"
-      [ ("law_proof_name", "package, trait, law, type"); ("law_proof_module", "module") ];
     keyed_by_columns "resolved"
       ("definition INTEGER NOT NULL, section INTEGER NOT NULL, " ^ state
      ^ ", names BLOB, brackets BLOB, holes BLOB, PRIMARY KEY (definition, section)")

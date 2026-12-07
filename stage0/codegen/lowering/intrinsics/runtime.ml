@@ -1,3 +1,52 @@
+let lower_sqlite (context : Context.t) (operation : Intrinsic.sqlite) =
+  let builder = context.builder in
+  let byte = Ground.make_builtin UInt8 in
+  let read_operand = Context.read_operand context in
+  let read_bytes index =
+    let storage = Context.read (Context.read_argument context index) in
+    [ Lowered.Copy (Storage.project_buffer storage); Copy (Storage.project_length storage) ]
+  in
+  let out_pointer index =
+    Lowered.Address { place = Context.read_place context index; writable = true }
+  in
+  let call_bytes arguments =
+    let length = Context.allocate_uint64_local context in
+    let buffer = Emit_c.Ir_builder.allocate_local builder (Raw (Nullable_pointer (Data byte))) in
+    Context.call context ~result:(Lowered.make_local_place buffer) (Sqlite operation)
+      (arguments @ [ Lowered.Address { place = Lowered.make_local_place length; writable = true } ]);
+    let storage_ty = Storage.make_storage_type byte in
+    match context.destination with
+    | Some _ ->
+        Emit_c.Ir_builder.emit_if builder
+          (Test (Equal, Copy (Lowered.make_local_place length), Lowered.make_uint64_constant 0))
+          ~yes:(fun () -> Context.set context (Storage.build_empty storage_ty))
+          ~no:(fun () ->
+            Context.set context
+              (Storage.build_storage storage_ty
+                 ~buffer:(Copy (Lowered.make_local_place buffer))
+                 ~length:(Copy (Lowered.make_local_place length))
+                 ~capacity:(Copy (Lowered.make_local_place length))))
+    | None ->
+        Emit_c.Ir_builder.emit_when builder
+          (Test (Not_equal, Copy (Lowered.make_local_place length), Lowered.make_uint64_constant 0))
+          (fun () -> Context.call context Free [ Copy (Lowered.make_local_place buffer) ])
+  in
+  let call_scalar arguments =
+    Context.call context ?result:context.destination (Sqlite operation) arguments
+  in
+  match operation with
+  | Open | Open_read_only -> call_scalar (read_bytes 0 @ [ out_pointer 1 ])
+  | Open_memory -> call_scalar [ out_pointer 0 ]
+  | Close | Finalize | Reset | Step | Column_count | Changes | Last_insert_rowid ->
+      call_scalar [ read_operand 0 ]
+  | Busy_timeout | Bind_null | Column_type | Column_int64 | Column_float64 ->
+      call_scalar [ read_operand 0; read_operand 1 ]
+  | Exec -> call_scalar (read_operand 0 :: read_bytes 1)
+  | Prepare -> call_scalar ((read_operand 0 :: read_bytes 1) @ [ out_pointer 2 ])
+  | Bind_int64 | Bind_float64 -> call_scalar [ read_operand 0; read_operand 1; read_operand 2 ]
+  | Bind_text | Bind_blob -> call_scalar (read_operand 0 :: read_operand 1 :: read_bytes 2)
+  | Column_text | Column_blob | Errmsg -> call_bytes [ read_operand 0; read_operand 1 ]
+
 let lower (context : Context.t) (runtime : Intrinsic.runtime) =
   let builder = context.builder in
   let env = context.env in
@@ -108,3 +157,4 @@ let lower (context : Context.t) (runtime : Intrinsic.runtime) =
       Libc_calls.load_text_at context entry ~is_present:(Context.read_place context 1)
   | Libc function_ -> Libc_calls.lower context function_
   | Libc_number number -> set (Use (Libc_calls.make_number_constant context number))
+  | Sqlite operation -> lower_sqlite context operation
