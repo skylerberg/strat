@@ -2524,6 +2524,10 @@ let () =
   Harness.test "a generic function cannot store a value that captures its local" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.generic_value_capturing_a_local_stored
         "ownership.view_escapes");
+  Harness.test "a generic function cannot grow a list while its callback's results on it are live"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.generic_callback_results_kept_while_their_list_grows
+        "ownership.mutated_while_viewed");
   Harness.test "a `concurrent for` over a generic cursor requires elements that are not views"
     (fun () ->
       expect_one_diagnostic Fixtures.Ownership.concurrent_for_over_a_generic_cursor
