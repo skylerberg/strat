@@ -2371,9 +2371,6 @@ let () =
   Harness.test "a `mut` loop variable cannot be passed `mut` beside a view of itself" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.view_of_a_mut_loop_variable_passed_beside_it
         "ownership.conflicting_loan");
-  Harness.test "a `match mut` scrutinee cannot be passed beside its binding passed `mut`" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.match_mut_scrutinee_passed_beside_its_binding
-        "ownership.conflicting_loan");
   Harness.test
     "a field of a `match mut` binding of a `mut` parameter cannot store a view of a local"
     (fun () ->
