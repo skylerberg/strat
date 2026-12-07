@@ -532,9 +532,9 @@ let () =
       expect_tokens "f(a,\n  b)" [ "f"; "("; "a"; ","; "b"; ")"; "NL" ]);
   Harness.test "line breaks inside braces count again" (fun () ->
       expect_tokens "f({\n  a\n  b\n})" [ "f"; "("; "{"; "a"; "NL"; "b"; "}"; ")"; "NL" ]);
-  Harness.test "clauses and else continue the line" (fun () ->
+  Harness.test "else continues the line and contextual clauses receive a NEWLINE" (fun () ->
       expect_tokens "fn f()\n  requires a\n{\n}\nelse {}"
-        [ "fn"; "f"; "("; ")"; "requires"; "a"; "NL"; "{"; "}"; "else"; "{"; "}"; "NL" ]);
+        [ "fn"; "f"; "("; ")"; "NL"; "requires"; "a"; "NL"; "{"; "}"; "else"; "{"; "}"; "NL" ]);
   Harness.test "several line breaks give one NEWLINE, and a blank line is noted" (fun () ->
       let tokens, _ = lex "a\n\n\nb" in
       expect_equal_lists Fun.id "tokens" [ "a"; "NL"; "b"; "NL" ] (show_tokens tokens);

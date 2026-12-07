@@ -92,7 +92,7 @@ let parse_parameters cursor ~method_ =
 let parse_result cursor =
   if Cursor.accept_punctuation cursor Arrow then
     Some (Syntax.Returns (Parse_expression.parse_type_expression cursor))
-  else if Cursor.accept_keyword cursor Lends then begin
+  else if Contextual_keyword.accept_after_optional_newline cursor Lends then begin
     let keyword = Cursor.peek cursor in
     let mode = Atoms.parse_mode cursor in
     if mode <> Some Mut then Cursor.report cursor keyword.span Lends_without_mut;
@@ -170,7 +170,7 @@ let parse_trait_member cursor =
       let name = Atoms.lower_name cursor Law_name in
       let parameters = parse_parameters cursor ~method_:false in
       let rec list_premises list =
-        if Cursor.accept_keyword cursor Requires then
+        if Contextual_keyword.accept_after_optional_newline cursor Requires then
           list_premises (Parse_expression.parse_expression cursor :: list)
         else List.rev list
       in
@@ -285,23 +285,23 @@ let parse_variants cursor =
 
 let parse_type_clauses cursor =
   let rec gather clauses =
-    let start = Cursor.index cursor in
-    let parse_clause kind =
-      gather (({ kind; id = Cursor.allocate_id_from cursor start } : Syntax.type_clause) :: clauses)
-    in
-    match Cursor.peek_kind cursor with
-    | Keyword Invariant ->
+    match Contextual_keyword.peek_after_optional_newline cursor with
+    | Some ((Invariant | Derives | Cost) as clause_word) ->
+        if Cursor.is cursor Newline then Cursor.advance cursor;
+        let start = Cursor.index cursor in
         Cursor.advance cursor;
-        parse_clause (Type_invariant (Parse_expression.parse_expression cursor))
-    | Keyword Derives ->
-        Cursor.advance cursor;
-        parse_clause (Derives (Parse_expression.parse_path_type_list cursor))
-    | Keyword Cost ->
-        Cursor.advance cursor;
-        ignore
-          (Contextual_keyword.expect cursor ~accepted:[ Potential ] ~category:Potential_cost_word
-             ~expected:Potential_word);
-        parse_clause (Potential (Parse_expression.parse_expression cursor))
+        let kind =
+          match clause_word with
+          | Invariant -> Syntax.Type_invariant (Parse_expression.parse_expression cursor)
+          | Derives -> Derives (Parse_expression.parse_path_type_list cursor)
+          | _ ->
+              ignore
+                (Contextual_keyword.expect cursor ~accepted:[ Potential ]
+                   ~category:Potential_cost_word ~expected:Potential_word);
+              Potential (Parse_expression.parse_expression cursor)
+        in
+        gather
+          (({ kind; id = Cursor.allocate_id_from cursor start } : Syntax.type_clause) :: clauses)
     | _ -> List.rev clauses
   in
   gather []
@@ -343,7 +343,8 @@ let parse_impl cursor =
     Cursor.expect_keyword cursor For;
     let type_ = parse_type_head cursor in
     let uses =
-      if Cursor.accept_keyword cursor Uses then Parse_expression.parse_capability_list cursor
+      if Contextual_keyword.accept_after_optional_newline cursor Uses then
+        Parse_expression.parse_capability_list cursor
       else []
     in
     let members, methods =
@@ -395,7 +396,9 @@ let test cursor =
     | _ -> Cursor.fail cursor Test_name
   in
   let uses =
-    if Cursor.accept_keyword cursor Uses then Parse_expression.parse_capability_list cursor else []
+    if Contextual_keyword.accept_after_optional_newline cursor Uses then
+      Parse_expression.parse_capability_list cursor
+    else []
   in
   Syntax.Test { name; uses; body = Parse_expression.parse_body cursor }
 

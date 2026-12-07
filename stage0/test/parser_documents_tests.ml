@@ -20,9 +20,9 @@ let () =
           Parser.For_testing.contextual_keywords
       in
       if missing <> [] then Harness.fail "not listed: %s" (String.concat ", " missing));
-  Harness.test "Menhir resolves the grammar's three known conflicts by precedence, and no other"
+  Harness.test "Menhir resolves the grammar's twelve known conflicts by precedence, and no other"
     (fun () ->
-      let known_conflicts = 3 in
+      let known_conflicts = 12 in
       if Reference_parser.conflicts_resolved_by_precedence <> known_conflicts then
         Harness.fail
           "Menhir resolves %d conflicts by precedence, not %d. State how each new conflict \

@@ -3,12 +3,8 @@ type keyword =
   | Break
   | Concurrent
   | Continue
-  | Cost
-  | Decreases
-  | Derives
   | Echo
   | Else
-  | Ensures
   | Exists
   | False
   | Fn
@@ -16,30 +12,23 @@ type keyword =
   | Forall
   | If
   | In
-  | Invariant
   | Is
-  | Lends
   | Let
   | Match
-  | Modifies
   | Mut
   | Own
   | Proof
   | Provide
   | Public
-  | Requires
   | Return
   | Self_value
   | Self_type
   | Todo
   | True
-  | Unless
   | Unreachable
   | Use
-  | Uses
   | Var
   | View
-  | When
   | While
   | With
 
@@ -155,12 +144,8 @@ let keywords =
     ("break", Break);
     ("concurrent", Concurrent);
     ("continue", Continue);
-    ("cost", Cost);
-    ("decreases", Decreases);
-    ("derives", Derives);
     ("echo", Echo);
     ("else", Else);
-    ("ensures", Ensures);
     ("exists", Exists);
     ("false", False);
     ("fn", Fn);
@@ -168,30 +153,23 @@ let keywords =
     ("forall", Forall);
     ("if", If);
     ("in", In);
-    ("invariant", Invariant);
     ("is", Is);
-    ("lends", Lends);
     ("let", Let);
     ("match", Match);
-    ("modifies", Modifies);
     ("mut", Mut);
     ("own", Own);
     ("proof", Proof);
     ("provide", Provide);
     ("public", Public);
-    ("requires", Requires);
     ("return", Return);
     ("self", Self_value);
     ("Self", Self_type);
     ("todo", Todo);
     ("true", True);
-    ("unless", Unless);
     ("unreachable", Unreachable);
     ("use", Use);
-    ("uses", Uses);
     ("var", Var);
     ("view", View);
-    ("when", When);
     ("while", While);
     ("with", With);
   ]
@@ -295,10 +273,7 @@ let can_begin = function
       | Let | Match | Mut | Own | Proof | Provide | Public | Return | Self_value | Self_type | Todo
       | True | Unreachable | Use | Var | While ) ->
       true
-  | Keyword
-      ( Cost | Decreases | Derives | Else | Ensures | In | Invariant | Is | Lends | Modifies
-      | Requires | Unless | Uses | View | When | With ) ->
-      false
+  | Keyword (Else | In | Is | View | With) -> false
   | Punctuation _ | Newline | End_of_file -> false
 
 module For_testing = struct

@@ -17,7 +17,7 @@ type expected =
   | Trait_member
   | Impl_member
   | Potential_word
-  | Function_type_clause of Token.keyword
+  | Function_type_clause of string
   | Body_start
   | Cost_bound
   | Resource
