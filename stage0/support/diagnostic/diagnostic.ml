@@ -659,25 +659,6 @@ let iter_utf8 text ~on_valid ~on_invalid =
   in
   loop 0
 
-let quote text =
-  let buffer = Buffer.create (String.length text + 2) in
-  Buffer.add_char buffer '"';
-  iter_utf8 text
-    ~on_valid:(fun character ->
-      match character with
-      | "\"" -> Buffer.add_string buffer "\\\""
-      | "\\" -> Buffer.add_string buffer "\\\\"
-      | "\n" -> Buffer.add_string buffer "\\n"
-      | "\t" -> Buffer.add_string buffer "\\t"
-      | scalar
-        when String.length scalar = 1 && (Char.code scalar.[0] < 0x20 || Char.code scalar.[0] = 0x7F)
-        ->
-          Printf.bprintf buffer "\\x%02X" (Char.code scalar.[0])
-      | scalar -> Buffer.add_string buffer scalar)
-    ~on_invalid:(fun byte -> Printf.bprintf buffer "\\x%02X" (Char.code byte));
-  Buffer.add_char buffer '"';
-  Buffer.contents buffer
-
 type style = Bold | Margin | Severity of severity
 
 let paint ~is_colored style text =

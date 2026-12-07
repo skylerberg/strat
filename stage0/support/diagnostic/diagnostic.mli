@@ -325,7 +325,6 @@ val paint_severity : is_colored:bool -> severity -> string -> string
 val render : is_colored:bool -> Source.t -> t -> string
 val to_json_object : Source.t -> t -> string
 val encode_json_string : string -> string
-val quote : string -> string
 
 module For_rendering : sig
   val make :
