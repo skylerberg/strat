@@ -378,7 +378,7 @@ let mentions_specification (formula : Prover_tree.formula) is_one =
   let mentions = ref false in
   let visit (statement : Prover_tree.statement) =
     match statement.kind with
-    | Basic (Assign { value = Specification value; _ }) when is_one value -> mentions := true
+    | Basic (Assign_specification { value; _ }) when is_one value -> mentions := true
     | _ -> ()
   in
   Prover_tree.iter_formula visit formula;

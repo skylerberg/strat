@@ -171,3 +171,40 @@ let classify_changed_part (changed : changed) =
     | [] -> changed.is_elements
     | (Element _ | Range _) :: _ -> true
     | (Field _ | Tuple_element _ | Variant_field _) :: _ -> false )
+
+let list_passed_changed_places ~list_modified origin callee position place =
+  match list_modified callee position with
+  | Some modified ->
+      List.map
+        (fun (part : Types.modified) ->
+          { origin; place = append_fields place part.field_path; is_elements = part.is_elements })
+        modified
+  | None -> [ { origin; place; is_elements = false } ]
+
+let list_call_changed_places ~list_modified origin (call : call) =
+  List.concat
+    (List.mapi
+       (fun position (argument : argument) ->
+         match argument with
+         | {
+          mode = Language.Mode.Mut;
+          value = Borrow { place; _ } | Use { place; _ };
+          is_lent_capture;
+          _;
+         } ->
+             if is_lent_capture then [ { origin; place; is_elements = false } ]
+             else list_passed_changed_places ~list_modified origin call.callee position place
+         | { mode = Mut; value = Take _ | Immediate _; _ } | { mode = Read | Own; _ } -> [])
+       call.arguments)
+
+let list_basic_changed_places ~list_modified origin = function
+  | Assign { target; value = Operand (Borrow { place; mode = Language.Mode.Mut; _ }) } ->
+      [ { origin; place = target; is_elements = false }; { origin; place; is_elements = false } ]
+  | Assign { target; _ } -> [ { origin; place = target; is_elements = false } ]
+  | Call { destination; call } ->
+      (match destination with
+        | Some target -> [ { origin; place = target; is_elements = false } ]
+        | None -> [])
+      @ list_call_changed_places ~list_modified origin call
+  | Lend { call; _ } -> list_call_changed_places ~list_modified origin call
+  | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ -> []

@@ -76,12 +76,12 @@ let relate_operand state : Mir.operand -> bound list = function
   | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> relate_place state place
   | Immediate _ -> []
 
-let relate_rvalue state : Prover_tree.rvalue -> bound list = function
+let relate_rvalue state : Mir.rvalue -> bound list = function
   | Operand value | Copy value | Convert { conversion = To_view; value; _ } ->
       relate_operand state value
   | Convert { conversion = Widen | To_integer | From_integer; _ }
   | Operation _ | Compare _ | Not _ | Construct _ | Tuple _ | Array _ | Is_variant _
-  | Function_value _ | Lambda _ | Value_parameter _ | Specification _ ->
+  | Function_value _ | Lambda _ | Value_parameter _ ->
       []
 
 let assign state local bounds =
@@ -138,20 +138,25 @@ let list_written_places (statement : Prover_tree.statement) : Mir.place list =
     | Use _ | Borrow _ | Take _ | Immediate _ -> []
   in
   match statement.kind with
-  | Basic (Assign { target; value = Operand value | Copy value | Convert { value; _ } }) ->
+  | Basic (Runtime (Assign { target; value = Operand value | Copy value | Convert { value; _ } }))
+    ->
       target :: mut_borrow value
-  | Basic (Assign { target; _ }) | Choose { target; _ } | Provide { target; _ } -> [ target ]
-  | Basic (Call { destination; call }) -> Option.to_list destination @ list_mut_argument_places call
-  | Basic (Lend { part; call }) ->
+  | Basic (Runtime (Assign { target; _ }) | Assign_specification { target; _ })
+  | Choose { target; _ }
+  | Provide { target; _ } ->
+      [ target ]
+  | Basic (Runtime (Call { destination; call })) ->
+      Option.to_list destination @ list_mut_argument_places call
+  | Basic (Runtime (Lend { part; call })) ->
       { root = Local part; projections = [] } :: list_mut_argument_places call
-  | Basic (Loan_start { borrowed; mode = Mut; _ }) -> (
+  | Basic (Runtime (Loan_start { borrowed; mode = Mut; _ })) -> (
       match borrowed with
       | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> [ place ]
       | Immediate _ -> [])
   | For { iteration = Pull { cursor; _ }; _ } -> [ cursor ]
   | Basic
-      ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
-      | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
+      ( Runtime (Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
+      | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
   | For _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Yield _ | Jump _ ->
       []
 
@@ -171,8 +176,7 @@ let record_outcome local (when_true, when_false) =
     (fun joined -> { joined with outcomes = Locals.singleton local (when_true, when_false) })
     (join when_true when_false)
 
-let find_assigned_outcome state : Prover_tree.rvalue -> (state option * state option) option =
-  function
+let find_assigned_outcome state : Mir.rvalue -> (state option * state option) option = function
   | Operand (Use { place = { root = Local local; projections = [] }; _ })
   | Copy (Use { place = { root = Local local; projections = [] }; _ }) ->
       Locals.find_opt local state.outcomes
@@ -418,9 +422,12 @@ let rec find_assignment local (statements : Prover_tree.statement list) =
   List.find_map
     (fun (statement : Prover_tree.statement) ->
       match statement.kind with
-      | Basic (Assign { target = { root = Local target; projections = [] }; value })
+      | Basic (Runtime (Assign { target = { root = Local target; projections = [] }; value }))
         when target = local ->
           Some (`Value value)
+      | Basic (Assign_specification { target = { root = Local target; projections = [] }; value })
+        when target = local ->
+          Some (`Specification value)
       | Choose { target = { root = Local target; projections = [] }; choice } when target = local ->
           Some (`Choice choice)
       | _ -> find_assignment_in_nested local statement)
@@ -436,9 +443,8 @@ let rec resolve_formula_local (formula : Prover_tree.formula) statements local =
   | Some position -> Formula_parameter position
   | None -> (
       match find_assignment local statements with
-      | Some (`Value (Specification Result)) -> Result_value
-      | Some (`Value (Specification (Entry entry))) ->
-          resolve_formula_local formula statements entry
+      | Some (`Specification Result) -> Result_value
+      | Some (`Specification (Entry entry)) -> resolve_formula_local formula statements entry
       | Some (`Value (Operand value | Copy value)) ->
           resolve_formula_operand formula statements value
       | Some _ | None -> Other)
@@ -456,7 +462,7 @@ let rec list_identical_parameters (formula : Prover_tree.formula) statements (op
   match operand with
   | Use { place = { root = Local local; projections = [] }; _ } -> (
       match find_assignment local statements with
-      | Some (`Value (Specification (Identical (left, right)))) -> (
+      | Some (`Specification (Identical (left, right))) -> (
           match
             ( resolve_formula_operand formula statements left,
               resolve_formula_operand formula statements right )
@@ -962,15 +968,12 @@ and walk_statement walk state (statement : Prover_tree.statement) =
       (Mir.list_parameter_arguments call)
   in
   match statement.kind with
-  | Basic (Assign { target; value }) -> (
+  | Basic (Runtime (Assign { target; value })) -> (
       match (target, find_assigned_outcome state value) with
       | { root = Local local; projections = [] }, Some outcome -> record_outcome local outcome
       | _ ->
           (match value with
           | Lambda { body; captures; _ } -> walk_lambda walk state body captures
-          | Specification (Quantified { matches; body; _ }) ->
-              let matched = Option.value (fst (walk_condition walk state matches)) ~default:state in
-              ignore (walk_block walk matched body)
           | _ -> ());
           let bounds = relate_rvalue state value in
           let state = forget_written state in
@@ -978,7 +981,18 @@ and walk_statement walk state (statement : Prover_tree.statement) =
             (match (target.root, target.projections) with
             | Local local, [] -> assign state local bounds
             | _ -> state))
-  | Basic (Call { call; _ } | Lend { call; _ }) ->
+  | Basic (Assign_specification { target; value }) ->
+      (match value with
+      | Quantified { matches; body; _ } ->
+          let matched = Option.value (fst (walk_condition walk state matches)) ~default:state in
+          ignore (walk_block walk matched body)
+      | _ -> ());
+      let state = forget_written state in
+      Some
+        (match (target.root, target.projections) with
+        | Local local, [] -> assign state local []
+        | _ -> state)
+  | Basic (Runtime (Call { call; _ } | Lend { call; _ })) ->
       record_call walk ~origin call.callee (relate_arguments call) (Some call);
       Some (forget_written state)
   | For { iteration; bindings; body; elements; _ } ->
@@ -1051,7 +1065,7 @@ and walk_statement walk state (statement : Prover_tree.statement) =
       walk_nested_code walk state code;
       Some state
   | Basic (Ghost_assert _ | Ghost_assign _ | Ghost_choose _) -> Some state
-  | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_end _ | Loan_start _) ->
+  | Basic (Runtime (Live _ | Dead _ | Assert _ | Echo _ | Loan_end _ | Loan_start _)) ->
       Some (forget_written state)
   | Yield _ -> Some state
   | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) -> None

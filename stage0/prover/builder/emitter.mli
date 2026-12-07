@@ -29,9 +29,14 @@ val allocate_place_temporary : t -> node:Core.id -> Types.ty -> Core.origin -> M
 val extend_operand : t -> node:Core.id -> Mir.operand -> Types.ty -> Core.origin -> Mir.operand
 val free_locals : t -> Mir.local list
 val emit : t -> Prover_tree.statement_kind -> Core.origin -> unit
-val assign : t -> Mir.place -> Prover_tree.rvalue -> Core.origin -> unit
+val emit_runtime : t -> Mir.basic -> Core.origin -> unit
+val assign : t -> Mir.place -> Mir.rvalue -> Core.origin -> unit
 val hold_in_temporary : t -> Types.ty -> Core.origin -> (Mir.place -> unit) -> Mir.operand option
-val hold : t -> Types.ty -> Core.origin -> Prover_tree.rvalue -> Mir.operand option
+val hold : t -> Types.ty -> Core.origin -> Mir.rvalue -> Mir.operand option
+
+val hold_specification :
+  t -> Types.ty -> Core.origin -> Prover_tree.specification -> Mir.operand option
+
 val hold_choice : t -> Types.ty -> Core.origin -> Prover_tree.choice -> Mir.operand option
 val hold_operand : t -> Mir.operand -> Types.ty -> Core.origin -> Mir.operand
 val borrow_place : t -> Mir.place -> Mir.place

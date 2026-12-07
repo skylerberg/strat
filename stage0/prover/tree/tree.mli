@@ -4,31 +4,7 @@ type ghost_reason =
   | Written
   | Generated of { origin : Source.origin; check : Catalog.Ghost.generated_check }
 
-type rvalue =
-  | Operand of Mir.operand
-  | Operation of {
-      operation : Intrinsic.scalar;
-      type_arguments : Types.argument list;
-      operands : Mir.operand list;
-    }
-  | Compare of { comparison : Language.Comparison.t; left : Mir.operand; right : Mir.operand }
-  | Not of Mir.operand
-  | Construct of { variant : string option; fields : (string * Mir.operand) list; type_ : Types.ty }
-  | Tuple of Mir.operand list
-  | Array of Mir.operand list
-  | Is_variant of { place : Mir.place; variant : string }
-  | Convert of {
-      conversion : Core.conversion;
-      value : Mir.operand;
-      converts_function_expression : bool;
-    }
-  | Copy of Mir.operand
-  | Function_value of { path : Path.t; instantiation : Types.instantiation; is_argument : bool }
-  | Lambda of { body : int; captures : Mir.capture list; is_argument : bool }
-  | Value_parameter of Types.parameter
-  | Specification of specification
-
-and choice =
+type choice =
   | Conditional of { condition : block; then_ : block; else_ : block }
   | Cases of case list
   | Connective of { connective : Language.Connective.t; left : block; right : block }
@@ -113,20 +89,8 @@ and early_exit = { resumed : block; returned : Mir.local option }
 and statement = { kind : statement_kind; origin : Source.origin }
 
 and basic =
-  | Assign of { target : Mir.place; value : rvalue }
-  | Call of { destination : Mir.place option; call : Mir.call }
-  | Lend of { part : Mir.local; call : Mir.call }
-  | Live of Mir.local list
-  | Dead of Mir.local list
-  | Assert of Mir.operand
-  | Echo of Mir.operand
-  | Loan_start of {
-      loan : int;
-      borrowed : Mir.operand;
-      mode : Language.Mode.t;
-      duration : Mir.loan_duration;
-    }
-  | Loan_end of int list
+  | Runtime of Mir.basic
+  | Assign_specification of { target : Mir.place; value : specification }
   | Ghost_assert of { condition : formula; by_bit_vector : bool; reason : ghost_reason }
   | Ghost_assign of { ghost : Mir.local; value : formula }
   | Ghost_choose of {

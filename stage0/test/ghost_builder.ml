@@ -74,7 +74,20 @@ let rec compile builder emit term : Mir.operand =
   let compute type_ value =
     let local = add_local builder Temporary type_ in
     emit
-      ({ kind = Basic (Assign { target = make_place local; value }); origin = builder.origin }
+      ({
+         kind = Basic (Runtime (Assign { target = make_place local; value }));
+         origin = builder.origin;
+       }
+        : Prover_tree.statement);
+    use local type_
+  in
+  let compute_spec type_ value =
+    let local = add_local builder Temporary type_ in
+    emit
+      ({
+         kind = Basic (Assign_specification { target = make_place local; value });
+         origin = builder.origin;
+       }
         : Prover_tree.statement);
     use local type_
   in
@@ -109,14 +122,14 @@ let rec compile builder emit term : Mir.operand =
     use local Types.bool
   in
   match term with
-  | Ghost ghost -> compute Types.Integer (Specification (Ghost ghost))
+  | Ghost ghost -> compute_spec Types.Integer (Ghost ghost)
   | Source name ->
       let info = builder.body.locals.(find_source_local builder.body name) in
       use (intern_parameter builder (Read_local info.kind) info.kind info.type_) info.type_
   | Parameter position ->
       use (intern_parameter builder (Position position) Temporary Types.Integer) Types.Integer
   | Integer value -> Immediate { value = Integer (Z.of_int value); type_ = Types.Integer }
-  | Result -> compute Types.Integer (Specification Result)
+  | Result -> compute_spec Types.Integer Result
   | Add (left, right) -> compute_integer Add left right
   | Subtract (left, right) -> compute_integer Subtract left right
   | Multiply (left, right) -> compute_integer Multiply left right
@@ -129,7 +142,7 @@ let rec compile builder emit term : Mir.operand =
   | Implies (left, right) -> compute_connective Implies left right
   | Call (function_, arguments) ->
       let arguments = List.map (compile builder emit) arguments in
-      compute Types.Integer (Specification (Ghost_call { function_; arguments }))
+      compute_spec Types.Integer (Ghost_call { function_; arguments })
 
 and compile_block builder term : Prover_tree.block =
   let statements = ref [] in

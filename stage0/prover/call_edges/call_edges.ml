@@ -57,7 +57,7 @@ let list_statement_edges interface instance (statement : Prover_tree.statement) 
     | None -> [])
   @
   match statement.kind with
-  | Basic (Assign { value = Function_value { path; instantiation; _ }; _ }) ->
+  | Basic (Runtime (Assign { value = Function_value { path; instantiation; _ }; _ })) ->
       pass (Function_value path)
         (path :: list_code_passed_with_function_value interface instance path instantiation)
   | Provide { provided; _ } ->
@@ -71,15 +71,17 @@ let list_statement_edges interface instance (statement : Prover_tree.statement) 
                implementation.provides)
            provided)
   | Basic
-      ( Assign
-          {
-            value =
-              ( Operand _ | Operation _ | Compare _ | Not _ | Construct _ | Tuple _ | Array _
-              | Is_variant _ | Convert _ | Copy _ | Lambda _ | Value_parameter _ | Specification _ );
-            _;
-          }
-      | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _
-      | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
+      ( Runtime
+          ( Assign
+              {
+                value =
+                  ( Operand _ | Operation _ | Compare _ | Not _ | Construct _ | Tuple _ | Array _
+                  | Is_variant _ | Convert _ | Copy _ | Lambda _ | Value_parameter _ );
+                _;
+              }
+          | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ )
+      | Assign_specification _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _
+      | Evaluated_assert _ )
   | For _
   | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo)
   | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Yield _ ->
@@ -165,7 +167,7 @@ let list_laws_assumed_at (interface : Interface.Lookups.t) instance
     | Some { target = Capability_method _ | Intrinsic _ | Indirect _; _ } | None -> [])
   @
   match statement.kind with
-  | Basic (Assign { value = Function_value { path; instantiation; _ }; _ }) ->
+  | Basic (Runtime (Assign { value = Function_value { path; instantiation; _ }; _ })) ->
       list_laws_of_generics interface instance path instantiation
   | _ -> []
 
@@ -271,16 +273,17 @@ let is_abort_site (lookups : lookups) instance (statement : Prover_tree.statemen
   in
   match statement.kind with
   | Basic
-      (Call
-         {
-           call =
-             {
-               callee = { target = Intrinsic { operation = Buffer Storage_with_capacity; _ }; _ };
-               arguments = [ { value = Immediate { value = Integer capacity; _ }; _ } ];
-               _;
-             };
-           _;
-         }) ->
+      (Runtime
+         (Call
+            {
+              call =
+                {
+                  callee = { target = Intrinsic { operation = Buffer Storage_with_capacity; _ }; _ };
+                  arguments = [ { value = Immediate { value = Integer capacity; _ }; _ } ];
+                  _;
+                };
+              _;
+            })) ->
       not (Z.equal capacity Z.zero)
   | _ -> (
       match Prover_tree.find_callee statement with
@@ -313,8 +316,9 @@ let rec body_may_abort (lookups : lookups) instance ~lambdas (body : Prover_tree
              (list_statement_edges lookups.interface instance statement)
         ||
         match statement.kind with
-        | Basic (Assign { value = Lambda { body = nested; _ }; _ }) -> nested_may_abort nested
-        | Basic (Call { call; _ } | Lend { call; _ }) ->
+        | Basic (Runtime (Assign { value = Lambda { body = nested; _ }; _ })) ->
+            nested_may_abort nested
+        | Basic (Runtime (Call { call; _ } | Lend { call; _ })) ->
             List.exists
               (fun (argument : Mir.argument) ->
                 match argument.function_ with

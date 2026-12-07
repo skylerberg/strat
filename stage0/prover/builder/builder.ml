@@ -207,8 +207,9 @@ let lower_range_bound (pattern : Core.pattern) (bound : Core.range_bound) : Mir.
 let rec find_compared (tested : Core.expression) (statements : Prover_tree.statement list) :
     Prover_tree.compared =
   match (tested.kind, List.rev statements) with
-  | Compare _, { kind = Basic (Assign { value = Compare { comparison; left; right }; _ }); _ } :: _
-    ->
+  | ( Compare _,
+      { kind = Basic (Runtime (Assign { value = Compare { comparison; left; right }; _ })); _ } :: _
+    ) ->
       { statements; comparison; left; right }
   | ( Connective { connective = And; left = first; _ },
       { kind = Choose { choice = Connective { connective = And; left = first_block; _ }; _ }; _ }
@@ -440,16 +441,10 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
         let* value = lower_expression builder inner in
         let local = Emitter.allocate_temporary builder inner.type_ origin in
         Emitter.assign builder (Emitter.make_local_place local) (Operand value) origin;
-        Emitter.emit builder
-          (Basic
-             (Echo
-                (Borrow
-                   {
-                     place = Emitter.make_local_place local;
-                     type_ = inner.type_;
-                     mode = Read;
-                     origin;
-                   })))
+        Emitter.emit_runtime builder
+          (Echo
+             (Borrow
+                { place = Emitter.make_local_place local; type_ = inner.type_; mode = Read; origin }))
           origin;
         Some
           (Mir.Use
@@ -480,14 +475,14 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
                       (plan_expression builder key) (plan_expression builder value))
                   entries))
         in
-        hold (Specification (Map entries))
-    | Result -> hold (Specification Result)
-    | Visited -> hold (Specification Visited)
-    | Final_result -> hold (Specification Final_result)
+        Emitter.hold_specification builder node.type_ origin (Map entries)
+    | Result -> Emitter.hold_specification builder node.type_ origin Result
+    | Visited -> Emitter.hold_specification builder node.type_ origin Visited
+    | Final_result -> Emitter.hold_specification builder node.type_ origin Final_result
     | Old inner -> Emitter.run_in_old builder (fun () -> lower_expression builder inner)
     | Identical (first, second) ->
         let* first, second = evaluate_pair builder first second in
-        hold (Specification (Identical (first, second)))
+        Emitter.hold_specification builder node.type_ origin (Identical (first, second))
     | Specification_function { function_; arguments } ->
         let rec compute_unconverted_type (argument : Core.expression) =
           match argument.kind with
@@ -496,10 +491,11 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
         in
         let unconverted = List.map compute_unconverted_type arguments in
         let* arguments = lower_operands builder arguments in
-        hold (Specification (Applied { function_; arguments; unconverted }))
+        Emitter.hold_specification builder node.type_ origin
+          (Applied { function_; arguments; unconverted })
     | Method_cost { metric; method_ } ->
         let* method_ = lower_target builder method_ in
-        hold (Specification (Method_cost { metric; method_ }))
+        Emitter.hold_specification builder node.type_ origin (Method_cost { metric; method_ })
     | Quantified _ -> raise_bug "a quantifier over a type or a collection in code that runs"
 
 and plan_expression builder (node : Core.expression) =
@@ -555,8 +551,13 @@ and lower_place builder (written : Core.place) : Mir.place option =
     match written with
     | Local { local; type_; origin } when Emitter.reads_entry builder local ->
         let entry = Emitter.allocate_temporary builder type_ origin in
-        Emitter.assign builder (Emitter.make_local_place entry)
-          (Specification (Entry (Emitter.obtain_free_source builder local ~type_ ~origin)))
+        Emitter.emit builder
+          (Basic
+             (Assign_specification
+                {
+                  target = Emitter.make_local_place entry;
+                  value = Entry (Emitter.obtain_free_source builder local ~type_ ~origin);
+                }))
           origin;
         Some (Emitter.make_local_place entry)
     | Local { local; type_; origin } ->
@@ -612,7 +613,7 @@ and lower_lent builder (lending : Core.expression) ~duration : Mir.place option 
       let* call = lower_call builder called ~node:lending.id ~origin:lending.origin in
       let part = Emitter.allocate_local builder (Lent Mut) lending.type_ lending.origin in
       Emitter.add_lent_part builder part;
-      Emitter.emit builder (Basic (Lend { part; call })) lending.origin;
+      Emitter.emit_runtime builder (Lend { part; call }) lending.origin;
       (match call.arguments with
       | { value = (Borrow _ | Use _) as receiver; _ } :: _ ->
           ignore (Emitter.start_loan builder receiver Mut duration lending.origin)
@@ -730,18 +731,18 @@ and lower_call_value builder (node : Core.expression) (called : Core.call) =
   | _ ->
       let* call = lower_call builder called ~node:node.id ~origin:node.origin in
       if diverges node.type_ then begin
-        Emitter.emit builder (Basic (Call { destination = None; call })) origin;
+        Emitter.emit_runtime builder (Call { destination = None; call }) origin;
         Emitter.jump builder Unreachable origin;
         None
       end
       else if is_unit node.type_ then begin
-        Emitter.emit builder (Basic (Call { destination = None; call })) origin;
+        Emitter.emit_runtime builder (Call { destination = None; call }) origin;
         Some Emitter.unit_value
       end
       else
         let local = Emitter.allocate_temporary builder node.type_ origin in
-        Emitter.emit builder
-          (Basic (Call { destination = Some (Emitter.make_local_place local); call }))
+        Emitter.emit_runtime builder
+          (Call { destination = Some (Emitter.make_local_place local); call })
           origin;
         Some
           (Use { place = Emitter.make_local_place local; type_ = node.type_; origin = node.origin })
@@ -958,7 +959,7 @@ and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Cor
         let guard_views = List.filter_map (Emitter.find_source builder) deferred_locals in
         List.iter (Emitter.remove_source builder) deferred_locals;
         List.iter (Emitter.remove_binding scope) guard_views;
-        if guard_views <> [] then Emitter.emit builder (Basic (Dead guard_views)) arm.origin;
+        if guard_views <> [] then Emitter.emit_runtime builder (Dead guard_views) arm.origin;
         Emitter.run_in_condition builder scope (fun () ->
             match (!alternative_local, alternatives) with
             | None, [ patterns ] -> bind_owned_alternative patterns
@@ -1136,40 +1137,39 @@ and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
       match lower_callee builder equal with
       | Some callee when Emitter.reaches builder ->
           let local = Emitter.allocate_temporary builder Types.bool origin in
-          Emitter.emit builder
-            (Basic
-               (Call
-                  {
-                    destination = Some (Emitter.make_local_place local);
-                    call =
-                      {
-                        callee;
-                        arguments =
-                          [
-                            {
-                              mode = Read;
-                              value =
-                                Borrow
-                                  {
-                                    place = scrutinee;
-                                    type_ = pattern.type_;
-                                    mode = Read;
-                                    origin = pattern.origin;
-                                  };
-                              function_ = None;
-                              is_lent_capture = false;
-                            };
-                            {
-                              mode = Read;
-                              value = lower_pattern_constant pattern value;
-                              function_ = None;
-                              is_lent_capture = false;
-                            };
-                          ];
-                        node = pattern.id;
-                        origin = pattern.origin;
-                      };
-                  }))
+          Emitter.emit_runtime builder
+            (Call
+               {
+                 destination = Some (Emitter.make_local_place local);
+                 call =
+                   {
+                     callee;
+                     arguments =
+                       [
+                         {
+                           mode = Read;
+                           value =
+                             Borrow
+                               {
+                                 place = scrutinee;
+                                 type_ = pattern.type_;
+                                 mode = Read;
+                                 origin = pattern.origin;
+                               };
+                           function_ = None;
+                           is_lent_capture = false;
+                         };
+                         {
+                           mode = Read;
+                           value = lower_pattern_constant pattern value;
+                           function_ = None;
+                           is_lent_capture = false;
+                         };
+                       ];
+                     node = pattern.id;
+                     origin = pattern.origin;
+                   };
+               })
             origin;
           branch
             (Some
@@ -1198,7 +1198,7 @@ and bind ?(owned = false) ?(defer_owned = false) ?(only_owned = false) ?(is_loca
       let bound = Emitter.bind_guard_view builder local pattern.type_ pattern.origin in
       if is_local_scrutinee then Emitter.note_bound_from_a_local builder bound;
       if Emitter.reaches builder then Emitter.note_bound_to_place builder bound;
-      Emitter.emit builder (Basic (Live [ bound ])) pattern.origin;
+      Emitter.emit_runtime builder (Live [ bound ]) pattern.origin;
       Emitter.assign builder (Emitter.make_local_place bound)
         (Operand
            (Borrow
@@ -1216,7 +1216,7 @@ and bind ?(owned = false) ?(defer_owned = false) ?(only_owned = false) ?(is_loca
       | (Read | Mut) when (not owned) && Emitter.reaches builder ->
           Emitter.note_bound_to_place builder bound
       | _ -> ());
-      Emitter.emit builder (Basic (Live [ bound ])) pattern.origin;
+      Emitter.emit_runtime builder (Live [ bound ]) pattern.origin;
       Emitter.assign builder (Emitter.make_local_place bound)
         (Operand
            (match mode with
@@ -1339,7 +1339,7 @@ and lower_statement builder (node : Core.statement) =
               in
               Emitter.add_source builder bound local;
               Emitter.add_temporary builder local;
-              Emitter.emit builder (Basic (Live [ local ])) origin;
+              Emitter.emit_runtime builder (Live [ local ]) origin;
               Emitter.assign builder (Emitter.make_local_place local) (Operand right_value) origin;
               let bound_value =
                 match right_value with
@@ -1473,7 +1473,7 @@ and lower_statement builder (node : Core.statement) =
           Emitter.emit builder (Basic (Evaluated_assert (of_nested_expression value))) value.origin
       | Assert { condition = { value; executable = true }; by = None } -> (
           match lower_expression builder value with
-          | Some condition -> Emitter.emit builder (Basic (Assert condition)) value.origin
+          | Some condition -> Emitter.emit_runtime builder (Assert condition) value.origin
           | None -> ())
       | Assert { condition = { value; executable = true }; by = Some Bit_vector } -> (
           let code = Emitter.build_block builder (fun () -> lower_expression builder value) in
@@ -1610,8 +1610,8 @@ and lower_loop_element builder (element : Core.place) ~mode ~count :
   | Temporary ({ kind = Call called; _ } as viewing) ->
       let* call = lower_call builder called ~node:viewing.id ~origin:viewing.origin in
       let part = Emitter.allocate_temporary builder viewing.type_ viewing.origin in
-      Emitter.emit builder
-        (Basic (Call { destination = Some (Emitter.make_local_place part); call }))
+      Emitter.emit_runtime builder
+        (Call { destination = Some (Emitter.make_local_place part); call })
         viewing.origin;
       (match call.arguments with
       | { value = (Borrow _ | Use _) as receiver; _ } :: _ ->
@@ -1638,16 +1638,19 @@ and find_lent_place builder part =
     (fun (statement : Prover_tree.statement) ->
       match statement.kind with
       | Basic
-          ( Lend
-              {
-                part = called;
-                call = { arguments = { value = Borrow { place; _ } | Use { place; _ }; _ } :: _; _ };
-              }
-          | Call
-              {
-                destination = Some { root = Local called; projections = [] };
-                call = { arguments = { value = Borrow { place; _ } | Use { place; _ }; _ } :: _; _ };
-              } )
+          (Runtime
+             ( Lend
+                 {
+                   part = called;
+                   call =
+                     { arguments = { value = Borrow { place; _ } | Use { place; _ }; _ } :: _; _ };
+                 }
+             | Call
+                 {
+                   destination = Some { root = Local called; projections = [] };
+                   call =
+                     { arguments = { value = Borrow { place; _ } | Use { place; _ }; _ } :: _; _ };
+                 } ))
         when called = part ->
           Some (Emitter.borrow_place builder place)
       | _ -> None)
@@ -1751,8 +1754,8 @@ and lower_quantified builder (node : Core.expression) (quantifier : Language.Qua
               match_patterns builder [ pattern ] [ Scrutinee.of_pattern element pattern ] origin) )
   in
   let body = Emitter.build_block builder (fun () -> lower_expression builder body) in
-  Emitter.hold builder node.type_ origin
-    (Specification (Quantified { quantifier; range; parameter; matches; body }))
+  Emitter.hold_specification builder node.type_ origin
+    (Quantified { quantifier; range; parameter; matches; body })
 
 and lower_lambda builder ~origin ~modifies (parameters : Core.pattern list)
     (captures : Core.capture list) (body : Core.block) =

@@ -543,7 +543,7 @@ let record_todo (symbolic_state : State.symbolic_state) origin =
 let oblige_unreachable symbolic_state location =
   Obligations.reject symbolic_state location Unreachable_reached
 
-let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Prover_tree.rvalue)
+let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rvalue)
     ~(site : Invocation.site) =
   let location = Facts.locate symbolic_state site.origin in
   let ty = Encoding.substitute_type symbolic_state site.type_ in
@@ -611,33 +611,40 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Prover_
       Lambdas.translate_lambda symbolic_state ~site
         { code = run.lambdas.(body); lambdas = run.lambdas }
         ~stated:None
-  | Specification Result -> (
+
+and read_specification_value (symbolic_state : State.symbolic_state) run
+    (value : Prover_tree.specification) ~(site : Invocation.site) =
+  let location = Facts.locate symbolic_state site.origin in
+  let ty = Encoding.substitute_type symbolic_state site.type_ in
+  let translate_operand = read_operand symbolic_state run in
+  match value with
+  | Result -> (
       match symbolic_state.result with
       | Some result -> (symbolic_state, result)
       | None ->
           Facts.raise_bug "`%s` reads `result` outside an `ensures`"
             (Names.show_key symbolic_state.source.key))
-  | Specification (Entry local) -> (
+  | Entry local -> (
       match Locals.find_opt (Locals.make_key run.infos local) symbolic_state.old_locals with
       | Some term -> (symbolic_state, term)
       | None ->
           Facts.raise_bug "`%s` reads the entry value of %s, which the prover did not bind"
             (Names.show_key symbolic_state.source.key)
             (describe_local run.infos.(local).kind))
-  | Specification Visited -> (
+  | Visited -> (
       match symbolic_state.visited with
       | Some visited -> (symbolic_state, visited)
       | None ->
           Facts.raise_bug "`%s` reads `visited` outside a loop's clause"
             (Names.show_key symbolic_state.source.key))
-  | Specification Final_result -> (symbolic_state, Lending.read_final_result symbolic_state)
-  | Specification (Identical (first, second)) ->
+  | Final_result -> (symbolic_state, Lending.read_final_result symbolic_state)
+  | Identical (first, second) ->
       let first_value = translate_operand first and second_value = translate_operand second in
       Values.assume_extensional symbolic_state
         (compute_operand_type symbolic_state first)
         first_value second_value;
       (symbolic_state, Logic.equal first_value second_value)
-  | Specification (Applied { function_; arguments; unconverted }) ->
+  | Applied { function_; arguments; unconverted } ->
       let values =
         State.reading_callback symbolic_state (fun reading ->
             List.map (read_operand reading run) arguments)
@@ -645,17 +652,17 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Prover_
       Values.apply_specification_function symbolic_state ~location function_ values
         ~unconverted:(List.map (Encoding.substitute_type symbolic_state) unconverted)
         ~types:(List.map (compute_operand_type symbolic_state) arguments)
-  | Specification (Method_cost { metric; method_ }) ->
+  | Method_cost { metric; method_ } ->
       ( symbolic_state,
         Amounts.compute_method_cost symbolic_state metric
           (Callee.resolve symbolic_state method_ ~is_lending:false ~uses:Types.no_capabilities) )
-  | Specification (Map entries) ->
+  | Map entries ->
       Values.apply_map_literal symbolic_state ~ty ~location
         (List.map
            (fun (key, entry) ->
              (find_operand_origin key, translate_operand key, translate_operand entry))
            entries)
-  | Specification (Quantified { quantifier; range; parameter; matches; body }) ->
+  | Quantified { quantifier; range; parameter; matches; body } ->
       let range =
         match range with
         | Over_type ty -> Models.Range_of_type (Encoding.substitute_type symbolic_state ty)
@@ -669,7 +676,7 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Prover_
               }
       in
       translate_quantifier_value symbolic_state run quantifier range ~parameter ~matches ~body
-  | Specification (Ghost_call { function_; arguments }) ->
+  | Ghost_call { function_; arguments } ->
       if function_ >= Array.length symbolic_state.ghost_functions then
         Facts.raise_bug "`%s` calls ghost function %d, which its tree does not define"
           (Names.show_key symbolic_state.source.key)
@@ -677,7 +684,7 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Prover_
       ( symbolic_state,
         Logic.Apply
           (symbolic_state.ghost_functions.(function_), List.map translate_operand arguments) )
-  | Specification (Ghost ghost) -> (symbolic_state, read_ghost symbolic_state ghost)
+  | Ghost ghost -> (symbolic_state, read_ghost symbolic_state ghost)
 
 and translate_quantifier_value (symbolic_state : State.symbolic_state) run quantifier range
     ~parameter ~(matches : Prover_tree.block) ~(body : Prover_tree.block) =
@@ -1157,10 +1164,14 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loo
                               ~default:symbolic_state
                           in
                           match statement.kind with
-                          | Basic (Lend { part; _ })
+                          | Basic (Runtime (Lend { part; _ }))
                           | Basic
-                              (Call
-                                 { destination = Some { root = Local part; projections = [] }; _ })
+                              (Runtime
+                                 (Call
+                                    {
+                                      destination = Some { root = Local part; projections = [] };
+                                      _;
+                                    }))
                             when part = lent ->
                               symbolic_state
                           | _ -> call symbolic_state rest)
@@ -1184,22 +1195,23 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loo
 and read_basic (symbolic_state : State.symbolic_state) run (statement : Prover_tree.statement)
     (basic : Prover_tree.basic) =
   match basic with
-  | Assign
-      {
-        target = { root = Local local; projections = [] };
-        value = Operand (Borrow { place; mode = Mut; _ });
-        _;
-      } ->
+  | Runtime
+      (Assign
+         {
+           target = { root = Local local; projections = [] };
+           value = Operand (Borrow { place; mode = Mut; _ });
+           _;
+         }) ->
       let key = Locals.make_key run.infos local in
       Some
         (State.bind_alias symbolic_state key
            (Encoding.substitute_type symbolic_state run.infos.(local).type_)
            place)
-  | Assign { target; value = Lambda { is_argument = true; _ }; _ } ->
+  | Runtime (Assign { target; value = Lambda { is_argument = true; _ }; _ }) ->
       Some
         (write_place symbolic_state run target
            (Encoding.arrive symbolic_state "lambda" (compute_place_type symbolic_state run target)))
-  | Assign { target; value } -> (
+  | Runtime (Assign { target; value }) -> (
       let read (reading : State.symbolic_state) =
         read_rvalue reading run value
           ~site:{ origin = statement.origin; type_ = compute_target_type symbolic_state run target }
@@ -1209,9 +1221,15 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Prover_t
         when match run.infos.(held).kind with Temporary | Lent _ -> true | Source _ -> false ->
           write_assignment run target (Some (State.run_reading_callback symbolic_state read))
       | _ -> write_assignment run target (Some (read symbolic_state)))
-  | Call { destination; call } -> read_call_statement symbolic_state run ~destination call
-  | Live _ | Loan_start _ | Loan_end _ | Echo _ -> Some symbolic_state
-  | Dead locals ->
+  | Assign_specification { target; value } ->
+      let result =
+        read_specification_value symbolic_state run value
+          ~site:{ origin = statement.origin; type_ = compute_target_type symbolic_state run target }
+      in
+      write_assignment run target (Some result)
+  | Runtime (Call { destination; call }) -> read_call_statement symbolic_state run ~destination call
+  | Runtime (Live _ | Loan_start _ | Loan_end _ | Echo _) -> Some symbolic_state
+  | Runtime (Dead locals) ->
       if symbolic_state.makes_obligations then
         List.iter
           (fun local ->
@@ -1256,8 +1274,8 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Prover_t
           symbolic_state (List.rev locals)
       in
       Some (State.drop_locals symbolic_state (List.map (Locals.make_key run.infos) locals))
-  | Lend { part; call } -> read_lend symbolic_state run part call
-  | Assert condition ->
+  | Runtime (Lend { part; call }) -> read_lend symbolic_state run part call
+  | Runtime (Assert condition) ->
       Assertions.check_assertion symbolic_state ~origin:statement.origin ~bit_vector:None
         (read_operand symbolic_state run condition);
       Some symbolic_state
@@ -1335,7 +1353,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Prover_t
                       List.find_map
                         (fun (asserted : Prover_tree.statement) ->
                           match asserted.kind with
-                          | Basic (Call { call; _ }) ->
+                          | Basic (Runtime (Call { call; _ })) ->
                               (Call_edges.resolve_callee
                                  symbolic_state.environment.lookups.interface
                                  symbolic_state.substitution call.callee.target)

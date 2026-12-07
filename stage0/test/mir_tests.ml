@@ -490,7 +490,9 @@ let () =
       Prover_tree.iter_code
         (fun (statement : Prover_tree.statement) ->
           match statement.kind with
-          | Basic (Call { call = { arguments = { function_ = Some function_; _ } :: _; _ }; _ }) ->
+          | Basic
+              (Runtime
+                 (Call { call = { arguments = { function_ = Some function_; _ } :: _; _ }; _ })) ->
               functions := function_ :: !functions
           | _ -> ())
         mir;
@@ -688,7 +690,7 @@ let () =
         Prover_tree.iter_formula
           (fun (statement : Prover_tree.statement) ->
             match statement.kind with
-            | Basic (Assign { value = Specification specification; _ }) ->
+            | Basic (Assign_specification { value = specification; _ }) ->
                 found := specification :: !found
             | _ -> ())
           clause;
@@ -705,7 +707,9 @@ let () =
       let computes_a_comparison (block : Prover_tree.block) =
         List.exists
           (fun (statement : Prover_tree.statement) ->
-            match statement.kind with Basic (Assign { value = Compare _; _ }) -> true | _ -> false)
+            match statement.kind with
+            | Basic (Runtime (Assign { value = Compare _; _ })) -> true
+            | _ -> false)
           block.statements
       in
       match Prover_tree.read_contract (make_tree_parts packages) g with
@@ -1386,11 +1390,13 @@ let () =
         (fun (statement : Prover_tree.statement) ->
           match statement.kind with
           | Basic
-              (Call
-                 {
-                   call = { callee = { target = Trait_method { name = "equal"; _ }; _ }; _ } as call;
-                   _;
-                 }) ->
+              (Runtime
+                 (Call
+                    {
+                      call =
+                        { callee = { target = Trait_method { name = "equal"; _ }; _ }; _ } as call;
+                      _;
+                    })) ->
               carried := ("a pattern carries " ^ show_callee call.callee) :: !carried
           | For { iteration = Pull { next; _ }; _ } ->
               carried := ("a loop carries " ^ show_callee next) :: !carried

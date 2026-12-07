@@ -111,7 +111,8 @@ let jump builder jump origin =
   emit builder (Jump jump) origin;
   builder.reaches <- false
 
-let assign builder target value origin = emit builder (Basic (Assign { target; value })) origin
+let emit_runtime builder basic origin = emit builder (Basic (Runtime basic)) origin
+let assign builder target value origin = emit_runtime builder (Assign { target; value }) origin
 
 let hold_in_temporary builder type_ origin write =
   if not builder.reaches then None
@@ -122,6 +123,10 @@ let hold_in_temporary builder type_ origin write =
 
 let hold builder type_ origin value =
   hold_in_temporary builder type_ origin (fun target -> assign builder target value origin)
+
+let hold_specification builder type_ origin value =
+  hold_in_temporary builder type_ origin (fun target ->
+      emit builder (Basic (Assign_specification { target; value })) origin)
 
 let hold_choice builder type_ origin choice =
   hold_in_temporary builder type_ origin (fun target ->
@@ -203,14 +208,14 @@ let start_loan builder borrowed mode duration origin =
   if not builder.is_specification then begin
     builder.loan_count <- loan + 1;
     Hashtbl.replace builder.loan_starts loan (borrowed, mode);
-    emit builder (Basic (Loan_start { loan; borrowed; mode; duration })) origin;
+    emit_runtime builder (Loan_start { loan; borrowed; mode; duration }) origin;
     match builder.scopes with scope :: _ -> scope.loans <- loan :: scope.loans | [] -> ()
   end;
   loan
 
 let end_loans builder loans origin =
   if loans <> [] && not builder.is_specification then begin
-    emit builder (Basic (Loan_end loans)) origin;
+    emit_runtime builder (Loan_end loans) origin;
     List.iter
       (fun scope -> scope.loans <- List.filter (fun loan -> not (List.mem loan loans)) scope.loans)
       builder.scopes
@@ -218,10 +223,10 @@ let end_loans builder loans origin =
 
 let list_scope_ends scope origin =
   List.map
-    (fun basic -> { Prover_tree.kind = Basic basic; origin })
-    ((if scope.loans <> [] then [ Prover_tree.Loan_end (List.rev scope.loans) ] else [])
-    @ (if scope.bound <> [] then [ Prover_tree.Dead (List.rev scope.bound) ] else [])
-    @ if scope.temporaries <> [] then [ Prover_tree.Dead (List.rev scope.temporaries) ] else [])
+    (fun basic -> { Prover_tree.kind = Basic (Runtime basic); origin })
+    ((if scope.loans <> [] then [ Mir.Loan_end (List.rev scope.loans) ] else [])
+    @ (if scope.bound <> [] then [ Mir.Dead (List.rev scope.bound) ] else [])
+    @ if scope.temporaries <> [] then [ Mir.Dead (List.rev scope.temporaries) ] else [])
 
 let end_scope builder scope origin =
   List.iter

@@ -259,38 +259,9 @@ let has_todo (graph : t) = body_has_todo graph.body || Array.exists body_has_tod
 
 let list_changed_places ~list_modified (body : body) =
   let changed = ref [] in
+  let note_all items = List.iter (fun item -> changed := item :: !changed) items in
   let note origin place =
     changed := { Instructions.origin; place; is_elements = false } :: !changed
-  in
-  let note_passed origin callee position place =
-    match list_modified callee position with
-    | Some modified ->
-        List.iter
-          (fun (part : Types.modified) ->
-            changed :=
-              {
-                Instructions.origin;
-                place = Instructions.append_fields place part.field_path;
-                is_elements = part.is_elements;
-              }
-              :: !changed)
-          modified
-    | None -> note origin place
-  in
-  let note_arguments origin (call : Instructions.call) =
-    List.iteri
-      (fun position (argument : Instructions.argument) ->
-        match argument with
-        | {
-         mode = Language.Mode.Mut;
-         value = Borrow { place; _ } | Use { place; _ };
-         is_lent_capture;
-         _;
-        } ->
-            if is_lent_capture then note origin place
-            else note_passed origin call.callee position place
-        | { mode = Mut; value = Take _ | Immediate _; _ } | { mode = Read | Own; _ } -> ())
-      call.arguments
   in
   let note_local origin local = note origin { Instructions.root = Local local; projections = [] } in
   Array.iter
@@ -299,24 +270,16 @@ let list_changed_places ~list_modified (body : body) =
         (fun (statement : statement) ->
           let origin = statement.origin in
           match statement.kind with
-          | Basic
-              (Assign { target; value = Operand (Borrow { place; mode = Language.Mode.Mut; _ }) })
-            ->
-              note origin target;
-              note origin place
-          | Basic (Assign { target; _ }) -> note origin target
-          | Basic (Call { destination; call }) ->
-              Option.iter (note origin) destination;
-              note_arguments origin call
-          | Basic (Lend { call; _ }) -> note_arguments origin call
+          | Basic basic ->
+              note_all (Instructions.list_basic_changed_places ~list_modified origin basic)
           | Provide_start { provided; _ } ->
               List.iter (note origin) (Instructions.list_mut_provided_places provided)
-          | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _) | Provide_end ->
-              ())
+          | Provide_end -> ())
         basic.statements;
       let origin = basic.terminator_origin in
       match basic.terminator with
-      | For { iteration = Pull { cursor; next; _ }; _ } -> note_passed origin next 0 cursor
+      | For { iteration = Pull { cursor; next; _ }; _ } ->
+          note_all (Instructions.list_passed_changed_places ~list_modified origin next 0 cursor)
       | Yield { part = Borrow { place; _ }; _ } -> note origin place
       | Cancel { winner; returned; _ } ->
           note_local origin winner;

@@ -13,36 +13,9 @@ let split_resumption (statements : Prover_tree.statement list) =
   | { kind = Resume { winner; exits }; origin } :: rest -> (Some (winner, exits, origin), rest)
   | _ -> (None, statements)
 
-let lower_rvalue : Prover_tree.rvalue -> Mir.rvalue = function
-  | Operand value -> Operand value
-  | Operation { operation; type_arguments; operands } ->
-      Operation { operation; type_arguments; operands }
-  | Compare { comparison; left; right } -> Compare { comparison; left; right }
-  | Not value -> Not value
-  | Construct { variant; fields; type_ } -> Construct { variant; fields; type_ }
-  | Tuple elements -> Tuple elements
-  | Array elements -> Array elements
-  | Is_variant { place; variant } -> Is_variant { place; variant }
-  | Convert { conversion; value; converts_function_expression } ->
-      Convert { conversion; value; converts_function_expression }
-  | Copy value -> Copy value
-  | Function_value { path; instantiation; is_argument } ->
-      Function_value { path; instantiation; is_argument }
-  | Lambda { body; captures; is_argument } -> Lambda { body; captures; is_argument }
-  | Value_parameter parameter -> Value_parameter parameter
-  | Specification _ -> raise_bug "a specification's expression in code that runs"
-
 let lower_basic : Prover_tree.basic -> Mir.basic option = function
-  | Assign { target; value } -> Some (Assign { target; value = lower_rvalue value })
-  | Call { destination; call } -> Some (Call { destination; call })
-  | Lend { part; call } -> Some (Lend { part; call })
-  | Live locals -> Some (Live locals)
-  | Dead locals -> Some (Dead locals)
-  | Assert condition -> Some (Assert condition)
-  | Echo value -> Some (Echo value)
-  | Loan_start { loan; borrowed; mode; duration } ->
-      Some (Loan_start { loan; borrowed; mode; duration })
-  | Loan_end loans -> Some (Loan_end loans)
+  | Runtime basic -> Some basic
+  | Assign_specification _ -> raise_bug "a specification's expression in code that runs"
   | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ -> None
 
 let expand_body (body : Prover_tree.body) : Mir.Graph.body =
@@ -330,7 +303,7 @@ let expand_body (body : Prover_tree.body) : Mir.Graph.body =
                 branch targets current
                   (List.rev_append before left.statements)
                   left.value ~yes ~no origin)
-        | { kind = Basic (Assign { target; value = Not negated; _ }); _ } :: before
+        | { kind = Basic (Runtime (Assign { target; value = Not negated; _ })); _ } :: before
           when is_use_of target value ->
             branch targets current (List.rev before) (Some negated) ~yes:no ~no:yes origin
         | _ -> branch_on (expand_block targets current statements) value ~yes ~no origin)

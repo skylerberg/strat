@@ -138,3 +138,17 @@ val append_fields : place -> string list -> place
 val list_mut_provided_places : provided list -> place list
 val list_parameter_arguments : call -> argument list
 val classify_changed_part : changed -> string list * bool
+
+val list_passed_changed_places :
+  list_modified:(callee -> int -> Types.modified list option) ->
+  Source.origin ->
+  callee ->
+  int ->
+  place ->
+  changed list
+
+val list_basic_changed_places :
+  list_modified:(callee -> int -> Types.modified list option) ->
+  Source.origin ->
+  basic ->
+  changed list
