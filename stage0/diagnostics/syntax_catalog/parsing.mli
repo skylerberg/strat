@@ -80,7 +80,7 @@ type macro =
   | Panic_macro
   | Other_macro
 
-type visibility_owner = Test_owner | Law_proof_owner | Impl_owner
+type visibility_owner = Test_owner | Impl_owner
 type range_part = Range_start | Range_stop
 type chain = Range_chain | Comparison_chain | Implication_chain
 type float_type = Float32 | Float64
@@ -109,14 +109,9 @@ type problem =
   | Misplaced_assert
   | Parameter_named_result
   | Lending_parameter_named_final
-  | Associated_type_argument of { argument : Source.span; is_law_proof : bool }
-  | Function_type_argument of { is_law_proof : bool }
-  | Constraint_on_trait of {
-      constraint_ : Source.span;
-      name : string;
-      chosen : Source.span;
-      is_law_proof : bool;
-    }
+  | Associated_type_argument of { argument : Source.span }
+  | Function_type_argument
+  | Constraint_on_trait of { constraint_ : Source.span; name : string; chosen : Source.span }
   | Function_named_old
   | Function_named_identical
   | Increment of { is_increment : bool; target : Source.span }

@@ -321,15 +321,6 @@ type impl_selection =
 
 val list_impls : t -> schema -> package:string -> impl_selection -> impl list
 val replace_module_impls : t -> package:string -> module_:int -> impl list -> unit
-
-type law_proof = { definition : int; module_ : int; trait : int; law : string; type_ : int }
-
-val list_law_proofs :
-  t -> schema -> package:string -> trait:int -> law:string -> type_:int -> int list
-
-val replace_module_law_proofs :
-  t -> package:string -> module_:int -> law_proof list -> law_proof list
-
 val has_module : t -> schema -> module_:int -> bool
 val list_existing_modules : t -> modules:(Path.package * int) list -> int list
 val find_place : t -> schema -> definition:int -> (string * int) option

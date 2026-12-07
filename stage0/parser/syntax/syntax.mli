@@ -323,7 +323,7 @@ type definition_kind =
       clauses : clause list;
       body : block;
     }
-  | Law_proof of { trait_ : path_type; law : name; type_ : type_head; body : block }
+  | Law_proof of { law : name; body : block }
   | Definition_error of { intended : intended_kind option; name : definition_name option }
 
 type definition = { visibility : visibility option; kind : definition_kind; id : id }

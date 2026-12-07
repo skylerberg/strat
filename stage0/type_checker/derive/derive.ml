@@ -1325,22 +1325,10 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
   in
   finish_item type_item builder definition
 
-let make_law_proof writer ~trait_path ~type_path ~generics ~law statements : Syntax.definition =
+let make_law_proof writer ~law statements : Syntax.definition =
   {
     visibility = None;
-    kind =
-      Law_proof
-        {
-          trait_ = resolved_path_type writer trait_path;
-          law = lower_name writer law;
-          type_ =
-            {
-              path = resolved_path writer type_path;
-              generics = List.map (clone_generic writer ~extra_bound:(Some trait_path)) generics;
-              id = id writer;
-            };
-          body = block writer statements;
-        };
+    kind = Law_proof { law = lower_name writer law; body = block writer statements };
     id = id writer;
   }
 
@@ -1353,8 +1341,8 @@ let list_law_proofs ~shape = function
       ]
   | Equal | Hash | Ordered | Default | Serialize | Deserialize -> []
 
-let make_impl_top_levels ~type_item ~entry_span ~trait_path ~type_path ~generics ~shape kind :
-    Syntax.top_level list =
+let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics ~shape kind :
+    Syntax.top_level =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
   let impl_generics = List.map (clone_generic writer ~extra_bound:(Some trait_path)) generics in
@@ -1385,17 +1373,10 @@ let make_impl_top_levels ~type_item ~entry_span ~trait_path ~type_path ~generics
         let writer = { builder; span = entry_span } in
         match build writer with
         | [] -> None
-        | statements ->
-            Some
-              {
-                Syntax.definition =
-                  finish_item type_item builder
-                    (make_law_proof writer ~trait_path ~type_path ~generics ~law statements);
-                methods = [];
-              })
+        | statements -> Some (finish_item type_item builder (make_law_proof writer ~law statements)))
       (list_law_proofs ~shape kind)
   in
-  { Syntax.definition; methods } :: law_proofs
+  { Syntax.definition; methods = methods @ law_proofs }
 
 type expansion = { impls : Syntax.top_level list; rejections : Catalog.diagnostic list }
 
@@ -1472,7 +1453,7 @@ let expand ~resolve_type ~written_impl_heads (key : Names.key)
                   | Some _ when key.ordinal > 0 -> (impls, rejections)
                   | Some kind ->
                       let make (trait_path, kind) =
-                        make_impl_top_levels ~type_item:item
+                        make_impl_top_level ~type_item:item
                           ~entry_span:item.positions.spans.(written.id) ~trait_path ~type_path
                           ~generics ~shape kind
                       in
@@ -1481,7 +1462,7 @@ let expand ~resolve_type ~written_impl_heads (key : Names.key)
                         | Hash -> [ (Well_known.make_path Encode, Encode); (trait, Hash) ]
                         | _ -> [ (trait, kind) ]
                       in
-                      (List.rev_append (List.concat_map make derived) impls, rejections))
+                      (List.rev_append (List.map make derived) impls, rejections))
             in
             (Option.fold ~none:seen ~some:(fun trait -> trait :: seen) target, impls, rejections))
           ([], [], []) entries

@@ -39,9 +39,7 @@ let rec mangle_path : Path.t -> string = function
       marker "Impl" ^ mangle_module module_ ^ marker "Trait" ^ mangle_reference trait ^ marker "For"
       ^ mangle_path for_type ^ marker "End"
   | Test { module_; name } -> marker "Test" ^ mangle_named module_ name
-  | Law_proof { module_; trait; law; for_type } ->
-      marker "Proof" ^ mangle_module module_ ^ marker "Trait" ^ mangle_reference trait
-      ^ marker "Law" ^ mangle_text law ^ marker "For" ^ mangle_path for_type ^ marker "End"
+  | Law_proof { owner; law } -> mangle_path owner ^ marker "Law" ^ mangle_text law
   | Unresolved { file; names } ->
       marker "Unresolved"
       ^ mangle_named file.module_ file.name

@@ -128,9 +128,12 @@ let make_test_key name = Test_key (make_code_item name)
 let make_unit profile name = Unit (profile, make_code_item name)
 
 let rec locate_module : Path.t -> Path.module_ = function
-  | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } | Law_proof { module_; _ } ->
-      module_
-  | Method { owner; _ } | Member_constant { owner; _ } | Default { owner; _ } -> locate_module owner
+  | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } -> module_
+  | Method { owner; _ }
+  | Member_constant { owner; _ }
+  | Default { owner; _ }
+  | Law_proof { owner; _ } ->
+      locate_module owner
   | Unresolved { file; _ } -> file.module_
 
 let list_units_of definitions : Database.For_testing.computed list =

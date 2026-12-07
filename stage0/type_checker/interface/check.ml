@@ -581,39 +581,6 @@ let check_defaults_without_body (state : Checking.state) (signature : Syntax.sig
       | Named_parameter { default = None; _ } | Self_parameter _ | Parameter_error -> ())
     signature.parameters
 
-let check_proof_bounds (state : Checking.state) (written : Syntax.type_head)
-    (generics : Types.generic list) (impl : Types.impl_interface) =
-  if List.length generics = List.length impl.impl_generics then begin
-    let renaming =
-      Types.make_substitution generics (Types.list_generic_arguments impl.impl_generics)
-    in
-    let list_impl_bounds =
-      Properties.Bounds.close state.lookups (Types.list_bounds impl.impl_generics)
-    in
-    List.iteri
-      (fun index ((proof : Types.generic), (of_impl : Types.generic)) ->
-        match proof.kind with
-        | Type_generic bounds ->
-            List.iter
-              (fun (bound : Types.trait_reference) ->
-                if
-                  Option.is_none
-                    (Impls.find_evidence state.lookups ~list_bounds:list_impl_bounds
-                       (Types.Parameter of_impl.generic)
-                       (Types.substitute_trait renaming bound))
-                then
-                  let span : Source.origin =
-                    match List.nth_opt written.generics index with
-                    | Some (generic : Syntax.generic_parameter) -> Written generic.id
-                    | None -> Written written.id
-                  in
-                  Checking.report state
-                    (Proof_bound_unmet { at = span; generic = proof.generic.name; bound }))
-              bounds
-        | Value_generic -> ())
-      (List.combine generics impl.impl_generics)
-  end
-
 let check_amortized_clauses (state : Checking.state) ~(owner : Path.t option)
     (clauses : Syntax.clause list) =
   let owner_declares_potential =
@@ -671,6 +638,11 @@ let check (state : Checking.state) =
         | { kind = Impl _ | Capability_impl _; _ }, Impl_interface impl ->
             Impl_checks.check_impl_method state name written impl
         | _ -> ())
+    | Some _, Law_proof { law; _ }, Law_proof_interface { trait; _ } -> (
+        match elaboration.find_trait_header trait.trait with
+        | Some header when not (List.mem law.text header.laws) ->
+            Checking.report state (Unknown_law { at = Written law.id; trait; law = law.text })
+        | _ -> ())
     | Some _, _, _ -> ()
     | None, Function { signature; _ }, Function_interface elaborated ->
         let owner = match state.key.path with Method { owner; _ } -> Some owner | _ -> None in
@@ -684,28 +656,6 @@ let check (state : Checking.state) =
           match signature.name with Plain_name name | Member_name (_, name) -> Written name.id
         in
         check_private_in_public state ~visibility (list_signature_paths elaborated) span
-    | None, Law_proof { law; type_; _ }, Law_proof_interface { generics; trait; for_type; _ } -> (
-        (match elaboration.find_trait_header trait.trait with
-        | Some header when not (List.mem law.text header.laws) ->
-            Checking.report state (Unknown_law { at = Written law.id; trait; law = law.text })
-        | _ -> ());
-        let arity_matches =
-          match for_type with
-          | Types.Named { path; _ } -> (
-              match Names.find_generics elaboration.names path with
-              | Some expected -> List.length expected = List.length generics
-              | None -> true)
-          | _ -> true
-        in
-        if arity_matches && not (Types.is_error for_type) then
-          match Checking.find_evidence state for_type trait with
-          | None ->
-              Checking.report state (Law_without_impl { at = Written type_.id; for_type; trait })
-          | Some (Impls.Evidence (Impl { impl; _ })) ->
-              Option.iter
-                (check_proof_bounds state type_ generics)
-                (Definition.find_impl_interface lookups impl)
-          | Some _ -> ())
     | None, Type_definition { name; body; clauses; _ }, Type_interface interface ->
         (match body with
         | Fields fields -> check_duplicates state Field_member (list_field_names fields)

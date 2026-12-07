@@ -1104,7 +1104,7 @@ let () =
         not
           (String.includes
              ~affix:
-               "main.truss:25:3: `todo` leaves unfinished a proof that `main` relies on, so the \
+               "main.truss:24:5: `todo` leaves unfinished a proof that `main` relies on, so the \
                 program cannot be built.\n\
                \    demo.main -> demo.impl demo.Combine for demo.Maximum"
              output)
@@ -1481,9 +1481,10 @@ let () =
             ("app/main.truss", "fn main() {}\n");
           ]
       in
-      let headers = list_headers (run_show (Filename.concat root "app") "acme.geometry.pairs") in
-      if not (List.mem "proof Ordered.agrees_with_equal for Pair" headers) then
-        fail "the law proof is missing from %s" (String.concat "; " headers);
+      let shown = run_show (Filename.concat root "app") "acme.geometry.pairs" in
+      let headers = list_headers shown in
+      if not (List.exists (String.includes ~affix:"proof agrees_with_equal") shown) then
+        fail "the law proof is missing from %s" (String.concat "; " shown);
       if List.exists (String.starts_with ~prefix:"test ") headers then
         fail "a test is shown in %s" (String.concat "; " headers));
   test "a built-in type is shown with an impl that the project writes for it" (fun () ->

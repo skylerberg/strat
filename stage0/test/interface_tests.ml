@@ -1038,30 +1038,19 @@ let () =
 
 let () =
   let monoid = Fixtures.Interface.monoid in
-  Harness.test "a law's proof names a law of its trait and a type that implements the trait"
-    (fun () ->
-      expect_no_diagnostics [ ("app.main", monoid ^ "proof Joined.associative for Meters {\n}\n") ];
+  let meters_impl proof =
+    monoid
+    ^ Printf.sprintf
+        "\nimpl Joined for Meters {\n  fn join(self, other: Meters) -> Meters { todo }\n%s}\n" proof
+  in
+  Harness.test "a law's proof names a law of its trait" (fun () ->
+      expect_no_diagnostics [ ("app.main", meters_impl "  proof associative {}\n") ];
+      expect_one_diagnostic (meters_impl "  proof commutative {}\n") "types.unknown_member";
       expect_one_diagnostic
-        (monoid ^ "proof Joined.commutative for Meters {\n}\n")
-        "types.unknown_member";
-      expect_one_diagnostic (monoid ^ "proof Joined.associative for Feet {\n}\n") "types.no_impl");
-  let boxed = monoid ^ Fixtures.Interface.boxed in
-  Harness.test
-    "a law's proof for a generic impl names the impl's type with its own generic parameters"
-    (fun () ->
-      expect_no_diagnostics
-        [ ("app.main", boxed ^ "proof Joined.associative for Box[Element: Joined] {\n}\n") ]);
-  Harness.test "a law's proof gives a generic parameter the bounds that the impl requires"
-    (fun () ->
-      expect_one_diagnostic
-        (boxed ^ "proof Joined.associative for Box[Item] {\n}\n")
-        "types.no_impl");
-  Harness.test "a law's proof cannot assume a bound that the impl does not require" (fun () ->
-      expect_one_diagnostic
-        (boxed ^ "proof Joined.associative for Box[Item: Joined + Equal] {\n}\n")
-        "types.unsatisfied_bound");
-  Harness.test "a law's proof names every generic parameter of its type" (fun () ->
-      expect_one_diagnostic (boxed ^ "proof Joined.associative for Box {\n}\n") "types.arity")
+        (meters_impl "  proof associative {}\n  proof associative {}\n")
+        "resolve.duplicate_definition");
+  Harness.test "a law's proof inside a generic impl inherits the impl's generic parameters"
+    (fun () -> expect_no_diagnostics [ ("app.main", monoid ^ "\n" ^ Fixtures.Interface.boxed) ])
 
 let () =
   Harness.test "a type that contains itself with growing arguments does not hang" (fun () ->

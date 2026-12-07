@@ -324,7 +324,7 @@ module_path = LOWER_NAME { "." LOWER_NAME } ;
 
 definition = [ visibility ] ( function | type_definition | trait
                             | capability | constant | theorem )
-           | capability_impl | impl | test | law_proof ;
+           | capability_impl | impl | test ;
 visibility = "public" [ "opaque" ] | "internal" ;
 ```
 
@@ -2902,7 +2902,8 @@ signature    = "fn" LOWER_NAME [ generics ] parameters [ result ] { clause } ;
 impl            = "impl" path_type "for" type_head "{" lines(impl_member) "}" ;
 impl_member     = function_member
                 | "type" UPPER_NAME "=" type
-                | "capability" UPPER_NAME "=" capability_use { "," capability_use } ;
+                | "capability" UPPER_NAME "=" capability_use { "," capability_use }
+                | "proof" LOWER_NAME block ;
 function_member = signature body ;
 ```
 
@@ -2973,7 +2974,7 @@ trait Ordered: Equal {
   in `impl Display for List[Element: Display]`.
 - An `impl` must live in the package of the trait, the implementing type, or
   the outermost type of one of the trait's type arguments.
-- Trait arguments in an `impl` or law proof cannot contain function types,
+- Trait arguments in an `impl` cannot contain function types,
   associated types (such as `Items.Element` or `Self.Output`), or
   associated-type constraints (`Element = Int64`).
 - An `impl` is in scope wherever its trait and referenced types are visible.
@@ -3151,8 +3152,7 @@ test "config loads with defaults" uses RunForever {
 ## Proofs
 
 ```ebnf
-theorem   = "theorem" LOWER_NAME [ generics ] parameters { clause } block ;
-law_proof = "proof" path_type "." LOWER_NAME "for" type_head block ;
+theorem = "theorem" LOWER_NAME [ generics ] parameters { clause } block ;
 ```
 
 Every promise is proven before a program is built: contracts, invariants,
@@ -3166,8 +3166,14 @@ theorem reverse_twice[Element](items: Sequence[Element])
     identical(items.reversed().reversed()[i], items[i])
 }
 
-proof Ordered.transitive for Box[Item: Ordered] {
-  box_order_is_transitive(first, second: second, third: third)
+impl Ordered for Box[Item: Ordered] {
+  fn compare(self, other: Box[Item]) -> Ordering {
+    self.value.compare(other.value)
+  }
+
+  proof transitive {
+    box_order_is_transitive(first, second: second, third: third)
+  }
 }
 ```
 
@@ -3210,12 +3216,12 @@ theorem sorted_up_to(items: List[Int64], last: UInt64)
   value.** Its body is a proof and never runs.
 - A `proof { }` block in a function body holds the statements that a
   theorem's body holds, and does not run.
-- A law proof's body is checked as the law's body is: it names the law's
-  read-only parameters, `Self` is its type, and the law's `requires` hold. A
-  proof for a generic `impl` names the type as the `impl` does, and is
-  proven once for every type.
-- A law proof's generic parameters must have the exact bounds declared on
-  its `impl`.
+- A `proof <law> { }` member inside an `impl` proves a law declared on that
+  `impl`'s trait (at most once per law; supertrait laws belong in the
+  supertrait's `impl`). Its body is checked as the law's body is: the
+  `impl`'s generic parameters, bounds, and `Self` are in scope alongside the
+  law's read-only parameters, and the law's `requires` hold. A generic `impl`
+  proves its laws once for every instantiation.
 
 ### Bodies and contracts in proofs
 
@@ -3478,11 +3484,11 @@ and the prelude changes only with a language version.
 | `internal` | The whole package |
 | `public` | Every package |
 
-- An `impl`, a test, and a law proof take no visibility. An `impl` has the
-  minimum visibility of its trait and referenced types; a law proof has the
-  visibility of its `impl`.
-- A method or constant written in a trait, a capability, or an `impl` takes
-  no visibility, and is as visible as the definition it is written in.
+- An `impl` and a test take no visibility. An `impl` has the minimum
+  visibility of its trait and referenced types.
+- A method, constant, or law proof written in a trait, a capability, or an
+  `impl` takes no visibility, and is as visible as the definition it is
+  written in.
 - A method or member constant defined on its own, such as `fn Shape.area`,
   has its own visibility.
 - Member lookup (`Shape.unit`, `shape.area()`, `Shape.area(shape)`, pattern

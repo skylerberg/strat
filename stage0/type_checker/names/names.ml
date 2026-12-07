@@ -63,8 +63,6 @@ let is_public = function Public | Public_opaque -> true | Private | Internal -> 
 let is_visible_to_package ~(package : Path.package) (module_ : Path.module_) visibility =
   module_.package = package || is_public visibility
 
-type law_proof_name = { trait : Path.t; law : string; type_head : Path.t }
-
 type symbol_table = {
   find_entry : Path.module_ -> string -> entry option;
   module_exists : Path.module_ -> bool;
@@ -90,7 +88,6 @@ type lookups = {
   list_impls_of_type : Path.package -> Path.t -> (Path.t * Path.t) list;
   list_impls_of_trait : Path.package -> Path.t -> Path.t list;
   list_impls_of_trait_for_type : Path.package -> trait:Path.t -> type_:Path.t -> Path.t list;
-  list_law_proofs : Path.package -> law_proof_name -> key list;
 }
 
 let list_visible_packages lookups package =

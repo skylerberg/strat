@@ -1518,8 +1518,8 @@ let make_container_interface lookups (key : Names.key) (header : Environment.hea
 let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition : Syntax.definition)
     (header : Environment.header) =
   let context = create_declared lookups resolved header.container_scope in
-  match definition.kind with
-  | Function { signature; _ } | Method_declaration signature ->
+  match (definition.kind, header.container) with
+  | (Function { signature; _ } | Method_declaration signature), _ ->
       let is_in_capability =
         match header.container with
         | Capability_parts -> true
@@ -1531,6 +1531,10 @@ let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition 
           ~owner:path ~head:[] ~self_type:header.container_scope.self_type signature
       in
       make_elaborated_interface ~modifies_entries context (Function_interface signature)
+  | Law_proof { law; _ }, Impl_parts { impl_generics; implements; for_type; _ } ->
+      make_elaborated_interface context
+        (Law_proof_interface
+           { generics = impl_generics; trait = implements; law = law.text; for_type })
   | _ -> make_elaborated_interface context (Error_interface Catalog.reported_elsewhere)
 
 let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
@@ -1557,7 +1561,7 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
               match lookups.find_header key with
               | Some header -> make_container_interface lookups key header
               | None -> raise_bug "`%s` has no header" (Names.show_key key))
-          | Method_declaration _ | Definition_error _ -> make_error_interface ()
+          | Method_declaration _ | Law_proof _ | Definition_error _ -> make_error_interface ()
           | Function { signature; _ } ->
               let head, self_type =
                 match signature.name with
@@ -1664,11 +1668,4 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
               let elaborated, _ =
                 elaborate_signature context ~owner:path ~head:[] ~self_type:None signature
               in
-              make_elaborated_interface context (Theorem_interface elaborated)
-          | Law_proof { trait_; law; type_; _ } -> (
-              let generics, for_type = elaborate_type_head context path type_ in
-              match elaborate_trait_reference context trait_ with
-              | Ok trait ->
-                  make_elaborated_interface context
-                    (Law_proof_interface { generics; trait; law = law.text; for_type })
-              | Error report -> make_elaborated_interface context (Error_interface report))))
+              make_elaborated_interface context (Theorem_interface elaborated)))

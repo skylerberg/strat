@@ -5,25 +5,10 @@ val find_source :
   Lookups.t -> Path.t -> (State.source * Types.substitution * Interface.form_origin) option
 
 val make_trait_substitution : Lookups.t -> Types.trait_reference -> Types.ty -> Types.substitution
-
-val list_law_proofs :
-  Lookups.t ->
-  Path.package ->
-  Types.trait_reference ->
-  Types.ty ->
-  (string * (State.source * Types.substitution)) list
-
+val list_law_proofs : Lookups.t -> Path.t -> (string * State.source) list
 val list_impl_holes : Lookups.t -> Names.key -> (Names.key * Obligation.location) list
 val has_impl_obligations : Lookups.t -> Path.t -> bool
-
-val list_law_holes :
-  Lookups.t ->
-  Path.t ->
-  Types.trait_reference ->
-  Types.ty ->
-  string ->
-  (Names.key * Obligation.location) list
-
+val list_law_holes : Lookups.t -> Path.t -> string -> (Names.key * Obligation.location) list
 val select_precondition_clauses : State.contract -> State.clauses
 val list_clause_sets : State.contract -> State.clauses list
 val read_signature : State.environment -> Path.t -> Types.signature option
