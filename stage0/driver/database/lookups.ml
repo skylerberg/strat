@@ -55,10 +55,10 @@ let make_interface_with (database : Tracker.t) (recorder : Tracker.recorder) ~is
   let read_interface key = of_key interface key Tracker.read_value in
   let find_interface (path : Path.t) =
     match path with
-    | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } | Law_proof { module_; _ } ->
+    | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } ->
         if module_ = Well_known.intrinsic_module then None
         else of_key interface { module_; path; ordinal = 0 } Tracker.find_value
-    | Method _ | Member_constant _ -> Option.map read_interface (names.find_key path)
+    | Method _ | Member_constant _ | Law_proof _ -> Option.map read_interface (names.find_key path)
     | Default _ | Unresolved _ -> None
   in
   {
@@ -75,7 +75,7 @@ let make_interface_with (database : Tracker.t) (recorder : Tracker.recorder) ~is
     list_impls_of_type = names.list_impls_of_type;
     list_impls_of_trait = names.list_impls_of_trait;
     list_impls_of_trait_for_type = names.list_impls_of_trait_for_type;
-    list_law_proofs = names.list_law_proofs;
+    list_contained = names.list_contained;
   }
 
 let make_interface database recorder ~is_checked =
@@ -192,7 +192,7 @@ let memoize_interface (interface : Interface.Lookups.t) : Interface.Lookups.t =
   and list_impls_of_trait_for_type =
     memoize (fun (package, trait, type_) ->
         interface.list_impls_of_trait_for_type package ~trait ~type_)
-  and list_law_proofs = memoize (fun (package, name) -> interface.list_law_proofs package name) in
+  in
   {
     find_interface = memoize interface.find_interface;
     read_interface = memoize interface.read_interface;
@@ -205,7 +205,7 @@ let memoize_interface (interface : Interface.Lookups.t) : Interface.Lookups.t =
     list_impls_of_trait = (fun package trait -> list_impls_of_trait (package, trait));
     list_impls_of_trait_for_type =
       (fun package ~trait ~type_ -> list_impls_of_trait_for_type (package, trait, type_));
-    list_law_proofs = (fun package name -> list_law_proofs (package, name));
+    list_contained = memoize interface.list_contained;
   }
 
 let memoize_mir (mir : Mir.lookups) : Mir.lookups =

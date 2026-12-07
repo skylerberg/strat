@@ -173,7 +173,7 @@ module Code : sig
     | Wrong_value_parameter_type
     | Unsatisfied_bound
     | Private_in_public
-    | Method_outside_package
+    | Method_outside_module
     | Not_constant
     | Constant_overflow
     | Constant_not_data
@@ -325,7 +325,6 @@ val paint_severity : is_colored:bool -> severity -> string -> string
 val render : is_colored:bool -> Source.t -> t -> string
 val to_json_object : Source.t -> t -> string
 val encode_json_string : string -> string
-val quote : string -> string
 
 module For_rendering : sig
   val make :

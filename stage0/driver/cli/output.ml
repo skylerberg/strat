@@ -113,15 +113,17 @@ let make_row ~step ~items ~time =
 
 let header_row = make_row ~step:"step" ~items:"items" ~time:"time"
 
-let paint_duration ~is_colored microseconds =
-  let shown = show_duration microseconds in
+let paint_duration_text ~is_colored microseconds text =
   let color =
     if not is_colored then None
-    else if microseconds > 10_000_000 then Some "\027[31m"
-    else if microseconds > 1_000_000 then Some "\027[33m"
+    else if microseconds > 10_000_000 then Some "\027[0;31m"
+    else if microseconds > 1_000_000 then Some "\027[0;33m"
     else None
   in
-  match color with Some start -> start ^ shown ^ reset_color | None -> shown
+  match color with Some start -> start ^ text ^ reset_color | None -> text
+
+let paint_duration ~is_colored microseconds =
+  paint_duration_text ~is_colored microseconds (show_duration microseconds)
 
 let shows_status output = output.is_terminal && not output.json
 
@@ -161,7 +163,10 @@ let describe_items ~is_running = function
 let make_stage_row output stage ~is_running =
   make_row ~step:stage.activity
     ~items:(describe_items ~is_running stage.amount)
-    ~time:(paint_duration ~is_colored:output.is_colored (read_microseconds () - stage.started))
+    ~time:
+      (let elapsed = read_microseconds () - stage.started in
+       paint_duration_text ~is_colored:output.is_colored elapsed
+         (pad_left (show_duration elapsed) time_width))
 
 let open_table output =
   if is_tabled output && not output.is_table_open then begin

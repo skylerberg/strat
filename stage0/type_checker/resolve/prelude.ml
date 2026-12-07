@@ -1,17 +1,13 @@
-let items : Well_known.t list =
+let traits : Well_known.t list =
   [
-    Option;
-    Result;
     Fixed_width_integer;
     Signed_integer;
     Unsigned_integer;
     Floating_point;
     Equal;
     Ordered;
-    Ordering;
     Encode;
     Hash;
-    Hasher;
     Default;
     Display;
     From;
@@ -20,18 +16,29 @@ let items : Well_known.t list =
     Plain;
     Storable;
     View_by_value;
-    Exit_code;
-    String;
-    List;
-    Sequence;
-    Finite_set;
-    Finite_map;
-    Map;
-    Set;
-    System_error;
-    Instant;
-    Duration;
   ]
+
+let trait_paths = List.map Well_known.make_path traits
+
+let items : Well_known.t list =
+  traits
+  @ [
+      Option;
+      Result;
+      Ordering;
+      Hasher;
+      Exit_code;
+      String;
+      List;
+      Sequence;
+      Finite_set;
+      Finite_map;
+      Map;
+      Set;
+      System_error;
+      Instant;
+      Duration;
+    ]
 
 let locate (path : Path.t) =
   match path with

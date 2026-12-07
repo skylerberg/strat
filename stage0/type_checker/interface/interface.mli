@@ -88,6 +88,8 @@ module Properties : sig
 
   val compute_component_facts :
     Lookups.t -> (Path.t * Types.type_interface) list -> (Path.t * Environment.type_facts) list
+
+  val is_structural_equal : Lookups.t -> Types.ty -> bool
 end
 
 module Impls : module type of struct

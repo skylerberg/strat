@@ -29,7 +29,7 @@ and describe_string literal =
   Array.iteri
     (fun index (text : Token.text) ->
       if index > 0 then Buffer.add_string parts " ${...} ";
-      Buffer.add_string parts (Diagnostic.quote text.value))
+      Buffer.add_string parts (Truss_literal.quote text.value))
     (Token.For_testing.list_texts literal);
   Printf.sprintf "%s%s %s" tag form (Buffer.contents parts)
 

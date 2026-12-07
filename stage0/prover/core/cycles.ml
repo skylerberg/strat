@@ -86,7 +86,12 @@ let list_inductive_heads (lookups : Lookups.t) node =
       match member with
       | Impl _ -> (
           match Interface.Definition.find_impl_interface lookups.interface member with
-          | Some impl when Size_change.holds_itself lookups.interface impl.for_type -> (
+          | Some impl
+            when Size_change.holds_itself lookups.interface impl.for_type
+                 && not
+                      (Well_known.is Equal impl.implements.trait
+                      && Interface.Properties.is_structural_equal lookups.interface impl.for_type)
+            -> (
               match Types.strip_view impl.for_type with Named { path; _ } -> Some path | _ -> None)
           | Some _ | None -> None)
       | Top _ | Method _ | Member_constant _ | Default _ | Test _ | Law_proof _ | Unresolved _ ->

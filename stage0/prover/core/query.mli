@@ -28,6 +28,9 @@ val list_facts_since : t -> mark -> Logic.term list
 val list_declarations_since : t -> mark -> Logic.declaration list
 val is_made_between : t -> mark -> mark -> Logic.symbol -> bool option
 val mentions_fresh_since : t -> mark -> Logic.term -> bool
+val note_path_parent : t -> child:Logic.term -> parent:Logic.term -> unit
+val encloses : t -> Logic.term -> inner:Logic.term -> bool
+val find_common_parent : t -> Logic.term list -> Logic.term
 val holds : t -> under:Logic.term -> Logic.term -> bool
 val run_once : t -> Tables.stated -> (unit -> unit) -> unit
 val run_in_scope : t -> Logic.symbol list -> (unit -> 'a) -> 'a * Logic.term list

@@ -191,7 +191,7 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
                          declared))
               with
               | Some (_, Evidence (Types.Impl { impl = Path.Impl { module_; _ }; _ }))
-                when module_.package = state.key.module_.package ->
+                when module_ = state.key.module_ ->
                   ()
               | Some (declared, (Evidence _ | Built_in | Accepted _)) ->
                   Checking.report state

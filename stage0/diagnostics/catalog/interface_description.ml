@@ -367,8 +367,8 @@ let describe : Interface.t -> Nodes.description = function
         (say
            (Printf.sprintf
               "`%s` adds clauses to `%s.%s`, and the body of that method proves them, so `%s` is \
-               implemented for `%s` in the package that writes the `impl` of `%s` for it. This \
-               package writes none."
+               implemented for `%s` in the module that writes the `impl` of `%s` for it. This \
+               module writes none."
               (Path.show_name trait) (Path.show declared.trait) name (Path.show_name trait)
               (Types.show for_type) (Types.show_trait declared)))
   | Undeclared_method { at = origin; trait; name } ->
@@ -427,19 +427,13 @@ let describe : Interface.t -> Nodes.description = function
               "This public definition mentions `%s`, which other packages cannot name. Make `%s` \
                public, or this definition not."
               (Path.show path) (Path.show path)))
-  | Method_outside_package { at = origin; owner; package } ->
-      make Method_outside_package (Build.at origin)
+  | Method_outside_module { at = origin; owner; home } ->
+      make Method_outside_module (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` is defined in the package `%s`, so its methods and constants must be too. A \
-               function of this package can take it as a parameter instead."
-              (Path.show owner) (Path.show_package package)))
-  | Method_outside_module { at = origin; owner } ->
-      make Method_outside_package (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`%s` is private to its module, so its methods and constants must be in that module."
-              (Path.show owner)))
+              "`%s` is defined in the module `%s`, so its methods and constants must be too. A \
+               function of this module can take it as a parameter instead."
+              (Path.show owner) (Path.show_module home)))
   | System_not_provided { at = origin; recipient } ->
       make No_real_implementation (Build.at origin)
         (say
@@ -693,21 +687,9 @@ let describe : Interface.t -> Nodes.description = function
                no default: a call on a known type names the `impl`'s method, which would not show \
                the default. Remove the default, or give `%s` a body."
               name name))
-  | Proof_bound_unmet { at = origin; generic; bound } ->
-      make Unsatisfied_bound (Build.at origin)
-        (say
-           (Printf.sprintf
-              "The `impl` does not require `%s: %s`, so this proof cannot assume it: the law is \
-               proven for every type that the `impl` is for."
-              generic (Types.show_trait bound)))
   | Unknown_law { at = origin; trait; law } ->
       make Unknown_member (Build.at origin)
         (say (Printf.sprintf "`%s` has no law `%s`." (Types.show_trait trait) law))
-  | Law_without_impl { at = origin; for_type; trait } ->
-      make No_impl (Build.at origin)
-        (say
-           (Printf.sprintf "`%s` does not implement `%s`, so it has no law of it to keep."
-              (Types.show for_type) (Types.show_trait trait)))
   | Proof_only_type { at = origin; type_; place } ->
       make Proof_only (Build.at origin)
         (say

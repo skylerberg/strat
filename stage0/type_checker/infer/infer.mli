@@ -32,14 +32,13 @@ type checked = Body.checked = {
 
 type contract = Body.contract = { checked : checked; counts : Form.counts }
 
-val check_contract :
-  Lookups.t -> Names.key -> (contract * Catalog.diagnostic list, Catalog.diagnostic list) result
+type 'value outcome = 'value Body.outcome = {
+  result : ('value * Catalog.diagnostic list, Catalog.diagnostic list) result;
+  used_imports : string list;
+}
 
-val check_body :
-  Lookups.t ->
-  Names.key ->
-  contract ->
-  (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
+val check_contract : Lookups.t -> Names.key -> contract outcome
+val check_body : Lookups.t -> Names.key -> contract -> checked outcome
 
 module For_testing : sig
   val is_written_expression : Syntax.expression -> Core.kind -> bool
