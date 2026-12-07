@@ -2169,6 +2169,8 @@ let render_program_start entry ~initializers =
     ~requested_workers:0 ~initializers
     (Printf.sprintf "program->status = %s(program->count, program->arguments)" entry)
 
+let render_sqlite_runtime = Sqlite_runtime.source
+
 module For_testing = struct
   let render_main_start = render_main_start
 end

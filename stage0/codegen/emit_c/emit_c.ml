@@ -14,6 +14,7 @@ type fragment = Fragment.t
 let item (fragment : fragment) = fragment.item
 let references (fragment : fragment) = fragment.references
 let reads_seed (fragment : fragment) = fragment.reads_seed
+let uses_sqlite (fragment : fragment) = fragment.uses_sqlite
 let called (fragment : fragment) = fragment.called
 
 let sites ?(profile = Profile.Development) (fragment : fragment) =

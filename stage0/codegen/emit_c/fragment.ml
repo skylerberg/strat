@@ -33,6 +33,7 @@ type t = {
   called : Lowered.Item.t list;
   failures : (C_runtime.failure * Lowered.site) list;
   reads_seed : bool;
+  uses_sqlite : bool;
   hash : string;
 }
 
@@ -84,6 +85,7 @@ let make (emission : Emission.t) ~kind ~references ~functions ~definition =
     called = List.rev emission.called;
     failures = List.rev emission.failures;
     reads_seed = emission.reads_seed;
+    uses_sqlite = emission.uses_sqlite;
     hash =
       Blake3.derive_key ~context:"truss 2026-11-23 item fragment hash"
         (String.concat "\n"

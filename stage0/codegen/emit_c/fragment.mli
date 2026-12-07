@@ -33,6 +33,7 @@ type t = {
   called : Lowered.Item.t list;
   failures : (C_runtime.failure * Lowered.site) list;
   reads_seed : bool;
+  uses_sqlite : bool;
   hash : string;
 }
 

@@ -125,6 +125,36 @@ let render_intrinsic (emission : Emission.t) (intrinsic : Lowered.intrinsic)
       Emission.declare_prototype emission (Text symbol)
         (Text (Printf.sprintf "void %s(void);\n" symbol));
       render_runtime_call symbol []
+  | Sqlite operation ->
+      emission.uses_sqlite <- true;
+      let symbol = "truss_runtime_sqlite_" ^ Intrinsic.show_sqlite operation in
+      let return_type, parameters =
+        match operation with
+        | Open | Open_read_only ->
+            ("int32_t ", "const uint8_t *path, uint64_t length, uint64_t *out_handle")
+        | Open_memory -> ("int32_t ", "uint64_t *out_handle")
+        | Close -> ("int32_t ", "uint64_t database")
+        | Busy_timeout -> ("int32_t ", "uint64_t database, int32_t milliseconds")
+        | Exec -> ("int32_t ", "uint64_t database, const uint8_t *sql, uint64_t length")
+        | Prepare ->
+            ( "int32_t ",
+              "uint64_t database, const uint8_t *sql, uint64_t length, uint64_t *out_statement" )
+        | Finalize | Reset | Step | Column_count -> ("int32_t ", "uint64_t statement")
+        | Bind_null | Column_type -> ("int32_t ", "uint64_t statement, int32_t index")
+        | Bind_int64 -> ("int32_t ", "uint64_t statement, int32_t index, int64_t value")
+        | Bind_float64 -> ("int32_t ", "uint64_t statement, int32_t index, double value")
+        | Bind_text | Bind_blob ->
+            ("int32_t ", "uint64_t statement, int32_t index, const uint8_t *bytes, uint64_t length")
+        | Column_int64 -> ("int64_t ", "uint64_t statement, int32_t index")
+        | Column_float64 -> ("double ", "uint64_t statement, int32_t index")
+        | Column_text | Column_blob ->
+            ("uint8_t *", "uint64_t statement, int32_t index, uint64_t *out_length")
+        | Changes | Last_insert_rowid -> ("int64_t ", "uint64_t database")
+        | Errmsg -> ("uint8_t *", "uint64_t database, int32_t code, uint64_t *out_length")
+      in
+      Emission.declare_prototype emission (Text symbol)
+        (Text (Printf.sprintf "%s%s(%s);\n" return_type symbol parameters));
+      render_runtime_call symbol all
   | Report_tests_to -> render_runtime_call "truss_runtime_report_tests_to" all
   | Live_blocks -> render_runtime_call "truss_runtime_live_blocks" []
   | Seed_part ->

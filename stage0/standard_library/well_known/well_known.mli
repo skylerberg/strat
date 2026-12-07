@@ -62,6 +62,8 @@ type t =
   | Instant
   | Duration
   | File_path
+  | File_read
+  | File_write
   | Tasks
   | System_error
   | Serialize

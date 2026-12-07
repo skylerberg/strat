@@ -16,6 +16,7 @@ val make_table_fragment : Memory_layout.env -> Lowered.table -> fragment
 val item : fragment -> Lowered.Item.t
 val references : fragment -> Lowered.Item.t list
 val reads_seed : fragment -> bool
+val uses_sqlite : fragment -> bool
 val called : fragment -> Lowered.Item.t list
 val sites : ?profile:Profile.t -> fragment -> Lowered.site list
 

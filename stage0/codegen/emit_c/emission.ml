@@ -12,6 +12,7 @@ type t = {
   mutable calls : (Path.t * int) list;
   mutable failures : (C_runtime.failure * Lowered.site) list;
   mutable reads_seed : bool;
+  mutable uses_sqlite : bool;
 }
 
 let create env ~item =
@@ -29,6 +30,7 @@ let create env ~item =
     calls = [];
     failures = [];
     reads_seed = false;
+    uses_sqlite = false;
   }
 
 let add_once ~equal value values =

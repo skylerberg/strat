@@ -22,7 +22,12 @@ type 'value ran =
 type evaluation = string ran
 
 type linked =
-  | Unit of { item : Lowered.Item.t; text_hash : string; sites : Lowered.site list }
+  | Unit of {
+      item : Lowered.Item.t;
+      text_hash : string;
+      sites : Lowered.site list;
+      uses_sqlite : bool;
+    }
   | Evaluated of { item : Lowered.Item.t; evaluator : Lowered.Item.t }
   | Unbuildable of unbuildable
 
@@ -89,15 +94,16 @@ let list_references = function
   | Compiled fragment | Folded (_, fragment) -> Emit_c.references fragment
   | Evaluate (evaluator, _) -> [ evaluator; test_runner ]
 
-type sites = { release : Lowered.site list; development : Lowered.site list }
+type sites = { release : Lowered.site list; development : Lowered.site list; uses_sqlite : bool }
 
 let list_sites = function
   | Compiled fragment | Folded (_, fragment) ->
       {
         release = Emit_c.sites ~profile:Release fragment;
         development = Emit_c.sites ~profile:Development fragment;
+        uses_sqlite = Emit_c.uses_sqlite fragment;
       }
-  | Evaluate _ -> { release = []; development = [] }
+  | Evaluate _ -> { release = []; development = []; uses_sqlite = false }
 
 let is_evaluated = function Evaluate _ -> true | Compiled _ | Folded _ -> false
 

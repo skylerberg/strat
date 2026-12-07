@@ -383,7 +383,7 @@ let translate_runtime (symbolic_state : State.symbolic_state) ~(site : Invocatio
       Facts.raise_bug "`%s`, whose semantics is its contract, read as a term"
         (Intrinsic.show_operation (Runtime runtime))
   | Crash | Handle_release | Run_test | Report_tests_to | Live_blocks | Coroutine_start
-  | Coroutine_resume | Coroutine_suspend | Tasks_spawn | Shared_new | Shared_key ->
+  | Coroutine_resume | Coroutine_suspend | Tasks_spawn | Shared_new | Shared_key | Sqlite _ ->
       Lazy.force known
 
 let translate_intrinsic (symbolic_state : State.symbolic_state) ~(site : Invocation.site)
