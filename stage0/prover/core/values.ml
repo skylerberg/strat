@@ -9,7 +9,7 @@ let note_unfinished (symbolic_state : State.symbolic_state) =
   let private_state = Query.read_private_state symbolic_state.query private_state in
   private_state.unfinished <- symbolic_state.condition :: private_state.unfinished
 
-let run_ghost_body (symbolic_state : State.symbolic_state) ~lambdas (body : Mir.body) =
+let run_ghost_body (symbolic_state : State.symbolic_state) ~lambdas (body : Prover_tree.body) =
   let private_state = Query.read_private_state symbolic_state.query private_state in
   let unfinished = private_state.unfinished in
   private_state.unfinished <- [];
@@ -19,10 +19,10 @@ let run_ghost_body (symbolic_state : State.symbolic_state) ~lambdas (body : Mir.
       ignore (Lambdas.run_lambda_body ~is_ghost:true symbolic_state ~lambdas body ~type_:Types.unit);
       Logic.disjunction private_state.unfinished)
 
-let run_ghost_code symbolic_state (nested : Mir.nested_tree) =
+let run_ghost_code symbolic_state (nested : Prover_tree.nested_tree) =
   run_ghost_body symbolic_state ~lambdas:nested.lambdas nested.body
 
-let run_proof_definition symbolic_state (code : Mir.t) =
+let run_proof_definition symbolic_state (code : Prover_tree.t) =
   run_ghost_body
     (Ghost_state.enter ~obliges_witnesses:true symbolic_state code)
     ~lambdas:code.lambdas code.body
@@ -338,7 +338,7 @@ let note_run (symbolic_state : State.symbolic_state) (evaluated : Catalog.Codege
 let evaluate_constant (symbolic_state : State.symbolic_state) path substitution =
   match
     ( Contracts.find_source symbolic_state.environment.lookups (find_constant_owner path),
-      Mir.read_initializer symbolic_state.environment.lookups.mir path )
+      Prover_tree.read_initializer symbolic_state.environment.lookups.mir path )
   with
   | Some (constant_source, _, _), Some { form = code; _ } ->
       let substitution = Types.substitute_substitution symbolic_state.substitution substitution in
@@ -452,7 +452,7 @@ let make_log (symbolic_state : State.symbolic_state) log_argument =
   Logic.Apply (Logic.Symbol.Integer_log, [ log_argument ])
 
 let apply_specification_function (symbolic_state : State.symbolic_state) ~location
-    (measure : Mir.specification_function) values ~unconverted ~types =
+    (measure : Prover_tree.specification_function) values ~unconverted ~types =
   match (measure, values, unconverted, types) with
   | Log, [ log_argument ], [ unconverted ], _ ->
       let log = make_log symbolic_state log_argument in

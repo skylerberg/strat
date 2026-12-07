@@ -187,9 +187,7 @@ and lower_basic state (basic : Mir.basic) ~origin =
       in
       lower_call_into state call destination ~origin
   | Lend { part; call } -> lend state part call ~origin
-  | Live _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _
-  | Evaluated_assert _ ->
-      ()
+  | Live _ | Loan_start _ | Loan_end _ -> ()
   | Dead locals -> List.iter (Mir_drops.end_local state) locals
   | Assert condition ->
       let holds = Mir_places.lower_operand state condition in
@@ -389,7 +387,6 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
             lambda.parameters parameter_places;
           lower_body inner (Option.get inner.frame.mir))
         destination
-  | Specification _ -> Definitions.raise_bug "a specification's expression in code that runs"
 
 and lower_mir_into ?(arguments = []) (state : Lowering.state) (expression_mir : Mir.Graph.t)
     (destination : Lowered.place) =
@@ -616,7 +613,7 @@ and lower_loop_body (state : Lowering.state) (region : Mir_drops.region) ~part ~
   run_region state inner ~entry:(body, 0)
 
 and lower_for_loop state (region : Mir_drops.region) ~(iteration : Mir.iteration) ~part ~body
-    ~(loop : Mir.loop) =
+    ~(loop : Mir.loop_info) =
   let origin = loop.origin in
   let task : Mir.task = Iteration { loop = loop.node } in
   let each = lower_loop_body state region ~part ~body in

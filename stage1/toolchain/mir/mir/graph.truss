@@ -25,12 +25,12 @@ public type Resumption(winner: UInt64, exits: List[GraphEarlyExit])
 public type LoopHead(
   iteration: Iteration,
   part: UInt64,
-  elements: Option[Elements],
+  elements: Option[LoopElements],
   body: UInt64,
   blocks: List[UInt64],
   after: UInt64,
   resumption: Option[Resumption],
-  loop_info: Loop,
+  loop_info: LoopInfo,
 )
   derives serialization.Serialize, serialization.Deserialize
 
@@ -71,6 +71,7 @@ public type GraphBody(
   captures: List[UInt64],
   locals: List[LocalInfo],
   blocks: List[BasicBlock],
+  modified_parts: List[types.Modified] = [],
 )
   derives serialization.Serialize
   invariant forall i in 0..parameters.length() => parameters[i] < locals.length()
@@ -85,6 +86,7 @@ impl serialization.Deserialize for GraphBody {
     let captures = serialization.required[List[UInt64], Source](mut source, name: "captures")?
     let locals = serialization.required[List[LocalInfo], Source](mut source, name: "locals")?
     let blocks = serialization.required[List[BasicBlock], Source](mut source, name: "blocks")?
+    let modified_parts = serialization.required[List[types.Modified], Source](mut source, name: "modified_parts")?
     mut source.end_record()
     if !all_local_indices_in_bounds(parameters, local_count: locals.length()) {
       return Err(source.error("a MIR graph body parameter index is out of range"))
@@ -98,6 +100,7 @@ impl serialization.Deserialize for GraphBody {
         captures: own captures,
         locals: own locals,
         blocks: own blocks,
+        modified_parts: own modified_parts,
       ),
     )
   }
@@ -534,4 +537,151 @@ public fn read_loop_head(body: GraphBody, loop_block: UInt64) -> view LoopHead
       "compiler bug in MIR: the end of an iteration names block ${loop_block}, which is no loop",
     )
   }
+}
+
+fn graph_body_has_todo(body: GraphBody) -> Bool {
+  for basic in body.blocks {
+    if basic.terminator is Todo {
+      return true
+    }
+  }
+  false
+}
+
+public fn graph_has_todo(graph: Graph) -> Bool {
+  if graph_body_has_todo(graph.body) {
+    return true
+  }
+  for lambda in graph.lambdas {
+    if graph_body_has_todo(lambda) {
+      return true
+    }
+  }
+  false
+}
+
+fn note_graph_changed(changed: mut List[Changed], origin: core.Origin, place: Place) {
+  mut changed.push(Changed(origin: origin, place: place.copy(), is_elements: false))
+}
+
+fn note_graph_passed(
+  changed: mut List[Changed],
+  origin: core.Origin,
+  callee: Callee,
+  position: UInt64,
+  place: Place,
+  list_modified: (fn(Callee, UInt64) -> Option[List[types.Modified]] uses generic Granted),
+)
+  uses generic Granted
+{
+  match list_modified(callee, position) {
+    Some(modified) => {
+      for part in modified {
+        mut changed.push(
+          Changed(
+            origin: origin,
+            place: append_fields(place, part.field_path),
+            is_elements: part.is_elements,
+          ),
+        )
+      }
+    }
+    None => note_graph_changed(mut changed, origin, place)
+  }
+}
+
+fn note_graph_arguments(
+  changed: mut List[Changed],
+  origin: core.Origin,
+  call: Call,
+  list_modified: (fn(Callee, UInt64) -> Option[List[types.Modified]] uses generic Granted),
+)
+  uses generic Granted
+{
+  for position, argument in call.arguments.enumerate() {
+    match argument.mode {
+      Mut => match argument.value {
+        Borrow(place, ..) | Use(place, ..) => if argument.is_lent_capture {
+          note_graph_changed(mut changed, origin, place)
+        } else {
+          note_graph_passed(mut changed, origin, call.callee, position, place, list_modified)
+        }
+        Take(..) | Immediate(..) => {}
+      }
+      Read | Own => {}
+    }
+  }
+}
+
+fn note_graph_local(changed: mut List[Changed], origin: core.Origin, local: UInt64) {
+  note_graph_changed(mut changed, origin, Place(root: Root.Local(local: local), projections: []))
+}
+
+public fn list_graph_changed_places(
+  body: GraphBody,
+  list_modified: (fn(Callee, UInt64) -> Option[List[types.Modified]] uses generic Granted),
+) -> List[Changed]
+  uses generic Granted
+{
+  var changed: List[Changed] = []
+  for basic in body.blocks {
+    for statement in basic.statements {
+      let origin = statement.origin
+      match statement.kind {
+        Basic(Assign(target, value: Operand(Borrow(place, mode: Mut, ..)))) => {
+          note_graph_changed(mut changed, origin, place: target)
+          note_graph_changed(mut changed, origin, place)
+        }
+        Basic(Assign(target, ..)) => note_graph_changed(mut changed, origin, place: target)
+        Basic(Call(destination, call)) => {
+          if destination is Some(target) {
+            note_graph_changed(mut changed, origin, place: target)
+          }
+          note_graph_arguments(mut changed, origin, call, list_modified)
+        }
+        Basic(Lend(call, ..)) => note_graph_arguments(mut changed, origin, call, list_modified)
+        ProvideStart(provided, ..) => {
+          for place in list_mut_provided_places(provided) {
+            note_graph_changed(mut changed, origin, place)
+          }
+        }
+        Basic(Live(_) | Dead(_) | Assert(_) | Echo(_) | LoanStart(..) | LoanEnd(_))
+        | ProvideEnd
+        | Drop(_)
+        | DropVariantStorage(..) => {}
+      }
+    }
+    let origin = basic.terminator_origin
+    match basic.terminator {
+      For(head) => match head.iteration {
+        Pull(cursor, next, ..) => note_graph_passed(
+          mut changed,
+          origin,
+          callee: next,
+          position: 0,
+          place: cursor,
+          list_modified: list_modified,
+        )
+        Range(..) => {}
+      }
+      Yield(part: Borrow(place, ..), ..) => note_graph_changed(mut changed, origin, place)
+      Cancel(winner, returned, ..) => {
+        note_graph_local(mut changed, origin, winner)
+        if returned is Some(cancel_return) {
+          note_graph_local(mut changed, origin, cancel_return.local)
+        }
+      }
+      Goto(_)
+      | Branch(..)
+      | Fork(..)
+      | Join(_)
+      | IterationEnd(_)
+      | Yield(..)
+      | Return(_)
+      | Unreachable
+      | WrittenUnreachable
+      | Todo => {}
+    }
+  }
+  changed
 }

@@ -3,7 +3,7 @@ val is_bounded : Query.t -> Costs.counter -> bool
 
 type promise = {
   counter : Costs.counter;
-  clause : Mir.cost;
+  clause : Prover_tree.cost;
   written_in : State.source;
   inherited : bool;
 }
@@ -13,12 +13,12 @@ val list_promises :
   Query.t ->
   State.source ->
   Logic.term Locals.t ->
-  Mir.cost list ->
+  Prover_tree.cost list ->
   inherited:bool ->
   promise list
 
 val enter_definition :
-  State.symbolic_state -> promise list -> body:Mir.body option -> State.symbolic_state
+  State.symbolic_state -> promise list -> body:Prover_tree.body option -> State.symbolic_state
 
 val check_promise_amounts : State.symbolic_state -> promise list -> output:Types.ty option -> unit
 
@@ -35,6 +35,6 @@ val check_expected_promise :
   at:State.symbolic_state ->
   location:Obligation.location ->
   written_in:State.source ->
-  costs:Mir.cost list ->
-  Mir.cost ->
+  costs:Prover_tree.cost list ->
+  Prover_tree.cost ->
   unit

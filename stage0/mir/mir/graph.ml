@@ -1,47 +1,47 @@
 let raise_bug format = Compiler_bug.raise_bug ~stage:"MIR" format
 
 type block = int
-type early_exit = { resume : block; returned : Tree.local option }
+type early_exit = { resume : block; returned : Instructions.local option }
 type branch = { entry : block; blocks : block list }
 
 type statement_kind =
-  | Basic of Tree.basic
-  | Provide_start of { provided : Tree.provided list; can_use_tasks : bool }
+  | Basic of Instructions.basic
+  | Provide_start of { provided : Instructions.provided list; can_use_tasks : bool }
   | Provide_end
 
 type statement = { kind : statement_kind; origin : Source.origin }
-type resumption = { winner : Tree.local; exits : early_exit list }
+type resumption = { winner : Instructions.local; exits : early_exit list }
 
 type loop_head = {
-  iteration : Tree.iteration;
-  part : Tree.local;
-  elements : Tree.elements option;
+  iteration : Instructions.iteration;
+  part : Instructions.local;
+  elements : Instructions.loop_elements option;
   body : block;
   blocks : block list;
   after : block;
   resumption : resumption option;
-  loop : Tree.loop;
+  loop : Instructions.loop_info;
 }
 
 type terminator =
   | Goto of block
-  | Branch of { condition : Tree.operand; yes : block; no : block }
+  | Branch of { condition : Instructions.operand; yes : block; no : block }
   | For of loop_head
   | Fork of {
-      fork : Tree.node;
+      fork : Instructions.node;
       branches : branch list;
       join : block option;
       resumption : resumption option;
     }
-  | Join of { fork : Tree.node }
+  | Join of { fork : Instructions.node }
   | Iteration_end of { loop : block }
-  | Yield of { part : Tree.operand; resume : block }
-  | Return of Tree.operand option
+  | Yield of { part : Instructions.operand; resume : block }
+  | Return of Instructions.operand option
   | Cancel of {
-      task : Tree.task;
-      winner : Tree.local;
+      task : Instructions.task;
+      winner : Instructions.local;
       number : int;
-      returned : (Tree.operand * Tree.local) option;
+      returned : (Instructions.operand * Instructions.local) option;
     }
   | Unreachable
   | Written_unreachable
@@ -54,10 +54,11 @@ type basic_block = {
 }
 
 type body = {
-  parameters : Tree.local list;
-  captures : Tree.local list;
-  locals : Tree.local_info array;
+  parameters : Instructions.local list;
+  captures : Instructions.local list;
+  locals : Instructions.local_info array;
   blocks : basic_block array;
+  modifies : Types.modified list;
 }
 
 type t = { body : body; lambdas : body array }
@@ -66,7 +67,7 @@ let list_exits = function
   | Some resumption -> List.map (fun exit -> exit.resume) resumption.exits
   | None -> []
 
-let find_group : Tree.task -> Tree.node = function
+let find_group : Instructions.task -> Instructions.node = function
   | Branch { fork; _ } -> fork
   | Iteration { loop } -> loop
 
@@ -250,3 +251,81 @@ let list_block_successors (body : body) =
   make_successors ~is_chained:true
     (fun block -> Some body.blocks.(block).terminator)
     (Array.length body.blocks)
+
+let body_has_todo (body : body) =
+  Array.exists (fun (basic : basic_block) -> basic.terminator = Todo) body.blocks
+
+let has_todo (graph : t) = body_has_todo graph.body || Array.exists body_has_todo graph.lambdas
+
+let list_changed_places ~list_modified (body : body) =
+  let changed = ref [] in
+  let note origin place =
+    changed := { Instructions.origin; place; is_elements = false } :: !changed
+  in
+  let note_passed origin callee position place =
+    match list_modified callee position with
+    | Some modified ->
+        List.iter
+          (fun (part : Types.modified) ->
+            changed :=
+              {
+                Instructions.origin;
+                place = Instructions.append_fields place part.field_path;
+                is_elements = part.is_elements;
+              }
+              :: !changed)
+          modified
+    | None -> note origin place
+  in
+  let note_arguments origin (call : Instructions.call) =
+    List.iteri
+      (fun position (argument : Instructions.argument) ->
+        match argument with
+        | {
+         mode = Language.Mode.Mut;
+         value = Borrow { place; _ } | Use { place; _ };
+         is_lent_capture;
+         _;
+        } ->
+            if is_lent_capture then note origin place
+            else note_passed origin call.callee position place
+        | { mode = Mut; value = Take _ | Immediate _; _ } | { mode = Read | Own; _ } -> ())
+      call.arguments
+  in
+  let note_local origin local = note origin { Instructions.root = Local local; projections = [] } in
+  Array.iter
+    (fun (basic : basic_block) ->
+      List.iter
+        (fun (statement : statement) ->
+          let origin = statement.origin in
+          match statement.kind with
+          | Basic
+              (Assign { target; value = Operand (Borrow { place; mode = Language.Mode.Mut; _ }) })
+            ->
+              note origin target;
+              note origin place
+          | Basic (Assign { target; _ }) -> note origin target
+          | Basic (Call { destination; call }) ->
+              Option.iter (note origin) destination;
+              note_arguments origin call
+          | Basic (Lend { call; _ }) -> note_arguments origin call
+          | Provide_start { provided; _ } ->
+              List.iter (note origin) (Instructions.list_mut_provided_places provided)
+          | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _) | Provide_end ->
+              ())
+        basic.statements;
+      let origin = basic.terminator_origin in
+      match basic.terminator with
+      | For { iteration = Pull { cursor; next; _ }; _ } -> note_passed origin next 0 cursor
+      | Yield { part = Borrow { place; _ }; _ } -> note origin place
+      | Cancel { winner; returned; _ } ->
+          note_local origin winner;
+          Option.iter (fun (_, local) -> note_local origin local) returned
+      | Goto _ | Branch _
+      | For { iteration = Range _; _ }
+      | Fork _ | Join _ | Iteration_end _
+      | Yield { part = Use _ | Take _ | Immediate _; _ }
+      | Return _ | Unreachable | Written_unreachable | Todo ->
+          ())
+    body.blocks;
+  List.rev !changed

@@ -74,21 +74,21 @@ let keep_holding (environment : State.environment) (query : Query.t) ~substituti
   let decide holds_when =
     find_obligation_condition (decide environment query ~substitution holds_when)
   in
-  let keep (clause : Mir.formula) =
+  let keep (clause : Prover_tree.formula) =
     Option.map (fun holds_when -> { clause with holds_when }) (decide clause.holds_when)
   in
   {
     clauses with
     requires =
       List.filter_map
-        (fun (requirement : Mir.requirement) ->
+        (fun (requirement : Prover_tree.requirement) ->
           Option.map (fun clause -> { requirement with clause }) (keep requirement.clause))
         clauses.requires;
     ensures = List.filter_map keep clauses.ensures;
     decreases = List.filter_map keep clauses.decreases;
     costs =
       List.filter_map
-        (fun (cost : Mir.cost) ->
+        (fun (cost : Prover_tree.cost) ->
           Option.map (fun holds_when -> { cost with holds_when }) (decide cost.holds_when))
         clauses.costs;
   }

@@ -1,4 +1,7 @@
-type root = Outside_call | Part_of_parameter of Tree.local | Ends_at_return of Tree.local
+type root =
+  | Outside_call
+  | Part_of_parameter of Instructions.local
+  | Ends_at_return of Instructions.local
 
 let outlives_call roots =
   List.for_all
@@ -7,29 +10,31 @@ let outlives_call roots =
 
 exception Computed
 
-let list_roots ~(owns : Tree.local -> bool) ~(is_view : Types.ty -> bool) (body : Graph.body)
-    (place : Tree.place) : root list =
-  let find_operand_place (operand : Tree.operand) =
+let list_roots ~(owns : Instructions.local -> bool) ~(is_view : Types.ty -> bool)
+    (body : Graph.body) (place : Instructions.place) : root list =
+  let find_operand_place (operand : Instructions.operand) =
     match operand with
     | Borrow { place; type_; _ } | Use { place; type_; _ } | Take { place; type_; _ } ->
         Some (place, is_view type_)
     | Immediate _ -> None
   in
-  let list_viewed_by (call : Tree.call) =
+  let list_viewed_by (call : Instructions.call) =
     List.filter_map
-      (fun ({ mode; value; _ } : Tree.argument) ->
+      (fun ({ mode; value; _ } : Instructions.argument) ->
         match find_operand_place value with
         | Some (place, holds_view) when holds_view || mode <> Own -> Some (place, holds_view)
         | _ -> None)
-      (Walk.list_parameter_arguments call)
+      (Instructions.list_parameter_arguments call)
   in
-  let list_receiver_places (call : Tree.call) =
+  let list_receiver_places (call : Instructions.call) =
     match call.arguments with
     | { mode = Read | Mut; value; _ } :: _ -> Option.to_list (find_operand_place value)
     | _ -> []
   in
-  let list_sources ~holds_view local : (Tree.place * bool) list =
-    let is_local (target : Tree.place) = target = { root = Local local; projections = [] } in
+  let list_sources ~holds_view local : (Instructions.place * bool) list =
+    let is_local (target : Instructions.place) =
+      target = { root = Local local; projections = [] }
+    in
     let list_passed_places (statement : Graph.statement) =
       match statement.kind with
       | Basic (Assign { target; value; _ }) when is_local target -> (
@@ -39,7 +44,7 @@ let list_roots ~(owns : Tree.local -> bool) ~(is_view : Types.ty -> bool) (body 
               Option.to_list (find_operand_place operand)
           | Construct { fields; _ } when holds_view ->
               List.filter_map
-                (fun (_, (field : Tree.operand)) ->
+                (fun (_, (field : Instructions.operand)) ->
                   match field with
                   | Borrow { place; _ } -> Some (place, false)
                   | operand ->
@@ -48,7 +53,7 @@ let list_roots ~(owns : Tree.local -> bool) ~(is_view : Types.ty -> bool) (body 
                 fields
           | Tuple elements when holds_view ->
               List.filter_map
-                (fun (element : Tree.operand) ->
+                (fun (element : Instructions.operand) ->
                   match element with
                   | Borrow { place; _ } -> Some (place, false)
                   | operand ->
@@ -63,8 +68,7 @@ let list_roots ~(owns : Tree.local -> bool) ~(is_view : Types.ty -> bool) (body 
           if holds_view then list_viewed_by call else raise Computed
       | Basic
           ( Assign _ | Lend _ | Call _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _
-          | Loan_end _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _
-          | Evaluated_assert _ )
+          | Loan_end _ )
       | Provide_start _ | Provide_end ->
           []
     in
@@ -92,7 +96,7 @@ let list_roots ~(owns : Tree.local -> bool) ~(is_view : Types.ty -> bool) (body 
             places)
       [] body.blocks
   in
-  let rec list_place_roots seen ~holds_view (place : Tree.place) =
+  let rec list_place_roots seen ~holds_view (place : Instructions.place) =
     match place.root with
     | Constant _ | Literal _ -> [ Outside_call ]
     | Local local when List.mem (local, holds_view) seen -> []

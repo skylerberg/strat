@@ -11,7 +11,7 @@ type exit =
 type run = {
   infos : Mir.local_info array;
   changed_in_place : (Mir.local, unit) Hashtbl.t;
-  lambdas : Mir.body array;
+  lambdas : Prover_tree.body array;
   mutable newest_exits : exit list;
 }
 
@@ -352,7 +352,7 @@ let bind_ghost (symbolic_state : State.symbolic_state) ghost term =
   State.bind symbolic_state (Ghost ghost) (find_ghost_type symbolic_state ghost) term
 
 let compute_changes ?(also = []) (environment : State.environment) run
-    (symbolic_state : State.symbolic_state) (blocks : Mir.block list) =
+    (symbolic_state : State.symbolic_state) (blocks : Prover_tree.block list) =
   let list_parts (place : Mir.place) =
     List.filter_map
       (fun (_, (place : Mir.place)) ->
@@ -374,7 +374,7 @@ let compute_changes ?(also = []) (environment : State.environment) run
     List.sort_uniq compare
       (List.concat_map
          (fun (changed : Mir.changed) -> list_parts changed.place)
-         (Mir.list_changed_places
+         (Prover_tree.list_changed_places
             ~list_modified:
               (Call_edges.list_callee_modified_parts
                  ~read_signature:(Contracts.read_signature environment)
@@ -384,7 +384,7 @@ let compute_changes ?(also = []) (environment : State.environment) run
       @ List.map
           (fun ghost : State.changed_part ->
             { root = Ghost ghost; root_description = Compiler_local; fields = [] })
-          (Mir.list_assigned_ghosts blocks))
+          (Prover_tree.list_assigned_ghosts blocks))
   in
   List.filter
     (fun (part : State.changed_part) ->
@@ -543,7 +543,7 @@ let record_todo (symbolic_state : State.symbolic_state) origin =
 let oblige_unreachable symbolic_state location =
   Obligations.reject symbolic_state location Unreachable_reached
 
-let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rvalue)
+let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Prover_tree.rvalue)
     ~(site : Invocation.site) =
   let location = Facts.locate symbolic_state site.origin in
   let ty = Encoding.substitute_type symbolic_state site.type_ in
@@ -680,7 +680,7 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
   | Specification (Ghost ghost) -> (symbolic_state, read_ghost symbolic_state ghost)
 
 and translate_quantifier_value (symbolic_state : State.symbolic_state) run quantifier range
-    ~parameter ~(matches : Mir.block) ~(body : Mir.block) =
+    ~parameter ~(matches : Prover_tree.block) ~(body : Prover_tree.block) =
   Models.quantify_over symbolic_state quantifier range
     ~bind:(fun inner value ty -> State.bind inner (Locals.make_key run.infos parameter) ty value)
     ~read:(fun body_state _ ->
@@ -691,7 +691,8 @@ and translate_quantifier_value (symbolic_state : State.symbolic_state) run quant
         | Forall -> Logic.( ==> ) matched holds
         | Exists -> Logic.( &&& ) matched holds ))
 
-and read_statements (symbolic_state : State.symbolic_state) run (statements : Mir.statement list) =
+and read_statements (symbolic_state : State.symbolic_state) run
+    (statements : Prover_tree.statement list) =
   List.fold_left
     (fun symbolic_state statement ->
       Option.bind symbolic_state (fun symbolic_state ->
@@ -700,7 +701,7 @@ and read_statements (symbolic_state : State.symbolic_state) run (statements : Mi
             (read_statement symbolic_state run statement)))
     (Some symbolic_state) statements
 
-and read_block (symbolic_state : State.symbolic_state) run (block : Mir.block) =
+and read_block (symbolic_state : State.symbolic_state) run (block : Prover_tree.block) =
   Option.map
     (fun after ->
       match block.value with
@@ -708,12 +709,12 @@ and read_block (symbolic_state : State.symbolic_state) run (block : Mir.block) =
       | None -> Facts.raise_bug "a block with no value, whose end control reaches")
     (read_statements symbolic_state run block.statements)
 
-and read_value (symbolic_state : State.symbolic_state) run (block : Mir.block) =
+and read_value (symbolic_state : State.symbolic_state) run (block : Prover_tree.block) =
   match read_block symbolic_state run block with
   | Some read -> read
   | None -> Facts.raise_unsupported Whole_definition Nonreturning_specification_call
 
-and read_choice (symbolic_state : State.symbolic_state) run (choice : Mir.choice) =
+and read_choice (symbolic_state : State.symbolic_state) run (choice : Prover_tree.choice) =
   match choice with
   | Conditional { condition; then_; else_ } ->
       let* symbolic_state, test = read_block symbolic_state run condition in
@@ -724,7 +725,7 @@ and read_choice (symbolic_state : State.symbolic_state) run (choice : Mir.choice
   | Cases cases ->
       let rec find_first_taken (current : State.symbolic_state) = function
         | [] -> Facts.raise_bug "a `match` with no case"
-        | (case : Mir.case) :: later ->
+        | (case : Prover_tree.case) :: later ->
             let bound, matches = read_value current run case.tests in
             let after_tests, is_taken =
               match case.guard with
@@ -770,7 +771,7 @@ and read_providing run ~refresh read =
   List.iter (fun exit -> leave run (map_exit refresh exit)) exits;
   reached
 
-and read_statement (symbolic_state : State.symbolic_state) run (statement : Mir.statement) =
+and read_statement (symbolic_state : State.symbolic_state) run (statement : Prover_tree.statement) =
   let location = Facts.locate symbolic_state statement.origin in
   Termination.reject_recursion_through_higher_order_argument symbolic_state location statement;
   match statement.kind with
@@ -801,7 +802,7 @@ and read_statement (symbolic_state : State.symbolic_state) run (statement : Mir.
       read_for symbolic_state run loop iteration part elements loop_bindings body
 
 and read_bit_vector_assertion (symbolic_state : State.symbolic_state) run
-    (statement : Mir.statement) names code =
+    (statement : Prover_tree.statement) names code =
   let named =
     List.map
       (fun local ->
@@ -817,7 +818,7 @@ and read_bit_vector_assertion (symbolic_state : State.symbolic_state) run
   Some symbolic_state
 
 and read_provide (symbolic_state : State.symbolic_state) run origin target provided
-    (body : Mir.block) =
+    (body : Prover_tree.block) =
   let location = Facts.locate symbolic_state origin in
   List.iter
     (fun (implementation : Mir.provided) ->
@@ -843,7 +844,7 @@ and read_provide (symbolic_state : State.symbolic_state) run origin target provi
       let read = read_providing run ~refresh (fun () -> read_block inside_provide run body) in
       write_assignment run target (Option.map (fun (after, term) -> (refresh after, term)) read))
 
-and read_yield (symbolic_state : State.symbolic_state) run (statement : Mir.statement)
+and read_yield (symbolic_state : State.symbolic_state) run (statement : Prover_tree.statement)
     (part : Mir.operand) =
   match part with
   | Borrow { place; _ } ->
@@ -856,8 +857,8 @@ and read_yield (symbolic_state : State.symbolic_state) run (statement : Mir.stat
       Some after
   | Use _ | Take _ | Immediate _ -> Facts.raise_bug "a lent part that is not a place"
 
-and read_jump (symbolic_state : State.symbolic_state) run (statement : Mir.statement)
-    (jump : Mir.jump) =
+and read_jump (symbolic_state : State.symbolic_state) run (statement : Prover_tree.statement)
+    (jump : Prover_tree.jump) =
   let location = Facts.locate symbolic_state statement.origin in
   (match jump with
   | Return returned ->
@@ -899,11 +900,12 @@ and read_jump (symbolic_state : State.symbolic_state) run (statement : Mir.state
   | Todo -> record_todo symbolic_state statement.origin);
   None
 
-and read_fork (symbolic_state : State.symbolic_state) run origin fork (branches : Mir.block list) =
-  let list_branch_changes (branch : Mir.block) at =
+and read_fork (symbolic_state : State.symbolic_state) run origin fork
+    (branches : Prover_tree.block list) =
+  let list_branch_changes (branch : Prover_tree.block) at =
     compute_changes symbolic_state.environment run at [ branch ]
   in
-  let read_branch index (branch : Mir.block) ~passes_other_exits_on start =
+  let read_branch index (branch : Prover_tree.block) ~passes_other_exits_on start =
     let other_changes =
       lazy
         (List.concat
@@ -934,7 +936,7 @@ and read_fork (symbolic_state : State.symbolic_state) run origin fork (branches 
   in
   Forks.read symbolic_state origin
     (List.mapi
-       (fun index (branch : Mir.block) : Forks.branch ->
+       (fun index (branch : Prover_tree.block) : Forks.branch ->
          {
            read = read_branch index branch ~passes_other_exits_on:true;
            read_end =
@@ -943,8 +945,8 @@ and read_fork (symbolic_state : State.symbolic_state) run origin fork (branches 
          })
        branches)
 
-and read_resume (symbolic_state : State.symbolic_state) run (statement : Mir.statement) winner exits
-    =
+and read_resume (symbolic_state : State.symbolic_state) run (statement : Prover_tree.statement)
+    winner exits =
   let won =
     read_operand symbolic_state run
       (Use
@@ -956,7 +958,7 @@ and read_resume (symbolic_state : State.symbolic_state) run (statement : Mir.sta
   in
   let others, resumed =
     List.fold_left
-      (fun (symbolic_state, resumed) (number, (exit : Mir.early_exit)) ->
+      (fun (symbolic_state, resumed) (number, (exit : Prover_tree.early_exit)) ->
         let has_won = Logic.equal won (Logic.Integer (Z.of_int number)) in
         ( State.restrict symbolic_state (Logic.not_ has_won),
           resumed
@@ -968,8 +970,8 @@ and read_resume (symbolic_state : State.symbolic_state) run (statement : Mir.sta
   in
   Kernel.join_states (others :: resumed)
 
-and read_while (symbolic_state : State.symbolic_state) run (statement : Mir.statement)
-    (loop : Mir.loop) condition (body : Mir.block) failed compared =
+and read_while (symbolic_state : State.symbolic_state) run (statement : Prover_tree.statement)
+    (loop : Prover_tree.loop) condition (body : Prover_tree.block) failed compared =
   Loops.run_while_loop symbolic_state
     {
       while_at = loop.origin;
@@ -977,7 +979,7 @@ and read_while (symbolic_state : State.symbolic_state) run (statement : Mir.stat
         Loops.keep_holding_clauses symbolic_state.environment symbolic_state.query loop.clauses;
       changed =
         compute_changes symbolic_state.environment run symbolic_state
-          (Mir.list_nested_blocks statement);
+          (Prover_tree.list_nested_blocks statement);
       bind_parts = (fun symbolic_state -> bind_parts symbolic_state run);
       test = (fun head -> read_block head run condition);
       run_body =
@@ -987,7 +989,7 @@ and read_while (symbolic_state : State.symbolic_state) run (statement : Mir.stat
       on_failure = (fun symbolic_state -> read_statements symbolic_state run failed);
       measure_operands =
         Option.map
-          (fun ({ statements; comparison; left; right } : Mir.compared) ->
+          (fun ({ statements; comparison; left; right } : Prover_tree.compared) ->
             ( comparison,
               fun at ->
                 let after =
@@ -1002,8 +1004,9 @@ and read_while (symbolic_state : State.symbolic_state) run (statement : Mir.stat
           compared;
     }
 
-and read_quantifier_loop (symbolic_state : State.symbolic_state) run (statement : Mir.statement)
-    quantifier decides iteration part elements (bindings : Mir.block) (body : Mir.block) =
+and read_quantifier_loop (symbolic_state : State.symbolic_state) run
+    (statement : Prover_tree.statement) quantifier decides iteration part elements
+    (bindings : Prover_tree.block) (body : Prover_tree.block) =
   let symbolic_state =
     match elements with
     | Some elements -> fst (read_value symbolic_state run elements.count)
@@ -1037,8 +1040,8 @@ and read_quantifier_loop (symbolic_state : State.symbolic_state) run (statement 
   in
   Some (write_place after run { root = Local decides; projections = [] } term)
 
-and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) iteration part elements
-    (loop_bindings : Mir.block) (body : Mir.block) =
+and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loop) iteration part
+    elements (loop_bindings : Prover_tree.block) (body : Prover_tree.block) =
   if loop.schedule = Concurrent then
     Obligations.check_ruled_out_uses symbolic_state loop.origin
       (Types.make_capability_set [ Capability (Well_known.make_path Tasks) ]);
@@ -1047,7 +1050,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
     | Some elements -> fst (read_value symbolic_state run elements.count)
     | None -> symbolic_state
   in
-  let find_lent_mode (elements : Mir.elements) =
+  let find_lent_mode (elements : Prover_tree.elements) =
     match elements.element with
     | Sequence_element { mode; _ } -> mode
     | From_call part -> (
@@ -1057,7 +1060,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
         | Source _ -> Facts.raise_bug "a loop's element that no call gives")
   in
   let count_kept_by_iterations =
-    Option.bind elements (fun (elements : Mir.elements) ->
+    Option.bind elements (fun (elements : Prover_tree.elements) ->
         match find_lent_mode elements with
         | Mut -> Some (fun at -> snd (read_value (State.stop_counting at) run elements.count))
         | Read | Own -> None)
@@ -1122,7 +1125,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
       element_type = run.infos.(part).type_;
       lent_element =
         Option.map
-          (fun (elements : Mir.elements) ->
+          (fun (elements : Prover_tree.elements) ->
             match elements.element with
             | From_call part -> run.infos.(part).type_
             | Sequence_element { place; _ } -> compute_place_type symbolic_state run place)
@@ -1130,12 +1133,12 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
       invariant_count = count_kept_by_iterations;
       collection =
         Option.map
-          (fun (elements : Mir.elements) symbolic_state ->
+          (fun (elements : Prover_tree.elements) symbolic_state ->
             ( compute_place_type symbolic_state run elements.collection,
               read_place (State.without_obligations symbolic_state) run elements.collection ))
           elements;
       element_call =
-        Option.bind elements (fun (elements : Mir.elements) ->
+        Option.bind elements (fun (elements : Prover_tree.elements) ->
             match (find_lent_mode elements, elements.element) with
             | Mut, _ -> None
             | (Read | Own), Sequence_element { place; _ } ->
@@ -1147,7 +1150,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
                   (fun at ->
                     let rec call symbolic_state = function
                       | [] -> Facts.raise_bug "a loop over elements that no statement gives"
-                      | (statement : Mir.statement) :: rest -> (
+                      | (statement : Prover_tree.statement) :: rest -> (
                           let symbolic_state =
                             Option.value
                               (read_statement symbolic_state run statement)
@@ -1178,8 +1181,8 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
   let ended = Loops.run_for_loop symbolic_state for_loop in
   if loop.schedule = Concurrent then Option.map Amounts.spend_wait_for_tasks ended else ended
 
-and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.statement)
-    (basic : Mir.basic) =
+and read_basic (symbolic_state : State.symbolic_state) run (statement : Prover_tree.statement)
+    (basic : Prover_tree.basic) =
   match basic with
   | Assign
       {
@@ -1330,7 +1333,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
                     at = location;
                     callee =
                       List.find_map
-                        (fun (asserted : Mir.statement) ->
+                        (fun (asserted : Prover_tree.statement) ->
                           match asserted.kind with
                           | Basic (Call { call; _ }) ->
                               (Call_edges.resolve_callee
@@ -1364,7 +1367,8 @@ and write_assignment run (target : Mir.place) read =
 let make_run ~locals ~lambdas =
   { infos = locals; changed_in_place = Hashtbl.create 4; lambdas; newest_exits = [] }
 
-let read_formula (symbolic_state : State.symbolic_state) (formula : Mir.formula) ~arguments =
+let read_formula (symbolic_state : State.symbolic_state) (formula : Prover_tree.formula) ~arguments
+    =
   let run = make_run ~locals:formula.locals ~lambdas:formula.lambdas in
   let inside = State.enter_body ~remove_temporaries:true ~is_ghost:true symbolic_state in
   let inside =
@@ -1384,17 +1388,18 @@ let read_formula (symbolic_state : State.symbolic_state) (formula : Mir.formula)
       | None when Types.equal formula.type_ Types.bool -> (symbolic_state, Logic.Boolean true)
       | None -> (symbolic_state, Encoding.arrive symbolic_state "unfinished" formula.type_))
 
-let read_body (start : State.symbolic_state) ~(lambdas : Mir.body array) (body : Mir.body) =
+let read_body (start : State.symbolic_state) ~(lambdas : Prover_tree.body array)
+    (body : Prover_tree.body) =
   let run = make_run ~locals:body.locals ~lambdas in
   let start = State.enter_body start in
-  let rec list_returned_locals (block : Mir.block) =
+  let rec list_returned_locals (block : Prover_tree.block) =
     List.concat_map
-      (fun (statement : Mir.statement) ->
+      (fun (statement : Prover_tree.statement) ->
         (match statement.kind with
           | Resume { exits; _ } ->
-              List.filter_map (fun (exit : Mir.early_exit) -> exit.returned) exits
+              List.filter_map (fun (exit : Prover_tree.early_exit) -> exit.returned) exits
           | _ -> [])
-        @ List.concat_map list_returned_locals (Mir.list_nested_blocks statement))
+        @ List.concat_map list_returned_locals (Prover_tree.list_nested_blocks statement))
       block.statements
   in
   let start =

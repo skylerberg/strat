@@ -156,7 +156,7 @@ let make_ownership database recorder : Ownership.Lookups.t =
   {
     find_code =
       (fun key ->
-        match read_of_key database recorder Facts.body_mir key with
+        match read_of_key database recorder Facts.body_graph key with
         | Body code | Initializer code -> Some code
         | No_code -> None);
     list_places_without_keyword =
@@ -167,20 +167,31 @@ let make_ownership database recorder : Ownership.Lookups.t =
     interface = make_interface_with database recorder ~is_checked:true names;
   }
 
+let find_form_source interface path =
+  Option.map
+    (fun ((origin : Interface.form_origin), _) ->
+      match origin with Written key | Inherited key -> key)
+    (Interface.find_form_origin interface path)
+
 let make_mir_with (database : Tracker.t) recorder interface : Mir.lookups =
   {
-    find_source =
-      (fun path ->
-        Option.map
-          (fun ((origin : Interface.form_origin), _) ->
-            match origin with Written key | Inherited key -> key)
-          (Interface.find_form_origin interface path));
-    read_body_part = read_of_key database recorder Facts.body_mir;
-    read_contract_part = read_of_key database recorder Facts.contract_mir;
+    find_source = find_form_source interface;
+    read_body_part = read_of_key database recorder Facts.body_graph;
+    read_defaults = read_of_key database recorder Facts.default_graphs;
   }
 
 let make_mir database recorder =
   make_mir_with database recorder (make_interface database recorder ~is_checked:true)
+
+let make_tree_with (database : Tracker.t) recorder interface : Prover_tree.lookups =
+  {
+    find_source = find_form_source interface;
+    read_body_part = read_of_key database recorder Facts.body_tree;
+    read_contract_part = read_of_key database recorder Facts.contract_mir;
+  }
+
+let make_tree database recorder =
+  make_tree_with database recorder (make_interface database recorder ~is_checked:true)
 
 let memoize_interface (interface : Interface.Lookups.t) : Interface.Lookups.t =
   let memoize = Structural_key.memoize in
@@ -208,16 +219,16 @@ let memoize_interface (interface : Interface.Lookups.t) : Interface.Lookups.t =
     list_contained = memoize interface.list_contained;
   }
 
-let memoize_mir (mir : Mir.lookups) : Mir.lookups =
+let memoize_tree (tree : Prover_tree.lookups) : Prover_tree.lookups =
   {
-    find_source = Structural_key.memoize mir.find_source;
-    read_body_part = Structural_key.memoize mir.read_body_part;
-    read_contract_part = Structural_key.memoize mir.read_contract_part;
+    find_source = Structural_key.memoize tree.find_source;
+    read_body_part = Structural_key.memoize tree.read_body_part;
+    read_contract_part = Structural_key.memoize tree.read_contract_part;
   }
 
 let make_call_edges database recorder : Call_edges.lookups =
   let interface = memoize_interface (make_interface database recorder ~is_checked:true) in
-  { interface; mir = memoize_mir (make_mir_with database recorder interface) }
+  { interface; mir = memoize_tree (make_tree_with database recorder interface) }
 
 let read_source (database : Tracker.t) (recorder : Tracker.recorder) (file : Path.file) =
   let id = Ids.of_file file in
@@ -284,7 +295,7 @@ let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Loo
   in
   {
     interface;
-    mir = memoize_mir (make_mir_with database recorder interface);
+    mir = memoize_tree (make_tree_with database recorder interface);
     list_must_be_disjoint = memoize (read_of_key database recorder Facts.ownership.whole);
     list_recursion_group = memoize (list_recursion_group database recorder);
     find_termination =

@@ -1,11 +1,11 @@
-val list_laws : State.environment -> Path.t -> (State.source * Mir.law) list
-val list_law_parameter_types : substitution:Types.substitution -> Mir.law -> Types.ty list
+val list_laws : State.environment -> Path.t -> (State.source * Prover_tree.law) list
+val list_law_parameter_types : substitution:Types.substitution -> Prover_tree.law -> Types.ty list
 
 val bind_law_parameters :
   State.symbolic_state ->
   State.source ->
   substitution:Types.substitution ->
-  Mir.law ->
+  Prover_tree.law ->
   Logic.term list ->
   State.symbolic_state
 

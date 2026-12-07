@@ -1,4 +1,4 @@
-let holds_where_lent (clause : Mir.formula) =
+let holds_where_lent (clause : Prover_tree.formula) =
   Contracts.mentions_result clause && not (Contracts.mentions_final_result clause)
 
 let lend_part (symbolic_state : State.symbolic_state) origin ~handed ~write_back =

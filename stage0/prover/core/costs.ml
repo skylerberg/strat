@@ -16,10 +16,10 @@ let make_operand_counter (metric : Language.Metric.t) =
     amortized = false;
   }
 
-let classify_counting (cost : Mir.cost) : counting =
+let classify_counting (cost : Prover_tree.cost) : counting =
   match cost.bound with Order_of _ -> Units | At_most _ -> At_most | Exactly _ -> Exactly
 
-let find_resource (cost : Mir.cost) ~locals : resource option =
+let find_resource (cost : Prover_tree.cost) ~locals : resource option =
   match cost.resource with
   | Metric metric -> Some (Metric metric)
   | Calls (Function_parameter local) ->
@@ -36,7 +36,7 @@ let covers ~(clause : target) ~(counter : target) =
       Path.equal left right && left_method = right_method
   | _ -> false
 
-let is_same_resource (cost : Mir.cost) ~locals (counter : counter) =
+let is_same_resource (cost : Prover_tree.cost) ~locals (counter : counter) =
   match (cost.resource, counter.resource) with
   | Metric bounded, Metric counted -> bounded = counted
   | Calls _, Calls counted -> (

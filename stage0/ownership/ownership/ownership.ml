@@ -57,15 +57,17 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
       List.iter
         (fun (origin, needs) -> Hashtbl.replace context.places_without_keyword origin needs)
         (lookups.list_places_without_keyword key);
-      if not (Interface.Definition.is_specification interface) then begin
-        check_graph code.graph
-          ~returns_to_caller:
-            (match interface with
-            | Function_interface _ | Constant_interface _ -> true
-            | _ -> false);
-        Modified_parts.check context key code.tree;
-        Modified_parts.check_ranges context code.tree
-      end;
+      if not (Interface.Definition.is_specification interface) then
+        Option.iter
+          (fun graph ->
+            check_graph graph
+              ~returns_to_caller:
+                (match interface with
+                | Function_interface _ | Constant_interface _ -> true
+                | _ -> false);
+            Modified_parts.check context key graph;
+            Modified_parts.check_ranges context graph)
+          code.graph;
       List.iter
         (fun (_, asserted) -> check_graph asserted ~returns_to_caller:false)
         code.evaluated_asserts)
