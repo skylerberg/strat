@@ -2019,11 +2019,107 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
 let make_function_env (signature : Types.signature) =
   { output = Some signature.output; self = Option.map snd signature.receiver }
 
-let build_function_contract form (written : Syntax.signature) (signature : Types.signature) :
-    Core.definition =
+let has_type_parameters (generics : Types.generic list) =
+  List.exists
+    (fun (generic : Types.generic) ->
+      match generic.kind with Types.Type_generic _ -> true | Value_generic -> false)
+    generics
+
+let is_structural_equal (lookups : Interface.Lookups.t) (root_type : Types.ty) =
+  let equal_trait = Well_known.make_path Equal in
+  let rec visit ~seen ~generic_seen (type_ : Types.ty) =
+    let type_ = Types.erase_views type_ in
+    match type_ with
+    | Types.Integer -> true
+    | _ when Types.find_integer_range type_ <> None -> true
+    | _ when Types.is_builtin Bool type_ -> true
+    | _ when Types.is_builtin Character type_ -> true
+    | _ when Types.equal type_ Types.unit -> true
+    | Types.Tuple elements -> List.for_all (visit ~seen ~generic_seen) elements
+    | Types.Named { path; arguments } -> (
+        match Interface.Definition.find_type_interface lookups path with
+        | Some ({ shape = Record _ | Sum _; _ } as type_interface) ->
+            let has_only_derived_equal =
+              match
+                Interface.Impls.list_impls_of_trait_for_type lookups ~trait:equal_trait ~type_:path
+                  (Path.locate_package path)
+              with
+              | [ impl ] -> (
+                  match Interface.Definition.find_impl_interface lookups impl with
+                  | Some { is_derived = true; _ } -> true
+                  | Some _ | None -> false)
+              | _ -> false
+            in
+            if not has_only_derived_equal then false
+            else if has_type_parameters type_interface.type_generics then
+              (not type_interface.opaque)
+              && (not (List.exists (Path.equal path) generic_seen))
+              && List.for_all
+                   (visit ~seen ~generic_seen:(path :: generic_seen))
+                   (Types.list_instance_field_types type_interface arguments)
+            else if List.exists (Types.equal type_) seen then true
+            else
+              List.for_all
+                (visit ~seen:(type_ :: seen) ~generic_seen)
+                (Types.list_instance_field_types type_interface arguments)
+        | Some { shape = Todo_type | Builtin_type _; _ } | None -> false)
+    | Types.Parameter _ | Types.Projection _ | Types.Function _ | Types.Never | Types.Variable _
+    | Types.Hole | Types.Error _ ->
+        false
+  in
+  visit ~seen:[] ~generic_seen:[] root_type
+
+let is_structural_derived_equal (lookups : Interface.Lookups.t) (path : Path.t) =
+  match path with
+  | Path.Method { owner = Impl _ as impl; name = "equal" } -> (
+      match Interface.Definition.find_impl_interface lookups impl with
+      | Some
+          {
+            is_derived = true;
+            implements;
+            for_type = Types.Named { path = type_path; _ } as for_type;
+            _;
+          }
+        when Well_known.is Equal implements.trait -> (
+          match Interface.Definition.find_type_interface lookups type_path with
+          | Some type_interface when not (has_type_parameters type_interface.type_generics) ->
+              is_structural_equal lookups for_type
+          | Some _ | None -> false)
+      | Some _ | None -> false)
+  | _ -> false
+
+let build_structural_equal_ensures form ~(parameters : Core.parameter list)
+    ~(ensures : Core.expression Core.conditional list) =
+  match (parameters, ensures) with
+  | ( [ { local = Core.Self; type_ = self_type; _ }; { local = other; type_ = other_type; _ } ],
+      [ { Core.holds_when = []; clause = existing } ] ) ->
+      let origin = existing.origin in
+      let self_use = make_local_use form ~origin self_type Core.Self
+      and other_use = make_local_use form ~origin other_type other
+      and result_value = make_synthetic_expression form ~origin Types.bool Core.Result in
+      let identical_values =
+        make_synthetic_expression form ~origin Types.bool (Core.Identical (self_use, other_use))
+      in
+      let clause =
+        make_synthetic_expression form ~origin Types.bool
+          (Core.Identical (result_value, identical_values))
+      in
+      [ { Core.holds_when = []; clause } ]
+  | _ -> ensures
+
+let build_function_contract form ~(key : Names.key) (written : Syntax.signature)
+    (signature : Types.signature) : Core.definition =
   let env = make_function_env signature in
   let parameters = build_parameters form env written.parameters signature in
   let contract = build_contract_clauses form env written.clauses in
+  let contract =
+    if is_structural_derived_equal form.lookups.interface key.path then
+      {
+        contract with
+        ensures = build_structural_equal_ensures form ~parameters ~ensures:contract.ensures;
+      }
+    else contract
+  in
   Function { parameters; contract; body = None }
 
 let build_function_body form (written : Syntax.block) (signature : Types.signature) =
@@ -2142,7 +2238,7 @@ let build_contract_definition form ~(key : Names.key) ~(definition : Syntax.defi
     ~(elaborated : Interface.Environment.elaborated_interface) ~has_syntax_error : Core.definition =
   match (definition.kind, elaborated.interface) with
   | (Function { signature; _ } | Method_declaration signature), Function_interface _ ->
-      build_function_contract form signature (read_effective_signature form key)
+      build_function_contract form ~key signature (read_effective_signature form key)
   | Type_definition { body = type_body; clauses; _ }, Type_interface interface ->
       build_type form
         ~self:

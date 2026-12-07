@@ -1325,6 +1325,7 @@ let elaborate_container (context : t) (path : Path.t) (definition : Syntax.defin
                    capability_sets =
                      List.sort compare
                        (List.filter (fun (name, _) -> List.mem name declared) capability_sets);
+                   is_derived = Option.is_some trait_.path.resolved;
                  }),
             context ))
   | Capability_impl { capability; type_ = head; uses; _ } -> (
@@ -1341,6 +1342,7 @@ let elaborate_container (context : t) (path : Path.t) (definition : Syntax.defin
                    for_type;
                    impl_uses = elaborate_capabilities context uses;
                    capability_sets = [];
+                   is_derived = false;
                  }),
             context ))
   | _ -> (Ok Capability_parts, context)
@@ -1495,7 +1497,7 @@ let make_container_interface lookups (key : Names.key) (header : Environment.hea
             restated = [];
             is_capability = true;
           }
-    | Impl_parts { impl_generics; implements; for_type; impl_uses; capability_sets } ->
+    | Impl_parts { impl_generics; implements; for_type; impl_uses; capability_sets; is_derived } ->
         Impl_interface
           {
             impl_generics;
@@ -1505,6 +1507,7 @@ let make_container_interface lookups (key : Names.key) (header : Environment.hea
             capability_sets;
             impl_methods =
               List.map (fun (method_ : Types.trait_method) -> method_.method_name) methods;
+            is_derived;
           }
   in
   {

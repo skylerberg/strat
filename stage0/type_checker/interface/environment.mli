@@ -51,6 +51,7 @@ type container =
       for_type : Types.ty;
       impl_uses : Types.capability_set;
       capability_sets : (string * Types.capability_set) list;
+      is_derived : bool;
     }
 
 type header = {

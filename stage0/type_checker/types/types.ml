@@ -1100,6 +1100,7 @@ type impl_interface = {
   impl_uses : capability_set;
   capability_sets : (string * capability_set) list;
   impl_methods : string list;
+  is_derived : bool;
 }
 
 type constant_interface = { constant_type : ty }

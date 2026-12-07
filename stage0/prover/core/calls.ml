@@ -200,20 +200,65 @@ let assume_changed_validity ?premise (after : State.symbolic_state) (values : St
           (List.assoc_opt passed.position changed))
     values
 
+let find_operand_local = function
+  | Mir.Use { place = { root = Local local; projections = [] }; _ }
+  | Mir.Borrow { place = { root = Local local; projections = [] }; _ }
+  | Mir.Take { place = { root = Local local; projections = [] }; _ } ->
+      Some local
+  | _ -> None
+
+let is_identity_equality_formula (formula : Mir.formula) =
+  if formula.holds_when <> [] then false
+  else
+    let find_assigned local =
+      List.find_map
+        (fun (statement : Mir.statement) ->
+          match statement.kind with
+          | Mir.Basic (Assign { target = { root = Local target; projections = [] }; value })
+            when target = local ->
+              Some value
+          | _ -> None)
+        formula.value.statements
+    in
+    let rec resolve_rvalue operand =
+      Option.bind (find_operand_local operand) (fun local ->
+          match find_assigned local with
+          | Some (Operand inner | Copy inner) -> resolve_rvalue inner
+          | value -> value)
+    in
+    let rec resolve_parameter operand =
+      Option.bind (find_operand_local operand) (fun local ->
+          match List.find_index (Int.equal local) formula.parameters with
+          | Some position -> Some position
+          | None -> (
+              match find_assigned local with
+              | Some (Operand inner | Copy inner) -> resolve_parameter inner
+              | Some (Specification (Entry entry)) ->
+                  List.find_index (Int.equal entry) formula.parameters
+              | Some _ | None -> None))
+    in
+    match Option.bind formula.value.value resolve_rvalue with
+    | Some (Specification (Identical (left, right))) ->
+        let is_result operand = resolve_rvalue operand = Some (Specification Result) in
+        let is_same_parameters operand =
+          match resolve_rvalue operand with
+          | Some (Specification (Identical (first, second))) -> (
+              match (resolve_parameter first, resolve_parameter second) with
+              | Some 0, Some 1 | Some 1, Some 0 -> true
+              | _ -> false)
+          | _ -> false
+        in
+        (is_result left && is_same_parameters right) || (is_same_parameters left && is_result right)
+    | _ -> false
+
 let is_abstracted_trait_call (symbolic_state : State.symbolic_state)
     (definition : Callee.definition) =
   match (symbolic_state.environment.proven_laws, definition.trait_method) with
   | Some (proven_trait, proven_type), Some trait_method when symbolic_state.bound <> [] ->
       let is_same_type = Types.equal trait_method.self_type proven_type in
-      let is_ordering =
-        match trait_method.self_type with
-        | Types.Named { path; _ } -> Well_known.is Ordering path
-        | _ -> false
-      in
       let is_supertrait_equal =
         Laws.is_assuming_law symbolic_state.query
         && Well_known.is Equal trait_method.trait.trait
-        && (not is_ordering)
         && (not (Well_known.is Equal proven_trait.trait))
         && List.exists
              (fun (required : Types.trait_reference) -> Well_known.is Equal required.trait)
@@ -386,66 +431,85 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
     }
   in
   let is_unspecified_application = call.may_abort && symbolic_state.is_ghost in
+  let identity_equality =
+    match values with
+    | [ left; right ]
+      when is_logic_call && (not is_unspecified_application) && contract.result_kind = `Returns
+           && contract.callee_clauses.requires = []
+           && contract.callee_clauses.conditional_uses = []
+           && List.exists is_identity_equality_formula contract.callee_clauses.ensures ->
+        Some (Logic.equal left.term right.term)
+    | _ -> None
+  in
   let havoc =
     havoc_mut symbolic_state values
       ~list_modified:(Contracts.list_modified_parts symbolic_state.environment definition.path)
   in
   let after = havoc.after and changed = List.rev havoc.written in
-  let applied = if is_logic_call then apply_logic_function after call else None in
-  let result =
-    match applied with
-    | Some { application; _ } -> application.term
-    | None -> Encoding.arrive after "result" call.result_type
-  in
-  if is_unspecified_application then
-    match result with
-    | Logic.Apply (symbol, _) -> Query.note_withheld symbolic_state.query symbol definition.path
-    | _ -> ()
-  else Validity.assume_valid (State.restrict_unless_proven after required) call.result_type result;
-  assume_changed_validity after values ~changed;
-  let defining_term =
-    Option.bind (enter_instantiation symbolic_state definition) (fun enter ->
-        state_axiom (enter after) call applied;
-        if is_unspecified_application then None
-        else
-          let assume = assume_ensures call ~after:(enter after) ~changed ~applied ~result in
-          match contract.result_kind with
-          | `Lends -> (
-              let where_lent = assume ~final:(Some result) Lending.holds_where_lent in
-              let at_lend_end =
-                assume ~final:(Some result) (fun clause -> not (Lending.holds_where_lent clause))
-              in
-              match where_lent with Some _ -> where_lent | None -> at_lend_end)
-          | `Returns -> assume ~final:None (fun _ -> true))
-  in
-  if not is_unspecified_application then
-    Option.iter
-      (fun { application; arguments; _ } ->
-        Contract_axioms.assume_can_call after application ~arguments)
-      applied;
-  let returned = Option.value defining_term ~default:result in
-  if not is_unspecified_application then
-    Option.iter
-      (fun defined ->
-        let assumed_state = State.restrict_unless_proven after required in
-        if not (Validity.is_known_valid assumed_state call.result_type defined) then
-          Validity.assume_valid assumed_state call.result_type defined)
-      defining_term;
-  match (contract.result_kind, callee.is_lending) with
-  | `Lends, true ->
-      havoc.end_writes after;
-      {
-        symbolic_state = after;
-        result = returned;
-        end_lend =
-          Some
-            (end_lend call ~applied ~result
-               ~where_lent:(List.filter (fun (position, _) -> position <> 0) changed));
-      }
-  | (`Lends | `Returns), _ ->
+  match identity_equality with
+  | Some result ->
+      assume_changed_validity after values ~changed;
       let after = spend call ~before:symbolic_state ~after ~changed ~result ~final:None in
       havoc.end_writes after;
-      { symbolic_state = after; result = returned; end_lend = None }
+      { symbolic_state = after; result; end_lend = None }
+  | None -> (
+      let applied = if is_logic_call then apply_logic_function after call else None in
+      let result =
+        match applied with
+        | Some { application; _ } -> application.term
+        | None -> Encoding.arrive after "result" call.result_type
+      in
+      if is_unspecified_application then
+        match result with
+        | Logic.Apply (symbol, _) -> Query.note_withheld symbolic_state.query symbol definition.path
+        | _ -> ()
+      else
+        Validity.assume_valid (State.restrict_unless_proven after required) call.result_type result;
+      assume_changed_validity after values ~changed;
+      let defining_term =
+        Option.bind (enter_instantiation symbolic_state definition) (fun enter ->
+            state_axiom (enter after) call applied;
+            if is_unspecified_application then None
+            else
+              let assume = assume_ensures call ~after:(enter after) ~changed ~applied ~result in
+              match contract.result_kind with
+              | `Lends -> (
+                  let where_lent = assume ~final:(Some result) Lending.holds_where_lent in
+                  let at_lend_end =
+                    assume ~final:(Some result) (fun clause ->
+                        not (Lending.holds_where_lent clause))
+                  in
+                  match where_lent with Some _ -> where_lent | None -> at_lend_end)
+              | `Returns -> assume ~final:None (fun _ -> true))
+      in
+      if not is_unspecified_application then
+        Option.iter
+          (fun { application; arguments; _ } ->
+            Contract_axioms.assume_can_call after application ~arguments)
+          applied;
+      let returned = Option.value defining_term ~default:result in
+      if not is_unspecified_application then
+        Option.iter
+          (fun defined ->
+            let assumed_state = State.restrict_unless_proven after required in
+            if not (Validity.is_known_valid assumed_state call.result_type defined) then
+              Validity.assume_valid assumed_state call.result_type defined)
+          defining_term;
+      match (contract.result_kind, callee.is_lending) with
+      | `Lends, true ->
+          havoc.end_writes after;
+          {
+            symbolic_state = after;
+            result = returned;
+            end_lend =
+              Some
+                (end_lend call ~applied ~result
+                   ~where_lent:(List.filter (fun (position, _) -> position <> 0) changed));
+          }
+      | (`Lends | `Returns), _ ->
+          let after = spend call ~before:symbolic_state ~after ~changed ~result ~final:None in
+          havoc.end_writes after;
+          { symbolic_state = after; result = returned; end_lend = None })
 
 type modelled =
   | By_contract of applied
