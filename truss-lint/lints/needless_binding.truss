@@ -10,6 +10,10 @@ use type_checker.interface
 use type_checker.names
 use type_checker.types
 
+let max_wrapper_depth: UInt64 = 1
+
+let max_inlined_line_length: UInt64 = 120
+
 type AccessPath(root: core.Local, fields: List[types.FieldIndex], is_direct: Bool)
 
 fn find_access_path(place: core.Place) -> Option[AccessPath] {
@@ -48,6 +52,10 @@ fn may_alias(first: AccessPath, second: AccessPath) -> Bool {
 
 fn may_alias_any(path: AccessPath, paths: List[AccessPath]) -> Bool {
   paths.any(fn(other) { may_alias(path, other) })
+}
+
+fn paths_may_alias(first: List[AccessPath], second: List[AccessPath]) -> Bool {
+  first.any(fn(path) { may_alias_any(path, second) })
 }
 
 fn walk_place_expressions[Target: core_walk.Visitor](visitor: mut Target, place: core.Place)
@@ -101,6 +109,17 @@ fn find_arms_mode(arms: List[core.Arm]) -> language.Mode {
   )
 }
 
+fn may_move_type(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  value_type: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  !(interface.is_plain(interface_table, bounds, value_type) is Ok(true))
+    && !(interface.is_view(interface_table, bounds, value_type) is Ok(true))
+}
+
 type Accesses(read: List[AccessPath], mutated: List[AccessPath], moved: List[AccessPath])
 
 fn Accesses.empty() -> Accesses {
@@ -141,76 +160,153 @@ fn Accesses.list_touched(self) -> List[AccessPath] {
   touched
 }
 
-impl core_walk.Visitor for Accesses {
-  fn visit_expression(mut self, expression: core.Expression) {
+type AccessCollector(
+  interface_table: view interface.InterfaceTable,
+  bounds: view interface.Bounds,
+  accesses: Accesses,
+)
+
+fn AccessCollector.add_value_move(mut self, expression: core.Expression)
+  uses Panic, RunForever
+{
+  if expression.kind is Use(place) && may_move_type(self.interface_table, self.bounds, expression.expression_type) {
+    mut self.accesses.add(place, language.Mode.Own)
+  }
+}
+
+impl core_walk.Visitor for AccessCollector {
+  capability Uses = Panic, RunForever
+
+  fn visit_expression(mut self, expression: core.Expression)
+    uses Panic, RunForever
+  {
     match expression.kind {
-      Use(place) => mut self.add(place, language.Mode.Read)
-      Copy(operand) => mut self.add_operand(operand, language.Mode.Read)
-      Call(call) => {
-        if call.callee.target is Indirect(function_value) {
-          mut self.add_operand(function_value, language.Mode.Read)
+      Use(place) => mut self.accesses.add(place, language.Mode.Read)
+      Copy(operand) => mut self.accesses.add_operand(operand, language.Mode.Read)
+      Construct(fields, ..) =>
+        for field in fields {
+          mut self.add_value_move(field.value)
         }
-        for argument in call.arguments {
-          mut self.add_operand(argument.value, argument.mode)
+      Tuple(elements) | CollectionLiteral(elements, ..) =>
+        for element in elements {
+          mut self.add_value_move(element)
+        }
+      MapLiteral(entries) =>
+        for entry in entries {
+          mut self.add_value_move(entry.key)
+          mut self.add_value_move(entry.value)
+        }
+      RecordUpdate(base, updates) => {
+        mut self.add_value_move(base)
+        for update in updates {
+          mut self.add_value_move(update.value)
         }
       }
-      Matches(value, pattern) => mut self.add_operand(value, find_pattern_mode(pattern))
+      Return(value: Some(returned)) => mut self.add_value_move(returned)
+      Call(call) => {
+        if call.callee.target is Indirect(function_value) {
+          mut self.accesses.add_operand(function_value, language.Mode.Read)
+        }
+        for argument in call.arguments {
+          mut self.accesses.add_operand(argument.value, argument.mode)
+        }
+      }
+      Matches(value, pattern) => mut self.accesses.add_operand(value, find_pattern_mode(pattern))
       Match(scrutinees, arms) => {
         let mode = find_arms_mode(arms)
         for scrutinee in scrutinees {
-          mut self.add_operand(scrutinee, mode)
+          mut self.accesses.add_operand(scrutinee, mode)
         }
       }
       Provide(implementations, ..) =>
         for implementation in implementations {
-          mut self.add_operand(implementation.value, implementation.mode)
+          mut self.accesses.add_operand(implementation.value, implementation.mode)
         }
       Lambda(captures, ..) =>
         for capture in captures {
           let mode = if capture.is_modified { language.Mode.Mut } else { language.Mode.Read }
-          mut self.add_path(AccessPath(root: capture.local.copy(), fields: [], is_direct: true), mode)
+          mut self.accesses.add_path(AccessPath(root: capture.local.copy(), fields: [], is_direct: true), mode)
         }
       _ => {}
     }
   }
 
-  fn visit_statement(mut self, statement: core.Statement) {
+  fn visit_statement(mut self, statement: core.Statement)
+    uses Panic, RunForever
+  {
     match statement.kind {
-      Let(pattern, value, ..) => mut self.add_operand(value, find_pattern_mode(pattern))
-      Assign(target, ..) => mut self.add(target, language.Mode.Mut)
+      Let(pattern, value, ..) => mut self.accesses.add_operand(value, find_pattern_mode(pattern))
+      Assign(target, value) => {
+        mut self.accesses.add(target, language.Mode.Mut)
+        mut self.add_value_move(value)
+      }
       CompoundAssign(target, operand, ..) => {
-        mut self.add(target, language.Mode.Mut)
-        mut self.add_operand(operand, language.Mode.Read)
+        mut self.accesses.add(target, language.Mode.Mut)
+        mut self.accesses.add_operand(operand, language.Mode.Read)
       }
       For(iteration, ..) => match iteration {
-        Elements(elements) => mut self.add(elements.element, elements.mode)
-        Cursor(cursor, ..) => mut self.add(cursor, language.Mode.Mut)
+        Elements(elements) => mut self.accesses.add(elements.element, elements.mode)
+        Cursor(cursor, ..) => mut self.accesses.add(cursor, language.Mode.Mut)
         IntegerRange(..) => {}
       }
-      Yield(part) => mut self.add(part, language.Mode.Mut)
+      Yield(part) => mut self.accesses.add(part, language.Mode.Mut)
       Evaluate(_) | While(..) | Concurrent(_) | Proof(_) | Assert(..) => {}
     }
   }
 }
 
-fn list_expression_accesses(expression: core.Expression) -> Accesses {
-  var accesses = Accesses.empty()
-  core_walk.walk_expression(mut accesses, expression)
-  own accesses
+fn list_expression_accesses(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  expression: core.Expression,
+  moves_root: Bool = false,
+) -> Accesses
+  uses Panic, RunForever
+{
+  var collector = AccessCollector(interface_table, bounds, accesses: Accesses.empty())
+  if moves_root {
+    mut collector.add_value_move(expression)
+  }
+  core_walk.walk_expression(mut collector, expression)
+  own collector.accesses
 }
 
-fn list_operand_accesses(operand: core.Operand, mode: language.Mode) -> Accesses {
-  var accesses = Accesses.empty()
+fn list_operand_accesses(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  operand: core.Operand,
+  mode: language.Mode,
+) -> Accesses
+  uses Panic, RunForever
+{
+  var collector = AccessCollector(interface_table, bounds, accesses: Accesses.empty())
   match find_operand_place(operand) {
     Some(place) => {
-      mut accesses.add(place, mode)
-      walk_place_expressions(mut accesses, place)
+      mut collector.accesses.add(place, mode)
+      walk_place_expressions(mut collector, place)
     }
     None => if operand is Value(expression) {
-      core_walk.walk_expression(mut accesses, expression)
+      core_walk.walk_expression(mut collector, expression)
     }
   }
-  own accesses
+  own collector.accesses
+}
+
+type EarlyExitFinder(has_early_exit: Bool)
+
+impl core_walk.Visitor for EarlyExitFinder {
+  fn visit_expression(mut self, expression: core.Expression) {
+    match expression.kind {
+      Return(_) | Break | Continue => self.has_early_exit = true
+      _ => {}
+    }
+  }
+}
+
+fn may_exit_early(expression: core.Expression) -> Bool {
+  var finder = EarlyExitFinder(has_early_exit: false)
+  core_walk.walk_expression(mut finder, expression)
+  finder.has_early_exit
 }
 
 fn is_effect_free_place(place: core.Place) -> Bool {
@@ -264,14 +360,26 @@ fn is_effect_free_expression(expression: core.Expression) -> Bool {
 
 type Sibling = Conflicting | Independent | MutatedByValue(mut_argument: core.Origin)
 
-fn conflicts_with_value(value_accesses: Accesses, sibling_accesses: Accesses) -> Bool {
+fn conflicts_with_value(value_accesses: Accesses, value_may_exit_early: Bool, sibling_accesses: Accesses) -> Bool {
+  if value_may_exit_early && !sibling_accesses.moved.is_empty() {
+    return true
+  }
   let changed_by_value = value_accesses.list_changed()
   let touched_by_value = value_accesses.list_touched()
   sibling_accesses.read.any(fn(path) { may_alias_any(path, changed_by_value) })
     || sibling_accesses.list_changed().any(fn(path) { may_alias_any(path, touched_by_value) })
 }
 
-fn classify_operand_sibling(value_accesses: Accesses, mode: language.Mode, operand: core.Operand) -> Sibling {
+fn classify_operand_sibling(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  value_accesses: Accesses,
+  value_may_exit_early: Bool,
+  mode: language.Mode,
+  operand: core.Operand,
+) -> Sibling
+  uses Panic, RunForever
+{
   if mode == language.Mode.Mut && operand is Place(place) && find_access_path(place) is Some(path) && path.is_direct {
     if may_alias_any(path, value_accesses.moved) {
       return Sibling.Conflicting
@@ -281,34 +389,67 @@ fn classify_operand_sibling(value_accesses: Accesses, mode: language.Mode, opera
     }
     return Sibling.Independent
   }
-  if !is_effect_free_operand(operand) || conflicts_with_value(value_accesses, sibling_accesses: list_operand_accesses(operand, mode)) {
+  if !is_effect_free_operand(operand)
+    || conflicts_with_value(
+      value_accesses,
+      value_may_exit_early,
+      sibling_accesses: list_operand_accesses(interface_table, bounds, operand, mode),
+    )
+  {
     Sibling.Conflicting
   } else {
     Sibling.Independent
   }
 }
 
-fn classify_expression_sibling(value_accesses: Accesses, expression: core.Expression) -> Sibling {
-  if !is_effect_free_expression(expression) || conflicts_with_value(value_accesses, sibling_accesses: list_expression_accesses(expression)) {
+fn classify_expression_sibling(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  value_accesses: Accesses,
+  value_may_exit_early: Bool,
+  expression: core.Expression,
+  moves_root: Bool = false,
+) -> Sibling
+  uses Panic, RunForever
+{
+  if !is_effect_free_expression(expression)
+    || conflicts_with_value(
+      value_accesses,
+      value_may_exit_early,
+      sibling_accesses: list_expression_accesses(interface_table, bounds, expression, moves_root),
+    )
+  {
     Sibling.Conflicting
   } else {
     Sibling.Independent
   }
 }
 
-type LocalFinder(local: core.Local, is_found: Bool)
+type LocalFinder(local: core.Local, is_present: Bool)
 
 impl core_walk.Visitor for LocalFinder {
   fn visit_place(mut self, place: core.Place) {
     if place is Local(local, ..) && local == self.local {
-      self.is_found = true
+      self.is_present = true
     }
   }
 }
 
-type EagerUse(origin: core.Origin, mut_arguments: List[core.Origin], has_conflict: Bool)
+fn expression_uses_local(local: core.Local, expression: core.Expression) -> Bool {
+  var finder = LocalFinder(local: local.copy(), is_present: false)
+  core_walk.walk_expression(mut finder, expression)
+  finder.is_present
+}
 
-fn EagerUse.after(self, siblings: List[Sibling]) -> EagerUse {
+fn statement_uses_local(local: core.Local, statement: core.Statement) -> Bool {
+  var finder = LocalFinder(local: local.copy(), is_present: false)
+  core_walk.walk_block(mut finder, core.Block(statements: [statement.copy()], value: None))
+  finder.is_present
+}
+
+type EagerUse(origin: core.Origin, mut_arguments: List[core.Origin], depth: UInt64, has_conflict: Bool)
+
+fn EagerUse.after(self, siblings: List[Sibling], counts_as_wrapper: Bool) -> EagerUse {
   var mut_arguments: List[core.Origin] = []
   var has_conflict = self.has_conflict
   for sibling in siblings {
@@ -319,23 +460,32 @@ fn EagerUse.after(self, siblings: List[Sibling]) -> EagerUse {
     }
   }
   mut mut_arguments.append_items(self.mut_arguments)
-  EagerUse(origin: self.origin, own mut_arguments, has_conflict)
+  let depth = if mut_arguments.is_empty() && counts_as_wrapper {
+    self.depth.saturating_add(1)
+  } else {
+    self.depth
+  }
+  EagerUse(origin: self.origin, own mut_arguments, depth, has_conflict)
 }
 
-type UseSearch(local: core.Local, value_accesses: Accesses)
+type UseSearch(
+  interface_table: view interface.InterfaceTable,
+  bounds: view interface.Bounds,
+  local: core.Local,
+  value_accesses: Accesses,
+  value_may_exit_early: Bool,
+)
 
 fn UseSearch.is_in_expression(self, expression: core.Expression) -> Bool {
-  var finder = LocalFinder(local: self.local.copy(), is_found: false)
-  core_walk.walk_expression(mut finder, expression)
-  finder.is_found
+  expression_uses_local(self.local, expression)
 }
 
 fn UseSearch.is_in_operand(self, operand: core.Operand) -> Bool {
   match operand {
     Place(place) => {
-      var finder = LocalFinder(local: self.local.copy(), is_found: false)
+      var finder = LocalFinder(local: self.local.copy(), is_present: false)
       walk_place_expressions(mut finder, place)
-      finder.is_found || (find_access_path(place) is Some(path) && path.root == self.local)
+      finder.is_present || (find_access_path(place) is Some(path) && path.root == self.local)
     }
     Value(expression) => self.is_in_expression(expression)
   }
@@ -343,14 +493,14 @@ fn UseSearch.is_in_operand(self, operand: core.Operand) -> Bool {
 
 fn UseSearch.find_in_place(self, mode: language.Mode, place: core.Place) -> Option[EagerUse] {
   let path = find_access_path(place)?
-  if mode == language.Mode.Mut || path.root != self.local || !path.is_direct {
+  if mode == language.Mode.Mut || path.root != self.local || !path.is_direct || !path.fields.is_empty() {
     return None
   }
-  Some(EagerUse(origin: core_walk.compute_place_origin(place), mut_arguments: [], has_conflict: false))
+  Some(EagerUse(origin: core_walk.compute_place_origin(place), mut_arguments: [], depth: 0, has_conflict: false))
 }
 
 fn UseSearch.find_in_operand(self, mode: language.Mode, operand: core.Operand) -> Option[EagerUse]
-  uses RunForever
+  uses Panic, RunForever
 {
   match operand {
     Place(place) => self.find_in_place(mode, place)
@@ -359,14 +509,23 @@ fn UseSearch.find_in_operand(self, mode: language.Mode, operand: core.Operand) -
 }
 
 fn UseSearch.find_in_call(self, call: core.Call) -> Option[EagerUse]
-  uses RunForever
+  uses Panic, RunForever
 {
   var siblings: List[Sibling] = []
   if call.callee.target is Indirect(function_value) {
     if self.is_in_operand(function_value) {
       return None
     }
-    mut siblings.push(classify_operand_sibling(self.value_accesses, mode: language.Mode.Read, operand: function_value))
+    mut siblings.push(
+      classify_operand_sibling(
+        self.interface_table,
+        self.bounds,
+        self.value_accesses,
+        self.value_may_exit_early,
+        mode: language.Mode.Read,
+        operand: function_value,
+      ),
+    )
   }
   for argument_index in call.evaluation_order {
     if argument_index >= call.arguments.length() {
@@ -375,57 +534,103 @@ fn UseSearch.find_in_call(self, call: core.Call) -> Option[EagerUse]
     let argument = call.arguments[argument_index]
     if self.is_in_operand(argument.value) {
       let eager_use = self.find_in_operand(argument.mode, argument.value)?
-      return Some(eager_use.after(siblings))
+      return Some(eager_use.after(siblings, counts_as_wrapper: true))
     }
-    mut siblings.push(classify_operand_sibling(self.value_accesses, argument.mode, argument.value))
+    mut siblings.push(
+      classify_operand_sibling(
+        self.interface_table,
+        self.bounds,
+        self.value_accesses,
+        self.value_may_exit_early,
+        argument.mode,
+        argument.value,
+      ),
+    )
   }
   None
 }
 
-fn UseSearch.find_in_sequence(self, expressions: List[core.Expression]) -> Option[EagerUse]
-  uses RunForever
+fn UseSearch.find_in_sequence(self, expressions: List[core.Expression], moves_elements: Bool) -> Option[EagerUse]
+  uses Panic, RunForever
 {
   var siblings: List[Sibling] = []
   for expression in expressions {
     if self.is_in_expression(expression) {
       let eager_use = self.find_in_expression(expression)?
-      return Some(eager_use.after(siblings))
+      return Some(eager_use.after(siblings, counts_as_wrapper: true))
     }
-    mut siblings.push(classify_expression_sibling(self.value_accesses, expression))
+    mut siblings.push(
+      classify_expression_sibling(
+        self.interface_table,
+        self.bounds,
+        self.value_accesses,
+        self.value_may_exit_early,
+        expression,
+        moves_root: moves_elements,
+      ),
+    )
   }
   None
 }
 
 fn UseSearch.find_in_fields(self, fields: List[core.FieldValue]) -> Option[EagerUse]
-  uses RunForever
+  uses Panic, RunForever
 {
   var siblings: List[Sibling] = []
   for field in fields {
     if self.is_in_expression(field.value) {
       let eager_use = self.find_in_expression(field.value)?
-      return Some(eager_use.after(siblings))
+      return Some(eager_use.after(siblings, counts_as_wrapper: true))
     }
-    mut siblings.push(classify_expression_sibling(self.value_accesses, field.value))
+    mut siblings.push(
+      classify_expression_sibling(
+        self.interface_table,
+        self.bounds,
+        self.value_accesses,
+        self.value_may_exit_early,
+        field.value,
+        moves_root: true,
+      ),
+    )
   }
   None
 }
 
 fn UseSearch.find_in_expression(self, expression: core.Expression) -> Option[EagerUse]
-  uses RunForever
+  uses Panic, RunForever
 {
   match expression.kind {
     Use(place) => self.find_in_place(language.Mode.Read, place)
     Call(call) => self.find_in_call(call)
     Construct(fields, ..) => self.find_in_fields(fields)
-    Tuple(elements) | CollectionLiteral(elements, ..) | Operator(arguments: elements, ..) => self.find_in_sequence(elements)
+    Tuple(elements) | CollectionLiteral(elements, ..) => self.find_in_sequence(elements, moves_elements: true)
+    Operator(arguments: elements, ..) => self.find_in_sequence(elements, moves_elements: false)
     Compare(left, right, ..) =>
       if self.is_in_expression(left) {
-        self.find_in_expression(left)
+        let eager_use = self.find_in_expression(left)?
+        Some(eager_use.after([], counts_as_wrapper: true))
       } else {
         let eager_use = self.find_in_expression(right)?
-        Some(eager_use.after([classify_expression_sibling(self.value_accesses, left)]))
+        Some(
+          eager_use.after(
+            [
+              classify_expression_sibling(
+                self.interface_table,
+                self.bounds,
+                self.value_accesses,
+                self.value_may_exit_early,
+                left,
+              ),
+            ],
+            counts_as_wrapper: true,
+          ),
+        )
       }
-    Connective(left: first, ..) | Not(value: first) | Convert(value: first, ..) | If(condition: first, ..) | Return(value: Some(first)) =>
+    Not(value: inner) => {
+      let eager_use = self.find_in_expression(inner)?
+      Some(eager_use.after([], counts_as_wrapper: true))
+    }
+    Connective(left: first, ..) | Convert(value: first, ..) | If(condition: first, ..) | Return(value: Some(first)) =>
       self.find_in_expression(first)
     Matches(value, ..) => self.find_in_operand(language.Mode.Read, value)
     Match(scrutinees, ..) => match scrutinees.first() {
@@ -437,7 +642,7 @@ fn UseSearch.find_in_expression(self, expression: core.Expression) -> Option[Eag
 }
 
 fn UseSearch.find_in_statement(self, statement: core.Statement) -> Option[EagerUse]
-  uses RunForever
+  uses Panic, RunForever
 {
   match statement.kind {
     Evaluate(expression) => self.find_in_expression(expression)
@@ -450,25 +655,134 @@ fn UseSearch.find_in_statement(self, statement: core.Statement) -> Option[EagerU
   }
 }
 
+type WrittenLet(has_annotation: Bool, is_control_flow: Bool, value_node: source.NodeId)
+
+type ControlFlowFinder(has_control_flow: Bool)
+
+impl walk.Visitor for ControlFlowFinder {
+  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression]) {
+    match expression.syntax {
+      If(..) | Match(..) | Block(..) | Provide(..) | Lambda(..) => self.has_control_flow = true
+      _ => {}
+    }
+  }
+}
+
+fn contains_control_flow(expression: syntax.Node[syntax.Expression]) -> Bool {
+  var finder = ControlFlowFinder(has_control_flow: false)
+  walk.walk_expression(mut finder, expression)
+  finder.has_control_flow
+}
+
+type WrittenLetCollector(lets: Map[source.NodeId, WrittenLet])
+
+impl walk.Visitor for WrittenLetCollector {
+  fn visit_statement(mut self, statement: syntax.Node[syntax.Statement]) {
+    if statement.syntax is Let(annotation, value, ..) {
+      mut self.lets.insert(
+        statement.id,
+        WrittenLet(
+          has_annotation: annotation is Some(_),
+          is_control_flow: contains_control_flow(value),
+          value_node: value.id,
+        ),
+      )
+    }
+  }
+}
+
+fn map_written_lets(definition: syntax.Node[syntax.Definition]) -> Map[source.NodeId, WrittenLet] {
+  var collector = WrittenLetCollector(lets: Map.with_capacity(8))
+  walk.walk_definition(mut collector, definition)
+  own collector.lets
+}
+
+fn compute_inlined_line_length(file_source: source.Source, use_span: source.Span, rhs_text: String) -> UInt64 {
+  let line_start = file_source.compute_line_start(use_span.start)
+  let line_end = file_source.compute_line_end(use_span.stop)
+  let line_length = if line_end >= line_start { line_end - line_start } else { 0 }
+  let use_length = if use_span.stop >= use_span.start { use_span.stop - use_span.start } else { 0 }
+  let has_own_prefix = use_span.start >= 4
+    && file_source.text.get_substring(from: use_span.start - 4, to: use_span.start) == Some("own ")
+  let replaced_length = if has_own_prefix {
+    use_length.saturating_add(4)
+  } else {
+    use_length
+  }
+  let base_length = if line_length >= replaced_length { line_length - replaced_length } else { 0 }
+  base_length.saturating_add(rhs_text.length())
+}
+
 type BindingCandidate(
   name: String,
   binding: source.NodeId,
-  statement: source.NodeId,
-  value_type: types.Type,
   use_origin: core.Origin,
   mut_argument: core.Origin,
 )
 
-type BindingCollector(use_counts: Map[core.Local, UInt64], candidates: List[BindingCandidate])
+type IndexedCandidate(statement_index: UInt64, candidate: BindingCandidate)
+
+type BindingCollector(
+  interface_table: view interface.InterfaceTable,
+  bounds: view interface.Bounds,
+  use_counts: Map[core.Local, UInt64],
+  written_lets: Map[source.NodeId, WrittenLet],
+  code: WrittenCode,
+  candidates: List[BindingCandidate],
+)
+
+fn BindingCollector.has_parallel_sibling(
+  self,
+  block: core.Block,
+  statement_index: UInt64,
+  bound: core.Expression,
+  mutated_paths: List[AccessPath],
+) -> Bool
+  uses Panic, RunForever
+{
+  let next_statement = block.statements.get(statement_index.saturating_add(1))
+  var earlier_index: UInt64 = 0
+  while earlier_index < statement_index
+    invariant earlier_index <= statement_index
+    decreases statement_index - earlier_index
+  {
+    let Some(earlier) = block.statements.get(earlier_index) else {
+      break
+    }
+    if earlier.kind is Let(pattern, value: Value(earlier_bound), else_branch: None)
+      && pattern.kind is Bind(local: earlier_local, is_var: false, ..)
+      && read_use_count(self.use_counts, earlier_local) == 1
+      && !expression_uses_local(earlier_local, bound)
+    {
+      let is_used_by_consumer = match next_statement {
+        Some(next) => statement_uses_local(earlier_local, next)
+        None => match block.value {
+          Some(value) => expression_uses_local(earlier_local, value)
+          None => false
+        }
+      }
+      if is_used_by_consumer {
+        let earlier_accesses = list_expression_accesses(self.interface_table, self.bounds, earlier_bound)
+        if paths_may_alias(earlier_accesses.mutated, mutated_paths) {
+          return true
+        }
+      }
+    }
+    earlier_index += 1
+  }
+  false
+}
 
 fn BindingCollector.scan_block(mut self, block: core.Block)
-  uses RunForever
+  uses Panic, RunForever
 {
+  var chain_indices: List[UInt64] = []
+  var block_candidates: List[IndexedCandidate] = []
   for index, statement in block.statements.enumerate() {
     let Let(pattern, value: Value(bound), else_branch: None) = statement.kind else {
       continue
     }
-    let Bind(local, ..) = pattern.kind else {
+    let Bind(local, is_var: false, ..) = pattern.kind else {
       continue
     }
     let Declared(origin: binding, name) = local else {
@@ -480,11 +794,21 @@ fn BindingCollector.scan_block(mut self, block: core.Block)
     if read_use_count(self.use_counts, local) != 1 {
       continue
     }
-    let value_accesses = list_expression_accesses(bound)
+    if !holds_no_view(self.interface_table, self.bounds, bound.expression_type) {
+      continue
+    }
+    let value_accesses = list_expression_accesses(self.interface_table, self.bounds, bound)
     if value_accesses.mutated.is_empty() {
       continue
     }
-    let search = UseSearch(local: local.copy(), own value_accesses)
+    let mutated_paths = value_accesses.mutated.copy()
+    let search = UseSearch(
+      interface_table: self.interface_table,
+      bounds: self.bounds,
+      local: local.copy(),
+      own value_accesses,
+      value_may_exit_early: may_exit_early(bound),
+    )
     let next_use = match block.statements.get(index + 1) {
       Some(next) => search.find_in_statement(next)
       None => match block.value {
@@ -501,24 +825,53 @@ fn BindingCollector.scan_block(mut self, block: core.Block)
     let Some(mut_argument) = eager_use.mut_arguments.first() else {
       continue
     }
-    mut self.candidates.push(
-      BindingCandidate(
-        name: name.copy(),
-        binding: binding,
-        statement: statement_node,
-        value_type: bound.expression_type.copy(),
-        use_origin: eager_use.origin,
-        mut_argument: mut_argument,
+    mut chain_indices.push(index)
+    if self.has_parallel_sibling(block, index, bound, mutated_paths) {
+      continue
+    }
+    let Some(written_let) = self.written_lets.get(statement_node) else {
+      continue
+    }
+    if written_let.has_annotation || written_let.is_control_flow || eager_use.depth > max_wrapper_depth {
+      continue
+    }
+    let Some(rhs_text) = self.code.read(written_let.value_node) else {
+      continue
+    }
+    if rhs_text.contains("\n") {
+      continue
+    }
+    let use_span = self.code.locate(eager_use.origin.node())
+    if compute_inlined_line_length(self.code.file_source, use_span, rhs_text) > max_inlined_line_length {
+      continue
+    }
+    mut block_candidates.push(
+      IndexedCandidate(
+        statement_index: index,
+        candidate: BindingCandidate(
+          name: name.copy(),
+          binding: binding,
+          use_origin: eager_use.origin,
+          mut_argument: mut_argument,
+        ),
       ),
     )
+  }
+  for entry in block_candidates {
+    let has_previous = entry.statement_index > 0
+      && chain_indices.contains(entry.statement_index - 1)
+    let has_next = chain_indices.contains(entry.statement_index.saturating_add(1))
+    if !has_previous && !has_next {
+      mut self.candidates.push(entry.candidate.copy())
+    }
   }
 }
 
 impl core_walk.Visitor for BindingCollector {
-  capability Uses = RunForever
+  capability Uses = Panic, RunForever
 
   fn visit_expression(mut self, expression: core.Expression)
-    uses RunForever
+    uses Panic, RunForever
   {
     match expression.kind {
       Lambda(body, ..) | Block(block: body) | Provide(body, ..) => mut self.scan_block(body)
@@ -537,7 +890,7 @@ impl core_walk.Visitor for BindingCollector {
   }
 
   fn visit_statement(mut self, statement: core.Statement)
-    uses RunForever
+    uses Panic, RunForever
   {
     match statement.kind {
       Let(else_branch: Some(else_body), ..) => mut self.scan_block(else_body)
@@ -548,7 +901,7 @@ impl core_walk.Visitor for BindingCollector {
 }
 
 fn BindingCollector.scan_definition(mut self, form: core.Definition)
-  uses RunForever
+  uses Panic, RunForever
 {
   match form.kind {
     Function(body: Some(body), ..) | Test(body: Some(body)) | LawProof(body: Some(body), ..) => mut self.scan_block(body)
@@ -559,22 +912,6 @@ fn BindingCollector.scan_definition(mut self, form: core.Definition)
     _ => {}
   }
   core_walk.walk_definition(mut self, form)
-}
-
-type AnnotatedLetCollector(statements: List[source.NodeId])
-
-impl walk.Visitor for AnnotatedLetCollector {
-  fn visit_statement(mut self, statement: syntax.Node[syntax.Statement]) {
-    if statement.syntax is Let(annotation: Some(_), ..) {
-      mut self.statements.push(statement.id)
-    }
-  }
-}
-
-fn list_annotated_lets(definition: syntax.Node[syntax.Definition]) -> List[source.NodeId] {
-  var collector = AnnotatedLetCollector(statements: [])
-  walk.walk_definition(mut collector, definition)
-  own collector.statements
 }
 
 public fn check_needless_bindings(
@@ -591,21 +928,21 @@ public fn check_needless_bindings(
     let Some(checked) = inferences.find_checked(definition) else {
       continue
     }
-    var collector = BindingCollector(use_counts: count_local_uses(checked.form), candidates: [])
-    mut collector.scan_definition(checked.form)
-    if collector.candidates.is_empty() {
-      continue
-    }
-    let annotated_lets = list_annotated_lets(file_table.read_definition(definition))
     let bounds = interface.Bounds.of_known(interface_table.read_scope(definition).bounds)
     let code = WrittenCode(
       file_source: file_table.read_file_of(declaration_table, definition).file_source.copy(),
       positions: file_table.read_positions(definition).copy(),
     )
+    var collector = BindingCollector(
+      interface_table,
+      bounds,
+      use_counts: count_local_uses(checked.form),
+      written_lets: map_written_lets(file_table.read_definition(definition)),
+      code: code.copy(),
+      candidates: [],
+    )
+    mut collector.scan_definition(checked.form)
     for candidate in collector.candidates {
-      if annotated_lets.contains(candidate.statement) || !holds_no_view(interface_table, bounds, candidate.value_type) {
-        continue
-      }
       let mut_argument = candidate.mut_argument.node()
       let Some(place_text) = code.read(mut_argument) else {
         continue
