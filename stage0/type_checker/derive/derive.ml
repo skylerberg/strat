@@ -1092,20 +1092,28 @@ type derived_method =
   | Equal_equal
   | Encode_encoding
   | Hash_hash
-  | Hash_tiebreak
+  | Hash_tiebreak of { delegates_to_ordered : bool }
   | Ordered_compare
   | Default_default
   | Serialize_serialize
   | Deserialize_deserialize
 
-let list_derived_methods = function
+let list_derived_methods ~delegates_tiebreak = function
   | Equal -> [ Equal_equal ]
   | Encode -> [ Encode_encoding ]
-  | Hash -> [ Hash_hash; Hash_tiebreak ]
+  | Hash -> [ Hash_hash; Hash_tiebreak { delegates_to_ordered = delegates_tiebreak } ]
   | Ordered -> [ Ordered_compare ]
   | Default -> [ Default_default ]
   | Serialize -> [ Serialize_serialize ]
   | Deserialize -> [ Deserialize_deserialize ]
+
+let has_type_parameters (generics : Syntax.generic_parameter list) =
+  List.exists
+    (fun (parameter : Syntax.generic_parameter) ->
+      match parameter.kind with
+      | Syntax.Type_parameter _ -> true
+      | Value_parameter _ | Generic_error -> false)
+    generics
 
 let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_method =
   let builder = make_builder () in
@@ -1129,7 +1137,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
         };
       ]
   in
-  let make_order_method ~trait ~name =
+  let make_order_method ~name ~build_specification ~build_body =
     let signature : Syntax.signature =
       {
         is_proof_fn = false;
@@ -1137,15 +1145,10 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
         generics = [];
         parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
         result = Some (Returns (well_known_type writer Ordering));
-        clauses =
-          make_ensures_identical
-            (build_compare_body ~uses_then:true writer ~trait ~method_:name shape);
+        clauses = make_ensures_identical (build_specification ());
       }
     in
-    let body =
-      if shape = No_body then None
-      else Some (expression_block writer (build_compare_body writer ~trait ~method_:name shape))
-    in
+    let body = if shape = No_body then None else Some (expression_block writer (build_body ())) in
     (signature, body)
   in
   let signature, body =
@@ -1222,8 +1225,23 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
           else Some (expression_block writer (build_hash_body writer shape))
         in
         (signature, body)
-    | Hash_tiebreak -> make_order_method ~trait:Hash ~name:"tiebreak"
-    | Ordered_compare -> make_order_method ~trait:Ordered ~name:"compare"
+    | Hash_tiebreak { delegates_to_ordered = true } ->
+        let delegate_compare () =
+          call_trait_method writer Ordered "compare"
+            [ argument (expression writer Self_value); argument (local writer "other") ]
+        in
+        make_order_method ~name:"tiebreak" ~build_specification:delegate_compare
+          ~build_body:delegate_compare
+    | Hash_tiebreak { delegates_to_ordered = false } ->
+        make_order_method ~name:"tiebreak"
+          ~build_specification:(fun () ->
+            build_compare_body ~uses_then:true writer ~trait:Hash ~method_:"tiebreak" shape)
+          ~build_body:(fun () -> build_compare_body writer ~trait:Hash ~method_:"tiebreak" shape)
+    | Ordered_compare ->
+        make_order_method ~name:"compare"
+          ~build_specification:(fun () ->
+            build_compare_body ~uses_then:true writer ~trait:Ordered ~method_:"compare" shape)
+          ~build_body:(fun () -> build_compare_body writer ~trait:Ordered ~method_:"compare" shape)
     | Default_default ->
         let signature : Syntax.signature =
           {
@@ -1320,8 +1338,8 @@ let list_law_proofs ~shape = function
       ]
   | Equal | Hash | Ordered | Default | Serialize | Deserialize -> []
 
-let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics ~shape kind :
-    Syntax.top_level =
+let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics ~shape
+    ~delegates_tiebreak kind : Syntax.top_level =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
   let impl_generics = List.map (clone_generic writer ~extra_bound:(Some trait_path)) generics in
@@ -1343,7 +1361,7 @@ let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics 
   let methods =
     List.map
       (make_method_item ~type_item ~entry_span ~type_path ~generics ~shape)
-      (list_derived_methods kind)
+      (list_derived_methods ~delegates_tiebreak kind)
   in
   let law_proofs =
     List.filter_map
@@ -1388,12 +1406,16 @@ let expand ~resolve_type ~written_impl_heads (key : Names.key)
       let entries =
         list_entries ~resolve_type ~parameters:(Names.list_parameter_names generics) clauses
       in
-      let is_equal_derived =
+      let is_derived_trait wanted =
         List.exists
           (function
-            | _, Some trait -> Well_known.is Equal trait && not (is_written trait)
+            | _, Some trait -> Well_known.is wanted trait && not (is_written trait)
             | _, None -> false)
           entries
+      in
+      let is_equal_derived = is_derived_trait Equal in
+      let delegates_tiebreak =
+        is_equal_derived && is_derived_trait Ordered && not (has_type_parameters generics)
       in
       let is_sum = match body with Variants _ -> true | Fields _ | Type_todo -> false in
       let has_invariants =
@@ -1434,7 +1456,7 @@ let expand ~resolve_type ~written_impl_heads (key : Names.key)
                       let make (trait_path, kind) =
                         make_impl_top_level ~type_item:item
                           ~entry_span:item.positions.spans.(written.id) ~trait_path ~type_path
-                          ~generics ~shape kind
+                          ~generics ~shape ~delegates_tiebreak kind
                       in
                       let derived =
                         match kind with
