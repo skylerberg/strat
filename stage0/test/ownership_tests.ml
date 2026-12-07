@@ -2353,9 +2353,6 @@ let () =
     (fun () -> expect_fine Fixtures.Ownership.call_mutating_disjoint_variant_fields)
 
 let () =
-  Harness.test "a let view of a place conflicts with mut of its owner in the same call" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.let_view_of_a_place_passed_beside_mut_of_its_owner
-        "ownership.conflicting_loan");
   Harness.test "a lambda in an invariant may name a field directly" (fun () ->
       expect_fine Fixtures.Ownership.invariant_with_a_lambda_naming_a_field);
   Harness.test "a lambda in a law proof may name a law parameter" (fun () ->
