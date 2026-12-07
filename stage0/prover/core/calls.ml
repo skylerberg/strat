@@ -205,15 +205,14 @@ let is_abstracted_trait_call (symbolic_state : State.symbolic_state)
   match (symbolic_state.environment.proven_laws, definition.trait_method) with
   | Some (proven_trait, proven_type), Some trait_method when symbolic_state.bound <> [] ->
       let is_same_type = Types.equal trait_method.self_type proven_type in
-      let is_ordering =
-        match trait_method.self_type with
-        | Types.Named { path; _ } -> Well_known.is Ordering path
-        | _ -> false
+      let is_structural_equal =
+        Interface.Properties.is_structural_equal symbolic_state.environment.lookups.interface
+          trait_method.self_type
       in
       let is_supertrait_equal =
         Laws.is_assuming_law symbolic_state.query
         && Well_known.is Equal trait_method.trait.trait
-        && (not is_ordering)
+        && (not is_structural_equal)
         && (not (Well_known.is Equal proven_trait.trait))
         && List.exists
              (fun (required : Types.trait_reference) -> Well_known.is Equal required.trait)

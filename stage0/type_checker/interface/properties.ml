@@ -462,3 +462,29 @@ let decide_storable (lookups : Lookups.t) ~list_bounds ~normalize type_ =
 
 let collect_contents (lookups : Lookups.t) ~normalize type_ =
   walk_contents lookups ~facts_of:lookups.read_type_facts ~resolve:normalize (fst (normalize type_))
+
+let is_structural_equal (lookups : Lookups.t) root_type =
+  let equal_trait = Well_known.make_path Equal in
+  let rec visit seen type_ =
+    if
+      Types.is_integer_type type_ || Types.is_builtin Bool type_ || Types.is_builtin Character type_
+      || Types.is_builtin Unit type_
+    then true
+    else
+      match type_ with
+      | Types.Tuple elements -> List.for_all (visit seen) elements
+      | Types.Named { path; arguments } -> (
+          match Definition.find_type_interface lookups path with
+          | Some ({ shape = Record _ | Sum _; derives; _ } as interface)
+            when (not (interface.opaque && interface.type_generics <> []))
+                 && List.exists (Path.equal equal_trait) derives ->
+              if List.exists (Types.equal type_) seen then true
+              else if List.length seen >= recursion_limit then false
+              else
+                List.for_all
+                  (visit (type_ :: seen))
+                  (Types.list_instance_field_types interface arguments)
+          | Some _ | None -> false)
+      | _ -> false
+  in
+  visit [] root_type

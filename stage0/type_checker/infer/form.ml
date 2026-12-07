@@ -2019,11 +2019,39 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
 let make_function_env (signature : Types.signature) =
   { output = Some signature.output; self = Option.map snd signature.receiver }
 
-let build_function_contract form (written : Syntax.signature) (signature : Types.signature) :
-    Core.definition =
+let is_structural_derived_equal (lookups : Interface.Lookups.t) (path : Path.t) =
+  match path with
+  | Path.Method { owner = Impl _ as impl; name = "equal" } -> (
+      match Interface.Definition.find_impl_interface lookups impl with
+      | Some { implements; for_type; _ } when Well_known.is Equal implements.trait ->
+          Interface.Properties.is_structural_equal lookups for_type
+      | Some _ | None -> false)
+  | _ -> false
+
+let strengthen_structural_equal form ~(parameters : Core.parameter list) (contract : Core.contract)
+    =
+  match (parameters, contract.ensures) with
+  | ( [ { local = Core.Self; type_ = self_type; _ }; { local = other; type_ = other_type; _ } ],
+      [ { Core.holds_when = []; clause = { origin; _ } } ] ) ->
+      let synth kind = make_synthetic_expression form ~origin Types.bool kind in
+      let self_use = make_local_use form ~origin self_type Core.Self
+      and other_use = make_local_use form ~origin other_type other in
+      let clause =
+        synth (Core.Identical (synth Core.Result, synth (Core.Identical (self_use, other_use))))
+      in
+      { contract with ensures = [ { Core.holds_when = []; clause } ] }
+  | _ -> contract
+
+let build_function_contract form ~(key : Names.key) (written : Syntax.signature)
+    (signature : Types.signature) : Core.definition =
   let env = make_function_env signature in
   let parameters = build_parameters form env written.parameters signature in
   let contract = build_contract_clauses form env written.clauses in
+  let contract =
+    if is_structural_derived_equal form.lookups.interface key.path then
+      strengthen_structural_equal form ~parameters contract
+    else contract
+  in
   Function { parameters; contract; body = None }
 
 let build_function_body form (written : Syntax.block) (signature : Types.signature) =
@@ -2142,7 +2170,7 @@ let build_contract_definition form ~(key : Names.key) ~(definition : Syntax.defi
     ~(elaborated : Interface.Environment.elaborated_interface) ~has_syntax_error : Core.definition =
   match (definition.kind, elaborated.interface) with
   | (Function { signature; _ } | Method_declaration signature), Function_interface _ ->
-      build_function_contract form signature (read_effective_signature form key)
+      build_function_contract form ~key signature (read_effective_signature form key)
   | Type_definition { body = type_body; clauses; _ }, Type_interface interface ->
       build_type form
         ~self:

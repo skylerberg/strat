@@ -1157,17 +1157,12 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
         let ensures_clause : Syntax.clause list =
           if shape = No_body then []
           else
-            let specification =
-              match shape with
-              | Sum variants when is_fieldless_sum variants ->
-                  call writer (local writer "identical")
-                    [ argument (expression writer Self_value); argument (local writer "other") ]
-              | _ -> build_equal_body writer shape
-            in
             [
               {
                 kind =
-                  Ensures (binary writer (Comparison Equal) (local writer "result") specification);
+                  Ensures
+                    (binary writer (Comparison Equal) (local writer "result")
+                       (build_equal_body writer shape));
                 condition = [];
                 id = id writer;
               };
