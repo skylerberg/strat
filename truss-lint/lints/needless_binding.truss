@@ -1,0 +1,628 @@
+use support.language
+use support.path
+use support.source
+use syntax
+use syntax.walk
+use type_checker.core
+use type_checker.core_walk
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type AccessPath(root: core.Local, fields: List[types.FieldIndex], is_direct: Bool)
+
+fn find_access_path(place: core.Place) -> Option[AccessPath] {
+  match place {
+    Local(local, ..) => Some(AccessPath(root: local.copy(), fields: [], is_direct: true))
+    Field(base, field, ..) => {
+      let base_path = find_access_path(base)?
+      if !base_path.is_direct {
+        return Some(own base_path)
+      }
+      var fields = base_path.fields.copy()
+      mut fields.push(field)
+      Some(AccessPath(root: base_path.root.copy(), own fields, is_direct: true))
+    }
+    Element(base, ..) | Range(base, ..) => {
+      let base_path = find_access_path(base)?
+      Some(AccessPath(root: base_path.root.copy(), fields: base_path.fields.copy(), is_direct: false))
+    }
+    Constant(..) | Lent(..) | Temporary(..) => None
+  }
+}
+
+fn find_operand_place(operand: core.Operand) -> Option[view core.Place] {
+  match operand {
+    Place(place) => Some(place)
+    Value(expression) => match expression.kind {
+      Use(place) => Some(place)
+      _ => None
+    }
+  }
+}
+
+fn may_alias(first: AccessPath, second: AccessPath) -> Bool {
+  first.root == second.root && (first.fields.starts_with(second.fields) || second.fields.starts_with(first.fields))
+}
+
+fn may_alias_any(path: AccessPath, paths: List[AccessPath]) -> Bool {
+  paths.any(fn(other) { may_alias(path, other) })
+}
+
+fn walk_place_expressions[Target: core_walk.Visitor](visitor: mut Target, place: core.Place)
+  uses Target.Uses
+{
+  match place {
+    Local(..) | Constant(..) => {}
+    Field(base, ..) => walk_place_expressions(mut visitor, base)
+    Element(base, index, ..) => {
+      walk_place_expressions(mut visitor, base)
+      core_walk.walk_expression(mut visitor, index)
+    }
+    Range(base, start, stop, ..) => {
+      walk_place_expressions(mut visitor, base)
+      core_walk.walk_expression(mut visitor, start)
+      if stop is Some(stop_expression) {
+        core_walk.walk_expression(mut visitor, stop_expression)
+      }
+    }
+    Lent(expression) | Temporary(expression) => core_walk.walk_expression(mut visitor, expression)
+  }
+}
+
+fn binds_with(pattern: core.Pattern, mode: language.Mode) -> Bool {
+  match pattern.kind {
+    Bind(mode: bound_mode, ..) => bound_mode == mode
+    Variant(fields, ..) | Record(fields) => fields.any(fn(field) { binds_with(field.pattern, mode) })
+    Tuple(elements) | Alternatives(patterns: elements) => elements.any(fn(element) { binds_with(element, mode) })
+    Wildcard | Literal(_) | Range(..) | EqualTo(..) => false
+  }
+}
+
+fn choose_scrutinee_mode(binds_mut: Bool, binds_own: Bool) -> language.Mode {
+  if binds_mut {
+    language.Mode.Mut
+  } else if binds_own {
+    language.Mode.Own
+  } else {
+    language.Mode.Read
+  }
+}
+
+fn find_pattern_mode(pattern: core.Pattern) -> language.Mode {
+  choose_scrutinee_mode(binds_mut: binds_with(pattern, language.Mode.Mut), binds_own: binds_with(pattern, language.Mode.Own))
+}
+
+fn find_arms_mode(arms: List[core.Arm]) -> language.Mode {
+  choose_scrutinee_mode(
+    binds_mut: arms.any(fn(arm) { arm.patterns.any(fn(pattern) { binds_with(pattern, language.Mode.Mut) }) }),
+    binds_own: arms.any(fn(arm) { arm.patterns.any(fn(pattern) { binds_with(pattern, language.Mode.Own) }) }),
+  )
+}
+
+type Accesses(read: List[AccessPath], mutated: List[AccessPath], moved: List[AccessPath])
+
+fn Accesses.empty() -> Accesses {
+  Accesses(read: [], mutated: [], moved: [])
+}
+
+fn Accesses.add_path(mut self, path: own AccessPath, mode: language.Mode) {
+  match mode {
+    Read => mut self.read.push(own path)
+    Mut => mut self.mutated.push(own path)
+    Own => mut self.moved.push(own path)
+  }
+}
+
+fn Accesses.add(mut self, place: core.Place, mode: language.Mode) {
+  let Some(path) = find_access_path(place) else {
+    return
+  }
+  mut self.add_path(own path, mode)
+}
+
+fn Accesses.add_operand(mut self, operand: core.Operand, mode: language.Mode) {
+  if find_operand_place(operand) is Some(place) {
+    mut self.add(place, mode)
+  }
+}
+
+fn Accesses.list_changed(self) -> List[AccessPath] {
+  var changed = self.mutated.copy()
+  mut changed.append_items(self.moved)
+  changed
+}
+
+fn Accesses.list_touched(self) -> List[AccessPath] {
+  var touched = self.read.copy()
+  mut touched.append_items(self.mutated)
+  mut touched.append_items(self.moved)
+  touched
+}
+
+impl core_walk.Visitor for Accesses {
+  fn visit_expression(mut self, expression: core.Expression) {
+    match expression.kind {
+      Use(place) => mut self.add(place, language.Mode.Read)
+      Copy(operand) => mut self.add_operand(operand, language.Mode.Read)
+      Call(call) => {
+        if call.callee.target is Indirect(function_value) {
+          mut self.add_operand(function_value, language.Mode.Read)
+        }
+        for argument in call.arguments {
+          mut self.add_operand(argument.value, argument.mode)
+        }
+      }
+      Matches(value, pattern) => mut self.add_operand(value, find_pattern_mode(pattern))
+      Match(scrutinees, arms) => {
+        let mode = find_arms_mode(arms)
+        for scrutinee in scrutinees {
+          mut self.add_operand(scrutinee, mode)
+        }
+      }
+      Provide(implementations, ..) =>
+        for implementation in implementations {
+          mut self.add_operand(implementation.value, implementation.mode)
+        }
+      Lambda(captures, ..) =>
+        for capture in captures {
+          let mode = if capture.is_modified { language.Mode.Mut } else { language.Mode.Read }
+          mut self.add_path(AccessPath(root: capture.local.copy(), fields: [], is_direct: true), mode)
+        }
+      _ => {}
+    }
+  }
+
+  fn visit_statement(mut self, statement: core.Statement) {
+    match statement.kind {
+      Let(pattern, value, ..) => mut self.add_operand(value, find_pattern_mode(pattern))
+      Assign(target, ..) => mut self.add(target, language.Mode.Mut)
+      CompoundAssign(target, operand, ..) => {
+        mut self.add(target, language.Mode.Mut)
+        mut self.add_operand(operand, language.Mode.Read)
+      }
+      For(iteration, ..) => match iteration {
+        Elements(elements) => mut self.add(elements.element, elements.mode)
+        Cursor(cursor, ..) => mut self.add(cursor, language.Mode.Mut)
+        IntegerRange(..) => {}
+      }
+      Yield(part) => mut self.add(part, language.Mode.Mut)
+      Evaluate(_) | While(..) | Concurrent(_) | Proof(_) | Assert(..) => {}
+    }
+  }
+}
+
+fn list_expression_accesses(expression: core.Expression) -> Accesses {
+  var accesses = Accesses.empty()
+  core_walk.walk_expression(mut accesses, expression)
+  own accesses
+}
+
+fn list_operand_accesses(operand: core.Operand, mode: language.Mode) -> Accesses {
+  var accesses = Accesses.empty()
+  match find_operand_place(operand) {
+    Some(place) => {
+      mut accesses.add(place, mode)
+      walk_place_expressions(mut accesses, place)
+    }
+    None => if operand is Value(expression) {
+      core_walk.walk_expression(mut accesses, expression)
+    }
+  }
+  own accesses
+}
+
+fn is_effect_free_place(place: core.Place) -> Bool {
+  match place {
+    Local(..) | Constant(..) => true
+    Field(base, ..) => is_effect_free_place(base)
+    Element(base, index, ..) => is_effect_free_place(base) && is_effect_free_expression(index)
+    Range(base, start, stop, ..) => {
+      let is_stop_effect_free = match stop {
+        Some(stop_expression) => is_effect_free_expression(stop_expression)
+        None => true
+      }
+      is_effect_free_place(base) && is_effect_free_expression(start) && is_stop_effect_free
+    }
+    Lent(expression) | Temporary(expression) => is_effect_free_expression(expression)
+  }
+}
+
+fn is_effect_free_operand(operand: core.Operand) -> Bool {
+  match operand {
+    Place(place) => is_effect_free_place(place)
+    Value(expression) => is_effect_free_expression(expression)
+  }
+}
+
+fn is_effect_free_call(call: core.Call) -> Bool {
+  let is_callee_effect_free = match call.callee.target {
+    Indirect(function_value) => is_effect_free_operand(function_value)
+    Function(..) | TraitMethod(..) | CapabilityMethod(..) | Intrinsic(..) => true
+  }
+  is_callee_effect_free
+    && types.list_uses(call.callee.used_capabilities).is_empty()
+    && call.arguments.all(fn(argument) { argument.mode != language.Mode.Mut && is_effect_free_operand(argument.value) })
+}
+
+fn is_effect_free_expression(expression: core.Expression) -> Bool {
+  match expression.kind {
+    Integer(_) | Float(_) | Boolean(_) | Literal(_) | FunctionValue(..) | ValueParameter(_) => true
+    Use(place) => is_effect_free_place(place)
+    Copy(operand) => is_effect_free_operand(operand)
+    Construct(fields, ..) => fields.all(fn(field) { is_effect_free_expression(field.value) })
+    Tuple(elements) | CollectionLiteral(elements, ..) | Operator(arguments: elements, ..) => elements.all(is_effect_free_expression)
+    MapLiteral(entries) => entries.all(fn(entry) { is_effect_free_expression(entry.key) && is_effect_free_expression(entry.value) })
+    RecordUpdate(base, updates) => is_effect_free_expression(base) && updates.all(fn(update) { is_effect_free_expression(update.value) })
+    Call(call) => is_effect_free_call(call)
+    Compare(left, right, ..) | Connective(left, right, ..) => is_effect_free_expression(left) && is_effect_free_expression(right)
+    Not(value: inner) | Convert(value: inner, ..) => is_effect_free_expression(inner)
+    _ => false
+  }
+}
+
+type Sibling = Conflicting | Independent | MutatedByValue(mut_argument: core.Origin)
+
+fn conflicts_with_value(value_accesses: Accesses, sibling_accesses: Accesses) -> Bool {
+  let changed_by_value = value_accesses.list_changed()
+  let touched_by_value = value_accesses.list_touched()
+  sibling_accesses.read.any(fn(path) { may_alias_any(path, changed_by_value) })
+    || sibling_accesses.list_changed().any(fn(path) { may_alias_any(path, touched_by_value) })
+}
+
+fn classify_operand_sibling(value_accesses: Accesses, mode: language.Mode, operand: core.Operand) -> Sibling {
+  if mode == language.Mode.Mut && operand is Place(place) && find_access_path(place) is Some(path) && path.is_direct {
+    if may_alias_any(path, value_accesses.moved) {
+      return Sibling.Conflicting
+    }
+    if may_alias_any(path, value_accesses.mutated) {
+      return Sibling.MutatedByValue(mut_argument: core_walk.compute_place_origin(place))
+    }
+    return Sibling.Independent
+  }
+  if !is_effect_free_operand(operand) || conflicts_with_value(value_accesses, sibling_accesses: list_operand_accesses(operand, mode)) {
+    Sibling.Conflicting
+  } else {
+    Sibling.Independent
+  }
+}
+
+fn classify_expression_sibling(value_accesses: Accesses, expression: core.Expression) -> Sibling {
+  if !is_effect_free_expression(expression) || conflicts_with_value(value_accesses, sibling_accesses: list_expression_accesses(expression)) {
+    Sibling.Conflicting
+  } else {
+    Sibling.Independent
+  }
+}
+
+type LocalFinder(local: core.Local, is_found: Bool)
+
+impl core_walk.Visitor for LocalFinder {
+  fn visit_place(mut self, place: core.Place) {
+    if place is Local(local, ..) && local == self.local {
+      self.is_found = true
+    }
+  }
+}
+
+type EagerUse(origin: core.Origin, mut_arguments: List[core.Origin], has_conflict: Bool)
+
+fn EagerUse.after(self, siblings: List[Sibling]) -> EagerUse {
+  var mut_arguments: List[core.Origin] = []
+  var has_conflict = self.has_conflict
+  for sibling in siblings {
+    match sibling {
+      Conflicting => has_conflict = true
+      Independent => {}
+      MutatedByValue(mut_argument) => mut mut_arguments.push(mut_argument)
+    }
+  }
+  mut mut_arguments.append_items(self.mut_arguments)
+  EagerUse(origin: self.origin, own mut_arguments, has_conflict)
+}
+
+type UseSearch(local: core.Local, value_accesses: Accesses)
+
+fn UseSearch.is_in_expression(self, expression: core.Expression) -> Bool {
+  var finder = LocalFinder(local: self.local.copy(), is_found: false)
+  core_walk.walk_expression(mut finder, expression)
+  finder.is_found
+}
+
+fn UseSearch.is_in_operand(self, operand: core.Operand) -> Bool {
+  match operand {
+    Place(place) => {
+      var finder = LocalFinder(local: self.local.copy(), is_found: false)
+      walk_place_expressions(mut finder, place)
+      finder.is_found || (find_access_path(place) is Some(path) && path.root == self.local)
+    }
+    Value(expression) => self.is_in_expression(expression)
+  }
+}
+
+fn UseSearch.find_in_place(self, mode: language.Mode, place: core.Place) -> Option[EagerUse] {
+  let path = find_access_path(place)?
+  if mode == language.Mode.Mut || path.root != self.local || !path.is_direct {
+    return None
+  }
+  Some(EagerUse(origin: core_walk.compute_place_origin(place), mut_arguments: [], has_conflict: false))
+}
+
+fn UseSearch.find_in_operand(self, mode: language.Mode, operand: core.Operand) -> Option[EagerUse]
+  uses RunForever
+{
+  match operand {
+    Place(place) => self.find_in_place(mode, place)
+    Value(expression) => self.find_in_expression(expression)
+  }
+}
+
+fn UseSearch.find_in_call(self, call: core.Call) -> Option[EagerUse]
+  uses RunForever
+{
+  var siblings: List[Sibling] = []
+  if call.callee.target is Indirect(function_value) {
+    if self.is_in_operand(function_value) {
+      return None
+    }
+    mut siblings.push(classify_operand_sibling(self.value_accesses, mode: language.Mode.Read, operand: function_value))
+  }
+  for argument_index in call.evaluation_order {
+    if argument_index >= call.arguments.length() {
+      continue
+    }
+    let argument = call.arguments[argument_index]
+    if self.is_in_operand(argument.value) {
+      let eager_use = self.find_in_operand(argument.mode, argument.value)?
+      return Some(eager_use.after(siblings))
+    }
+    mut siblings.push(classify_operand_sibling(self.value_accesses, argument.mode, argument.value))
+  }
+  None
+}
+
+fn UseSearch.find_in_sequence(self, expressions: List[core.Expression]) -> Option[EagerUse]
+  uses RunForever
+{
+  var siblings: List[Sibling] = []
+  for expression in expressions {
+    if self.is_in_expression(expression) {
+      let eager_use = self.find_in_expression(expression)?
+      return Some(eager_use.after(siblings))
+    }
+    mut siblings.push(classify_expression_sibling(self.value_accesses, expression))
+  }
+  None
+}
+
+fn UseSearch.find_in_fields(self, fields: List[core.FieldValue]) -> Option[EagerUse]
+  uses RunForever
+{
+  var siblings: List[Sibling] = []
+  for field in fields {
+    if self.is_in_expression(field.value) {
+      let eager_use = self.find_in_expression(field.value)?
+      return Some(eager_use.after(siblings))
+    }
+    mut siblings.push(classify_expression_sibling(self.value_accesses, field.value))
+  }
+  None
+}
+
+fn UseSearch.find_in_expression(self, expression: core.Expression) -> Option[EagerUse]
+  uses RunForever
+{
+  match expression.kind {
+    Use(place) => self.find_in_place(language.Mode.Read, place)
+    Call(call) => self.find_in_call(call)
+    Construct(fields, ..) => self.find_in_fields(fields)
+    Tuple(elements) | CollectionLiteral(elements, ..) | Operator(arguments: elements, ..) => self.find_in_sequence(elements)
+    Compare(left, right, ..) =>
+      if self.is_in_expression(left) {
+        self.find_in_expression(left)
+      } else {
+        let eager_use = self.find_in_expression(right)?
+        Some(eager_use.after([classify_expression_sibling(self.value_accesses, left)]))
+      }
+    Connective(left: first, ..) | Not(value: first) | Convert(value: first, ..) | If(condition: first, ..) | Return(value: Some(first)) =>
+      self.find_in_expression(first)
+    Matches(value, ..) => self.find_in_operand(language.Mode.Read, value)
+    Match(scrutinees, ..) => match scrutinees.first() {
+      Some(first) => self.find_in_operand(language.Mode.Read, first)
+      None => None
+    }
+    _ => None
+  }
+}
+
+fn UseSearch.find_in_statement(self, statement: core.Statement) -> Option[EagerUse]
+  uses RunForever
+{
+  match statement.kind {
+    Evaluate(expression) => self.find_in_expression(expression)
+    Let(value: Value(expression), ..) => self.find_in_expression(expression)
+    Assign(target, value) => match find_access_path(target) {
+      Some(target_path) if target_path.is_direct => self.find_in_expression(value)
+      _ => None
+    }
+    Let(..) | CompoundAssign(..) | For(..) | While(..) | Concurrent(_) | Proof(_) | Assert(..) | Yield(_) => None
+  }
+}
+
+type BindingCandidate(
+  name: String,
+  binding: source.NodeId,
+  statement: source.NodeId,
+  value_type: types.Type,
+  use_origin: core.Origin,
+  mut_argument: core.Origin,
+)
+
+type BindingCollector(use_counts: Map[core.Local, UInt64], candidates: List[BindingCandidate])
+
+fn BindingCollector.scan_block(mut self, block: core.Block)
+  uses RunForever
+{
+  for index, statement in block.statements.enumerate() {
+    let Let(pattern, value: Value(bound), else_branch: None) = statement.kind else {
+      continue
+    }
+    let Bind(local, ..) = pattern.kind else {
+      continue
+    }
+    let Declared(origin: binding, name) = local else {
+      continue
+    }
+    let Written(node_id: statement_node) = statement.origin else {
+      continue
+    }
+    if read_use_count(self.use_counts, local) != 1 {
+      continue
+    }
+    let value_accesses = list_expression_accesses(bound)
+    if value_accesses.mutated.is_empty() {
+      continue
+    }
+    let search = UseSearch(local: local.copy(), own value_accesses)
+    let next_use = match block.statements.get(index + 1) {
+      Some(next) => search.find_in_statement(next)
+      None => match block.value {
+        Some(value) => search.find_in_expression(value)
+        None => None
+      }
+    }
+    let Some(eager_use) = next_use else {
+      continue
+    }
+    if eager_use.has_conflict {
+      continue
+    }
+    let Some(mut_argument) = eager_use.mut_arguments.first() else {
+      continue
+    }
+    mut self.candidates.push(
+      BindingCandidate(
+        name: name.copy(),
+        binding: binding,
+        statement: statement_node,
+        value_type: bound.expression_type.copy(),
+        use_origin: eager_use.origin,
+        mut_argument: mut_argument,
+      ),
+    )
+  }
+}
+
+impl core_walk.Visitor for BindingCollector {
+  capability Uses = RunForever
+
+  fn visit_expression(mut self, expression: core.Expression)
+    uses RunForever
+  {
+    match expression.kind {
+      Lambda(body, ..) | Block(block: body) | Provide(body, ..) => mut self.scan_block(body)
+      If(then_branch, else_branch, ..) => {
+        mut self.scan_block(then_branch)
+        if else_branch is Some(else_body) {
+          mut self.scan_block(else_body)
+        }
+      }
+      Match(arms, ..) =>
+        for arm in arms {
+          mut self.scan_block(arm.body)
+        }
+      _ => {}
+    }
+  }
+
+  fn visit_statement(mut self, statement: core.Statement)
+    uses RunForever
+  {
+    match statement.kind {
+      Let(else_branch: Some(else_body), ..) => mut self.scan_block(else_body)
+      For(body, ..) | While(body, ..) | Proof(block: body) => mut self.scan_block(body)
+      _ => {}
+    }
+  }
+}
+
+fn BindingCollector.scan_definition(mut self, form: core.Definition)
+  uses RunForever
+{
+  match form.kind {
+    Function(body: Some(body), ..) | Test(body: Some(body)) | LawProof(body: Some(body), ..) => mut self.scan_block(body)
+    Trait(laws) =>
+      for trait_law in laws {
+        mut self.scan_block(trait_law.body)
+      }
+    _ => {}
+  }
+  core_walk.walk_definition(mut self, form)
+}
+
+type AnnotatedLetCollector(statements: List[source.NodeId])
+
+impl walk.Visitor for AnnotatedLetCollector {
+  fn visit_statement(mut self, statement: syntax.Node[syntax.Statement]) {
+    if statement.syntax is Let(annotation: Some(_), ..) {
+      mut self.statements.push(statement.id)
+    }
+  }
+}
+
+fn list_annotated_lets(definition: syntax.Node[syntax.Definition]) -> List[source.NodeId] {
+  var collector = AnnotatedLetCollector(statements: [])
+  walk.walk_definition(mut collector, definition)
+  own collector.statements
+}
+
+public fn check_needless_bindings(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  inferences: infer.InferenceTable,
+  packages: List[path.Package],
+) -> List[Finding]
+  uses Panic, RunForever
+{
+  var findings: List[Finding] = []
+  for definition in list_written_definitions(declaration_table, packages) {
+    let Some(checked) = inferences.find_checked(definition) else {
+      continue
+    }
+    var collector = BindingCollector(use_counts: count_local_uses(checked.form), candidates: [])
+    mut collector.scan_definition(checked.form)
+    if collector.candidates.is_empty() {
+      continue
+    }
+    let annotated_lets = list_annotated_lets(file_table.read_definition(definition))
+    let bounds = interface.Bounds.of_known(interface_table.read_scope(definition).bounds)
+    let code = WrittenCode(
+      file_source: file_table.read_file_of(declaration_table, definition).file_source.copy(),
+      positions: file_table.read_positions(definition).copy(),
+    )
+    for candidate in collector.candidates {
+      if annotated_lets.contains(candidate.statement) || !holds_no_view(interface_table, bounds, candidate.value_type) {
+        continue
+      }
+      let mut_argument = candidate.mut_argument.node()
+      let Some(place_text) = code.read(mut_argument) else {
+        continue
+      }
+      mut findings.push(
+        Finding(
+          lint: Lint.NeedlessBinding,
+          source_path: code.file_source.path.copy(),
+          message: "`${candidate.name}` exists only to be passed after `mut ${place_text}`, which its value also mutates. An argument may mutate a place that an earlier argument passes `mut`, so the call can take the value directly.",
+          primary: Label(span: code.locate(candidate.binding), text: ""),
+          secondary: [
+            Label(span: code.locate(mut_argument), text: "passed `mut` before `${candidate.name}`"),
+            Label(span: code.locate(candidate.use_origin.node()), text: "the only read of `${candidate.name}`"),
+          ],
+        ),
+      )
+    }
+  }
+  findings
+}
