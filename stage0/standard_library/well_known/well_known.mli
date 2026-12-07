@@ -71,8 +71,6 @@ type t =
   | Serializer
   | Deserializer
   | Serialization_error
-  | Deserialize_required
-  | Deserialize_optional
   | Unknown_variant
   | Write_fully
   | Writing_append
