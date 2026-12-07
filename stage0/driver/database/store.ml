@@ -1872,18 +1872,11 @@ let find_definition_key store schema ~id =
     [ Integer id ]
     (fun row -> Sql.read_blob row 0)
 
-let list_path_keys store schema ~path ~origin =
-  Sql.list_rows store.sql
-    (Printf.sprintf "SELECT key FROM %s.definition WHERE path = ?1 AND origin = ?2 AND ordinal = 0"
-       (name_schema schema))
-    [ Integer path; Integer origin ]
-    (fun row -> Sql.read_blob row 0)
-
-type declared = { kind : int; visibility : int; is_generic : bool }
+type declared = { kind : int; visibility : int; is_generic : bool; origin : int }
 
 let find_declared store schema ~id : declared option =
   Sql.find_row store.sql
-    (Printf.sprintf "SELECT kind, visibility, is_generic FROM %s.definition WHERE id = ?1"
+    (Printf.sprintf "SELECT kind, visibility, is_generic, origin FROM %s.definition WHERE id = ?1"
        (name_schema schema))
     [ Integer id ]
     (fun row ->
@@ -1891,6 +1884,7 @@ let find_declared store schema ~id : declared option =
         kind = Sql.read_integer row 0;
         visibility = Sql.read_integer row 1;
         is_generic = Sql.read_integer row 2 <> 0;
+        origin = Sql.read_integer row 3;
       })
 
 type placement = { file : int option; container : int option }

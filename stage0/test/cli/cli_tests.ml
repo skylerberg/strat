@@ -1406,7 +1406,7 @@ let () =
   test "a type is shown with an impl that names it by its module's path" (fun () ->
       expect_strings
         ~expected:
-          [ "public type Point(x: Int64, y: Int64)"; "impl Display for demo.geometry.Point {" ]
+          [ "public type Point(x: Int64, y: Int64)"; "impl Describe for demo.geometry.Point {" ]
         (list_headers (run_show (make_two_points ()) "demo.geometry.Point")));
   test "a type is shown without the impls of another module's type of the same name" (fun () ->
       let root = make_two_points () in

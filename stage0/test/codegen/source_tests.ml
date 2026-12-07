@@ -422,4 +422,29 @@ let () =
       if String.includes ~affix:"TRUSS_CHECK_OBLIGATION(" release_text then
         Codegen_support.fail "obligation check emitted in release unit:\n%s" release_text;
       if not (String.includes ~affix:" = ((int64_t)(l" release_text) then
-        Codegen_support.fail "no signed multiplication in release unit:\n%s" release_text)
+        Codegen_support.fail "no signed multiplication in release unit:\n%s" release_text);
+  Codegen_support.test "a release build omits obligation-only sites from linked site lists"
+    (fun () ->
+      let multiply = make_example_item "multiply" in
+      let database, backend =
+        Codegen_support.load ~roots:[ multiply ] Fixtures.Source.calls_on_two_lines
+      in
+      let fragment = Backend.For_testing.compile_fragment backend multiply in
+      if Emit_c.sites ~profile:Development fragment = [] then
+        Codegen_support.fail "development fragment has no obligation site";
+      if Emit_c.sites ~profile:Release fragment <> [] then
+        Codegen_support.fail "release fragment kept an obligation-only site";
+      let lookups =
+        match Database.find_lowered_lookups database [ Codegen_support.example.package ] with
+        | Ok lookups -> lookups
+        | Error message -> Codegen_support.fail "%s" message
+      in
+      let linked_sites profile =
+        match lookups.list_linked profile [ multiply ] with
+        | [ Lowering.Unit { sites; _ } ] -> sites
+        | _ -> Codegen_support.fail "expected one linked unit for multiply"
+      in
+      if linked_sites Development = [] then
+        Codegen_support.fail "development linked unit has no obligation site";
+      if linked_sites Release <> [] then
+        Codegen_support.fail "release linked unit kept an obligation-only site")

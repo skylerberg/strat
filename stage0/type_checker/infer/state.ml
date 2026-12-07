@@ -435,9 +435,9 @@ let unify_as_hint state actual expected =
 let normalize_trait state trait =
   Types.map_trait (normalize state) (Unify.zonk_trait state.unifier trait)
 
-let find_evidence ?checks_conditions state type_ trait =
+let find_evidence ?checks_conditions ?visible_packages state type_ trait =
   Interface.Impls.find_evidence state.lookups.interface ~list_bounds:(lookup_bounds state)
-    ?checks_conditions (normalize state type_) (normalize_trait state trait)
+    ?checks_conditions ?visible_packages (normalize state type_) (normalize_trait state trait)
 
 let elaborate state id elaboration = state.tables.elaborations.(id) <- Some elaboration
 

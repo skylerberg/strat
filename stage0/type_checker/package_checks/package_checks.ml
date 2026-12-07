@@ -29,16 +29,15 @@ let find_header (definition : Syntax.definition) : Core.origin =
   | Type_definition { name; _ } -> Written name.id
   | _ -> Written definition.id
 
-let is_placed (impl : Types.impl_interface) ~package =
-  match Interface.Impls.find_placement impl ~package with
+let is_placed (impl : Types.impl_interface) ~module_ =
+  match Interface.Impls.find_placement impl ~module_ with
   | Interface.Impls.Misplaced -> false
   | Interface.Impls.By_trait_or_type | Interface.Impls.By_arguments _ -> true
 
 let check_location (declaration : Names.declaration) (definition : Syntax.definition)
     (impl : Types.impl_interface) =
   let key = declaration.key in
-  let package = key.module_.package in
-  if is_placed impl ~package then None
+  if is_placed impl ~module_:key.module_ then None
   else
     Some
       (place key
@@ -516,7 +515,7 @@ let check_overlaps (lookups : Lookups.t) (declaration : Names.declaration) defin
     (impl : Types.impl_interface) =
   let package = declaration.key.module_.package in
   match Interface.Impls.find_head impl.for_type with
-  | Some type_ when is_placed impl ~package ->
+  | Some type_ when is_placed impl ~module_:declaration.key.module_ ->
       let trait = impl.implements.trait in
       let rec list_before = function
         | [] -> []
@@ -524,13 +523,14 @@ let check_overlaps (lookups : Lookups.t) (declaration : Names.declaration) defin
             if Path.equal impl declaration.key.path then [] else impl :: list_before rest
       in
       let earlier =
-        List.filter
-          (fun (other : Types.impl_interface) -> is_placed other ~package)
-          (List.filter_map
-             (Interface.Definition.find_impl_interface lookups.interface)
-             (list_before
-                (Interface.Impls.list_impls_of_trait_for_type lookups.interface ~trait ~type_
-                   package)))
+        List.filter_map
+          (fun other_path ->
+            Option.bind (Interface.Definition.find_impl_interface lookups.interface other_path)
+              (fun other ->
+                if is_placed other ~module_:(Path.locate_module other_path) then Some other
+                else None))
+          (list_before
+             (Interface.Impls.list_impls_of_trait_for_type lookups.interface ~trait ~type_ package))
       in
       let dependencies =
         List.concat_map

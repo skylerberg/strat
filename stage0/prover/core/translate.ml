@@ -631,19 +631,46 @@ let translate_function ?(substitution = Types.no_substitution) (lookups : Lookup
 
 let list_induction_cases (start : State.symbolic_state) (law : Mir.law) types terms =
   match (law.parameters, types, terms) with
-  | (local, _) :: _, value_type :: _, value :: _ when start.environment.inductive_heads <> [] -> (
+  | (local, _) :: _ :: _, value_type :: _, value :: _ when start.environment.inductive_heads <> []
+    -> (
       match
         (Mir.find_local_name local, Encoding.find_constructors start.environment value_type)
       with
       | Some name, Some (_ :: _ :: _ as constructors) ->
-          List.filter_map
-            (fun (variant, _) ->
-              Option.map
-                (fun variant_name ->
-                  ( { Catalog.Prover.value = name; variant = variant_name },
-                    Logic.is (Encoding.make_constructor_symbol value_type variant) value ))
-                variant)
-            constructors
+          let is_constructor variant =
+            Logic.is (Encoding.make_constructor_symbol value_type variant) value
+          in
+          let named =
+            List.filter_map
+              (fun (variant, fields) ->
+                Option.map (fun variant_name -> (variant, variant_name, fields)) variant)
+              constructors
+          in
+          let fieldless, with_fields = List.partition (fun (_, _, fields) -> fields = []) named in
+          let fieldless_cases =
+            match fieldless with
+            | [] -> []
+            | [ (variant, variant_name, _) ] ->
+                [
+                  ( Some { Catalog.Prover.value = name; variant = variant_name },
+                    is_constructor variant );
+                ]
+            | _ ->
+                [
+                  ( None,
+                    Logic.disjunction
+                      (List.map (fun (variant, _, _) -> is_constructor variant) fieldless) );
+                ]
+          in
+          let payload_cases =
+            List.map
+              (fun (variant, variant_name, _) ->
+                ( Some { Catalog.Prover.value = name; variant = variant_name },
+                  is_constructor variant ))
+              with_fields
+          in
+          let cases = fieldless_cases @ payload_cases in
+          if List.length cases < 2 then [] else cases
       | _ -> [])
   | _ -> []
 
@@ -721,8 +748,7 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
     in
     match list_induction_cases start law types terms with
     | [] -> oblige None start
-    | cases ->
-        List.iter (fun (case, is_case) -> oblige (Some case) (State.restrict start is_case)) cases
+    | cases -> List.iter (fun (case, is_case) -> oblige case (State.restrict start is_case)) cases
   end
 
 let translate_laws (lookups : Lookups.t) (source : State.source) ~impl ~trait ~for_type ~proofs ~at
