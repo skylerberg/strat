@@ -17,13 +17,34 @@ let aliases_place (context : Context.context) (root : Place.root) =
       && Context.classify_binding_mode context root <> Own
   | Temporary _ | Constant _ | Environment -> false
 
+let extend_view_steps (steps : Place.step list) (view : Actions.view) : Actions.view =
+  if steps = [] then view
+  else
+    match view with
+    | Borrow_of place -> Borrow_of { place with steps = place.steps @ steps }
+    | Copy_of_view_in place -> Copy_of_view_in { place with steps = place.steps @ steps }
+    | Capture_of _ -> view
+
+let list_aliased_places context (held_views : held_views) (place : Place.t) =
+  if aliases_place context place.root then
+    match find_views_held_by held_views place.root with
+    | Some (_ :: _ as known) ->
+        List.map
+          (fun view ->
+            let viewed = Actions.extract_viewed_place view in
+            { viewed with steps = viewed.steps @ place.steps })
+          known
+    | Some [] | None -> [ place ]
+  else [ place ]
+
 let resolve context (held_views : held_views) (views : Actions.view list) : Actions.view list =
   List.concat_map
     (fun (view : Actions.view) ->
       let place = Actions.extract_viewed_place view in
       match (find_views_held_by held_views place.root, view) with
       | Some known, Copy_of_view_in _ -> known
-      | Some known, Borrow_of _ when aliases_place context place.root -> known
+      | Some known, Borrow_of _ when aliases_place context place.root ->
+          List.map (extend_view_steps place.steps) known
       | Some known, (Borrow_of _ | Capture_of _) -> known @ [ view ]
       | None, _ -> [ view ])
     views

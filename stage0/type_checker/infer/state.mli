@@ -54,7 +54,7 @@ type frame = {
   mutable reported_unmet_bounds : (Types.ty * Types.trait_reference * Catalog.reported) list;
   mutable compiled_expressions : int list;
   mutable compiled_bindings : int list;
-  mutable specification_only_report : Catalog.reported option;
+  mutable proof_only_report : Catalog.reported option;
   origin : Core.origin;
 }
 
@@ -89,6 +89,8 @@ type state = {
   order : Source.Node_order.t;
   signatures : Signatures.t;
   visible_packages : Path.package list Lazy.t;
+  imports : (string * Path.module_) list Lazy.t;
+  mutable used_imports : string list;
   tables : Tables.t;
   mutable diagnostics : Catalog.diagnostic list;
   unifier : Unify.t;
@@ -117,6 +119,7 @@ type check_expression = state -> env -> ?expected:Types.ty -> Syntax.expression 
 val add_diagnostic : state -> Catalog.Inference.t -> Catalog.reported
 val report : state -> Catalog.Inference.t -> unit
 val record_diagnostic : state -> Catalog.diagnostic -> Catalog.reported
+val record_used_imports : state -> string list -> unit
 val is_formula : env -> bool
 val reject_in_formula : state -> env -> Core.origin -> Catalog.Inference.formula_construct -> unit
 val contains : state -> outer:Syntax.id -> inner:Syntax.id -> bool
@@ -127,7 +130,7 @@ val mark_lent_tails : state -> Syntax.expression -> unit
 val read_current_frame : state -> frame
 val record : state -> Syntax.expression -> Types.ty -> unit
 val note_compiled_expression : state -> env -> Syntax.expression -> unit
-val report_specification_only : state -> Catalog.Inference.t -> Catalog.reported
+val report_proof_only : state -> Catalog.Inference.t -> Catalog.reported
 val check_compiled_binding : state -> Syntax.id -> unit
 val check_compiled_expression : state -> Syntax.id -> unit
 val reduce_condition : state -> Types.condition -> Types.condition option
@@ -182,6 +185,7 @@ val normalize_trait : state -> Types.trait_reference -> Types.trait_reference
 
 val find_evidence :
   ?checks_conditions:bool ->
+  ?visible_packages:Path.package list ->
   state ->
   Types.ty ->
   Types.trait_reference ->
@@ -203,3 +207,5 @@ val find_head : state -> Syntax.expression -> Resolve.head option
 val make_shown : state -> Types.ty -> Catalog.Inference.shown
 val find_local_type : state -> Syntax.name -> Types.ty option
 val find_local : state -> Syntax.name -> local option
+val find_owning_type : state -> Path.t option
+val declares_potential : state -> Path.t -> bool

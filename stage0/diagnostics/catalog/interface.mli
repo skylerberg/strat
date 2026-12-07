@@ -24,7 +24,7 @@ type granted =
   | Implemented_method of { implements : Types.trait_reference; for_type : Types.ty }
   | Provided_implementation of { capability : Path.t; for_type : Types.ty }
 
-type specification_type_place = Field_place | Signature_place | Constant_place
+type proof_only_type_place = Field_place | Signature_place | Constant_place
 
 type t =
   | Recursion_limit of { limit : int; recursion : recursion }
@@ -107,11 +107,7 @@ type t =
   | Time_of_unbounded_parameter of { at : Source.origin; name : string }
   | Misplaced_value_condition of { at : Source.origin; condition : value_condition }
   | Wrong_value_parameter_type of { at : Source.origin; parameter : string; type_ : Types.ty }
-  | Specification_only_type of {
-      at : Source.origin;
-      type_ : Types.ty;
-      place : specification_type_place;
-    }
+  | Proof_only_type of { at : Source.origin; type_ : Types.ty; place : proof_only_type_place }
   | Missing_associated_type of { at : Source.origin; name : string; trait : Path.t }
   | Missing_method of {
       at : Source.origin;
@@ -183,8 +179,7 @@ type t =
       bound : Types.trait_reference;
     }
   | Private_in_public of { at : Source.origin; path : Path.t }
-  | Method_outside_package of { at : Source.origin; owner : Path.t; package : Path.package }
-  | Method_outside_module of { at : Source.origin; owner : Path.t }
+  | Method_outside_module of { at : Source.origin; owner : Path.t; home : Path.module_ }
   | System_not_provided of { at : Source.origin; recipient : recipient }
   | No_real_implementation of {
       at : Source.origin;
@@ -196,6 +191,8 @@ type t =
   | Derives_inferred of { at : Source.origin; written : Source.origin Description.range }
   | Field_not_derivable of { at : Source.origin; written : Source.origin Description.range }
   | Potential_not_plain of { at : Source.origin }
+  | Potential_requires_opaque of { at : Source.origin }
+  | Amortized_without_potential of { at : Source.origin }
   | View_by_value_field of {
       at : Source.origin;
       field : string;
@@ -257,9 +254,7 @@ type t =
       signature : Types.signature;
     }
   | Default_without_body of { at : Source.origin; name : string }
-  | Proof_bound_unmet of { at : Source.origin; generic : string; bound : Types.trait_reference }
   | Unknown_law of { at : Source.origin; trait : Types.trait_reference; law : string }
-  | Law_without_impl of { at : Source.origin; for_type : Types.ty; trait : Types.trait_reference }
   | Not_granted of {
       at : Source.origin;
       granted : granted;

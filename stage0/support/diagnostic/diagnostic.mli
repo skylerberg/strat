@@ -95,6 +95,7 @@ module Code : sig
     | Misplaced_loop_exit
     | Echo_in_specification
     | Reserved_specification_name
+    | Not_in_proof_function
 
   type resolve =
     | Unknown_name
@@ -153,7 +154,7 @@ module Code : sig
     | Not_a_record
     | Not_a_tuple_type
     | Unknown_variant
-    | Specification_only
+    | Proof_only
     | Not_in_specification
     | Decided_in_specification
     | Not_structural
@@ -172,7 +173,7 @@ module Code : sig
     | Wrong_value_parameter_type
     | Unsatisfied_bound
     | Private_in_public
-    | Method_outside_package
+    | Method_outside_module
     | Not_constant
     | Constant_overflow
     | Constant_not_data
@@ -211,6 +212,8 @@ module Code : sig
     | Unlisted_capture
     | Copied_modifying_function
     | Misplaced_captures_clause
+    | Potential_requires_opaque
+    | Amortized_without_potential
 
   type patterns = Not_covered | Unreachable_arm | Unreachable_alternative | Refutable
 
@@ -322,7 +325,6 @@ val paint_severity : is_colored:bool -> severity -> string -> string
 val render : is_colored:bool -> Source.t -> t -> string
 val to_json_object : Source.t -> t -> string
 val encode_json_string : string -> string
-val quote : string -> string
 
 module For_rendering : sig
   val make :

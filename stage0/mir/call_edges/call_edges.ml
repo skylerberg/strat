@@ -536,9 +536,9 @@ let find_code (lookups : lookups) path =
   | Some { form = Body code | Initializer code; _ } -> Some code.tree
   | Some { form = No_code; _ } | None -> None
 
-let is_specification_only (lookups : lookups) path =
+let is_proof_only (lookups : lookups) path =
   match Interface.Impls.read_signature lookups.interface path with
-  | Some signature -> signature.specification_only
+  | Some signature -> signature.is_proof_only
   | None -> false
 
 let list_run_statements (lookups : lookups) path =
@@ -557,7 +557,7 @@ let list_invariant_clauses (lookups : lookups) type_ =
 let is_abort_site (lookups : lookups) instance (statement : Mir.statement) =
   let states_no_allocation declaration =
     match Interface.Impls.read_signature lookups.interface declaration with
-    | Some signature -> signature.specification_only || Types.states_no_allocation signature.costs
+    | Some signature -> signature.is_proof_only || Types.states_no_allocation signature.costs
     | None -> false
   in
   match statement.kind with
@@ -804,56 +804,21 @@ let has_fields (interface : Interface.Lookups.t) path =
   | Some { shape = Record _ | Sum _; _ } -> true
   | Some _ | None -> false
 
-let list_law_proofs (lookups : lookups) package (trait : Types.trait_reference)
-    (for_type : Types.ty) =
-  let is_same_argument (left : Types.argument) (right : Types.argument) =
-    match (left, right) with Type left, Type right -> Types.equal left right | _ -> left = right
-  in
-  let named_laws =
-    match
-      ( Interface.Impls.find_head for_type,
-        Interface.Definition.find_trait_interface lookups.interface trait.trait )
-    with
-    | Some type_head, Some declared ->
-        List.concat_map
-          (fun (law, _) ->
-            lookups.interface.list_law_proofs package { trait = trait.trait; law; type_head })
-          declared.laws
-    | _ -> []
-  in
-  List.filter_map
-    (fun (key : Path.key) ->
-      match Interface.Definition.find_interface lookups.interface key.path with
-      | Some (Interface.Environment.Law_proof_interface proven) -> (
-          let variables =
-            List.map (fun (generic : Types.generic) -> generic.generic) proven.generics
-          in
-          match
-            Interface.Impls.match_type ~variables Types.no_substitution proven.for_type for_type
-          with
-          | Some renaming
-            when List.equal is_same_argument
-                   (List.map
-                      (Types.substitute_argument_erased renaming)
-                      proven.trait.trait_arguments)
-                   trait.trait_arguments ->
-              Some (proven.law, key, renaming)
+let list_law_proofs (lookups : lookups) (impl : Path.t) =
+  match lookups.interface.find_key impl with
+  | Some key ->
+      List.filter_map
+        (fun (member : Path.key) ->
+          match member.path with
+          | Path.Law_proof { law; _ } when member.ordinal = 0 -> Some (law, member)
           | _ -> None)
-      | _ -> Compiler_bug.raise_bug ~stage:"MIR" "%s is not a law proof" (Path.show key.path))
-    named_laws
-
-let find_implementing (interface : Interface.Lookups.t) (trait : Types.trait_reference) self_type =
-  match
-    Interface.Impls.resolve_evidence interface Types.no_substitution ~self_type ~trait Bound
-  with
-  | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } -> Some impl
-  | Derived_for_tuple _ | Bound -> None
+        (lookups.interface.list_contained key)
+  | None -> []
 
 let find_proven_impl (lookups : lookups) path =
-  match Interface.Definition.find_interface lookups.interface path with
-  | Some (Interface.Environment.Law_proof_interface proven) ->
-      find_implementing lookups.interface proven.trait proven.for_type
-  | Some _ | None ->
+  match path with
+  | Path.Law_proof { owner; _ } -> Some owner
+  | _ ->
       Option.map
         (fun (_ : Types.impl_interface) -> path)
         (Interface.Definition.find_impl_interface lookups.interface path)
@@ -923,10 +888,7 @@ let list_assumed_laws (lookups : lookups) path = list_laws_assumed_by_proof look
 
 let list_own_law_proofs (lookups : lookups) path =
   match Interface.Definition.find_impl_interface lookups.interface path with
-  | Some impl ->
-      List.map
-        (fun (_, (key : Path.key), _) -> key.path)
-        (list_law_proofs lookups (Path.locate_package path) impl.implements impl.for_type)
+  | Some _ -> List.map (fun (_, (key : Path.key)) -> key.path) (list_law_proofs lookups path)
   | None -> []
 
 let list_assumed_paths (lookups : lookups) path =

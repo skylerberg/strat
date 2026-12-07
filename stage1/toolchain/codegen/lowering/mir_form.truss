@@ -173,7 +173,6 @@ public fn run_region(
       break
     }
     let next_pending = mut state.regions[region_id].pending.remove_at(best_pos)
-    mut state.regions[region_id].pending.retain(fn(entry) { entry.mir_block != next_pending.mir_block })
     restore_region_entry(mut state, next_pending.entry)
     mut builder.start(next_pending.lowered_block)
     lower_from(
@@ -212,10 +211,13 @@ fn lower_from(
   let basic = state.mir_frames[frame_id].body.blocks[block].copy()
   state.mir_frames[frame_id].current_block = block
   for statement in basic.statements {
+    let previous_site = mut builder.set_site(Some(locate_site(context.file_table, state.frame, statement.origin)))
     let statement_scope = open_scope(mut state.scopes, kind: ScopeKind.Statement)
     lower_statement(context, mut state, mut cache, mut layout_env, mut builder, statement)
     close_scope(state.moved, mut state.scopes, mut builder, statement_scope)
+    let _ = mut builder.set_site(previous_site)
   }
+  let previous_site = mut builder.set_site(Some(locate_site(context.file_table, state.frame, basic.terminator_origin)))
   lower_terminator(
     context,
     mut state,
@@ -226,6 +228,7 @@ fn lower_from(
     basic.terminator,
     basic.terminator_origin,
   )
+  let _ = mut builder.set_site(previous_site)
 }
 
 fn lower_drop(
@@ -330,7 +333,7 @@ fn lower_concurrent_block(
 )
   uses Panic, RunForever
 {
-  let function_type = compute_task_function_type(context, mut state.unsupported)
+  let function_type = compute_task_function_type(context)
   let item = mut builder.allocate_local(
     lowered.Type.Value(type_value: ground.make_builtin(language.BuiltinType.UInt64)),
   )
@@ -348,52 +351,31 @@ fn lower_concurrent_block(
     let branch = branches[index]
     let capabilities = mut builder.allocate_local(convention.capabilities())
     let nested_index = mut builder.allocate_nested_index()
-    let layouts = mut layout_env.take_cache()
-    var nested_layout_env = memory_layout.LayoutEnvironment.from_cache(
-      layout_env.system(),
-      own layouts,
-      compute_shape: fn(shape_type) {
-        compute_lowering_shape(
-          context.interface_table,
-          context.declaration_table,
-          context.member_table,
-          shape_type,
-        )
-      },
+    let outlined = mut builder.begin_outline(nested_index, [item, capabilities])
+    let end_block = mut builder.allocate_block()
+    let task_depth = state.scopes.length()
+    mut state.tasks.push(
+      TaskState(
+        id: mir.Task.Branch(fork: fork, index: index),
+        group: opened.group.copy(),
+        end_block: end_block,
+        scope_depth: task_depth,
+      ),
     )
-    let holder = mut builder.outline(
-      nested_index,
-      [item, capabilities],
+    lower_branch(
+      context,
+      mut state,
       mut cache,
-      mut nested_layout_env,
-      fn(outlined_builder, inner_cache, inner_layout_env) {
-        var inner_state = state.copy()
-        let end_block = mut outlined_builder.allocate_block()
-        let task_depth = inner_state.scopes.length()
-        mut inner_state.tasks.push(
-          TaskState(
-            id: mir.Task.Branch(fork: fork, index: index),
-            group: opened.group.copy(),
-            end_block: end_block,
-            scope_depth: task_depth,
-          ),
-        )
-        lower_branch(
-          context,
-          mut inner_state,
-          mut inner_cache,
-          mut inner_layout_env,
-          mut outlined_builder,
-          region_id,
-          fork,
-          branch,
-          end_block,
-        )
-        let _ = mut inner_state.tasks.pop()
-        mut outlined_builder.finish(lowered.Terminator.Return(value: None))
-      },
+      mut layout_env,
+      mut builder,
+      region_id,
+      fork,
+      branch,
+      end_block,
     )
-    mut layout_env.restore_cache(own nested_layout_env.into_cache())
+    let _ = mut state.tasks.pop()
+    mut builder.finish(lowered.Terminator.Return(value: None))
+    let holder = mut builder.end_outline(outlined)
     mut branch_rvalues.push(
       lowered.Rvalue.FunctionValue(
         code: lowered.FunctionRef.Nested(nested_index: nested_index),
@@ -993,7 +975,7 @@ fn lower_rvalue_into(
     ValueParameter(parameter) => match ground_mir_argument(
       context,
       state.frame,
-      types.Argument.Value(value: types.Value.ValueParameter(parameter: parameter.copy())),
+      types.Argument.Value(value: types.Value.ValueParameter(parameter: parameter)),
     ) {
       Value(number) => {
         let literal = lower_literal(
@@ -1017,17 +999,10 @@ fn lower_rvalue_into(
         Function(ft) => ft.copy()
         _ => Panic.crash("Lower: a lambda of ${ground.to_string(context.declaration_table, target_type)}")
       }
-      let frame_id = require_mir_frame_id(state.frame, state.mir_frames)
-      let lambdas = state.mir_frames[frame_id].lambdas.copy()
-      if index >= lambdas.length() {
-        Panic.crash("Lower: lambda index out of bounds")
-      }
-      let lambda = lambdas[index]
       let nested_index = mut builder.allocate_nested_index()
       var captured: List[CapturedPlace] = List.with_capacity(captures.length())
       var env_fields: List[lowered.EnvironmentField] = List.with_capacity(captures.length())
-      for position in 0..captures.length() {
-        let capture = captures[position]
+      for position, capture in captures.enumerate() {
         let place = lower_mir_place(
           context,
           mut state,
@@ -1056,6 +1031,12 @@ fn lower_rvalue_into(
           ),
         )
       }
+      let frame_id = require_mir_frame_id(state.frame, state.mir_frames)
+      let lambdas = state.mir_frames[frame_id].lambdas
+      if index >= lambdas.length() {
+        Panic.crash("Lower: lambda index out of bounds")
+      }
+      let lambda = lambdas[index]
       let environment_local = allocate_local_place(
         mut builder,
         lowered.Type.Environment(nested_index: nested_index),
@@ -1349,9 +1330,12 @@ fn lower_call_into(
       )
     }
     CapabilityMethod(capability_definition, method, ..) => {
-      let method_slot = match lookup_capability_method(context, mut state.unsupported, capability_definition, method) {
-        Some(slot) => slot
-        None => return
+      let method_slot = match lookup_capability_method(context.interface_table, capability_definition, method) {
+        Ok(slot) => slot
+        Err(unsupported) => {
+          record_unsupported(mut state.unsupported, unsupported.construct, at: unsupported.at)
+          return
+        }
       }
       let without_receiver = types.Signature(
         generics: method_slot.signature.generics.copy(),
@@ -1363,7 +1347,7 @@ fn lower_call_into(
         used_capabilities: method_slot.signature.used_capabilities.copy(),
         costs: method_slot.signature.costs.copy(),
         modified_parts: method_slot.signature.modified_parts.copy(),
-        is_specification_only: method_slot.signature.is_specification_only,
+        is_proof_only: method_slot.signature.is_proof_only,
       )
       let arguments = evaluate_call_arguments(
         context,

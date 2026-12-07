@@ -759,11 +759,7 @@ and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib
               | Some bound -> bound
               | None -> raise_bug "a function type's cost bound is not an integer literal"
             in
-            Some
-              (Result.map
-                 (fun resource ->
-                   { Types.amortized = cost.amortized; expected = cost.expected; resource; bound })
-                 resource)
+            Some (Result.map (fun resource -> { Types.resource; bound }) resource)
         | _ -> None)
       clauses
   in
@@ -806,9 +802,9 @@ let list_constant_costs (clauses : Syntax.clause list) : Types.cost list =
   List.filter_map
     (fun (clause : Syntax.clause) ->
       match clause.kind with
-      | Cost { amortized; expected; resource = Metric metric; bound } when clause.condition = [] ->
+      | Cost { resource = Metric metric; bound; _ } when clause.condition = [] ->
           Option.map
-            (fun bound -> { Types.amortized; expected; resource = Metric metric; bound })
+            (fun bound -> { Types.resource = Metric metric; bound })
             (find_literal_bound bound)
       | _ -> None)
     clauses
@@ -1001,19 +997,19 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
     Types.signature * Environment.modifies_entry list =
   let own = elaborate_generics context owner written.generics in
   let generics_ = head @ own in
-  let reject_specification_only_in_signature ~at type_ =
-    if written.is_proof then type_
+  let reject_proof_only_in_signature ~at type_ =
+    if written.is_proof_fn then type_
     else
-      match Types.find_specification_only_type type_ with
+      match Types.find_proof_only_type type_ with
       | None -> type_
       | Some specification_type ->
           report_error_type context
-            (Specification_only_type { at; type_ = specification_type; place = Signature_place })
+            (Proof_only_type { at; type_ = specification_type; place = Signature_place })
   in
   let self_type =
     match (self_type, written.name) with
     | Some self, Member_name (head, _) ->
-        Some (reject_specification_only_in_signature ~at:(Written head.id) self)
+        Some (reject_proof_only_in_signature ~at:(Written head.id) self)
     | self_type, _ -> self_type
   in
   let receiver =
@@ -1029,7 +1025,7 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
         | Named_parameter { name; mode; type_; default } ->
             let mode = elaborate_mode mode in
             let type_ =
-              reject_specification_only_in_signature ~at:(Written type_.id)
+              reject_proof_only_in_signature ~at:(Written type_.id)
                 (elaborate_parameter_type context type_)
             in
             Some { Types.name = name.text; mode; type_; has_default = Option.is_some default }
@@ -1041,12 +1037,10 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
     | None -> Types.Returns Types.unit
     | Some (Returns result) ->
         Types.Returns
-          (reject_specification_only_in_signature ~at:(Written result.id)
-             (elaborate_type context result))
+          (reject_proof_only_in_signature ~at:(Written result.id) (elaborate_type context result))
     | Some (Lends result) ->
         Types.Lends
-          (reject_specification_only_in_signature ~at:(Written result.id)
-             (elaborate_type context result))
+          (reject_proof_only_in_signature ~at:(Written result.id) (elaborate_type context result))
   in
   let clause_parameters =
     Option.to_list (Option.map (fun (mode, type_) -> { name = Some "self"; mode; type_ }) receiver)
@@ -1075,7 +1069,7 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
       uses;
       costs = list_constant_costs written.clauses;
       modifies = list_modified_parts modifies_entries;
-      specification_only = written.is_proof;
+      is_proof_only = written.is_proof_fn;
       capture_free_parameters = Types.list_capture_free_parameters parameters;
     },
     modifies_entries )
@@ -1126,11 +1120,11 @@ let elaborate_fields context (written : Syntax.field list) =
       | Field_declaration { name; type_; default } ->
           let field_type = elaborate_type context type_ in
           let field_type =
-            match Types.find_specification_only_type field_type with
+            match Types.find_proof_only_type field_type with
             | None -> field_type
             | Some specification_type ->
                 report_error_type context
-                  (Specification_only_type
+                  (Proof_only_type
                      { at = Written type_.id; type_ = specification_type; place = Field_place })
           in
           Some
@@ -1524,8 +1518,8 @@ let make_container_interface lookups (key : Names.key) (header : Environment.hea
 let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition : Syntax.definition)
     (header : Environment.header) =
   let context = create_declared lookups resolved header.container_scope in
-  match definition.kind with
-  | Function { signature; _ } | Method_declaration signature ->
+  match (definition.kind, header.container) with
+  | (Function { signature; _ } | Method_declaration signature), _ ->
       let is_in_capability =
         match header.container with
         | Capability_parts -> true
@@ -1537,6 +1531,10 @@ let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition 
           ~owner:path ~head:[] ~self_type:header.container_scope.self_type signature
       in
       make_elaborated_interface ~modifies_entries context (Function_interface signature)
+  | Law_proof { law; _ }, Impl_parts { impl_generics; implements; for_type; _ } ->
+      make_elaborated_interface context
+        (Law_proof_interface
+           { generics = impl_generics; trait = implements; law = law.text; for_type })
   | _ -> make_elaborated_interface context (Error_interface Catalog.reported_elsewhere)
 
 let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
@@ -1563,7 +1561,7 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
               match lookups.find_header key with
               | Some header -> make_container_interface lookups key header
               | None -> raise_bug "`%s` has no header" (Names.show_key key))
-          | Method_declaration _ | Definition_error _ -> make_error_interface ()
+          | Method_declaration _ | Law_proof _ | Definition_error _ -> make_error_interface ()
           | Function { signature; _ } ->
               let head, self_type =
                 match signature.name with
@@ -1629,11 +1627,11 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
               in
               let constant_type =
                 let elaborated = elaborate_type context type_ in
-                match Types.find_specification_only_type elaborated with
+                match Types.find_proof_only_type elaborated with
                 | None -> elaborated
                 | Some specification_type ->
                     report_error_type context
-                      (Specification_only_type
+                      (Proof_only_type
                          {
                            at = Written type_.id;
                            type_ = specification_type;
@@ -1653,13 +1651,13 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                      uses = elaborate_capabilities context uses;
                      costs = [];
                      modifies = [];
-                     specification_only = false;
+                     is_proof_only = false;
                      capture_free_parameters = [];
                    })
           | Theorem { name; generics; parameters; clauses; _ } ->
               let signature : Syntax.signature =
                 {
-                  is_proof = true;
+                  is_proof_fn = true;
                   name = Plain_name name;
                   generics;
                   parameters;
@@ -1670,11 +1668,4 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
               let elaborated, _ =
                 elaborate_signature context ~owner:path ~head:[] ~self_type:None signature
               in
-              make_elaborated_interface context (Theorem_interface elaborated)
-          | Law_proof { trait_; law; type_; _ } -> (
-              let generics, for_type = elaborate_type_head context path type_ in
-              match elaborate_trait_reference context trait_ with
-              | Ok trait ->
-                  make_elaborated_interface context
-                    (Law_proof_interface { generics; trait; law = law.text; for_type })
-              | Error report -> make_elaborated_interface context (Error_interface report))))
+              make_elaborated_interface context (Theorem_interface elaborated)))

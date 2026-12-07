@@ -125,7 +125,7 @@ and specification_function =
   | Callback_ensures
   | Calls
 
-and construction = Array | Specification_only
+and construction = Array | Proof_only
 and conversion = Widen | To_integer | From_integer | To_view
 
 and binder =

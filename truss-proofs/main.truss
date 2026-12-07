@@ -1,0 +1,513 @@
+use codegen.backend
+use packages.project
+use packages.standard_sources
+use pipeline
+use standard.arguments
+use standard.files
+use support.diagnostic
+use support.path
+use support.status_line
+use support.x86_64_level
+use type_checker.names
+
+type CliCommand =
+  | ObligationsCommand(by_module: Bool, written_paths: List[String])
+  derives Equal
+
+type CliOptions(
+  directory: Option[String],
+  is_standard: Bool,
+  is_json: Bool,
+  command: CliCommand,
+)
+  derives Equal
+
+fn add_shared_options(parser: own arguments.Parser) -> arguments.Parser {
+  own parser
+    .option(
+      name: "directory",
+      help: "Run as if from this directory.",
+      short: Some(Character"C"),
+    )
+    .flag(
+      name: "standard",
+      help: "Inspect the standard library instead of a project.",
+    )
+    .flag(
+      name: "json",
+      help: "Write one JSON document to standard output.",
+    )
+}
+
+fn build_cli_parser() -> arguments.Parser {
+  let obligations_cmd = add_shared_options(
+    arguments.Parser.new(
+      name: "obligations",
+      about: "Count proof obligations emitted to the solver by diagnostic code and obligation kind.",
+    ),
+  )
+    .flag(
+      name: "by-module",
+      help: "Break down obligation counts by module.",
+    )
+    .rest(
+      name: "paths",
+      help: "Select only definitions in these files or directories.",
+    )
+  add_shared_options(
+    arguments.Parser.new(
+      name: "truss-proofs",
+      about: "Inspect the work done by the Truss proof checker.",
+    ),
+  )
+    .command(own obligations_cmd)
+}
+
+fn read_optional_string(parsed: arguments.Parsed, name: String) -> Option[String] {
+  match parsed.value(name) {
+    Some(value) => Some(value.copy())
+    None => None
+  }
+}
+
+fn parse_cli(cli_arguments: List[String]) -> Result[CliOptions, ExitCode]
+  uses Console
+{
+  let parser = build_cli_parser()
+  var user_arguments: List[String] = []
+  var index: UInt64 = 1
+  while index < cli_arguments.length()
+    invariant index >= 1
+    decreases cli_arguments.length() - index
+  {
+    mut user_arguments.push(cli_arguments[index].copy())
+    index += 1
+  }
+  let parsed = match parser.parse(user_arguments) {
+    Ok(value) => own value
+    Err(HelpRequested) => {
+      Console.print(parser.help())
+      return Err(ExitCode.success)
+    }
+    Err(error) => {
+      Console.print_error("error: ${error}\n")
+      Console.print_error("${parser.usage()}\n")
+      return Err(ExitCode(2))
+    }
+  }
+  let top_directory = read_optional_string(parsed, name: "directory")
+  let top_standard = parsed.flag("standard")
+  let top_json = parsed.flag("json")
+  let Some(command_name) = parsed.command_name() else {
+    Console.print(parser.help())
+    return Err(ExitCode.success)
+  }
+  let Some(sub_parsed) = parsed.command() else {
+    Console.print(parser.help())
+    return Err(ExitCode.success)
+  }
+  let directory = match read_optional_string(sub_parsed, name: "directory") {
+    Some(value) => Some(own value)
+    None => own top_directory
+  }
+  let is_standard = top_standard || sub_parsed.flag("standard")
+  let is_json = top_json || sub_parsed.flag("json")
+  let command = if command_name == "obligations" {
+    CliCommand.ObligationsCommand(
+      by_module: sub_parsed.flag("by-module"),
+      written_paths: sub_parsed.values("paths").copy(),
+    )
+  } else {
+    Console.print_error("error: unknown command `${command_name}`\n")
+    Console.print_error("${parser.usage()}\n")
+    return Err(ExitCode(2))
+  }
+  Ok(CliOptions(
+    directory: own directory,
+    is_standard: is_standard,
+    is_json: is_json,
+    command: own command,
+  ))
+}
+
+fn place_path(base: files.Path, written: String) -> files.Path {
+  let written_path = files.Path.new(written)
+  if written_path.is_absolute() {
+    own written_path
+  } else {
+    base.join_path(written_path)
+  }
+}
+
+fn resolve_real_path(file_path: files.Path) -> files.Path
+  uses FileRead
+{
+  match FileRead.resolve(file_path) {
+    Ok(resolved) => own resolved
+    Err(_) => file_path.normalized()
+  }
+}
+
+fn resolve_working_directory(directory_option: Option[String]) -> Result[files.Path, String]
+  uses Environment, FileRead
+{
+  let base = match Environment.current_directory() {
+    Ok(cwd) => own cwd
+    Err(error) => return Err("could not determine current directory: ${error}")
+  }
+  match directory_option {
+    Some(requested) => Ok(resolve_real_path(place_path(base, written: requested)))
+    None => Ok(resolve_real_path(base))
+  }
+}
+
+fn resolve_selected_paths(
+  working_directory: files.Path,
+  written_paths: List[String],
+) -> Result[List[files.Path], String]
+  uses FileRead
+{
+  var selected_paths: List[files.Path] = []
+  for written in written_paths {
+    let placed = place_path(working_directory, written)
+    if !files.is_present(placed) {
+      return Err("`${written}` does not exist.")
+    }
+    mut selected_paths.push(resolve_real_path(placed))
+  }
+  Ok(own selected_paths)
+}
+
+fn compute_relative_directory(project_root: files.Path, requested: files.Path) -> String {
+  match requested.relative_to(project_root) {
+    Some(relative) => match relative.text() {
+      Some(text) => if text == "." { "".copy() } else { text.copy() }
+      None => "".copy()
+    }
+    None => "".copy()
+  }
+}
+
+type LoadedTarget(
+  project_root: files.Path,
+  standard_root: files.Path,
+  x86_64: x86_64_level.Level,
+  all_packages: List[project.Package],
+  target_packages: List[path.Package],
+  problems: List[project.Problem],
+  has_problem_errors: Bool,
+)
+
+fn load_target(options: CliOptions, working_directory: files.Path) -> Result[LoadedTarget, String]
+  uses Environment, FileRead, RunForever
+{
+  if options.is_standard {
+    let standard_package = standard_sources.load_standard_package(working_directory)?
+    let standard_root = resolve_real_path(files.Path.new(standard_package.directory))
+    return Ok(LoadedTarget(
+      project_root: standard_root.copy(),
+      standard_root: own standard_root,
+      x86_64: x86_64_level.default,
+      all_packages: [own standard_package],
+      target_packages: [path.standard_package().copy()],
+      problems: [],
+      has_problem_errors: false,
+    ))
+  }
+  let loaded_project = match project.discover_project(working_directory) {
+    Ok(Some(discovered)) => own discovered
+    Ok(None) => return Err("no `truss.toml` found in this directory or any parent")
+    Err(error) => return Err("could not load project: ${error}")
+  }
+  let has_problem_errors = project.has_errors(loaded_project)
+  let project_root = match loaded_project.root {
+    Some(root) => root.copy()
+    None => working_directory.copy()
+  }
+  let standard_package = standard_sources.load_standard_package(project_root)?
+  let standard_root = resolve_real_path(files.Path.new(standard_package.directory))
+  let requested_directory = compute_relative_directory(project_root, requested: working_directory)
+  var target_packages: List[path.Package] = []
+  for manifest_entry in project.list_target_packages(loaded_project, requested_directory) {
+    mut target_packages.push(manifest_entry.package.name.copy())
+  }
+  if target_packages.is_empty() {
+    return Err("no target packages found")
+  }
+  var all_packages: List[project.Package] = [own standard_package]
+  mut all_packages.append_items(loaded_project.packages)
+  Ok(LoadedTarget(
+    project_root: own project_root,
+    standard_root: own standard_root,
+    x86_64: loaded_project.layout.x86_64_level,
+    all_packages: own all_packages,
+    target_packages: own target_packages,
+    problems: loaded_project.problems.copy(),
+    has_problem_errors: has_problem_errors,
+  ))
+}
+
+fn print_problems(problems: List[project.Problem])
+  uses Console, status_line.StatusLine
+{
+  if !problems.is_empty() {
+    status_line.StatusLine.clear()
+  }
+  for entry in problems {
+    Console.print_error("${project.show_problem(entry)}\n")
+  }
+}
+
+fn print_reported_diagnostics(
+  sources: List[pipeline.SourceFile],
+  reported: List[pipeline.Reported],
+)
+  uses Console, status_line.StatusLine
+{
+  status_line.StatusLine.clear()
+  for source_file in sources {
+    for item in reported {
+      if item.file == source_file.file {
+        Console.print_error(
+          diagnostic.render(is_colored: false, file: source_file.file_source, diagnostic: item.diagnostic),
+        )
+      }
+    }
+  }
+}
+
+fn locate_source_path(
+  target: LoadedTarget,
+  program_file: names.ProgramFile,
+) -> files.Path {
+  let shown = program_file.file_source.path
+  if program_file.file_path.module_path.package == path.standard_package() {
+    match shown.strip_prefix("standard/") {
+      Some(relative) => target.standard_root.join(relative).normalized()
+      None => target.standard_root.join(shown).normalized()
+    }
+  } else {
+    target.project_root.join(shown).normalized()
+  }
+}
+
+fn select_definitions(
+  target: LoadedTarget,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  checked_ids: List[names.DefinitionId],
+  selected_paths: List[files.Path],
+) -> List[names.DefinitionId]
+  uses Panic
+{
+  if selected_paths.is_empty() {
+    return checked_ids.copy()
+  }
+  var filtered: List[names.DefinitionId] = []
+  for definition_id in checked_ids {
+    let program_file = file_table.read_file_of(declaration_table, definition_id)
+    let file_path = locate_source_path(target, program_file)
+    if selected_paths.any(fn(selected) { file_path.starts_with(selected) }) {
+      mut filtered.push(definition_id)
+    }
+  }
+  filtered
+}
+
+fn show_backend_progress(progress: backend.Progress)
+  uses status_line.StatusLine
+{
+  match progress {
+    Lowering => status_line.StatusLine.show_activity("lowering")
+    Compiling(compiled, total) => status_line.StatusLine.show_progress("compiling C files", compiled, total)
+    Linking(_) => status_line.StatusLine.show_activity("linking objects")
+    Evaluating(_) => status_line.StatusLine.show_activity("running evaluations")
+    Running(_) => status_line.StatusLine.show_activity("running tests")
+    Started(..) | Ended(..) => {}
+  }
+}
+
+fn show_pipeline_progress(progress: pipeline.Progress)
+  uses status_line.StatusLine
+{
+  match progress {
+    Step(activity, completed, total) => status_line.StatusLine.show_progress(activity, completed, total)
+    Activity(text) => status_line.StatusLine.show_activity(text)
+    Building(progress: building) => show_backend_progress(building)
+    StageAbandoned => status_line.StatusLine.clear()
+    StageEnded => {}
+  }
+}
+
+fn report_error(message: String) -> ExitCode
+  uses Console, status_line.StatusLine
+{
+  status_line.StatusLine.clear()
+  Console.print_error("error: ${message}\n")
+  ExitCode(2)
+}
+
+fn print_output(text: String)
+  uses Console, status_line.StatusLine
+{
+  status_line.StatusLine.clear()
+  Console.print(text)
+  status_line.StatusLine.finish()
+}
+
+fn run_obligations(options: CliOptions, by_module: Bool, written_paths: List[String]) -> ExitCode
+  uses Console, Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks, status_line.StatusLine
+{
+  status_line.StatusLine.show_activity("loading")
+  let working_directory = match resolve_working_directory(options.directory) {
+    Ok(directory) => own directory
+    Err(message) => return report_error(message)
+  }
+  let selected_paths = match resolve_selected_paths(working_directory, written_paths) {
+    Ok(paths) => own paths
+    Err(message) => return report_error(message)
+  }
+  let target = match load_target(options, working_directory) {
+    Ok(loaded) => own loaded
+    Err(message) => return report_error(message)
+  }
+  print_problems(target.problems)
+  if target.has_problem_errors {
+    return ExitCode.failure
+  }
+  let checked = pipeline.check_frontend(
+    target.all_packages,
+    target.target_packages,
+    report_progress: fn(progress) { show_pipeline_progress(progress) },
+  )
+  let frontend = match own checked {
+    Ok(output) => own output
+    Err(frontend_errors) => {
+      print_reported_diagnostics(frontend_errors.sources, frontend_errors.diagnostics)
+      return ExitCode.failure
+    }
+  }
+  print_problems(frontend.problems)
+  if pipeline.has_errors(frontend.diagnostics) {
+    let sources = pipeline.list_reported_sources(frontend.file_table, frontend.diagnostics)
+    print_reported_diagnostics(sources, frontend.diagnostics)
+    return ExitCode.failure
+  }
+  let lowered = pipeline.lower_and_check_ownership(
+    frontend,
+    report_progress: fn(progress) { show_pipeline_progress(progress) },
+  )
+  if pipeline.has_errors(lowered.diagnostics) {
+    let sources = pipeline.list_reported_sources(frontend.file_table, lowered.diagnostics)
+    print_reported_diagnostics(sources, lowered.diagnostics)
+    return ExitCode.failure
+  }
+  var mir_table = own lowered.mir_table
+  let Some(proof_closure) = pipeline.prepare_proof_closure(
+    frontend,
+    mut mir_table,
+    own lowered.disjoint_pairs,
+    lowered.diagnostics,
+    report_progress: fn(progress) { show_pipeline_progress(progress) },
+  ) else {
+    status_line.StatusLine.clear()
+    return ExitCode.failure
+  }
+  let _ = own frontend.inferences
+  let file_table = own frontend.file_table
+  let declaration_table = own frontend.declaration_table
+  let definition_ids = select_definitions(
+    target,
+    file_table,
+    declaration_table,
+    frontend.checked_ids,
+    selected_paths,
+  )
+  var tally = ModuleObligationTally.new()
+  match pipeline.visit_proofs(
+    frontend.interface_table,
+    file_table,
+    declaration_table,
+    frontend.member_table,
+    frontend.default_table,
+    frontend.impl_table,
+    frontend.law_proof_table,
+    frontend.intrinsic_table,
+    mir_table,
+    own proof_closure,
+    target.project_root,
+    target.x86_64,
+    definition_ids,
+    report_progress: fn(progress) { show_pipeline_progress(progress) },
+    visit: fn(definition_id, definition_proof) modifies tally {
+      if by_module {
+        let module_name = path.show_module(
+          file_table.read_file_of(declaration_table, definition_id).file_path.module_path,
+        )
+        mut tally.record_proof(module_name, definition_proof)
+      } else {
+        mut tally.total.record_proof(definition_proof)
+      }
+    },
+  ) {
+    Ok(_) => {}
+    Err(message) => return report_error(message)
+  }
+  if by_module {
+    let breakdown = tally.summarize()
+    if options.is_json {
+      print_output("${format_by_module_json(breakdown)}\n")
+    } else {
+      print_output(format_by_module_text(breakdown))
+    }
+  } else {
+    let summary = tally.total.summarize()
+    if options.is_json {
+      print_output("${format_json(summary)}\n")
+    } else {
+      print_output(format_text(summary))
+    }
+  }
+  ExitCode.success
+}
+
+fn is_dumb_terminal() -> Bool
+  uses Environment
+{
+  match Environment.variable("TERM") {
+    Some(terminal) => terminal == "dumb"
+    None => false
+  }
+}
+
+fn is_no_color_set() -> Bool
+  uses Environment
+{
+  match Environment.variable("NO_COLOR") {
+    Some(value) => !value.is_empty()
+    None => false
+  }
+}
+
+fn main(arguments: List[String]) -> ExitCode
+  uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let started = Clock.monotonic()
+  let options = match parse_cli(arguments) {
+    Ok(parsed) => own parsed
+    Err(code) => return code
+  }
+  let is_error_terminal = Console.error_output().is_terminal()
+  let is_shown = !options.is_json && is_error_terminal && !is_dumb_terminal()
+  var terminal_status_line = status_line.TerminalStatusLine.create(
+    is_shown: is_shown,
+    is_colored: is_shown && !is_no_color_set(),
+    width: status_line.measure_terminal_width(),
+    started: started,
+  )
+  provide mut terminal_status_line {
+    match options.command {
+      ObligationsCommand(by_module, written_paths) => run_obligations(options, by_module, written_paths)
+    }
+  }
+}

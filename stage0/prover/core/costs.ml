@@ -4,11 +4,6 @@ type target = Through of Logic.term | Capability of Path.t | Capability_method o
 type resource = Metric of Language.Metric.t | Calls of target
 type counting = Units | At_most | Exactly
 type counter = { resource : resource; counting : counting; amortized : bool }
-type counted = No_potential | Potential_change | Potential_growth
-type charge = { amount : Logic.term; counted : counted }
-
-let make_counted_charge (counter : counter) amount =
-  { amount; counted = (if counter.amortized then Potential_change else No_potential) }
 
 let least_amount = function
   | Metric Time -> Logic.Integer Z.one
@@ -56,12 +51,10 @@ let make_conditional_amount condition amount =
   | Logic.Boolean false -> zero
   | condition -> Logic.ite condition amount zero
 
-let list_stated_bounds (costs : Types.cost list) (metric : Language.Metric.t) ~amortized =
+let list_stated_bounds (costs : Types.cost list) (metric : Language.Metric.t) =
   List.filter_map
     (fun (cost : Types.cost) ->
-      if cost.resource = Types.Metric metric && cost.amortized = amortized && not cost.expected then
-        Some cost.bound
-      else None)
+      if cost.resource = Types.Metric metric then Some cost.bound else None)
     costs
 
 let find_stated_operand costs metric =
@@ -72,7 +65,7 @@ let find_stated_operand costs metric =
       | Units, Order_of -> Some (Logic.Integer Z.one)
       | At_most, (No_more_than limit | Exactly_cost limit) -> Some (Logic.Integer limit)
       | (Units | At_most | Exactly), (Order_of | No_more_than _ | Exactly_cost _) -> None)
-    (list_stated_bounds costs metric ~amortized:false)
+    (list_stated_bounds costs metric)
 
 let bound bound_function =
   Logic.add
@@ -97,8 +90,6 @@ let rec since ~start total =
   | Logic.Operation (Ite, [ condition; left; right ]) ->
       Logic.ite condition (since ~start left) (since ~start right)
   | _ -> Logic.normalize_linear (Logic.subtract total start)
-
-let credit_symbol = Logic.Symbol.Variable { label = "cost.credit"; numbers = [] }
 
 type polarity = Grows | Shrinks | Both
 
@@ -145,17 +136,10 @@ let list_varying_parts varies term =
           ( (Logic.Symbol.Cost_most | Logic.Symbol.Integer_log | Logic.Symbol.Integer_power),
             arguments ) ->
           List.iter (walk polarity) arguments
-      | Logic.Apply (symbol, arguments) when symbol = credit_symbol ->
-          List.iter (walk polarity) arguments
       | _ -> add term polarity
   in
   walk Grows term;
   !parts
-
-let grows_with ~varies term =
-  List.exists
-    (fun (_, polarity) -> polarity <> Shrinks)
-    (list_varying_parts varies (rewrite_choices_as_most term))
 
 let rec list_comparisons fact =
   match fact with
@@ -257,110 +241,6 @@ let list_upper_bounds ~varies ~facts term =
     (fun (smaller, larger) -> if smaller = term && not (varies larger) then Some larger else None)
     (List.concat_map list_comparisons facts)
 
-let rec is_potential = function
-  | Logic.Apply (symbol, [ credited ]) when symbol = credit_symbol -> is_potential credited
-  | Logic.Apply ((Logic.Symbol.Potential _ | Logic.Symbol.Slack _), _) -> true
-  | Logic.Apply (_, arguments) ->
-      List.exists
-        (function Logic.Symbol (Logic.Symbol.Potential_measure _) -> true | _ -> false)
-        arguments
-  | _ -> false
-
-let mentions_potential = Logic.exists_subterm is_potential
-
-let rec list_potentials term =
-  if is_potential term then [ term ] else List.concat_map list_potentials (Logic.list_children term)
-
-let rec take_potential_as_zero term =
-  if is_potential term then Logic.Integer Z.zero else Logic.map_children take_potential_as_zero term
-
-let find_shared_potential_summands
-    (values : (Logic.term * (Logic.term * Logic.term) list * Logic.term) list) =
-  let joined_terms = List.concat_map (fun (_, renamings, _) -> List.map snd renamings) values in
-  let linear =
-    List.map (fun (on, renamings, amount) -> (on, renamings, Logic.linearize amount)) values
-  in
-  let find_coefficient sums atom = Option.value (List.assoc_opt atom sums) ~default:Z.zero in
-  let joined_atoms =
-    List.fold_left
-      (fun atoms (_, _, (sums, _)) ->
-        List.fold_left
-          (fun atoms (atom, _) ->
-            if
-              is_potential atom
-              && List.exists (fun joined -> mentions_part ~part:joined atom) joined_terms
-              && not (List.mem atom atoms)
-            then atoms @ [ atom ]
-            else atoms)
-          atoms sums)
-      [] linear
-  in
-  let align linear atom =
-    match
-      List.find_map
-        (fun (_, _, (sums, _)) ->
-          let coefficient = find_coefficient sums atom in
-          if Z.equal coefficient Z.zero then None else Some coefficient)
-        linear
-    with
-    | None -> linear
-    | Some target ->
-        List.map
-          (fun (on, renamings, (sums, constant)) ->
-            let difference = Z.sub target (find_coefficient sums atom) in
-            if Z.equal difference Z.zero then (on, renamings, (sums, constant))
-            else
-              let on_path =
-                List.fold_left
-                  (fun atom (incoming, joined) -> Logic.replace ~from:joined ~into:incoming atom)
-                  atom renamings
-              in
-              ( on,
-                renamings,
-                Logic.linearize
-                  (Logic.add
-                     (Logic.combine_linear (sums, constant))
-                     (Logic.multiply (Logic.Integer difference) (Logic.subtract atom on_path))) ))
-          linear
-  in
-  let is_misaligned atom =
-    match linear with
-    | (_, _, (first_sums, _)) :: rest ->
-        let coefficient = find_coefficient first_sums atom in
-        List.exists
-          (fun (_, _, (sums, _)) -> not (Z.equal (find_coefficient sums atom) coefficient))
-          rest
-    | [] -> false
-  in
-  match List.filter is_misaligned joined_atoms with
-  | [] -> None
-  | misaligned ->
-      let aligned = List.fold_left align linear misaligned in
-      let shared =
-        match aligned with
-        | (_, _, (first_sums, _)) :: rest ->
-            List.filter
-              (fun (atom, coefficient) ->
-                is_potential atom
-                && List.for_all
-                     (fun (_, _, (sums, _)) ->
-                       match List.assoc_opt atom sums with
-                       | Some other -> Z.equal other coefficient
-                       | None -> false)
-                     rest)
-              first_sums
-        | [] -> []
-      in
-      Some
-        ( Logic.combine_linear (shared, Z.zero),
-          List.map
-            (fun (on, _, (sums, constant)) ->
-              ( on,
-                Logic.combine_linear
-                  (List.filter (fun (atom, _) -> not (List.mem_assoc atom shared)) sums, constant)
-              ))
-            aligned )
-
 let join_spent spent ~paths ~name =
   List.map
     (fun (counter, term) ->
@@ -368,7 +248,6 @@ let join_spent spent ~paths ~name =
         List.map
           (fun (on, renamings, spent_on_path) ->
             ( on,
-              renamings,
               List.fold_left
                 (fun amount (from, into) -> Logic.replace ~from ~into amount)
                 (Option.value (List.assoc_opt counter spent_on_path) ~default:term)
@@ -381,18 +260,9 @@ let join_spent spent ~paths ~name =
             List.fold_left (fun otherwise (on, value) -> Logic.ite on value otherwise) last earlier
         | [] -> term
       in
-      let name_amount amount = if mentions_potential amount then amount else name amount in
       match values with
-      | (_, _, first_value) :: rest
-        when List.for_all (fun (_, _, other) -> other == first_value || other = first_value) rest ->
+      | (_, first_value) :: rest
+        when List.for_all (fun (_, other) -> other == first_value || other = first_value) rest ->
           (counter, first_value)
-      | _ -> (
-          match find_shared_potential_summands values with
-          | None ->
-              ( counter,
-                name_amount (choose_amount (List.map (fun (on, _, value) -> (on, value)) values)) )
-          | Some (shared, (_, first_rest) :: others)
-            when List.for_all (fun (_, other) -> other = first_rest) others ->
-              (counter, Logic.add shared first_rest)
-          | Some (shared, rests) -> (counter, Logic.add shared (name_amount (choose_amount rests)))))
+      | _ -> (counter, name (choose_amount values)))
     spent

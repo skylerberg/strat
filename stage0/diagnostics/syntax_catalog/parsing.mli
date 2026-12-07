@@ -80,10 +80,18 @@ type macro =
   | Panic_macro
   | Other_macro
 
-type visibility_owner = Test_owner | Law_proof_owner | Impl_owner
+type visibility_owner = Test_owner | Impl_owner
 type range_part = Range_start | Range_stop
 type chain = Range_chain | Comparison_chain | Implication_chain
 type float_type = Float32 | Float64
+
+type proof_function_syntax =
+  | Proof_mut_parameter
+  | Proof_own_parameter
+  | Proof_lends
+  | Proof_uses
+  | Proof_cost
+  | Proof_modifies
 
 type problem =
   | Unexpected of { expected : expected; found : Token.kind }
@@ -92,6 +100,7 @@ type problem =
   | Chain_too_long of { limit : int }
   | Misspelled_cost_word of { category : cost_word; words : string list; found : string }
   | Echo_in_specification
+  | Not_in_proof_function of proof_function_syntax
   | Loop_exit_outside_loop of loop_exit
   | Loop_exit_across_lambda of loop_exit
   | Misplaced_callback_requires
@@ -100,14 +109,9 @@ type problem =
   | Misplaced_assert
   | Parameter_named_result
   | Lending_parameter_named_final
-  | Associated_type_argument of { argument : Source.span; is_law_proof : bool }
-  | Function_type_argument of { is_law_proof : bool }
-  | Constraint_on_trait of {
-      constraint_ : Source.span;
-      name : string;
-      chosen : Source.span;
-      is_law_proof : bool;
-    }
+  | Associated_type_argument of { argument : Source.span }
+  | Function_type_argument
+  | Constraint_on_trait of { constraint_ : Source.span; name : string; chosen : Source.span }
   | Function_named_old
   | Function_named_identical
   | Increment of { is_increment : bool; target : Source.span }
@@ -155,6 +159,8 @@ type problem =
   | Empty_type_arguments
   | Function_type_condition
   | Function_type_cost_bound
+  | Amortized_function_type_cost
+  | Expected_function_type_cost
   | Function_type_needs_names
   | Function_type_extra_names
   | Parenthesized_type

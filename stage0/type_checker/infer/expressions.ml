@@ -172,7 +172,7 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
             if env.specification then Types.bool
             else
               Types.Error
-                (State.report_specification_only state
+                (State.report_proof_only state
                    (Quantifier_over_type_in_code { at = Written value.id; quantifier }))
       in
       Conversions.check_against_type ~check_expression state { env with in_quantifier = true } body

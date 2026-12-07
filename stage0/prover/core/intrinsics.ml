@@ -331,7 +331,7 @@ let translate_buffer_operation (symbolic_state : State.symbolic_state) ~(site : 
       in
       Validity.check_valid symbolic_state
         (Facts.locate symbolic_state site.origin)
-        result_type built ~deep:false ~moment:Built_here;
+        result_type built ~moment:Built_here;
       built
   | Storage_address -> (
       match find_scalar_bytes element with
@@ -383,7 +383,7 @@ let translate_runtime (symbolic_state : State.symbolic_state) ~(site : Invocatio
       Facts.raise_bug "`%s`, whose semantics is its contract, read as a term"
         (Intrinsic.show_operation (Runtime runtime))
   | Crash | Handle_release | Run_test | Report_tests_to | Live_blocks | Coroutine_start
-  | Coroutine_resume | Coroutine_suspend | Tasks_spawn | Shared_new | Shared_key ->
+  | Coroutine_resume | Coroutine_suspend | Tasks_spawn | Shared_new | Shared_key | Sqlite _ ->
       Lazy.force known
 
 let translate_intrinsic (symbolic_state : State.symbolic_state) ~(site : Invocation.site)
@@ -422,26 +422,6 @@ let replace_element (symbolic_state : State.symbolic_state) element ~before ~aft
            &&& less (Symbol limit) (length before)
            &&& not_ (equal (Symbol limit) index)
            ==> equal (at after (Symbol limit)) (at before (Symbol limit))) ))
-
-let keeps_potential : Intrinsic.operation -> bool = function
-  | Scalar _
-  | Buffer
-      ( Storage_swap | Compare_bytes | Find_byte | Storage_length | Storage_at | Storage_capacity
-      | Storage_range | Storage_as | Storage_model | Array_model | Storage_address )
-  | Runtime
-      ( Crash | Handle_from | Handle_descriptor | Run_test | Report_tests_to | Live_blocks
-      | Seed_part | Environment_entry | Coroutine_resume | Coroutine_suspend | Shared_key
-      | System_is_os _ | System_is_architecture _ | Libc_number _ ) ->
-      true
-  | Buffer
-      ( Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen
-      | Storage_shorten | Storage_push | Storage_pop | Storage_insert | Storage_remove
-      | Storage_from_array | Array_from_storage )
-  | Runtime (Handle_release | Coroutine_start | Tasks_spawn | Shared_new | Shared_update | Libc _)
-    ->
-      false
-
-let make_buffer_slack (ty : Types.ty) term = Logic.Apply (Logic.Symbol.Slack ty, [ term ])
 
 let find_sequence_element (symbolic_state : State.symbolic_state) (sequence : Types.ty) =
   match Types.strip_view sequence with
@@ -514,8 +494,6 @@ let write_sequence (symbolic_state : State.symbolic_state) (sequence : Types.ty)
         write_model
           ~before:(find_sequence_model symbolic_state sequence before)
           ~after:(find_sequence_model symbolic_state sequence after);
-        Facts.assume symbolic_state
-          (Logic.equal (make_buffer_slack sequence after) (make_buffer_slack sequence before));
         after
     | _, Some _ -> Facts.raise_bug "a sequence `%s` with more than one field" (Types.show sequence)
   in

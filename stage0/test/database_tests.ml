@@ -128,9 +128,12 @@ let make_test_key name = Test_key (make_code_item name)
 let make_unit profile name = Unit (profile, make_code_item name)
 
 let rec locate_module : Path.t -> Path.module_ = function
-  | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } | Law_proof { module_; _ } ->
-      module_
-  | Method { owner; _ } | Member_constant { owner; _ } | Default { owner; _ } -> locate_module owner
+  | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } -> module_
+  | Method { owner; _ }
+  | Member_constant { owner; _ }
+  | Default { owner; _ }
+  | Law_proof { owner; _ } ->
+      locate_module owner
   | Unresolved { file; _ } -> file.module_
 
 let list_units_of definitions : Database.For_testing.computed list =
@@ -1656,9 +1659,9 @@ let () =
     [
       ( "app.main",
         Printf.sprintf
-          "use standard.core\n\n\
+          "let items: Set[Int64] = [1]\n\
            type Pair(first: UInt64%s)\n\n\
-           let point: Pair = Pair(first: core.seed().point%s)\n"
+           let point: Pair = Pair(first: items.length()%s)\n"
           fields arguments );
     ]
   in
@@ -1689,7 +1692,7 @@ let () =
      program starts reaches no item through the constant's outdated evaluation" (fun () ->
       let lookups =
         lower_after_edit
-          (make_point_program ~fields:", second: UInt64" ~arguments:", second: core.seed().scale")
+          (make_point_program ~fields:", second: UInt64" ~arguments:", second: items.length()")
       in
       match lookups.list_linked Development [ point ] with
       | [ Evaluated { item; _ } ] when Lowered.Item.equal item point -> ()
@@ -3587,4 +3590,42 @@ let () =
           if not (String.includes ~affix:"2 tests pass" output) then
             Harness.fail "expected 2 tests to pass, got:\n%s" output
       | status, output, errors ->
-          Harness.fail "exited with status %d (stdout: %S, stderr: %S)" status output errors)
+          Harness.fail "exited with status %d (stdout: %S, stderr: %S)" status output errors);
+  Harness.test
+    "adding and removing a use for an extension trait updates Check_body and Check_imports"
+    (fun () ->
+      let ext =
+        ( "app.ext",
+          "public trait Extended {\n\
+          \  fn doubled(self) -> Int64\n\
+           }\n\n\
+           impl Extended for Int64 {\n\
+          \  fn doubled(self) -> Int64 {\n\
+          \    self\n\
+          \  }\n\
+           }\n" )
+      in
+      let without_use =
+        [ ext; ("app.main", "public fn caller(x: Int64) -> Int64 {\n  x.doubled()\n}\n") ]
+      and with_use =
+        [
+          ext;
+          ("app.main", "use app.ext\n\npublic fn caller(x: Int64) -> Int64 {\n  x.doubled()\n}\n");
+        ]
+      and with_unused_use =
+        [ ext; ("app.main", "use app.ext\n\npublic fn caller(x: Int64) -> Int64 {\n  x\n}\n") ]
+      in
+      let hot = build without_use in
+      let main_file = Support.parse_file "app.main" in
+      (match Support.list_codes (Database.list_file_diagnostics hot main_file) with
+      | [ "types.unknown_member" ] -> ()
+      | codes -> Harness.fail "before use: [%s]" (String.concat "; " codes));
+      ignore (propagate hot ~before:without_use ~after:with_use);
+      (match Database.list_file_diagnostics hot main_file with
+      | [] -> ()
+      | diagnostics ->
+          Harness.fail "with use: [%s]" (String.concat "; " (Support.list_codes diagnostics)));
+      ignore (propagate hot ~before:with_use ~after:with_unused_use);
+      match Support.list_codes (Database.list_file_diagnostics hot main_file) with
+      | [ "resolve.unused_import" ] -> ()
+      | codes -> Harness.fail "after removing call: [%s]" (String.concat "; " codes))

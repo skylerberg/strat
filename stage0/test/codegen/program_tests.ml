@@ -787,3 +787,28 @@ let () =
       let status, output, _ = Codegen_support.run_main Fixtures.Program.report_unless_quiet in
       Codegen_support.expect_int ~expected:0 status;
       Codegen_support.expect_string ~expected:"count 1\ncount 2\n" output)
+
+let list_linked_libraries program =
+  let command, arguments =
+    match Codegen_support.host.os with
+    | Macos -> ("otool", [ "-L"; program ])
+    | Linux -> ("ldd", [ program ])
+  in
+  match Process.run command arguments with
+  | 0, output, _ -> output
+  | status, out, err -> Codegen_support.fail "%s exited with %d:\n%s%s" command status out err
+
+let () =
+  Codegen_support.test "only a program that uses standard.sqlite links libsqlite3" (fun () ->
+      let plain_program = Codegen_support.build_main Fixtures.Program.report_unless_quiet in
+      let plain_libraries = list_linked_libraries plain_program in
+      if String.includes ~affix:"sqlite3" plain_libraries then
+        Codegen_support.fail "a program without sqlite linked libsqlite3:\n%s" plain_libraries;
+      let sqlite_program = Codegen_support.build_main Fixtures.Program.sqlite_memory_query in
+      let sqlite_libraries = list_linked_libraries sqlite_program in
+      if not (String.includes ~affix:"sqlite3" sqlite_libraries) then
+        Codegen_support.fail "a program with sqlite did not link libsqlite3:\n%s" sqlite_libraries;
+      let status, output, errors = Process.run sqlite_program [] in
+      Codegen_support.expect_int ~expected:0 status;
+      Codegen_support.expect_string ~expected:"" errors;
+      Codegen_support.expect_string ~expected:"sum 42\n" output)

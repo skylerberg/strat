@@ -317,7 +317,7 @@ let () =
       let compile_objects () =
         match
           C_compiler.For_testing.compile_objects c_compiler Development
-            [ C_compiler.make_source ~name:"one" "int one(void) { return 1; }\n" ]
+            [ C_compiler.make_source ~name:"one" Code "int one(void) { return 1; }\n" ]
         with
         | Ok [ path ] -> path
         | Ok _ -> failwith "one source made several objects"
@@ -343,7 +343,7 @@ let () =
       match
         C_compiler.For_testing.compile_objects c_compiler Release
           [
-            C_compiler.make_source ~name:"one"
+            C_compiler.make_source ~name:"one" Code
               "#line 3 \"example/main.truss\"\nint one(void) { return 1; }\n";
           ]
       with
@@ -375,7 +375,7 @@ let () =
       match
         C_compiler.For_testing.compile_objects c_compiler Release
           [
-            C_compiler.make_source ~name:"one"
+            C_compiler.make_source ~name:"one" Code
               "#line 3 \"example/main.truss\"\nint one(void) { return 1; }\n";
           ]
       with
@@ -398,7 +398,7 @@ let () =
       match
         C_compiler.For_testing.compile_objects c_compiler Release
           [
-            C_compiler.make_source ~name:"startup"
+            C_compiler.make_source ~name:"startup" Code
               (Startup.render_program_start "truss_entry" ~initializers:[]);
           ]
       with
@@ -408,6 +408,94 @@ let () =
             Codegen_support.fail "the object does not name <runtime>";
           if String.includes ~affix:"<stdin>" object_bytes then
             Codegen_support.fail "the object names <stdin>"
+      | Ok _ -> failwith "one source made several objects"
+      | Error message -> failwith message)
+
+let is_link_time_optimized path =
+  let object_bytes = In_channel.with_open_bin path In_channel.input_all in
+  String.starts_with ~prefix:"BC\xc0\xde" object_bytes
+  || String.starts_with ~prefix:"\xde\xc0\x17\x0b" object_bytes
+  || String.includes ~affix:".gnu.lto_" object_bytes
+
+let compile_release_objects directory_name sources =
+  let directory = Filename.concat (Lazy.force Codegen_support.scratch) directory_name in
+  let c_compiler =
+    match C_compiler.find ~x86_64_level:X86_64_level.default ~objects:directory () with
+    | Ok c_compiler -> c_compiler
+    | Error message -> failwith message
+  in
+  match C_compiler.For_testing.compile_objects c_compiler Release sources with
+  | Ok paths -> paths
+  | Error message -> failwith message
+
+let () =
+  Codegen_support.test
+    "release data compiles to a native object, so no module imports its constants at link time"
+    (fun () ->
+      match
+        compile_release_objects "data-objects"
+          [
+            C_compiler.make_source ~name:"code" Code "int one(void) { return 1; }\n";
+            C_compiler.make_source ~name:"data" Data "const int two = 2;\n";
+          ]
+      with
+      | [ code; data ] ->
+          if not (is_link_time_optimized code) then
+            Codegen_support.fail "the object of code is not optimized at link time";
+          if is_link_time_optimized data then
+            Codegen_support.fail "the object of data is optimized at link time"
+      | _ -> failwith "two sources did not make two objects")
+
+let () =
+  Codegen_support.test "a release object of code is not reused for the same text compiled as data"
+    (fun () ->
+      let text = "const int two = 2;\n" in
+      match
+        compile_release_objects "code-and-data-objects"
+          [
+            C_compiler.make_source ~name:"code" Code text;
+            C_compiler.make_source ~name:"data" Data text;
+          ]
+      with
+      | [ code; data ] ->
+          if code = data then Codegen_support.fail "code and data share the object %s" code
+      | _ -> failwith "two sources did not make two objects");
+  Codegen_support.test "a shared precompiled header compiles batch units without leaking its path"
+    (fun () ->
+      let directory = Filename.concat (Lazy.force Codegen_support.scratch) "pch-objects" in
+      let c_compiler =
+        match C_compiler.find ~x86_64_level:X86_64_level.default ~objects:directory () with
+        | Ok c_compiler -> c_compiler
+        | Error message -> failwith message
+      in
+      let header_reads = ref 0 in
+      let shared_header () =
+        incr header_reads;
+        "#line 1 \"<generated>\"\n\
+         typedef __UINT64_TYPE__ uint64_t;\n\
+         struct shared_pair { uint64_t a; uint64_t b; };\n"
+      in
+      let sources =
+        [
+          C_compiler.make_source ~uses_header:true ~name:"batch" Code
+            "#line 3 \"example/main.truss\"\n\
+             uint64_t sum(struct shared_pair p) { return p.a + p.b; }\n";
+        ]
+      in
+      match C_compiler.For_testing.compile_objects ~shared_header c_compiler Release sources with
+      | Ok [ path ] -> (
+          Codegen_support.expect_int ~expected:1 !header_reads;
+          let object_bytes = In_channel.with_open_bin path In_channel.input_all in
+          if not (String.includes ~affix:"example/main.truss" object_bytes) then
+            Codegen_support.fail "the object does not name example/main.truss";
+          if String.includes ~affix:directory object_bytes then
+            Codegen_support.fail "the object names %s" directory;
+          match
+            C_compiler.For_testing.compile_objects ~shared_header c_compiler Release sources
+          with
+          | Ok [ _ ] -> Codegen_support.expect_int ~expected:1 !header_reads
+          | Ok _ -> failwith "one source made several objects"
+          | Error message -> failwith message)
       | Ok _ -> failwith "one source made several objects"
       | Error message -> failwith message)
 
@@ -490,7 +578,7 @@ let () =
             C_compiler.build_executable
               (Lazy.force Codegen_support.c_compiler)
               profile
-              ~sources:[ C_compiler.make_source ~name:"the program" large_frame_program ]
+              ~sources:[ C_compiler.make_source ~name:"the program" Code large_frame_program ]
               ~output
           with
           | Error message -> failwith message
@@ -551,7 +639,7 @@ let () =
           match
             C_compiler.For_testing.compile_objects c_compiler Development
               [
-                C_compiler.make_source ~name:"successor"
+                C_compiler.make_source ~name:"successor" Code
                   "void truss_signed_arithmetic_wraps(void);\n\
                    void truss_compare_successor(long long value) {\n\
                   \  if (!(value + 1 > value)) truss_signed_arithmetic_wraps();\n\

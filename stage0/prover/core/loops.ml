@@ -32,7 +32,6 @@ type for_loop = {
   element_call : (State.symbolic_state -> Logic.term) option;
   bind_element : State.symbolic_state -> Logic.term -> State.symbolic_state;
   compute_changed_in : State.symbolic_state -> State.changed_part list;
-  compute_changed_by_body : State.symbolic_state -> State.changed_part list;
   run_body :
     State.symbolic_state -> Logic.term -> State.symbolic_state list * State.symbolic_state list;
   bind_parts : State.symbolic_state -> State.symbolic_state;
@@ -87,11 +86,10 @@ let assume_invariants (symbolic_state : State.symbolic_state) clauses =
       Facts.assume symbolic_state term)
     (Validity.list_invariants clauses)
 
-let start_loop ?holds (symbolic_state : State.symbolic_state) ~entry clauses ~changed ~bind_parts
+let start_loop (symbolic_state : State.symbolic_state) ~entry clauses ~changed ~bind_parts
     ~prepare_head =
   check_loop_clauses entry clauses ~moment:On_entry;
-  let holds = Option.value holds ~default:changed in
-  let costs = Loop_costs.enter symbolic_state ~entry clauses ~holds ~changed in
+  let costs = Loop_costs.enter symbolic_state ~entry clauses ~changed in
   let havocked, preserved = Kernel.havoc symbolic_state changed in
   let head, iterations, prepared = prepare_head (bind_parts havocked) costs in
   let head = Loop_costs.enter_head head costs ~iterations in
@@ -257,14 +255,12 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
     else None
   in
   let entry_model = find_model symbolic_state in
-  let contract =
-    match next.target with
-    | Definition { trait_method = Some _; contract = Some contract; _ } -> contract
-    | Definition { trait_method = Some _; contract = None; _ } ->
-        Facts.raise_unsupported location (Unreadable_cursor cursor_type)
-    | Definition _ | Function_value | Intrinsic _ ->
-        Facts.raise_bug "a loop over `%s` pulls no `Cursor`" (Types.show cursor_type)
-  in
+  (match next.target with
+  | Definition { trait_method = Some _; contract = Some _; _ } -> ()
+  | Definition { trait_method = Some _; contract = None; _ } ->
+      Facts.raise_unsupported location (Unreadable_cursor cursor_type)
+  | Definition _ | Function_value | Intrinsic _ ->
+      Facts.raise_bug "a loop over `%s` pulls no `Cursor`" (Types.show cursor_type));
   let option_type =
     Types.Named { path = Well_known.make_path Option; arguments = [ Types.Type element_type ] }
   in
@@ -288,29 +284,9 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
       entry_measure
     |> Option.to_list
   in
-  let next_costs =
-    List.concat_map
-      (fun (clauses : State.clauses) -> clauses.costs)
-      (Contracts.list_clause_sets contract)
-  in
-  let states_only_amortized_cost =
-    List.exists
-      (fun (cost : Mir.cost) ->
-        cost.amortized
-        && not
-             (List.exists
-                (fun (other : Mir.cost) -> (not other.amortized) && other.resource = cost.resource)
-                next_costs))
-      next_costs
-  in
-  let holds =
-    if states_only_amortized_cost then for_loop.compute_changed_in symbolic_state
-    else for_loop.compute_changed_by_body symbolic_state
-  in
   let start, head, iterations, (before, count) =
-    start_loop ~holds symbolic_state ~entry clauses
-      ~changed:(for_loop.compute_changed_in symbolic_state) ~bind_parts:for_loop.bind_parts
-      ~prepare_head:(fun head _ ->
+    start_loop symbolic_state ~entry clauses ~changed:(for_loop.compute_changed_in symbolic_state)
+      ~bind_parts:for_loop.bind_parts ~prepare_head:(fun head _ ->
         let before = declare_visited head element_type in
         let count = Models.make_sequence_length element_type before in
         let with_visited_head = State.with_visited head (Some before) in
@@ -337,7 +313,6 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
             origin = Some next_origin;
             passed_place = Some cursor_access;
             type_ = cursor_type;
-            declared_type = cursor_type;
             term = cursor;
             is_lent_capture = false;
           };
@@ -347,7 +322,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
     | None -> Facts.raise_bug "`Cursor.next` did not return"
   in
   let some_variant = Some (Well_known.show_variant Option_some) in
-  let has_another = Logic.Is (Encoding.make_constructor_symbol option_type some_variant, pulled) in
+  let has_another = Logic.is (Encoding.make_constructor_symbol option_type some_variant) pulled in
   let inside = State.restrict after has_another in
   let element =
     Values.project_field inside option_type some_variant
@@ -359,7 +334,6 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
       oblige_next_gives_the_model after location ~element:element_type ~has_another ~pulled:element
         ~model ~model_after
   | _ -> ());
-  Validity.assume_valid inside element_type element;
   let through = Intrinsics.append_element inside element_type before element in
   let advance (target : State.symbolic_state) =
     let now = cursor_access.read after in
@@ -372,6 +346,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
       (Loop_costs.spend_step (advance (State.restrict head has_another)))
       symbolic_state.visited
   in
+  Validity.assume_valid inside element_type element;
   let ends, breaks = for_loop.run_body inside element in
   finish_loop symbolic_state ~at:for_loop.for_at clauses
     (Termination.read_loop_measure clauses ~head)

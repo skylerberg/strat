@@ -29,9 +29,6 @@ module Symbol = struct
     | Capacity of Types.ty
     | Range_of of Types.ty
     | Model of Types.ty
-    | Slack of Types.ty
-    | Potential of Types.ty
-    | Potential_measure of Types.ty
     | Block_bytes of { type_ : Types.ty; variant : string option }
     | Callback_cost of { metric : Language.Metric.t; sort : sort }
     | Method_cost of {
@@ -143,11 +140,19 @@ let list_children = function
   | Forall (_, triggers, body) -> triggers @ [ body ]
   | Exists (_, body) -> [ body ]
 
+let is constructor argument =
+  match (constructor, argument) with
+  | ( Symbol.Constructor { type_; variant },
+      Apply (Symbol.Constructor { type_ = built_type; variant = built_variant }, _) )
+    when Types.equal type_ built_type ->
+      Boolean (variant = built_variant)
+  | _ -> Is (constructor, argument)
+
 let map_children transform = function
   | (Symbol _ | Integer _ | Boolean _ | Bits _) as term -> term
   | Apply (name, arguments) -> Apply (name, List.map transform arguments)
   | Operation (operator, arguments) -> Operation (operator, List.map transform arguments)
-  | Is (constructor, argument) -> Is (constructor, transform argument)
+  | Is (constructor, argument) -> is constructor (transform argument)
   | Forall (bound, triggers, body) -> Forall (bound, List.map transform triggers, transform body)
   | Exists (bound, body) -> Exists (bound, transform body)
 
@@ -372,7 +377,7 @@ let rec show_symbol : symbol -> string = function
   | Generic_value { owner; name } -> Printf.sprintf "generic.%s.%s" (Path.show owner) name
   | Literal { type_; value } ->
       let rec show_literal : Language.Literal.t -> string = function
-        | Text text -> Printf.sprintf "%S" text
+        | Text text -> Truss_literal.quote text
         | Elements elements -> "[" ^ String.concat ", " (List.map show_literal elements) ^ "]"
       in
       Printf.sprintf "literal.%s.%s" (Types.show type_) (show_literal value)
@@ -397,9 +402,6 @@ let rec show_symbol : symbol -> string = function
   | Capacity ty -> "capacity." ^ Types.show ty
   | Range_of sequence -> "range_of." ^ Types.show sequence
   | Model ty -> "model." ^ Types.show ty
-  | Slack ty -> "slack." ^ Types.show ty
-  | Potential ty -> "potential." ^ Types.show ty
-  | Potential_measure ty -> "potential.measure." ^ Types.show ty
   | Block_bytes { type_; variant } -> "bytes." ^ Types.show type_ ^ "." ^ show_variant variant
   | Callback_cost { metric; sort } -> Language.Metric.show metric ^ "." ^ show_sort sort
   | Method_cost { metric; method_; trait_arguments; self_type } ->
@@ -492,6 +494,7 @@ let multiply left right =
 let compare_integers operator holds_for_order left right =
   match (left, right) with
   | Integer x, Integer y -> Boolean (holds_for_order (Z.compare x y))
+  | _ when left == right || left = right -> Boolean (holds_for_order 0)
   | _ -> Operation (operator, [ left; right ])
 
 let less = compare_integers Less (fun order -> order < 0)
@@ -834,8 +837,29 @@ let list_triggers ~is_triggering variables body =
 let forall ?(trigger = []) (variables, body) =
   match variables with [] -> body | _ -> Forall (variables, trigger, body)
 
+let add_limited_triggers ~is_triggering variables triggers =
+  let has_only_scalar_variables =
+    List.for_all (fun (_, sort) -> sort = Int || sort = Bool) variables
+  in
+  if not has_only_scalar_variables then triggers
+  else
+    let rec replace_with_limited = function
+      | Apply (Symbol.Function { callee; type_arguments }, arguments)
+        when is_triggering (Symbol.Limited { callee; type_arguments }) ->
+          Apply (Symbol.Limited { callee; type_arguments }, List.map replace_with_limited arguments)
+      | term -> map_children replace_with_limited term
+    in
+    List.concat_map
+      (fun terms ->
+        let limited = List.map replace_with_limited terms in
+        if limited = terms then [ terms ] else [ terms; limited ])
+      triggers
+
 let choose_triggers ~is_triggering variables trigger body =
-  match trigger with [] -> list_triggers ~is_triggering variables body | terms -> [ terms ]
+  match trigger with
+  | [] ->
+      add_limited_triggers ~is_triggering variables (list_triggers ~is_triggering variables body)
+  | terms -> [ terms ]
 
 let make_triggering_test declarations =
   let functions = Symbol_table.create 64 in
@@ -1011,6 +1035,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
   in
   let rec fact_need fact symbols =
     match fact with
+    | Boolean false -> `Always
     | Operation (Implies, [ _; (Forall _ as inner) ]) -> fact_need inner symbols
     | Forall _ when is_written fact -> `Any_symbol symbols
     | Forall (variables, trigger, body) -> (
@@ -1069,6 +1094,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
   Array.iteri
     (fun index (_, need) ->
       match need with
+      | `Always -> ready_facts := index :: !ready_facts
       | `Any_symbol symbols ->
           if List.exists (Symbol_table.mem reached) symbols then
             ready_facts := index :: !ready_facts

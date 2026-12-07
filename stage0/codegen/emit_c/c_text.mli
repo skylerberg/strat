@@ -11,7 +11,6 @@ type reference =
   | Type_name of key
   | Site of Lowered.site
   | Local of Lowered.local
-  | Byte_constant of int
   | Nested_function of int
   | Nested_body of int
   | Static of int
@@ -24,8 +23,9 @@ type t =
   | Name of reference
   | Concat of t list
   | Line_control of Lowered.site option
+  | Development_only of t
 
-type segment = { site : Lowered.site option; text : string }
+type segment = { site : Lowered.site option; is_development_only : bool; text : string }
 
 val empty : t
 val ( ++ ) : t -> t -> t

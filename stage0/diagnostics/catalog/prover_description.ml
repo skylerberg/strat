@@ -181,45 +181,24 @@ let describe_unbounded = function
              (match callees with [ _ ] -> "states" | _ -> "state")
              clause)
         :: advice
-  | Changing_cost { is_amortized; call; values } -> (
-      let cost, dependency =
-        if is_amortized then ("amortized cost", "the potential of ") else ("cost", "")
-      in
+  | Changing_cost { call; values } -> (
       match values with
       | [] ->
           [
-            Text (Printf.sprintf "The prover cannot bound the %s of `" cost);
+            Text "The prover cannot bound the cost of `";
             quote_in call;
             Text
               "` by the values this loop does not mutate, so it cannot count the loop's cost: give \
                the loop a `cost` clause.";
           ]
       | values ->
-          Description.Text (Printf.sprintf "The %s of `" cost)
-          :: quote_in call
-          :: Text ("` depends on " ^ dependency)
+          Description.Text "The cost of `" :: quote_in call :: Text "` depends on "
           :: join_with_and (List.map describe_changed_part values)
           @ [
               Text
                 ", which this loop changes, so the prover cannot bound the cost of an iteration by \
                  the values the loop does not mutate. Give the loop a `cost` clause.";
             ])
-  | Uncounted_potential { metric; callee; call; is_editable } ->
-      let metric = Language.Metric.show metric in
-      let callee = Printf.sprintf "`%s`" (show_callee callee) in
-      [
-        Text
-          (Printf.sprintf "%s states no `cost amortized %s`, so the prover counts `" callee metric);
-        quote_in call;
-        Text
-          (Printf.sprintf
-             "` at its plain cost plus the change in potential of the values it mutates or \
-              returns. The prover cannot bound that change by the values this loop does not \
-              mutate.%s"
-             (if is_editable then
-                Printf.sprintf " Give %s a `cost amortized %s` clause." callee metric
-              else ""));
-      ]
   | Unbounded_iteration ->
       say
         "The prover cannot bound the cost of one iteration of this loop by the values the loop \
@@ -295,20 +274,19 @@ let describe_obligation = function
           say
             (Printf.sprintf "Naming `%s` as a value reaches back here, and %s" (Path.show path)
                without_smaller_part))
-  | Recursion_may_not_end { call; is_self_call = true } ->
-      describe_recursive_call call
-      @ [
-          Text
-            " may not end: give the function a `decreases` clause for the prover to show that the \
-             recursion ends.";
-        ]
-  | Recursion_may_not_end { call; is_self_call = false } ->
+  | Recursion_may_not_end { edge = Direct_call call } ->
       capitalize (describe_call call)
       @ [
           Text
             " may not end: it calls back here, and both need a `decreases` clause for the prover \
              to show that the recursion ends.";
         ]
+  | Recursion_may_not_end { edge = Function_value path } ->
+      say
+        (Printf.sprintf
+           "Naming `%s` as a value reaches back here, and the recursion may not end: both \
+            functions need a `decreases` clause for the prover to show that the recursion ends."
+           (Path.show path))
   | Uncompared_recursion { call } ->
       capitalize (describe_call call)
       @ [
@@ -316,8 +294,11 @@ let describe_obligation = function
             " may not end: it calls back here, and the prover reads the call without the callee's \
              `decreases` clause.";
         ]
-  | Measure_may_not_decrease { call; measures } ->
-      capitalize (describe_call call)
+  | Measure_may_not_decrease { edge; measures } ->
+      (match edge with
+        | Direct_call call -> capitalize (describe_call call)
+        | Function_value path ->
+            [ Description.Text (Printf.sprintf "Naming `%s` as a value" (Path.show path)) ])
       @ Description.Text " may not decrease `"
         :: join ", " (List.map (fun measure -> [ quote_in measure ]) measures)
       @ [ Text "`." ]
@@ -328,13 +309,6 @@ let describe_obligation = function
             " reaches back here through code that its `impl` inherits from its trait. No measure \
              can be stated for that code, so the recursion cannot be shown to end.";
         ]
-  | Recursion_through_argument (Function_value path) ->
-      say
-        (Printf.sprintf
-           "Naming `%s` as a value reaches back here, and no `decreases` clause is compared \
-            through a function value, so the recursion cannot be shown to end: write it as a \
-            direct call, or leave out the `decreases` clauses for the prover to compare parts."
-           (Path.show path))
   | Recursion_through_argument (Dictionary_through_call { call; owner }) ->
       capitalize (describe_call call)
       @ [
@@ -768,8 +742,7 @@ let advise_other_ways : Diagnostic.Code.prover -> _ = function
   | _ -> []
 
 let show_construct = function
-  | Prover.Potential_of_elements -> "the potential of a collection's elements"
-  | Metric_of_non_trait_method metric ->
+  | Prover.Metric_of_non_trait_method metric ->
       Printf.sprintf "the %s of a function that is not a trait's method"
         (Language.Metric.show metric)
   | Calls_target -> "this `calls` target"

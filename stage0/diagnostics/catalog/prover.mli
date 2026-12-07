@@ -40,8 +40,9 @@ type passage =
   | Dictionary of { owner : Path.t; incomparable : incomparable option }
   | Function_value of Path.t
 
+type recursive_edge = Direct_call of call | Function_value of Path.t
+
 type higher_order_recursion =
-  | Function_value of Path.t
   | Dictionary_through_call of { call : call; owner : Path.t }
   | Dictionary_through_name of { path : Path.t; owner : Path.t }
   | Handler of Path.t
@@ -65,13 +66,7 @@ type unbounded =
       editable : Path.t list;
       counts_units : bool;
     }
-  | Changing_cost of { is_amortized : bool; call : quoted; values : changed_part list }
-  | Uncounted_potential of {
-      metric : Language.Metric.t;
-      callee : Path.t;
-      call : quoted;
-      is_editable : bool;
-    }
+  | Changing_cost of { call : quoted; values : changed_part list }
   | Unbounded_iteration
 
 type postcondition_moment = At_return | Where_lent | At_lend_end
@@ -95,9 +90,9 @@ type obligation =
   | Bit_vector_assertion_may_fail of { clause : quoted }
   | Desugared_assertion_may_fail of { call : call }
   | Recursion_without_smaller_part of { call : call; passage : passage; is_self_call : bool }
-  | Recursion_may_not_end of { call : call; is_self_call : bool }
+  | Recursion_may_not_end of { edge : recursive_edge }
   | Uncompared_recursion of { call : call }
-  | Measure_may_not_decrease of { call : call; measures : quoted list }
+  | Measure_may_not_decrease of { edge : recursive_edge; measures : quoted list }
   | Recursion_through_impl of { call : call; impl : recursion_impl }
   | Recursion_through_argument of higher_order_recursion
   | Constant_cycle of { cyclic : Path.t; dependency : dependency }
@@ -155,7 +150,6 @@ type obligation =
   | Generated_check_may_fail of { check : Ghost.generated_check; moment : moment option }
 
 type construct =
-  | Potential_of_elements
   | Metric_of_non_trait_method of Language.Metric.t
   | Calls_target
   | Elements_of of Types.ty

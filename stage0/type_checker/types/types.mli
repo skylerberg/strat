@@ -50,7 +50,7 @@ and capability =
 and condition = bound_condition list
 and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = private capability list
-and cost = { amortized : bool; expected : bool; resource : resource; bound : cost_bound }
+and cost = { resource : resource; bound : cost_bound }
 and modified = { position : int; field_path : string list; is_elements : bool }
 
 and resource =
@@ -183,7 +183,7 @@ val map_capability_types :
 
 val map : ?map_capabilities:(capability_set -> capability_set) -> (ty -> ty option) -> ty -> ty
 val exists : ?resolve:(ty -> ty) -> (ty -> bool) -> ty -> bool
-val find_specification_only_type : ty -> ty option
+val find_proof_only_type : ty -> ty option
 val contains_capability_variable : capability_set -> bool
 val has_unsolved_capabilities : capability_set -> bool
 val equal : ty -> ty -> bool
@@ -225,7 +225,7 @@ type signature = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
-  specification_only : bool;
+  is_proof_only : bool;
   capture_free_parameters : string list;
 }
 

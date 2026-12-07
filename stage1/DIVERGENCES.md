@@ -131,7 +131,6 @@ probe, so the test has nothing to read.
 | "explicit type arguments give exactly the function's own" | As above. | Regression |
 | "a goal whose output cannot be inferred reports no later failure" | stage1 reports `types.unknown_member` before `types.cannot_infer`, in the other order. | Neutral |
 | "a local used as two types is one error, at the second use" | stage1 reports a mismatch at every later use. | Regression |
-| "a lending method lends a place in each branch, and a diverging branch lends nothing" | stage1 rejects the lend of a diverging branch with `types.lent_value`. | Regression |
 | "an `own` loop over an `IntoCursor` impl whose `Cursor` is no cursor reports only the impl" | stage1 also reports `types.not_iterable` at the loop. | Regression |
 | "an operator chooses the impl by both operands" | stage1's core form holds no call at the operator's node, so the impl that both operands choose is not recorded there. | Regression |
 | "an ordering on Self in a trait's law is its compare" | stage1's core form of `<` on `Self` calls another method than the trait's `compare`. | Regression |
@@ -157,7 +156,6 @@ probe, so the test has nothing to read.
 | "a specification learns nothing from a function value that may abort" | As above. | Regression |
 | "a specification learns nothing from a result past the allocation limit" | As above. | Regression |
 | "a specification-only function learns nothing from a function that may abort" | As above. | Regression |
-| "a var changed through a field passed mut must meet its invariant" | stage1 does not check a type's invariant after a field of a `var` is changed through a `mut` argument. | Regression |
 | "an ensures that an early return breaks is reported at the `?` that returns" | stage1 reports the failed `ensures` without citing the clause. | Regression |
 | "an ensures that the `else` of a `let ... else` breaks is reported at its `return`" | stage1 also reports a failure at the binding, and cites no clause. | Regression |
 | "concurrent early exits preserve invariants of disjoint fields and allow sibling races" | stage1 reports the `ensures` at two returns where stage0 reports it at one. | Regression |
@@ -191,9 +189,8 @@ probe, so the test has nothing to read.
 | "a release unit puts each call on the line of the Truss call" | stage1's release unit puts a call's `#line` on the line of the enclosing function, not the line of the Truss call. | Regression |
 | "moving a definition changes only the line numbers of its release unit" | As above. | Regression |
 | "every C line of an allocating assignment is on the line of its Truss call" | stage1 puts the allocation of an allocating assignment on the line before the Truss call's. | Regression |
-| "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration" | stage1 rejects the lending method with `types.lent_value`. | Regression |
+| "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration" | stage1 accepts the lending method since it stopped reporting `types.lent_value` at a diverging tail. Whether the code it generates meets the claim has not been checked. | Regression |
 | "a call of a lending method that never lends compiles, and the code after it is unreachable" | As above. | Regression |
-| "a program whose capability method lends is not built yet" | stage1 stops with the compiler bug "capability method current cannot lend" instead of refusing the build. | Regression |
 | "a program waits for the signals it is sent" | stage1's program ends with the signal it is sent instead of waiting for it. | Regression |
 | "Shared's operations need Tasks except directly in a method of a capability's impl, and its value must be Storable" | stage1 reports only the unmet `Storable` bound, and not the uses of `Tasks` outside a method of a capability's impl. | Regression |
 | "the modules' tests build" | stage1 rejects the standard library's module tests with `types.not_a_value` at methods with type arguments, and with `types.lent_value`. | Regression |

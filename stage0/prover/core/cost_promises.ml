@@ -19,7 +19,7 @@ let is_bounded query counter =
   List.mem counter (Query.read_private_state query private_state).bounded_counters
 
 let list_promises (environment : State.environment) (query : Query.t) (source : State.source) locals
-    (costs : Mir.cost list) ~inherited ~counts_provider_potential =
+    (costs : Mir.cost list) ~inherited =
   List.filter_map
     (fun (cost : Mir.cost) ->
       match Costs.find_resource cost ~locals with
@@ -27,16 +27,7 @@ let list_promises (environment : State.environment) (query : Query.t) (source : 
           Facts.raise_unsupported (Facts.locate_source environment source cost.origin) Calls_target
       | Some resource ->
           let counting = Costs.classify_counting cost in
-          let counter =
-            {
-              Costs.resource;
-              counting;
-              amortized =
-                (cost.amortized
-                || counts_provider_potential && counting = Units
-                   && match resource with Metric _ -> true | Calls _ -> false);
-            }
-          in
+          let counter = { Costs.resource; counting; amortized = cost.amortized } in
           let private_state = Query.read_private_state query private_state in
           (match (cost.resource, resource) with
           | Calls (Function_parameter local), Calls (Through term) ->

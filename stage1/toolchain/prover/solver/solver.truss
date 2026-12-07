@@ -2,6 +2,7 @@ use prover.logic
 use standard.cryptography
 use standard.processes
 use standard.streams
+use standard.tasks
 
 fn version() -> view String {
   "5.3.3"
@@ -58,8 +59,10 @@ type Coprocess(
 
 public opaque type Solver(
   program: String,
-  coprocess: Option[Coprocess],
-  queries_run: UInt64,
+  idle: tasks.Channel[Coprocess],
+  permits: tasks.Limiter,
+  queries_run: tasks.Cell[UInt64],
+  worker_count: UInt64,
 )
 
 fn is_whitespace(byte: UInt8) -> Bool {
@@ -296,18 +299,21 @@ fn format_not_run_error(program: String) -> String {
 }
 
 public fn find() -> Result[Solver, String]
-  uses Environment, Processes, Handles, Panic, RunForever
+  uses Environment, Processes, Handles, Panic, RunForever, Tasks
 {
   let program = match Environment.variable("TRUSS_Z3") {
     Some(value) => if value.is_empty() { "z3" } else { own value }
     None => "z3"
   }
-  start_program(own program)
+  let processor_count = Environment.platform().processor_count
+  let workers = if processor_count > 0 { processor_count } else { 1 }
+  start_program(own program, worker_count: workers)
 }
 
-fn start_program(program: own String) -> Result[Solver, String]
-  uses Processes, Handles, Panic, RunForever
+fn start_program(program: own String, worker_count: UInt64 = 1) -> Result[Solver, String]
+  uses Processes, Handles, Panic, RunForever, Tasks
 {
+  let bounded_workers = if worker_count > 0 { worker_count } else { 1 }
   var coprocess = match start_z3(program) {
     Ok(started) => own started
     Err(_) => return Err(format_not_run_error(program))
@@ -318,7 +324,15 @@ fn start_program(program: own String) -> Result[Solver, String]
       match read_version(output) {
         Some(actual) => {
           if actual == version() {
-            Ok(Solver(program: own program, coprocess: Some(own coprocess), queries_run: 0))
+            let idle = tasks.Channel[Coprocess].new(capacity: bounded_workers)
+            let _ = idle.send(own coprocess)
+            Ok(Solver(
+              program: own program,
+              idle: own idle,
+              permits: tasks.Limiter.new(permits: bounded_workers),
+              queries_run: tasks.Cell.new(0),
+              worker_count: bounded_workers,
+            ))
           } else {
             stop_coprocess(own coprocess)
             Err(
@@ -341,39 +355,54 @@ fn start_program(program: own String) -> Result[Solver, String]
   }
 }
 
-public fn Solver.count_queries_run(self) -> UInt64 {
-  self.queries_run
+public fn Solver.worker_count(self) -> UInt64 {
+  self.worker_count
 }
 
-public fn stop(solver: mut Solver)
-  uses Handles
+public fn Solver.count_queries_run(self) -> UInt64
+  uses Tasks
 {
-  match mut solver.coprocess.take() {
-    Some(coprocess) => stop_coprocess(own coprocess)
-    None => {}
+  self.queries_run.read(fn(count) { count })
+}
+
+public fn stop(solver: Solver)
+  uses Handles, Tasks
+{
+  solver.idle.close()
+  for _ in 0..solver.worker_count {
+    match solver.idle.try_receive() {
+      Some(coprocess) => stop_coprocess(own coprocess)
+      None => break
+    }
   }
 }
 
-fn answer_from(solver: mut Solver, input: String) -> String
-  uses Processes, Handles, Panic, RunForever
+fn answer_from(solver: Solver, input: String) -> String
+  uses Processes, Handles, Panic, RunForever, Tasks
 {
-  var coprocess = match mut solver.coprocess.take() {
-    Some(existing) => own existing
-    None => match start_z3(solver.program) {
-      Ok(started) => own started
-      Err(_) => Panic.crash("Solver: `${solver.program}` could not be started")
+  match solver.permits.hold(fn() {
+    var coprocess = match solver.idle.try_receive() {
+      Some(existing) => own existing
+      None => match start_z3(solver.program) {
+        Ok(started) => own started
+        Err(_) => Panic.crash("Solver: `${solver.program}` could not be started")
+      }
     }
-  }
-  let message = "${input}${echo_end_of_answer()}(reset)\n"
-  match converse(mut coprocess, text: message, until: end_of_answer().copy()) {
-    Ok(output) => {
-      solver.coprocess = Some(own coprocess)
-      output
+    let message = "${input}${echo_end_of_answer()}(reset)\n"
+    match converse(mut coprocess, text: message, until: end_of_answer().copy()) {
+      Ok(output) => {
+        let _ = solver.idle.send(own coprocess)
+        solver.queries_run.update(fn(count: mut UInt64) { count = count.saturating_add(1) })
+        output
+      }
+      Err(output) => {
+        stop_coprocess(own coprocess)
+        Panic.crash("Solver: Z3 stopped without answering a query, after writing `${output.trim()}`")
+      }
     }
-    Err(output) => {
-      stop_coprocess(own coprocess)
-      Panic.crash("Solver: Z3 stopped without answering a query, after writing `${output.trim()}`")
-    }
+  }) {
+    Some(output) => own output
+    None => Panic.crash("Solver: Z3 worker permit wait was cancelled")
   }
 }
 
@@ -527,6 +556,35 @@ fn run_check(
   run_hashed_check(step_limit, input, hash_input(input), mut runs, answer_query)
 }
 
+fn solve_conjuncts(
+  arena: mut logic.Arena,
+  query: logic.Query,
+  step_limit: UInt64,
+  runs: mut List[Run],
+  answer_query: (fn(String) -> String modifies captures uses generic Granted),
+) -> Answer
+  uses Panic, RunForever, generic Granted
+{
+  let conjuncts = logic.list_conjunct_queries(mut arena, query)
+  if conjuncts.is_empty() {
+    return Answer.Unknown(reason: Unknown.OutOfSteps)
+  }
+  var all_proven = true
+  var index: UInt64 = 0
+  while all_proven && index < conjuncts.length() {
+    let conjunct_input = make_input(step_limit, logic.show_query(arena, conjuncts[index]))
+    if run_check(step_limit, conjunct_input, mut runs, answer_query) != Answer.Proven {
+      all_proven = false
+    }
+    index += 1
+  }
+  if all_proven {
+    Answer.Proven
+  } else {
+    Answer.Unknown(reason: Unknown.OutOfSteps)
+  }
+}
+
 fn solve_one(
   arena: mut logic.Arena,
   request: Request,
@@ -540,71 +598,31 @@ fn solve_one(
   var runs: List[Run] = []
   let step_limit = count_steps(request)
   let has_quantified_facts = query_has_quantified_facts(arena, request.query)
-  let initial = run_hashed_check(step_limit, input, input_hash, mut runs, answer_query)
-  let answer = match initial {
-    Unknown(reason) => {
-      if request.is_refutation {
-        Answer.Unknown(reason: reason.copy())
-      } else {
-        let proven_from_ground = if has_quantified_facts {
-          let ground_query = logic.remove_quantified_facts(arena, request.query)
-          let ground_input = make_input(step_limit, logic.show_query(arena, ground_query))
-          run_check(step_limit, ground_input, mut runs, answer_query) == Answer.Proven
-        } else {
-          false
-        }
-        if proven_from_ground {
+  let answer = if has_quantified_facts && !request.is_refutation {
+    let e_matching_input = make_e_matching_input(step_limit, text)
+    match run_check(step_limit, e_matching_input, mut runs, answer_query) {
+      Proven => Answer.Proven
+      Falsifiable => Answer.Falsifiable
+      Unknown(_) => {
+        let ground_query = logic.remove_quantified_facts(arena, request.query)
+        let ground_input = make_input(step_limit, logic.show_query(arena, ground_query))
+        if run_check(step_limit, ground_input, mut runs, answer_query) == Answer.Proven {
           Answer.Proven
         } else {
-          match reason {
-            OutOfSteps => {
-              let proven_by_e_matching = if has_quantified_facts {
-                let e_matching_input = make_e_matching_input(step_limit, text)
-                run_check(
-                  step_limit,
-                  e_matching_input,
-                  mut runs,
-                  answer_query,
-                ) == Answer.Proven
-              } else {
-                false
-              }
-              if proven_by_e_matching {
-                Answer.Proven
-              } else {
-                let conjuncts = logic.list_conjunct_queries(mut arena, request.query)
-                if conjuncts.is_empty() {
-                  Answer.Unknown(reason: Unknown.OutOfSteps)
-                } else {
-                  var all_proven = true
-                  var index: UInt64 = 0
-                  while all_proven && index < conjuncts.length() {
-                    let conjunct_input =
-                      make_input(step_limit, logic.show_query(arena, conjuncts[index]))
-                    if run_check(
-                      step_limit,
-                      conjunct_input,
-                      mut runs,
-                      answer_query,
-                    ) != Answer.Proven {
-                      all_proven = false
-                    }
-                    index += 1
-                  }
-                  if all_proven {
-                    Answer.Proven
-                  } else {
-                    Answer.Unknown(reason: Unknown.OutOfSteps)
-                  }
-                }
-              }
-            }
-            Incomplete(_) => Answer.Unknown(reason: reason.copy())
+          match run_hashed_check(step_limit, input, input_hash, mut runs, answer_query) {
+            Unknown(reason: OutOfSteps) =>
+              solve_conjuncts(mut arena, request.query, step_limit, mut runs, answer_query)
+            fallback => own fallback
           }
         }
       }
     }
-    _ => own initial
+  } else {
+    match run_hashed_check(step_limit, input, input_hash, mut runs, answer_query) {
+      Unknown(reason: OutOfSteps) if !request.is_refutation =>
+        solve_conjuncts(mut arena, request.query, step_limit, mut runs, answer_query)
+      initial => own initial
+    }
   }
   Solved(answer: own answer, runs: own runs)
 }
@@ -634,15 +652,138 @@ fn solve_requests(
   outcomes
 }
 
+type ParallelWorkItem(
+  request: Request,
+  text: String,
+  input: String,
+  input_hash: Array[UInt8, 32],
+  step_limit: UInt64,
+  ground_input: Option[String],
+  outcome: Solved,
+)
+
+fn solve_prepared_item(
+  solver: Solver,
+  item: ParallelWorkItem,
+) -> Solved
+  uses Processes, Handles, Panic, RunForever, Tasks
+{
+  var runs: List[Run] = []
+  let answer_query = fn(input: String) { answer_from(solver, input) }
+  let answer = match item.ground_input {
+    Some(ground_input) => {
+      let e_matching_input = make_e_matching_input(item.step_limit, item.text)
+      match run_check(item.step_limit, e_matching_input, mut runs, answer_query) {
+        Proven => Answer.Proven
+        Falsifiable => Answer.Falsifiable
+        Unknown(_) => {
+          if run_check(item.step_limit, ground_input, mut runs, answer_query) == Answer.Proven {
+            Answer.Proven
+          } else {
+            run_hashed_check(item.step_limit, item.input, item.input_hash, mut runs, answer_query)
+          }
+        }
+      }
+    }
+    None =>
+      run_hashed_check(item.step_limit, item.input, item.input_hash, mut runs, answer_query)
+  }
+  Solved(answer: own answer, runs: own runs)
+}
+
 public fn solve_all(
-  solver: mut Solver,
+  solver: Solver,
   arena: mut logic.Arena,
   requests: List[Request],
 ) -> List[Solved]
-  uses Processes, Handles, Panic, RunForever
+  uses Processes, Handles, Panic, RunForever, Tasks
 {
-  solve_requests(mut arena, requests, answer_query: fn(input) modifies solver {
-    solver.queries_run = solver.queries_run.saturating_add(1)
-    answer_from(mut solver, input)
-  })
+  if requests.length() <= 1 || solver.worker_count <= 1 {
+    return solve_requests(mut arena, requests, answer_query: fn(input) {
+      answer_from(solver, input)
+    })
+  }
+  var seen_hashes: Map[Array[UInt8, 32], UInt64] = Map.with_capacity(requests.length())
+  var request_slots: List[UInt64] = List.with_capacity(requests.length())
+  var work_items: List[ParallelWorkItem] = List.with_capacity(requests.length())
+  for request in requests {
+    let text = logic.show_query(arena, request.query)
+    let step_limit = count_steps(request)
+    let input = make_input(step_limit, text)
+    let input_hash = hash_input(input)
+    match seen_hashes.get(input_hash) {
+      Some(slot) => mut request_slots.push(slot)
+      None => {
+        let slot = work_items.length()
+        mut seen_hashes.insert(input_hash, value: slot)
+        mut request_slots.push(slot)
+        let ground_input = if !request.is_refutation && query_has_quantified_facts(arena, request.query) {
+          let ground_query = logic.remove_quantified_facts(arena, request.query)
+          Some(make_input(step_limit, logic.show_query(arena, ground_query)))
+        } else {
+          None
+        }
+        mut work_items.push(ParallelWorkItem(
+          request: Request(query: request.query.copy(), is_refutation: request.is_refutation),
+          text: own text,
+          input: own input,
+          input_hash: input_hash,
+          step_limit: step_limit,
+          ground_input: own ground_input,
+          outcome: Solved(answer: Answer.Unknown(reason: Unknown.OutOfSteps), runs: []),
+        ))
+      }
+    }
+  }
+  if work_items.length() <= 1 {
+    return solve_requests(mut arena, requests, answer_query: fn(input) {
+      answer_from(solver, input)
+    })
+  }
+  concurrent for item in mut work_items {
+    item.outcome = solve_prepared_item(solver, item)
+  }
+  let item_count = work_items.length()
+  for index in 0..item_count
+    invariant work_items.length() == item_count
+  {
+    if !work_items[index].request.is_refutation
+      && work_items[index].outcome.answer == Answer.Unknown(reason: Unknown.OutOfSteps)
+    {
+      let conjuncts = logic.list_conjunct_queries(mut arena, work_items[index].request.query)
+      if !conjuncts.is_empty() {
+        var runs = work_items[index].outcome.runs.copy()
+        var all_proven = true
+        var conjunct_index: UInt64 = 0
+        while all_proven && conjunct_index < conjuncts.length() {
+          let conjunct_input =
+            make_input(work_items[index].step_limit, logic.show_query(arena, conjuncts[conjunct_index]))
+          if run_check(
+            work_items[index].step_limit,
+            conjunct_input,
+            mut runs,
+            answer_query: fn(input) { answer_from(solver, input) },
+          ) != Answer.Proven {
+            all_proven = false
+          }
+          conjunct_index += 1
+        }
+        if all_proven {
+          work_items[index].outcome = Solved(answer: Answer.Proven, runs: own runs)
+        } else {
+          work_items[index].outcome =
+            Solved(answer: Answer.Unknown(reason: Unknown.OutOfSteps), runs: own runs)
+        }
+      }
+    }
+  }
+  var outcomes: List[Solved] = List.with_capacity(requests.length())
+  for slot in request_slots {
+    if slot < work_items.length() {
+      mut outcomes.push(work_items[slot].outcome.copy())
+    } else {
+      Panic.crash("Solver: missing solved work item")
+    }
+  }
+  outcomes
 }

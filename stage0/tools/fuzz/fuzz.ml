@@ -12,7 +12,7 @@ let lex text =
   (tokens, List.map (Syntax_catalog.Lexing_description.render ~text) diagnostics)
 
 let rec check_tokens text ~start ~stop (tokens : Token.t array) =
-  let quoted = Diagnostic.quote text in
+  let quoted = Truss_literal.quote text in
   let length = Array.length tokens in
   if length = 0 || tokens.(length - 1).kind <> End_of_file then fail "no End_of_file in %s" quoted;
   let check_spans ~start ~stop spans =
@@ -55,12 +55,12 @@ let check_diagnostic_spans text (diagnostic : Diagnostic.t) =
   if List.exists (fun (span : Source.span) -> span.stop > String.length text) spans then
     fail "a span of %s is out of bounds in %s"
       (Diagnostic.Code.name diagnostic.code)
-      (Diagnostic.quote text)
+      (Truss_literal.quote text)
 
 let check_robust text =
   match lex text with
   | exception exception_ ->
-      fail "raised %s on %s" (Printexc.to_string exception_) (Diagnostic.quote text)
+      fail "raised %s on %s" (Printexc.to_string exception_) (Truss_literal.quote text)
   | tokens, diagnostics ->
       check_tokens text ~start:0 ~stop:(String.length text) tokens;
       List.iter (check_diagnostic_spans text) diagnostics
@@ -75,7 +75,7 @@ let parse text =
     @ List.map (Syntax_catalog.Parsing_description.render ~text) parser_diagnostics )
 
 let check_tree text (item : Syntax.definition Syntax.item) =
-  let quoted = Diagnostic.quote text in
+  let quoted = Truss_literal.quote text in
   let contains_span (outer : Source.Definition_span.t) (inner : Source.Definition_span.t) =
     outer.start <= inner.start && inner.stop <= outer.stop
   in
@@ -114,7 +114,7 @@ let check_tree text (item : Syntax.definition Syntax.item) =
 let check_parse_robust text =
   match parse text with
   | exception exception_ ->
-      fail "the parser raised %s on %s" (Printexc.to_string exception_) (Diagnostic.quote text)
+      fail "the parser raised %s on %s" (Printexc.to_string exception_) (Truss_literal.quote text)
   | _, file, diagnostics ->
       let items =
         List.concat_map
@@ -128,7 +128,7 @@ let check_parse_robust text =
         && List.exists
              (fun (item : Syntax.definition Syntax.item) -> item.positions.syntax_errors <> [])
              items
-      then fail "a syntax error has no diagnostic in %s" (Diagnostic.quote text)
+      then fail "a syntax error has no diagnostic in %s" (Truss_literal.quote text)
 
 type verdict = Grammar_rejects | Grammar_accepts | Unknown
 
@@ -153,7 +153,7 @@ let judge : Diagnostic.Code.t -> verdict = function
   | Parser
       ( Let_else_brace | Nesting_too_deep | Repeated_clause | Function_type_names | Misplaced_assert
       | Misplaced_proof | Misplaced_loop_exit | Echo_in_specification | Reserved_specification_name
-        )
+      | Not_in_proof_function )
   | Lexer _ | Resolve _ | Package _ | Prover _ | Capabilities _ | Ownership _ | Usage _ | Patterns _
   | Types _ | Too_many_diagnostics ->
       Grammar_accepts
@@ -172,7 +172,7 @@ let check_parsers_agree text =
       fail "the parser %s and the reference grammar %s %s"
         (if parser_rejects then "rejects" else "accepts")
         (if reference_rejects then "rejects" else "accepts")
-        (Diagnostic.quote text)
+        (Truss_literal.quote text)
 
 let mistakes =
   [|
@@ -351,14 +351,14 @@ let round_trip random =
   in
   let text = String.concat " " (List.map fst items) in
   let tokens, diagnostics = lex text in
-  if diagnostics <> [] then fail "diagnostics for valid tokens %s" (Diagnostic.quote text);
+  if diagnostics <> [] then fail "diagnostics for valid tokens %s" (Truss_literal.quote text);
   let kinds =
     Array.to_list tokens
     |> List.map (fun (token : Token.t) -> token.kind)
     |> List.filter (fun kind -> kind <> Token.Newline && kind <> End_of_file)
   in
   if kinds <> List.map snd items then
-    fail "the tokens of %s do not round-trip" (Diagnostic.quote text)
+    fail "the tokens of %s do not round-trip" (Truss_literal.quote text)
 
 let () =
   let seed = ref 0 and count = ref 10_000 and paths = ref [] in

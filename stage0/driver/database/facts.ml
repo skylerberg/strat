@@ -247,7 +247,7 @@ let lowered : (Lowering.lowered, Lowering.unbuildable) result Tracker.fact =
       let is_evaluated, sites =
         match code with
         | Ok lowered -> (Lowering.is_evaluated lowered, Lowering.list_sites lowered)
-        | Error _ -> (false, [])
+        | Error _ -> (false, { Lowering.release = []; development = []; uses_sqlite = false })
       in
       [ Tracker.marshal code; Integer (Bool.to_int is_evaluated); Tracker.marshal sites ])
     ~decode:(fun cells -> Tracker.unmarshal cells.(0))

@@ -1,5 +1,3 @@
-let ( ++ ) = C_text.( ++ )
-
 type kind = Functions of { nested : int; weight : int } | Static_data | Table_entries of Path.t
 
 type function_text = {
@@ -27,6 +25,7 @@ type t = {
   prototypes : (string * string) list;
   statics : string list;
   sites : Lowered.site list;
+  development_sites : Lowered.site list;
   capabilities : Path.t list;
   helpers : C_runtime.helper list;
   references : Lowered.Item.t list;
@@ -34,6 +33,7 @@ type t = {
   called : Lowered.Item.t list;
   failures : (C_runtime.failure * Lowered.site) list;
   reads_seed : bool;
+  uses_sqlite : bool;
   hash : string;
 }
 
@@ -66,15 +66,7 @@ let make (emission : Emission.t) ~kind ~references ~functions ~definition =
     List.rev_map
       (fun (symbol, declaration) -> (render_outside symbol, render_outside declaration))
       emission.prototypes
-  and statics =
-    List.map render_outside
-      (List.map
-         (fun (index, text) ->
-           Text "static const uint8_t " ++ Name (Byte_constant index)
-           ++ Text (C_values.render_bytes_initializer text ^ ";\n"))
-         (Emission.list_bytes emission)
-      @ List.rev emission.statics)
-  in
+  and statics = List.map render_outside (List.rev emission.statics) in
   {
     item;
     kind;
@@ -85,6 +77,7 @@ let make (emission : Emission.t) ~kind ~references ~functions ~definition =
     prototypes;
     statics;
     sites = List.sort_uniq compare emission.sites;
+    development_sites = List.sort_uniq compare emission.development_sites;
     capabilities = List.sort_uniq Path.compare emission.capabilities;
     helpers = emission.helpers_used;
     references;
@@ -92,6 +85,7 @@ let make (emission : Emission.t) ~kind ~references ~functions ~definition =
     called = List.rev emission.called;
     failures = List.rev emission.failures;
     reads_seed = emission.reads_seed;
+    uses_sqlite = emission.uses_sqlite;
     hash =
       Blake3.derive_key ~context:"truss 2026-11-23 item fragment hash"
         (String.concat "\n"

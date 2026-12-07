@@ -157,13 +157,10 @@ let check_method_location (state : Checking.state) (head : Syntax.type_head) =
   match owner with
   | Some (Top { module_ = owner_module; name } as owner) -> (
       match state.elaboration.names.symbols.find_entry owner_module name with
-      | Some { kind = Type; visibility; _ } ->
-          if owner_module.package <> state.key.module_.package then
-            Checking.report state
-              (Method_outside_package
-                 { at = Written head.id; owner; package = owner_module.package })
-          else if visibility = Private && owner_module <> state.key.module_ then
-            Checking.report state (Method_outside_module { at = Written head.id; owner })
+      | Some { kind = Type; _ } ->
+          let home = Well_known.locate_home_module owner in
+          if home <> state.key.module_ then
+            Checking.report state (Method_outside_module { at = Written head.id; owner; home })
       | _ -> ())
   | _ -> ()
 
@@ -581,38 +578,24 @@ let check_defaults_without_body (state : Checking.state) (signature : Syntax.sig
       | Named_parameter { default = None; _ } | Self_parameter _ | Parameter_error -> ())
     signature.parameters
 
-let check_proof_bounds (state : Checking.state) (written : Syntax.type_head)
-    (generics : Types.generic list) (impl : Types.impl_interface) =
-  if List.length generics = List.length impl.impl_generics then begin
-    let renaming =
-      Types.make_substitution generics (Types.list_generic_arguments impl.impl_generics)
-    in
-    let list_impl_bounds =
-      Properties.Bounds.close state.lookups (Types.list_bounds impl.impl_generics)
-    in
-    List.iteri
-      (fun index ((proof : Types.generic), (of_impl : Types.generic)) ->
-        match proof.kind with
-        | Type_generic bounds ->
-            List.iter
-              (fun (bound : Types.trait_reference) ->
-                if
-                  Option.is_none
-                    (Impls.find_evidence state.lookups ~list_bounds:list_impl_bounds
-                       (Types.Parameter of_impl.generic)
-                       (Types.substitute_trait renaming bound))
-                then
-                  let span : Source.origin =
-                    match List.nth_opt written.generics index with
-                    | Some (generic : Syntax.generic_parameter) -> Written generic.id
-                    | None -> Written written.id
-                  in
-                  Checking.report state
-                    (Proof_bound_unmet { at = span; generic = proof.generic.name; bound }))
-              bounds
-        | Value_generic -> ())
-      (List.combine generics impl.impl_generics)
-  end
+let check_amortized_clauses (state : Checking.state) ~(owner : Path.t option)
+    (clauses : Syntax.clause list) =
+  let owner_declares_potential =
+    match owner with
+    | Some path -> (
+        match Definition.find_type_interface state.lookups path with
+        | Some interface -> interface.declares_potential
+        | None -> false)
+    | None -> false
+  in
+  if not owner_declares_potential then
+    List.iter
+      (fun (clause : Syntax.clause) ->
+        match clause.kind with
+        | Cost { amortized = true; _ } ->
+            Checking.report state (Amortized_without_potential { at = Written clause.id })
+        | _ -> ())
+      clauses
 
 let check (state : Checking.state) =
   let lookups = state.lookups in
@@ -628,7 +611,16 @@ let check (state : Checking.state) =
         (Function { signature; _ } | Method_declaration signature),
         Function_interface written ) -> (
         let name = Names.extract_signature_name signature in
-        match (elaboration.names.read_definition container, lookups.read_interface container) with
+        let container_definition = elaboration.names.read_definition container in
+        let container_interface = lookups.read_interface container in
+        let owner =
+          match (container_definition, container_interface) with
+          | { kind = Impl _; _ }, Impl_interface { for_type = Types.Named { path; _ }; _ } ->
+              Some path
+          | _ -> None
+        in
+        check_amortized_clauses state ~owner signature.clauses;
+        match (container_definition, container_interface) with
         | { kind = Trait _; _ }, Trait_interface trait ->
             let has_body = match definition.kind with Function _ -> true | _ -> false in
             let is_restated =
@@ -643,8 +635,15 @@ let check (state : Checking.state) =
         | { kind = Impl _ | Capability_impl _; _ }, Impl_interface impl ->
             Impl_checks.check_impl_method state name written impl
         | _ -> ())
+    | Some _, Law_proof { law; _ }, Law_proof_interface { trait; _ } -> (
+        match elaboration.find_trait_header trait.trait with
+        | Some header when not (List.mem law.text header.laws) ->
+            Checking.report state (Unknown_law { at = Written law.id; trait; law = law.text })
+        | _ -> ())
     | Some _, _, _ -> ()
     | None, Function { signature; _ }, Function_interface elaborated ->
+        let owner = match state.key.path with Method { owner; _ } -> Some owner | _ -> None in
+        check_amortized_clauses state ~owner signature.clauses;
         (match signature.name with
         | Member_name (head, _) -> check_method_location state head
         | Plain_name name ->
@@ -654,28 +653,6 @@ let check (state : Checking.state) =
           match signature.name with Plain_name name | Member_name (_, name) -> Written name.id
         in
         check_private_in_public state ~visibility (list_signature_paths elaborated) span
-    | None, Law_proof { law; type_; _ }, Law_proof_interface { generics; trait; for_type; _ } -> (
-        (match elaboration.find_trait_header trait.trait with
-        | Some header when not (List.mem law.text header.laws) ->
-            Checking.report state (Unknown_law { at = Written law.id; trait; law = law.text })
-        | _ -> ());
-        let arity_matches =
-          match for_type with
-          | Types.Named { path; _ } -> (
-              match Names.find_generics elaboration.names path with
-              | Some expected -> List.length expected = List.length generics
-              | None -> true)
-          | _ -> true
-        in
-        if arity_matches && not (Types.is_error for_type) then
-          match Checking.find_evidence state for_type trait with
-          | None ->
-              Checking.report state (Law_without_impl { at = Written type_.id; for_type; trait })
-          | Some (Impls.Evidence (Impl { impl; _ })) ->
-              Option.iter
-                (check_proof_bounds state type_ generics)
-                (Definition.find_impl_interface lookups impl)
-          | Some _ -> ())
     | None, Type_definition { name; body; clauses; _ }, Type_interface interface ->
         (match body with
         | Fields fields -> check_duplicates state Field_member (list_field_names fields)
@@ -690,6 +667,14 @@ let check (state : Checking.state) =
               variants
         | Type_todo -> ());
         check_derives state interface clauses resolved;
+        if interface.declares_potential && visibility = Public then
+          List.iter
+            (fun (clause : Syntax.type_clause) ->
+              match clause.kind with
+              | Potential _ ->
+                  Checking.report state (Potential_requires_opaque { at = Written clause.id })
+              | _ -> ())
+            clauses;
         if visibility = Public then
           check_private_in_public state ~visibility
             (List.concat_map list_mentioned_paths (Types.list_field_types interface))

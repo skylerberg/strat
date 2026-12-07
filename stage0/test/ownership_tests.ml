@@ -2343,4 +2343,11 @@ let () =
         "ownership.conflicting_loan";
       expect_one_diagnostic ~says:"is modified by a lambda passed to"
         Fixtures.Ownership.lambda_modifying_a_variable_that_a_captured_lambda_reads
-        "ownership.conflicting_loan")
+        "ownership.conflicting_loan");
+  Harness.test
+    "a call cannot pass a `mut` list beside a field of a `let` alias of its element, which \
+     prevents a use after free" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.call_mutating_list_beside_element_alias
+        "ownership.conflicting_loan");
+  Harness.test "a call can pass disjoint variant fields from `match mut` when one is `mut`"
+    (fun () -> expect_fine Fixtures.Ownership.call_mutating_disjoint_variant_fields)
