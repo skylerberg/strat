@@ -11,6 +11,16 @@ type t =
   | Captures
   | Tuple
   | Generic
+  | Capability
+  | Impl
+  | Indirect
+  | Internal
+  | Law
+  | Opaque
+  | Test
+  | Theorem
+  | Trait
+  | Type
 
 let spellings =
   ("amortized", Amortized) :: ("expected", Expected)
@@ -25,12 +35,31 @@ let spellings =
       ("captures", Captures);
       ("tuple", Tuple);
       ("generic", Generic);
+      ("capability", Capability);
+      ("impl", Impl);
+      ("indirect", Indirect);
+      ("internal", Internal);
+      ("law", Law);
+      ("opaque", Opaque);
+      ("test", Test);
+      ("theorem", Theorem);
+      ("trait", Trait);
+      ("type", Type);
     ]
 
 let spell word = fst (List.find (fun (_, candidate) -> candidate = word) spellings)
 
 let of_token (kind : Token.kind) =
   match kind with Lower text | Upper text -> List.assoc_opt text spellings | _ -> None
+
+let is cursor word = of_token (Cursor.peek_kind cursor) = Some word
+
+let accept cursor word =
+  if is cursor word then begin
+    Cursor.advance cursor;
+    true
+  end
+  else false
 
 let resources = List.map (fun metric -> Metric metric) Language.Metric.all @ [ Calls ]
 

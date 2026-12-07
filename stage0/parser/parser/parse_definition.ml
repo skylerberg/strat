@@ -7,16 +7,24 @@ type written_visibility = {
   opaque : Token.t option;
 }
 
+let begins_after_internal = function
+  | Token.Keyword (Fn | Let | Proof) | Lower ("const" | "static") -> true
+  | kind -> (
+      match Contextual_keyword.of_token kind with
+      | Some (Type | Tuple | Trait | Impl | Capability | Test | Theorem) -> true
+      | _ -> false)
+
 let parse_visibility cursor =
   match Cursor.peek_kind cursor with
-  | Keyword Public -> (
+  | Keyword Public ->
       let public = Cursor.take cursor in
-      match Cursor.peek_kind cursor with
-      | Keyword Opaque ->
-          let opaque = Cursor.take cursor in
-          { visibility = Some Public_opaque; tokens = [ public; opaque ]; opaque = Some opaque }
-      | _ -> { visibility = Some Public; tokens = [ public ]; opaque = None })
-  | Keyword Internal ->
+      if Contextual_keyword.is cursor Opaque then
+        let opaque = Cursor.take cursor in
+        { visibility = Some Public_opaque; tokens = [ public; opaque ]; opaque = Some opaque }
+      else { visibility = Some Public; tokens = [ public ]; opaque = None }
+  | word
+    when Contextual_keyword.of_token word = Some Internal
+         && begins_after_internal (Cursor.peek_ahead cursor 1) ->
       { visibility = Some Internal; tokens = [ Cursor.take cursor ]; opaque = None }
   | _ -> { visibility = None; tokens = []; opaque = None }
 
@@ -146,18 +154,18 @@ let parse_members cursor ~allow_proof_fn ~allow_law_proof ~parse_member ~error =
        ~recover:(fun span -> Either.Left { kind = error; id = Cursor.allocate_id cursor span }))
 
 let parse_trait_member cursor =
-  match Cursor.peek_kind cursor with
-  | Keyword Type ->
+  match Contextual_keyword.of_token (Cursor.peek_kind cursor) with
+  | Some Type ->
       Cursor.advance cursor;
       let name = Atoms.parse_upper_name cursor Associated_type_name in
       Syntax.Associated_type
         ( name,
           if Cursor.accept_punctuation cursor Colon then Parse_expression.parse_bounds cursor
           else [] )
-  | Keyword Capability ->
+  | Some Capability ->
       Cursor.advance cursor;
       Associated_capability (Atoms.parse_upper_name cursor Associated_capability_set_name)
-  | Keyword Law ->
+  | Some Law ->
       Cursor.advance cursor;
       let name = Atoms.lower_name cursor Law_name in
       let parameters = parse_parameters cursor ~method_:false in
@@ -171,13 +179,13 @@ let parse_trait_member cursor =
   | _ -> Cursor.fail cursor Trait_member
 
 let parse_impl_member cursor =
-  match Cursor.peek_kind cursor with
-  | Keyword Type ->
+  match Contextual_keyword.of_token (Cursor.peek_kind cursor) with
+  | Some Type ->
       Cursor.advance cursor;
       let name = Atoms.parse_upper_name cursor Associated_type_name in
       Cursor.expect_punctuation cursor Equal;
       Syntax.Associated_definition (name, Parse_expression.parse_type_expression cursor)
-  | Keyword Capability ->
+  | Some Capability ->
       Cursor.advance cursor;
       let name = Atoms.parse_upper_name cursor Associated_capability_set_name in
       Cursor.expect_punctuation cursor Equal;
@@ -266,7 +274,7 @@ let parse_variants cursor =
   ignore (Cursor.accept_punctuation cursor Bar);
   let parse_variant cursor : Syntax.variant =
     let start = Cursor.index cursor in
-    let indirect = Cursor.accept_keyword cursor Indirect in
+    let indirect = Contextual_keyword.accept cursor Indirect in
     let name = Atoms.parse_upper_name cursor Variant_name in
     let fields =
       if Cursor.is_punctuation cursor (Open Paren) then Some (parse_fields cursor) else None
@@ -329,7 +337,8 @@ let parse_trait cursor ~name =
 
 let parse_impl cursor =
   Cursor.advance cursor;
-  if Cursor.accept_keyword cursor Capability then begin
+  if Contextual_keyword.is cursor Capability && Cursor.peek_ahead cursor 1 <> Punctuation Dot then begin
+    Cursor.advance cursor;
     let capability = Parse_expression.parse_path_type cursor in
     Cursor.expect_keyword cursor For;
     let type_ = parse_type_head cursor in
@@ -434,60 +443,64 @@ let parse_top_level cursor ~parse_function =
       ~make_written_name:make_plain ~parse:(fun name ->
         Either.Left (parse_type_definition cursor ~name ~tuple, []))
   in
+  let next = Cursor.peek_ahead cursor 1 in
+  let has_name_following =
+    visibility <> None || match next with Upper _ | Lower _ -> true | _ -> false
+  in
   let kind =
-    match Cursor.peek_kind cursor with
-    | Keyword Fn ->
+    match (Cursor.peek_kind cursor, Contextual_keyword.of_token (Cursor.peek_kind cursor)) with
+    | Keyword Fn, _ ->
         parse_named Intended_function
           ~parse_name:(fun () -> parse_definition_name cursor)
           ~make_written_name:Fun.id
           ~parse:(parse_function cursor ~is_proof_fn:false)
-    | word
-      when Contextual_keyword.of_token word = Some Tuple
-           && Cursor.peek_ahead cursor 1 = Keyword Type ->
+    | _, Some Tuple when Contextual_keyword.of_token next = Some Type ->
         parse_type (Some (Cursor.take cursor).span)
-    | Lower written when Cursor.peek_ahead cursor 1 = Keyword Type ->
-        let word = (Cursor.take cursor).span in
-        Cursor.report cursor word (Misplaced_tuple_word { written });
-        parse_type None
-    | Keyword Type -> parse_type None
-    | Keyword Trait ->
+    | _, Some Type when has_name_following -> parse_type None
+    | _, Some Trait when has_name_following ->
         parse_named Intended_trait ~parse_name:(parse_upper Trait_name)
           ~make_written_name:make_plain ~parse:(fun name -> Either.Left (parse_trait cursor ~name))
-    | Keyword Impl ->
+    | _, Some Impl when has_name_following || next = Punctuation Less ->
         report_misplaced_visibility cursor visibility_tokens Impl_owner;
         parse_unnamed (fun () -> Either.Left (parse_impl cursor))
-    | Keyword Capability ->
+    | _, Some Capability when has_name_following ->
         parse_named Intended_capability ~parse_name:(parse_upper Capability_name)
           ~make_written_name:make_plain ~parse:(fun name ->
             Either.Left (parse_capability cursor ~name))
-    | Keyword Let ->
+    | Keyword Let, _ ->
         parse_named Intended_constant
           ~parse_name:(fun () -> parse_definition_name cursor)
           ~make_written_name:Fun.id
           ~parse:(fun name -> Either.Left (parse_constant cursor ~name, []))
-    | Reserved ((Const | Static) as reserved) ->
-        Habits.report_constant_keyword cursor ~token:(Cursor.peek cursor) ~reserved;
+    | Lower (("const" | "static") as word), _ when has_name_following ->
+        Habits.report_constant_keyword cursor ~token:(Cursor.peek cursor) ~word;
         parse_named Intended_constant
           ~parse_name:(fun () -> parse_definition_name cursor)
           ~make_written_name:Fun.id
           ~parse:(fun name -> Either.Left (parse_constant cursor ~name, []))
-    | Keyword Test ->
+    | _, Some Test when visibility <> None || match next with String _ -> true | _ -> false ->
         reject_visibility Test_owner;
         parse_unnamed (fun () -> Either.Left (test cursor, []))
-    | Keyword Theorem ->
+    | _, Some Theorem when has_name_following ->
         parse_named Intended_theorem
           ~parse_name:(fun () -> Atoms.lower_name cursor Theorem_name)
           ~make_written_name:make_plain
           ~parse:(fun name -> Either.Left (parse_theorem cursor ~name, []))
-    | Keyword Proof when Cursor.peek_ahead cursor 1 = Keyword Fn ->
+    | Keyword Proof, _ when next = Keyword Fn ->
         Cursor.advance cursor;
         parse_named Intended_function
           ~parse_name:(fun () -> parse_definition_name cursor)
           ~make_written_name:Fun.id
           ~parse:(parse_function cursor ~is_proof_fn:true)
-    | kind
+    | Lower written, _
+      when Contextual_keyword.of_token next = Some Type
+           && Cursor.peek_ahead cursor 2 <> Punctuation Dot ->
+        let word = (Cursor.take cursor).span in
+        Cursor.report cursor word (Misplaced_tuple_word { written });
+        parse_type None
+    | kind, _
       when visibility = None && Atoms.begins_statement kind
-           && (kind <> Keyword Proof || Cursor.peek_ahead cursor 1 = Punctuation (Open Curly)) ->
+           && (kind <> Keyword Proof || next = Punctuation (Open Curly)) ->
         parse_unnamed (fun () ->
             Cursor.report cursor (Cursor.peek cursor).span Statement_at_top_level;
             raise Cursor.Failed)

@@ -1,7 +1,6 @@
 type keyword =
   | Assert
   | Break
-  | Capability
   | Concurrent
   | Continue
   | Cost
@@ -16,19 +15,14 @@ type keyword =
   | For
   | Forall
   | If
-  | Impl
   | In
-  | Indirect
-  | Internal
   | Invariant
   | Is
-  | Law
   | Lends
   | Let
   | Match
   | Modifies
   | Mut
-  | Opaque
   | Own
   | Proof
   | Provide
@@ -37,12 +31,8 @@ type keyword =
   | Return
   | Self_value
   | Self_type
-  | Test
-  | Theorem
   | Todo
-  | Trait
   | True
-  | Type
   | Unless
   | Unreachable
   | Use
@@ -53,20 +43,7 @@ type keyword =
   | While
   | With
 
-type reserved =
-  | As
-  | Async
-  | Await
-  | Const
-  | Defer
-  | Extern
-  | Loop
-  | Macro
-  | Parallel
-  | Static
-  | Unsafe
-  | Where
-
+type reserved = Async | Await | Defer | Unsafe
 type bracket = Paren | Square | Curly
 
 type punctuation =
@@ -176,7 +153,6 @@ let keywords =
   [
     ("assert", Assert);
     ("break", Break);
-    ("capability", Capability);
     ("concurrent", Concurrent);
     ("continue", Continue);
     ("cost", Cost);
@@ -191,19 +167,14 @@ let keywords =
     ("for", For);
     ("forall", Forall);
     ("if", If);
-    ("impl", Impl);
     ("in", In);
-    ("indirect", Indirect);
-    ("internal", Internal);
     ("invariant", Invariant);
     ("is", Is);
-    ("law", Law);
     ("lends", Lends);
     ("let", Let);
     ("match", Match);
     ("modifies", Modifies);
     ("mut", Mut);
-    ("opaque", Opaque);
     ("own", Own);
     ("proof", Proof);
     ("provide", Provide);
@@ -212,12 +183,8 @@ let keywords =
     ("return", Return);
     ("self", Self_value);
     ("Self", Self_type);
-    ("test", Test);
-    ("theorem", Theorem);
     ("todo", Todo);
-    ("trait", Trait);
     ("true", True);
-    ("type", Type);
     ("unless", Unless);
     ("unreachable", Unreachable);
     ("use", Use);
@@ -229,21 +196,7 @@ let keywords =
     ("with", With);
   ]
 
-let reserved_words =
-  [
-    ("as", As);
-    ("async", Async);
-    ("await", Await);
-    ("const", Const);
-    ("defer", Defer);
-    ("extern", Extern);
-    ("loop", Loop);
-    ("macro", Macro);
-    ("parallel", Parallel);
-    ("static", Static);
-    ("unsafe", Unsafe);
-    ("where", Where);
-  ]
+let reserved_words = [ ("async", Async); ("await", Await); ("defer", Defer); ("unsafe", Unsafe) ]
 
 let punctuation =
   [
@@ -305,8 +258,7 @@ let foreign_sequences =
     ("|>", Pipe_greater);
   ]
 
-let definition_keywords =
-  [ Fn; Type; Trait; Impl; Capability; Let; Test; Theorem; Proof; Use; Public; Internal ]
+let definition_keywords = [ Fn; Let; Proof; Use; Public ]
 
 let words : (string, kind) Hashtbl.t =
   let table = Hashtbl.create 64 in
@@ -339,14 +291,13 @@ let can_begin = function
   | Foreign (Star_star | Colon_equal | Colon_colon | Pipe_greater) -> false
   | Punctuation (Open _ | Minus | Bang | Tilde) -> true
   | Keyword
-      ( Assert | Break | Capability | Concurrent | Continue | Echo | Exists | False | Fn | For
-      | Forall | If | Impl | Internal | Law | Let | Match | Mut | Own | Proof | Provide | Public
-      | Return | Self_value | Self_type | Test | Theorem | Todo | Trait | True | Type | Unreachable
-      | Use | Var | While ) ->
+      ( Assert | Break | Concurrent | Continue | Echo | Exists | False | Fn | For | Forall | If
+      | Let | Match | Mut | Own | Proof | Provide | Public | Return | Self_value | Self_type | Todo
+      | True | Unreachable | Use | Var | While ) ->
       true
   | Keyword
-      ( Cost | Decreases | Derives | Else | Ensures | In | Indirect | Invariant | Is | Lends
-      | Modifies | Opaque | Requires | Unless | Uses | View | When | With ) ->
+      ( Cost | Decreases | Derives | Else | Ensures | In | Invariant | Is | Lends | Modifies
+      | Requires | Unless | Uses | View | When | With ) ->
       false
   | Punctuation _ | Newline | End_of_file -> false
 

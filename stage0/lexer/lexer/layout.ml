@@ -41,31 +41,46 @@ let read_word source offset =
   let stop = locate_word_end offset in
   (String.sub text offset (stop - offset), stop)
 
-let is_tuple_type_at source offset =
+let is_upper_letter character = character >= 'A' && character <= 'Z'
+let is_lower_letter character = character >= 'a' && character <= 'z'
+
+let skip_blanks text offset =
+  Option.value ~default:(String.length text)
+    (String.find_first_index (Fun.negate Char.Ascii.is_blank) ~start:offset text)
+
+let starts_contextual_definition source offset =
   let word, stop = read_word source offset in
-  word = "tuple"
-  &&
   let text = Source.text source in
-  let next =
-    Option.value ~default:(String.length text)
-      (String.find_first_index (Fun.negate Char.Ascii.is_blank) ~start:stop text)
-  in
-  next > stop && fst (read_word source next) = "type"
+  let next = skip_blanks text stop in
+  next > stop
+  && next < String.length text
+  &&
+  let following = text.[next] in
+  match word with
+  | "tuple" -> fst (read_word source next) = "type"
+  | "type" | "trait" | "capability" -> is_upper_letter following
+  | "impl" -> is_upper_letter following || is_lower_letter following || following = '<'
+  | "test" -> following = '"' || following = '$'
+  | "theorem" -> is_lower_letter following
+  | "internal" -> (
+      match fst (read_word source next) with
+      | "fn" | "let" | "proof" | "type" | "tuple" | "trait" | "impl" | "capability" | "test"
+      | "theorem" | "const" | "static" ->
+          true
+      | _ -> false)
+  | _ -> false
 
 let starts_definition source offset =
   Source.starts_line source offset
   &&
   match Token.find_word (fst (read_word source offset)) with
   | Some (Keyword keyword) -> List.mem keyword Token.definition_keywords
-  | _ -> is_tuple_type_at source offset
+  | _ -> starts_contextual_definition source offset
 
 let extract_indentation source offset =
   let text = Source.text source in
   let start = Source.compute_line_start source offset in
-  let stop =
-    Option.value ~default:(String.length text)
-      (String.find_first_index (Fun.negate Char.Ascii.is_blank) ~start text)
-  in
+  let stop = skip_blanks text start in
   String.sub text start (stop - start)
 
 let token_starts_definition source ~first_line_break (kind : Token.kind) offset =
@@ -74,7 +89,7 @@ let token_starts_definition source ~first_line_break (kind : Token.kind) offset 
   &&
   match kind with
   | Keyword keyword -> List.mem keyword Token.definition_keywords
-  | Lower _ -> is_tuple_type_at source offset
+  | Lower _ -> starts_contextual_definition source offset
   | _ -> false
 
 let compute_closer_position first_line_break position =

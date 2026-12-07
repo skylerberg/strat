@@ -11,9 +11,21 @@ type t =
   | Captures
   | Tuple
   | Generic
+  | Capability
+  | Impl
+  | Indirect
+  | Internal
+  | Law
+  | Opaque
+  | Test
+  | Theorem
+  | Trait
+  | Type
 
 val spellings : (string * t) list
 val of_token : Token.kind -> t option
+val is : Cursor.t -> t -> bool
+val accept : Cursor.t -> t -> bool
 val resources : t list
 
 val expect :
