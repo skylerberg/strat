@@ -837,8 +837,29 @@ let list_triggers ~is_triggering variables body =
 let forall ?(trigger = []) (variables, body) =
   match variables with [] -> body | _ -> Forall (variables, trigger, body)
 
+let add_limited_triggers ~is_triggering variables triggers =
+  let has_only_scalar_variables =
+    List.for_all (fun (_, sort) -> sort = Int || sort = Bool) variables
+  in
+  if not has_only_scalar_variables then triggers
+  else
+    let rec replace_with_limited = function
+      | Apply (Symbol.Function { callee; type_arguments }, arguments)
+        when is_triggering (Symbol.Limited { callee; type_arguments }) ->
+          Apply (Symbol.Limited { callee; type_arguments }, List.map replace_with_limited arguments)
+      | term -> map_children replace_with_limited term
+    in
+    List.concat_map
+      (fun terms ->
+        let limited = List.map replace_with_limited terms in
+        if limited = terms then [ terms ] else [ terms; limited ])
+      triggers
+
 let choose_triggers ~is_triggering variables trigger body =
-  match trigger with [] -> list_triggers ~is_triggering variables body | terms -> [ terms ]
+  match trigger with
+  | [] ->
+      add_limited_triggers ~is_triggering variables (list_triggers ~is_triggering variables body)
+  | terms -> [ terms ]
 
 let make_triggering_test declarations =
   let functions = Symbol_table.create 64 in

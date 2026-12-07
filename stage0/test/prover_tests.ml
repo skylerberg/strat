@@ -4150,6 +4150,21 @@ let () =
                  diagnostic.message)
           then Harness.fail "message %S" diagnostic.message
       | diagnostics -> Harness.fail "%d diagnostics" (List.length diagnostics));
+  let positive_quantified_query =
+    let positive = Logic.Symbol.Variable { label = "positive"; numbers = [] }
+    and bound = Logic.Symbol.Variable { label = "bound"; numbers = [] } in
+    let apply argument = Logic.Apply (positive, [ argument ]) in
+    {
+      Logic.declarations = [ Logic.Function (positive, [ Logic.Int ], Logic.Int) ];
+      facts =
+        [
+          Logic.forall
+            ~trigger:[ apply (Logic.Symbol bound) ]
+            ([ (bound, Logic.Int) ], Logic.less (Logic.int 0) (apply (Logic.Symbol bound)));
+        ];
+      goal = Logic.less (Logic.int 0) (apply (Logic.int 7));
+    }
+  in
   test
     "a query whose quantified facts exhaust the steps is proven by E-matching, and the next query \
      has model-based instantiation again" (fun () ->
@@ -4161,24 +4176,40 @@ let () =
             then "unsat\n"
             else "unknown\n(:reason-unknown \"canceled\")\n(:rlimit 1000001)\n")
       in
-      let positive = Logic.Symbol.Variable { label = "positive"; numbers = [] }
-      and bound = Logic.Symbol.Variable { label = "bound"; numbers = [] } in
-      let apply argument = Logic.Apply (positive, [ argument ]) in
-      let query =
-        {
-          Logic.declarations = [ Logic.Function (positive, [ Logic.Int ], Logic.Int) ];
-          facts =
-            [
-              Logic.forall
-                ~trigger:[ apply (Logic.Symbol bound) ]
-                ([ (bound, Logic.Int) ], Logic.less (Logic.int 0) (apply (Logic.Symbol bound)));
-            ];
-          goal = Logic.less (Logic.int 0) (apply (Logic.int 7));
-        }
-      in
-      match (solve_one solver (Solver.make_request query)).answer with
+      match (solve_one solver (Solver.make_request positive_quantified_query)).answer with
       | Proven -> ()
       | _ -> Harness.fail "expected the query proven by E-matching");
+  test "a quantified query runs E-matching before model-based instantiation" (fun () ->
+      let inputs = ref [] in
+      let solver =
+        Solver.For_testing.make ~run_z3:(fun input ->
+            inputs := input :: !inputs;
+            if
+              String.includes ~affix:"(set-option :smt.mbqi false)" input
+              && String.ends_with ~suffix:"(set-option :smt.mbqi true)\n" input
+            then "unsat\n"
+            else "unknown\n(:reason-unknown \"canceled\")\n(:rlimit 1000001)\n")
+      in
+      match (solve_one solver (Solver.make_request positive_quantified_query)).answer with
+      | Proven when List.length !inputs = 1 -> ()
+      | Proven -> Harness.fail "expected 1 Z3 call, got %d" (List.length !inputs)
+      | _ -> Harness.fail "expected the query proven by E-matching");
+  test "a quantified query that E-matching cannot decide falls back to model-based instantiation"
+    (fun () ->
+      let inputs = ref [] in
+      let solver =
+        Solver.For_testing.make ~run_z3:(fun input ->
+            inputs := input :: !inputs;
+            if
+              String.includes ~affix:"(set-option :smt.mbqi false)" input
+              || not (String.includes ~affix:"(forall " input)
+            then "unknown\n(:reason-unknown \"(incomplete quantifiers)\")\n(:rlimit 100)\n"
+            else "unsat\n")
+      in
+      match (solve_one solver (Solver.make_request positive_quantified_query)).answer with
+      | Proven when List.length !inputs = 3 -> ()
+      | Proven -> Harness.fail "expected 3 Z3 calls, got %d" (List.length !inputs)
+      | _ -> Harness.fail "expected the query proven by the MBQI fallback");
   test "deciding an edited body runs Z3 only for the queries that changed" (fun () ->
       let file = Support.parse_file "app.main" in
       let database =
