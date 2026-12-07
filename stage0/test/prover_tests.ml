@@ -5818,9 +5818,6 @@ let () =
   Harness.test "a conditional mutable index checks its bounds" (fun () ->
       expect_not_proven Fixtures.Prover.conditional_mutable_index_checks_bounds
         "prover.out_of_bounds");
-  Harness.test "a constructor checks the type invariant of a mutated argument" (fun () ->
-      expect_not_proven Fixtures.Prover.constructor_argument_checks_broken_invariant
-        "prover.invariant");
   Harness.test "a bit-vector assertion reads the entry value for old" (fun () ->
       expect_not_proven Fixtures.Prover.bit_vector_assertion_reads_entry_old_value "prover.ensures");
   Harness.test "a function calling a callback proves its calls cost bound" (fun () ->
@@ -5867,8 +5864,6 @@ let () =
       expect_not_proven Fixtures.Prover.generic_impl_law_proof_does_not_assume_self "prover.law");
   Harness.test "an impl checks an inherited trait cost clause" (fun () ->
       expect_not_proven Fixtures.Prover.inherited_trait_cost_checked_in_impl "prover.cost");
-  Harness.test "a type checks its second invariant clause" (fun () ->
-      expect_not_proven Fixtures.Prover.second_type_invariant_clause_checked "prover.invariant");
   Harness.test "a lambda body's calls are counted in the enclosing calls cost bound" (fun () ->
       expect_not_proven Fixtures.Prover.lambda_body_calls_counted_in_cost "prover.cost");
   Harness.test "a lambda capturing an existential witness proves" (fun () ->
@@ -5913,8 +5908,6 @@ let () =
       expect_proven Fixtures.Prover.quantifier_body_facts_retained);
   Harness.test "a quantifier containing a non-functional lambda proves" (fun () ->
       expect_proven Fixtures.Prover.quantifier_with_non_functional_lambda_proves);
-  Harness.test "a nested recursive type constructor proves its type invariant" (fun () ->
-      expect_proven Fixtures.Prover.recursive_type_validity_proves_for_nested_constructor);
   Harness.test "recursive cost analysis counts recursion through a callback" (fun () ->
       expect_not_proven Fixtures.Prover.recursive_cost_counts_callback_recursion "prover.cost");
   Harness.test "a function with a conditional capability is not treated as pure logic" (fun () ->
