@@ -1,0 +1,821 @@
+use standard.sqlite
+use support.language
+
+public type DeclarationKey(
+  module: String,
+  kind: language.DefinitionKind,
+  name: String,
+  ordinal: UInt64 = 0,
+)
+  derives Equal, Hash, Ordered
+
+public type DeclarationInput(
+  module: String,
+  kind: language.DefinitionKind,
+  name: String,
+  ordinal: UInt64 = 0,
+  container: Option[DeclarationKey] = None,
+  visibility: language.Visibility,
+  is_synthesized: Bool = false,
+  span_start: Option[UInt64] = None,
+  span_stop: Option[UInt64] = None,
+  text_hash: Option[List[UInt8]] = None,
+)
+  derives Equal
+
+public type FileInput(
+  module: String,
+  path: String,
+  source_hash: List[UInt8],
+  source: String,
+  imports: Option[List[FileImport]],
+  declarations: List[DeclarationInput],
+)
+  derives Equal
+
+public type FileSyncResult(
+  file_id: UInt64,
+  changed: Bool,
+)
+  derives Equal
+
+public type PackageSyncSummary(
+  changed_files: UInt64,
+  removed_files: UInt64,
+  unchanged_files: UInt64,
+)
+  derives Equal
+
+type ExistingFileRow(
+  id: UInt64,
+  module: String,
+  source_hash: List[UInt8],
+  imports: Option[List[UInt8]],
+)
+
+type ExistingDeclarationRow(
+  id: UInt64,
+  key: DeclarationKey,
+  container_id: Option[UInt64],
+  visibility: language.Visibility,
+  is_synthesized: Bool,
+  span_start: Option[UInt64],
+  span_stop: Option[UInt64],
+  text_hash: Option[List[UInt8]],
+)
+
+type PendingContainer(
+  declaration_id: UInt64,
+  existing_container_id: Option[UInt64],
+  is_new: Bool,
+  container_key: Option[DeclarationKey],
+)
+
+type StructuralInvalidations(
+  private_modules: Set[String],
+  internal_modules: Set[String],
+  public_modules: Set[String],
+  impl_changed: Bool,
+)
+
+fn empty_invalidations() -> StructuralInvalidations {
+  StructuralInvalidations(
+    private_modules: Set.with_capacity(4),
+    internal_modules: Set.with_capacity(4),
+    public_modules: Set.with_capacity(4),
+    impl_changed: false,
+  )
+}
+
+fn record_visibility_change(
+  invalidations: mut StructuralInvalidations,
+  module: String,
+  visibility: language.Visibility,
+) {
+  match visibility {
+    Private => mut invalidations.private_modules.insert(module.copy())
+    Internal => mut invalidations.internal_modules.insert(module.copy())
+    Public | PublicOpaque => mut invalidations.public_modules.insert(module.copy())
+  }
+}
+
+fn record_structural_declaration(
+  invalidations: mut StructuralInvalidations,
+  module: String,
+  kind: language.DefinitionKind,
+  visibility: language.Visibility,
+) {
+  if kind == language.DefinitionKind.Impl {
+    invalidations.impl_changed = true
+  } else {
+    record_visibility_change(mut invalidations, module, visibility)
+  }
+}
+
+fn query_package_name_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+) -> Result[String, sqlite.Error]
+  uses Panic, RunForever
+{
+  let name = query_one_checked(
+    mut transaction,
+    sql: "SELECT name FROM package WHERE id = ?1",
+    arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+    read: fn(row) { row_text(row, column: 0) },
+  )?
+  match own name {
+    Some(text) => Ok(own text)
+    None => Err(corrupt_row_error("unknown package ${package_id}"))
+  }
+}
+
+fn import_matches_module(
+  imported_module: String,
+  package_name: String,
+  module: String,
+) -> Bool {
+  if imported_module == module {
+    return true
+  }
+  if !package_name.is_empty() && !module.is_empty() && imported_module == "${package_name}.${module}" {
+    return true
+  }
+  module.is_empty() && imported_module == package_name
+}
+
+fn imports_blob_references_any_module(
+  imports_blob: Option[List[UInt8]],
+  package_name: String,
+  modules: List[String],
+) -> Result[Bool, sqlite.Error] {
+  match imports_blob {
+    None => Ok(true)
+    Some(bytes) => {
+      let entries = decode_imports(bytes)?
+      for entry in entries {
+        for module in modules {
+          if import_matches_module(entry.module, package_name, module) {
+            return Ok(true)
+          }
+        }
+      }
+      Ok(false)
+    }
+  }
+}
+
+fn apply_structural_invalidations_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  package_name: String,
+  invalidations: StructuralInvalidations,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  var dirty_modules: Set[String] = Set.with_capacity(invalidations.private_modules.length())
+  for module in invalidations.private_modules {
+    mut dirty_modules.insert(module.copy())
+  }
+  for module in invalidations.internal_modules {
+    mut dirty_modules.insert(module.copy())
+  }
+  for module in invalidations.public_modules {
+    mut dirty_modules.insert(module.copy())
+  }
+  for module in dirty_modules {
+    mark_module_dirty_in_tx(mut transaction, package_id, module, stage: Stage.Resolve)?
+  }
+
+  var visible_in_package: List[String] = []
+  var seen_visible: Set[String] = Set.with_capacity(invalidations.internal_modules.length())
+  for module in invalidations.internal_modules {
+    if mut seen_visible.insert_new(module.copy()) {
+      mut visible_in_package.push(module.copy())
+    }
+  }
+  for module in invalidations.public_modules {
+    if mut seen_visible.insert_new(module.copy()) {
+      mut visible_in_package.push(module.copy())
+    }
+  }
+  if !visible_in_package.is_empty() {
+    let package_files = query_all_checked(
+      mut transaction,
+      sql: "SELECT id, module, imports FROM file WHERE package_id = ?1",
+      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+      read: fn(row) {
+        let id = row_uint64(row, column: 0)?
+        let module = row_text(row, column: 1)?
+        let imports_blob = row_optional_blob(row, column: 2)?
+        Ok((id, own module, own imports_blob))
+      },
+    )?
+    for file_entry in own package_files {
+      let file_id, file_module, imports_blob = own file_entry
+      if !dirty_modules.contains(file_module) {
+        if imports_blob_references_any_module(imports_blob, package_name, modules: visible_in_package)? {
+          mark_file_dirty_in_tx(mut transaction, file_id, stage: Stage.Resolve)?
+        }
+      }
+    }
+  }
+
+  if !invalidations.public_modules.is_empty() {
+    var public_module_list: List[String] = List.with_capacity(invalidations.public_modules.length())
+    for module in invalidations.public_modules {
+      mut public_module_list.push(module.copy())
+    }
+    let downstream_packages = query_all_checked(
+      mut transaction,
+      sql: """
+        WITH RECURSIVE downstream_local(id) AS (
+          SELECT pd.package_id
+          FROM package_dependency pd
+          JOIN package p ON p.id = pd.package_id
+          WHERE pd.dependency_id = ?1 AND p.workspace_root IS NOT NULL
+          UNION
+          SELECT pd.package_id
+          FROM package_dependency pd
+          JOIN downstream_local dl ON pd.dependency_id = dl.id
+          JOIN package p ON p.id = pd.package_id
+          WHERE p.workspace_root IS NOT NULL
+        )
+        SELECT id FROM downstream_local
+        """,
+      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+      read: fn(row) { row_uint64(row, column: 0) },
+    )?
+    let affects_prelude = package_name == "standard" && invalidations.public_modules.contains("core")
+    for downstream_package_id in downstream_packages {
+      if affects_prelude {
+        let _ = mut transaction.execute(
+          "UPDATE declaration SET dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ?1 THEN ?1 ELSE dirty_from_pass END WHERE package_id = ?2",
+          arguments: [
+            sqlite.Value.Integer(value: Stage.Resolve.code()),
+            sqlite.Value.Integer(value: downstream_package_id.to_signed_bits()),
+          ],
+        )?
+      } else {
+        let downstream_files = query_all_checked(
+          mut transaction,
+          sql: "SELECT id, imports FROM file WHERE package_id = ?1",
+          arguments: [sqlite.Value.Integer(value: downstream_package_id.to_signed_bits())],
+          read: fn(row) {
+            let id = row_uint64(row, column: 0)?
+            let imports_blob = row_optional_blob(row, column: 1)?
+            Ok((id, own imports_blob))
+          },
+        )?
+        for downstream_file in own downstream_files {
+          let downstream_file_id, imports_blob = own downstream_file
+          if imports_blob_references_any_module(imports_blob, package_name, modules: public_module_list)? {
+            mark_file_dirty_in_tx(mut transaction, file_id: downstream_file_id, stage: Stage.Resolve)?
+          }
+        }
+      }
+    }
+  }
+
+  if invalidations.impl_changed {
+    mark_package_and_local_dependents_dirty_in_tx(mut transaction, package_id, stage: Stage.Interface)?
+  }
+  Ok(Unit)
+}
+
+fn remove_file_in_tx(
+  transaction: mut sqlite.Database,
+  file_id: UInt64,
+  invalidations: mut StructuralInvalidations,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  let declarations = query_all_checked(
+    mut transaction,
+    sql: "SELECT id, module, kind, visibility FROM declaration WHERE file_id = ?1",
+    arguments: [sqlite.Value.Integer(value: file_id.to_signed_bits())],
+    read: fn(row) {
+      let id = row_uint64(row, column: 0)?
+      let module = row_text(row, column: 1)?
+      let kind = row_definition_kind(row, column: 2)?
+      let visibility = row_visibility(row, column: 3)?
+      Ok((id, own module, kind, visibility))
+    },
+  )?
+  for entry in own declarations {
+    let declaration_id, module, kind, visibility = own entry
+    record_structural_declaration(mut invalidations, module, kind, visibility)
+    delete_declaration_in_tx(mut transaction, declaration_id)?
+  }
+  let _ = mut transaction.execute(
+    "DELETE FROM diagnostic WHERE file_id = ?1",
+    arguments: [sqlite.Value.Integer(value: file_id.to_signed_bits())],
+  )?
+  let _ = mut transaction.execute(
+    "DELETE FROM file WHERE id = ?1",
+    arguments: [sqlite.Value.Integer(value: file_id.to_signed_bits())],
+  )?
+  Ok(Unit)
+}
+
+fn read_existing_declaration_row(row: sqlite.Row) -> Result[ExistingDeclarationRow, sqlite.Error]
+  uses Panic
+{
+  let id = row_uint64(row, column: 0)?
+  let module = row_text(row, column: 1)?
+  let kind = row_definition_kind(row, column: 2)?
+  let name = row_text(row, column: 3)?
+  let ordinal = row_uint64(row, column: 4)?
+  let container_id = row_optional_uint64(row, column: 5)?
+  let visibility = row_visibility(row, column: 6)?
+  let is_synthesized = row_int64(row, column: 7)? != 0
+  let span_start = row_optional_uint64(row, column: 8)?
+  let span_stop = row_optional_uint64(row, column: 9)?
+  let text_hash = row_optional_blob(row, column: 10)?
+  Ok(ExistingDeclarationRow(
+    id,
+    key: DeclarationKey(own module, kind, own name, ordinal),
+    container_id,
+    visibility,
+    is_synthesized,
+    span_start,
+    span_stop,
+    own text_hash,
+  ))
+}
+
+fn resolve_pending_containers_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  declaration_ids_by_key: Map[DeclarationKey, UInt64],
+  pending_containers: List[PendingContainer],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  let resolve_code = Stage.Resolve.code()
+  for pending in pending_containers {
+    let resolved_container_id = match pending.container_key {
+      None => None
+      Some(container_key) => match declaration_ids_by_key.get(container_key) {
+        Some(id) => Some(id)
+        None => query_one_checked(
+          mut transaction,
+          sql: "SELECT id FROM declaration WHERE package_id = ?1 AND module = ?2 AND kind = ?3 AND name = ?4 AND ordinal = ?5",
+          arguments: [
+            sqlite.Value.Integer(value: package_id.to_signed_bits()),
+            sqlite.Value.Text(value: container_key.module.copy()),
+            sqlite.Value.Integer(value: definition_kind_code(container_key.kind)),
+            sqlite.Value.Text(value: container_key.name.copy()),
+            sqlite.Value.Integer(value: container_key.ordinal.to_signed_bits()),
+          ],
+          read: fn(row) { row_uint64(row, column: 0) },
+        )?
+      }
+    }
+    if resolved_container_id != pending.existing_container_id {
+      if pending.is_new {
+        let _ = mut transaction.execute(
+          "UPDATE declaration SET container_id = ?1 WHERE id = ?2",
+          arguments: [
+            optional_uint64_value(resolved_container_id),
+            sqlite.Value.Integer(value: pending.declaration_id.to_signed_bits()),
+          ],
+        )?
+      } else {
+        let _ = mut transaction.execute(
+          "UPDATE declaration SET container_id = ?1, dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ?2 THEN ?2 ELSE dirty_from_pass END WHERE id = ?3",
+          arguments: [
+            optional_uint64_value(resolved_container_id),
+            sqlite.Value.Integer(value: resolve_code),
+            sqlite.Value.Integer(value: pending.declaration_id.to_signed_bits()),
+          ],
+        )?
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn sync_file_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  file_input: FileInput,
+  declaration_ids_by_key: mut Map[DeclarationKey, UInt64],
+  pending_containers: mut List[PendingContainer],
+  invalidations: mut StructuralInvalidations,
+) -> Result[FileSyncResult, sqlite.Error]
+  uses Panic, RunForever
+{
+  let existing_file = query_one_checked(
+    mut transaction,
+    sql: "SELECT id, module, source_hash, imports FROM file WHERE package_id = ?1 AND path = ?2",
+    arguments: [
+      sqlite.Value.Integer(value: package_id.to_signed_bits()),
+      sqlite.Value.Text(value: file_input.path.copy()),
+    ],
+    read: fn(row) {
+      let id = row_uint64(row, column: 0)?
+      let module = row_text(row, column: 1)?
+      let source_hash = row_blob(row, column: 2)?
+      let imports = row_optional_blob(row, column: 3)?
+      Ok(ExistingFileRow(id, own module, own source_hash, own imports))
+    },
+  )?
+
+  if existing_file is Some(stored_file)
+    && stored_file.source_hash == file_input.source_hash
+    && stored_file.module == file_input.module
+  {
+    return Ok(FileSyncResult(file_id: stored_file.id, changed: false))
+  }
+
+  let encoded_imports = encode_imports(file_input.imports)
+  let file_id, imports_changed = match existing_file {
+    None => {
+      let _ = mut transaction.execute(
+        "INSERT INTO file (package_id, module, path, source_hash, source, imports) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        arguments: [
+          sqlite.Value.Integer(value: package_id.to_signed_bits()),
+          sqlite.Value.Text(value: file_input.module.copy()),
+          sqlite.Value.Text(value: file_input.path.copy()),
+          sqlite.Value.Blob(value: file_input.source_hash.copy()),
+          sqlite.Value.Text(value: file_input.source.copy()),
+          optional_blob_value(encoded_imports),
+        ],
+      )?
+      (transaction.last_insert_rowid().to_unsigned_bits(), false)
+    }
+    Some(stored_file) => {
+      let did_imports_change = stored_file.imports != encoded_imports
+      let _ = mut transaction.execute(
+        "UPDATE file SET module = ?1, source_hash = ?2, source = ?3, imports = ?4 WHERE id = ?5",
+        arguments: [
+          sqlite.Value.Text(value: file_input.module.copy()),
+          sqlite.Value.Blob(value: file_input.source_hash.copy()),
+          sqlite.Value.Text(value: file_input.source.copy()),
+          optional_blob_value(encoded_imports),
+          sqlite.Value.Integer(value: stored_file.id.to_signed_bits()),
+        ],
+      )?
+      (stored_file.id, did_imports_change)
+    }
+  }
+
+  let existing_rows = query_all_checked(
+    mut transaction,
+    sql: "SELECT id, module, kind, name, ordinal, container_id, visibility, is_synthesized, span_start, span_stop, text_hash FROM declaration WHERE file_id = ?1",
+    arguments: [sqlite.Value.Integer(value: file_id.to_signed_bits())],
+    read: read_existing_declaration_row,
+  )?
+
+  var existing_by_key: Map[DeclarationKey, ExistingDeclarationRow] = Map.with_capacity(existing_rows.length())
+  for row in own existing_rows {
+    let key = row.key.copy()
+    mut existing_by_key.insert(own key, value: own row)
+  }
+
+  var incoming_keys: Set[DeclarationKey] = Set.with_capacity(file_input.declarations.length())
+  for declaration in file_input.declarations {
+    mut incoming_keys.insert(DeclarationKey(
+      module: declaration.module.copy(),
+      kind: declaration.kind,
+      name: declaration.name.copy(),
+      ordinal: declaration.ordinal,
+    ))
+  }
+
+  var removed_rows: List[(UInt64, String, language.DefinitionKind, language.Visibility)] = []
+  for existing_row in existing_by_key.values() {
+    if !incoming_keys.contains(existing_row.key) {
+      mut removed_rows.push((
+        existing_row.id,
+        existing_row.key.module.copy(),
+        existing_row.key.kind,
+        existing_row.visibility,
+      ))
+    }
+  }
+  for removed in own removed_rows {
+    let removed_id, removed_module, removed_kind, removed_visibility = own removed
+    record_structural_declaration(mut invalidations, module: removed_module, kind: removed_kind, visibility: removed_visibility)
+    delete_declaration_in_tx(mut transaction, declaration_id: removed_id)?
+  }
+
+  let resolve_code = Stage.Resolve.code()
+  for declaration in file_input.declarations {
+    let key = DeclarationKey(
+      module: declaration.module.copy(),
+      kind: declaration.kind,
+      name: declaration.name.copy(),
+      ordinal: declaration.ordinal,
+    )
+    let is_synthesized_flag: Int64 = if declaration.is_synthesized { 1 } else { 0 }
+    match existing_by_key.get(key) {
+      Some(stored) => {
+        mut declaration_ids_by_key.insert(key.copy(), value: stored.id)
+        if stored.visibility != declaration.visibility {
+          record_visibility_change(mut invalidations, module: declaration.module, visibility: stored.visibility)
+          record_visibility_change(mut invalidations, module: declaration.module, visibility: declaration.visibility)
+        }
+        let body_or_metadata_changed = stored.visibility != declaration.visibility
+          || stored.is_synthesized != declaration.is_synthesized
+          || stored.text_hash != declaration.text_hash
+        if body_or_metadata_changed {
+          let _ = mut transaction.execute(
+            """
+            UPDATE declaration
+            SET visibility = ?1,
+                is_synthesized = ?2,
+                span_start = ?3,
+                span_stop = ?4,
+                text_hash = ?5,
+                dirty_from_pass = CASE
+                  WHEN dirty_from_pass IS NULL OR dirty_from_pass > ?6 THEN ?6
+                  ELSE dirty_from_pass
+                END
+            WHERE id = ?7
+            """,
+            arguments: [
+              sqlite.Value.Integer(value: visibility_code(declaration.visibility)),
+              sqlite.Value.Integer(value: is_synthesized_flag),
+              optional_uint64_value(declaration.span_start),
+              optional_uint64_value(declaration.span_stop),
+              optional_blob_value(declaration.text_hash),
+              sqlite.Value.Integer(value: resolve_code),
+              sqlite.Value.Integer(value: stored.id.to_signed_bits()),
+            ],
+          )?
+        } else if stored.span_start != declaration.span_start || stored.span_stop != declaration.span_stop {
+          let _ = mut transaction.execute(
+            "UPDATE declaration SET span_start = ?1, span_stop = ?2 WHERE id = ?3",
+            arguments: [
+              optional_uint64_value(declaration.span_start),
+              optional_uint64_value(declaration.span_stop),
+              sqlite.Value.Integer(value: stored.id.to_signed_bits()),
+            ],
+          )?
+        }
+        mut pending_containers.push(PendingContainer(
+          declaration_id: stored.id,
+          existing_container_id: stored.container_id,
+          is_new: false,
+          container_key: declaration.container.copy(),
+        ))
+      }
+      None => {
+        let moved_row = query_one_checked(
+          mut transaction,
+          sql: "SELECT id, module, kind, name, ordinal, container_id, visibility, is_synthesized, span_start, span_stop, text_hash FROM declaration WHERE package_id = ?1 AND module = ?2 AND kind = ?3 AND name = ?4 AND ordinal = ?5",
+          arguments: [
+            sqlite.Value.Integer(value: package_id.to_signed_bits()),
+            sqlite.Value.Text(value: declaration.module.copy()),
+            sqlite.Value.Integer(value: definition_kind_code(declaration.kind)),
+            sqlite.Value.Text(value: declaration.name.copy()),
+            sqlite.Value.Integer(value: declaration.ordinal.to_signed_bits()),
+          ],
+          read: read_existing_declaration_row,
+        )?
+        match moved_row {
+          Some(stored) => {
+            mut declaration_ids_by_key.insert(key.copy(), value: stored.id)
+            if stored.visibility != declaration.visibility {
+              record_visibility_change(mut invalidations, module: declaration.module, visibility: stored.visibility)
+              record_visibility_change(mut invalidations, module: declaration.module, visibility: declaration.visibility)
+            }
+            let _ = mut transaction.execute(
+              """
+              UPDATE declaration
+              SET file_id = ?1,
+                  visibility = ?2,
+                  is_synthesized = ?3,
+                  span_start = ?4,
+                  span_stop = ?5,
+                  text_hash = ?6,
+                  dirty_from_pass = CASE
+                    WHEN dirty_from_pass IS NULL OR dirty_from_pass > ?7 THEN ?7
+                    ELSE dirty_from_pass
+                  END
+              WHERE id = ?8
+              """,
+              arguments: [
+                sqlite.Value.Integer(value: file_id.to_signed_bits()),
+                sqlite.Value.Integer(value: visibility_code(declaration.visibility)),
+                sqlite.Value.Integer(value: is_synthesized_flag),
+                optional_uint64_value(declaration.span_start),
+                optional_uint64_value(declaration.span_stop),
+                optional_blob_value(declaration.text_hash),
+                sqlite.Value.Integer(value: resolve_code),
+                sqlite.Value.Integer(value: stored.id.to_signed_bits()),
+              ],
+            )?
+            mut pending_containers.push(PendingContainer(
+              declaration_id: stored.id,
+              existing_container_id: stored.container_id,
+              is_new: false,
+              container_key: declaration.container.copy(),
+            ))
+          }
+          None => {
+            let _ = mut transaction.execute(
+              """
+              INSERT INTO declaration (
+                package_id,
+                module,
+                kind,
+                name,
+                ordinal,
+                file_id,
+                container_id,
+                visibility,
+                is_synthesized,
+                span_start,
+                span_stop,
+                text_hash,
+                dirty_from_pass
+              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12)
+              """,
+              arguments: [
+                sqlite.Value.Integer(value: package_id.to_signed_bits()),
+                sqlite.Value.Text(value: declaration.module.copy()),
+                sqlite.Value.Integer(value: definition_kind_code(declaration.kind)),
+                sqlite.Value.Text(value: declaration.name.copy()),
+                sqlite.Value.Integer(value: declaration.ordinal.to_signed_bits()),
+                sqlite.Value.Integer(value: file_id.to_signed_bits()),
+                sqlite.Value.Integer(value: visibility_code(declaration.visibility)),
+                sqlite.Value.Integer(value: is_synthesized_flag),
+                optional_uint64_value(declaration.span_start),
+                optional_uint64_value(declaration.span_stop),
+                optional_blob_value(declaration.text_hash),
+                sqlite.Value.Integer(value: resolve_code),
+              ],
+            )?
+            let inserted_id = transaction.last_insert_rowid().to_unsigned_bits()
+            mut declaration_ids_by_key.insert(key.copy(), value: inserted_id)
+            record_structural_declaration(
+              mut invalidations,
+              module: declaration.module,
+              kind: declaration.kind,
+              visibility: declaration.visibility,
+            )
+            mut pending_containers.push(PendingContainer(
+              declaration_id: inserted_id,
+              existing_container_id: None,
+              is_new: true,
+              container_key: declaration.container.copy(),
+            ))
+          }
+        }
+      }
+    }
+  }
+
+  if imports_changed {
+    mark_file_dirty_in_tx(mut transaction, file_id, stage: Stage.Resolve)?
+  }
+
+  Ok(FileSyncResult(file_id, changed: true))
+}
+
+public fn Store.sync_file(
+  mut self,
+  package_id: UInt64,
+  file: FileInput,
+) -> Result[FileSyncResult, sqlite.Error]
+  uses Panic, RunForever
+{
+  mut self.database.write_transaction(fn(transaction) {
+    let package_name = query_package_name_in_tx(mut transaction, package_id)?
+    var declaration_ids_by_key: Map[DeclarationKey, UInt64] = Map.with_capacity(file.declarations.length())
+    var pending_containers: List[PendingContainer] = []
+    var invalidations = empty_invalidations()
+    let sync_result = sync_file_in_tx(
+      mut transaction,
+      package_id,
+      file_input: file,
+      declaration_ids_by_key: mut declaration_ids_by_key,
+      pending_containers: mut pending_containers,
+      invalidations: mut invalidations,
+    )?
+    resolve_pending_containers_in_tx(
+      mut transaction,
+      package_id,
+      declaration_ids_by_key,
+      pending_containers,
+    )?
+    apply_structural_invalidations_in_tx(
+      mut transaction,
+      package_id,
+      package_name,
+      invalidations,
+    )?
+    Ok(sync_result)
+  })
+}
+
+public fn Store.remove_file(
+  mut self,
+  package_id: UInt64,
+  path: String,
+) -> Result[Bool, sqlite.Error]
+  uses Panic, RunForever
+{
+  mut self.database.write_transaction(fn(transaction) {
+    let package_name = query_package_name_in_tx(mut transaction, package_id)?
+    let existing_file_id = query_one_checked(
+      mut transaction,
+      sql: "SELECT id FROM file WHERE package_id = ?1 AND path = ?2",
+      arguments: [
+        sqlite.Value.Integer(value: package_id.to_signed_bits()),
+        sqlite.Value.Text(value: path.copy()),
+      ],
+      read: fn(row) { row_uint64(row, column: 0) },
+    )?
+    match existing_file_id {
+      None => Ok(false)
+      Some(file_id) => {
+        var invalidations = empty_invalidations()
+        remove_file_in_tx(mut transaction, file_id, mut invalidations)?
+        apply_structural_invalidations_in_tx(
+          mut transaction,
+          package_id,
+          package_name,
+          invalidations,
+        )?
+        Ok(true)
+      }
+    }
+  })
+}
+
+public fn Store.sync_package_files(
+  mut self,
+  package_id: UInt64,
+  files: List[FileInput],
+) -> Result[PackageSyncSummary, sqlite.Error]
+  uses Panic, RunForever
+{
+  mut self.database.write_transaction(fn(transaction) {
+    let package_name = query_package_name_in_tx(mut transaction, package_id)?
+    let existing_files = query_all_checked(
+      mut transaction,
+      sql: "SELECT id, path FROM file WHERE package_id = ?1",
+      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+      read: fn(row) {
+        let id = row_uint64(row, column: 0)?
+        let path = row_text(row, column: 1)?
+        Ok((id, own path))
+      },
+    )?
+    var incoming_paths: Set[String] = Set.with_capacity(files.length())
+    for file in files {
+      mut incoming_paths.insert(file.path.copy())
+    }
+    var invalidations = empty_invalidations()
+    var removed_files: UInt64 = 0
+    for index in 0..existing_files.length()
+      invariant removed_files <= index
+    {
+      let existing_id, existing_path = existing_files[index]
+      if !incoming_paths.contains(existing_path) {
+        remove_file_in_tx(mut transaction, file_id: existing_id, invalidations: mut invalidations)?
+        removed_files += 1
+      }
+    }
+
+    var declaration_ids_by_key: Map[DeclarationKey, UInt64] = Map.with_capacity(16)
+    var pending_containers: List[PendingContainer] = []
+    var changed_files: UInt64 = 0
+    var unchanged_files: UInt64 = 0
+    for index in 0..files.length()
+      invariant changed_files + unchanged_files == index
+    {
+      let sync_result = sync_file_in_tx(
+        mut transaction,
+        package_id,
+        file_input: files[index],
+        declaration_ids_by_key: mut declaration_ids_by_key,
+        pending_containers: mut pending_containers,
+        invalidations: mut invalidations,
+      )?
+      if sync_result.changed {
+        changed_files += 1
+      } else {
+        unchanged_files += 1
+      }
+    }
+
+    resolve_pending_containers_in_tx(
+      mut transaction,
+      package_id,
+      declaration_ids_by_key,
+      pending_containers,
+    )?
+    apply_structural_invalidations_in_tx(
+      mut transaction,
+      package_id,
+      package_name,
+      invalidations,
+    )?
+    Ok(PackageSyncSummary(changed_files, removed_files, unchanged_files))
+  })
+}
