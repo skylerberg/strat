@@ -526,8 +526,7 @@ let check_returned_values entered
   let exit_location = Facts.locate symbolic_state return_origin in
   (match (returned, entered.output) with
   | Some term, Some output ->
-      Validity.check_valid symbolic_state exit_location output term ~deep:true
-        ~moment:Returned_value
+      Validity.check_valid symbolic_state exit_location output term ~moment:Returned_value
   | _ -> ());
   List.iter
     (fun (parameter : Mir.parameter) ->
@@ -539,7 +538,7 @@ let check_returned_values entered
               | Self -> Self_at_return
               | _ -> Mut_parameter_at_return (Facts.read_parameter_name parameter)
             in
-            Validity.check_valid symbolic_state exit_location ty term ~deep:true ~moment
+            Validity.check_valid symbolic_state exit_location ty term ~moment
         | None -> ())
     entered.parameters
 

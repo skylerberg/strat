@@ -9,7 +9,7 @@ let lend_part (symbolic_state : State.symbolic_state) origin ~handed ~write_back
         (Names.show_key symbolic_state.source.key)
   | Some part_type ->
       let lent = State.with_result symbolic_state (Some handed) in
-      Validity.check_valid lent location part_type handed ~deep:true ~moment:Part_lent;
+      Validity.check_valid lent location part_type handed ~moment:Part_lent;
       let final = Encoding.arrive lent "lent" part_type in
       Validity.assume_valid lent part_type final;
       let written : State.symbolic_state = write_back lent final in

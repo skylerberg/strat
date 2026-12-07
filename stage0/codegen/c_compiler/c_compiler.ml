@@ -128,10 +128,16 @@ let list_target_flags compiler =
     | Arm64 -> [])
   @ match compiler.system.os with Linux -> [ "-fstack-clash-protection" ] | Macos -> []
 
-let list_link_flags compiler : Profile.t -> string list = function
-  | Development -> compiler.added_flags
-  | Release ->
-      "-O3" :: (if is_clang compiler then "-flto=thin" else "-flto") :: compiler.added_flags
+type contents = Code | Data
+
+let list_optimization_flags compiler (profile : Profile.t) contents =
+  match (profile, contents) with
+  | Development, (Code | Data) -> []
+  | Release, Code -> [ "-O3"; (if is_clang compiler then "-flto=thin" else "-flto") ]
+  | Release, Data -> [ "-O3" ]
+
+let list_link_flags compiler profile =
+  list_optimization_flags compiler profile Code @ compiler.added_flags
 
 let list_profile_flags compiler : Profile.t -> string list = function
   | Development -> [ "-O1" ]
@@ -142,9 +148,11 @@ let list_profile_flags compiler : Profile.t -> string list = function
             Printf.sprintf "-fdebug-prefix-map=%s=%s" prefix replacement)
           compiler.debug_prefix_maps
 
-let list_compile_flags compiler profile =
+let list_compile_flags compiler profile contents =
   list_profile_flags compiler profile
-  @ required_flags @ list_target_flags compiler @ list_link_flags compiler profile
+  @ required_flags @ list_target_flags compiler
+  @ list_optimization_flags compiler profile contents
+  @ compiler.added_flags
 
 let list_compilation_directory_flags : Profile.t -> string list = function
   | Development -> []
@@ -152,19 +160,22 @@ let list_compilation_directory_flags : Profile.t -> string list = function
 
 let derive_fingerprint = Blake3.derive_key ~context:"truss 2026-11-17 C compiler fingerprint"
 
-let make_fingerprint compiler profile =
+let make_flags_fingerprint compiler flags =
   derive_fingerprint
     (Cbor.encode
        (Cbor.Array
-          [
-            Text compiler.identity;
-            Cbor.Array (List.map (fun flag -> Cbor.Text flag) (list_compile_flags compiler profile));
-          ]))
+          [ Text compiler.identity; Cbor.Array (List.map (fun flag -> Cbor.Text flag) flags) ]))
 
-type source = { name : string; text_hash : string; read_text : unit -> string }
+let make_fingerprint compiler profile =
+  make_flags_fingerprint compiler (list_compile_flags compiler profile Code)
+
+type source = { name : string; contents : contents; text_hash : string; read_text : unit -> string }
 
 let hash_text = Blake3.derive_key ~context:"truss 2026-11-22 translation unit text"
-let make_source ~name text = { name; text_hash = hash_text text; read_text = (fun () -> text) }
+
+let make_source ~name contents text =
+  { name; contents; text_hash = hash_text text; read_text = (fun () -> text) }
+
 let derive_object_key = Blake3.derive_key ~context:"truss 2026-11-22 object key"
 
 let make_object_key ~fingerprint text_hash =
@@ -180,16 +191,17 @@ let compile compiler flags ~text ~output =
   | 0, _, _ -> Ok ()
   | _, out, err -> Error (out ^ err)
 
-type job = { source : source; object_path : string; is_missing : bool }
+type job = { source : source; flags : string list; object_path : string; is_missing : bool }
 
-let make_job compiler ~fingerprint source =
-  let key = make_object_key ~fingerprint source.text_hash in
+let make_job compiler profile (source : source) =
+  let flags = list_compile_flags compiler profile source.contents in
+  let key = make_object_key ~fingerprint:(make_flags_fingerprint compiler flags) source.text_hash in
   let object_path = make_object_path compiler key in
-  { source; object_path; is_missing = not (Sys.file_exists object_path) }
+  { source; flags; object_path; is_missing = not (Sys.file_exists object_path) }
 
 let partial_objects = Atomic.make 0
 
-let compile_job compiler flags ~on_compiled { source; object_path; is_missing } =
+let compile_job compiler profile ~on_compiled { source; flags; object_path; is_missing } =
   if not is_missing then begin
     (try Unix.utimes object_path 0. 0. with Unix.Unix_error _ -> ());
     Ok object_path
@@ -204,7 +216,9 @@ let compile_job compiler flags ~on_compiled { source; object_path; is_missing } 
     in
     let partial = base ^ ".o" in
     let result =
-      match compile compiler flags ~text ~output:partial with
+      match
+        compile compiler (flags @ list_compilation_directory_flags profile) ~text ~output:partial
+      with
       | Ok () ->
           Sys.rename partial object_path;
           if Option.is_some (find_variable kept_source_variable) then
@@ -258,8 +272,7 @@ type progress = Compiling of { compiled : int; total : int } | Linking of { obje
 
 let compile_objects ?(report_progress = ignore) compiler profile sources =
   File_system.make_directory compiler.objects;
-  let fingerprint = make_fingerprint compiler profile in
-  let jobs = List.map (make_job compiler ~fingerprint) sources in
+  let jobs = List.map (make_job compiler profile) sources in
   let missing = List.length (List.filter (fun job -> job.is_missing) jobs) in
   let compiled = Atomic.make 0 in
   let lock = Mutex.create () in
@@ -270,9 +283,7 @@ let compile_objects ?(report_progress = ignore) compiler profile sources =
   if missing > 0 then report ();
   let results =
     run_parallel jobs
-      (compile_job compiler
-         (list_compile_flags compiler profile @ list_compilation_directory_flags profile)
-         ~on_compiled:(fun () ->
+      (compile_job compiler profile ~on_compiled:(fun () ->
            Atomic.incr compiled;
            report ()))
   in
@@ -358,7 +369,7 @@ module For_testing = struct
 
   let compile compiler profile ~text ~output =
     compile compiler
-      (list_compile_flags compiler profile @ list_compilation_directory_flags profile)
+      (list_compile_flags compiler profile Code @ list_compilation_directory_flags profile)
       ~text ~output
 
   let compile_objects compiler profile sources = compile_objects compiler profile sources

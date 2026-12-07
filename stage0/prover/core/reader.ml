@@ -302,7 +302,7 @@ let write_through (symbolic_state : State.symbolic_state) run (place : Mir.place
 let check_changed_element (symbolic_state : State.symbolic_state) ~origin element_type element =
   Validity.check_valid symbolic_state
     (Facts.locate symbolic_state origin)
-    element_type element ~deep:true ~moment:Element_changed
+    element_type element ~moment:Element_changed
 
 let write_place (symbolic_state : State.symbolic_state) run place new_value =
   write_through symbolic_state run place ~check_element:check_changed_element new_value
@@ -835,7 +835,6 @@ and read_provide (symbolic_state : State.symbolic_state) run origin target provi
       Validity.check_valid symbolic_state argument_location
         (Encoding.substitute_type symbolic_state implementation.type_)
         (read_operand symbolic_state run implementation.value)
-        ~deep:true
         ~moment:(When_passed { at = location; callee = None }))
     provided;
   State.run_providing symbolic_state provided (fun ~pop inside_provide ->
@@ -1244,7 +1243,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
                 Validity.check_valid symbolic_state
                   (Facts.locate symbolic_state info.origin)
                   (Encoding.substitute_type symbolic_state info.type_)
-                  term ~deep:true ~moment
+                  term ~moment
             | _ -> ())
           locals;
       let symbolic_state =
