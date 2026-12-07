@@ -178,7 +178,10 @@ let find_kind symbols (path : Path.t) =
 type 'visible lookup = Visible of 'visible | Hidden of (Path.t * visibility) | Absent
 
 let is_visible ~(from : Path.module_) (module_ : Path.module_) visibility =
-  module_ = from || is_public visibility || (visibility = Internal && module_.package = from.package)
+  module_ = from
+  || Path.find_paired_module from = Some module_
+  || is_public visibility
+  || (visibility = Internal && module_.package = from.package)
 
 let lookup_in symbols ~(from : Path.module_) module_ name ~is_kind =
   match symbols.find_entry module_ name with

@@ -1,5 +1,5 @@
-let example : Path.module_ = { package = [ "example" ]; modules = [] }
-let example_file : Path.file = { module_ = example; name = "main" }
+let example : Path.module_ = Path.entry_point_module [ "example" ]
+let example_file : Path.file = { module_ = example; directories = []; name = "main" }
 let standard_package_database = lazy (Workspace.For_testing.load_standard_package_database ())
 
 let build_example_database text =

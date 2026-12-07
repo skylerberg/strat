@@ -482,5 +482,5 @@ let () =
       expect_severity Fixtures.Package_checks.unused_private_function Warning);
   Harness.test "a private function that a test calls is used" (fun () ->
       expect_used Fixtures.Package_checks.private_function_called_by_a_test);
-  Harness.test "the `main` of a package's root module is used" (fun () ->
-      expect_used ~file:"app" Fixtures.Package_checks.entry_point_alone)
+  Harness.test "the `main` of `main.truss` is used" (fun () ->
+      expect_used ~file:"app.main" Fixtures.Package_checks.entry_point_alone)

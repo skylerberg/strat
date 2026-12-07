@@ -457,7 +457,7 @@ let () =
           ]
       in
       let project = Cli.Command_packages.load root in
-      expect_strings ~expected:[ "demo"; "other" ]
+      expect_strings ~expected:[ "demo.main"; "other.x" ]
         (List.sort compare (List.map Path.show_module (list_modules project))));
   test "a directory with its own [project] is another project's, and so is all under it" (fun () ->
       let root =
@@ -470,7 +470,7 @@ let () =
             ("examples/hello/main.truss", "");
           ]
       in
-      expect_strings ~expected:[ "demo" ]
+      expect_strings ~expected:[ "demo.main" ]
         (List.map Path.show_module (list_modules (Cli.Command_packages.load root)));
       expect_strings ~expected:[ "hello" ]
         (list_names (Cli.Command_packages.load (Filename.concat root "examples"))));
@@ -501,14 +501,59 @@ let () =
             ("main.truss", ""); ("vendor/truss.toml", make_manifest "other"); ("vendor/x.truss", "");
           ]
       in
-      expect_strings ~expected:[ "demo" ]
+      expect_strings ~expected:[ "demo.main" ]
         (List.map Path.show_module (list_modules (Cli.Command_packages.load root)));
       expect_strings ~expected:[ "other" ]
         (list_names (Cli.Command_packages.load (Filename.concat root "vendor"))));
   test "a directory whose name starts with a dot is not read" (fun () ->
       let root = make_package [ ("main.truss", ""); (".hidden/x.truss", "") ] in
-      expect_strings ~expected:[ "demo" ]
+      expect_strings ~expected:[ "demo.main" ]
         (List.map Path.show_module (list_modules (Cli.Command_packages.load root))));
+  test "same-name files collapse into their enclosing directory or package root module" (fun () ->
+      let root =
+        make_package
+          [
+            ("demo.truss", "");
+            ("main.truss", "");
+            ("leaf.truss", "");
+            ("weather/weather.truss", "");
+            ("weather/hourly.truss", "");
+          ]
+      in
+      expect_strings
+        ~expected:[ "demo"; "demo.leaf"; "demo.main"; "demo.weather"; "demo.weather.hourly" ]
+        (List.sort compare
+           (List.map Path.show_module (list_modules (Cli.Command_packages.load root)))));
+  test "a file or test file beside a module directory of the same name is rejected" (fun () ->
+      let root =
+        make_package
+          [ ("weather.truss", ""); ("weather.tests.truss", ""); ("weather/hourly.truss", "") ]
+      in
+      let snapshot, _ = Cli.Command_packages.load root in
+      let problems = Workspace.problems snapshot in
+      let files =
+        List.sort compare
+          (List.filter_map
+             (fun (problem : Project.problem) ->
+               match problem.problem with
+               | File_beside_module_directory _ -> Some problem.file
+               | _ -> None)
+             problems)
+      in
+      expect_strings ~expected:[ "weather.tests.truss"; "weather.truss" ] files);
+  test "a file whose stem is not lower_snake_case is rejected" (fun () ->
+      let root = make_package [ ("BadName.truss", ""); ("a.b.c.tests.truss", "") ] in
+      let snapshot, _ = Cli.Command_packages.load root in
+      let files =
+        List.sort compare
+          (List.filter_map
+             (fun (problem : Project.problem) ->
+               match problem.problem with
+               | Not_a_module_file_name _ -> Some problem.file
+               | _ -> None)
+             (Workspace.problems snapshot))
+      in
+      expect_strings ~expected:[ "BadName.truss"; "a.b.c.tests.truss" ] files);
   test "a diagnostic and a failed test name a file the same way from any working directory"
     (fun () ->
       let root =
@@ -869,7 +914,7 @@ let () =
             ("broken/truss.toml", make_manifest "Broken Name");
           ]
       in
-      match run_show (Filename.concat root "broken") "tools.double" with
+      match run_show (Filename.concat root "broken") "tools.main.double" with
       | [ text ] ->
           if not (String.includes ~affix:"public fn double(value: Int64) -> Int64" text) then
             fail "showed %s" text
@@ -1074,7 +1119,7 @@ let () =
              ~affix:
                "main.truss:4:3: `todo` leaves unfinished a proof that `main` relies on, so the \
                 program cannot be built.\n\
-               \    demo.next -> demo.step -> demo.base"
+               \    demo.main.next -> demo.main.step -> demo.main.base"
              output)
       then fail "%s" output);
   test "build refuses a program whose proof relies on a function whose body is a todo" (fun () ->
@@ -1089,7 +1134,7 @@ let () =
              ~affix:
                "main.truss:4:3: `todo` leaves unfinished a proof that `main` relies on, so the \
                 program cannot be built.\n\
-               \    demo.next -> demo.bound"
+               \    demo.main.next -> demo.main.bound"
              output)
       then fail "%s" output);
   test "build refuses a program that gives generic code an impl whose law proof is a hole"
@@ -1106,7 +1151,7 @@ let () =
              ~affix:
                "main.truss:24:5: `todo` leaves unfinished a proof that `main` relies on, so the \
                 program cannot be built.\n\
-               \    demo.main -> demo.impl demo.Combine for demo.Maximum"
+               \    demo.main.main -> demo.main.impl demo.main.Combine for demo.main.Maximum"
              output)
       then fail "%s" output);
   test "build refuses a program that gives generic code an unfinished impl of a trait with a law"
@@ -1373,7 +1418,7 @@ let () =
 let () =
   test "a function's signature is its text without its body" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.public_double_with_a_requires) ] in
-      match run_show root "demo.double" with
+      match run_show root "demo.main.double" with
       | [ text ] ->
           expect_string ~expected:"public fn double(value: Int64) -> Int64\n  requires value < 100"
             text
@@ -1382,7 +1427,7 @@ let () =
       let root = make_package [ ("main.truss", Fixtures.Cli.point_with_a_sum_method) ] in
       expect_strings
         ~expected:[ "public type Point(x: Int64, y: Int64)"; "public fn Point.sum(self) -> Int64" ]
-        (run_show root "demo.Point"));
+        (run_show root "demo.main.Point"));
   test "a standard library type is shown with its file" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.point_with_a_sum_method) ] in
       match list_shown root "standard.option.Option" with
@@ -1498,7 +1543,7 @@ let () =
         (run_show root "FixedWidthInteger"));
   test "a method written in an impl is shown through the implementing type" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.square_area) ] in
-      expect_strings ~expected:[ "fn area(self) -> Int64" ] (run_show root "demo.Square.area"));
+      expect_strings ~expected:[ "fn area(self) -> Int64" ] (run_show root "demo.main.Square.area"));
   test "a method of `List` is shown through `List` and through `Array`" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.point_with_a_sum_method) ] in
       expect_strings
@@ -1563,7 +1608,7 @@ let () =
       | shown -> fail "found %d" (List.length shown));
   test "a derived trait's method is shown through the type that derives it" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.interval_deriving_an_ordering) ] in
-      let status, output = run_truss [ "show"; "-C"; root; "demo.Interval.compare" ] in
+      let status, output = run_truss [ "show"; "-C"; root; "demo.main.Interval.compare" ] in
       if
         status <> 0
         || not
@@ -1571,17 +1616,17 @@ let () =
       then fail "status %d: %s" status output;
       expect_strings
         ~expected:[ "fn compare(self, other: Self) -> Ordering" ]
-        (list_headers (run_show root "demo.Interval.compare")));
+        (list_headers (run_show root "demo.main.Interval.compare")));
   test "a missing member is reported with the type's listing" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.point_with_a_sum_method) ] in
-      let status, output = run_truss [ "show"; "-C"; root; "demo.Point.scale" ] in
+      let status, output = run_truss [ "show"; "-C"; root; "demo.main.Point.scale" ] in
       if
         status <> 2
         || not
              (String.includes
                 ~affix:
-                  "`Point` has no member `scale`. `truss show demo.Point` lists its methods and \
-                   its impls."
+                  "`Point` has no member `scale`. `truss show demo.main.Point` lists its methods \
+                   and its impls."
                 output)
       then fail "status %d: %s" status output);
   test "a built-in type that no definition names is shown as having nothing to show" (fun () ->
@@ -1641,7 +1686,7 @@ let () =
         Backend.list_unshippable (make_lowered_lookups project) ~main:(List.hd (list_mains project))
       with
       | [ { failure = `Todo; location = { line = 6; _ }; way } ] ->
-          expect_strings ~expected:[ "demo.main"; "demo.helper" ] (List.map Path.show way)
+          expect_strings ~expected:[ "demo.main.main"; "demo.main.helper" ] (List.map Path.show way)
       | reached -> fail "found %d" (List.length reached));
   test "a todo in a capability's method counts only where the method is called" (fun () ->
       let list_reached_from called =
@@ -1654,13 +1699,13 @@ let () =
       match list_reached_from "shout" with
       | [ { failure = `Todo; location = { line = 12; _ }; way } ] -> (
           match List.map Path.show way with
-          | "demo.main" :: "demo.speak" :: _ -> ()
+          | "demo.main.main" :: "demo.main.speak" :: _ -> ()
           | way -> fail "reached by %s" (String.concat ", " way))
       | unshippable -> fail "found %d" (List.length unshippable));
-  test "a package's program is the main of its root module, and of no other" (fun () ->
+  test "a package's program is the main of main.truss, and of no other" (fun () ->
       let main_text = Fixtures.Cli.main_returning_success in
       let with_main = Cli.Command_packages.load (make_package [ ("main.truss", main_text) ]) in
-      expect_strings ~expected:[ "demo.main" ] (List.map Path.show (list_mains with_main));
+      expect_strings ~expected:[ "demo.main.main" ] (List.map Path.show (list_mains with_main));
       let elsewhere =
         Cli.Command_packages.load (make_package [ ("start/start.truss", main_text) ])
       in
@@ -1701,7 +1746,7 @@ let () =
   test "a rename that would cause a diagnostic changes nothing" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.first_and_second) ] in
       let before = read root "main.truss" in
-      if rename root "demo.first" "second" <> 1 then fail "not refused";
+      if rename root "demo.main.first" "second" <> 1 then fail "not refused";
       expect_string ~expected:before (read root "main.truss"));
   test "renaming a module moves its files and rewrites its uses and full paths" (fun () ->
       let root = make_package two_files in
@@ -1769,7 +1814,7 @@ let () =
   test "renaming a module of a package of two parts rewrites its uses and full paths" (fun () ->
       let root = make_directory two_part_project in
       if rename root "acme.geometry.vector" "acme.geometry.arrow" <> 0 then fail "refused";
-      if not (Sys.file_exists (Filename.concat root "geometry/arrow/vector.truss")) then
+      if not (Sys.file_exists (Filename.concat root "geometry/arrow/arrow.truss")) then
         fail "did not move the file";
       let main = read root "app/main.truss" in
       if
@@ -1780,7 +1825,7 @@ let () =
       then fail "wrote %s" main);
   test "renaming a method rewrites its calls" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.point_get_and_its_calls) ] in
-      if rename root "demo.Point.get" "value" <> 0 then fail "refused";
+      if rename root "demo.main.Point.get" "value" <> 0 then fail "refused";
       let text = read root "main.truss" in
       if
         not
@@ -1789,7 +1834,7 @@ let () =
       then fail "wrote %s" text);
   test "renaming a member constant rewrites its uses" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.point_origin_and_its_use) ] in
-      if rename root "demo.Point.origin" "center" <> 0 then fail "refused";
+      if rename root "demo.main.Point.origin" "center" <> 0 then fail "refused";
       let text = read root "main.truss" in
       if
         not
@@ -1830,7 +1875,7 @@ let () =
       if status <> 0 then fail "status %d" status;
       if
         not
-          (String.includes ~affix:"means the definition demo.double" output
+          (String.includes ~affix:"means the definition demo.main.double" output
           && String.includes ~affix:"internal fn double(value: Int64) -> Int64" output)
       then fail "wrote %s" output);
   let explain root position =
@@ -1845,13 +1890,13 @@ let () =
       let output = explain root "3:13" in
       if
         not
-          (String.includes ~affix:"means the definition demo.Counter.bump\n" output
+          (String.includes ~affix:"means the definition demo.main.Counter.bump\n" output
           && String.includes ~affix:"fn Counter.bump(mut self)" output)
       then fail "wrote %s" output);
   test "explaining a method call's callee gives the method" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.counter) ] in
       let output = explain root "9:16" in
-      if not (String.includes ~affix:"means the definition demo.Counter.bump\n" output) then
+      if not (String.includes ~affix:"means the definition demo.main.Counter.bump\n" output) then
         fail "wrote %s" output);
   test "explaining a variable where it is bound gives its type" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.counter) ] in
@@ -1893,32 +1938,34 @@ let () =
       let lines =
         list_reads "dependents" (make_package [ ("main.truss", Fixtures.Cli.doubling) ]) "double"
       in
-      expect_read lines ~reader:"demo.four" ~parts:[ "checked body" ] ~reads:"interface"
-        ~of_:"demo.double";
-      expect_read lines ~reader:"demo.four" ~parts:[ "proof" ] ~reads:"MIR of the contract"
-        ~of_:"demo.double");
+      expect_read lines ~reader:"demo.main.four" ~parts:[ "checked body" ] ~reads:"interface"
+        ~of_:"demo.main.double";
+      expect_read lines ~reader:"demo.main.four" ~parts:[ "proof" ] ~reads:"MIR of the contract"
+        ~of_:"demo.main.double");
   test "dependencies list the parts of other definitions that a definition reads" (fun () ->
       let lines =
         list_reads "dependencies" (make_package [ ("main.truss", Fixtures.Cli.doubling) ]) "four"
       in
-      expect_read lines ~reader:"demo.four" ~parts:[ "checked body" ] ~reads:"interface"
-        ~of_:"demo.double";
-      if List.exists (fun line -> read_string_field "of" line = "demo.four") lines then
+      expect_read lines ~reader:"demo.main.four" ~parts:[ "checked body" ] ~reads:"interface"
+        ~of_:"demo.main.double";
+      if List.exists (fun line -> read_string_field "of" line = "demo.main.four") lines then
         fail "four is listed as its own dependency");
   test "a mut self method's dependents are found by its name without the receiver" (fun () ->
       expect_read
         (list_reads "dependents"
            (make_package [ ("main.truss", Fixtures.Cli.counter) ])
            "Counter.bump")
-        ~reader:"demo.bumped" ~parts:[ "checked body" ] ~reads:"interface" ~of_:"demo.Counter.bump");
+        ~reader:"demo.main.bumped" ~parts:[ "checked body" ] ~reads:"interface"
+        ~of_:"demo.main.Counter.bump");
   test "a definition is found by its full path and by every suffix of its path" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.doubling) ] in
       List.iter
         (fun name ->
           expect_read
             (list_reads "dependents" root name)
-            ~reader:"demo.four" ~parts:[ "checked body" ] ~reads:"interface" ~of_:"demo.double")
-        [ "demo.double"; "double" ]);
+            ~reader:"demo.main.four" ~parts:[ "checked body" ] ~reads:"interface"
+            ~of_:"demo.main.double")
+        [ "demo.main.double"; "main.double"; "double" ]);
   test "a suffix that ends inside a name finds nothing" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.doubling) ] in
       let status, output = run_truss [ "dependents"; "-C"; root; "ouble" ] in
@@ -1940,7 +1987,7 @@ let () =
         (fun name ->
           let status, output = run_truss [ "dependencies"; "-C"; root; name ] in
           if status <> 0 then fail "%s: status %d: %s" name status output)
-        [ "Square.area"; "demo.Square.area"; "Shape.area" ])
+        [ "Square.area"; "demo.main.Square.area"; "Shape.area" ])
 
 let find_counts output kind =
   let prefix = kind ^ "  " in
@@ -2032,7 +2079,7 @@ let () =
           ]
       in
       let hole =
-        "{\"definition\":\"demo.render\",\"file\":\"main.truss\",\"line\":4,\"column\":3,\"kind\":\"value\",\"type\":\"String\",\"goal\":null,\"in_scope\":[{\"name\":\"count\",\"type\":\"Int64\"},{\"name\":\"header\",\"type\":\"String\"},{\"name\":\"title\",\"type\":\"String\"}]}"
+        "{\"definition\":\"demo.main.render\",\"file\":\"main.truss\",\"line\":4,\"column\":3,\"kind\":\"value\",\"type\":\"String\",\"goal\":null,\"in_scope\":[{\"name\":\"count\",\"type\":\"Int64\"},{\"name\":\"header\",\"type\":\"String\"},{\"name\":\"title\",\"type\":\"String\"}]}"
       in
       if not (String.includes ~affix:("\"holes\":[" ^ hole ^ "]") output) then fail "%s" output);
   test "check prints each hole after the diagnostics when asked" (fun () ->
@@ -2047,7 +2094,7 @@ let () =
       in
       if status <> 1 then fail "status %d: %s" status output;
       let holes =
-        "main.truss:1:6: the type demo.Session is defined as todo\n\
+        "main.truss:1:6: the type demo.main.Session is defined as todo\n\
          main.truss:9:3: hole of type String\n\
         \    in scope: unused: Int64\n"
       in
@@ -2111,7 +2158,7 @@ let () =
       in
       match outcomes with
       | [ ("reaches", "incomplete", message); ("counts", "passed", _) ]
-        when message = "the type `demo.Session` is defined as todo\n  at main.truss:1:6" ->
+        when message = "the type `demo.main.Session` is defined as todo\n  at main.truss:1:6" ->
           ()
       | _ ->
           fail "%s"
@@ -2157,7 +2204,7 @@ let () =
           (String.includes
              ~affix:
                "main.truss:1:6: `todo` can be reached from `main`, so the program cannot be built.\n\
-               \    demo.main -> demo.Session"
+               \    demo.main.main -> demo.main.Session"
              output)
       then fail "%s" output);
   test "build refuses a todo that main reaches beside a type defined as todo" (fun () ->
@@ -2175,7 +2222,7 @@ let () =
           (String.includes
              ~affix:
                "main.truss:12:3: `todo` can be reached from `main`, so the program cannot be built.\n\
-               \    demo.main -> demo.greet"
+               \    demo.main.main -> demo.main.greet"
              output)
       then fail "%s" output)
 
@@ -2472,7 +2519,7 @@ let () =
           "acme.units.lengths.meter";
           "was: public fn meter() -> Int64";
           "now: public fn meter(scale: Int64) -> Int64";
-          "read by: demo.meter";
+          "read by: demo.main.meter";
           "errors it does not have now";
         ]);
   test "an upgrade says which packages would hold a capability they did not" (fun () ->

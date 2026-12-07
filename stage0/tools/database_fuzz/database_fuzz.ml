@@ -6,7 +6,7 @@ let usage =
    every stage, or stops a commit before its rename. A compiler bug that the workspace logs counts \
    as a failure of the edit. With no file, it edits the corpus beside it."
 
-let example : Path.module_ = { package = [ "example" ]; modules = [] }
+let example : Path.module_ = Path.make_root_module [ "example" ]
 let standard_package_database = lazy (Workspace.For_testing.load_standard_package_database ())
 
 let solver =
@@ -14,7 +14,8 @@ let solver =
 
 type file = { name : string; text : string }
 
-let path_of file : Path.file = { module_ = example; name = file.name }
+let path_of file : Path.file =
+  Path.make_file ~package:example.package ~directories:[] ~name:file.name ~has_paired_source:false
 
 let build files =
   let database =

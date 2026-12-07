@@ -6,13 +6,25 @@ val is_lower_snake_case : string -> bool
 val parse_names : string -> string list option
 val parse_package : string -> package option
 
-type module_ = { package : package; modules : string list }
+type test_module = { file_stem : string; label : string option; paired : bool }
+type module_ = { package : package; modules : string list; test : test_module option }
 
+val make_module : package:package -> string list -> module_
+val make_root_module : package -> module_
+val entry_point_module : package -> module_
+val is_test_module : module_ -> bool
+val find_paired_module : module_ -> module_ option
 val split_module : is_package:(package -> bool) -> string list -> module_ option
 val list_module_parts : module_ -> string list
 val show_module : module_ -> string
 
-type file = { module_ : module_; name : string }
+type file = { module_ : module_; directories : string list; name : string }
+
+val is_test_file_name : string -> bool
+val parse_test_file_name : string -> (string * string option) option
+
+val make_file :
+  package:package -> directories:string list -> name:string -> has_paired_source:bool -> file
 
 val list_file_names : file -> string list
 val show_package_directory : package -> string

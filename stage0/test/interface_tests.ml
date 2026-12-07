@@ -63,9 +63,10 @@ let () =
         "types.method_outside_module";
       expect_one_diagnostic "let Int64.answer: Int64 = 42\n" "types.method_outside_module");
   Harness.test "main must have its fixed signature" (fun () ->
-      expect_one_diagnostic ~file:"app" "fn main() -> ExitCode { todo }\n" "types.main_signature");
+      expect_one_diagnostic ~file:"app.main" "fn main() -> ExitCode { todo }\n"
+        "types.main_signature");
   Harness.test "main with its fixed signature is accepted" (fun () ->
-      expect_no_diagnostics [ ("app", Fixtures.Interface.main_with_arguments_and_exit_code) ]);
+      expect_no_diagnostics [ ("app.main", Fixtures.Interface.main_with_arguments_and_exit_code) ]);
   Harness.test "a parameter of any mode may be a `List` or a `String`" (fun () ->
       expect_no_diagnostics
         [
@@ -272,13 +273,13 @@ let () =
         "types.no_real_implementation"
         ~says:"`Greeter` has no real implementation, so the runtime cannot provide it to a test.");
   Harness.test "main cannot declare a capability that has no real implementation" (fun () ->
-      expect_one_diagnostic ~file:"app" Fixtures.Interface.main_using_a_greeter
+      expect_one_diagnostic ~file:"app.main" Fixtures.Interface.main_using_a_greeter
         "types.no_real_implementation"
         ~says:"`Greeter` has no real implementation, so the runtime cannot provide it to `main`.");
   Harness.test "main can declare Panic, RunForever, and the standard capabilities" (fun () ->
       expect_no_diagnostics
         [
-          ( "app",
+          ( "app.main",
             "fn main(arguments: List[String]) -> ExitCode\n\
             \  uses Panic, RunForever, Console, Clock\n\
              {\n\

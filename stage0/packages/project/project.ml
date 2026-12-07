@@ -27,15 +27,26 @@ let rec find_package_directory ~is_package directory =
   if is_package directory then Some directory
   else Option.bind (File_system.find_parent directory) (find_package_directory ~is_package)
 
-let make_file ~package ~directory path : Path.file =
+type candidate_file = {
+  path : string;
+  directory : string;
+  package : Path.package;
+  directories : string list;
+  stem : string;
+}
+
+let make_candidate ~package ~directory path =
   match File_system.find_relative_path ~root:directory path with
   | Some inside ->
-      let modules =
+      let directories =
         match read_parent inside with "" -> [] | parent -> String.split_on_char '/' parent
       in
       {
-        module_ = { package; modules };
-        name = Filename.chop_suffix (Filename.basename inside) ".truss";
+        path;
+        directory;
+        package;
+        directories;
+        stem = Filename.chop_suffix (Filename.basename inside) ".truss";
       }
   | None -> raise_bug "%s is not in its package's directory %s" path directory
 
@@ -50,7 +61,7 @@ type package = {
 
 type source_file = { path : string; directory : string; file : Path.file }
 
-let find_misnamed_module { directory; file; _ } =
+let find_misnamed_directory { directory; directories; _ } =
   let rec find parent = function
     | [] -> None
     | name :: rest ->
@@ -58,7 +69,18 @@ let find_misnamed_module { directory; file; _ } =
         if Path.is_lower_snake_case name then find module_directory rest
         else Some (module_directory, name)
   in
-  find directory file.module_.modules
+  find directory directories
+
+let find_file_prefix name =
+  if Path.is_test_file_name name then
+    match Path.parse_test_file_name name with
+    | Some (prefix, label)
+      when Path.is_lower_snake_case prefix
+           && Option.fold ~none:true ~some:Path.is_lower_snake_case label ->
+        Some prefix
+    | _ -> None
+  else if Path.is_lower_snake_case name then Some name
+  else None
 
 type problem = { file : string; line : int option; problem : Project_catalog.Problem.t }
 
@@ -175,7 +197,7 @@ let lay_out (files_in : files) root =
                 Some (directory, package)))
       parsed
   in
-  let sources =
+  let candidates =
     List.filter_map
       (fun path ->
         if not (Filename.check_suffix path ".truss") then None
@@ -185,23 +207,84 @@ let lay_out (files_in : files) root =
             (fun directory ->
               Option.map
                 (fun (package : Manifest.package) ->
-                  { path; directory; file = make_file ~package:package.name ~directory path })
+                  make_candidate ~package:package.name ~directory path)
                 (List.assoc_opt directory packages)))
       files
   in
-  let misnamed, files =
+  let misnamed_directories, candidates =
     List.partition_map
-      (fun source ->
-        match find_misnamed_module source with
+      (fun candidate ->
+        match find_misnamed_directory candidate with
         | Some misnamed -> Left misnamed
-        | None -> Right source)
-      sources
+        | None -> Right candidate)
+      candidates
   in
   List.iter
     (fun (module_directory, name) ->
       problems :=
         { file = module_directory; line = None; problem = Not_a_module_name name } :: !problems)
-    (List.sort_uniq compare misnamed);
+    (List.sort_uniq compare misnamed_directories);
+  let misnamed_files, valid_candidates =
+    List.partition_map
+      (fun candidate ->
+        match find_file_prefix candidate.stem with
+        | Some prefix -> Right (candidate, prefix)
+        | None -> Left (candidate.path, candidate.stem))
+      candidates
+  in
+  List.iter
+    (fun (file, name) ->
+      problems := { file; line = None; problem = Not_a_module_file_name name } :: !problems)
+    (List.sort_uniq compare misnamed_files);
+  let module_directories = Hashtbl.create 32 in
+  List.iter
+    (fun ((candidate : candidate_file), _) ->
+      let rec record_prefixes prefix = function
+        | [] -> ()
+        | segment :: rest ->
+            let next = prefix @ [ segment ] in
+            Hashtbl.replace module_directories (candidate.directory, next) ();
+            record_prefixes next rest
+      in
+      record_prefixes [] candidate.directories)
+    valid_candidates;
+  let colliding, valid_candidates =
+    List.partition_map
+      (fun (((candidate : candidate_file), prefix) as entry) ->
+        let sibling_directory = candidate.directories @ [ prefix ] in
+        if Hashtbl.mem module_directories (candidate.directory, sibling_directory) then
+          let full_directory =
+            List.fold_left File_system.join_path candidate.directory sibling_directory
+          in
+          Left (candidate.path, full_directory)
+        else Right entry)
+      valid_candidates
+  in
+  List.iter
+    (fun (file, directory) ->
+      problems :=
+        { file; line = None; problem = File_beside_module_directory { directory } } :: !problems)
+    (List.sort_uniq compare colliding);
+  let source_files = Hashtbl.create 32 in
+  List.iter
+    (fun ((candidate : candidate_file), _) ->
+      if not (Path.is_test_file_name candidate.stem) then
+        Hashtbl.replace source_files (candidate.directory, candidate.directories, candidate.stem) ())
+    valid_candidates;
+  let files =
+    List.map
+      (fun ((candidate : candidate_file), prefix) ->
+        let has_paired_source =
+          Path.is_test_file_name candidate.stem
+          && Hashtbl.mem source_files (candidate.directory, candidate.directories, prefix)
+        in
+        let file =
+          Path.make_file ~package:candidate.package ~directories:candidate.directories
+            ~name:candidate.stem ~has_paired_source
+        in
+        { path = candidate.path; directory = candidate.directory; file })
+      valid_candidates
+  in
   {
     packages;
     paths;

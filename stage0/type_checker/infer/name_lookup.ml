@@ -48,7 +48,9 @@ let collect_direct_traits (state : State.state) ~visible_packages self_type =
     List.fold_left
       (fun entries (trait, _) -> add_direct_trait entries trait Visible_trait Always_in_scope)
       entries
-      (state.lookups.names.list_module_traits state.key.module_)
+      (state.lookups.names.list_module_traits state.key.module_
+      @ Option.fold ~none:[] ~some:state.lookups.names.list_module_traits
+          (Path.find_paired_module state.key.module_))
   in
   let entries =
     match Types.strip_view (State.normalize state self_type) with

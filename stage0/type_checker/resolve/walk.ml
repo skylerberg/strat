@@ -148,7 +148,12 @@ let report_unresolved state name diagnostic =
 let report_unknown state (name : Syntax.name) ~expected =
   report_unresolved state name (Unknown { name = Written name.id; written = name.text; expected })
 
-let find_module_item state text = state.lookups.symbols.find_entry state.key.module_ text
+let find_module_item state text =
+  match state.lookups.symbols.find_entry state.key.module_ text with
+  | Some item -> Some (state.key.module_, item)
+  | None ->
+      Option.bind (Path.find_paired_module state.key.module_) (fun paired ->
+          Option.map (fun item -> (paired, item)) (state.lookups.symbols.find_entry paired text))
 
 let is_package_root state text =
   List.exists (fun package -> List.hd package = text) (Lazy.force state.visible_packages)
@@ -185,7 +190,9 @@ let report_unresolved_path_start state (first : Syntax.name) ~written ~may_start
       report state (Import_or_package { name; written = first.text; imported; package })
   | No_module -> report state (No_module { name; written; path_start = None })
   | No_package ->
-      if state.lookups.symbols.module_exists { package = module_.package; modules = [ first.text ] }
+      if
+        state.lookups.symbols.module_exists
+          (Path.make_module ~package:module_.package [ first.text ])
       then report state (No_module { name; written; path_start = Some module_ })
       else if may_start_with_value then
         report state (Unknown_value_or_module { name; written = first.text })
@@ -238,7 +245,9 @@ let list_types_with_variant state text =
                 Some (state.lookups.read_file_order declaration.key, name.text)
             | _ -> None)
         | _ -> None)
-      (state.lookups.list_declarations state.key.module_)
+      (state.lookups.list_declarations state.key.module_
+      @ Option.fold ~none:[] ~some:state.lookups.list_declarations
+          (Path.find_paired_module state.key.module_))
   in
   List.map snd (List.sort (fun (first, _) (second, _) -> compare first second) declared_types)
 
@@ -368,9 +377,9 @@ and count_name state scope (name : Syntax.name) =
   | Some (Value_generic parameter, _) -> set_target state name (Value_parameter parameter)
   | shadowing -> (
       match find_module_item state name.text with
-      | Some item when item.kind = Constant && shadowing = None ->
+      | Some (owner_module, item) when item.kind = Constant && shadowing = None ->
           set_target state name
-            (Definition (Constant, Top { module_ = state.key.module_; name = name.text }))
+            (Definition (Constant, Top { module_ = owner_module; name = name.text }))
       | _ ->
           report_unresolved state name
             (Not_a_constant { name = Written name.id; written = name.text }))
@@ -434,9 +443,9 @@ and resolve_local_value state scope (name : Syntax.name) =
           report_unresolved state name (Loop_element { name = Written name.id; written = text })
       | (Some (Meaning_unless_defined _) | None) as word -> (
           match (find_module_item state text, word) with
-          | Some item, _ when Names.is_value_kind item.kind ->
+          | Some (owner_module, item), _ when Names.is_value_kind item.kind ->
               set_target state name
-                (Definition (item.kind, Top { module_ = state.key.module_; name = text }))
+                (Definition (item.kind, Top { module_ = owner_module; name = text }))
           | _, Some (Meaning_unless_defined target) -> set_target state name target
           | _ ->
               if text = "null" || text = "nil" then
@@ -461,8 +470,8 @@ and classify_path_head state scope text =
   else if List.mem_assoc text (Lazy.force state.imports) then `Module
   else
     match find_module_item state text with
-    | Some item when Names.is_value_kind item.kind ->
-        if is_package_root state text then `Ambiguous else `Value
+    | Some (owner_module, item) when Names.is_value_kind item.kind ->
+        if is_package_root state text then `Ambiguous owner_module else `Value
     | Some _ | None -> `Module
 
 and resolve_member_chain state scope (value : Syntax.expression) =
@@ -475,13 +484,13 @@ and resolve_member_chain state scope (value : Syntax.expression) =
   | ({ kind = Name ({ case = Lower; _ } as first); _ } as head), (member :: _ as members) -> (
       match classify_path_head state scope first.text with
       | `Module -> resolve_expression_path state first members
-      | `Ambiguous ->
+      | `Ambiguous owner_module ->
           report state
             (Definition_or_package
                {
                  name = Written first.id;
                  written = first.text;
-                 module_ = state.key.module_;
+                 module_ = owner_module;
                  member = member.text;
                });
           mark_unresolved state first;
@@ -837,7 +846,7 @@ let find_shadowed_type state scope text : Catalog.Resolve.binding option =
   if String_map.mem text scope.types then Some Generic_parameter_here
   else
     match find_module_item state text with
-    | Some item when Names.is_type_kind item.kind ->
+    | Some (_, item) when Names.is_type_kind item.kind ->
         Some (Module_definition (Names.convert_named item.kind))
     | _ -> if List.mem text Prelude.names then Some Prelude_name else None
 

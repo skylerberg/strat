@@ -241,8 +241,8 @@ let items =
     (From_elements, [ "list" ], "FromElements");
     (Map, [ "map" ], "Map");
     (Set, [ "set" ], "Set");
-    (Sorted_set, [ "collections" ], "SortedSet");
-    (Sorted_map, [ "collections" ], "SortedMap");
+    (Sorted_set, [ "collections"; "sorted_set" ], "SortedSet");
+    (Sorted_map, [ "collections"; "sorted_map" ], "SortedMap");
     (List_cursor, [ "list" ], "ListCursor");
     (Entry, [ "map" ], "Entry");
     (From_entries, [ "map" ], "FromEntries");

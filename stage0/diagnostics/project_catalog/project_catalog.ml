@@ -207,6 +207,17 @@ let describe : Problem.t -> string = function
         "The directory is the module `%s`, and a module's name is lower_snake_case, such as \
          `forecast` or `hourly_rain`. The directory's files are left out of the package."
         name
+  | Not_a_module_file_name name ->
+      Printf.sprintf
+        "The file is named `%s.truss`, and a module or test file name must use lower_snake_case \
+         parts, such as `forecast.truss`, `forecast.tests.truss`, or \
+         `forecast.hourly.tests.truss`. The file is left out of the package."
+        name
+  | File_beside_module_directory { directory } ->
+      Printf.sprintf
+        "The directory `%s` already holds `.truss` files, so this file belongs inside `%s` instead \
+         of beside it. The file is left out of the package."
+        directory directory
   | No_path_package { name; directory } ->
       Printf.sprintf "No package's manifest is in %s, the directory that `[paths]` gives `%s`."
         directory (show name)

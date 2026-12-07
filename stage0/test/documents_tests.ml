@@ -15,8 +15,8 @@ let statement_codes = [ "usage.unused_variable"; "types.unused_value" ]
 type block = Definitions of string | Statements of string
 
 let parses text =
-  let packages = Support.setup [ ("example", text) ] in
-  Support.parse_errors packages (Support.parse_file "example") = []
+  let packages = Support.setup [ ("example.main", text) ] in
+  Support.parse_errors packages (Support.parse_file "example.main") = []
 
 let classify_block text =
   if parses text then Some (Definitions text)
@@ -33,8 +33,8 @@ let check_block name index block =
   Harness.test
     (Printf.sprintf "%s block %d %s" name (index + 1) title)
     (fun () ->
-      let packages = Support.setup [ ("example", text) ] in
-      let file = Support.parse_file "example" in
+      let packages = Support.setup [ ("example.main", text) ] in
+      let file = Support.parse_file "example.main" in
       let database = Support.make_database packages in
       let diagnostics =
         Database.For_testing.list_diagnostics Database.For_testing.fragment_checkers database file

@@ -630,7 +630,7 @@ let () =
     Emit_c.make_symbol
       (Lowered.Item.Code
          {
-           path = Top { module_ = { package; modules }; name };
+           path = Top { module_ = Path.make_module ~package modules; name };
            instantiation = Ground.no_instantiation;
            assumed = [];
          })
@@ -699,7 +699,7 @@ let () =
         let argument : Path.argument =
           Named
             {
-              path = Top { module_ = { package; modules = [] }; name = "c" };
+              path = Top { module_ = Path.make_root_module package; name = "c" };
               arguments = [];
               associated = [];
             }

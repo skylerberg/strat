@@ -10,7 +10,11 @@ let example_files =
           if Filename.check_suffix entry ".truss" then
             let name = Filename.chop_suffix entry ".truss" in
             let file : Path.file =
-              { module_ = { Codegen_support.example with modules = [ topic; name ] }; name }
+              {
+                module_ = Path.make_module ~package:Codegen_support.example.package [ topic; name ];
+                directories = [ topic ];
+                name;
+              }
             in
             Some (file, Filename.concat (Filename.concat root topic) entry)
           else None)

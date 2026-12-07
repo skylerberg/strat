@@ -20,14 +20,10 @@ let is_hidden_from (lookups : Lookups.t) ~(current : Path.module_ option) path =
   match lookups.interface.find_key path with
   | None -> false
   | Some key -> (
-      match lookups.read_visibility key with
-      | Private -> current <> Some key.module_
-      | Internal ->
-          Option.fold ~none:true
-            ~some:(fun (current : Path.module_) ->
-              Path.compare_package current.package key.module_.package <> 0)
-            current
-      | Public | Public_opaque -> false)
+      let visibility = lookups.read_visibility key in
+      match current with
+      | None -> not (Names.is_public visibility)
+      | Some from -> not (Names.is_visible ~from key.module_ visibility))
 
 let names_hidden_definition (environment : State.environment) (clause : Mir.formula) =
   let lookups = environment.lookups in

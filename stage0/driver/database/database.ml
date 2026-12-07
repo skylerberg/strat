@@ -494,7 +494,7 @@ let find_main database package =
         && declaration.kind = Function && declaration.key.ordinal = 0
       then Some declaration.key.path
       else None)
-    ((make_name_lookups database).list_declarations { package; modules = [] })
+    ((make_name_lookups database).list_declarations (Path.entry_point_module package))
 
 type manifest_problem =
   | Not_a_capability of { dependency : Path.package; capability : Grant.capability }

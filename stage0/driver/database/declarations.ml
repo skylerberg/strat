@@ -145,9 +145,11 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
               (Store.find_entry store (locate module_.package) ~module_:id ~name));
         module_exists =
           (fun module_ ->
-            let id = Ids.of_module module_ in
-            note Module id "";
-            Store.has_module store (locate module_.package) ~module_:id);
+            if Path.is_test_module module_ then false
+            else
+              let id = Ids.of_module module_ in
+              note Module id "";
+              Store.has_module store (locate module_.package) ~module_:id);
       };
     list_imports =
       (fun key ->

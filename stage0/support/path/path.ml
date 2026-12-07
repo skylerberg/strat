@@ -22,23 +22,81 @@ let parse_names text =
 
 let parse_package = parse_names
 
-type module_ = { package : package; modules : string list }
+type test_module = { file_stem : string; label : string option; paired : bool }
+type module_ = { package : package; modules : string list; test : test_module option }
+
+let make_module ~package modules = { package; modules; test = None }
+let make_root_module package = { package; modules = []; test = None }
+let last_segment names = match List.rev names with last :: _ -> Some last | [] -> None
+
+let entry_point_module package =
+  match last_segment package with
+  | Some "main" -> make_root_module package
+  | _ -> make_module ~package [ "main" ]
+
+let is_test_module module_ = Option.is_some module_.test
+
+let find_paired_module module_ =
+  match module_.test with
+  | Some { paired = true; _ } ->
+      Some { package = module_.package; modules = module_.modules; test = None }
+  | Some { paired = false; _ } | None -> None
 
 let list_module_parts module_ = module_.package @ module_.modules
-let show_module module_ = String.concat "." (list_module_parts module_)
+
+let show_module module_ =
+  let base = String.concat "." (list_module_parts module_) in
+  match module_.test with
+  | None -> base
+  | Some { paired = true; label = None; _ } -> base ^ ".tests"
+  | Some { paired = true; label = Some label; _ } -> base ^ "." ^ label ^ ".tests"
+  | Some { paired = false; file_stem; _ } -> base ^ "." ^ file_stem
 
 let split_module ~is_package parts =
   let rec split package = function
     | [] -> None
     | part :: modules ->
         let package = package @ [ part ] in
-        if is_package package then Some { package; modules } else split package modules
+        if is_package package then Some (make_module ~package modules) else split package modules
   in
   split [] parts
 
-type file = { module_ : module_; name : string }
+type file = { module_ : module_; directories : string list; name : string }
 
-let list_file_names file = file.module_.modules @ [ file.name ^ ".truss" ]
+let is_test_file_name name = Filename.check_suffix name ".tests"
+
+let parse_test_file_name name =
+  if not (is_test_file_name name) then None
+  else
+    let base = Filename.chop_suffix name ".tests" in
+    match String.split_on_char '.' base with
+    | [ prefix ] -> Some (prefix, None)
+    | [ prefix; label ] -> Some (prefix, Some label)
+    | _ -> None
+
+let collapse_module_segments ~package ~directories stem =
+  let parent =
+    match last_segment directories with
+    | Some directory -> Some directory
+    | None -> last_segment package
+  in
+  if parent = Some stem then directories else directories @ [ stem ]
+
+let make_file ~package ~directories ~name ~has_paired_source =
+  let module_ =
+    match parse_test_file_name name with
+    | Some (prefix, label) when has_paired_source ->
+        let modules = collapse_module_segments ~package ~directories prefix in
+        { package; modules; test = Some { file_stem = name; label; paired = true } }
+    | Some (_, label) ->
+        { package; modules = directories; test = Some { file_stem = name; label; paired = false } }
+    | None ->
+        let modules = collapse_module_segments ~package ~directories name in
+        { package; modules; test = None }
+  in
+  { module_; directories; name }
+
+let list_file_names file = file.directories @ [ file.name ^ ".truss" ]
 let show_package_directory package = String.concat "/" package
 
 let show_file file =
@@ -58,11 +116,11 @@ and reference = { path : t; arguments : argument list; associated : (string * ar
 and argument = Named of reference | Parameter of string | Count of Z.t | Constant of t
 
 let standard_package = [ "standard" ]
-let make_standard_module modules = { package = standard_package; modules }
+let make_standard_module modules = make_module ~package:standard_package modules
 let make_standard_path modules name = Top { module_ = make_standard_module modules; name }
 
 let is_entry_point = function
-  | Top { module_ = { modules = []; _ }; name = "main" } -> true
+  | Top { module_; name = "main" } -> module_ = entry_point_module module_.package
   | _ -> false
 
 let rec locate_module = function

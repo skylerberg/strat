@@ -99,6 +99,8 @@ type t =
   | Name_in_use of { name : Path.package; manifest : string }
   | Package_name_prefix of { prefix : Path.package; name : Path.package }
   | Not_a_module_name of string
+  | Not_a_module_file_name of string
+  | File_beside_module_directory of { directory : string }
   | No_path_package of { name : Path.package; directory : string }
   | Misnamed_path_package of { name : Path.package; directory : string; found : Path.package }
   | Self_dependency of Path.package

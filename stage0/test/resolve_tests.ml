@@ -697,7 +697,7 @@ let () =
       | reported -> Harness.fail "found [%s]" (String.concat "; " (list_codes reported)))
 
 let () =
-  let make_vector_module package : Path.module_ = { package; modules = [ "vector" ] } in
+  let make_vector_module package = Path.make_module ~package [ "vector" ] in
   let with_vector_package package ~is_dependency text =
     Support.with_dependencies
       (setup [ ("app.main", text) ]
@@ -707,7 +707,7 @@ let () =
             dependencies = [];
             files =
               [
-                ( { module_ = make_vector_module package; name = "vector" },
+                ( { module_ = make_vector_module package; directories = []; name = "vector" },
                   Fixtures.Resolve.vector_length );
               ];
           };
@@ -832,3 +832,74 @@ let () =
   Harness.test "a bare variant of two types names both" (fun () ->
       expect_one_diagnostic ~says:"`Empty` is a variant of `Box` and `Bag`"
         Fixtures.Resolve.bare_variant_of_two_types "resolve.unknown_name")
+
+let () =
+  let make_file ~directories ~name ~has_paired_source =
+    Path.make_file ~package:[ "app" ] ~directories ~name ~has_paired_source
+  in
+  let check_app files target =
+    let packages : Project.package list =
+      Support.setup standard @ [ { name = [ "app" ]; dependencies = []; files } ]
+    in
+    check packages target
+  in
+  Harness.test "a paired test file sees private definitions of its source file unqualified"
+    (fun () ->
+      let source = make_file ~directories:[ "math" ] ~name:"math" ~has_paired_source:false in
+      let tests = make_file ~directories:[ "math" ] ~name:"math.tests" ~has_paired_source:true in
+      let labeled =
+        make_file ~directories:[ "math" ] ~name:"math.extra.tests" ~has_paired_source:true
+      in
+      let files =
+        [
+          ( source,
+            "type Secret(value: Int64)\n\nfn secret(x: Int64) -> Secret { Secret(value: x) }\n" );
+          (tests, "test \"t\" {\n  let s: Secret = secret(1)\n  assert s.value == 1\n}\n");
+          (labeled, "test \"u\" {\n  let s: Secret = secret(2)\n  assert s.value == 2\n}\n");
+        ]
+      in
+      (match check_app files tests with
+      | [] -> ()
+      | reported -> Harness.fail "tests: [%s]" (String.concat "; " (list_codes reported)));
+      match check_app files labeled with
+      | [] -> ()
+      | reported -> Harness.fail "labeled: [%s]" (String.concat "; " (list_codes reported)));
+  Harness.test "a source file cannot see definitions in its paired test file" (fun () ->
+      let source = make_file ~directories:[ "math" ] ~name:"math" ~has_paired_source:false in
+      let tests = make_file ~directories:[ "math" ] ~name:"math.tests" ~has_paired_source:true in
+      let files =
+        [ (source, "fn caller() -> Int64 { helper() }\n"); (tests, "fn helper() -> Int64 { 1 }\n") ]
+      in
+      match list_codes (check_app files source) with
+      | [ "resolve.unknown_name" ] -> ()
+      | reported -> Harness.fail "reported [%s]" (String.concat "; " reported));
+  Harness.test "sibling paired test files cannot see each other's helpers" (fun () ->
+      let source = make_file ~directories:[ "math" ] ~name:"math" ~has_paired_source:false in
+      let first = make_file ~directories:[ "math" ] ~name:"math.tests" ~has_paired_source:true in
+      let second =
+        make_file ~directories:[ "math" ] ~name:"math.extra.tests" ~has_paired_source:true
+      in
+      let files =
+        [
+          (source, "fn ok() -> Int64 { 1 }\n");
+          (first, "fn shared_helper() -> Int64 { ok() }\n");
+          (second, "test \"t\" {\n  assert shared_helper() == 1\n}\n");
+        ]
+      in
+      match list_codes (check_app files second) with
+      | [ "resolve.unknown_name" ] -> ()
+      | reported -> Harness.fail "reported [%s]" (String.concat "; " reported));
+  Harness.test "an unpaired test file cannot see private definitions of another module" (fun () ->
+      let source = make_file ~directories:[ "math" ] ~name:"math" ~has_paired_source:false in
+      let standalone =
+        make_file ~directories:[ "math" ] ~name:"other.tests" ~has_paired_source:false
+      in
+      let files =
+        [
+          (source, "fn secret() -> Int64 { 1 }\n\ninternal fn shown() -> Int64 { 2 }\n");
+          (standalone, "use app.math\n\ntest \"t\" {\n  assert math.secret() == 1\n}\n");
+        ]
+      in
+      match list_codes (check_app files standalone) with
+      | [ "resolve.not_visible" ] -> ()
+      | reported -> Harness.fail "reported [%s]" (String.concat "; " reported))

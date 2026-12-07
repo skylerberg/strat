@@ -28,7 +28,7 @@ let render_named_records named_records =
        (fun (name, record) -> Printf.sprintf "test %S %s" name (render_record record))
        named_records)
 
-let definition name : Path.t = Top { module_ = { package = [ "test" ]; modules = [] }; name }
+let definition name : Path.t = Top { module_ = Path.make_root_module [ "test" ]; name }
 let named ?(arguments = []) name = Ground.Named { path = definition name; arguments }
 let int32 = Ground.make_builtin Int32
 let int64 = Ground.make_builtin Int64
@@ -192,8 +192,8 @@ let expect_status ?extra expected program =
   let status, _, errors = run_program ?extra program in
   if status <> expected then fail "expected status %d, got %d (%s)" expected status errors
 
-let example : Path.module_ = { package = [ "example" ]; modules = [] }
-let example_file : Path.file = { module_ = example; name = "main" }
+let example : Path.module_ = Path.entry_point_module [ "example" ]
+let example_file : Path.file = { module_ = example; directories = []; name = "main" }
 let example_main : Path.t = Top { module_ = example; name = "main" }
 let standard_package_database = lazy (Workspace.For_testing.load_standard_package_database ())
 

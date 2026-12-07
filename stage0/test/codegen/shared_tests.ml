@@ -1,5 +1,9 @@
 let probe : Path.file =
-  { module_ = { package = Path.standard_package; modules = [ "shared_probe" ] }; name = "probe" }
+  {
+    module_ = Path.make_standard_module [ "shared_probe" ];
+    directories = [ "shared_probe" ];
+    name = "shared_probe";
+  }
 
 let probe_main : Path.t = Top { module_ = probe.module_; name = "main" }
 let source = Fixtures.Shared.shared_probe
@@ -39,7 +43,11 @@ let () =
             (Codegen_support.list_worker_counts ()))
 
 let checks : Path.file =
-  { module_ = { package = Path.standard_package; modules = [ "shared_checks" ] }; name = "checks" }
+  {
+    module_ = Path.make_standard_module [ "shared_checks" ];
+    directories = [ "shared_checks" ];
+    name = "shared_checks";
+  }
 
 let checks_source = Fixtures.Shared.checks_source
 

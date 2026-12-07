@@ -1330,11 +1330,12 @@ elements require `Hash` (`derives Equal, Hash`).
   `mut` for the statement. `for k, v in map` unpacks `map.Entry` tuple types;
   `keys()` and `values()` iterate one side.
 - Set literals use `[1, 2]` when a `Set` type is expected.
-- `standard.collections` also provides `Deque`, `Heap`, `SortedMap`,
-  `SortedSet`, `BitSet`, and `LruCache`.
+- `standard.collections` also provides `deque.Deque`, `heap.Heap`,
+  `sorted_map.SortedMap`, `sorted_set.SortedSet`, `bit_set.BitSet`, and
+  `lru_cache.LruCache` as submodules.
 
 ```truss
-use standard.collections
+use standard.collections.deque
 
 fn count_words(text: String) -> Map[String, UInt64] {
   var counts: Map[String, UInt64] = [:]
@@ -1362,7 +1363,7 @@ test "maps, sets, and deque" {
   mut seen.insert(3)
   mut seen.remove(1)
   assert seen.contains(3) && seen.length() == 2
-  var queue: collections.Deque[String] = []
+  var queue: deque.Deque[String] = []
   mut queue.push_back("b")
   mut queue.push_front("a")
   assert mut queue.pop_front() == Some("a")

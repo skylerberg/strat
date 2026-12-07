@@ -338,7 +338,12 @@ let () =
       let files =
         List.mapi
           (fun index modules ->
-            ( ({ module_ = { Codegen_support.example with modules }; name = "value" } : Path.file),
+            ( ({
+                 module_ = Path.make_module ~package:Codegen_support.example.package modules;
+                 directories = modules;
+                 name = "value";
+               }
+                : Path.file),
               Printf.sprintf
                 "fn value() -> Int64 {\n  %d\n}\n\ntest \"value %d\" {\n  assert value() == %d\n}\n"
                 index index index ))

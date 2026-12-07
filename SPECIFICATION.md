@@ -328,9 +328,9 @@ definition = [ visibility ] ( function | type_definition | trait
 visibility = "public" [ "opaque" ] | "internal" ;
 ```
 
-Each directory of a package is a module, and its files share one namespace
-(see [Module paths](#module-paths)). Nothing about a definition depends on
-its file or its position in the file.
+Each non-test `.truss` file of a package is a module (see
+[Module paths](#module-paths)). Nothing about a definition depends on its
+position in the file.
 
 ### Scope
 
@@ -2745,8 +2745,9 @@ every path, and releasing it runs no Truss code and never fails.
 
 ### main
 
-A program starts at the `main` of its package's root module, the files in the
-directory of its manifest:
+A program starts at `main` in `main.truss` at the package's root directory
+(module `<package>.main`, or `<package>` when the package's last path segment
+is `main`):
 
 ```truss
 fn main(arguments: List[String]) -> ExitCode
@@ -3442,18 +3443,30 @@ let settings = json.parse(text)?
 
 ### Module paths
 
-Each directory of a package that holds a `.truss` file is a module, whose
-path is the package's name, then the directory's names. The files of
-`forecast/` in the `weather` package, such as `forecast/hourly.truss` and
-`forecast/daily.truss`, are the module `weather.forecast`, and the files
-beside the package's manifest are its root module, `weather`.
+Each non-test `.truss` file of a package is a module. Its path starts with the
+package's name, then its relative directory segments, then its file stem—except
+that when the file stem matches its enclosing directory's name (or, at the
+package root, the package's last path segment), that repeated segment is
+dropped:
 
-- The files of a module share one namespace: each names the others'
-  definitions without a module, private ones included. Two files of a
-  module cannot define one name.
-- A module's subdirectory is a module of its own: `forecast/hourly/` is
-  `weather.forecast.hourly`, which names `weather.forecast` by its full path
-  like any other module.
+- `forecast/forecast.truss` in package `weather` is `weather.forecast`.
+- `forecast/hourly.truss` in package `weather` is `weather.forecast.hourly`.
+- `weather.truss` beside `truss.toml` in package `weather` (or
+  `acme.climate.weather`) is the root module `weather` (or
+  `acme.climate.weather`).
+- `main.truss` beside `truss.toml` in package `weather` is `weather.main` and
+  holds the program's entry point `main`.
+
+- A file `foo.truss` (or a test file with prefix `foo`) cannot sit beside a
+  directory `foo/` that holds `.truss` files; those files belong inside `foo/`.
+- A test file whose name is `<prefix>.tests.truss` or
+  `<prefix>.<label>.tests.truss` pairs with `<prefix>.truss` in the same
+  directory. A paired test file sees `<prefix>.truss`'s definitions
+  unqualified, including private ones, while `<prefix>.truss` and sibling test
+  files cannot see each other's definitions. A `*.tests.truss` file with no
+  matching `<prefix>.truss` in its directory is a standalone test module that
+  accesses other modules only through `use` and their `public` or `internal`
+  definitions. Test modules cannot be imported with `use`.
 - A package's name is one or more `lower_snake_case` parts joined by `.`,
   such as `weather` or `acme.climate.weather`. The module `forecast` of
   `acme.climate.weather` is `acme.climate.weather.forecast`.
@@ -3498,7 +3511,7 @@ and the prelude changes only with a language version.
 
 | Keyword | Visible to |
 |---|---|
-| *(none)* | The same module: every file of its directory |
+| *(none)* | The same file and its paired `.tests.truss` files |
 | `internal` | The whole package |
 | `public` | Every package |
 

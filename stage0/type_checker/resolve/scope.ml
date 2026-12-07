@@ -6,7 +6,7 @@ let split_full_module ~visible_packages first rest : Path.module_ =
     Path.split_module ~is_package:(fun package -> List.mem package visible_packages) (first :: rest)
   with
   | Some module_ -> module_
-  | None -> { package = [ first ]; modules = rest }
+  | None -> Path.make_module ~package:[ first ] rest
 
 let resolve_used_module ~visible_packages (path : Syntax.path) =
   let list_texts = List.map (fun (name : Syntax.name) -> name.text) in
@@ -53,5 +53,8 @@ let find_bare_type (symbols : Names.symbol_table) ~(from : Path.module_) name =
     | _ -> None
   in
   match find_type from with
-  | None -> Option.bind (Prelude.find_type name) find_type
-  | declared -> declared
+  | Some _ as declared -> declared
+  | None -> (
+      match Option.bind (Path.find_paired_module from) find_type with
+      | Some _ as declared -> declared
+      | None -> Option.bind (Prelude.find_type name) find_type)

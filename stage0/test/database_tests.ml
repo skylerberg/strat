@@ -2177,7 +2177,7 @@ let () =
                   (Database.prove
                      (Workspace.open_database
                         (Workspace.make_overlay snapshot [ ("main/main.truss", Some text) ]))
-                     (In_files [ Support.parse_file "app.main" ])
+                     (In_files [ Support.parse_file "app.main/main" ])
                      Support.solver))))
           .recomputed
       in

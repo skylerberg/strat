@@ -1,16 +1,23 @@
 let parse_module text : Path.module_ =
   match Path.parse_names text with
-  | Some (name :: modules) -> { package = [ name ]; modules }
+  | Some (name :: modules) -> Path.make_module ~package:[ name ] modules
   | Some [] | None -> invalid_arg text
 
 let make_top_path module_ name : Path.t = Top { module_ = parse_module module_; name }
 
 let parse_file text : Path.file =
   match String.split_first ~sep:"/" text with
-  | Some (module_, name) -> { module_ = parse_module module_; name }
+  | Some (module_, name) ->
+      let module_ = parse_module module_ in
+      { module_; directories = module_.modules; name }
   | None ->
       let module_ = parse_module text in
-      { module_; name = (match List.rev module_.modules with last :: _ -> last | [] -> "main") }
+      let directories, name =
+        match List.rev module_.modules with
+        | last :: reversed_parent -> (List.rev reversed_parent, last)
+        | [] -> ([], List.hd module_.package)
+      in
+      { module_; directories; name }
 
 let locate_occurrence ~sub ~occurrence text =
   let rec search start remaining =

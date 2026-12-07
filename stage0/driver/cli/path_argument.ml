@@ -46,14 +46,14 @@ let list_bare_name_modules (names : Names.lookups) packages name =
   match
     List.filter
       (fun module_ -> Option.is_some (names.symbols.find_entry module_ name))
-      (List.map (fun package : Path.module_ -> { package; modules = [] }) packages)
+      (List.map Path.make_root_module packages)
   with
   | [] -> Option.to_list (Resolve.Prelude.find_type name)
   | roots -> roots
 
 let resolve_exactly (names : Names.lookups) packages written =
   match (names.split_module written, find_module names written) with
-  | Some { package; modules = [] }, _ -> [ Package package ]
+  | Some { package; modules = []; _ }, _ -> [ Package package ]
   | _, Some module_ -> [ Module module_ ]
   | _, None -> (
       match List.rev written with

@@ -21,9 +21,14 @@ let mangle_bracketed ~close mangle = function
   | [] -> ""
   | elements -> marker "Of" ^ String.concat (marker "And") (List.map mangle elements) ^ marker close
 
-let mangle_module ({ package; modules } : Path.module_) =
-  String.concat separator
-    (String.concat (marker "Dot") (List.map mangle_text package) :: List.map mangle_text modules)
+let mangle_module ({ package; modules; test } : Path.module_) =
+  let base =
+    String.concat separator
+      (String.concat (marker "Dot") (List.map mangle_text package) :: List.map mangle_text modules)
+  in
+  match test with
+  | None -> base
+  | Some ({ file_stem; _ } : Path.test_module) -> base ^ marker "TestFile" ^ mangle_text file_stem
 
 let mangle_named module_ name = mangle_module module_ ^ separator ^ mangle_text name
 

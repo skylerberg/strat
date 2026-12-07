@@ -97,12 +97,20 @@ let resolve_type_path scope (path : Syntax.path) : Path.t =
         (List.map (fun (name : Syntax.name) -> name.text) (path.modules @ [ path.last ]))
 
 let resolve_count scope ~parameters (name : Syntax.name) : Path.argument =
+  let find_constant module_ =
+    match scope.symbols.find_entry module_ name.text with
+    | Some { kind = Constant; _ } -> Some (Path.Constant (Top { module_; name = name.text }))
+    | _ -> None
+  in
   let module_ = scope.file.module_ in
   if List.mem name.text parameters then Parameter name.text
   else
-    match scope.symbols.find_entry module_ name.text with
-    | Some { kind = Constant; _ } -> Constant (Top { module_; name = name.text })
-    | _ -> Constant (make_unresolved_path scope.file [ name.text ])
+    match find_constant module_ with
+    | Some constant -> constant
+    | None -> (
+        match Option.bind (Path.find_paired_module module_) find_constant with
+        | Some constant -> constant
+        | None -> Constant (make_unresolved_path scope.file [ name.text ]))
 
 let rec resolve_reference scope ~spell ~parameters ~self (written : Syntax.path_type) :
     Path.reference =

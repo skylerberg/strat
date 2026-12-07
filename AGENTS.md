@@ -160,17 +160,15 @@ library.
 - **Fuzzers and benchmarks are tools, not tests.** They are in
   `stage0/tools/` and `stage1/tools/`, and they run by hand. Each problem
   that a fuzzer finds becomes a focused test.
-- **A test of a Truss module is in the module.** It goes in a file of the
-  module's directory whose name ends in `.tests.truss`, such as
+- **A test of a Truss module pairs with its source file.** It goes in the
+  same directory as `<prefix>.truss`, named `<prefix>.tests.truss` or
+  `<prefix>.<label>.tests.truss` (such as
   `standard/http/hpack/hpack.tests.truss` or
-  `stage1/toolchain/lexer/lexer.tests.truss`. A test file is a file of its
-  module, so its tests can call the module's private definitions, and the
-  module exports no definition only for its tests.
-- **A test file shares its module's namespace.** A helper's name must not
-  repeat a definition of the module: the parser defines `parse_body`, so
-  the parser's tests parse statements with `parse_in_function`. A helper
-  that several test files call is defined once, in the test file named
-  after the module, such as `exchange` in `standard/http/http.tests.truss`.
+  `standard/http/http.hardening.tests.truss`). A paired test file sees its paired
+  module's definitions unqualified, private ones included, while the module
+  and sibling test files cannot see each other's definitions. A `*.tests.truss`
+  file with no matching `<prefix>.truss` in its directory is a standalone test
+  module that imports other modules with `use`.
 - **`truss test` caches a deterministic test.** A test that declares at
   most `Panic` and `RunForever` keeps its result until the code it reaches
   changes. A test that declares any other capability runs every time.

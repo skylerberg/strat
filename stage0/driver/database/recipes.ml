@@ -282,10 +282,18 @@ let drain_check_imports (database : Tracker.t) ?on_bug ids =
            (List.sort_uniq compare
               (List.concat_map
                  (fun (_, (file : Path.file), _, imports) ->
-                   let module_id = Ids.of_module file.module_ in
-                   List.map
-                     (fun (import : Resolve.Namespace.import) -> (module_id, import.name))
-                     imports)
+                   let module_ids =
+                     Ids.of_module file.module_
+                     :: Option.fold ~none:[]
+                          ~some:(fun paired -> [ Ids.of_module paired ])
+                          (Path.find_paired_module file.module_)
+                   in
+                   List.concat_map
+                     (fun module_id ->
+                       List.map
+                         (fun (import : Resolve.Namespace.import) -> (module_id, import.name))
+                         imports)
+                     module_ids)
                  files_with_imports)));
     List.iter
       (fun (id, is_changed) -> Tracker.report Check_imports id ~is_changed)
@@ -305,18 +313,27 @@ let drain_check_imports (database : Tracker.t) ?on_bug ids =
                recorder.note Reads (Lookup Dependencies) (Ids.of_package package) "";
                let dependencies = List.rev (Hashtbl.find_all dependencies_by_package package) in
                let module_id = Ids.of_module file.module_ in
+               let paired_id = Option.map Ids.of_module (Path.find_paired_module file.module_) in
                let checked_imports =
                  List.map
                    (fun (import : Resolve.Namespace.import) : Resolve.checked_import ->
                      let target_module_id = Ids.of_module import.module_ in
                      recorder.note Reads (Lookup Module) target_module_id "";
                      recorder.note Reads (Lookup Entry) module_id import.name;
+                     Option.iter
+                       (fun paired -> recorder.note Reads (Lookup Entry) paired import.name)
+                       paired_id;
+                     let local_row =
+                       match Hashtbl.find_opt local_entries (module_id, import.name) with
+                       | Some row -> Some row
+                       | None ->
+                           Option.bind paired_id (fun paired ->
+                               Hashtbl.find_opt local_entries (paired, import.name))
+                     in
                      {
                        import;
                        module_exists = Hashtbl.mem existing_modules target_module_id;
-                       local_entry =
-                         Option.map Declarations.decode_entry
-                           (Hashtbl.find_opt local_entries (module_id, import.name));
+                       local_entry = Option.map Declarations.decode_entry local_row;
                      })
                    imports
                in

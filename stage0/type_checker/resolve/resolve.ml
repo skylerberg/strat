@@ -152,8 +152,8 @@ let resolve (lookups : Names.lookups) (key : Names.key) =
          })
   end;
   (match find_value_name definition with
-  | Some name when key.ordinal = 0 ->
-      let submodule : Path.module_ = { module_ with modules = module_.modules @ [ name.text ] } in
+  | Some name when key.ordinal = 0 && not (Path.is_test_module module_) ->
+      let submodule = Path.make_module ~package:module_.package (module_.modules @ [ name.text ]) in
       if lookups.symbols.module_exists submodule then
         Walk.report state
           (Module_name_clash { name = Written name.id; written = name.text; submodule; module_ })

@@ -30,9 +30,29 @@ let has_module snapshot packages (module_ : Path.module_) =
   List.mem module_ (Command_packages.list_modules snapshot packages)
 
 let compute_moved_file plan (file : Path.file) =
+  let compute_target_location ~(old_module : Path.module_) ~(new_module : Path.module_)
+      (file : Path.file) =
+    let is_same_name_directory = file.directories = old_module.modules in
+    let new_last = match List.rev new_module.modules with last :: _ -> last | [] -> file.name in
+    let new_directories =
+      if is_same_name_directory then new_module.modules
+      else List.take (max 0 (List.length new_module.modules - 1)) new_module.modules
+    in
+    (new_directories, new_last)
+  in
   match plan.moved with
   | Some (old_module, new_module) when file.module_ = old_module ->
-      { file with module_ = new_module }
+      let directories, name = compute_target_location ~old_module ~new_module file in
+      ({ module_ = new_module; directories; name } : Path.file)
+  | Some (old_module, new_module) when Path.find_paired_module file.module_ = Some old_module ->
+      let directories, new_prefix = compute_target_location ~old_module ~new_module file in
+      let name =
+        match Path.parse_test_file_name file.name with
+        | Some (_, None) -> new_prefix ^ ".tests"
+        | Some (_, Some label) -> new_prefix ^ "." ^ label ^ ".tests"
+        | None -> file.name
+      in
+      Path.make_file ~package:new_module.package ~directories ~name ~has_paired_source:true
   | _ -> file
 
 let group_by_file edits =
@@ -193,7 +213,7 @@ let plan_module database snapshot packages (old_module : Path.module_) to_ =
         Outcome.raise_cannot_run "`%s` is not a lower_snake_case name, which a module's must be."
           name)
     modules;
-  let new_module : Path.module_ = { package; modules } in
+  let new_module = Path.make_module ~package modules in
   if has_module snapshot packages new_module then
     Outcome.raise_cannot_run "`%s` already exists." to_;
   let full = Path.show_module new_module in
@@ -247,7 +267,11 @@ let locate_directory snapshot packages (module_ : Path.module_) =
   else Outcome.raise_cannot_run "%s is not in this project." (Path.show_module module_)
 
 let locate_path snapshot packages (file : Path.file) =
-  Filename.concat (locate_directory snapshot packages file.module_) (file.name ^ ".truss")
+  if List.mem file.module_.package packages then
+    List.fold_left Filename.concat
+      (Command_packages.locate_directory snapshot file.module_.package)
+      (Path.list_file_names file)
+  else Outcome.raise_cannot_run "%s is not in this project." (Path.show_module file.module_)
 
 let make_renamed_snapshot snapshot after =
   let locate_file file = Workspace.locate_file snapshot file in
