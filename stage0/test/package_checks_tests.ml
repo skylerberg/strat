@@ -74,11 +74,11 @@ let () =
          impl Join[First] for Pair[First: Equal, Second] {}\n\n\
          impl Join[Second] for Pair[First, Second: Hash] {}\n"
         "package.overlapping_impls");
-  Harness.test "a written impl overlaps a derived impl of its trait" (fun () ->
+  Harness.test "an impl cannot live in another module of its type's package" (fun () ->
       let packages =
         Support.setup
           [
-            ("app.alpha", "public type Point(x: Int64) derives Equal\n");
+            ("app.alpha", "public type Point(x: Int64)\n");
             ( "app.main",
               "use app.alpha\n\n\
                impl Equal for alpha.Point {\n\
@@ -87,7 +87,33 @@ let () =
           ]
       in
       match Support.list_codes (check packages (Support.parse_file "app.main")) with
+      | [ "package.impl_location" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
+  Harness.test "a written impl in the trait's module overlaps one in the type's module" (fun () ->
+      let packages =
+        Support.setup
+          [
+            ( "app.alpha",
+              "use app.main\n\npublic type Point(x: Int64)\n\nimpl main.Measure for Point {}\n" );
+            ( "app.main",
+              "use app.alpha\n\npublic trait Measure {}\n\nimpl Measure for alpha.Point {}\n" );
+          ]
+      in
+      match Support.list_codes (check packages (Support.parse_file "app.main")) with
       | [ "package.overlapping_impls" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
+  Harness.test "a written impl in another file of the type's module prevents deriving the trait"
+    (fun () ->
+      let packages =
+        Support.setup
+          [
+            ("app.alpha", "public type Point(x: Int64) derives Equal\n");
+            ( "app.alpha/second",
+              "impl Equal for Point {\n  fn equal(self, other: Point) -> Bool { todo }\n}\n" );
+          ]
+      in
+      match Support.list_codes (check packages (Support.parse_file "app.alpha")) with
+      | [ "types.cannot_derive" ] -> ()
       | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
   Harness.test "two impls of a trait for one type constructor overlap when their arguments unify"
     (fun () ->
@@ -377,10 +403,20 @@ let () =
       match Support.list_codes (check packages (Support.parse_file "app.main")) with
       | [] -> ()
       | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
-  Harness.test "an impl in the type's package counts the type's private method of another module"
+  Harness.test
+    "an impl in another module of the type's package does not clash with a private inherent method"
+    (fun () ->
+      Support.expect_no_diagnostics ~check
+        [
+          ("app.shapes", Fixtures.Package_checks.shape_with_a_private_measure);
+          ( "app.main",
+            Fixtures.Package_checks.impl_naming_a_method_after_a_private_one_of_another_module );
+        ]);
+  Harness.test
+    "an impl in another module of the type's package clashes with an internal inherent method"
     (fun () ->
       expect_one_diagnostic
-        ~others:[ ("app.shapes", Fixtures.Package_checks.shape_with_a_private_measure) ]
+        ~others:[ ("app.shapes", Fixtures.Package_checks.shape_with_an_internal_measure) ]
         Fixtures.Package_checks.impl_naming_a_method_after_a_private_one_of_another_module
         "package.method_name_clash" ~says:"a `measure` of its own");
   Harness.test "impls whose heads unify only through an infinite type do not overlap" (fun () ->

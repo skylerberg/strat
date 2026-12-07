@@ -58,9 +58,10 @@ let () =
   Harness.test "a public signature cannot mention a private type" (fun () ->
       expect_one_diagnostic Fixtures.Interface.public_function_taking_a_private_type
         "types.private_in_public");
-  Harness.test "a method must be in its type's package" (fun () ->
+  Harness.test "a method and member constant must be in their type's module" (fun () ->
       expect_one_diagnostic "fn Int64.double(self) -> Int64 { todo }\n"
-        "types.method_outside_package");
+        "types.method_outside_module";
+      expect_one_diagnostic "let Int64.answer: Int64 = 42\n" "types.method_outside_module");
   Harness.test "main must have its fixed signature" (fun () ->
       expect_one_diagnostic ~file:"app" "fn main() -> ExitCode { todo }\n" "types.main_signature");
   Harness.test "main with its fixed signature is accepted" (fun () ->
@@ -1038,30 +1039,19 @@ let () =
 
 let () =
   let monoid = Fixtures.Interface.monoid in
-  Harness.test "a law's proof names a law of its trait and a type that implements the trait"
-    (fun () ->
-      expect_no_diagnostics [ ("app.main", monoid ^ "proof Joined.associative for Meters {\n}\n") ];
+  let meters_impl proof =
+    monoid
+    ^ Printf.sprintf
+        "\nimpl Joined for Meters {\n  fn join(self, other: Meters) -> Meters { todo }\n%s}\n" proof
+  in
+  Harness.test "a law's proof names a law of its trait" (fun () ->
+      expect_no_diagnostics [ ("app.main", meters_impl "  proof associative {}\n") ];
+      expect_one_diagnostic (meters_impl "  proof commutative {}\n") "types.unknown_member";
       expect_one_diagnostic
-        (monoid ^ "proof Joined.commutative for Meters {\n}\n")
-        "types.unknown_member";
-      expect_one_diagnostic (monoid ^ "proof Joined.associative for Feet {\n}\n") "types.no_impl");
-  let boxed = monoid ^ Fixtures.Interface.boxed in
-  Harness.test
-    "a law's proof for a generic impl names the impl's type with its own generic parameters"
-    (fun () ->
-      expect_no_diagnostics
-        [ ("app.main", boxed ^ "proof Joined.associative for Box[Element: Joined] {\n}\n") ]);
-  Harness.test "a law's proof gives a generic parameter the bounds that the impl requires"
-    (fun () ->
-      expect_one_diagnostic
-        (boxed ^ "proof Joined.associative for Box[Item] {\n}\n")
-        "types.no_impl");
-  Harness.test "a law's proof cannot assume a bound that the impl does not require" (fun () ->
-      expect_one_diagnostic
-        (boxed ^ "proof Joined.associative for Box[Item: Joined + Equal] {\n}\n")
-        "types.unsatisfied_bound");
-  Harness.test "a law's proof names every generic parameter of its type" (fun () ->
-      expect_one_diagnostic (boxed ^ "proof Joined.associative for Box {\n}\n") "types.arity")
+        (meters_impl "  proof associative {}\n  proof associative {}\n")
+        "resolve.duplicate_definition");
+  Harness.test "a law's proof inside a generic impl inherits the impl's generic parameters"
+    (fun () -> expect_no_diagnostics [ ("app.main", monoid ^ "\n" ^ Fixtures.Interface.boxed) ])
 
 let () =
   Harness.test "a type that contains itself with growing arguments does not hang" (fun () ->
@@ -1181,7 +1171,34 @@ let () =
   Harness.test "a trait that restates a method is implemented where the method's impl is written"
     (fun () ->
       expect_one_diagnostic Fixtures.Interface.impl_of_a_restating_trait_for_another_packages_method
-        "types.missing_required_impl" ~says:"`Drained` adds clauses to `standard.core.Cursor.next`");
+        "types.missing_required_impl" ~says:"`Drained` adds clauses to `standard.core.Cursor.next`";
+      let packages =
+        Support.setup
+          [
+            ( "app.cursor",
+              "use standard.core\n\n\
+               public type Countdown(remaining: UInt64)\n\n\
+               impl core.Cursor for Countdown {\n\
+              \  type Element = UInt64\n\n\
+              \  fn next(mut self) -> Option[UInt64] {\n\
+              \    None\n\
+              \  }\n\
+               }\n" );
+            ( "app.main",
+              "use app.cursor\n\
+               use standard.core\n\n\
+               public trait Drained: core.Cursor {\n\
+              \  fn next(mut self) -> Option[Self.Element]\n\
+              \    uses Self.Uses\n\
+              \    cost time O(1)\n\
+               }\n\n\
+               impl Drained for cursor.Countdown {}\n" );
+          ]
+      in
+      let diagnostics = check packages (Support.parse_file "app.main") in
+      match Support.list_codes diagnostics with
+      | [ "types.missing_required_impl" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
   Harness.test "a definition may name a type whose bound needs the definition" (fun () ->
       List.iter
         (fun text -> expect_no_diagnostics [ ("app.main", text) ])

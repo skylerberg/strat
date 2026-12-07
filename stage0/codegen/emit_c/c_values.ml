@@ -27,13 +27,18 @@ let render_float_literal ~suffix value =
 let render_float64_literal bits = render_float_literal ~suffix:"" (Int64.float_of_bits bits)
 let render_float32_literal bits = render_float_literal ~suffix:"f" (Int32.float_of_bits bits)
 
-let render_bytes_initializer text =
-  let bytes =
-    List.init (String.length text) (fun index -> string_of_int (Char.code text.[index]))
-  in
-  Printf.sprintf "[%d] = { %s }"
-    (max 1 (String.length text))
-    (if bytes = [] then "0" else String.concat ", " bytes)
+let render_string_literal text =
+  let buffer = Buffer.create (String.length text + 2) in
+  Buffer.add_char buffer '"';
+  String.iter
+    (fun character ->
+      if
+        character = '"' || character = '\\' || character = '?' || character < ' ' || character > '~'
+      then Buffer.add_string buffer (Printf.sprintf "\\%03o" (Char.code character))
+      else Buffer.add_char buffer character)
+    text;
+  Buffer.add_char buffer '"';
+  Buffer.contents buffer
 
 let render_function_ref_symbol emission : Lowered.function_ref -> C_text.t = function
   | Item item -> Emission.render_item emission item
@@ -133,7 +138,7 @@ and render_constant (emission : Emission.t) : Lowered.constant -> C_text.t * Low
   | Float64 bits -> (Text (render_float64_literal bits), Raw Float64)
   | Bool value -> (Text (if value then "((uint8_t)1)" else "((uint8_t)0)"), Raw Bool)
   | Character code -> (Text (Printf.sprintf "((uint32_t)0x%xU)" code), Raw Character)
-  | Bytes text -> (render_address (Emission.render_bytes_name emission text), Raw (Pointer Opaque))
+  | Bytes text -> (render_address (Text (render_string_literal text)), Raw (Pointer Opaque))
   | Null -> (Text "((void *)0)", Raw (Nullable_pointer Opaque))
   | Size_of ty -> render_measure "sizeof" ty
   | Alignment_of ty -> render_measure "_Alignof" ty

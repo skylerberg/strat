@@ -1,0 +1,221 @@
+use standard_library.well_known
+use support.path
+use support.source
+use syntax
+use syntax.walk
+use type_checker.infer
+use type_checker.names
+
+type KeyUse = Same | Moved | Copied
+
+type GuardedInsert(
+  probe_span: source.Span,
+  receiver: String,
+  key: String,
+  key_use: KeyUse,
+  condition: syntax.Node[syntax.Expression],
+  probe_argument: syntax.Node[syntax.Expression],
+  first_statement: syntax.Node[syntax.Statement],
+  insertion_argument: syntax.Node[syntax.Expression],
+  then_statement_count: UInt64,
+  else_block: Option[syntax.Node[syntax.Block]],
+)
+
+fn is_guarded_insert_for(expression: syntax.Node[syntax.Expression], insert_method: String) -> Bool {
+  let If(condition, then_block, ..) = expression.syntax else {
+    return false
+  }
+  let Prefix(operator: Not, operand) = condition.syntax else {
+    return false
+  }
+  let Some(probe) = find_method_call(operand) else {
+    return false
+  }
+  let Some(first) = then_block.syntax.statements.first() else {
+    return false
+  }
+  let Some(insertion) = find_mut_method_call(first) else {
+    return false
+  }
+  probe.name == "contains" && insertion.name == insert_method
+}
+
+fn classify_key_use(code: WrittenCode, key: String, argument: syntax.Node[syntax.Expression]) -> Option[KeyUse] {
+  match argument.syntax {
+    Mode(mode: Own, inner) if code.read(inner.id) == Some(key.copy()) => Some(KeyUse.Moved)
+    Call(callee, arguments) if arguments.is_empty() => match callee.syntax {
+      Member(base, name) if name.syntax.text == "copy" && code.read(base.id) == Some(key.copy()) => Some(KeyUse.Copied)
+      _ => None
+    }
+    _ if code.read(argument.id) == Some(key.copy()) => Some(KeyUse.Same)
+    _ => None
+  }
+}
+
+fn is_span_inside(inner: source.Span, outer: source.Span) -> Bool {
+  outer.start <= inner.start && inner.stop <= outer.stop
+}
+
+fn match_guarded_insert(
+  code: WrittenCode,
+  declaration_table: names.DeclarationTable,
+  tables: infer.PublishedTables,
+  guard: syntax.Node[syntax.Expression],
+  owner: well_known.Item,
+  insert_method: String,
+) -> Option[GuardedInsert] {
+  let If(condition, then_block, else_block) = guard.syntax else {
+    return None
+  }
+  let Prefix(operator: Not, operand) = condition.syntax else {
+    return None
+  }
+  let probe = find_method_call(operand)?
+  let Some(first_statement) = then_block.syntax.statements.first() else {
+    return None
+  }
+  let insertion = find_mut_method_call(first_statement)?
+  let is_matching_collection = is_method_of(declaration_table, tables, probe.call, owner, "contains")
+    && is_method_of(declaration_table, tables, insertion.call, owner, insert_method)
+  let receiver = code.read(probe.receiver.id)?
+  let key = code.read(probe.argument.id)?
+  if !is_matching_collection
+    || code.read(insertion.receiver.id) != Some(receiver.copy())
+    || !is_pure_place(probe.receiver)
+    || !is_pure_place(probe.argument)
+  {
+    return None
+  }
+  let key_use = classify_key_use(code, key, argument: insertion.argument)?
+  Some(
+    GuardedInsert(
+      probe_span: code.locate(operand.id),
+      own receiver,
+      own key,
+      key_use,
+      condition: condition.copy(),
+      probe_argument: probe.argument.copy(),
+      first_statement: first_statement.copy(),
+      insertion_argument: insertion.argument.copy(),
+      then_statement_count: then_block.syntax.statements.length(),
+      else_block: else_block.copy(),
+    ),
+  )
+}
+
+type SetGuardCollector(guards: List[syntax.Node[syntax.Expression]])
+
+impl walk.Visitor for SetGuardCollector {
+  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression]) {
+    if is_guarded_insert_for(expression, insert_method: "insert") {
+      mut self.guards.push(expression.copy())
+    }
+  }
+}
+
+fn list_set_guards(definition: syntax.Node[syntax.Definition]) -> List[syntax.Node[syntax.Expression]] {
+  var collector = SetGuardCollector(guards: [])
+  walk.walk_definition(mut collector, definition)
+  own collector.guards
+}
+
+fn reads_root_local(
+  code: WrittenCode,
+  tables: infer.PublishedTables,
+  value_names: List[source.NodeId],
+  block: source.NodeId,
+  place: syntax.Node[syntax.Expression],
+) -> Bool {
+  let Some(place_path) = read_place_path(place) else {
+    return true
+  }
+  let LocalRoot(origin, ..) = place_path.root else {
+    return true
+  }
+  let Some(binding) = find_local(tables, origin) else {
+    return true
+  }
+  let block_span = code.locate(block)
+  value_names.any(fn(name) { resolves_to(tables, name, binding) && is_span_inside(code.locate(name), outer: block_span) })
+}
+
+fn check_set_guard(
+  code: WrittenCode,
+  declaration_table: names.DeclarationTable,
+  tables: infer.PublishedTables,
+  value_names: List[source.NodeId],
+  guard: syntax.Node[syntax.Expression],
+) -> Option[ShapeFinding] {
+  let matched = match_guarded_insert(code, declaration_table, tables, guard, owner: well_known.Item.Set, insert_method: "insert")?
+  if matched.key_use is Copied {
+    return None
+  }
+  let inserted = code.read(matched.insertion_argument.id)?
+  if matched.key_use is Moved
+    && matched.else_block is Some(else_body)
+    && reads_root_local(code, tables, value_names, block: else_body.id, place: matched.probe_argument)
+  {
+    return Some(
+      ShapeFinding(
+        span: matched.probe_span,
+        message: "`${matched.receiver}.contains(${matched.key})` and `${matched.receiver}.insert(${inserted})` look the key up twice; `insert_new` would look it up once, but it would move `${matched.key}` before the `else` block reads it",
+        edits: [],
+      ),
+    )
+  }
+  let guard_span = code.locate(guard.id)
+  if matched.then_statement_count == 1 && matched.else_block is None {
+    let insertion_text = code.read(matched.first_statement.id)?
+    return Some(
+      ShapeFinding(
+        span: matched.probe_span,
+        message: "`${matched.receiver}.insert(${inserted})` leaves the set unchanged when it holds the key, so `${matched.receiver}.contains(${matched.key})` is a needless second lookup",
+        edits: [Edit(span: guard_span, replacement: own insertion_text)],
+      ),
+    )
+  }
+  let deletion = delete_line(code, matched.first_statement)
+  let edits = match own deletion {
+    Some(deleted) => [Edit(span: code.locate(matched.condition.id), replacement: "mut ${matched.receiver}.insert_new(${inserted})"), own deleted]
+    None => []
+  }
+  Some(
+    ShapeFinding(
+      span: matched.probe_span,
+      message: "`${matched.receiver}.contains(${matched.key})` and `${matched.receiver}.insert(${inserted})` look the key up twice; `mut ${matched.receiver}.insert_new(${inserted})` looks it up once and returns whether the key was new",
+      own edits,
+    ),
+  )
+}
+
+public fn check_redundant_set_lookups(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  inferences: infer.InferenceTable,
+  packages: List[path.Package],
+) -> List[Finding]
+  uses Panic
+{
+  var findings: List[Finding] = []
+  for definition in list_written_definitions(declaration_table, packages) {
+    let Some(checked) = inferences.find_checked(definition) else {
+      continue
+    }
+    let written_definition = file_table.read_definition(definition)
+    let guards = list_set_guards(written_definition)
+    if guards.is_empty() {
+      continue
+    }
+    let code = WrittenCode(
+      file_source: file_table.read_file_of(declaration_table, definition).file_source.copy(),
+      positions: file_table.read_positions(definition).copy(),
+    )
+    let value_names = list_value_names(written_definition)
+    for guard in guards {
+      if check_set_guard(code, declaration_table, checked.tables, value_names, guard) is Some(reported) {
+        mut findings.push(reported.to_finding(Lint.RedundantSetLookup, source_path: code.file_source.path))
+      }
+    }
+  }
+  findings
+}

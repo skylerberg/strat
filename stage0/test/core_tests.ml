@@ -508,19 +508,22 @@ let () =
     ~definition:
       (Law_proof
          {
-           module_ = Support.parse_module "app.main";
-           trait =
-             {
-               path = Support.make_top_path "standard.core" "Ordered";
-               arguments = [];
-               associated = [];
-             };
+           owner =
+             Impl
+               {
+                 module_ = Support.parse_module "app.main";
+                 trait =
+                   {
+                     path = Support.make_top_path "standard.core" "Ordered";
+                     arguments = [];
+                     associated = [];
+                   };
+                 for_type = Support.make_top_path "app.main" "Pair";
+               };
            law = "agrees_with_equal";
-           for_type = Support.make_top_path "app.main" "Pair";
          })
     "a law's proof has the law's parameters, with the proof's type for Self"
-    (Fixtures.Core.pair_ordering
-   ^ "proof Ordered.agrees_with_equal for Pair {\n  only_equal(first, second: second)\n}\n")
+    Fixtures.Core.pair_ordering
     (fun form ->
       (match form.definition with
         | Law_proof { parameters; _ } ->

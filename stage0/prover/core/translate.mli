@@ -10,7 +10,7 @@ val translate_laws :
   impl:Path.t ->
   trait:Types.trait_reference ->
   for_type:Types.ty ->
-  proofs:(string * (State.source * Types.substitution)) list ->
+  proofs:(string * State.source) list ->
   at:Obligation.location ->
   Obligation.outcome
 

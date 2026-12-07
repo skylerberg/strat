@@ -28,13 +28,18 @@ type checked = Body.checked = {
 
 type contract = Body.contract = { checked : checked; counts : Form.counts }
 
+type 'value outcome = 'value Body.outcome = {
+  result : ('value * Catalog.diagnostic list, Catalog.diagnostic list) result;
+  used_imports : string list;
+}
+
 let run_while_checking (key : Names.key) check =
   Compiler_bug.run_while_doing ~stage:"Infer"
     (fun () -> Names.show_key key)
     (fun () ->
       try check ()
       with Interface.Properties.Recursion_limit diagnostic ->
-        Error [ Catalog.Inference (Interface diagnostic) ])
+        { result = Error [ Catalog.Inference (Interface diagnostic) ]; used_imports = [] })
 
 let check_contract lookups key = run_while_checking key (fun () -> Body.check_contract lookups key)
 

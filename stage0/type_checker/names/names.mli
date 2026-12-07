@@ -35,9 +35,8 @@ val classify_receiver : Syntax.parameter list -> Language.Mode.t option
 type entry = { name : string; kind : named; visibility : visibility; generic : bool }
 
 val is_public : visibility -> bool
+val is_visible : from:Path.module_ -> Path.module_ -> visibility -> bool
 val is_visible_to_package : package:Path.package -> Path.module_ -> visibility -> bool
-
-type law_proof_name = { trait : Path.t; law : string; type_head : Path.t }
 
 type symbol_table = {
   find_entry : Path.module_ -> string -> entry option;
@@ -60,11 +59,10 @@ type lookups = {
   read_file_order : key -> file_order;
   find_container : key -> key option;
   list_contained : key -> key list;
-  list_traits_declaring : Path.package -> string -> Path.t list;
+  list_module_traits : Path.module_ -> (Path.t * visibility) list;
   list_impls_of_type : Path.package -> Path.t -> (Path.t * Path.t) list;
   list_impls_of_trait : Path.package -> Path.t -> Path.t list;
   list_impls_of_trait_for_type : Path.package -> trait:Path.t -> type_:Path.t -> Path.t list;
-  list_law_proofs : Path.package -> law_proof_name -> key list;
 }
 
 type source = {
@@ -99,8 +97,4 @@ val lookup_in :
 
 val lookup_member : lookups -> from:Path.module_ -> Path.t -> Path.t lookup
 val map_visible : ('visible -> 'converted) -> 'visible lookup -> 'converted lookup
-
-val list_declaring_trait_lookups :
-  lookups -> visible_packages:Path.package list -> from:Path.module_ -> string -> Path.t lookup list
-
 val find_kind : symbol_table -> Path.t -> named option

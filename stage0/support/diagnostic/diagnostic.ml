@@ -173,7 +173,7 @@ module Code = struct
     | Wrong_value_parameter_type
     | Unsatisfied_bound
     | Private_in_public
-    | Method_outside_package
+    | Method_outside_module
     | Not_constant
     | Constant_overflow
     | Constant_not_data
@@ -478,7 +478,7 @@ module Code = struct
     | Wrong_value_parameter_type -> "wrong_value_parameter_type"
     | Unsatisfied_bound -> "unsatisfied_bound"
     | Private_in_public -> "private_in_public"
-    | Method_outside_package -> "method_outside_package"
+    | Method_outside_module -> "method_outside_module"
     | Not_constant -> "not_constant"
     | Constant_overflow -> "constant_overflow"
     | Constant_not_data -> "constant_not_data"
@@ -659,25 +659,6 @@ let iter_utf8 text ~on_valid ~on_invalid =
   in
   loop 0
 
-let quote text =
-  let buffer = Buffer.create (String.length text + 2) in
-  Buffer.add_char buffer '"';
-  iter_utf8 text
-    ~on_valid:(fun character ->
-      match character with
-      | "\"" -> Buffer.add_string buffer "\\\""
-      | "\\" -> Buffer.add_string buffer "\\\\"
-      | "\n" -> Buffer.add_string buffer "\\n"
-      | "\t" -> Buffer.add_string buffer "\\t"
-      | scalar
-        when String.length scalar = 1 && (Char.code scalar.[0] < 0x20 || Char.code scalar.[0] = 0x7F)
-        ->
-          Printf.bprintf buffer "\\x%02X" (Char.code scalar.[0])
-      | scalar -> Buffer.add_string buffer scalar)
-    ~on_invalid:(fun byte -> Printf.bprintf buffer "\\x%02X" (Char.code byte));
-  Buffer.add_char buffer '"';
-  Buffer.contents buffer
-
 type style = Bold | Margin | Severity of severity
 
 let paint ~is_colored style text =
@@ -685,10 +666,10 @@ let paint ~is_colored style text =
   else
     let start =
       match style with
-      | Bold -> "\027[1m"
-      | Margin -> "\027[1;34m"
-      | Severity Error -> "\027[1;31m"
-      | Severity Warning -> "\027[1;33m"
+      | Bold -> "\027[0;1m"
+      | Margin -> "\027[0;1;34m"
+      | Severity Error -> "\027[0;1;31m"
+      | Severity Warning -> "\027[0;1;33m"
     in
     start ^ text ^ "\027[0m"
 
@@ -745,12 +726,12 @@ let encode_json_string value =
       match character with
       | "\"" -> Buffer.add_string buffer "\\\""
       | "\\" -> Buffer.add_string buffer "\\\\"
+      | "\b" -> Buffer.add_string buffer "\\b"
+      | "\012" -> Buffer.add_string buffer "\\f"
       | "\n" -> Buffer.add_string buffer "\\n"
       | "\r" -> Buffer.add_string buffer "\\r"
       | "\t" -> Buffer.add_string buffer "\\t"
-      | scalar
-        when String.length scalar = 1 && (Char.code scalar.[0] < 0x20 || Char.code scalar.[0] = 0x7F)
-        ->
+      | scalar when String.length scalar = 1 && Char.code scalar.[0] < 0x20 ->
           Printf.bprintf buffer "\\u%04x" (Char.code scalar.[0])
       | scalar -> Buffer.add_string buffer scalar)
     ~on_invalid:(fun _ -> Buffer.add_string buffer "\xEF\xBF\xBD");

@@ -67,8 +67,8 @@ let find_type_interface (environment : State.environment) (ty : Types.ty) =
       | _ -> None)
   | _ -> None
 
-let unpack_constructors ?(erase_views = true) (interface : Types.type_interface) substitution =
-  let substitute = if erase_views then Types.substitute_erased else Types.substitute in
+let unpack_constructors (interface : Types.type_interface) substitution =
+  let substitute = Types.substitute_erased in
   let list_fields (list : Types.field list) =
     List.sort compare
       (List.map
@@ -154,22 +154,6 @@ let find_field_type (environment : State.environment) ty variant field =
   Option.bind (find_constructors environment ty) (fun shape ->
       Option.bind (List.assoc_opt variant shape) (List.assoc_opt field))
 
-let find_declared_fields (environment : State.environment) (declared : Types.ty) =
-  match declared with
-  | Types.Tuple elements ->
-      Some (List.mapi (fun index element -> ((None, string_of_int index), element)) elements)
-  | _ ->
-      Option.map
-        (fun (interface, substitution) ->
-          match unpack_constructors ~erase_views:false interface substitution with
-          | Some constructors ->
-              List.concat_map
-                (fun (variant, fields) ->
-                  List.map (fun (field, field_type) -> ((variant, field), field_type)) fields)
-                constructors
-          | None -> [])
-        (find_type_interface environment declared)
-
 let find_storage_element = function
   | Types.Named { path; arguments = [ Types.Type element ] }
     when Well_known.find_builtin_type path = Some Storage ->
@@ -220,10 +204,9 @@ let test_variant (environment : State.environment) query ty variant term =
             Logic.equal (Logic.Apply (Logic.Symbol.Discriminant ty, [ term ])) (Logic.int index)
         | None -> Facts.raise_bug "`%s` has no variant `%s`" (Types.show ty) variant)
     | _ -> Facts.raise_bug "a variant test of `%s`, which has no variants" (Types.show ty)
-  else Logic.Is (make_constructor_symbol ty (Some variant), term)
+  else Logic.is (make_constructor_symbol ty (Some variant)) term
 
-let rec is_equality_identity (environment : State.environment) ?(seen = []) (ty : Types.ty) =
-  ignore seen;
+let rec is_equality_identity (environment : State.environment) (ty : Types.ty) =
   is_numeric ty || is_bool ty || Types.is_builtin Character ty || Types.equal ty Types.unit
   ||
   match Types.erase_views ty with
@@ -305,6 +288,51 @@ let find_impl (environment : State.environment) (trait : Types.trait_reference) 
   | Impl { impl; substitution } | Derived_for_view { viewed = impl; substitution } ->
       Some (impl, substitution)
   | Derived_for_tuple _ | Bound -> None
+
+let is_proven_structural_equal (environment : State.environment) (ty : Types.ty) =
+  let lookups = environment.lookups.interface in
+  if not (Interface.Properties.is_structural_equal lookups ty) then false
+  else
+    let equal_group =
+      List.filter
+        (function
+          | Path.Method { owner = Impl _ as impl; name = "equal" } -> (
+              match Interface.Definition.find_impl_interface lookups impl with
+              | Some { implements; _ } -> Well_known.is Equal implements.trait
+              | None -> false)
+          | _ -> false)
+        (environment.lookups.list_proof_group environment.node)
+    in
+    if equal_group = [] then true
+    else
+      let equal_trait : Types.trait_reference =
+        { trait = Well_known.make_path Equal; trait_arguments = []; associated = [] }
+      in
+      let rec is_outside_group seen type_ =
+        let type_ = Types.strip_view type_ in
+        if List.exists (Types.equal type_) seen then true
+        else
+          let seen = type_ :: seen in
+          match type_ with
+          | Types.Tuple elements -> List.for_all (is_outside_group seen) elements
+          | Types.Named { path; arguments } when Types.find_builtin type_ = None -> (
+              let is_in_group =
+                match find_impl environment equal_trait type_ with
+                | Some (impl, _) ->
+                    let equal_method = Path.Method { owner = impl; name = "equal" } in
+                    List.exists (Path.equal equal_method) equal_group
+                | None -> false
+              in
+              if is_in_group then false
+              else
+                match Interface.Definition.find_type_interface lookups path with
+                | Some interface ->
+                    List.for_all (is_outside_group seen)
+                      (Types.list_instance_field_types interface arguments)
+                | None -> true)
+          | _ -> true
+      in
+      is_outside_group [] ty
 
 let select_field (environment : State.environment) ty variant field term =
   match (term, find_constructors environment ty) with

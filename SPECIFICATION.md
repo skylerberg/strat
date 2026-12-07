@@ -324,7 +324,7 @@ module_path = LOWER_NAME { "." LOWER_NAME } ;
 
 definition = [ visibility ] ( function | type_definition | trait
                             | capability | constant | theorem )
-           | capability_impl | impl | test | law_proof ;
+           | capability_impl | impl | test ;
 visibility = "public" [ "opaque" ] | "internal" ;
 ```
 
@@ -864,7 +864,7 @@ a temporary, which is an error.
 
 ```ebnf
 constant      = "let" constant_name ":" type "=" expression ;
-constant_name = LOWER_NAME | type_head "." LOWER_NAME ;
+constant_name = LOWER_NAME | member_head "." LOWER_NAME ;
 ```
 
 ```truss
@@ -914,7 +914,8 @@ public let word: Regex = Regex"[a-z]+"
 ```ebnf
 function      = [ "proof" ] "fn" function_name [ generics ] parameters [ result ]
                 { clause } body ;
-function_name = LOWER_NAME | type_head "." LOWER_NAME ;
+function_name = LOWER_NAME | member_head "." LOWER_NAME ;
+member_head   = UPPER_NAME [ generics ] ;
 type_head     = [ module_path "." ] UPPER_NAME [ generics ] ;
 
 parameters    = "(" list(parameter) ")" ;
@@ -1338,10 +1339,10 @@ fn serve(listener: mut Listener)
 
   | Edge closing the cycle | Requirement |
   |---|---|
-  | Direct call, written `impl` method, or trait call on `Self` | Size-change termination, or `decreases` on every function in the cycle |
+  | Direct call, written or derived `impl` method, or trait call on `Self` | Size-change termination, or `decreases` on every function in the cycle |
   | Function named as a value | As for a direct call (below) |
   | `impl` passed for a bound | Size-change termination (`decreases` is not tracked through a bound) |
-  | Derived or inherited trait method | Rejected |
+  | Inherited trait method | Rejected |
   | `provide` | Rejected |
 
   Functions declaring `RunForever` are not rejected; recursive calls are
@@ -1801,9 +1802,7 @@ fn List[Element].zip[Other](self, other: List[Other]) -> Zipped[Element, Other]
 - The type's generic parameters (with any additional bounds needed by the
   method) appear before `.`, and the method exists only when those bounds
   hold. The method's own generic parameters follow its name.
-- A method must be defined in its type's package, where the type is visible.
-  From another module in the package, qualify the type with its module:
-  `fn hourly.Forecast.summary(self) -> String`.
+- A method or member constant must be defined in its type's module.
 - **Truss has no overloading.** Every method on a type or trait has a unique
   name.
 
@@ -2902,7 +2901,8 @@ signature    = "fn" LOWER_NAME [ generics ] parameters [ result ] { clause } ;
 impl            = "impl" path_type "for" type_head "{" lines(impl_member) "}" ;
 impl_member     = function_member
                 | "type" UPPER_NAME "=" type
-                | "capability" UPPER_NAME "=" capability_use { "," capability_use } ;
+                | "capability" UPPER_NAME "=" capability_use { "," capability_use }
+                | "proof" LOWER_NAME block ;
 function_member = signature body ;
 ```
 
@@ -2955,7 +2955,7 @@ trait Ordered: Equal {
   by that method's body (conditionally under the subtrait `impl`'s bounds,
   if any). Callers through either the subtrait bound or the concrete type
   receive the added clauses.
-- **A restating subtrait can be implemented only in the package that owns
+- **A restating subtrait can be implemented only in the module that owns
   the type's supertrait `impl`,** and cannot restate a derived or
   compiler-provided `impl`.
 - **Provided methods:** A trait method with a body is inherited by every
@@ -2971,9 +2971,9 @@ trait Ordered: Equal {
   written for a concrete type (no blanket `impl`s).
 - A generic `impl` places bounds on the implementing type's parameters, as
   in `impl Display for List[Element: Display]`.
-- An `impl` must live in the package of the trait, the implementing type, or
+- An `impl` must live in the module of the trait, the implementing type, or
   the outermost type of one of the trait's type arguments.
-- Trait arguments in an `impl` or law proof cannot contain function types,
+- Trait arguments in an `impl` cannot contain function types,
   associated types (such as `Items.Element` or `Self.Output`), or
   associated-type constraints (`Element = Int64`).
 - An `impl` is in scope wherever its trait and referenced types are visible.
@@ -3080,7 +3080,7 @@ type Priority =
 | `Ordered` | Variants in declaration order, then fields in declaration order |
 | `Default` | For a record, each field's written default, or its type's `default()` for a field without one. The value must meet the type's invariant |
 | `serialization.Serialize` | A record as its fields by name, in declaration order. A variant with no fields as its name, and a variant with fields as a record of them under its name |
-| `serialization.Deserialize` | The same form, read back. A missing field takes its default if it has one, and a missing field of type `Option` is `None`. Cannot be derived for a type with an `invariant` clause |
+| `serialization.Deserialize` | The same form, read back, with `decreases source.remaining()`. A missing field takes its default if it has one, and a missing field of type `Option` is `None`. Direct fields and top-level `Option` and `List` fields deserialize elements directly rather than through a trait bound, so recursive and mutually recursive types verify termination. Cannot be derived for a type with an `invariant` clause |
 | `Copyable`, `Plain` | Nothing: an opaque type declares that it copies (see [Copying](#copying)) |
 
 - Every field has the trait, and a derived trait's required traits are
@@ -3098,25 +3098,42 @@ type Priority =
 
 ### Method lookup
 
-- Dot-call lookup searches the receiver's inherent methods plus trait
-  methods implemented for the type from the standard library, the calling
-  package, and its direct manifest dependencies. Traits need not be
-  imported.
+- Dot-call lookup (`receiver.method(...)`) and type-qualified lookup
+  (`Type.method`) search the type's inherent methods and its in-scope trait
+  methods.
+- For a type parameter or associated-type projection, the in-scope traits
+  are its bounds and their supertraits.
+- For a concrete type `T` in a file of module `M`, a visible trait `Tr`
+  implemented for `T` is in scope if at least one of the following holds:
+  1. `Tr` is in the [prelude](#the-prelude).
+  2. `Tr` is declared in `M`.
+  3. `Tr` is declared in a module imported by the file via `use`.
+  4. The `impl Tr for T` (written or derived) is declared in `T`'s own
+     module (for `view T`, `T`'s own module).
+  5. `Tr` is a supertrait of another visible trait implemented for `T` that
+     is in scope by rules 1–4.
+- Syntax-directed trait uses — operators, indexing (`[]`), `for` loops,
+  collection literals, and tagged templates — resolve their traits without
+  requiring `use`. Qualified trait calls (`mod.Trait.method(x)`) resolve by
+  path and require no `use`.
 - Lookup considers only methods and traits visible in the calling module
   ([Visibility](#visibility)), skipping inaccessible candidates.
 - A view inherits its viewed type's read-only methods. An `Array` inherits
   `List`'s `self` and `mut self` methods for any name not defined by `Array`
-  itself or its traits, passing the full range `values[..]` as receiver (so
-  `values.contains(1)` is `List.contains(values[..], item: 1)`). In the
-  conflict rules below, these `List` methods count as `Array`'s inherent
-  methods.
+  itself or its in-scope traits, passing the full range `values[..]` as
+  receiver (so `values.contains(1)` is `List.contains(values[..], item: 1)`).
+  In the conflict rule below, these `List` methods count as `Array`'s
+  inherent methods.
 - Qualified calls (`String.trim(name)`) pass `self` as the first unlabeled
   argument.
-- Ambiguous dot-calls across unrelated traits are an error, resolved via
-  qualified syntax (`Ordered.compare(first, second)`). A subtrait and its
-  supertrait do not conflict.
-- No module may see both an inherent method and a trait method on the same
-  type with the same name.
+- Ambiguous dot-calls and type-qualified lookups across unrelated in-scope
+  traits are an error, resolved via qualified syntax
+  (`Ordered.compare(first, second)`). A subtrait and its supertrait do not
+  conflict.
+- An `impl` cannot give a type a trait method with the same name as an
+  inherent method or member constant visible in the `impl`'s module. When a
+  type's private inherent method and an imported trait method share a name
+  in the type's module, the inherent method takes precedence.
 
 ## Tests
 
@@ -3151,8 +3168,7 @@ test "config loads with defaults" uses RunForever {
 ## Proofs
 
 ```ebnf
-theorem   = "theorem" LOWER_NAME [ generics ] parameters { clause } block ;
-law_proof = "proof" path_type "." LOWER_NAME "for" type_head block ;
+theorem = "theorem" LOWER_NAME [ generics ] parameters { clause } block ;
 ```
 
 Every promise is proven before a program is built: contracts, invariants,
@@ -3166,8 +3182,14 @@ theorem reverse_twice[Element](items: Sequence[Element])
     identical(items.reversed().reversed()[i], items[i])
 }
 
-proof Ordered.transitive for Box[Item: Ordered] {
-  box_order_is_transitive(first, second: second, third: third)
+impl Ordered for Box[Item: Ordered] {
+  fn compare(self, other: Box[Item]) -> Ordering {
+    self.value.compare(other.value)
+  }
+
+  proof transitive {
+    box_order_is_transitive(first, second: second, third: third)
+  }
 }
 ```
 
@@ -3210,12 +3232,12 @@ theorem sorted_up_to(items: List[Int64], last: UInt64)
   value.** Its body is a proof and never runs.
 - A `proof { }` block in a function body holds the statements that a
   theorem's body holds, and does not run.
-- A law proof's body is checked as the law's body is: it names the law's
-  read-only parameters, `Self` is its type, and the law's `requires` hold. A
-  proof for a generic `impl` names the type as the `impl` does, and is
-  proven once for every type.
-- A law proof's generic parameters must have the exact bounds declared on
-  its `impl`.
+- A `proof <law> { }` member inside an `impl` proves a law declared on that
+  `impl`'s trait (at most once per law; supertrait laws belong in the
+  supertrait's `impl`). Its body is checked as the law's body is: the
+  `impl`'s generic parameters, bounds, and `Self` are in scope alongside the
+  law's read-only parameters, and the law's `requires` hold. A generic `impl`
+  proves its laws once for every instantiation.
 
 ### Bodies and contracts in proofs
 
@@ -3412,7 +3434,9 @@ let settings = json.parse(text)?
   definition of the module, and not from the prelude is written with its
   module.
 - A `use` belongs to its file. Each file of a module imports the modules it
-  names.
+  names, and brings those modules' visible traits into dot-call and
+  type-qualified method lookup ([Method lookup](#method-lookup)). A `use`
+  that only brings a trait method into scope counts as used.
 - There are no import aliases. A full path works without a `use`, and
   importing two modules with the same last name is an error.
 
@@ -3478,11 +3502,11 @@ and the prelude changes only with a language version.
 | `internal` | The whole package |
 | `public` | Every package |
 
-- An `impl`, a test, and a law proof take no visibility. An `impl` has the
-  minimum visibility of its trait and referenced types; a law proof has the
-  visibility of its `impl`.
-- A method or constant written in a trait, a capability, or an `impl` takes
-  no visibility, and is as visible as the definition it is written in.
+- An `impl` and a test take no visibility. An `impl` has the minimum
+  visibility of its trait and referenced types.
+- A method, constant, or law proof written in a trait, a capability, or an
+  `impl` takes no visibility, and is as visible as the definition it is
+  written in.
 - A method or member constant defined on its own, such as `fn Shape.area`,
   has its own visibility.
 - Member lookup (`Shape.unit`, `shape.area()`, `Shape.area(shape)`, pattern

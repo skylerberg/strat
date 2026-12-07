@@ -225,21 +225,28 @@ let solve solver ~find_output request ~text ~input ~input_hash =
   let is_proven_from_ground_facts () =
     has_quantified_facts && check_query (Logic.remove_quantified_facts request.query) = Proven
   in
-  let is_proven_by_e_matching () =
-    has_quantified_facts && check (make_e_matching_input ~steps text) = Proven
-  in
   let is_proven_one_conjunct_at_a_time () =
     match Logic.list_conjunct_queries request.query with
     | [] -> false
     | conjuncts -> List.for_all (fun conjunct -> check_query conjunct = Proven) conjuncts
   in
   let answer =
-    match check_hashed input_hash input with
-    | Unknown _ as undecided when request.is_refutation -> undecided
-    | Unknown _ when is_proven_from_ground_facts () -> Proven
-    | Unknown Out_of_steps when is_proven_by_e_matching () -> Proven
-    | Unknown Out_of_steps when is_proven_one_conjunct_at_a_time () -> Proven
-    | answer -> answer
+    if has_quantified_facts && not request.is_refutation then
+      match check (make_e_matching_input ~steps text) with
+      | Proven -> Proven
+      | Falsifiable -> Falsifiable
+      | Unknown _ -> (
+          if is_proven_from_ground_facts () then Proven
+          else
+            match check_hashed input_hash input with
+            | Unknown Out_of_steps when is_proven_one_conjunct_at_a_time () -> Proven
+            | answer -> answer)
+    else
+      match check_hashed input_hash input with
+      | Unknown Out_of_steps when (not request.is_refutation) && is_proven_one_conjunct_at_a_time ()
+        ->
+          Proven
+      | answer -> answer
   in
   { answer; runs = List.rev !runs }
 

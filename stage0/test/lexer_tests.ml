@@ -24,12 +24,12 @@ let show (token : Token.t) =
       Printf.sprintf "%se%s" (Z.to_string significand) (Z.to_string exponent)
   | String literal ->
       let tag = match literal.tag with Some (tag, _) -> tag | None -> "" in
-      tag
-      ^ Diagnostic.quote
-          (String.concat "${}"
-             (List.map
-                (fun (text : Token.text) -> text.value)
-                (Array.to_list (Token.For_testing.list_texts literal))))
+      tag ^ "\""
+      ^ String.concat "${}"
+          (List.map
+             (fun (text : Token.text) -> Truss_literal.escape text.value)
+             (Array.to_list (Token.For_testing.list_texts literal)))
+      ^ "\""
   | Punctuation punctuation ->
       (if token.span.start = token.span.stop then "+" else "") ^ Token.spell_punctuation punctuation
   | Foreign foreign -> Token.spell_foreign foreign
@@ -197,7 +197,7 @@ let () =
 let () =
   Harness.test "escapes" (fun () ->
       expect_tokens {|"\n\t\r\0\\\"\${ \u{1F600} $ { }"|}
-        [ Diagnostic.quote "\n\t\r\000\\\"${ \xF0\x9F\x98\x80 $ { }"; "NL" ]);
+        [ Truss_literal.quote "\n\t\r\000\\\"${ \xF0\x9F\x98\x80 $ { }"; "NL" ]);
   Harness.test "an interpolation holds the tokens of an expression" (fun () ->
       expect_tokens {|"Hello, ${name}!"|} [ {|"Hello, ${}!"|}; "NL" ];
       expect_equal_lists Fun.id "interpolation" [ "name" ]
@@ -250,7 +250,7 @@ let () =
       expect_error {|"\U0001F600"|} ~code:Invalid_escape ~at:"\\";
       expect_error {|"\a"|} ~code:Invalid_escape ~at:"\\");
   Harness.test "an escape of another language gives the string its character" (fun () ->
-      expect_equal_lists Fun.id "tokens" [ {|"A\x1Bé"|}; "NL" ] (list_tokens {|"\x41\e\u00E9"|}));
+      expect_equal_lists Fun.id "tokens" [ {|"A\u{1B}é"|}; "NL" ] (list_tokens {|"\x41\e\u00E9"|}));
   Harness.test "an escaped single quote needs no escape" (fun () ->
       expect_error {|"it\'s"|} ~code:Invalid_escape ~at:"\\");
   Harness.test "a surrogate written with four digits is rejected" (fun () ->
@@ -333,13 +333,13 @@ let () =
       expect_tokens {|"""\d{3}"""|} [ {|"\\d{3}"|}; "NL" ]);
   Harness.test "dollar signs before an interpolation" (fun () ->
       expect_tokens {|"""Total: $${price}"""|} [ {|"Total: $${}"|}; "NL" ];
-      expect_tokens {|$$"""${HOME} $${folder}"""|} [ {|"${HOME} ${}"|}; "NL" ]);
+      expect_tokens {|$$"""${HOME} $${folder}"""|} [ {|"\${HOME} ${}"|}; "NL" ]);
   Harness.test "a longer delimiter" (fun () ->
       expect_tokens {|""""a """ b""""|} [ {|"a \"\"\" b"|}; "NL" ]);
   Harness.test "the closing delimiter's indentation is removed" (fun () ->
       expect_tokens
         (join_lines [ {|x = """|}; "  select"; "    where"; ""; "  end"; {|  """|} ])
-        [ "x"; "="; Diagnostic.quote "select\n  where\n\nend"; "NL" ]);
+        [ "x"; "="; Truss_literal.quote "select\n  where\n\nend"; "NL" ]);
   Harness.test "spaces after the opening delimiter are ignored" (fun () ->
       expect_tokens (join_lines [ {|"""   |}; "  text"; {|  """|} ]) [ {|"text"|}; "NL" ]);
   Harness.test "line endings in a raw string are line feeds" (fun () ->

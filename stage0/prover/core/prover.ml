@@ -21,9 +21,7 @@ let translate_impl (lookups : Lookups.t) (key : Names.key) source =
       [
         Translate.translate_laws lookups source ~impl:key.path ~trait:interface.implements
           ~for_type:interface.for_type
-          ~proofs:
-            (Contracts.list_law_proofs lookups (Path.locate_package key.path) interface.implements
-               interface.for_type)
+          ~proofs:(Contracts.list_law_proofs lookups key.path)
           ~at:Whole_definition;
       ]
 

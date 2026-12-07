@@ -170,28 +170,28 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
         list_dependency_names package);
     find_key =
       (fun (path : Path.t) ->
-        match path with
-        | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } | Law_proof { module_; _ }
-          ->
+        let lookup =
+          match path with
+          | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } -> Some (module_, false)
+          | Method { owner; _ } | Member_constant { owner; _ } ->
+              Some (Well_known.locate_home_module owner, true)
+          | Law_proof { owner; _ } -> Some (Path.locate_module owner, true)
+          | Default _ | Unresolved _ -> None
+        in
+        match lookup with
+        | Some (module_, written_only) ->
             let key : Names.key = { module_; path; ordinal = 0 } in
             look_up Declaration key (fun schema id ->
                 if module_ = Well_known.intrinsic_module then None
-                else Option.map (fun _ -> key) (Store.find_declared store schema ~id))
-        | Method _ | Member_constant _ ->
-            let path_id = Ids.of_path path in
-            note Members path_id "";
-            List.nth_opt
-              (List.sort Resolve.Namespace.compare_key
-                 (List.map decode_key
-                    (Store.list_path_keys store
-                       (locate (Path.locate_package path))
-                       ~path:path_id ~origin:written_origin)))
-              0
-        | Default _ | Unresolved _ -> None);
+                else
+                  Option.bind (Store.find_declared store schema ~id) (fun declared ->
+                      if (not written_only) || declared.origin = written_origin then Some key
+                      else None))
+        | None -> None);
     read_declaration =
       (fun key ->
         look_up Declaration key (fun schema id ->
-            let ({ kind; visibility; is_generic } : Store.declared) =
+            let ({ kind; visibility; is_generic; _ } : Store.declared) =
               require key (Store.find_declared store schema ~id)
             in
             {
@@ -233,23 +233,16 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
             List.map
               (fun ((_, declaration) : _ * Names.declaration) -> declaration.key)
               (list_written schema (Of_container id))));
-    list_traits_declaring =
-      (fun package name ->
-        note Traits_declaring (Ids.of_package package) name;
-        let traits =
-          List.sort
-            (fun (_, left) (_, right) -> compare left right)
-            (List.map
-               (fun (trait, file, position) ->
-                 ((decode_key trait).path, (decode_file file, position)))
-               (Store.list_containers_of_member store (locate package)
-                  ~package:(Path.show_package package) ~member:name
-                  ~container_kind:(rank kinds Trait)))
-        in
-        List.fold_left
-          (fun distinct (trait, _) ->
-            if List.exists (Path.equal trait) distinct then distinct else distinct @ [ trait ])
-          [] traits);
+    list_module_traits =
+      (fun module_ ->
+        let module_id = Ids.of_module module_ in
+        note Module_traits module_id "";
+        List.filter_map
+          (fun (declaration : Names.declaration) ->
+            if declaration.kind = Trait && declaration.key.ordinal = 0 then
+              Some (declaration.key.path, declaration.visibility)
+            else None)
+          (list_sorted (locate module_.package) (Of_module module_id)));
     list_impls_of_type =
       (fun package type_ ->
         let id = Ids.of_path type_ in
@@ -268,17 +261,6 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
           (Ids.of_trait_for_type ~trait ~type_)
           (Path.show_package package);
         List.map snd (list_impl_entries package (Impls_of_trait_for_type { trait; type_ })));
-    list_law_proofs =
-      (fun package (name : Names.law_proof_name) ->
-        note Law_proofs
-          (Ids.of_law_proofs ~package:(Path.show_package package) ~trait:(Ids.of_path name.trait)
-             ~law:name.law ~type_:(Ids.of_path name.type_head))
-          "";
-        List.filter_map
-          (fun definition ->
-            Option.map decode_key (Store.find_definition_key store (locate package) ~id:definition))
-          (Store.list_law_proofs store (locate package) ~package:(Path.show_package package)
-             ~trait:(Ids.of_path name.trait) ~law:name.law ~type_:(Ids.of_path name.type_head)));
   }
 
 type change = { lookup : Kind.lookup; scope : int; name : string; is_spans_only : bool }
@@ -305,50 +287,20 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
   @ list_differing "entry" [ "module"; "name" ] (function
     | [| Integer module_; Text name |] -> [ (Kind.Entry, module_, name) ]
     | _ -> fail "entry")
-  @ list_differing "definition"
-      [ "id"; "package"; "module"; "path"; "kind"; "member"; "container"; "file" ] (function
-      | [|
-          Integer id;
-          Text package;
-          Integer module_;
-          Integer path;
-          Integer kind;
-          member;
-          container;
-          file;
-        |] ->
-          let package = Store.identify package in
-          let name_members container_id =
-            List.concat_map
-              (fun schema ->
-                List.filter_map
-                  (fun (row : Store.definition) -> row.member)
-                  (Store.list_definitions store schema (Of_container container_id)))
-              schemas
-          in
-          List.map
-            (fun (lookup : Kind.lookup) -> (lookup, id, ""))
-            [ Declaration; Tree; Text; Place; Imports; Container ]
-          @ [ (Kind.Module_declarations, module_, "") ]
-          @ List.map
-              (fun container -> (Kind.Contained, container, ""))
-              (Option.to_list (read_optional "definition" container))
-          @ List.map
-              (fun file -> (Kind.File_declarations, file, ""))
-              (Option.to_list (read_optional "definition" file))
-          @ (if kind = rank kinds Method || kind = rank kinds Member_constant then
-               [ (Kind.Members, path, "") ]
-             else [])
-          @ (if kind = rank kinds Method then
-               match member with
-               | Text member -> [ (Kind.Traits_declaring, package, member) ]
-               | _ -> []
-             else [])
-          @
-          if kind = rank kinds Trait then
-            List.map (fun member -> (Kind.Traits_declaring, package, member)) (name_members id)
-          else []
-      | _ -> fail "definition")
+  @ list_differing "definition" [ "id"; "module"; "kind"; "container"; "file" ] (function
+    | [| Integer id; Integer module_; Integer kind; container; file |] ->
+        List.map
+          (fun (lookup : Kind.lookup) -> (lookup, id, ""))
+          [ Declaration; Tree; Text; Place; Imports; Container ]
+        @ [ (Kind.Module_declarations, module_, "") ]
+        @ List.map
+            (fun container -> (Kind.Contained, container, ""))
+            (Option.to_list (read_optional "definition" container))
+        @ List.map
+            (fun file -> (Kind.File_declarations, file, ""))
+            (Option.to_list (read_optional "definition" file))
+        @ if kind = rank kinds Trait then [ (Kind.Module_traits, module_, "") ] else []
+    | _ -> fail "definition")
   @ list_differing "syntax" [ "definition" ] (function
     | [| Integer definition |] -> [ (Kind.Tree, definition, "") ]
     | _ -> fail "syntax")
@@ -369,10 +321,6 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
           (Impls_of_trait_for_type, Ids.of_trait_for_type ~trait ~type_, package);
         ]
     | _ -> fail "impl")
-  @ list_differing "law_proof" [ "package"; "trait"; "law"; "type" ] (function
-    | [| Text package; Integer trait; Text law; Integer type_ |] ->
-        [ (Kind.Law_proofs, Ids.of_law_proofs ~package ~trait ~law ~type_, "") ]
-    | _ -> fail "law_proof")
   @ list_differing "dependency" [ "package" ] (function
     | [| Text package |] -> [ (Kind.Dependencies, Store.identify package, "") ]
     | _ -> fail "dependency")
@@ -506,27 +454,10 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
                  (fun (row : Store.definition) -> row.key)
                  (Store.list_definitions store Main (Of_container container)))))
       row.container;
-    if row.kind = rank kinds Trait then begin
-      let consider_member member =
-        consider Traits_declaring (Ids.of_package package) member (fun () ->
-            Obj.repr (lookups.list_traits_declaring package member))
-      in
-      List.iter
-        (fun (contained : Store.definition) -> Option.iter consider_member contained.member)
-        (Store.list_definitions store Main (Of_container row.id));
-      List.iter
-        (fun ((contained : Store.definition), _) ->
-          if contained.container = Some row.id then Option.iter consider_member contained.member)
-        rows
-    end;
-    match (key.path, row.member) with
-    | Method _, Some member ->
-        consider Members row.path "" (fun () -> Obj.repr (lookups.find_key key.path));
-        consider Traits_declaring (Ids.of_package package) member (fun () ->
-            Obj.repr (lookups.list_traits_declaring package member))
-    | Member_constant _, _ ->
-        consider Members row.path "" (fun () -> Obj.repr (lookups.find_key key.path))
-    | Test { name; _ }, _ ->
+    if row.kind = rank kinds Trait then
+      consider Module_traits module_id "" (fun () -> Obj.repr (lookups.list_module_traits module_));
+    match key.path with
+    | Test { name; _ } ->
         consider Tests (Ids.of_package package) name (fun () ->
             Obj.repr (list_tests store package name))
     | _ -> ()
@@ -675,22 +606,6 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
       (List.sort_uniq compare
          (List.map (fun (_, _, trait, type_) -> (trait, type_)) (impls_before @ impls_after)))
   end;
-  List.iter
-    (fun (row : Store.law_proof) ->
-      add Law_proofs
-        (Ids.of_law_proofs ~package:package_name ~trait:row.trait ~law:row.law ~type_:row.type_)
-        "")
-    (Store.replace_module_law_proofs store ~package:package_name ~module_:module_id
-       (List.map
-          (fun ((name : Names.law_proof_name), key) : Store.law_proof ->
-            {
-              definition = Ids.of_key key;
-              module_ = module_id;
-              trait = Ids.of_path name.trait;
-              law = name.law;
-              type_ = Ids.of_path name.type_head;
-            })
-          declarations.law_proofs));
   List.iter2
     (fun ((lookup : Kind.lookup), scope, name, read) before ->
       if compare before (read ()) <> 0 then add lookup scope name)

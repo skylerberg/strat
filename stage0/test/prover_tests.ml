@@ -288,6 +288,10 @@ let () =
       expect_proven Fixtures.Prover.tree_hash_hinting_the_words_it_writes);
   Harness.test "the laws of derived `Hash` over mutually recursive types are proven" (fun () ->
       expect_proven Fixtures.Prover.derived_hash_over_mutually_recursive_types);
+  Harness.test "derived `Deserialize` over direct and list-recursive types proves termination"
+    (fun () -> expect_proven Fixtures.Prover.derived_deserialize_of_recursive_types);
+  Harness.test "derived `Deserialize` over mutually recursive types proves termination" (fun () ->
+      expect_proven Fixtures.Prover.derived_deserialize_of_mutually_recursive_types);
   Harness.test "an assertion in a law proof is checked" (fun () ->
       expect_not_proven Fixtures.Prover.law_proof_asserting_a_false_condition "prover.assertion");
   Harness.test "a slice of a sequence's slice is a sequence" (fun () ->
@@ -300,6 +304,19 @@ let () =
     "the laws of a derived `Hash` over a sum of fieldless variants and variants with large fields \
      are proven" (fun () ->
       expect_proven Fixtures.Prover.derived_hash_of_a_sum_of_fieldless_and_field_variants);
+  Harness.test "derived Encode law proofs emit no assertion obligations" (fun () ->
+      let database =
+        Support.make_database
+          (Support.setup
+             [ ("app.main", Fixtures.Prover.derived_hash_of_a_sum_of_fieldless_and_field_variants) ])
+      in
+      let assertions =
+        List.filter
+          (fun ((site : Database.proof_site), _) -> site.code = "prover.assertion")
+          (Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ]))
+      in
+      if assertions <> [] then
+        Harness.fail "expected 0 assertion obligations, got %d" (List.length assertions));
   Harness.test "an encoding that skips a field breaks the injective law of `Encode`" (fun () ->
       expect_not_proven Fixtures.Prover.hash_writing_one_of_two_fields "prover.law"
         ~says:"Encode.encoding_is_injective");
@@ -310,6 +327,62 @@ let () =
     (fun () -> expect_proven Fixtures.Prover.derived_laws_over_a_field_whose_type_holds_itself);
   Harness.test "a law proven by induction is proven once for each constructor of its first value"
     (fun () -> expect_proven Fixtures.Prover.derived_ordering_of_paths_with_eight_variants);
+  Harness.test "a derived Hash delegates tiebreak to a derived Ordered, so Hash needs no induction"
+    (fun () ->
+      let source = Fixtures.Prover.recursive_sum_deriving_hash_and_ordered in
+      expect_proven source;
+      let database = Support.make_database (Support.setup [ ("app.main", source) ]) in
+      let queries =
+        Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ])
+      in
+      let hash_law_queries =
+        List.filter
+          (fun ((site : Database.proof_site), _) ->
+            site.code = "prover.law" && String.starts_with ~prefix:"The law `Hash." site.shows)
+          queries
+      in
+      if List.length hash_law_queries <> 3 then
+        Harness.fail "expected 3 Hash law obligations, got %d" (List.length hash_law_queries));
+  Harness.test
+    "an inductive law collapses fieldless variants into one case and leaves one-parameter laws \
+     unsplit" (fun () ->
+      let source = Fixtures.Prover.recursive_sum_with_fieldless_and_payload_variants in
+      expect_proven source;
+      let database = Support.make_database (Support.setup [ ("app.main", source) ]) in
+      let queries =
+        Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ])
+      in
+      let count_law prefix =
+        List.length
+          (List.filter
+             (fun ((site : Database.proof_site), _) ->
+               site.code = "prover.law" && String.starts_with ~prefix site.shows)
+             queries)
+      in
+      let reflexive = count_law "The law `Equal.reflexive`"
+      and symmetric = count_law "The law `Equal.symmetric`"
+      and transitive = count_law "The law `Equal.transitive`" in
+      if (reflexive, symmetric, transitive) <> (1, 3, 3) then
+        Harness.fail "expected (1, 3, 3) law obligations, got (%d, %d, %d)" reflexive symmetric
+          transitive);
+  Harness.test "a structural derived Equal proves identity and needs no induction for Equal laws"
+    (fun () ->
+      let source = Fixtures.Prover.structural_derived_equal_is_identity in
+      expect_proven source;
+      let database = Support.make_database (Support.setup [ ("app.main", source) ]) in
+      let queries =
+        Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ])
+      in
+      let equal_law_queries =
+        List.filter
+          (fun ((site : Database.proof_site), _) ->
+            site.code = "prover.law" && String.starts_with ~prefix:"The law `Equal." site.shows)
+          queries
+      in
+      if List.length equal_law_queries <> 7 then
+        Harness.fail "expected 7 Equal law obligations, got %d" (List.length equal_law_queries));
+  Harness.test "derived Ordered, Hash, and Encode laws hold for structural Equal fields with bounds"
+    (fun () -> expect_proven Fixtures.Prover.structural_equal_bounded_fields_laws);
   Harness.test "an induction on size proves no law that fails for the smallest values" (fun () ->
       expect_codes Fixtures.Prover.tree_equal_stating_an_order_of_values
         [ "prover.law"; "prover.law" ]);
@@ -1449,7 +1522,7 @@ let () =
 
 let monoid = Fixtures.Prover.monoid
 
-let make_flag_impl_source empty =
+let make_flag_impl_source ?(extra = "") empty =
   Printf.sprintf
     "impl Monoid for Flag {\n\
     \  fn empty() -> Flag\n\
@@ -1462,8 +1535,8 @@ let make_flag_impl_source empty =
     \  {\n\
     \    Flag(on: self.on || other.on)\n\
     \  }\n\
-     }\n"
-    empty empty
+     %s}\n"
+    empty empty extra
 
 let () =
   Harness.test "an impl's methods keep its trait's law" (fun () ->
@@ -1579,6 +1652,11 @@ let () =
       expect_not_proven
         (span ^ Fixtures.Prover.span_passed_after_breaking_its_invariant)
         "prover.invariant");
+  Harness.test "a value broken on one path must meet its invariant when passed after the join"
+    (fun () ->
+      expect_not_proven
+        (span ^ Fixtures.Prover.span_broken_on_one_path_then_passed)
+        "prover.invariant" ~at:("use_span(range)", 1));
   Harness.test "a private mut self method assumes and preserves its invariant" (fun () ->
       expect_proven (span ^ Fixtures.Prover.private_mut_method_assumes_and_preserves_invariant));
   Harness.test "a private mut self method must preserve its invariant on return" (fun () ->
@@ -1652,10 +1730,7 @@ let () =
         (find_query Fixtures.Prover.branch_that_reads_identical_sequences ~shows));
   Harness.test "a branch adds nothing to the query of a quantified obligation in its other branch"
     (fun () ->
-      let shows =
-        "`0 <= key && key < self.length()` may not hold for the call to `Sequence.at` that \
-         `first[index]` makes."
-      in
+      let shows = "`forall index in 0..first.length() => first[index] >= 0` may not hold." in
       Harness.expect_string
         ~expected:(find_query Fixtures.Prover.quantified_assertion_beside_an_empty_branch ~shows)
         (find_query Fixtures.Prover.quantified_assertion_beside_a_branch_about_another_sequence
@@ -2515,8 +2590,7 @@ let () =
       expect_not_proven Fixtures.Prover.lambda_over_an_empty_type "prover.ensures");
   Harness.test "a todo in a law's proof is a hole that stands for the law" (fun () ->
       let text =
-        monoid ^ make_flag_impl_source "true"
-        ^ "\nproof Monoid.left_identity for Flag {\n  todo\n}\n"
+        monoid ^ make_flag_impl_source ~extra:"\n  proof left_identity {\n    todo\n  }\n" "true"
       in
       expect_proven text;
       if count_holes text <> 1 then Harness.fail "%d holes" (count_holes text))
@@ -4076,6 +4150,21 @@ let () =
                  diagnostic.message)
           then Harness.fail "message %S" diagnostic.message
       | diagnostics -> Harness.fail "%d diagnostics" (List.length diagnostics));
+  let positive_quantified_query =
+    let positive = Logic.Symbol.Variable { label = "positive"; numbers = [] }
+    and bound = Logic.Symbol.Variable { label = "bound"; numbers = [] } in
+    let apply argument = Logic.Apply (positive, [ argument ]) in
+    {
+      Logic.declarations = [ Logic.Function (positive, [ Logic.Int ], Logic.Int) ];
+      facts =
+        [
+          Logic.forall
+            ~trigger:[ apply (Logic.Symbol bound) ]
+            ([ (bound, Logic.Int) ], Logic.less (Logic.int 0) (apply (Logic.Symbol bound)));
+        ];
+      goal = Logic.less (Logic.int 0) (apply (Logic.int 7));
+    }
+  in
   test
     "a query whose quantified facts exhaust the steps is proven by E-matching, and the next query \
      has model-based instantiation again" (fun () ->
@@ -4087,24 +4176,40 @@ let () =
             then "unsat\n"
             else "unknown\n(:reason-unknown \"canceled\")\n(:rlimit 1000001)\n")
       in
-      let positive = Logic.Symbol.Variable { label = "positive"; numbers = [] }
-      and bound = Logic.Symbol.Variable { label = "bound"; numbers = [] } in
-      let apply argument = Logic.Apply (positive, [ argument ]) in
-      let query =
-        {
-          Logic.declarations = [ Logic.Function (positive, [ Logic.Int ], Logic.Int) ];
-          facts =
-            [
-              Logic.forall
-                ~trigger:[ apply (Logic.Symbol bound) ]
-                ([ (bound, Logic.Int) ], Logic.less (Logic.int 0) (apply (Logic.Symbol bound)));
-            ];
-          goal = Logic.less (Logic.int 0) (apply (Logic.int 7));
-        }
-      in
-      match (solve_one solver (Solver.make_request query)).answer with
+      match (solve_one solver (Solver.make_request positive_quantified_query)).answer with
       | Proven -> ()
       | _ -> Harness.fail "expected the query proven by E-matching");
+  test "a quantified query runs E-matching before model-based instantiation" (fun () ->
+      let inputs = ref [] in
+      let solver =
+        Solver.For_testing.make ~run_z3:(fun input ->
+            inputs := input :: !inputs;
+            if
+              String.includes ~affix:"(set-option :smt.mbqi false)" input
+              && String.ends_with ~suffix:"(set-option :smt.mbqi true)\n" input
+            then "unsat\n"
+            else "unknown\n(:reason-unknown \"canceled\")\n(:rlimit 1000001)\n")
+      in
+      match (solve_one solver (Solver.make_request positive_quantified_query)).answer with
+      | Proven when List.length !inputs = 1 -> ()
+      | Proven -> Harness.fail "expected 1 Z3 call, got %d" (List.length !inputs)
+      | _ -> Harness.fail "expected the query proven by E-matching");
+  test "a quantified query that E-matching cannot decide falls back to model-based instantiation"
+    (fun () ->
+      let inputs = ref [] in
+      let solver =
+        Solver.For_testing.make ~run_z3:(fun input ->
+            inputs := input :: !inputs;
+            if
+              String.includes ~affix:"(set-option :smt.mbqi false)" input
+              || not (String.includes ~affix:"(forall " input)
+            then "unknown\n(:reason-unknown \"(incomplete quantifiers)\")\n(:rlimit 100)\n"
+            else "unsat\n")
+      in
+      match (solve_one solver (Solver.make_request positive_quantified_query)).answer with
+      | Proven when List.length !inputs = 3 -> ()
+      | Proven -> Harness.fail "expected 3 Z3 calls, got %d" (List.length !inputs)
+      | _ -> Harness.fail "expected the query proven by the MBQI fallback");
   test "deciding an edited body runs Z3 only for the queries that changed" (fun () ->
       let file = Support.parse_file "app.main" in
       let database =
@@ -4746,19 +4851,29 @@ let () =
     (fun () -> expect_proven (ticker ^ Fixtures.Prover.tick_twice_of_a_countdown_in_constant_time))
 
 let () =
-  let list_obligations text =
+  let list_obligations ~function_name text =
     let packages = Support.setup [ ("app.main", text) ] in
-    let key = List.hd (Support.list_declarations packages (Support.parse_module "app.main")) in
+    let module_ = Support.parse_module "app.main" in
     match
-      Support.read_proofs (Support.make_database packages) (Support.parse_file "app.main") key.key
+      List.find_opt
+        (fun (declaration : Names.declaration) ->
+          declaration.key.path = Path.Top { module_; name = function_name })
+        (Support.list_declarations packages module_)
     with
-    | Obligations { obligations; _ } -> obligations
-    | _ -> Harness.fail "no obligations"
+    | None -> Harness.fail "the program declares no %s" function_name
+    | Some declaration -> (
+        match
+          Support.read_proofs (Support.make_database packages) (Support.parse_file "app.main")
+            declaration.key
+        with
+        | Obligations { obligations; _ } -> obligations
+        | _ -> Harness.fail "no obligations")
   in
   Harness.test "an untriggered fact that the program writes is named when the solver gives up"
     (fun () ->
       let obligations =
-        list_obligations Fixtures.Prover.index_after_a_push_under_an_untriggered_requires
+        list_obligations ~function_name:"pick"
+          Fixtures.Prover.index_after_a_push_under_an_untriggered_requires
       in
       if
         not
@@ -4769,7 +4884,7 @@ let () =
   Harness.test "a call in an ensures poses no query for an invariant that the return proved"
     (fun () ->
       let obligations =
-        list_obligations
+        list_obligations ~function_name:"clear"
           Fixtures.Prover.ensures_calling_a_predicate_on_a_mut_parameter_with_an_invariant
       in
       if
@@ -4780,8 +4895,121 @@ let () =
             | _ -> false)
           obligations
       then Harness.fail "the argument's invariant is posed again");
+  let is_invariant (obligation : Prover.Obligation.t) =
+    match obligation.obligation with Invariant_may_fail _ -> true | _ -> false
+  in
+  let is_preserved_invariant (obligation : Prover.Obligation.t) =
+    match obligation.obligation with Preserved_invariant _ -> true | _ -> false
+  in
+  let is_assertion (obligation : Prover.Obligation.t) =
+    match obligation.obligation with Assertion_may_fail _ -> true | _ -> false
+  in
+  let is_requires (obligation : Prover.Obligation.t) =
+    Catalog.Prover_description.find_code obligation.obligation = Requires
+  in
+  let expect_obligation_count ~function_name text ~is_counted expected =
+    match List.length (List.filter is_counted (list_obligations ~function_name text)) with
+    | actual when actual = expected -> ()
+    | actual -> Harness.fail "%d obligations, expected %d" actual expected
+  in
+  Harness.test "a `mut` argument poses no query for the invariant that the callee's return proved"
+    (fun () ->
+      expect_obligation_count ~function_name:"add_twice"
+        Fixtures.Prover.bag_passed_after_a_call_that_changes_it ~is_counted:is_invariant 0);
+  Harness.test "a receiver poses no query for its invariant when the lent part was valid at the end"
+    (fun () ->
+      expect_obligation_count ~function_name:"refill"
+        Fixtures.Prover.holder_passed_after_its_lend_ends ~is_counted:is_invariant 0);
+  Harness.test "a value returned where it is built poses its invariant once" (fun () ->
+      expect_obligation_count ~function_name:"make_bag"
+        Fixtures.Prover.bag_returned_where_it_is_built ~is_counted:is_invariant 1);
+  Harness.test "a value known valid on each path poses no query after the paths join" (fun () ->
+      expect_obligation_count ~function_name:"pick"
+        Fixtures.Prover.bag_chosen_on_two_paths_then_passed ~is_counted:is_invariant 0);
+  Harness.test "a value built on each branch of an `if` poses no query after the `if`" (fun () ->
+      expect_obligation_count ~function_name:"pick"
+        Fixtures.Prover.bag_made_on_each_branch_then_passed ~is_counted:is_invariant 0);
+  Harness.test "a value known valid before a join that names its path condition stays known valid"
+    (fun () ->
+      expect_obligation_count ~function_name:"measure"
+        Fixtures.Prover.bag_made_before_a_join_that_names_its_path ~is_counted:is_invariant 0);
+  Harness.test "a fact from before a join that names its path condition discharges an assertion"
+    (fun () ->
+      expect_obligation_count ~function_name:"check_after_join"
+        Fixtures.Prover.assertion_after_a_join_that_names_its_path ~is_counted:is_assertion 0);
+  Harness.test "a field of a valid value poses no query when it is passed" (fun () ->
+      expect_obligation_count ~function_name:"count"
+        Fixtures.Prover.field_of_a_shelf_passed_to_a_call ~is_counted:is_invariant 0);
+  Harness.test "a variant field of a matched valid value poses no query when it is passed"
+    (fun () ->
+      expect_obligation_count ~function_name:"count"
+        Fixtures.Prover.variant_field_of_an_option_bag_passed ~is_counted:is_invariant 0);
+  Harness.test
+    "a recursive variant field passed in a match asserts its validity without posing a query"
+    (fun () ->
+      expect_proven Fixtures.Prover.recursive_variant_field_passed_in_match;
+      expect_obligation_count ~function_name:"member_is_bounded"
+        Fixtures.Prover.recursive_variant_field_passed_in_match ~is_counted:is_invariant 0);
+  Harness.test "wrapping a valid value in a variant poses no query when it is returned" (fun () ->
+      expect_obligation_count ~function_name:"wrap"
+        Fixtures.Prover.variant_field_of_an_option_bag_passed ~is_counted:is_invariant 0);
+  Harness.test "a constant poses no query for its invariant when it is passed" (fun () ->
+      expect_obligation_count ~function_name:"measure" Fixtures.Prover.constant_bag_passed_to_a_call
+        ~is_counted:is_invariant 0);
+  Harness.test "a value pulled from a cursor poses no query for its invariant in the loop body"
+    (fun () ->
+      expect_obligation_count ~function_name:"trim_pieces"
+        Fixtures.Prover.string_pulled_from_a_cursor_passed ~is_counted:is_invariant 0);
+  Harness.test "a value valid on entry to a loop poses no query where the loop passes it" (fun () ->
+      expect_obligation_count ~function_name:"reset_each"
+        Fixtures.Prover.bag_reset_in_each_iteration ~is_counted:is_invariant 0);
+  Harness.test "an iteration that ends with a value known valid poses no preserved invariant"
+    (fun () ->
+      expect_obligation_count ~function_name:"reset_each"
+        Fixtures.Prover.bag_reset_in_each_iteration ~is_counted:is_preserved_invariant 0);
+  Harness.test "indexing a sequence by a quantifier bound in `0..length` poses no requires query"
+    (fun () ->
+      expect_obligation_count ~function_name:"every_element_equals_itself"
+        Fixtures.Prover.quantifier_indexing_sequence_within_its_range ~is_counted:is_requires 0);
+  Harness.test "a dead constructor arm in an `ensures` match poses no obligation" (fun () ->
+      expect_obligation_count ~function_name:"empty_lookup"
+        Fixtures.Prover.ensures_matching_option_on_none_return
+        ~is_counted:(fun _ -> true)
+        0);
+  Harness.test "Logic.is and integer self-comparisons fold statically" (fun () ->
+      let value = Logic.Symbol (Logic.Symbol.Variable { label = "value"; numbers = [] }) in
+      if Logic.less_equal value value <> Logic.Boolean true then
+        Harness.fail "less_equal on one term did not fold to true";
+      if Logic.greater_equal value value <> Logic.Boolean true then
+        Harness.fail "greater_equal on one term did not fold to true";
+      if Logic.less value value <> Logic.Boolean false then
+        Harness.fail "less on one term did not fold to false";
+      if Logic.greater value value <> Logic.Boolean false then
+        Harness.fail "greater on one term did not fold to false";
+      let option_type =
+        Types.Named
+          {
+            path = Well_known.make_path Option;
+            arguments = [ Types.Type (Types.make_builtin Integer) ];
+          }
+      in
+      let some_ctor = Logic.Symbol.Constructor { type_ = option_type; variant = Some "Some" }
+      and none_ctor = Logic.Symbol.Constructor { type_ = option_type; variant = Some "None" } in
+      let none_term = Logic.Apply (none_ctor, [])
+      and some_term = Logic.Apply (some_ctor, [ Logic.int 1 ]) in
+      if Logic.is some_ctor some_term <> Logic.Boolean true then
+        Harness.fail "is on the same constructor did not fold to true";
+      if Logic.is some_ctor none_term <> Logic.Boolean false then
+        Harness.fail "is on another constructor did not fold to false";
+      let subject = Logic.Symbol.Variable { label = "subject"; numbers = [] } in
+      if
+        Logic.substitute [ (subject, none_term) ] (Logic.is some_ctor (Logic.Symbol subject))
+        <> Logic.Boolean false
+      then Harness.fail "substitute did not fold is on another constructor");
   Harness.test "an untriggered fact of the standard library is not named" (fun () ->
-      let obligations = list_obligations Fixtures.Prover.list_index_from_a_map in
+      let obligations =
+        list_obligations ~function_name:"group" Fixtures.Prover.list_index_from_a_map
+      in
       if
         not
           (List.exists
@@ -5564,6 +5792,15 @@ let () =
   Harness.test "a type invariant checks preconditions of calls inside it" (fun () ->
       expect_codes Fixtures.Prover.type_invariant_checks_call_preconditions
         [ "prover.ensures"; "prover.invariant" ])
+
+let () =
+  Harness.test "a loop calling a method that modifies a hidden field proves without crashing"
+    (fun () ->
+      Support.expect_no_diagnostics ~check
+        [
+          ("app.lib", Fixtures.Prover.meter_with_a_hidden_field);
+          ("app.main", Fixtures.Prover.loop_modifying_a_hidden_field);
+        ])
 
 let () =
   Harness.test "an ensures that reads result inside a lambda is not proven when false of the result"
