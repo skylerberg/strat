@@ -1,0 +1,629 @@
+use codegen.backend
+use database
+use mir.mir
+use packages.project_diagnostics
+use prover.call_edges
+use prover.core
+use prover.reachable
+use prover.tree
+use standard.files
+use standard.serialization
+use standard.sqlite
+use standard_library.intrinsic
+use support.language
+use support.x86_64_level
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+
+public type ProofDatabaseStats(
+  proof_loaded: UInt64 = 0,
+  proof_computed: UInt64 = 0,
+)
+  derives Equal
+
+public type DatabaseProofOutcome =
+  | ProvedInDatabase(proved: Proved, stats: ProofDatabaseStats)
+  | ProofFailed(message: String)
+  | ProofStoreError(error: sqlite.Error)
+  | ProofEncodeError(error: database.EncodeError)
+
+type StoredProof(
+  holes: List[core.Hole],
+  relied_on: List[names.DefinitionId],
+  non_aborting_closure: List[names.DefinitionId],
+)
+  derives Equal, serialization.Serialize, serialization.Deserialize
+
+type MirPresence(
+  has_graph_body: Bool,
+  has_defaults: Bool,
+  has_tree_body: Bool,
+  has_contract: Bool,
+)
+
+fn translate_stored_proof(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  stored: StoredProof,
+) -> Option[ProofNode]
+  uses Panic
+{
+  var holes: List[project_diagnostics.Located] = List.with_capacity(stored.holes.length())
+  for hole in stored.holes {
+    if !declaration_table.is_declared(hole.definition_id) {
+      return None
+    }
+    let Some(span) = file_table.read_positions(hole.definition_id).find(hole.origin.node()) else {
+      return None
+    }
+    let program_file = file_table.read_file_of(declaration_table, hole.definition_id)
+    let position = program_file.file_source.compute_line_column(span.start)
+    mut holes.push(
+      project_diagnostics.Located(
+        path: program_file.file_source.path.copy(),
+        line: position.line,
+        column: position.column,
+      ),
+    )
+  }
+  Some(ProofNode(own holes, relied_on: stored.relied_on.copy()))
+}
+
+fn validate_non_aborting_closure(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  intrinsic_table: names.IntrinsicTable,
+  tree_table: tree.TreeTable,
+  closure: List[names.DefinitionId],
+  run_facts_by_def: mut Map[names.DefinitionId, call_edges.RunFacts],
+) -> Bool
+  uses Panic, RunForever
+{
+  var closure_set: Set[names.DefinitionId] = Set.with_capacity(closure.length())
+  for target in closure {
+    mut closure_set.insert(target)
+  }
+  for target in closure {
+    if intrinsic_table.find_contracted_operation(target) is Some(operation) {
+      if intrinsic.may_abort(operation) {
+        return false
+      }
+      continue
+    }
+    if call_edges.is_proof_only(interface_table, declaration_table, member_table, target) {
+      continue
+    }
+    if interface.find_form_source(interface_table, declaration_table, member_table, target) is Some(source_id) {
+      if tree_table.find_body_part(source_id) is None {
+        return false
+      }
+    }
+    let facts = match run_facts_by_def.get(target) {
+      Some(existing) => existing.copy()
+      None => {
+        let computed = call_edges.list_run_facts(
+          interface_table,
+          declaration_table,
+          member_table,
+          intrinsic_table,
+          tree_table,
+          definition: target,
+        )
+        mut run_facts_by_def.insert(target, value: computed.copy())
+        own computed
+      }
+    }
+    if facts.has_abort_site {
+      return false
+    }
+    for callee in facts.callees {
+      if !closure_set.contains(callee) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn load_stored_proofs(
+  store: mut database.Store,
+  session: DatabaseSession,
+  interface_table: interface.InterfaceTable,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  intrinsic_table: names.IntrinsicTable,
+  tree_table: tree.TreeTable,
+  proof_graph: mut ProofGraph,
+) -> Result[Set[names.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  var loaded_ids: Set[names.DefinitionId] = Set.with_capacity(64)
+  var run_facts_by_def: Map[names.DefinitionId, call_edges.RunFacts] = Map.with_capacity(64)
+  for package_id in session.active_package_ids {
+    let proof_blobs = mut store.list_clean_stage_blobs(package_id, stage: database.Stage.Prove)?
+    for entry in proof_blobs {
+      if session.db_to_local_def.get(entry.declaration_id) is Some(local_id) {
+        if database.decode[StoredProof](
+          entry.blob,
+          session.db_to_local_def,
+          session.db_to_local_file,
+        ) is Ok(decoded) {
+          if validate_non_aborting_closure(
+            interface_table,
+            declaration_table,
+            member_table,
+            intrinsic_table,
+            tree_table,
+            closure: decoded.non_aborting_closure,
+            run_facts_by_def: mut run_facts_by_def,
+          ) {
+            if translate_stored_proof(file_table, declaration_table, decoded) is Some(proof_node) {
+              mut proof_graph.nodes.insert(local_id, own proof_node)
+              mut loaded_ids.insert(local_id)
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(own loaded_ids)
+}
+
+fn snapshot_mir_presence(
+  all_ids: List[names.DefinitionId],
+  mir_table: mir.MirTable,
+  tree_table: tree.TreeTable,
+) -> Map[names.DefinitionId, MirPresence] {
+  var presence: Map[names.DefinitionId, MirPresence] = Map.with_capacity(all_ids.length())
+  for definition_id in all_ids {
+    mut presence.insert(
+      definition_id,
+      MirPresence(
+        has_graph_body: mir_table.find_body_part(definition_id) is Some(_),
+        has_defaults: mir_table.find_defaults(definition_id) is Some(_),
+        has_tree_body: tree_table.find_body_part(definition_id) is Some(_),
+        has_contract: tree_table.find_contract_part(definition_id) is Some(_),
+      ),
+    )
+  }
+  presence
+}
+
+fn list_newly_lowered_ids(
+  all_ids: List[names.DefinitionId],
+  before: Map[names.DefinitionId, MirPresence],
+  mir_table: mir.MirTable,
+  tree_table: tree.TreeTable,
+) -> List[names.DefinitionId] {
+  var newly_lowered: List[names.DefinitionId] = []
+  for definition_id in all_ids {
+    let has_graph_body_now = mir_table.find_body_part(definition_id) is Some(_)
+    let has_defaults_now = mir_table.find_defaults(definition_id) is Some(_)
+    let has_tree_body_now = tree_table.find_body_part(definition_id) is Some(_)
+    let has_contract_now = tree_table.find_contract_part(definition_id) is Some(_)
+    let had_graph_body, had_defaults, had_tree_body, had_contract = match before.get(definition_id) {
+      Some(entry) => (entry.has_graph_body, entry.has_defaults, entry.has_tree_body, entry.has_contract)
+      None => (false, false, false, false)
+    }
+    if (has_graph_body_now && !had_graph_body)
+      || (has_defaults_now && !had_defaults)
+      || (has_tree_body_now && !had_tree_body)
+      || (has_contract_now && !had_contract)
+    {
+      mut newly_lowered.push(definition_id)
+    }
+  }
+  newly_lowered
+}
+
+fn collect_reachable_references(
+  graph: reachable.DependencyGraph,
+  start_index: UInt64,
+  targets: mut Set[names.DefinitionId],
+)
+  uses RunForever
+{
+  var visited: Set[UInt64] = Set.with_capacity(16)
+  var stack: List[UInt64] = [start_index]
+  mut visited.insert(start_index)
+  while mut stack.pop() is Some(current) {
+    if graph.nodes.get(current) is Some(node) {
+      mut targets.insert(node)
+    }
+    if graph.references.get(current) is Some(neighbors) {
+      for neighbor in neighbors {
+        if mut visited.insert_new(neighbor) {
+          mut stack.push(neighbor)
+        }
+      }
+    }
+  }
+}
+
+fn list_evaluated_definitions(evaluations: List[core.Evaluation]) -> Set[names.DefinitionId] {
+  var evaluated: Set[names.DefinitionId] = Set.with_capacity(evaluations.length())
+  for evaluation in evaluations {
+    mut evaluated.insert(locate_evaluation(evaluation))
+  }
+  evaluated
+}
+
+fn collect_non_aborting_closure(
+  graph: reachable.DependencyGraph,
+  node_indices: Map[names.DefinitionId, UInt64],
+  aborting: Set[names.DefinitionId],
+  definition_id: names.DefinitionId,
+) -> List[names.DefinitionId]
+  uses RunForever
+{
+  var visited: Set[UInt64] = Set.with_capacity(16)
+  var stack: List[UInt64] = []
+  if node_indices.get(definition_id) is Some(self_index) {
+    if !aborting.contains(definition_id) && mut visited.insert_new(self_index) {
+      mut stack.push(self_index)
+    }
+    if graph.proof_dependencies.get(self_index) is Some(dependencies) {
+      for target_index in dependencies {
+        if graph.nodes.get(target_index) is Some(target) && !aborting.contains(target) {
+          if mut visited.insert_new(target_index) {
+            mut stack.push(target_index)
+          }
+        }
+      }
+    }
+  }
+  var closure: List[names.DefinitionId] = []
+  while mut stack.pop() is Some(current) {
+    if graph.nodes.get(current) is Some(node) {
+      mut closure.push(node)
+    }
+    if graph.runs.get(current) is Some(callees) {
+      for callee_index in callees {
+        if graph.nodes.get(callee_index) is Some(callee) && !aborting.contains(callee) {
+          if mut visited.insert_new(callee_index) {
+            mut stack.push(callee_index)
+          }
+        }
+      }
+    }
+  }
+  mut closure.sort_unique()
+  closure
+}
+
+fn build_proof_dependency_edges(
+  session: DatabaseSession,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  graph: reachable.DependencyGraph,
+  node_indices: Map[names.DefinitionId, UInt64],
+  recursion_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+  proof_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+  evaluated_definitions: Set[names.DefinitionId],
+  entry: ProvedDefinition,
+  db_id: UInt64,
+  encoded_references: List[UInt64],
+) -> List[database.DependencyEdge]
+  uses Panic, RunForever
+{
+  var contract_local_targets: Set[names.DefinitionId] = Set.with_capacity(entry.relied_on.length() + 8)
+  var body_local_targets: Set[names.DefinitionId] = Set.with_capacity(8)
+
+  for relied in entry.relied_on {
+    mut contract_local_targets.insert(relied)
+  }
+  if node_indices.get(entry.definition_id) is Some(node_index) {
+    if graph.proof_dependencies.get(node_index) is Some(dependencies) {
+      for target_index in dependencies {
+        if graph.nodes.get(target_index) is Some(target) {
+          mut contract_local_targets.insert(target)
+        }
+      }
+    }
+    if evaluated_definitions.contains(entry.definition_id) {
+      collect_reachable_references(graph, start_index: node_index, targets: mut body_local_targets)
+    }
+    let has_cost_clause = match interface.find_signature(
+      interface_table,
+      declaration_table,
+      member_table,
+      entry.definition_id,
+    ) {
+      Some(signature) => !signature.costs.is_empty()
+      None => false
+    }
+    let has_cost_operands = match interface_table.find_elaborated(entry.definition_id) {
+      Some(elaborated) => !elaborated.cost_operands.is_empty()
+      None => false
+    }
+    if has_cost_clause || has_cost_operands {
+      collect_reachable_references(graph, start_index: node_index, targets: mut body_local_targets)
+    }
+  }
+
+  if recursion_groups.get(entry.definition_id) is Some(peers) {
+    for peer in peers {
+      mut body_local_targets.insert(peer)
+    }
+  }
+  if proof_groups.get(entry.definition_id) is Some(peers) {
+    for peer in peers {
+      mut body_local_targets.insert(peer)
+    }
+  }
+  for hole in entry.holes {
+    mut body_local_targets.insert(hole.definition_id)
+  }
+  if declaration_table.is_declared(entry.definition_id) {
+    let own_declaration = declaration_table.read_declaration(entry.definition_id)
+    if own_declaration.kind == language.DefinitionKind.Impl {
+      for member in own_declaration.methods {
+        mut body_local_targets.insert(member)
+      }
+    }
+  }
+
+  for target in contract_local_targets {
+    if declaration_table.is_declared(target) {
+      let target_declaration = declaration_table.read_declaration(target)
+      if names.is_constant(target_declaration.kind) {
+        mut body_local_targets.insert(target)
+      } else if target_declaration.kind == language.DefinitionKind.Impl {
+        for member in target_declaration.methods {
+          mut body_local_targets.insert(member)
+        }
+      }
+    }
+    if evaluated_definitions.contains(target) {
+      mut body_local_targets.insert(target)
+      if node_indices.get(target) is Some(target_index) {
+        collect_reachable_references(graph, start_index: target_index, targets: mut body_local_targets)
+      }
+    }
+  }
+
+  var edges: List[database.DependencyEdge] = List.with_capacity(
+    contract_local_targets.length() + body_local_targets.length() + encoded_references.length(),
+  )
+  for target in contract_local_targets {
+    if lookup_real_db_id(session, target) is Some(target_db_id) && target_db_id != db_id {
+      mut edges.push(database.DependencyEdge(target_id: target_db_id, depth: database.DependencyDepth.contract()))
+    }
+  }
+  for target_db_id in encoded_references {
+    if target_db_id != db_id && session.real_db_declarations.contains(target_db_id) {
+      mut edges.push(database.DependencyEdge(target_id: target_db_id, depth: database.DependencyDepth.contract()))
+    }
+  }
+  for target in body_local_targets {
+    if lookup_real_db_id(session, target) is Some(target_db_id) && target_db_id != db_id {
+      mut edges.push(database.DependencyEdge(target_id: target_db_id, depth: database.DependencyDepth.body()))
+    }
+  }
+  edges
+}
+
+fn persist_passing_proofs(
+  store: mut database.Store,
+  session: DatabaseSession,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  definitions: List[ProvedDefinition],
+  graph: reachable.DependencyGraph,
+  evaluations: List[core.Evaluation],
+) -> Result[Unit, PersistError]
+  uses Panic, RunForever
+{
+  let node_indices = list_node_indices(graph.nodes)
+  let recursion_groups = reachable.list_cyclic_groups(graph.nodes, graph.references)
+  let proof_groups = reachable.list_cyclic_groups(graph.nodes, graph.proof_dependencies)
+  let aborting_definitions = reachable.list_aborting_definitions(graph)
+  let evaluated_definitions = list_evaluated_definitions(evaluations)
+
+  var proof_writes: List[database.ProofWrite] = List.with_capacity(definitions.length())
+  var dependency_updates: List[database.DeclarationDependencies] = List.with_capacity(definitions.length())
+
+  for entry in definitions {
+    if !entry.passed {
+      continue
+    }
+    let Some(db_id) = lookup_real_db_id(session, entry.definition_id) else {
+      return Err(PersistError.Encode(database.EncodeError.UnknownDefinition(definition: entry.definition_id)))
+    }
+    let non_aborting_closure = collect_non_aborting_closure(
+      graph,
+      node_indices,
+      aborting: aborting_definitions,
+      definition_id: entry.definition_id,
+    )
+    let stored_proof = StoredProof(
+      holes: entry.holes.copy(),
+      relied_on: entry.relied_on.copy(),
+      own non_aborting_closure,
+    )
+    let encoded_proof = match database.encode(
+      stored_proof,
+      session.local_to_db_def,
+      session.local_to_db_file,
+    ) {
+      Ok(blob) => own blob
+      Err(error) => return Err(PersistError.Encode(own error))
+    }
+    let edges = build_proof_dependency_edges(
+      session,
+      interface_table,
+      declaration_table,
+      member_table,
+      graph,
+      node_indices,
+      recursion_groups,
+      proof_groups,
+      evaluated_definitions,
+      entry,
+      db_id,
+      encoded_references: encoded_proof.referenced_definitions,
+    )
+    mut proof_writes.push(
+      database.ProofWrite(
+        declaration_id: db_id,
+        proof_bytes: own encoded_proof.bytes,
+      ),
+    )
+    mut dependency_updates.push(database.DeclarationDependencies(dependent_id: db_id, own edges))
+  }
+
+  if mut store.write_proof(proof_writes) is Err(error) {
+    return Err(PersistError.Store(own error))
+  }
+  if mut store.update_dependencies_batch(
+    dependency_updates,
+    cleared_bits: database.depth_contract_bit | database.depth_body_bit,
+  ) is Err(error) {
+    return Err(PersistError.Store(own error))
+  }
+  Ok(Unit)
+}
+
+public fn prove_in_database(
+  interface_table: interface.InterfaceTable,
+  symbol_table: names.SymbolTable,
+  package_graph: names.PackageGraph,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
+  intrinsic_table: names.IntrinsicTable,
+  resolutions: resolve.ResolutionTable,
+  mir_table: mut mir.MirTable,
+  tree_table: own tree.TreeTable,
+  disjoint_pairs: own Map[names.DefinitionId, List[core.DisjointPair]],
+  store: mut database.Store,
+  session: DatabaseSession,
+  project_root: files.Path,
+  x86_64: x86_64_level.Level,
+  definition_ids: List[names.DefinitionId],
+  report_progress: (fn(Progress) uses generic Granted),
+  evaluation_cpu_time_limit_ms: UInt64 = backend.default_evaluation_cpu_time_limit_ms,
+) -> DatabaseProofOutcome
+  uses Environment, FileRead, FileWrite, Processes, Handles, Panic, RunForever, Tasks, generic Granted
+{
+  var proof_graph = ProofGraph.default()
+  let loaded_ids = match load_stored_proofs(
+    mut store,
+    session,
+    interface_table,
+    file_table,
+    declaration_table,
+    member_table,
+    intrinsic_table,
+    tree_table,
+    mut proof_graph,
+  ) {
+    Ok(loaded) => own loaded
+    Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
+  }
+
+  var unproved_ids: List[names.DefinitionId] = []
+  for definition_id in definition_ids {
+    if !loaded_ids.contains(definition_id) {
+      mut unproved_ids.push(definition_id)
+    }
+  }
+  let proof_computed = unproved_ids.length()
+  let proof_loaded = definition_ids.length().saturating_subtract(proof_computed)
+  if unproved_ids.is_empty() {
+    return DatabaseProofOutcome.ProvedInDatabase(
+      proved: Proved(reported: [], own proof_graph),
+      stats: ProofDatabaseStats(proof_loaded, proof_computed: 0),
+    )
+  }
+
+  let all_ids = file_table.list_ids()
+  let mir_before = snapshot_mir_presence(all_ids, mir_table, tree_table)
+  let proof_closure = prepare_proof_closure_for(
+    interface_table,
+    symbol_table,
+    package_graph,
+    file_table,
+    declaration_table,
+    member_table,
+    default_table,
+    impl_table,
+    intrinsic_table,
+    resolutions,
+    mut mir_table,
+    own tree_table,
+    own disjoint_pairs,
+    root_ids: unproved_ids,
+    scans_all_evaluations: false,
+    report_progress: report_progress,
+  )
+
+  let newly_lowered_ids = list_newly_lowered_ids(
+    all_ids,
+    before: mir_before,
+    mir_table: mir_table,
+    tree_table: proof_closure.tree_table,
+  )
+  let empty_disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]] = Map.with_capacity(0)
+  match persist_mir_entries(
+    mut store,
+    session,
+    mir_table,
+    proof_closure.tree_table,
+    disjoint_pairs: empty_disjoint_pairs,
+    definition_ids: newly_lowered_ids,
+    ownership_checked: false,
+  ) {
+    Ok(_) => {}
+    Err(Store(error)) => return DatabaseProofOutcome.ProofStoreError(own error)
+    Err(Encode(error)) => return DatabaseProofOutcome.ProofEncodeError(own error)
+  }
+
+  let output = match run_prover_pass(
+    interface_table,
+    file_table,
+    declaration_table,
+    member_table,
+    default_table,
+    impl_table,
+    intrinsic_table,
+    mir_table,
+    own proof_closure,
+    project_root,
+    x86_64,
+    definition_ids: unproved_ids,
+    proof_graph: mut proof_graph,
+    report_progress: report_progress,
+    evaluation_cpu_time_limit_ms: evaluation_cpu_time_limit_ms,
+  ) {
+    Ok(proved) => own proved
+    Err(message) => return DatabaseProofOutcome.ProofFailed(own message)
+  }
+
+  match persist_passing_proofs(
+    mut store,
+    session,
+    interface_table,
+    declaration_table,
+    member_table,
+    output.definitions,
+    output.graph,
+    output.evaluations,
+  ) {
+    Ok(_) => {}
+    Err(Store(error)) => return DatabaseProofOutcome.ProofStoreError(own error)
+    Err(Encode(error)) => return DatabaseProofOutcome.ProofEncodeError(own error)
+  }
+
+  DatabaseProofOutcome.ProvedInDatabase(
+    proved: Proved(reported: own output.reported, own proof_graph),
+    stats: ProofDatabaseStats(proof_loaded, proof_computed),
+  )
+}

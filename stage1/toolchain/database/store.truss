@@ -682,7 +682,23 @@ fn single_stage_blob_sql(stage: Stage) -> view String {
     Interface => "SELECT interface FROM declaration WHERE id = ?1 AND interface IS NOT NULL AND (dirty_from_pass IS NULL OR dirty_from_pass > ?2)"
     Infer => "SELECT typed FROM declaration WHERE id = ?1 AND typed IS NOT NULL AND (dirty_from_pass IS NULL OR dirty_from_pass > ?2)"
     Mir => "SELECT mir FROM declaration WHERE id = ?1 AND mir IS NOT NULL AND (dirty_from_pass IS NULL OR dirty_from_pass > ?2)"
-    Prove => "SELECT proof FROM declaration WHERE id = ?1 AND proof IS NOT NULL AND (dirty_from_pass IS NULL OR dirty_from_pass > ?2)"
+    Prove =>
+      """
+      SELECT proof
+      FROM declaration
+      WHERE id = ?1
+        AND proof IS NOT NULL
+        AND (dirty_from_pass IS NULL OR dirty_from_pass > ?2)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM declaration_dependency dd
+          JOIN declaration target ON target.id = dd.target_id
+          WHERE dd.dependent_id = declaration.id
+            AND (dd.depth & ?3) != 0
+            AND target.dirty_from_pass IS NOT NULL
+            AND target.dirty_from_pass <= ?4
+        )
+      """
   }
 }
 
@@ -692,7 +708,39 @@ fn package_stage_blobs_sql(stage: Stage) -> view String {
     Interface => "SELECT id, interface FROM declaration WHERE package_id = ?1 AND interface IS NOT NULL AND (dirty_from_pass IS NULL OR dirty_from_pass > ?2) ORDER BY id ASC"
     Infer => "SELECT id, typed FROM declaration WHERE package_id = ?1 AND typed IS NOT NULL AND (dirty_from_pass IS NULL OR dirty_from_pass > ?2) ORDER BY id ASC"
     Mir => "SELECT id, mir FROM declaration WHERE package_id = ?1 AND mir IS NOT NULL AND (dirty_from_pass IS NULL OR dirty_from_pass > ?2) ORDER BY id ASC"
-    Prove => "SELECT id, proof FROM declaration WHERE package_id = ?1 AND proof IS NOT NULL AND (dirty_from_pass IS NULL OR dirty_from_pass > ?2) ORDER BY id ASC"
+    Prove =>
+      """
+      SELECT id, proof
+      FROM declaration
+      WHERE package_id = ?1
+        AND proof IS NOT NULL
+        AND (dirty_from_pass IS NULL OR dirty_from_pass > ?2)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM declaration_dependency dd
+          JOIN declaration target ON target.id = dd.target_id
+          WHERE dd.dependent_id = declaration.id
+            AND (dd.depth & ?3) != 0
+            AND target.dirty_from_pass IS NOT NULL
+            AND target.dirty_from_pass <= ?4
+        )
+      ORDER BY id ASC
+      """
+  }
+}
+
+fn stage_blob_arguments(primary_id: UInt64, stage: Stage) -> List[sqlite.Value] {
+  match stage {
+    Prove => [
+      sqlite.Value.Integer(value: primary_id.to_signed_bits()),
+      sqlite.Value.Integer(value: stage.code()),
+      sqlite.Value.Integer(value: depth_body_bit.to_signed_bits()),
+      sqlite.Value.Integer(value: Stage.Mir.code()),
+    ]
+    Resolve | Interface | Infer | Mir => [
+      sqlite.Value.Integer(value: primary_id.to_signed_bits()),
+      sqlite.Value.Integer(value: stage.code()),
+    ]
   }
 }
 
@@ -706,10 +754,7 @@ public fn Store.read_stage_blob(
   query_one_checked(
     mut self.database,
     sql: single_stage_blob_sql(stage),
-    arguments: [
-      sqlite.Value.Integer(value: declaration_id.to_signed_bits()),
-      sqlite.Value.Integer(value: stage.code()),
-    ],
+    arguments: stage_blob_arguments(declaration_id, stage),
     read: fn(row) { row_blob(row, column: 0) },
   )
 }
@@ -725,10 +770,7 @@ public fn Store.list_clean_stage_blobs(
     query_all_checked(
       mut transaction,
       sql: package_stage_blobs_sql(stage),
-      arguments: [
-        sqlite.Value.Integer(value: package_id.to_signed_bits()),
-        sqlite.Value.Integer(value: stage.code()),
-      ],
+      arguments: stage_blob_arguments(package_id, stage),
       read: fn(row) {
         let declaration_id = row_uint64(row, column: 0)?
         let blob = row_blob(row, column: 1)?
@@ -1185,6 +1227,59 @@ fn replace_dependencies_in_tx(
   Ok(Unit)
 }
 
+fn list_dependencies_in_tx(
+  transaction: mut sqlite.Database,
+  dependent_id: UInt64,
+) -> Result[List[DependencyEdge], sqlite.Error]
+  uses Panic, RunForever
+{
+  query_all_checked(
+    mut transaction,
+    sql: "SELECT target_id, depth FROM declaration_dependency WHERE dependent_id = ?1 ORDER BY target_id ASC",
+    arguments: [sqlite.Value.Integer(value: dependent_id.to_signed_bits())],
+    read: fn(row) {
+      let target_id = row_uint64(row, column: 0)?
+      let depth_bits = row_uint64(row, column: 1)?
+      Ok(DependencyEdge(target_id, depth: DependencyDepth(bits: depth_bits)))
+    },
+  )
+}
+
+public fn Store.update_dependencies_batch(
+  mut self,
+  updates: List[DeclarationDependencies],
+  cleared_bits: UInt64,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  if updates.is_empty() {
+    return Ok(Unit)
+  }
+  let keep_mask = UInt64.maximum ^ cleared_bits
+  mut self.database.write_transaction(fn(transaction) {
+    for update in updates {
+      let existing = list_dependencies_in_tx(mut transaction, update.dependent_id)?
+      var combined_edges: List[DependencyEdge] = List.with_capacity(
+        existing.length() + update.edges.length(),
+      )
+      for edge in existing {
+        let retained_bits = edge.depth.bits & keep_mask
+        if retained_bits != 0 {
+          mut combined_edges.push(
+            DependencyEdge(
+              target_id: edge.target_id,
+              depth: DependencyDepth(bits: retained_bits),
+            ),
+          )
+        }
+      }
+      mut combined_edges.append_items(update.edges)
+      replace_dependencies_in_tx(mut transaction, update.dependent_id, combined_edges)?
+    }
+    Ok(Unit)
+  })
+}
+
 public fn Store.replace_dependencies_batch(
   mut self,
   updates: List[DeclarationDependencies],
@@ -1239,16 +1334,7 @@ public fn Store.list_dependencies(
   uses Panic, RunForever
 {
   mut self.database.read_transaction(fn(transaction) {
-    query_all_checked(
-      mut transaction,
-      sql: "SELECT target_id, depth FROM declaration_dependency WHERE dependent_id = ?1 ORDER BY target_id ASC",
-      arguments: [sqlite.Value.Integer(value: dependent_id.to_signed_bits())],
-      read: fn(row) {
-        let target_id = row_uint64(row, column: 0)?
-        let depth_bits = row_uint64(row, column: 1)?
-        Ok(DependencyEdge(target_id, depth: DependencyDepth(bits: depth_bits)))
-      },
-    )
+    list_dependencies_in_tx(mut transaction, dependent_id)
   })
 }
 
