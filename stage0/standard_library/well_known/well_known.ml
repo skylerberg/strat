@@ -8,7 +8,7 @@ type t =
   | After_no_words
   | After_concatenation
   | Concatenation_preserves_divergence
-  | Encodings_diverge
+  | Join_encodings_preserves_laws
   | Seed
   | Run_seed
   | Seed_total
@@ -198,7 +198,7 @@ let items =
     (After_no_words, [ "core" ], "after_no_words");
     (After_concatenation, [ "core" ], "after_concatenation");
     (Concatenation_preserves_divergence, [ "core" ], "concatenation_preserves_divergence");
-    (Encodings_diverge, [ "core" ], "encodings_diverge");
+    (Join_encodings_preserves_laws, [ "core" ], "join_encodings_preserves_laws");
     (Seed, [ "core" ], "Seed");
     (Run_seed, [ "core" ], "seed");
     (Seed_total, [ "core" ], "seed_total");
