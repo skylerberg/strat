@@ -707,7 +707,7 @@ let () =
       Parse_support.expect_statement "let f: fn(Job) -> Bool = fn(job)\n{\n  job.ready\n}"
         "(let f : (fn (Job) -> Bool) (fn (job) (block (. job ready))))");
   Harness.test "as at the end of a line is not read with the next line" (fun () ->
-      Parse_support.expect_body_error "let n = size as\nlet m = 1" ~code:Reserved_word ~at:"as");
+      Parse_support.expect_body_error "let n = size as\nlet m = 1" ~code:Unexpected_token ~at:"as");
   Harness.test "brackets cannot be empty" (fun () ->
       Parse_support.expect_body_error "let x = items[]" ~code:Unexpected_token ~at:"]");
   Harness.test "i++ is recognized only at the end of a line" (fun () ->
@@ -868,4 +868,56 @@ let () =
         "(trait Measure (proof fn measure (self) -> Int64))";
       Parse_support.expect_definition
         "impl Measure for Box {\n  proof fn measure(self) -> Int64 { 0 }\n}"
-        "(impl Measure for Box (proof fn measure (self) -> Int64 (block 0)))")
+        "(impl Measure for Box (proof fn measure (self) -> Int64 (block 0)))");
+  Harness.test "contextual declaration keywords and unreserved words are ordinary identifiers"
+    (fun () ->
+      let names =
+        [
+          "capability";
+          "impl";
+          "indirect";
+          "internal";
+          "law";
+          "opaque";
+          "test";
+          "theorem";
+          "trait";
+          "type";
+          "as";
+          "const";
+          "extern";
+          "loop";
+          "macro";
+          "parallel";
+          "static";
+          "where";
+        ]
+      in
+      List.iter
+        (fun name ->
+          Parse_support.expect_definition
+            (Printf.sprintf "type Record(%s: Int64)" name)
+            (Printf.sprintf "(type Record ((%s: Int64)))" name);
+          Parse_support.expect_statement
+            (Printf.sprintf "let %s = %s + 1" name name)
+            (Printf.sprintf "(let %s (+ %s 1))" name name))
+        names);
+  Harness.test "impl capability distinguishes a capability impl from a module named capability"
+    (fun () ->
+      Parse_support.expect_definition "impl capability.Shown for Point {}"
+        "(impl capability.Shown for Point)";
+      Parse_support.expect_definition "impl capability Clock for Fixed {}"
+        "(impl capability Clock for Fixed)");
+  Harness.test "impl and theorem followed by type do not trigger misplaced tuple" (fun () ->
+      Parse_support.expect_definition "impl type.Shown for Point {}" "(impl type.Shown for Point)";
+      Parse_support.expect_definition "theorem type() {}" "(theorem type () (block))");
+  Harness.test
+    "contextual declaration keywords used as top-level statements report statement at top level"
+    (fun () ->
+      Parse_support.expect_error "type = 1" ~code:Statement_at_top_level ~at:"type";
+      Parse_support.expect_error "test(1)" ~code:Statement_at_top_level ~at:"test";
+      Parse_support.expect_error "internal = 1" ~code:Statement_at_top_level ~at:"internal");
+  Harness.test "loop followed by a block on the next line is a variable and a block" (fun () ->
+      let _, diagnostics = Parse_support.parse_body "let x = loop\n{\n  1\n}" in
+      if diagnostics <> [] then
+        Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)))

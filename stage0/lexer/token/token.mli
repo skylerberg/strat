@@ -1,7 +1,6 @@
 type keyword =
   | Assert
   | Break
-  | Capability
   | Concurrent
   | Continue
   | Cost
@@ -16,19 +15,14 @@ type keyword =
   | For
   | Forall
   | If
-  | Impl
   | In
-  | Indirect
-  | Internal
   | Invariant
   | Is
-  | Law
   | Lends
   | Let
   | Match
   | Modifies
   | Mut
-  | Opaque
   | Own
   | Proof
   | Provide
@@ -37,12 +31,8 @@ type keyword =
   | Return
   | Self_value
   | Self_type
-  | Test
-  | Theorem
   | Todo
-  | Trait
   | True
-  | Type
   | Unless
   | Unreachable
   | Use
@@ -53,20 +43,7 @@ type keyword =
   | While
   | With
 
-type reserved =
-  | As
-  | Async
-  | Await
-  | Const
-  | Defer
-  | Extern
-  | Loop
-  | Macro
-  | Parallel
-  | Static
-  | Unsafe
-  | Where
-
+type reserved = Async | Await | Defer | Unsafe
 type bracket = Paren | Square | Curly
 
 type punctuation =

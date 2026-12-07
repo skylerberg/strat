@@ -101,5 +101,5 @@ let report_as_conversion cursor ~(as_token : Token.t) ~(target : Syntax.type_exp
 let report_elif cursor ~(elif_token : Token.t) = Cursor.report cursor elif_token.span Elif
 let report_loop cursor ~(loop_token : Token.t) = Cursor.report cursor loop_token.span Loop_keyword
 
-let report_constant_keyword cursor ~(token : Token.t) ~reserved =
-  Cursor.report cursor token.span (Constant_keyword { word = Token.spell_reserved reserved })
+let report_constant_keyword cursor ~(token : Token.t) ~word =
+  Cursor.report cursor token.span (Constant_keyword { word })

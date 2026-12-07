@@ -388,11 +388,8 @@ let () =
       if Support.list_codes diagnostics <> [ "lexer.unclosed_bracket" ] then
         Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)));
   Harness.test "a reserved word is reported as reserved" (fun () ->
-      Parse_support.expect_error "fn f[T]() where T: Hash {}" ~code:Reserved_word ~at:"where");
-  Harness.test "a parallel block and a parallel for are reported as reserved" (fun () ->
-      Parse_support.expect_body_error "parallel {\n  f()\n}" ~code:Reserved_word ~at:"parallel";
-      Parse_support.expect_body_error "parallel for x in s {\n  f(x)\n}" ~code:Reserved_word
-        ~at:"parallel")
+      Parse_support.expect_body_error "let x = await value" ~code:Reserved_word ~at:"await";
+      Parse_support.expect_body_error "unsafe {\n  f()\n}" ~code:Reserved_word ~at:"unsafe")
 
 let () =
   Harness.test "i++" (fun () -> Parse_support.expect_body_error "count++" ~code:Increment ~at:"++");

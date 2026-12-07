@@ -111,17 +111,16 @@ pattern, `Circle` is therefore a constructor and `radius` a binding.
 Reserved everywhere:
 
 ```text
-assert break capability concurrent continue cost decreases derives echo else
-ensures exists false fn for forall if impl in indirect internal invariant is law
-lends let match modifies mut opaque own proof provide public requires return
-self Self test theorem todo trait true type unless unreachable use uses var
-view when while with
+assert break concurrent continue cost decreases derives echo else ensures exists
+false fn for forall if in invariant is lends let match modifies mut own proof
+provide public requires return self Self todo true unless unreachable use uses
+var view when while with
 ```
 
 Reserved for later use, and an error if written:
 
 ```text
-as async await const defer extern loop macro parallel static unsafe where
+async await defer unsafe
 ```
 
 These words are not reserved. Each has its meaning only where this table
@@ -129,6 +128,16 @@ says, and is an ordinary name elsewhere:
 
 | Words | Meaning |
 |---|---|
+| `internal` | Before a definition: package-wide visibility (see [Visibility](#visibility)) |
+| `opaque` | After `public`: an opaque type definition (see [Visibility](#visibility)) |
+| `type`, `tuple` | A type definition, an associated type in a `trait`, or an associated type definition in an `impl` (`tuple` before `type` declares a tuple type) |
+| `indirect` | Before a variant constructor: an indirect variant (see [Recursive types](#recursive-types)) |
+| `trait` | A trait definition |
+| `law` | Inside a `trait`: a law declaration |
+| `impl` | A trait or capability implementation |
+| `capability` | A capability definition, an associated capability set in a `trait` or `impl`, or after `impl` before a capability path |
+| `test` | A top-level test definition |
+| `theorem` | A top-level theorem definition |
 | `amortized`, `expected`, `time`, `allocations`, `allocated_bytes`, `calls`, `O`, `potential` | The fixed words of a `cost` clause |
 | `time(...)`, `allocations(...)`, `allocated_bytes(...)`, `calls(...)` | The cost functions, inside a `cost` bound |
 | `log(...)`, `power(...)` | Functions on exact integers, inside a specification |
@@ -140,7 +149,6 @@ says, and is an ordinary name elsewhere:
 | `final(result)` | In a lending method's `ensures`, the lent part as the caller left it |
 | `by`, `bit_vector`, `evaluation` | After an `assert` condition: `assert condition by bit_vector`, `assert condition by evaluation` |
 | `generic` | In a `uses` list, before a capability parameter name |
-| `tuple` | Before `type`: a tuple type (see [Tuple types](#tuple-types)) |
 
 A parameter cannot be named `result`, a lending method's parameter cannot be
 named `final`, and no function can be named `old` or `identical`. The
@@ -295,11 +303,10 @@ end a statement and the token after it can begin one, outside `(` and `[`:
      `todo`, `unreachable`, `break`, `continue`, `return`;
    - the first token after it **can begin a statement**: a name, `_`, a
      number or string literal, `(`, `[`, `{`, `-`, `!`, `~`, a reserved word,
-     or one of the keywords `assert`, `break`, `capability`, `concurrent`,
-     `continue`, `echo`, `exists`, `false`, `fn`, `for`, `forall`, `if`,
-     `impl`, `internal`, `law`, `let`, `match`, `mut`, `own`, `proof`,
-     `provide`, `public`, `return`, `self`, `Self`, `test`, `theorem`,
-     `todo`, `trait`, `true`, `type`, `unreachable`, `use`, `var`, `while`.
+     or one of the keywords `assert`, `break`, `concurrent`, `continue`,
+     `echo`, `exists`, `false`, `fn`, `for`, `forall`, `if`, `let`, `match`,
+     `mut`, `own`, `proof`, `provide`, `public`, `return`, `self`, `Self`,
+     `todo`, `true`, `unreachable`, `use`, `var`, `while`.
 3. Several line feeds in a row produce at most one `NEWLINE`.
 4. At the end of the file, a `NEWLINE` follows the last token if it can end a
    statement.

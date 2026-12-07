@@ -128,8 +128,8 @@ let () =
 
 let () =
   Harness.test "keywords, reserved words, and contextual words" (fun () ->
-      expect_tokens "fn Self self loop result time O _"
-        [ "fn"; "Self"; "self"; "reserved loop"; "result"; "time"; "O"; "_"; "NL" ]);
+      expect_tokens "fn Self self await result time O _"
+        [ "fn"; "Self"; "self"; "reserved await"; "result"; "time"; "O"; "_"; "NL" ]);
   Harness.test "userName is lower_snake_case" (fun () ->
       expect_error "userName" ~code:Name_case ~at:"userName");
   Harness.test "an acronym in a name" (fun () ->
@@ -606,6 +606,37 @@ let () =
       | _ -> Harness.fail "expected a string with one interpolation");
   Harness.test "a balanced file gets no closers before a definition keyword in column 0" (fun () ->
       expect_tokens "f(\nfn)" [ "f"; "("; "fn"; ")"; "NL" ]);
+  Harness.test "an unclosed block recovers before a contextual definition starter in column 0"
+    (fun () ->
+      let text = "fn a() {\n  f()\ntype B(x: Int64)\n" in
+      expect_equal_lists Fun.id "tokens"
+        [
+          "fn";
+          "a";
+          "(";
+          ")";
+          "{";
+          "f";
+          "(";
+          ")";
+          "+}";
+          "NL";
+          "type";
+          "B";
+          "(";
+          "x";
+          ":";
+          "Int64";
+          ")";
+          "NL";
+        ]
+        (list_tokens text));
+  Harness.test "an unclosed block does not recover before a contextual word used as a statement"
+    (fun () ->
+      let text = "fn a() {\ntype = 1\n" in
+      expect_equal_lists Fun.id "tokens"
+        [ "fn"; "a"; "("; ")"; "{"; "type"; "="; "1"; "+}"; "NL" ]
+        (list_tokens text));
   Harness.test "brackets swallowed by an unterminated comment are not reported" (fun () ->
       expect_equal_lists Fun.id "codes" [ "lexer.comment" ] (list_codes "f( /* never closed"))
 

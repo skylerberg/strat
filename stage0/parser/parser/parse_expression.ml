@@ -731,11 +731,16 @@ and parse_prefix cursor : Syntax.expression =
     | _ -> parse_postfix cursor
   in
   match Cursor.peek_kind cursor with
-  | Reserved As when not (Cursor.lookup_token cursor (Cursor.index cursor + 1)).line_break_before ->
-      let as_token = Cursor.take cursor in
-      let target = parse_type_expression cursor in
-      Habits.report_as_conversion cursor ~as_token ~target;
-      Atoms.make_error_expression cursor start
+  | Lower "as" -> (
+      let next = Cursor.lookup_token cursor (Cursor.index cursor + 1) in
+      match next.kind with
+      | Newline | End_of_file -> value
+      | _ when next.line_break_before -> value
+      | _ ->
+          let as_token = Cursor.take cursor in
+          let target = parse_type_expression cursor in
+          Habits.report_as_conversion cursor ~as_token ~target;
+          Atoms.make_error_expression cursor start)
   | _ -> value
 
 and parse_prefix_operator cursor start operator =
@@ -1392,7 +1397,7 @@ and parse_statement cursor : Syntax.statement =
         Cursor.advance cursor
       end;
       make_statement_node (Assert { value; by })
-  | Reserved Loop when Cursor.peek_ahead cursor 1 = Punctuation (Open Curly) ->
+  | Lower "loop" when Cursor.peek_ahead cursor 1 = Punctuation (Open Curly) ->
       let loop_token = Cursor.take cursor in
       Habits.report_loop cursor ~loop_token;
       ignore (parse_body cursor);

@@ -4,6 +4,16 @@ exception No_terminal of Source.span
 
 let contextual_keywords : (string * Truss.token) list =
   [
+    ("capability", CAPABILITY);
+    ("impl", IMPL);
+    ("indirect", INDIRECT);
+    ("internal", INTERNAL);
+    ("law", LAW);
+    ("opaque", OPAQUE);
+    ("test", TEST);
+    ("theorem", THEOREM);
+    ("trait", TRAIT);
+    ("type", TYPE);
     ("amortized", AMORTIZED);
     ("expected", EXPECTED);
     ("time", TIME);
@@ -25,7 +35,6 @@ let convert_name text ~(otherwise : Truss.token) =
 let convert_keyword : Token.keyword -> Truss.token = function
   | Assert -> ASSERT
   | Break -> BREAK
-  | Capability -> CAPABILITY
   | Concurrent -> CONCURRENT
   | Continue -> CONTINUE
   | Cost -> COST
@@ -40,19 +49,14 @@ let convert_keyword : Token.keyword -> Truss.token = function
   | For -> FOR
   | Forall -> FORALL
   | If -> IF
-  | Impl -> IMPL
   | In -> IN
-  | Indirect -> INDIRECT
-  | Internal -> INTERNAL
   | Invariant -> INVARIANT
   | Is -> IS
-  | Law -> LAW
   | Lends -> LENDS
   | Let -> LET
   | Match -> MATCH
   | Modifies -> MODIFIES
   | Mut -> MUT
-  | Opaque -> OPAQUE
   | Own -> OWN
   | Proof -> PROOF
   | Provide -> PROVIDE
@@ -61,12 +65,8 @@ let convert_keyword : Token.keyword -> Truss.token = function
   | Return -> RETURN
   | Self_value -> SELF
   | Self_type -> SELF_TYPE
-  | Test -> TEST
-  | Theorem -> THEOREM
   | Todo -> TODO
-  | Trait -> TRAIT
   | True -> TRUE
-  | Type -> TYPE
   | Unless -> UNLESS
   | Unreachable -> UNREACHABLE
   | Use -> USE
@@ -199,9 +199,17 @@ module Snippet = struct
       if piece.first + offset < piece.stop then tokens.(piece.first + offset).kind else End_of_file
     in
     match (read_kind 0, read_kind 1) with
-    | Keyword (Public | Internal | Type | Trait | Impl | Capability | Test | Theorem), _ -> true
+    | Keyword Public, _ -> true
+    | ( Lower "internal",
+        ( Keyword (Fn | Let | Proof)
+        | Lower ("type" | "tuple" | "trait" | "impl" | "capability" | "test" | "theorem") ) ) ->
+        true
+    | Lower ("type" | "trait" | "capability"), Upper _ -> true
+    | Lower "impl", (Upper _ | Lower _) -> true
+    | Lower "test", String _ -> true
+    | Lower "theorem", Lower _ -> true
     | Keyword Fn, (Lower _ | Upper _) -> true
-    | Lower "tuple", Keyword Type -> true
+    | Lower "tuple", Lower "type" -> true
     | Keyword Proof, (Upper _ | Keyword Fn) -> true
     | Keyword Let, Upper _ -> (
         match read_kind 2 with Punctuation (Dot | Open Square) -> true | _ -> false)
