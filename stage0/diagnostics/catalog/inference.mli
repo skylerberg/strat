@@ -73,8 +73,8 @@ type not_callee =
 type not_data = Function_type | Handle | Shared_state | Type_parameter
 type empty_literal = Empty_list | Empty_map
 type integer_operator = Bitwise | Shift | Complement
-type specification_call = Theorem_call | Mentions of Types.ty | Specification_function_call
-type specification_subject = Binding_subject of Source.origin | Value_subject
+type proof_only_call = Theorem_call | Proof_function_call
+type proof_only_subject = Binding_subject of Source.origin | Value_subject
 
 type undetermined =
   | Binding_type
@@ -156,6 +156,7 @@ type t =
   | Variant_without_fields of { at : Source.origin; variant : string }
   | Not_a_record_construction of { at : Source.origin; type_ : Types.ty }
   | Opaque_construction of { at : Source.origin; type_ : Types.ty }
+  | Potential_construction of { at : Source.origin; type_ : Types.ty }
   | Mut_base_of_with of { at : Source.origin }
   | Unknown_label of { label : Source.origin; written : string; owner : owner option }
   | Positional_after_labeled of { argument : Source.origin }
@@ -259,6 +260,7 @@ type t =
   | Ambiguous_method_call of { at : Source.origin; type_ : Types.ty; name : string }
   | Index_not_mutable of { at : Source.origin; by : mutation; self_type : Types.ty; assigns : bool }
   | View_written of { at : Source.origin; by : mutation; view : Source.origin }
+  | Potential_field_mutation of { at : Source.origin; by : mutation; type_ : Types.ty }
   | Mutation_in_formula of { at : Source.origin; by : mutation }
   | Captured_mutation of { at : Source.origin; by : mutation; name : string }
   | Unmodifiable_capture of { at : Source.origin; name : string; is_captured : bool }
@@ -306,7 +308,8 @@ type t =
   | Type_argument_count of { at : Source.origin; expected : int; given : int }
   | Type_for_value_argument of { at : Source.origin }
   | Value_for_type_argument of { at : Source.origin }
-  | Specification_call_in_code of { at : Source.origin; callee : Path.t; call : specification_call }
+  | Proof_only_call_in_code of { at : Source.origin; callee : Path.t; call : proof_only_call }
+  | Proof_function_as_value of { at : Source.origin; callee : Path.t }
   | Not_an_integer_operand of { at : Source.origin; operator : integer_operator; excluded : shown }
   | Shift_amount_not_unsigned of { at : Source.origin; excluded : shown }
   | Try_error_mismatch of { at : Source.origin; output_error : Types.ty; error : Types.ty }
@@ -400,9 +403,9 @@ type t =
   | Lambda_arity of { at : Source.origin; given : int; function_type : Types.ty; expected : int }
   | Arm_pattern_count of { at : Source.origin; given : int; expected : int }
   | Not_iterable_quantifier of { at : Source.origin; type_ : shown }
-  | Specification_only_type of {
+  | Proof_only_type of {
       at : Source.origin;
-      subject : specification_subject;
+      subject : proof_only_subject;
       type_ : Types.ty;
       specification_type : Types.ty;
     }

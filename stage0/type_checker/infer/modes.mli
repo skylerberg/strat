@@ -2,9 +2,9 @@ type mutation = Catalog.Inference.mutation = Assignment | Passed_mut
 type immutable = Read_only of string | Captured of string | Not_a_place
 
 val find_immutable_name : State.state -> Syntax.name -> immutable option
+val find_immutable_self : State.state -> State.env -> immutable option
 val find_immutable : State.state -> State.env -> Syntax.expression -> immutable option
 val mutate : State.state -> State.env -> by:mutation -> Syntax.expression -> unit
-val is_index_view : State.state -> Syntax.expression -> bool
 val read_mutated_type : State.state -> Syntax.expression -> Types.ty -> Types.ty
 
 val check_keyword_operand :

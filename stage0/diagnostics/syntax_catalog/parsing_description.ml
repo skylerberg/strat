@@ -21,7 +21,7 @@ let show_expected = function
   | Type_arguments_end -> "`>` after the type arguments"
   | Capability_member -> "`fn` to start a method of the capability"
   | Trait_member -> "`fn`, `type`, `capability`, or `law` to start a member of the trait"
-  | Impl_member -> "`fn`, `type`, or `capability` to start a member of the `impl`"
+  | Impl_member -> "`fn`, `type`, `capability`, or `proof` to start a member of the `impl`"
   | Potential_word -> "`potential`; a type's only cost clause is `cost potential expression`"
   | Function_type_clause keyword ->
       Printf.sprintf
@@ -114,6 +114,7 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Nesting_too_deep _ | Chain_too_long _ -> Nesting_too_deep
   | Misspelled_cost_word _ -> Cost_word
   | Echo_in_specification -> Echo_in_specification
+  | Not_in_proof_function _ -> Not_in_proof_function
   | Loop_exit_outside_loop _ | Loop_exit_across_lambda _ -> Misplaced_loop_exit
   | Misplaced_callback_requires | Misplaced_callback_ensures -> Misplaced_callback_contract
   | Misplaced_proof -> Misplaced_proof
@@ -122,7 +123,7 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Function_named_identical ->
       Reserved_specification_name
   | Associated_type_argument _ -> Misplaced_associated_type
-  | Function_type_argument _ -> Misplaced_function_type
+  | Function_type_argument -> Misplaced_function_type
   | Constraint_on_trait _ -> Misplaced_constraint
   | Increment _ -> Increment
   | Double_negation -> Double_negation
@@ -160,7 +161,8 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Mixed_collection | Tuple_pattern_annotation | Rest_not_last ->
       Unexpected_token
   | Function_type_condition | Value_condition_in_when -> Misplaced_condition
-  | Function_type_cost_bound -> Function_type_cost_bound
+  | Function_type_cost_bound | Amortized_function_type_cost | Expected_function_type_cost ->
+      Function_type_cost_bound
   | Function_type_needs_names | Function_type_extra_names -> Function_type_names
   | Misplaced_potential -> Misplaced_potential
   | Inclusive_range_without_end | Open_range_outside_brackets _ | Open_range_comma
@@ -225,6 +227,15 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
            (String.concat ", " (List.map (fun word -> "`" ^ word ^ "`") words))
            found)
   | Echo_in_specification -> say "`echo` is not allowed in specifications, which never run."
+  | Not_in_proof_function syntax ->
+      say
+        (match syntax with
+        | Proof_mut_parameter -> "A `proof fn` parameter cannot be `mut`: a `proof fn` never runs."
+        | Proof_own_parameter -> "A `proof fn` parameter cannot be `own`: a `proof fn` never runs."
+        | Proof_lends -> "A `proof fn` cannot use `lends mut`: a `proof fn` never runs."
+        | Proof_uses -> "A `proof fn` cannot declare `uses`: a `proof fn` never runs."
+        | Proof_cost -> "A `proof fn` cannot declare `cost`: a `proof fn` never runs."
+        | Proof_modifies -> "A `proof fn` cannot declare `modifies`: a `proof fn` never runs.")
   | Loop_exit_outside_loop word ->
       say (Printf.sprintf "`%s` is only allowed in a loop." (show_loop_exit word))
   | Loop_exit_across_lambda word ->
@@ -249,13 +260,7 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "A parameter of a lending method cannot be named `final`: in the method's `ensures`, \
          `final(result)` is the part as the caller left it."
-  | Associated_type_argument { argument; is_law_proof = true } ->
-      [
-        Text "`";
-        Quote argument;
-        Text "` cannot be a trait argument of a law proof, since no `impl` can have one.";
-      ]
-  | Associated_type_argument { argument; is_law_proof = false } ->
+  | Associated_type_argument { argument } ->
       [
         Text "`";
         Quote argument;
@@ -263,19 +268,11 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
           "` cannot be a trait argument of an `impl`: an associated type may stand for any type, \
            so the `impl` could overlap every other `impl` of the trait for its type.";
       ]
-  | Function_type_argument { is_law_proof = true } ->
-      say "A function type cannot be a trait argument of a law proof, since no `impl` can have one."
-  | Function_type_argument { is_law_proof = false } ->
+  | Function_type_argument ->
       say
         "A function type cannot be a trait argument of an `impl`. Use a record that holds the \
          function, such as `type Callback(run: fn(Int64) -> Int64)`, as the argument."
-  | Constraint_on_trait { constraint_; name; is_law_proof = true; _ } ->
-      [
-        Text "A law proof's trait takes no constraint such as `";
-        Quote constraint_;
-        Text (Printf.sprintf "`: the `impl` it proves chooses `%s` in its body." name);
-      ]
-  | Constraint_on_trait { constraint_; name; chosen; is_law_proof = false } ->
+  | Constraint_on_trait { constraint_; name; chosen } ->
       [
         Text "An `impl` chooses its associated types in its body, so `";
         Quote constraint_;
@@ -378,8 +375,6 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say (Printf.sprintf "Truss has no `%s`; a constant is a `let` at the top level." word)
   | Misplaced_visibility { owner = Test_owner } ->
       say "A test takes no visibility: nothing refers to it by name."
-  | Misplaced_visibility { owner = Law_proof_owner } ->
-      say "A law's proof takes no visibility: nothing refers to it by name."
   | Misplaced_visibility { owner = Impl_owner } ->
       say
         "An `impl` takes no visibility: it applies wherever its trait and the types it names are \
@@ -434,6 +429,14 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
          or `<= 2`, since the type holds a number and not an expression. State a bound that \
          depends on a value in the enclosing function's own `cost` clause, which names the \
          callback's cost as `time(visit)`."
+  | Amortized_function_type_cost ->
+      say
+        "A function type's `cost` is never `amortized`: callers treat amortized bounds like \
+         ordinary `O(...)` bounds."
+  | Expected_function_type_cost ->
+      say
+        "A function type's `cost` is never `expected`: callers treat expected bounds like ordinary \
+         `O(...)` bounds."
   | Function_type_needs_names ->
       say
         "A function type with `requires`, `ensures`, or `modifies` names every input, as in \

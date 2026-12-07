@@ -321,39 +321,20 @@ type impl_selection =
 
 val list_impls : t -> schema -> package:string -> impl_selection -> impl list
 val replace_module_impls : t -> package:string -> module_:int -> impl list -> unit
-
-type law_proof = { definition : int; module_ : int; trait : int; law : string; type_ : int }
-
-val list_law_proofs :
-  t -> schema -> package:string -> trait:int -> law:string -> type_:int -> int list
-
-val replace_module_law_proofs :
-  t -> package:string -> module_:int -> law_proof list -> law_proof list
-
 val has_module : t -> schema -> module_:int -> bool
 val list_existing_modules : t -> modules:(Path.package * int) list -> int list
 val find_place : t -> schema -> definition:int -> (string * int) option
 val find_file_order : t -> schema -> definition:int -> (string * int) option
 val find_text : t -> schema -> definition:int -> string option
 val find_definition_key : t -> schema -> id:int -> string option
-val list_path_keys : t -> schema -> path:int -> origin:int -> string list
 
-type declared = { kind : int; visibility : int; is_generic : bool }
+type declared = { kind : int; visibility : int; is_generic : bool; origin : int }
 
 val find_declared : t -> schema -> id:int -> declared option
 
 type placement = { file : int option; container : int option }
 
 val find_placement : t -> schema -> id:int -> placement option
-
-val list_containers_of_member :
-  t ->
-  schema ->
-  package:string ->
-  member:string ->
-  container_kind:int ->
-  (string * string * int) list
-
 val replace_module : t -> id:int -> package:string -> name:string -> key:string -> unit
 val remove_module : t -> id:int -> unit
 val find_module_key : t -> schema -> id:int -> string option

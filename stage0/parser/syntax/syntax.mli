@@ -126,7 +126,7 @@ and expression_kind =
   | Map of (expression * expression) list
   | Lambda of {
       parameters : lambda_parameter list;
-      modified_captures : expression list;
+      modified_captures : modified_capture list;
       body : block;
     }
   | If of { condition : expression; then_ : block; else_ : block option }
@@ -138,6 +138,8 @@ and expression_kind =
 
 and lambda_parameter = { pattern : pattern; annotation : parameter_annotation option }
 and parameter_annotation = { mode : mode option; type_ : type_expression; id : id }
+and modified_capture = modified_capture_kind node
+and modified_capture_kind = Capture_self | Capture_name of name
 
 and string_literal = {
   tag : path option;
@@ -239,6 +241,7 @@ and parameter_kind =
 type result = Returns of type_expression | Lends of type_expression
 
 type signature = {
+  is_proof_fn : bool;
   name : definition_name;
   generics : generic_parameter list;
   parameters : parameter list;
@@ -320,7 +323,7 @@ type definition_kind =
       clauses : clause list;
       body : block;
     }
-  | Law_proof of { trait_ : path_type; law : name; type_ : type_head; body : block }
+  | Law_proof of { law : name; body : block }
   | Definition_error of { intended : intended_kind option; name : definition_name option }
 
 type definition = { visibility : visibility option; kind : definition_kind; id : id }

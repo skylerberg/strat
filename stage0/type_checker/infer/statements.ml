@@ -206,7 +206,7 @@ and assigns_through_index ~(check_expression : State.check_expression) state env
     (written : Syntax.statement) (target : Syntax.expression) (value : Syntax.expression) =
   match (target.kind, state.resolved.brackets.(target.id)) with
   | Bracket (_, [ Item { kind = Range _; _ } ]), _ -> false
-  | Bracket (base, [ Item key ]), (Some Index | None) -> (
+  | Bracket (base, [ Item key ]), (Some (Index | Method_bracket) | None) -> (
       let base_type = Conversions.read_checked_head ~check_expression state env base in
       let { Well_known.owner; name } = Well_known.locate_method Index_assign_assign in
       let trait = make_trait owner in

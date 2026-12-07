@@ -299,8 +299,7 @@ let state_field_range_of_every_result (environment : State.environment) query ty
               let range =
                 match variant with
                 | Some name ->
-                    Logic.(
-                      Is (Encoding.make_constructor_symbol ty (Some name), abstracted) ==> range)
+                    Logic.( ==> ) (Encoding.test_variant environment query ty name abstracted) range
                 | None -> range
               in
               Query.add_theorem query ~because:Lemma
@@ -356,17 +355,16 @@ let evaluate_constant (symbolic_state : State.symbolic_state) path substitution 
           Query.declare top_level.query (Logic.Constant (symbol, sort));
           let _, defined_value = Lambdas.run_code ~obliges_witnesses:false empty code ~type_:ty in
           Query.define top_level.query (Logic.Symbol symbol) defined_value;
-          if
-            Types.is_empty_substitution substitution
-            && Cycles.is_computed_constant top_level.environment.lookups.interface path code
-          then note_run top_level (Constant path) symbol);
+          Validity.assume_valid top_level ty (Logic.Symbol symbol);
+          if Types.is_empty_substitution substitution && Cycles.is_computed_constant code then
+            note_run top_level (Constant path) symbol);
       Logic.Symbol symbol
   | _ -> Facts.raise_bug "the constant %s has no initializer" (Path.show path)
 
 let check_built (symbolic_state : State.symbolic_state) (site : Invocation.site) ty term =
   Validity.check_valid symbolic_state
     (Facts.locate symbolic_state site.origin)
-    ty term ~deep:false ~moment:Built_here
+    ty term ~moment:Built_here
 
 let apply_construct (symbolic_state : State.symbolic_state) (site : Invocation.site) variant
     (field_terms : (string * Logic.term) list) =
@@ -377,7 +375,7 @@ let apply_construct (symbolic_state : State.symbolic_state) (site : Invocation.s
       Counters.spend symbolic_state
         (Amounts.compute_construction_amount symbolic_state.environment ty variant)
     in
-    match Encoding.find_constructors symbolic_state.environment ty with
+    match Encoding.find_representation symbolic_state.environment ty with
     | Some shape ->
         let shaped = match List.assoc_opt variant shape with Some fields -> fields | None -> [] in
         let read_field_value (name, _) =
@@ -391,7 +389,7 @@ let apply_construct (symbolic_state : State.symbolic_state) (site : Invocation.s
         check_built symbolic_state site ty built;
         let symbolic_state = Potentials.spend_declared_potential symbolic_state ty built in
         (symbolic_state, built)
-    | None -> (symbolic_state, Encoding.arrive symbolic_state "built" ty)
+    | None -> Facts.raise_bug "a construction of `%s`, which has no constructors" (Types.show ty)
 
 let make_text_match (environment : State.environment) (query : Query.t) location ty term text =
   let byte = Types.make_builtin UInt8 in

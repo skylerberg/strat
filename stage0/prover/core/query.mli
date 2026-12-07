@@ -1,6 +1,8 @@
 type t
 
-val create : unit -> t
+val create : is_hidden:(Types.ty -> bool) -> t
+val is_hidden : t -> Types.ty -> bool
+val mentions_hidden_field : t -> Logic.term -> bool
 val read_private_state : t -> 'state Private_state.key -> 'state
 val make_variable : ?numbers:int list -> string -> 'a Logic.Symbol.t
 val declare : t -> Logic.declaration -> unit
@@ -26,6 +28,9 @@ val list_facts_since : t -> mark -> Logic.term list
 val list_declarations_since : t -> mark -> Logic.declaration list
 val is_made_between : t -> mark -> mark -> Logic.symbol -> bool option
 val mentions_fresh_since : t -> mark -> Logic.term -> bool
+val note_path_parent : t -> child:Logic.term -> parent:Logic.term -> unit
+val encloses : t -> Logic.term -> inner:Logic.term -> bool
+val find_common_parent : t -> Logic.term list -> Logic.term
 val holds : t -> under:Logic.term -> Logic.term -> bool
 val run_once : t -> Tables.stated -> (unit -> unit) -> unit
 val run_in_scope : t -> Logic.symbol list -> (unit -> 'a) -> 'a * Logic.term list

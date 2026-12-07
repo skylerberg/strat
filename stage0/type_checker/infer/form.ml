@@ -517,18 +517,18 @@ let convert_to_operation : Syntax.operation -> Intrinsic.scalar = function
 
 let is_executable form (condition : Core.expression) =
   let executable = ref true in
-  let is_specification_only (callee : Core.callee) =
+  let is_proof_only (callee : Core.callee) =
     match callee.target with
     | Function { path; _ } -> (
         match Instantiation.find_function_signature form.signatures form.lookups path with
-        | Some signature -> signature.specification_only
+        | Some signature -> signature.is_proof_only
         | _ -> false)
     | Trait_method { trait; name; _ } -> (
         match
           Signatures.read form.signatures form.lookups.interface
             (Method { owner = trait.trait; name })
         with
-        | Some signature -> signature.specification_only
+        | Some signature -> signature.is_proof_only
         | None -> false)
     | Capability_method _ | Intrinsic _ | Indirect _ -> false
   in
@@ -545,7 +545,7 @@ let is_executable form (condition : Core.expression) =
           | Convert { conversion = To_integer | From_integer; _ } ->
               executable := false
           | _ -> ());
-      callee = (fun callee -> if is_specification_only callee then executable := false);
+      callee = (fun callee -> if is_proof_only callee then executable := false);
     }
     condition;
   !executable
@@ -1408,7 +1408,7 @@ and build_collection_literal form (value : Syntax.expression) (elements : Core.e
   | Types.Named { path; _ } when Well_known.find_builtin_type path = Some Array ->
       Collection_literal { elements; construction = Array }
   | Types.Named { path; _ } when Well_known.is Sequence path || Well_known.is Finite_set path ->
-      Collection_literal { elements; construction = Specification_only }
+      Collection_literal { elements; construction = Proof_only }
   | type_ -> raise_bug "a collection literal of type `%s`" (Types.show type_)
 
 and build_converted_literal form (value : Syntax.expression) ~(element : Types.ty)
@@ -2019,11 +2019,53 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
 let make_function_env (signature : Types.signature) =
   { output = Some signature.output; self = Option.map snd signature.receiver }
 
-let build_function_contract form (written : Syntax.signature) (signature : Types.signature) :
-    Core.definition =
+let is_structural_derived_equal (lookups : Interface.Lookups.t) (path : Path.t) =
+  match path with
+  | Path.Method { owner = Impl _ as impl; name = "equal" } -> (
+      match Interface.Definition.find_impl_interface lookups impl with
+      | Some { implements; for_type; _ }
+        when Well_known.is Equal implements.trait && Types.find_builtin for_type = None ->
+          Interface.Properties.is_structural_equal lookups for_type
+      | Some _ | None -> false)
+  | _ -> false
+
+let is_ensures_clause (clause : Syntax.clause) =
+  match clause.kind with Syntax.Ensures _ -> true | _ -> false
+
+let build_structural_equal_ensures form ~origin ~(parameters : Core.parameter list) =
+  match parameters with
+  | [ { local = Core.Self; type_ = self_type; _ }; { local = other; type_ = other_type; _ } ] ->
+      let synth kind = make_synthetic_expression form ~origin Types.bool kind in
+      let self_use = make_local_use form ~origin self_type Core.Self
+      and other_use = make_local_use form ~origin other_type other in
+      let clause =
+        synth (Core.Identical (synth Core.Result, synth (Core.Identical (self_use, other_use))))
+      in
+      [ { Core.holds_when = []; clause } ]
+  | _ -> []
+
+let build_function_contract form ~(key : Names.key) (written : Syntax.signature)
+    (signature : Types.signature) : Core.definition =
   let env = make_function_env signature in
   let parameters = build_parameters form env written.parameters signature in
-  let contract = build_contract_clauses form env written.clauses in
+  let contract =
+    match
+      if is_structural_derived_equal form.lookups.interface key.path then
+        List.filter is_ensures_clause written.clauses
+      else []
+    with
+    | [ { kind = Syntax.Ensures value; condition = []; _ } ] ->
+        let other_clauses =
+          List.filter (fun clause -> not (is_ensures_clause clause)) written.clauses
+        in
+        let contract = build_contract_clauses form env other_clauses in
+        {
+          contract with
+          ensures =
+            build_structural_equal_ensures form ~origin:(Source.Written value.id) ~parameters;
+        }
+    | _ -> build_contract_clauses form env written.clauses
+  in
   Function { parameters; contract; body = None }
 
 let build_function_body form (written : Syntax.block) (signature : Types.signature) =
@@ -2142,7 +2184,7 @@ let build_contract_definition form ~(key : Names.key) ~(definition : Syntax.defi
     ~(elaborated : Interface.Environment.elaborated_interface) ~has_syntax_error : Core.definition =
   match (definition.kind, elaborated.interface) with
   | (Function { signature; _ } | Method_declaration signature), Function_interface _ ->
-      build_function_contract form signature (read_effective_signature form key)
+      build_function_contract form ~key signature (read_effective_signature form key)
   | Type_definition { body = type_body; clauses; _ }, Type_interface interface ->
       build_type form
         ~self:

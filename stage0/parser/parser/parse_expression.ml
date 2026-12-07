@@ -239,7 +239,10 @@ and parse_function_type cursor ~clauses:with_clauses =
   List.iter
     (fun (clause : Syntax.clause) ->
       match clause.kind with
-      | Cost { bound = Big_o amount | At_most amount | Exactly amount; _ } -> (
+      | Cost { amortized; expected; bound = Big_o amount | At_most amount | Exactly amount; _ } -> (
+          let clause_span = Cursor.read_span cursor clause.id |> Cursor.make_file_span cursor in
+          if amortized then Cursor.report cursor clause_span Amortized_function_type_cost;
+          if expected then Cursor.report cursor clause_span Expected_function_type_cost;
           match amount.kind with
           | Integer _ -> ()
           | _ ->
@@ -434,7 +437,10 @@ and parse_condition_atoms cursor =
         let bounds = parse_bounds cursor in
         `Bound { Syntax.subject; bounds; id = Cursor.allocate_id_from cursor start }
       end
-      else `Value (parse_binary cursor ~level:(rank_binary (Connective And) + 1) ~open_range:false))
+      else
+        `Value
+          (Cursor.run_nested cursor (fun cursor ->
+               parse_binary cursor ~level:(rank_binary (Connective And) + 1) ~open_range:false)))
 
 and parse_expression_list cursor =
   Cursor.parse_separated cursor ~separator:Comma (fun cursor -> parse_expression cursor)
@@ -1182,15 +1188,17 @@ and parse_lambda cursor =
   Atoms.make_expression_node cursor start
     (Lambda { parameters; modified_captures; body = parse_body cursor })
 
-and parse_modified_capture cursor =
+and parse_modified_capture cursor : Syntax.modified_capture =
   let start = Cursor.index cursor in
-  match Cursor.peek_kind cursor with
-  | Keyword Self_value ->
-      Cursor.advance cursor;
-      Atoms.make_expression_node cursor start Self_value
-  | Lower _ ->
-      Atoms.make_expression_node cursor start (Name (Atoms.make_name cursor (Cursor.take cursor)))
-  | _ -> Cursor.fail cursor Modified_capture
+  let kind : Syntax.modified_capture_kind =
+    match Cursor.peek_kind cursor with
+    | Keyword Self_value ->
+        Cursor.advance cursor;
+        Capture_self
+    | Lower _ -> Capture_name (Atoms.make_name cursor (Cursor.take cursor))
+    | _ -> Cursor.fail cursor Modified_capture
+  in
+  { kind; id = Cursor.allocate_id_from cursor start }
 
 and parse_if_expression ?(chain_length = 0) cursor =
   let start = Cursor.index cursor in

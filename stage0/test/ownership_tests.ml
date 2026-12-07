@@ -201,7 +201,41 @@ let () =
   Harness.test "the fields of a constructor are evaluated in the order written" (fun () ->
       expect_fine (functions ^ Fixtures.Ownership.counted_built_with_count_first));
   Harness.test "an operand that is a copy does not view its place" (fun () ->
-      expect_fine (functions ^ Fixtures.Ownership.copied_operand_beside_a_bump))
+      expect_fine (functions ^ Fixtures.Ownership.copied_operand_beside_a_bump));
+  Harness.test "a later argument can mutate or read a local passed `mut` to the outer call"
+    (fun () ->
+      expect_fine
+        (functions
+       ^ "fn f(items: mut List[Int64]) {\n\
+         \  measure(mut items, count: grow(mut items))\n\
+         \  measure(mut items, count: items.length())\n\
+          }\n"));
+  Harness.test "a later argument can mutate a direct field passed `mut` to the outer call"
+    (fun () ->
+      expect_fine
+        (functions
+       ^ "type Holder(items: List[Int64])\n\
+          fn f(holder: mut Holder) {\n\
+         \  measure(mut holder.items, count: grow(mut holder.items))\n\
+          }\n"));
+  Harness.test "a later argument cannot move a local passed `mut` to the outer call" (fun () ->
+      expect_one_diagnostic
+        (functions
+       ^ "fn consume(items: own List[Int64]) -> UInt64 { items.length() }\n\
+          fn f(items: own List[Int64]) {\n\
+         \  var owned = own items\n\
+         \  measure(mut owned, count: consume(own owned))\n\
+          }\n")
+        "ownership.use_after_move");
+  Harness.test "a later argument cannot return a view of a local passed `mut` to the outer call"
+    (fun () ->
+      expect_one_diagnostic
+        (functions
+       ^ "fn view_of(items: List[Int64]) -> view List[Int64] { items }\n\
+          fn f(items: mut List[Int64]) {\n\
+         \  take(mut items, viewed: view_of(items))\n\
+          }\n")
+        "ownership.conflicting_loan")
 
 let () =
   let shelf = Fixtures.Ownership.shelf in
@@ -2309,4 +2343,11 @@ let () =
         "ownership.conflicting_loan";
       expect_one_diagnostic ~says:"is modified by a lambda passed to"
         Fixtures.Ownership.lambda_modifying_a_variable_that_a_captured_lambda_reads
-        "ownership.conflicting_loan")
+        "ownership.conflicting_loan");
+  Harness.test
+    "a call cannot pass a `mut` list beside a field of a `let` alias of its element, which \
+     prevents a use after free" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.call_mutating_list_beside_element_alias
+        "ownership.conflicting_loan");
+  Harness.test "a call can pass disjoint variant fields from `match mut` when one is `mut`"
+    (fun () -> expect_fine Fixtures.Ownership.call_mutating_disjoint_variant_fields)

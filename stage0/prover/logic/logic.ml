@@ -29,9 +29,6 @@ module Symbol = struct
     | Capacity of Types.ty
     | Range_of of Types.ty
     | Model of Types.ty
-    | Slack of Types.ty
-    | Potential of Types.ty
-    | Potential_measure of Types.ty
     | Block_bytes of { type_ : Types.ty; variant : string option }
     | Callback_cost of { metric : Language.Metric.t; sort : sort }
     | Method_cost of {
@@ -143,11 +140,19 @@ let list_children = function
   | Forall (_, triggers, body) -> triggers @ [ body ]
   | Exists (_, body) -> [ body ]
 
+let is constructor argument =
+  match (constructor, argument) with
+  | ( Symbol.Constructor { type_; variant },
+      Apply (Symbol.Constructor { type_ = built_type; variant = built_variant }, _) )
+    when Types.equal type_ built_type ->
+      Boolean (variant = built_variant)
+  | _ -> Is (constructor, argument)
+
 let map_children transform = function
   | (Symbol _ | Integer _ | Boolean _ | Bits _) as term -> term
   | Apply (name, arguments) -> Apply (name, List.map transform arguments)
   | Operation (operator, arguments) -> Operation (operator, List.map transform arguments)
-  | Is (constructor, argument) -> Is (constructor, transform argument)
+  | Is (constructor, argument) -> is constructor (transform argument)
   | Forall (bound, triggers, body) -> Forall (bound, List.map transform triggers, transform body)
   | Exists (bound, body) -> Exists (bound, transform body)
 
@@ -372,7 +377,7 @@ let rec show_symbol : symbol -> string = function
   | Generic_value { owner; name } -> Printf.sprintf "generic.%s.%s" (Path.show owner) name
   | Literal { type_; value } ->
       let rec show_literal : Language.Literal.t -> string = function
-        | Text text -> Printf.sprintf "%S" text
+        | Text text -> Truss_literal.quote text
         | Elements elements -> "[" ^ String.concat ", " (List.map show_literal elements) ^ "]"
       in
       Printf.sprintf "literal.%s.%s" (Types.show type_) (show_literal value)
@@ -397,9 +402,6 @@ let rec show_symbol : symbol -> string = function
   | Capacity ty -> "capacity." ^ Types.show ty
   | Range_of sequence -> "range_of." ^ Types.show sequence
   | Model ty -> "model." ^ Types.show ty
-  | Slack ty -> "slack." ^ Types.show ty
-  | Potential ty -> "potential." ^ Types.show ty
-  | Potential_measure ty -> "potential.measure." ^ Types.show ty
   | Block_bytes { type_; variant } -> "bytes." ^ Types.show type_ ^ "." ^ show_variant variant
   | Callback_cost { metric; sort } -> Language.Metric.show metric ^ "." ^ show_sort sort
   | Method_cost { metric; method_; trait_arguments; self_type } ->
@@ -455,7 +457,11 @@ let not_ = function
   | Operation (Not, [ inner ]) -> inner
   | other -> Operation (Not, [ other ])
 
-let equal left right = if left = right then Boolean true else Operation (Equal, [ left; right ])
+let equal left right =
+  match (left, right) with
+  | Integer x, Integer y -> Boolean (Z.equal x y)
+  | Boolean x, Boolean y -> Boolean (x = y)
+  | _ -> if left = right then Boolean true else Operation (Equal, [ left; right ])
 
 let ite condition then_ else_ =
   match condition with
@@ -485,10 +491,16 @@ let multiply left right =
   | (Integer x, _ | _, Integer x) when Z.equal x Z.zero -> Integer Z.zero
   | _ -> Operation (Multiply, [ left; right ])
 
-let less left right = Operation (Less, [ left; right ])
-let less_equal left right = Operation (Less_equal, [ left; right ])
-let greater left right = Operation (Greater, [ left; right ])
-let greater_equal left right = Operation (Greater_equal, [ left; right ])
+let compare_integers operator holds_for_order left right =
+  match (left, right) with
+  | Integer x, Integer y -> Boolean (holds_for_order (Z.compare x y))
+  | _ when left == right || left = right -> Boolean (holds_for_order 0)
+  | _ -> Operation (operator, [ left; right ])
+
+let less = compare_integers Less (fun order -> order < 0)
+let less_equal = compare_integers Less_equal (fun order -> order <= 0)
+let greater = compare_integers Greater (fun order -> order > 0)
+let greater_equal = compare_integers Greater_equal (fun order -> order >= 0)
 let conjunction terms = List.fold_left ( &&& ) (Boolean true) terms
 let disjunction terms = List.fold_left ( ||| ) (Boolean false) terms
 
@@ -825,8 +837,29 @@ let list_triggers ~is_triggering variables body =
 let forall ?(trigger = []) (variables, body) =
   match variables with [] -> body | _ -> Forall (variables, trigger, body)
 
+let add_limited_triggers ~is_triggering variables triggers =
+  let has_only_scalar_variables =
+    List.for_all (fun (_, sort) -> sort = Int || sort = Bool) variables
+  in
+  if not has_only_scalar_variables then triggers
+  else
+    let rec replace_with_limited = function
+      | Apply (Symbol.Function { callee; type_arguments }, arguments)
+        when is_triggering (Symbol.Limited { callee; type_arguments }) ->
+          Apply (Symbol.Limited { callee; type_arguments }, List.map replace_with_limited arguments)
+      | term -> map_children replace_with_limited term
+    in
+    List.concat_map
+      (fun terms ->
+        let limited = List.map replace_with_limited terms in
+        if limited = terms then [ terms ] else [ terms; limited ])
+      triggers
+
 let choose_triggers ~is_triggering variables trigger body =
-  match trigger with [] -> list_triggers ~is_triggering variables body | terms -> [ terms ]
+  match trigger with
+  | [] ->
+      add_limited_triggers ~is_triggering variables (list_triggers ~is_triggering variables body)
+  | terms -> [ terms ]
 
 let make_triggering_test declarations =
   let functions = Symbol_table.create 64 in
@@ -869,6 +902,14 @@ let list_declared_symbols ~is_declared term =
 let rec list_premises = function
   | Operation (Implies, [ premise; conclusion ]) ->
       list_conjuncts premise @ list_premises conclusion
+  | _ -> []
+
+let rec list_goal_premises = function
+  | Operation (Implies, [ premise; conclusion ]) ->
+      list_conjuncts premise @ list_goal_premises conclusion
+  | Forall (variables, _, body) ->
+      let names = List.map fst variables in
+      List.filter (fun premise -> not (mentions names premise)) (list_goal_premises body)
   | _ -> []
 
 type assumptions = { assumed : unit Term_table.t; negations : term list Term_table.t }
@@ -914,6 +955,38 @@ let conjoin_condition condition added =
   else if List.for_all (Term_table.mem assumptions.assumed) added_conjuncts then condition
   else condition &&& added
 
+module Hidden_members = struct
+  type t = { is_hidden_type : Types.ty -> bool; definition_mentions : bool Symbol_table.t }
+
+  let create ~is_hidden =
+    {
+      is_hidden_type = Structural_key.memoize is_hidden;
+      definition_mentions = Symbol_table.create 64;
+    }
+
+  let is_hidden members ty = members.is_hidden_type ty
+
+  let rec is_hidden_member members : symbol -> bool = function
+    | Constructor { type_; _ } | Field { type_; _ } | Discriminant type_ ->
+        members.is_hidden_type type_
+    | (Named_term definition | Lambda { definition; _ }) as name -> (
+        match Symbol_table.find_opt members.definition_mentions name with
+        | Some is_mentioned -> is_mentioned
+        | None ->
+            let is_mentioned = is_mentioned_in members definition in
+            Symbol_table.replace members.definition_mentions name is_mentioned;
+            is_mentioned)
+    | Lifted inner | Unspecified inner -> is_hidden_member members inner
+    | _ -> false
+
+  and is_mentioned_in members term =
+    exists_subterm
+      (function
+        | Symbol name | Apply (name, _) | Is (name, _) -> is_hidden_member members name
+        | Integer _ | Boolean _ | Bits _ | Operation _ | Forall _ | Exists _ -> false)
+      term
+end
+
 let prune ~find_signature ~list_axioms ~is_written query =
   let declared = Symbol_table.create 64 in
   let bodies = Symbol_table.create 8 in
@@ -941,11 +1014,13 @@ let prune ~find_signature ~list_axioms ~is_written query =
       | Constant _ | Function _ | Datatype _ -> ())
     query.declarations;
   let reached = Symbol_table.create 64 in
+  let pending_symbols = ref [] in
   let rec reach symbols =
     List.iter
       (fun symbol ->
         if not (Symbol_table.mem reached symbol) then begin
           Symbol_table.replace reached symbol ();
+          pending_symbols := symbol :: !pending_symbols;
           Option.iter
             (fun body -> reach (list_declared_symbols ~is_declared body))
             (Symbol_table.find_opt bodies symbol)
@@ -958,22 +1033,20 @@ let prune ~find_signature ~list_axioms ~is_written query =
     is_declared_function name
     || match find_signature name with Some (_ :: _, _) -> true | Some ([], _) | None -> false
   in
-  let rec needs fact symbols =
+  let rec fact_need fact symbols =
     match fact with
-    | Operation (Implies, [ _; (Forall _ as inner) ]) -> needs inner symbols
-    | Forall _ when is_written fact -> fun () -> List.exists (Symbol_table.mem reached) symbols
+    | Boolean false -> `Always
+    | Operation (Implies, [ _; (Forall _ as inner) ]) -> fact_need inner symbols
+    | Forall _ when is_written fact -> `Any_symbol symbols
     | Forall (variables, trigger, body) -> (
         match choose_triggers ~is_triggering variables trigger body with
-        | [] -> fun () -> List.exists (Symbol_table.mem reached) symbols
+        | [] -> `Any_symbol symbols
         | triggers ->
-            let triggers =
-              List.map (List.concat_map (list_declared_symbols ~is_declared)) triggers
-            in
-            fun () ->
-              List.exists (fun trigger -> List.for_all (Symbol_table.mem reached) trigger) triggers)
-    | _ -> fun () -> List.exists (Symbol_table.mem reached) symbols
+            `Trigger_groups
+              (List.map (List.concat_map (list_declared_symbols ~is_declared)) triggers))
+    | _ -> `Any_symbol symbols
   in
-  let goal_assumptions = assume_conjuncts (list_premises query.goal) in
+  let goal_assumptions = assume_conjuncts (list_goal_premises query.goal) in
   let is_vacuous fact = contradicts goal_assumptions (list_premises fact) in
   let distinct =
     let alike_by_start = Hashtbl.create 64 in
@@ -994,7 +1067,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
   in
   let describe fact =
     let symbols = list_declared_symbols ~is_declared fact in
-    (symbols, needs fact symbols)
+    (symbols, fact_need fact symbols)
   in
   let stated = List.map describe distinct in
   let take_axioms_of_new_symbols () =
@@ -1011,21 +1084,89 @@ let prune ~find_signature ~list_axioms ~is_written query =
   let query = { query with facts = axioms @ distinct } in
   let facts = Array.of_list (described_axioms @ stated) in
   let is_needed = Array.make (Array.length facts) false in
-  let changed = ref true in
-  while !changed do
-    changed := false;
-    Array.iteri
-      (fun index (symbols, is_ready) ->
-        if (not is_needed.(index)) && is_ready () then begin
-          is_needed.(index) <- true;
-          reach symbols;
-          changed := true
-        end)
-      facts
+  let any_waiters = Symbol_table.create 64 in
+  let group_waiters = Symbol_table.create 32 in
+  let ready_facts = ref [] in
+  let add_waiter table symbol target =
+    let existing = Option.value ~default:[] (Symbol_table.find_opt table symbol) in
+    Symbol_table.replace table symbol (target :: existing)
+  in
+  Array.iteri
+    (fun index (_, need) ->
+      match need with
+      | `Always -> ready_facts := index :: !ready_facts
+      | `Any_symbol symbols ->
+          if List.exists (Symbol_table.mem reached) symbols then
+            ready_facts := index :: !ready_facts
+          else
+            let registered = Symbol_table.create (max 4 (List.length symbols)) in
+            List.iter
+              (fun symbol ->
+                if not (Symbol_table.mem registered symbol) then begin
+                  Symbol_table.replace registered symbol ();
+                  add_waiter any_waiters symbol index
+                end)
+              symbols
+      | `Trigger_groups groups -> (
+          let rec collect_missing acc = function
+            | [] -> `Pending acc
+            | group :: rest ->
+                let seen = Symbol_table.create (max 4 (List.length group)) in
+                let missing =
+                  List.filter
+                    (fun symbol ->
+                      if Symbol_table.mem reached symbol || Symbol_table.mem seen symbol then false
+                      else begin
+                        Symbol_table.replace seen symbol ();
+                        true
+                      end)
+                    group
+                in
+                if missing = [] then `Ready else collect_missing (missing :: acc) rest
+          in
+          match collect_missing [] groups with
+          | `Ready -> ready_facts := index :: !ready_facts
+          | `Pending pending_groups ->
+              List.iter
+                (fun missing ->
+                  let remaining = ref (List.length missing) in
+                  let waiter = (index, remaining) in
+                  List.iter (fun symbol -> add_waiter group_waiters symbol waiter) missing)
+                pending_groups))
+    facts;
+  pending_symbols := [];
+  while !ready_facts <> [] || !pending_symbols <> [] do
+    while !ready_facts <> [] do
+      match !ready_facts with
+      | [] -> ()
+      | fact_index :: rest ->
+          ready_facts := rest;
+          if not is_needed.(fact_index) then begin
+            is_needed.(fact_index) <- true;
+            let symbols, _ = facts.(fact_index) in
+            reach symbols
+          end
+    done;
+    match !pending_symbols with
+    | [] -> ()
+    | symbol :: rest ->
+        pending_symbols := rest;
+        Option.iter
+          (List.iter (fun fact_index ->
+               if not is_needed.(fact_index) then ready_facts := fact_index :: !ready_facts))
+          (Symbol_table.find_opt any_waiters symbol);
+        Option.iter
+          (List.iter (fun (fact_index, remaining) ->
+               if !remaining > 0 then begin
+                 decr remaining;
+                 if !remaining = 0 && not is_needed.(fact_index) then
+                   ready_facts := fact_index :: !ready_facts
+               end))
+          (Symbol_table.find_opt group_waiters symbol)
   done;
   { query with facts = List.filteri (fun index _ -> is_needed.(index)) query.facts }
 
-let declare_derived ~find_signature ~list_constructors query =
+let declare_derived ~find_signature ~list_constructors ~is_hidden query =
   let declared = Symbol_table.create 64 in
   List.iter
     (function
@@ -1047,16 +1188,44 @@ let declare_derived ~find_signature ~list_constructors query =
     | Type_sort ty as sort ->
         if not (Sort_table.mem reached sort) then begin
           Sort_table.replace reached sort ();
-          Option.iter
-            (fun constructors ->
-              derived := Datatype (ty, constructors) :: !derived;
-              List.iter
-                (fun (_, fields) -> List.iter (fun (_, sort) -> reach_sort sort) fields)
-                constructors)
-            (list_constructors ty)
+          if not (is_hidden ty) then
+            Option.iter
+              (fun constructors ->
+                derived := Datatype (ty, constructors) :: !derived;
+                List.iter
+                  (fun (_, fields) -> List.iter (fun (_, sort) -> reach_sort sort) fields)
+                  constructors)
+              (list_constructors ty)
         end
   in
+  let reach_hidden_member type_ name =
+    if not (Symbol_table.mem declared name) then begin
+      Symbol_table.replace declared name ();
+      let sort = Type_sort type_ in
+      reach_sort sort;
+      Option.iter
+        (List.iter (fun (constructor, fields) ->
+             if constructor = name then begin
+               List.iter (fun (_, field_sort) -> reach_sort field_sort) fields;
+               derived :=
+                 (match fields with
+                 | [] -> Constant (name, sort)
+                 | _ -> Function (name, List.map snd fields, sort))
+                 :: !derived
+             end;
+             List.iter
+               (fun (selector, field_sort) ->
+                 if selector = name then begin
+                   reach_sort field_sort;
+                   derived := Function (name, [ sort ], field_sort) :: !derived
+                 end)
+               fields))
+        (list_constructors type_)
+    end
+  in
   let reach_symbol : symbol -> unit = function
+    | (Constructor { type_; _ } | Field { type_; _ }) as name when is_hidden type_ ->
+        reach_hidden_member type_ name
     | Constructor { type_; _ } | Field { type_; _ } -> reach_sort (Type_sort type_)
     | Unit -> reach_sort (Type_sort Types.unit)
     | name ->

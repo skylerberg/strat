@@ -26,9 +26,14 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
   let part_binding : State.binding = match binding with Parameter -> Let | Var | Let -> binding in
   let type_ = State.normalize state type_ in
   state.tables.scrutinee_types.(written.id) <- Some type_;
-  let recurse = check_pattern_with state env ~binding:part_binding ~mode in
+  let part_mode : Language.Mode.t =
+    match (mode : Language.Mode.t) with
+    | Mut when Types.is_view type_ -> Read
+    | Read | Mut | Own -> mode
+  in
+  let recurse = check_pattern_with state env ~binding:part_binding ~mode:part_mode in
   let check_unknown type_ =
-    check_unknown_pattern state env written type_ ~binding:part_binding ~mode
+    check_unknown_pattern state env written type_ ~binding:part_binding ~mode:part_mode
   in
   let binds local =
     state.tables.patterns.(written.id) <- Some (Binding_pattern { local; is_var; mode })
@@ -100,7 +105,7 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                   let declared = Option.value ~default:[] variant.fields in
                   let matched =
                     check_pattern_fields state env written declared
-                      (Option.value ~default:[] fields) ~binding:part_binding ~mode
+                      (Option.value ~default:[] fields) ~binding:part_binding ~mode:part_mode
                       ~owner:(Catalog.Inference.Variant_name variant.variant_name)
                       ~is_tuple_type:false
                   in
@@ -154,11 +159,11 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                          type_;
                        });
                   check_tuple_fields state env written type_ record_fields patterns
-                    ~binding:part_binding ~mode
+                    ~binding:part_binding ~mode:part_mode
               | None ->
                   let matched =
                     check_pattern_fields state env written record_fields fields
-                      ~binding:part_binding ~mode ~owner:(Type_named type_) ~is_tuple_type
+                      ~binding:part_binding ~mode:part_mode ~owner:(Type_named type_) ~is_tuple_type
                   in
                   state.tables.patterns.(written.id) <-
                     Some (Record_pattern { type_; fields = order_fields record_fields matched }))
@@ -213,6 +218,7 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                (Not_a_record_pattern
                   { at = Written written.id; type_ = State.make_shown state type_ })))
   | Tuple patterns -> (
+      let type_ = Types.strip_view type_ in
       let check_each type_ = List.iter (fun inner -> recurse inner type_) patterns in
       let at : Core.origin = Written written.id in
       let report_no_tuple_type () =
@@ -236,7 +242,7 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
           | Some declared when List.length declared = List.length patterns ->
               check_fields_visible state at path type_;
               check_tuple_fields state env written type_ declared patterns ~binding:part_binding
-                ~mode
+                ~mode:part_mode
           | Some declared ->
               check_each
                 (State.make_error_type state
@@ -269,7 +275,10 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
           | None -> check_each (report_no_tuple_type ()))
       | _ -> check_each (report_no_tuple_type ()))
   | Alternatives alternatives ->
-      List.iter (fun alternative -> recurse alternative type_) alternatives
+      List.iter
+        (fun alternative ->
+          check_pattern_with state env alternative type_ ~binding:part_binding ~mode)
+        alternatives
 
 and check_fields_visible (state : State.state) at path type_ =
   if not (Members.are_fields_visible state.lookups ~package:state.package path) then

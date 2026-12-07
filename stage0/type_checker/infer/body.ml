@@ -9,6 +9,11 @@ type checked = {
 
 type contract = { checked : checked; counts : Form.counts }
 
+type 'value outcome = {
+  result : ('value * Catalog.diagnostic list, Catalog.diagnostic list) result;
+  used_imports : string list;
+}
+
 let no_output : State.env =
   {
     output = None;
@@ -180,7 +185,7 @@ let check_defaults state env (written : Syntax.parameter list) (signature : Type
 let make_function_env (signature : Types.signature) : State.env =
   {
     output = Some signature.output;
-    specification = signature.specification_only;
+    specification = signature.is_proof_only;
     self = Option.map snd signature.receiver;
     self_mode = classify_self_mode signature;
     loop_element = None;
@@ -201,7 +206,7 @@ let check_function_contract state (written : Syntax.signature) (signature : Type
   let env = make_function_env signature in
   declare_parameters state written.parameters signature;
   check_defaults state
-    { constant_expression with specification = signature.specification_only }
+    { constant_expression with specification = signature.is_proof_only }
     written.parameters signature;
   check_callback_contracts state env written.parameters signature;
   check_clauses state env ~uses:signature.uses written.clauses
@@ -319,15 +324,9 @@ let check_contract_parts (state : State.state)
           | Associated_type _ | Associated_capability _ | Trait_member_error -> ())
         members
   | Constant { value; _ }, Constant_interface constant -> begin
-      let env =
-        {
-          constant_expression with
-          specification = Option.is_some (Types.find_specification_only_type constant.constant_type);
-        }
-      in
-      Solver.run_in_statement state env (Written value.id) (fun () ->
-          Conversions.check_against_type ~check_expression:Expressions.check_expression state env
-            value constant.constant_type);
+      Solver.run_in_statement state constant_expression (Written value.id) (fun () ->
+          Conversions.check_against_type ~check_expression:Expressions.check_expression state
+            constant_expression value constant.constant_type);
       Constant.check_value state value
     end
   | Theorem { parameters; clauses; _ }, Theorem_interface signature ->
@@ -418,6 +417,8 @@ let start (lookups : Lookups.t) (key : Names.key) (definition : Syntax.definitio
       order = lookups.names.read_order key;
       signatures = Signatures.create ();
       visible_packages = lazy (Names.list_visible_packages lookups.names module_.package);
+      imports = lazy (lookups.names.list_imports key);
+      used_imports = [];
       tables = Tables.create (definition.id + 1);
       diagnostics = [];
       unifier =
@@ -507,7 +508,8 @@ let check_contract (lookups : Lookups.t) (key : Names.key) =
   let is_constant = Names.is_constant (lookups.names.read_declaration key).kind in
   let broken_parts = lookups.names.list_broken_parts key in
   let has_syntax_error part = List.mem part broken_parts in
-  if has_syntax_error Header || (is_constant && has_syntax_error Body) then Error []
+  if has_syntax_error Header || (is_constant && has_syntax_error Body) then
+    { result = Error []; used_imports = [] }
   else
     let state, elaborated, context =
       start lookups key definition
@@ -515,65 +517,73 @@ let check_contract (lookups : Lookups.t) (key : Names.key) =
     in
     infer state context (fun () -> check_contract_parts state elaborated ~has_syntax_error);
     Exported_parts.check state;
-    Result.bind
-      (complete state
-         ~build:(fun tables ->
-           Form.build_contract lookups ~signatures:state.signatures ~resolved:state.resolved ~tables
-             ~context ~package:state.package ~key ~definition ~elaborated
-             ~law_parameters:state.law_parameters ~has_syntax_error)
-         ~check_built:(fun ((form : Core.t), _) ->
-           Core_walk.walk_definition (make_bit_vector_check state) form.definition;
-           Capabilities.check_contract state form))
-      (fun ((form, counts), tables, capability_uses) ->
-        reject_pattern_errors
-          (Patterns.check_contract lookups key form)
-          {
-            checked =
-              {
-                form;
-                tables;
-                used_packages =
-                  list_used_packages state.resolved ~evidence_packages:state.evidence_packages form;
-                places_without_keyword = state.places_without_keyword;
-                mode_keywords = state.mode_keywords;
-                capability_uses;
-              };
-            counts;
-          })
+    let result =
+      Result.bind
+        (complete state
+           ~build:(fun tables ->
+             Form.build_contract lookups ~signatures:state.signatures ~resolved:state.resolved
+               ~tables ~context ~package:state.package ~key ~definition ~elaborated
+               ~law_parameters:state.law_parameters ~has_syntax_error)
+           ~check_built:(fun ((form : Core.t), _) ->
+             Core_walk.walk_definition (make_bit_vector_check state) form.definition;
+             Capabilities.check_contract state form))
+        (fun ((form, counts), tables, capability_uses) ->
+          reject_pattern_errors
+            (Patterns.check_contract lookups key form)
+            {
+              checked =
+                {
+                  form;
+                  tables;
+                  used_packages =
+                    list_used_packages state.resolved ~evidence_packages:state.evidence_packages
+                      form;
+                  places_without_keyword = state.places_without_keyword;
+                  mode_keywords = state.mode_keywords;
+                  capability_uses;
+                };
+              counts;
+            })
+    in
+    { result; used_imports = List.sort_uniq String.compare state.used_imports }
 
 let check_body (lookups : Lookups.t) (key : Names.key) (contract : contract) =
   let definition = lookups.names.read_definition key in
   match find_body_part definition with
-  | None -> Ok (contract.checked, [])
-  | Some _ when List.mem Names.Parts.Body (lookups.names.list_broken_parts key) -> Error []
+  | None -> { result = Ok (contract.checked, []); used_imports = [] }
+  | Some _ when List.mem Names.Parts.Body (lookups.names.list_broken_parts key) ->
+      { result = Error []; used_imports = [] }
   | Some part ->
       let state, _, context = start lookups key definition ~sections:Resolve.sections in
       let signature = Signatures.read state.signatures lookups.interface key.path in
       infer state context (fun () -> check_body_part state part signature);
-      Result.bind
-        (complete state
-           ~build:(fun tables ->
-             Form.build_body lookups ~signatures:state.signatures ~resolved:state.resolved ~tables
-               ~context ~package:state.package ~law_parameters:state.law_parameters
-               ~counts:contract.counts ~signature part.written)
-           ~check_built:(fun body ->
-             Core_walk.walk_block (make_bit_vector_check state) body;
-             Capabilities.check_body state ~is_proof:part.is_proof body))
-        (fun (body, tables, capability_uses) ->
-          let form = Form.attach_body contract.checked.form body in
-          reject_pattern_errors
-            (Patterns.check_body lookups key body)
-            {
-              form;
-              tables = Tables.union_published tables contract.checked.tables;
-              used_packages =
-                List.sort_uniq compare
-                  (contract.checked.used_packages
-                  @ list_used_packages state.resolved ~evidence_packages:state.evidence_packages
-                      form);
-              places_without_keyword =
-                state.places_without_keyword @ contract.checked.places_without_keyword;
-              mode_keywords = state.mode_keywords @ contract.checked.mode_keywords;
-              capability_uses =
-                Types.union_capabilities capability_uses contract.checked.capability_uses;
-            })
+      let result =
+        Result.bind
+          (complete state
+             ~build:(fun tables ->
+               Form.build_body lookups ~signatures:state.signatures ~resolved:state.resolved ~tables
+                 ~context ~package:state.package ~law_parameters:state.law_parameters
+                 ~counts:contract.counts ~signature part.written)
+             ~check_built:(fun body ->
+               Core_walk.walk_block (make_bit_vector_check state) body;
+               Capabilities.check_body state ~is_proof:part.is_proof body))
+          (fun (body, tables, capability_uses) ->
+            let form = Form.attach_body contract.checked.form body in
+            reject_pattern_errors
+              (Patterns.check_body lookups key body)
+              {
+                form;
+                tables = Tables.union_published tables contract.checked.tables;
+                used_packages =
+                  List.sort_uniq compare
+                    (contract.checked.used_packages
+                    @ list_used_packages state.resolved ~evidence_packages:state.evidence_packages
+                        form);
+                places_without_keyword =
+                  state.places_without_keyword @ contract.checked.places_without_keyword;
+                mode_keywords = state.mode_keywords @ contract.checked.mode_keywords;
+                capability_uses =
+                  Types.union_capabilities capability_uses contract.checked.capability_uses;
+              })
+      in
+      { result; used_imports = List.sort_uniq String.compare state.used_imports }

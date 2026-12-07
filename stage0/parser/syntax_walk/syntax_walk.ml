@@ -169,7 +169,10 @@ let walk_expression_children visit (value : Syntax.expression) =
               walk_type_expression visit annotation.type_)
             parameter.annotation)
         parameters;
-      List.iter visit.expression modified_captures;
+      List.iter
+        (fun (modified : Syntax.modified_capture) ->
+          match modified.kind with Capture_self -> () | Capture_name name -> visit.name name)
+        modified_captures;
       walk_block visit body
   | If { condition; then_; else_ } ->
       visit.expression condition;
@@ -370,10 +373,8 @@ let walk_definition_children visit (definition : Syntax.definition) =
       List.iter (walk_parameter visit) parameters;
       List.iter (walk_clause visit) clauses;
       walk_block visit body
-  | Law_proof { trait_; law; type_; body } ->
-      walk_path_type visit trait_;
+  | Law_proof { law; body } ->
       visit.name law;
-      walk_type_head visit type_;
       walk_block visit body
   | Definition_error { name; _ } -> Option.iter (walk_definition_name visit) name
 
@@ -418,7 +419,8 @@ let contains_break (body : Syntax.block) =
       statement =
         (fun statement ->
           match statement.kind with
-          | For _ | While _ -> ()
+          | For { iterable; _ } -> visit.expression iterable
+          | While { condition; _ } -> visit.expression condition
           | _ -> walk_statement_children visit statement);
       expression =
         (fun value ->

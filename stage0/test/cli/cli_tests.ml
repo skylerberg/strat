@@ -1104,7 +1104,7 @@ let () =
         not
           (String.includes
              ~affix:
-               "main.truss:25:3: `todo` leaves unfinished a proof that `main` relies on, so the \
+               "main.truss:24:5: `todo` leaves unfinished a proof that `main` relies on, so the \
                 program cannot be built.\n\
                \    demo.main -> demo.impl demo.Combine for demo.Maximum"
              output)
@@ -1321,7 +1321,7 @@ let () =
       | [] -> fail "showed nothing");
   test "a stage's duration is yellow past a second and red past ten seconds" (fun () ->
       expect_strings
-        ~expected:[ "500ms"; "\027[33m2.00s\027[0m"; "\027[31m20.00s\027[0m"; "20.00s" ]
+        ~expected:[ "500ms"; "\027[0;33m2.00s\027[0m"; "\027[0;31m20.00s\027[0m"; "20.00s" ]
         [
           Cli.Output.For_testing.paint_duration ~is_colored:true 500_000;
           Cli.Output.For_testing.paint_duration ~is_colored:true 2_000_000;
@@ -1406,7 +1406,7 @@ let () =
   test "a type is shown with an impl that names it by its module's path" (fun () ->
       expect_strings
         ~expected:
-          [ "public type Point(x: Int64, y: Int64)"; "impl Display for demo.geometry.Point {" ]
+          [ "public type Point(x: Int64, y: Int64)"; "impl Describe for demo.geometry.Point {" ]
         (list_headers (run_show (make_two_points ()) "demo.geometry.Point")));
   test "a type is shown without the impls of another module's type of the same name" (fun () ->
       let root = make_two_points () in
@@ -1481,9 +1481,10 @@ let () =
             ("app/main.truss", "fn main() {}\n");
           ]
       in
-      let headers = list_headers (run_show (Filename.concat root "app") "acme.geometry.pairs") in
-      if not (List.mem "proof Ordered.agrees_with_equal for Pair" headers) then
-        fail "the law proof is missing from %s" (String.concat "; " headers);
+      let shown = run_show (Filename.concat root "app") "acme.geometry.pairs" in
+      let headers = list_headers shown in
+      if not (List.exists (String.includes ~affix:"proof agrees_with_equal") shown) then
+        fail "the law proof is missing from %s" (String.concat "; " shown);
       if List.exists (String.starts_with ~prefix:"test ") headers then
         fail "a test is shown in %s" (String.concat "; " headers));
   test "a built-in type is shown with an impl that the project writes for it" (fun () ->
@@ -2965,7 +2966,7 @@ let () =
       if status <> 0 then fail "check exited %d:\n%s" status output;
       List.iter
         (fun affix -> if not (String.includes ~affix output) then fail "no %S in %S" affix output)
-        [ "\027[1;33mwarning[usage.unused_function]\027[0m"; "\027[1;33m2 warnings\027[0m" ]);
+        [ "\027[0;1;33mwarning[usage.unused_function]\027[0m"; "\027[0;1;33m2 warnings\027[0m" ]);
   test
     "install builds the program of the package in the directory it names, from -C, into --root/bin"
     (fun () ->

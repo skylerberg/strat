@@ -69,4 +69,111 @@ let () =
       let query : Logic.query =
         { declarations = [ Logic.Constant (x, Logic.Int) ]; facts; goal = Logic.Boolean true }
       in
-      expect_size_limit_bug query)
+      expect_size_limit_bug query);
+  Harness.test "a comparison of two literals is the Boolean it evaluates to" (fun () ->
+      let folded =
+        [
+          Logic.less (Logic.int 1) (Logic.int 2);
+          Logic.less_equal (Logic.int 2) (Logic.int 2);
+          Logic.not_ (Logic.greater (Logic.int 0) (Logic.int 1));
+          Logic.greater_equal (Logic.int 0) (Logic.int (-1));
+          Logic.not_ (Logic.equal (Logic.int 4) (Logic.int 5));
+          Logic.not_ (Logic.equal (Logic.Boolean true) (Logic.Boolean false));
+        ]
+      in
+      if List.exists (fun term -> term <> Logic.Boolean true) folded then
+        Harness.fail "a comparison of literals stayed an operation: %s"
+          (String.concat ", " (List.map Logic.show_term folded)));
+  Harness.test "a truncated division by a positive literal tests only the dividend's sign"
+    (fun () ->
+      let x = Logic.Symbol (variable "x") in
+      let divide dividend = Logic.Operation (Div, [ dividend; Logic.int 3 ]) in
+      let expected =
+        Logic.ite
+          (Logic.greater_equal x (Logic.int 0))
+          (divide x)
+          (Logic.negate (divide (Logic.negate x)))
+      in
+      let actual = Logic.truncated_divide x (Logic.int 3) in
+      if actual <> expected then Harness.fail "divided as %s" (Logic.show_term actual));
+  Harness.test "an auto-triggered scalar quantifier adds a limited trigger for a function"
+    (fun () ->
+      let callee = Support.make_top_path "app.main" "holds" in
+      let full = Logic.Symbol.Function { callee; type_arguments = [] }
+      and limited = Logic.Symbol.Limited { callee; type_arguments = [] }
+      and index = variable "i" in
+      let fact =
+        Logic.forall
+          ( [ (index, Logic.Int) ],
+            Logic.less (Logic.int 0) (Logic.Apply (full, [ Logic.Symbol index ])) )
+      in
+      let query : Logic.query =
+        {
+          declarations =
+            [
+              Logic.Function (full, [ Logic.Int ], Logic.Int);
+              Logic.Function (limited, [ Logic.Int ], Logic.Int);
+            ];
+          facts = [ fact ];
+          goal = Logic.Boolean true;
+        }
+      in
+      let rendered = Logic.show_query query in
+      if
+        not
+          (String.includes ~affix:":pattern ((x0 b0))" rendered
+          && String.includes ~affix:":pattern ((x1 b0))" rendered)
+      then Harness.fail "expected both full and limited triggers:\n%s" rendered);
+  Harness.test "an auto-triggered quantifier over a non-scalar sort adds no limited trigger"
+    (fun () ->
+      let callee = Support.make_top_path "app.main" "holds" in
+      let full = Logic.Symbol.Function { callee; type_arguments = [] }
+      and limited = Logic.Symbol.Limited { callee; type_arguments = [] }
+      and item = variable "v"
+      and value_sort = Logic.Function_sort 1 in
+      let fact =
+        Logic.forall
+          ( [ (item, value_sort) ],
+            Logic.less (Logic.int 0) (Logic.Apply (full, [ Logic.Symbol item ])) )
+      in
+      let query : Logic.query =
+        {
+          declarations =
+            [
+              Logic.Function (full, [ value_sort ], Logic.Int);
+              Logic.Function (limited, [ value_sort ], Logic.Int);
+            ];
+          facts = [ fact ];
+          goal = Logic.Boolean true;
+        }
+      in
+      let rendered = Logic.show_query query in
+      if
+        (not (String.includes ~affix:":pattern ((x0 b0))" rendered))
+        || String.includes ~affix:":pattern ((x1 b0))" rendered
+      then Harness.fail "expected only the full trigger:\n%s" rendered);
+  Harness.test "prune retains a scalar quantified fact reached only through its limited symbol"
+    (fun () ->
+      let callee = Support.make_top_path "app.main" "holds" in
+      let full = Logic.Symbol.Function { callee; type_arguments = [] }
+      and limited = Logic.Symbol.Limited { callee; type_arguments = [] }
+      and index = variable "i" in
+      let fact =
+        Logic.forall
+          ( [ (index, Logic.Int) ],
+            Logic.less (Logic.int 0) (Logic.Apply (full, [ Logic.Symbol index ])) )
+      in
+      let query : Logic.query =
+        {
+          declarations = [];
+          facts = [ fact ];
+          goal = Logic.less (Logic.int 0) (Logic.Apply (limited, [ Logic.int 0 ]));
+        }
+      in
+      let find_signature symbol =
+        if symbol = full || symbol = limited then Some ([ Logic.Int ], Logic.Int) else None
+      in
+      let pruned =
+        Logic.prune ~find_signature ~list_axioms:(fun _ -> []) ~is_written:(fun _ -> false) query
+      in
+      if pruned.facts <> [ fact ] then Harness.fail "prune dropped the fact reached via limited")

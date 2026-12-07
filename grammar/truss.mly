@@ -101,6 +101,8 @@ qualified_upper:
 
 definition:
   | visibility_opt function_definition { () }
+  | visibility PROOF function_definition { () }
+  | PROOF function_definition { () }
   | type_visibility_opt type_definition { () }
   | visibility_opt trait_definition { () }
   | impl_definition { () }
@@ -108,12 +110,14 @@ definition:
   | visibility_opt constant { () }
   | test_definition { () }
   | visibility_opt theorem_definition { () }
-  | law_proof { () }
+
+visibility:
+  | PUBLIC { () }
+  | INTERNAL { () }
 
 visibility_opt:
   | { () }
-  | PUBLIC { () }
-  | INTERNAL { () }
+  | visibility { () }
 
 type_visibility_opt:
   | visibility_opt { () }
@@ -159,6 +163,7 @@ result_opt:
 
 method_signature:
   | FN lower_name generics_opt method_parameters result_opt list(clause) { () }
+  | PROOF FN lower_name generics_opt method_parameters result_opt list(clause) { () }
 
 capability_signature:
   | FN lower_name generics_opt parameters result_opt list(clause) { () }
@@ -386,6 +391,7 @@ impl_member:
   | method_signature newline_opt block { () }
   | TYPE upper_name EQ type_expression { () }
   | CAPABILITY upper_name EQ separated_nonempty_list(COMMA, capability_use) { () }
+  | PROOF lower_name newline_opt block { () }
 
 capability_impl_member:
   | method_signature newline_opt block { () }
@@ -405,9 +411,6 @@ test_definition:
 
 theorem_definition:
   | THEOREM lower_name generics_opt parameters list(clause) newline_opt block { () }
-
-law_proof:
-  | PROOF implemented_trait DOT lower_name FOR type_head newline_opt block { () }
 
 block:
   | LBRACE newline_separated(statement) RBRACE { () }

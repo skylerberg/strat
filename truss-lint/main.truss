@@ -1,4 +1,6 @@
 use codegen.c_compiler
+use codegen.memory_layout
+use mir.mir
 use packages.project
 use packages.standard_sources
 use pipeline
@@ -8,10 +10,10 @@ use standard_library.libc
 use support.diagnostic
 use support.path
 use support.source
+use support.status_line
 use truss_lint.fix
 use truss_lint.lints
 use truss_lint.report
-use truss_lint.status_line
 
 type Options(
   directory: Option[String],
@@ -46,7 +48,7 @@ fn build_parser() -> arguments.Parser {
     help: "When to color the output: auto (the default), always, or never.",
   ).option(
     name: "only",
-    help: "Run only this lint, and repeat the option to run several: ${list_lint_names()}.",
+    help: "Run only this lint, even one that is off by default, and repeat the option to run several: ${list_lint_names()}.",
     repeated: true,
   ).flag(
     name: "list",
@@ -109,7 +111,7 @@ fn parse_options(arguments: List[String]) -> Result[Options, ExitCode]
 
 fn parse_selected_lints(written_names: List[String]) -> Result[List[lints.Lint], String] {
   if written_names.is_empty() {
-    return Ok(lints.Lint.all())
+    return Ok(lints.Lint.list_enabled_by_default())
   }
   var selected_lints: List[lints.Lint] = []
   for written in written_names {
@@ -195,30 +197,24 @@ fn run_lint(
   lint: lints.Lint,
   frontend: pipeline.FrontendOutput,
   system: libc.System,
+  sources: fix.ProjectSources,
   target_packages: List[path.Package],
-  project_packages: List[project.Package],
-  manifests: List[lints.ManifestSource],
+  layouts: mut memory_layout.LayoutEnvironment,
+  mir_table: mut mir.MirTable,
 ) -> List[lints.Finding]
-  uses Panic, RunForever
+  uses Panic, RunForever, status_line.StatusLine
 {
   match lint {
     TooManyParameters => lints.check_parameter_counts(frontend.file_table, frontend.declaration_table, target_packages)
-    LargeType => lints.check_type_sizes(
-      frontend.file_table,
-      frontend.declaration_table,
-      frontend.member_table,
-      frontend.impl_table,
-      frontend.interface_table,
-      system,
-      target_packages,
-    )
+    LargeType => lints.check_type_sizes(frontend.file_table, frontend.declaration_table, mut layouts, target_packages)
+    LargeFrame => lints.check_frame_sizes(frontend, mut mir_table, mut layouts, target_packages)
     NeedlessIndirect => lints.check_indirect_variants(
       frontend.file_table,
       frontend.declaration_table,
       frontend.member_table,
-      frontend.impl_table,
       frontend.interface_table,
       system,
+      mut layouts,
       target_packages,
     )
     WideParameter => lints.check_field_reads(
@@ -228,21 +224,27 @@ fn run_lint(
       frontend.inferences,
       target_packages,
     )
-    NeedlessCopy => lints.check_copies(
+    TableLookupParameters => lints.check_table_lookups(
       frontend.file_table,
       frontend.declaration_table,
       frontend.member_table,
-      frontend.impl_table,
       frontend.interface_table,
+      frontend.intrinsic_table,
       frontend.inferences,
       target_packages,
+    )
+    NeedlessCopy => lints.check_copies(
+      frontend,
+      mut mir_table,
+      sources.packages,
+      target_packages,
+      report_progress: fn(progress) { show_frontend_progress(progress) },
     )
     UnusedGrant => {
       let package_uses = lints.collect_package_uses(
         frontend.file_table,
         frontend.declaration_table,
         frontend.member_table,
-        frontend.impl_table,
         frontend.interface_table,
         frontend.inferences,
         target_packages,
@@ -252,10 +254,46 @@ fn run_lint(
         frontend.package_graph,
         frontend.declaration_table,
         package_uses,
-        project_packages,
-        manifests,
+        list_project_packages(sources.packages, target_packages),
+        sources.manifests,
       )
     }
+    CrashOnlyParameter => lints.check_crash_only_parameters(
+      frontend.file_table,
+      frontend.declaration_table,
+      frontend.intrinsic_table,
+      frontend.inferences,
+      target_packages,
+    )
+    ReimplementedStandardFunction => lints.check_reimplemented_functions(
+      frontend.file_table,
+      frontend.declaration_table,
+      frontend.member_table,
+      frontend.inferences,
+      target_packages,
+    )
+    RedundantSetLookup => lints.check_redundant_set_lookups(
+      frontend.file_table,
+      frontend.declaration_table,
+      frontend.inferences,
+      target_packages,
+    )
+    QuadraticListContains => lints.check_quadratic_list_contains(
+      frontend.file_table,
+      frontend.declaration_table,
+      frontend.inferences,
+      target_packages,
+    )
+    IndexLoop => lints.check_index_loops(frontend.file_table, frontend.declaration_table, frontend.inferences, target_packages)
+    ParallelLists => lints.check_parallel_lists(frontend.file_table, frontend.declaration_table, frontend.inferences, target_packages)
+    NeedlessPublic => lints.check_public_definitions(
+      frontend.file_table,
+      frontend.declaration_table,
+      frontend.package_graph,
+      frontend.resolutions,
+      frontend.inferences,
+      target_packages,
+    )
   }
 }
 
@@ -263,16 +301,22 @@ fn list_findings(
   frontend: pipeline.FrontendOutput,
   system: libc.System,
   selected_lints: List[lints.Lint],
+  sources: fix.ProjectSources,
   target_packages: List[path.Package],
-  project_packages: List[project.Package],
-  manifests: List[lints.ManifestSource],
 ) -> List[lints.Finding]
   uses Panic, RunForever, status_line.StatusLine
 {
+  var layouts = memory_layout.LayoutEnvironment.create(
+    system,
+    compute_shape: fn(type_value) {
+      lints.compute_shape_with_empty_todo_types(frontend.declaration_table, frontend.member_table, frontend.interface_table, type_value)
+    },
+  )
+  var mir_table = mir.MirTable.default()
   var findings: List[lints.Finding] = []
   for lint in selected_lints {
     status_line.StatusLine.show_activity("linting ${lint.name()}")
-    mut findings.append(run_lint(lint, frontend, system, target_packages, project_packages, manifests))
+    mut findings.append(run_lint(lint, frontend, system, sources, target_packages, mut layouts, mut mir_table))
   }
   findings
 }
@@ -307,14 +351,13 @@ fn check_and_lint(
   )
   let frontend = match own checked {
     Ok(output) => own output
-    Err(syntax_errors) => return Err(render_errors(syntax_errors.sources, syntax_errors.diagnostics, is_colored))
+    Err(frontend_errors) => return Err(render_errors(frontend_errors.sources, frontend_errors.diagnostics, is_colored))
   }
   if pipeline.has_errors(frontend.diagnostics) {
     let reported_sources = pipeline.list_reported_sources(frontend.file_table, frontend.diagnostics)
     return Err(render_errors(reported_sources, frontend.diagnostics, is_colored))
   }
-  let project_packages = list_project_packages(sources.packages, target_packages)
-  let findings = list_findings(frontend, system, selected_lints, target_packages, project_packages, sources.manifests)
+  let findings = list_findings(frontend, system, selected_lints, sources, target_packages)
   Ok(lints.group_by_file(own findings, frontend.file_table, sources.manifests))
 }
 
@@ -403,7 +446,7 @@ fn lint_project(options: Options, is_output_colored: Bool, is_error_colored: Boo
   let sources = fix.ProjectSources(packages: own all_packages, own manifests)
   let file_findings = match check_and_lint(sources, target_packages, system, options.selected_lints, is_error_colored) {
     Ok(linted) => own linted
-    Err(_) => return report_cannot_run("the packages have errors; `truss check` reports them", is_error_colored)
+    Err(errors) => return report_cannot_run("the packages have errors:\n${errors}", is_error_colored)
   }
   if !options.is_fixing {
     print_report(report.render(file_findings, root, working_directory, options.format, is_output_colored, linted_file_count, fix_summary: None))
@@ -437,15 +480,6 @@ fn lint_project(options: Options, is_output_colored: Bool, is_error_colored: Boo
   exit_for(outcome.file_findings)
 }
 
-fn measure_terminal_width() -> UInt64
-  uses Console, Handles
-{
-  match Console.terminal().size() {
-    Ok(size) if size.columns > 1 => UInt64.from(size.columns) - 1
-    _ => 79
-  }
-}
-
 fn main(arguments: List[String]) -> ExitCode
   uses Clock, Console, Environment, FileRead, FileWrite, Handles, Panic, Random, RunForever
 {
@@ -469,7 +503,7 @@ fn main(arguments: List[String]) -> ExitCode
   var terminal_status_line = status_line.TerminalStatusLine.create(
     is_shown: is_error_terminal && !color_environment.is_dumb_terminal(),
     is_colored: is_error_colored,
-    width: measure_terminal_width(),
+    width: status_line.measure_terminal_width(),
     started: started,
   )
   provide mut terminal_status_line {

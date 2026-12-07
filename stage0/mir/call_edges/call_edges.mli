@@ -74,13 +74,7 @@ type type_use = { type_ : Types.ty; origin : Source.origin option }
 type instance_use = { used : type_use; dependencies : Path.t list }
 
 val list_instance_uses : lookups -> Path.t -> instance_use list
-
-val list_law_proofs :
-  lookups ->
-  Path.package ->
-  Types.trait_reference ->
-  Types.ty ->
-  (string * Path.key * Types.substitution) list
+val list_law_proofs : lookups -> Path.t -> (string * Path.key) list
 
 type assumed_laws = {
   impl : Path.t;
@@ -94,7 +88,7 @@ val list_assumed_laws : lookups -> Path.t -> assumed_laws list
 val list_assumed_paths : lookups -> Path.t -> Path.t list
 val resolve_node : lookups -> Path.t -> Types.substitution -> Path.t
 val list_path_edges : lookups -> Path.t -> Path.t list
-val is_specification_only : lookups -> Path.t -> bool
+val is_proof_only : lookups -> Path.t -> bool
 val has_abort_site : lookups -> Path.t -> bool
 
 val body_may_abort :

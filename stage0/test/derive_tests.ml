@@ -39,6 +39,10 @@ let () =
             \  table.length()\n\
              }\n" );
         ]);
+  Harness.test "a generic type deriving Hash and Ordered keeps tiebreak independent of Ordered"
+    (fun () ->
+      Support.expect_no_diagnostics ~check:check_bodies
+        [ ("app.main", Fixtures.Derive.generic_deriving_hash_and_ordered) ]);
   Harness.test "a derived method's type parameter cannot shadow a type of its module" (fun () ->
       Support.expect_no_diagnostics ~check:check_bodies
         [

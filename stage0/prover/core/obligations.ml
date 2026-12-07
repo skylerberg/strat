@@ -83,7 +83,7 @@ let oblige_isolated ?cited ?(transform = Fun.id) (symbolic_state : State.symboli
     (symbolic_state.makes_obligations || is_in_law_proof symbolic_state)
     && not (is_skipped_by_policy symbolic_state obligation)
   then begin
-    let isolated_query = Query.create () in
+    let isolated_query = Query.create ~is_hidden:(Query.is_hidden symbolic_state.query) in
     let isolated_base =
       State.without_obligations
         (State.make_empty_state ~substitution:symbolic_state.substitution ~is_ghost:true
@@ -99,7 +99,7 @@ let oblige_isolated ?cited ?(transform = Fun.id) (symbolic_state : State.symboli
       (make_obligation isolated location obligation goal)
   end
 
-let oblige ?cited ?(is_proven_by_evaluation = false) ?holds_when ?under
+let oblige_goal ~is_refutable ?cited ?(is_proven_by_evaluation = false) ?holds_when ?under
     (symbolic_state : State.symbolic_state) location obligation goal =
   let condition = Option.value under ~default:symbolic_state.condition in
   if is_skipped_by_policy ?holds_when symbolic_state obligation then
@@ -110,12 +110,14 @@ let oblige ?cited ?(is_proven_by_evaluation = false) ?holds_when ?under
       | Logic.Boolean _ -> false
       | _ ->
           (not is_proven_by_evaluation) && symbolic_state.makes_obligations
-          && (not
-                (Logic.mentions symbolic_state.bound goal
-                || Logic.mentions symbolic_state.bound condition))
           && Query.holds symbolic_state.query ~under:condition goal
     in
-    if is_held then Facts.assume ~under:condition symbolic_state goal
+    if is_held then
+      begin if
+        not
+          (Logic.mentions symbolic_state.bound goal || Logic.mentions symbolic_state.bound condition)
+      then Facts.assume ~under:condition symbolic_state goal
+      end
     else
       match
         make_deferred_under ~condition ?holds_when symbolic_state location obligation
@@ -124,9 +126,23 @@ let oblige ?cited ?(is_proven_by_evaluation = false) ?holds_when ?under
              goal)
       with
       | Some obligation ->
-          Query.add_obligation symbolic_state.query { obligation with cited };
-          Facts.assume ~under:condition symbolic_state goal
+          Query.add_obligation symbolic_state.query
+            {
+              obligation with
+              cited;
+              refutation = (if is_refutable then obligation.refutation else None);
+            };
+          if is_refutable then Facts.assume ~under:condition symbolic_state goal
       | None -> ()
+
+let oblige ?cited ?is_proven_by_evaluation ?holds_when ?under symbolic_state location obligation
+    goal =
+  oblige_goal ~is_refutable:true ?cited ?is_proven_by_evaluation ?holds_when ?under symbolic_state
+    location obligation goal
+
+let reject ?cited ?holds_when symbolic_state location obligation =
+  oblige_goal ~is_refutable:false ?cited ?holds_when symbolic_state location obligation
+    (Logic.Boolean false)
 
 let oblige_ghost_check ?holds_when (symbolic_state : State.symbolic_state)
     (reason : Mir.ghost_reason) ~moment ~written goal =
@@ -145,7 +161,6 @@ let check_ruled_out_uses (symbolic_state : State.symbolic_state) origin uses =
            ~current:symbolic_state.environment.current
            ~condition:symbolic_state.environment.condition capability uses ->
       let location = Facts.locate symbolic_state origin in
-      oblige symbolic_state location
+      reject symbolic_state location
         (Uses_where_ruled_out { capability; call = { at = location; callee = None }; condition })
-        (Logic.Boolean false)
   | Some _ | None -> ()

@@ -42,10 +42,7 @@ let is_constant_expression (code : Mir.t) =
     code;
   not !calls_function
 
-let is_computed_constant (interface : Interface.Lookups.t) path code =
-  (not (is_constant_expression code))
-  && Option.is_none
-       (Types.find_specification_only_type (Interface.Definition.read_constant_type interface path))
+let is_computed_constant code = not (is_constant_expression code)
 
 let make_catalog_dependency (environment : State.environment) (dependency : Call_edges.dependency) :
     Catalog.Prover.dependency =
@@ -70,9 +67,8 @@ let reject_constant_cycle (symbolic_state : State.symbolic_state) ~is_constant (
     List.iter
       (fun (dependency : Call_edges.dependency) ->
         let reject cyclic =
-          Obligations.oblige symbolic_state (Node dependency.origin)
+          Obligations.reject symbolic_state (Node dependency.origin)
             (Constant_cycle { cyclic; dependency = make_catalog_dependency environment dependency })
-            (Logic.Boolean false)
         in
         match
           (is_in_recursion_group environment dependency.path, is_constant, dependency.default)
@@ -90,7 +86,12 @@ let list_inductive_heads (lookups : Lookups.t) node =
       match member with
       | Impl _ -> (
           match Interface.Definition.find_impl_interface lookups.interface member with
-          | Some impl when Size_change.holds_itself lookups.interface impl.for_type -> (
+          | Some impl
+            when Size_change.holds_itself lookups.interface impl.for_type
+                 && not
+                      (Well_known.is Equal impl.implements.trait
+                      && Interface.Properties.is_structural_equal lookups.interface impl.for_type)
+            -> (
               match Types.strip_view impl.for_type with Named { path; _ } -> Some path | _ -> None)
           | Some _ | None -> None)
       | Top _ | Method _ | Member_constant _ | Default _ | Test _ | Law_proof _ | Unresolved _ ->
@@ -262,5 +263,4 @@ let list_circular_proofs (symbolic_state : State.symbolic_state) =
   @ if proves_laws symbolic_state.environment then [] else list_circular_contracts symbolic_state
 
 let reject_circular_proof symbolic_state (circular : circular_proof) =
-  Obligations.oblige symbolic_state circular.location (Circular_proof circular.proof)
-    (Logic.Boolean false)
+  Obligations.reject symbolic_state circular.location (Circular_proof circular.proof)

@@ -29,9 +29,6 @@ module Symbol : sig
     | Capacity of Types.ty
     | Range_of of Types.ty
     | Model of Types.ty
-    | Slack of Types.ty
-    | Potential of Types.ty
-    | Potential_measure of Types.ty
     | Block_bytes of { type_ : Types.ty; variant : string option }
     | Callback_cost of { metric : Language.Metric.t; sort : sort }
     | Method_cost of {
@@ -135,6 +132,7 @@ val ( ||| ) : term -> term -> term
 val ( ==> ) : term -> term -> term
 val not_ : term -> term
 val equal : term -> term -> term
+val is : symbol -> term -> term
 val ite : term -> term -> term -> term
 val negate : term -> term
 val add : term -> term -> term
@@ -180,8 +178,17 @@ val prune :
 val declare_derived :
   find_signature:(symbol -> (sort list * sort) option) ->
   list_constructors:(Types.ty -> (symbol * (symbol * sort) list) list option) ->
+  is_hidden:(Types.ty -> bool) ->
   query ->
   query
+
+module Hidden_members : sig
+  type t
+
+  val create : is_hidden:(Types.ty -> bool) -> t
+  val is_hidden : t -> Types.ty -> bool
+  val is_mentioned_in : t -> term -> bool
+end
 
 val list_conjunct_queries : query -> query list
 val show_term : term -> string

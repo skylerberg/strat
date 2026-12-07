@@ -202,7 +202,7 @@ module Snippet = struct
     | Keyword (Public | Internal | Type | Trait | Impl | Capability | Test | Theorem), _ -> true
     | Keyword Fn, (Lower _ | Upper _) -> true
     | Lower "tuple", Keyword Type -> true
-    | Keyword Proof, Upper _ -> true
+    | Keyword Proof, (Upper _ | Keyword Fn) -> true
     | Keyword Let, Upper _ -> (
         match read_kind 2 with Punctuation (Dot | Open Square) -> true | _ -> false)
     | _ -> false

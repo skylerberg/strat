@@ -80,9 +80,15 @@ let rec compute_place_type (symbolic_state : State.symbolic_state) run (place : 
       in
       let base_type = compute_place_type symbolic_state run base in
       let find_field_type variant field =
-        match Encoding.find_field_type symbolic_state.environment base_type variant field with
+        match
+          Option.bind
+            (Option.bind
+               (Encoding.find_representation symbolic_state.environment base_type)
+               (List.assoc_opt variant))
+            (List.assoc_opt field)
+        with
         | Some field_type -> Encoding.substitute_type symbolic_state field_type
-        | None -> Facts.raise_unsupported Whole_definition (Field field)
+        | None -> Facts.raise_bug "`%s` has no field `%s`" (Types.show base_type) field
       in
       match List.nth place.Mir.projections (List.length place.Mir.projections - 1) with
       | Field field -> find_field_type None field
@@ -155,8 +161,6 @@ let rec read_resolved (symbolic_state : State.symbolic_state) run (place : Mir.p
         let base_type = compute_place_type symbolic_state run base in
         let projected = { place with Mir.projections = prefix @ [ projection ] } in
         let project_field variant field =
-          if Encoding.find_constructors symbolic_state.environment base_type = None then
-            Facts.raise_unsupported Whole_definition (Hidden_field_of base_type);
           Values.project_field symbolic_state base_type variant field
             (compute_place_type symbolic_state run projected)
             term
@@ -244,12 +248,7 @@ let write_resolved (symbolic_state : State.symbolic_state) run (place : Mir.plac
             in
             let element = rebuilt replaced in
             if rest <> [] then check_element symbolic_state ~origin part_type element;
-            let after =
-              Intrinsics.write_sequence_element symbolic_state base_type whole index element
-            in
-            Potentials.assume_element_potential_change symbolic_state base_type ~before:whole ~after
-              ~replaced ~written:element;
-            after
+            Intrinsics.write_sequence_element symbolic_state base_type whole index element
         | Range { node; start; stop; origin; _ } ->
             let _, viewed, start, stop =
               Intrinsics.apply_range symbolic_state ~node { origin; type_ = part_type } ~base_type
@@ -303,7 +302,7 @@ let write_through (symbolic_state : State.symbolic_state) run (place : Mir.place
 let check_changed_element (symbolic_state : State.symbolic_state) ~origin element_type element =
   Validity.check_valid symbolic_state
     (Facts.locate symbolic_state origin)
-    element_type element ~deep:true ~moment:Element_changed
+    element_type element ~moment:Element_changed
 
 let write_place (symbolic_state : State.symbolic_state) run place new_value =
   write_through symbolic_state run place ~check_element:check_changed_element new_value
@@ -365,8 +364,6 @@ let compute_changes ?(also = []) (environment : State.environment) run
                 {
                   State.root;
                   root_description = describe_root symbolic_state run.infos.(local);
-                  declared_root_type =
-                    Encoding.substitute_declared_type symbolic_state run.infos.(local).type_;
                   fields = Mir.list_leading_fields place.Mir.projections;
                 }
             else None
@@ -386,12 +383,7 @@ let compute_changes ?(also = []) (environment : State.environment) run
       @ List.concat_map list_parts also
       @ List.map
           (fun ghost : State.changed_part ->
-            {
-              root = Ghost ghost;
-              root_description = Compiler_local;
-              declared_root_type = find_ghost_type symbolic_state ghost;
-              fields = [];
-            })
+            { root = Ghost ghost; root_description = Compiler_local; fields = [] })
           (Mir.list_assigned_ghosts blocks))
   in
   List.filter
@@ -460,8 +452,6 @@ let evaluate_call_values (symbolic_state : State.symbolic_state) run ~at (callee
                  origin = find_operand_origin value;
                  passed_place = find_argument_place run mode value;
                  type_ = compute_operand_type symbolic_state value;
-                 declared_type =
-                   Encoding.substitute_declared_type symbolic_state (Mir.extract_operand_type value);
                  term =
                    State.reading_callback symbolic_state (fun reading ->
                        read_operand reading run value);
@@ -551,7 +541,7 @@ let record_todo (symbolic_state : State.symbolic_state) origin =
   if symbolic_state.is_ghost then Values.note_unfinished symbolic_state
 
 let oblige_unreachable symbolic_state location =
-  Obligations.oblige symbolic_state location Unreachable_reached (Logic.Boolean false)
+  Obligations.reject symbolic_state location Unreachable_reached
 
 let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rvalue)
     ~(site : Invocation.site) =
@@ -568,12 +558,9 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
   | Not inner -> (symbolic_state, Logic.not_ (translate_operand inner))
   | Is_variant { place; variant } ->
       let ty = compute_place_type symbolic_state run place in
-      if Encoding.find_constructors symbolic_state.environment ty = None then
-        Facts.raise_unsupported location (Hidden_variant_of ty);
       ( symbolic_state,
-        Logic.Is
-          (Encoding.make_constructor_symbol ty (Some variant), read_place symbolic_state run place)
-      )
+        Encoding.test_variant symbolic_state.environment symbolic_state.query ty variant
+          (read_place symbolic_state run place) )
   | Copy copied_operand ->
       let declared =
         Encoding.substitute_declared_type symbolic_state (Mir.extract_operand_type copied_operand)
@@ -839,34 +826,19 @@ and read_provide (symbolic_state : State.symbolic_state) run origin target provi
       Validity.check_valid symbolic_state argument_location
         (Encoding.substitute_type symbolic_state implementation.type_)
         (read_operand symbolic_state run implementation.value)
-        ~deep:true
         ~moment:(When_passed { at = location; callee = None }))
     provided;
-  let provider_potential =
-    lazy
-      (List.fold_left
-         (fun total (implementation : Mir.provided) ->
-           Logic.add total
-             (Potentials.compute_potential symbolic_state
-                (Encoding.substitute_type symbolic_state implementation.type_)
-                (read_operand (State.without_obligations symbolic_state) run implementation.value)))
-         Costs.zero provided)
-  in
   State.run_providing symbolic_state provided (fun ~pop inside_provide ->
       let refresh (inside : State.symbolic_state) =
         pop
-          (Potentials.spend_provided
-             (List.fold_left
-                (fun symbolic_state place ->
-                  let root =
-                    { (expand_place symbolic_state run place) with Mir.projections = [] }
-                  in
-                  refresh_place symbolic_state
-                    (compute_place_type symbolic_state run root)
-                    (make_passed_place run root))
-                inside
-                (Mir.list_mut_provided_places provided))
-             provider_potential)
+          (List.fold_left
+             (fun symbolic_state place ->
+               let root = { (expand_place symbolic_state run place) with Mir.projections = [] } in
+               refresh_place symbolic_state
+                 (compute_place_type symbolic_state run root)
+                 (make_passed_place run root))
+             inside
+             (Mir.list_mut_provided_places provided))
       in
       let read = read_providing run ~refresh (fun () -> read_block inside_provide run body) in
       write_assignment run target (Option.map (fun (after, term) -> (refresh after, term)) read))
@@ -1199,9 +1171,6 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
         (fun symbolic_state ->
           compute_changes ~also:iterated symbolic_state.environment run symbolic_state
             [ loop_bindings; body ]);
-      compute_changed_by_body =
-        (fun symbolic_state ->
-          compute_changes symbolic_state.environment run symbolic_state [ loop_bindings; body ]);
       run_body;
       bind_parts = (fun symbolic_state -> bind_parts symbolic_state run);
     }
@@ -1262,7 +1231,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
                 Validity.check_valid symbolic_state
                   (Facts.locate symbolic_state info.origin)
                   (Encoding.substitute_type symbolic_state info.type_)
-                  term ~deep:true ~moment
+                  term ~moment
             | _ -> ())
           locals;
       let symbolic_state =

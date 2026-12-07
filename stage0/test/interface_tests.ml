@@ -58,9 +58,10 @@ let () =
   Harness.test "a public signature cannot mention a private type" (fun () ->
       expect_one_diagnostic Fixtures.Interface.public_function_taking_a_private_type
         "types.private_in_public");
-  Harness.test "a method must be in its type's package" (fun () ->
+  Harness.test "a method and member constant must be in their type's module" (fun () ->
       expect_one_diagnostic "fn Int64.double(self) -> Int64 { todo }\n"
-        "types.method_outside_package");
+        "types.method_outside_module";
+      expect_one_diagnostic "let Int64.answer: Int64 = 42\n" "types.method_outside_module");
   Harness.test "main must have its fixed signature" (fun () ->
       expect_one_diagnostic ~file:"app" "fn main() -> ExitCode { todo }\n" "types.main_signature");
   Harness.test "main with its fixed signature is accepted" (fun () ->
@@ -452,10 +453,6 @@ let () =
       expect_signature_mismatch
         Fixtures.Interface.walk_impl_dropping_the_time_clause_of_its_callback
         ~declared:"`each(self, visit: (fn(Int64) cost time O(1)))`");
-  Harness.test "an impl's callback type cannot drop `amortized` from its trait's cost" (fun () ->
-      expect_signature_mismatch
-        Fixtures.Interface.walk_impl_dropping_amortized_from_the_cost_of_its_callback
-        ~declared:"`each(self, visit: (fn(Int64) cost amortized time O(1)))`");
   Harness.test "an impl's callback type cannot bound the allocations that its trait's does not"
     (fun () ->
       expect_signature_mismatch
@@ -863,6 +860,27 @@ let () =
       | Some output when Types.equal output int64 -> ()
       | Some output -> Harness.fail "output %s" (Types.show output)
       | None -> Harness.fail "no impl");
+  Harness.test "normalizing a projection normalizes its trait's arguments" (fun () ->
+      let packages = Support.setup [] in
+      let element_of_list : Types.ty =
+        Projection { base = list int64; trait = trait "Iterable" []; name = "Element" }
+      in
+      let projection : Types.ty =
+        Projection
+          {
+            base = Parameter { owner = app "f"; name = "Value" };
+            trait = trait "Add" [ element_of_list ];
+            name = "Output";
+          }
+      in
+      match
+        Interface.Impls.normalize (make_interface packages)
+          ~list_bounds:Interface.Impls.list_no_bounds projection
+      with
+      | Projection { trait = { trait_arguments = [ Type argument ]; _ }; _ }
+        when Types.equal argument int64 ->
+          ()
+      | normalized -> Harness.fail "normalized to %s" (Types.show normalized));
   Harness.test "Int64 does not implement Add[Int32]" (fun () ->
       let packages = Support.setup [] in
       if
@@ -1021,30 +1039,19 @@ let () =
 
 let () =
   let monoid = Fixtures.Interface.monoid in
-  Harness.test "a law's proof names a law of its trait and a type that implements the trait"
-    (fun () ->
-      expect_no_diagnostics [ ("app.main", monoid ^ "proof Joined.associative for Meters {\n}\n") ];
+  let meters_impl proof =
+    monoid
+    ^ Printf.sprintf
+        "\nimpl Joined for Meters {\n  fn join(self, other: Meters) -> Meters { todo }\n%s}\n" proof
+  in
+  Harness.test "a law's proof names a law of its trait" (fun () ->
+      expect_no_diagnostics [ ("app.main", meters_impl "  proof associative {}\n") ];
+      expect_one_diagnostic (meters_impl "  proof commutative {}\n") "types.unknown_member";
       expect_one_diagnostic
-        (monoid ^ "proof Joined.commutative for Meters {\n}\n")
-        "types.unknown_member";
-      expect_one_diagnostic (monoid ^ "proof Joined.associative for Feet {\n}\n") "types.no_impl");
-  let boxed = monoid ^ Fixtures.Interface.boxed in
-  Harness.test
-    "a law's proof for a generic impl names the impl's type with its own generic parameters"
-    (fun () ->
-      expect_no_diagnostics
-        [ ("app.main", boxed ^ "proof Joined.associative for Box[Element: Joined] {\n}\n") ]);
-  Harness.test "a law's proof gives a generic parameter the bounds that the impl requires"
-    (fun () ->
-      expect_one_diagnostic
-        (boxed ^ "proof Joined.associative for Box[Item] {\n}\n")
-        "types.no_impl");
-  Harness.test "a law's proof cannot assume a bound that the impl does not require" (fun () ->
-      expect_one_diagnostic
-        (boxed ^ "proof Joined.associative for Box[Item: Joined + Equal] {\n}\n")
-        "types.unsatisfied_bound");
-  Harness.test "a law's proof names every generic parameter of its type" (fun () ->
-      expect_one_diagnostic (boxed ^ "proof Joined.associative for Box {\n}\n") "types.arity")
+        (meters_impl "  proof associative {}\n  proof associative {}\n")
+        "resolve.duplicate_definition");
+  Harness.test "a law's proof inside a generic impl inherits the impl's generic parameters"
+    (fun () -> expect_no_diagnostics [ ("app.main", monoid ^ "\n" ^ Fixtures.Interface.boxed) ])
 
 let () =
   Harness.test "a type that contains itself with growing arguments does not hang" (fun () ->
@@ -1164,7 +1171,34 @@ let () =
   Harness.test "a trait that restates a method is implemented where the method's impl is written"
     (fun () ->
       expect_one_diagnostic Fixtures.Interface.impl_of_a_restating_trait_for_another_packages_method
-        "types.missing_required_impl" ~says:"`Drained` adds clauses to `standard.core.Cursor.next`");
+        "types.missing_required_impl" ~says:"`Drained` adds clauses to `standard.core.Cursor.next`";
+      let packages =
+        Support.setup
+          [
+            ( "app.cursor",
+              "use standard.core\n\n\
+               public type Countdown(remaining: UInt64)\n\n\
+               impl core.Cursor for Countdown {\n\
+              \  type Element = UInt64\n\n\
+              \  fn next(mut self) -> Option[UInt64] {\n\
+              \    None\n\
+              \  }\n\
+               }\n" );
+            ( "app.main",
+              "use app.cursor\n\
+               use standard.core\n\n\
+               public trait Drained: core.Cursor {\n\
+              \  fn next(mut self) -> Option[Self.Element]\n\
+              \    uses Self.Uses\n\
+              \    cost time O(1)\n\
+               }\n\n\
+               impl Drained for cursor.Countdown {}\n" );
+          ]
+      in
+      let diagnostics = check packages (Support.parse_file "app.main") in
+      match Support.list_codes diagnostics with
+      | [ "types.missing_required_impl" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
   Harness.test "a definition may name a type whose bound needs the definition" (fun () ->
       List.iter
         (fun text -> expect_no_diagnostics [ ("app.main", text) ])
@@ -1453,6 +1487,8 @@ let () =
     \  derives ViewByValue\n";
   expect_accepted "a header with an `indirect` variant derives `ViewByValue`"
     "type Chain =\n  | End\n  | indirect Link(label: String, next: Chain)\n  derives ViewByValue\n";
+  expect_accepted "a header whose field nests a wrapper in a wrapper derives `ViewByValue`"
+    "type Label(text: Option[Option[String]])\n  derives ViewByValue\n";
   expect_rejected "an opaque type that holds its type parameter directly cannot be a wrapper"
     "public opaque type Tagged[Value](value: Value)\n  derives ViewByValue\n"
     ~says:"other packages cannot see the hidden field";
@@ -1468,3 +1504,52 @@ let () =
   expect_rejected "a wrapper with an `indirect` variant cannot derive `ViewByValue`"
     "type Boxed[Value] =\n  | Empty\n  | indirect Held(value: Value)\n  derives ViewByValue\n"
     ~says:"The variant `Held` is `indirect`"
+
+let () =
+  let set_up_join app_text =
+    Support.setup
+      ~dependencies:[ ("app", "lib") ]
+      [
+        ("lib.join", "public trait Join[Left, Right] {}\n");
+        ("app.main", "use lib.join\n\ntype Local(count: Int64)\n\n" ^ app_text);
+      ]
+  in
+  let find_join packages type_ arguments =
+    Interface.Impls.find_evidence (make_interface packages)
+      ~list_bounds:Interface.Impls.list_no_bounds type_
+      {
+        trait = Top { module_ = Support.parse_module "lib.join"; name = "Join" };
+        trait_arguments = List.map (fun argument -> Types.Type argument) arguments;
+        associated = [];
+      }
+  in
+  let local = Types.make_named (app "Local") [] in
+  Harness.test "an impl that breaks the location rule implements nothing" (fun () ->
+      let packages = set_up_join "impl join.Join[Element, Int64] for Option[Element] {}\n" in
+      if Option.is_some (find_join packages (option local) [ local; int64 ]) then
+        Harness.fail "found an impl");
+  Harness.test "an impl placed by a trait argument is found through that argument" (fun () ->
+      let packages = set_up_join "impl join.Join[Local, Element] for Option[Element] {}\n" in
+      if Option.is_none (find_join packages (option int64) [ local; int64 ]) then
+        Harness.fail "no impl");
+  Harness.test "an impl placed by a trait argument is not found while that argument is unknown"
+    (fun () ->
+      let packages =
+        set_up_join
+          "type Other(count: Int64)\n\nimpl join.Join[Local, Element] for Option[Element] {}\n"
+      in
+      let other = Types.make_named (app "Other") [] in
+      if Option.is_some (find_join packages (option other) [ Types.Variable 0; other ]) then
+        Harness.fail "found an impl");
+  Harness.test "an impl method must match its trait's proof modifier" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.impl_method_missing_proof_modifier
+        "types.signature_mismatch"
+        ~says:
+          "`measure` must have the signature `proof fn measure(self) -> Int64` that `Measure` \
+           declares.");
+  Harness.test "a public type with cost potential must be opaque" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.public_non_opaque_type_with_potential
+        "types.potential_requires_opaque" ~says:"must be `public opaque type`");
+  Harness.test "cost amortized is rejected outside methods of a type with cost potential" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.amortized_free_function
+        "types.amortized_without_potential" ~says:"declares `cost potential`")

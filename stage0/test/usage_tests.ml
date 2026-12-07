@@ -64,6 +64,10 @@ let () =
       expect_one_diagnostic Fixtures.Usage.statement_after_endless_loop "usage.unreachable_code");
   Harness.test "code after a loop that breaks is reachable" (fun () ->
       expect_fine Fixtures.Usage.statement_after_loop_that_breaks);
+  Harness.test "code after a loop that an inner loop's condition breaks is reachable" (fun () ->
+      expect_fine Fixtures.Usage.statement_after_loop_that_an_inner_condition_breaks);
+  Harness.test "code after a loop that an inner loop's iterable breaks is reachable" (fun () ->
+      expect_fine Fixtures.Usage.statement_after_loop_that_an_inner_iterable_breaks);
   Harness.test "code after todo is not unreachable" (fun () ->
       expect_fine Fixtures.Usage.statement_after_todo);
   Harness.test "if false is not reported" (fun () ->

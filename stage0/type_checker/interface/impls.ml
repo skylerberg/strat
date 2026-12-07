@@ -201,7 +201,9 @@ let list_added_clauses lookups (path : Path.t) =
                           }
                       else None)
               | _ -> None)
-            (list_impls_for_type lookups head module_.package))
+            (List.filter
+               (fun (_, restating_impl) -> Path.locate_module restating_impl = module_)
+               (list_impls_for_type lookups head module_.package)))
   | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _
     ->
       []
@@ -314,20 +316,58 @@ let find_built_in_solution : Properties.decision -> solution option = function
   | Depends_on open_type -> Some (Accepted open_type)
 
 let list_candidate_impls lookups ~head (wanted : Types.trait_reference) =
-  let packages =
+  let modules =
     List.sort_uniq compare
-      (Path.locate_package wanted.trait :: Path.locate_package head
+      (Well_known.locate_home_module wanted.trait
+      :: Well_known.locate_home_module head
       :: List.filter_map
            (function
-             | Types.Type (Types.Named { path; _ }) -> Some (Path.locate_package path) | _ -> None)
+             | Types.Type (Types.Named { path; _ }) -> Some (Well_known.locate_home_module path)
+             | _ -> None)
            wanted.trait_arguments)
   in
-  List.concat_map
-    (fun package -> list_impls_of_trait_for_type lookups ~trait:wanted.trait ~type_:head package)
-    packages
+  let packages =
+    List.sort_uniq compare (List.map (fun (module_ : Path.module_) -> module_.package) modules)
+  in
+  List.filter
+    (fun impl_path -> List.mem (Path.locate_module impl_path) modules)
+    (List.concat_map
+       (fun package -> list_impls_of_trait_for_type lookups ~trait:wanted.trait ~type_:head package)
+       packages)
 
 let list_impl_variables (impl : Types.impl_interface) =
   List.map (fun (generic : Types.generic) -> generic.generic) impl.impl_generics
+
+type placement = By_trait_or_type | By_arguments of int list | Misplaced
+
+let find_placement (impl : Types.impl_interface) ~(module_ : Path.module_) =
+  let is_in_module path = Well_known.locate_home_module path = module_ in
+  let is_type_in_module =
+    match impl.for_type with Types.Named { path; _ } -> is_in_module path | _ -> false
+  in
+  if is_in_module impl.implements.trait || is_type_in_module then By_trait_or_type
+  else
+    match
+      List.filter_map Fun.id
+        (List.mapi
+           (fun index -> function
+             | Types.Type (Types.Named { path; _ }) when is_in_module path -> Some index | _ -> None)
+           impl.implements.trait_arguments)
+    with
+    | [] -> Misplaced
+    | positions -> By_arguments positions
+
+let admits_reference placement (wanted : Types.trait_reference) =
+  match placement with
+  | By_trait_or_type -> true
+  | Misplaced -> false
+  | By_arguments positions ->
+      List.exists
+        (fun index ->
+          match List.nth_opt wanted.trait_arguments index with
+          | Some (Types.Type argument) -> not (Types.is_open_type argument)
+          | _ -> false)
+        positions
 
 type matched_impl = {
   impl_path : Path.t;
@@ -335,20 +375,38 @@ type matched_impl = {
   substitution : Types.substitution;
 }
 
-let list_matching_impls lookups type_ (wanted : Types.trait_reference) =
+let list_matching_impls ?visible_packages lookups type_ (wanted : Types.trait_reference) =
+  let candidates =
+    Option.fold ~none:[]
+      ~some:(fun head ->
+        match visible_packages with
+        | Some packages ->
+            List.concat_map
+              (fun package ->
+                list_impls_of_trait_for_type lookups ~trait:wanted.trait ~type_:head package)
+              packages
+        | None -> list_candidate_impls lookups ~head wanted)
+      (find_head type_)
+  in
   List.filter_map
     (fun impl_path ->
       Option.bind (Definition.find_impl_interface lookups impl_path) (fun impl ->
-          let variables = list_impl_variables impl in
-          Option.map
-            (fun substitution -> { impl_path; impl; substitution })
-            (Option.bind (match_type ~variables Types.no_substitution impl.for_type type_)
-               (fun substitution ->
-                 match_arguments ~variables substitution impl.implements.trait_arguments
-                   wanted.trait_arguments))))
-    (Option.fold ~none:[]
-       ~some:(fun head -> list_candidate_impls lookups ~head wanted)
-       (find_head type_))
+          let placement = find_placement impl ~module_:(Path.locate_module impl_path) in
+          let admitted =
+            match visible_packages with
+            | Some _ -> placement <> Misplaced
+            | None -> admits_reference placement wanted
+          in
+          if not admitted then None
+          else
+            let variables = list_impl_variables impl in
+            Option.map
+              (fun substitution -> { impl_path; impl; substitution })
+              (Option.bind (match_type ~variables Types.no_substitution impl.for_type type_)
+                 (fun substitution ->
+                   match_arguments ~variables substitution impl.implements.trait_arguments
+                     wanted.trait_arguments))))
+    candidates
 
 let check_recursion_depth ~depth type_ trait =
   if depth > Properties.recursion_limit then
@@ -436,7 +494,7 @@ let classify_view_by_value lookups path =
   | Some _ | None -> None
 
 let rec find_evidence lookups ~(list_bounds : bounds) ?(depth = 0) ?(checks_conditions = true)
-    (type_ : Types.ty) (wanted : Types.trait_reference) : solution option =
+    ?visible_packages (type_ : Types.ty) (wanted : Types.trait_reference) : solution option =
   let broken_trait =
     match Definition.find_interface lookups wanted.trait with
     | Some (Error_interface report) -> Some report
@@ -494,8 +552,8 @@ let rec find_evidence lookups ~(list_bounds : bounds) ?(depth = 0) ?(checks_cond
             else None
         | Types.Named _ when Types.is_view type_ -> (
             match
-              find_evidence lookups ~list_bounds ~depth ~checks_conditions (Types.strip_view type_)
-                wanted
+              find_evidence lookups ~list_bounds ~depth ~checks_conditions ?visible_packages
+                (Types.strip_view type_) wanted
             with
             | Some (Evidence (Impl { impl = viewed; substitution }))
               when derives_impl_for_view lookups ~list_bounds ~depth ~checks_conditions ~view:type_
@@ -541,7 +599,7 @@ let rec find_evidence lookups ~(list_bounds : bounds) ?(depth = 0) ?(checks_cond
                   && has_matching_associated_types lookups ~list_bounds wanted ~base:None associated
                 then Some (Evidence (Impl { impl = impl_path; substitution }))
                 else None)
-              (list_matching_impls lookups type_ wanted))
+              (list_matching_impls ?visible_packages lookups type_ wanted))
 
 and list_obligations lookups ~list_bounds (trait : Types.trait_interface)
     (impl : Types.impl_interface) ~self =
@@ -916,13 +974,18 @@ and normalize lookups ~list_bounds ?defining (type_ : Types.ty) : Types.ty =
           Some (normalize_view lookups ~list_bounds ?defining (normalize (Types.strip_view type_)))
       | Types.Projection { base; trait; name } -> (
           let base = normalize base in
-          let trait = read_declaring_type_trait lookups ~base trait name in
+          let trait =
+            Types.map_trait normalize (read_declaring_type_trait lookups ~base trait name)
+          in
           match base with
           | Types.Hole -> Some (Types.Projection { base; trait; name })
           | Types.Error _ -> Some base
           | Types.Parameter _ | Types.Projection _ -> (
               match project_declared_type base trait name with
-              | Some (Types.Projection _ as projection) -> Some projection
+              | Some (Types.Projection projection) ->
+                  Some
+                    (Types.Projection
+                       { projection with trait = Types.map_trait normalize projection.trait })
               | Some fixed when not (Types.is_error fixed) -> Some (normalize fixed)
               | _ -> Some (Types.Projection { base; trait; name }))
           | _ -> (
@@ -1009,9 +1072,9 @@ and normalize_signature_in_impl lookups ~list_bounds (implementation : implement
   {
     normalized with
     uses = normalize_capabilities_in_impl lookups ~list_bounds implementation.impl signature.uses;
-    specification_only =
-      signature.specification_only
-      || Types.mentions_specification_only_type normalized.parameters normalized.output;
+    is_proof_only =
+      signature.is_proof_only
+      || Option.is_some (Types.find_proof_only_type implementation.impl.for_type);
     capture_free_parameters = Types.list_capture_free_parameters normalized.parameters;
   }
 

@@ -50,7 +50,7 @@ and capability =
 and condition = bound_condition list
 and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = capability list
-and cost = { amortized : bool; expected : bool; resource : resource; bound : cost_bound }
+and cost = { resource : resource; bound : cost_bound }
 and modified = { position : int; field_path : string list; is_elements : bool }
 
 and resource =
@@ -126,7 +126,6 @@ let states_no_allocation costs =
   List.exists
     (fun (cost : cost) ->
       cost.resource = Metric Allocations
-      && (not cost.amortized)
       &&
       match cost.bound with
       | No_more_than limit | Exactly_cost limit -> Z.equal limit Z.zero
@@ -582,18 +581,18 @@ let rec holds_modifying_function type_ =
   | Tuple elements -> List.exists holds_modifying_function elements
   | Projection _ | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
 
-let is_specification_only = function
+let is_proof_only = function
   | Integer -> true
   | Named { path = Top { module_; _ }; _ } -> module_ = Well_known.specification
   | _ -> false
 
-let find_specification_only_type type_ =
+let find_proof_only_type type_ =
   let specification_type = ref None in
   ignore
     (exists
        (fun part ->
-         if is_specification_only part then specification_type := Some part;
-         is_specification_only part)
+         if is_proof_only part then specification_type := Some part;
+         is_proof_only part)
        type_);
   !specification_type
 
@@ -680,9 +679,7 @@ let costs_imply ~(provided : cost list) ~(required : cost list) =
     (fun (required : cost) ->
       List.exists
         (fun (provided : cost) ->
-          provided.resource = required.resource
-          && provided.amortized = required.amortized
-          && bound_implies provided.bound required.bound)
+          provided.resource = required.resource && bound_implies provided.bound required.bound)
         provided)
     required
 
@@ -799,9 +796,7 @@ and show_function (function_type : function_type) =
           | No_more_than value -> "<= " ^ Z.to_string value
           | Exactly_cost value -> "== " ^ Z.to_string value
         in
-        Printf.sprintf "cost %s%s %s"
-          (if cost.amortized then "amortized " else "")
-          (show_resource cost.resource) bound)
+        Printf.sprintf "cost %s %s" (show_resource cost.resource) bound)
       function_type.costs
   in
   match (uses, modifies, costs) with
@@ -870,12 +865,7 @@ let list_capture_free_parameters parameters =
 
 let never_allocates (function_type : function_type) =
   states_no_allocation function_type.costs
-  || Option.is_some (find_specification_only_type (Function function_type))
-
-let mentions_specification_only_type parameters output =
-  List.exists
-    (fun type_ -> Option.is_some (find_specification_only_type type_))
-    (extract_result_type output :: List.map (fun parameter -> parameter.type_) parameters)
+  || Option.is_some (find_proof_only_type (Function function_type))
 
 type signature = {
   generics : generic list;
@@ -886,7 +876,7 @@ type signature = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
-  specification_only : bool;
+  is_proof_only : bool;
   capture_free_parameters : string list;
 }
 

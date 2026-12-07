@@ -4,7 +4,6 @@ type stage =
   | Synthesize
   | Resolve
   | Resolve_grant
-  | Check_imports
   | Evaluate_constant
   | Elaborate_header
   | Elaborate
@@ -12,6 +11,7 @@ type stage =
   | Check_signature
   | Check_contract
   | Check_body
+  | Check_imports
   | List_calls
   | Group_recursion
   | Find_aborts
@@ -36,7 +36,6 @@ let stages =
     Synthesize;
     Resolve;
     Resolve_grant;
-    Check_imports;
     Evaluate_constant;
     Elaborate_header;
     Elaborate;
@@ -44,6 +43,7 @@ let stages =
     Check_signature;
     Check_contract;
     Check_body;
+    Check_imports;
     List_calls;
     Group_recursion;
     Find_aborts;
@@ -166,12 +166,10 @@ type lookup =
   | Contained
   | Module_declarations
   | File_declarations
-  | Members
-  | Traits_declaring
+  | Module_traits
   | Impls_of_type
   | Impls_of_trait
   | Impls_of_trait_for_type
-  | Law_proofs
   | Tests
 
 let lookups =
@@ -191,12 +189,10 @@ let lookups =
     Contained;
     Module_declarations;
     File_declarations;
-    Members;
-    Traits_declaring;
+    Module_traits;
     Impls_of_type;
     Impls_of_trait;
     Impls_of_trait_for_type;
-    Law_proofs;
     Tests;
   ]
 
@@ -342,10 +338,8 @@ let show_lookup = function
   | Contained -> "members"
   | Module_declarations -> "declarations of a module"
   | File_declarations -> "declarations of a file"
-  | Members -> "members"
-  | Traits_declaring -> "traits that declare a member"
+  | Module_traits -> "traits of a module"
   | Impls_of_type | Impls_of_trait | Impls_of_trait_for_type -> "impls"
-  | Law_proofs -> "proofs of a law"
   | Tests -> "tests of a name"
 
 let is_signature = function

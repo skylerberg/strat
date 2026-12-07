@@ -184,7 +184,7 @@ let is_specification = function
   | Environment.Function_interface signature
   | Theorem_interface signature
   | Test_interface signature ->
-      signature.specification_only
+      signature.is_proof_only
   | Law_proof_interface _ -> true
   | Type_interface _ | Trait_interface _ | Impl_interface _ | Constant_interface _
   | Error_interface _ ->

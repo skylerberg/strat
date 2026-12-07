@@ -21,9 +21,7 @@ let translate_impl (lookups : Lookups.t) (key : Names.key) source =
       [
         Translate.translate_laws lookups source ~impl:key.path ~trait:interface.implements
           ~for_type:interface.for_type
-          ~proofs:
-            (Contracts.list_law_proofs lookups (Path.locate_package key.path) interface.implements
-               interface.for_type)
+          ~proofs:(Contracts.list_law_proofs lookups key.path)
           ~at:Whole_definition;
       ]
 
@@ -136,7 +134,7 @@ let list_owned_evaluations (interface : Interface.Lookups.t) path ~(body : Mir.b
     ~(defaults : Mir.code Mir.default list) : Catalog.Codegen.evaluated list =
   let initializer_evaluations =
     match body with
-    | Initializer code when Cycles.is_computed_constant interface path code.tree ->
+    | Initializer code when Cycles.is_computed_constant code.tree ->
         [ Catalog.Codegen.Constant path ]
     | Initializer _ | Body _ | No_code -> []
   in
@@ -148,7 +146,7 @@ let list_owned_evaluations (interface : Interface.Lookups.t) path ~(body : Mir.b
           let default_path =
             Path.Default { owner = path; variant = default.variant; name = default.name }
           in
-          if Cycles.is_computed_constant interface default_path default.value.tree then
+          if Cycles.is_computed_constant default.value.tree then
             Some (Catalog.Codegen.Constant default_path)
           else None)
         defaults

@@ -26,9 +26,7 @@ let assume_ensures (symbolic_state : State.symbolic_state) specification ~entrie
     (fun (_, term) -> Facts.assume symbolic_state term)
     (specification.list_ensures ~entries ~exits ~result)
 
-let refine (symbolic_state : State.symbolic_state) location ~by refined entries ~havoc
-    ~describe_ensures =
-  let at_call = assume_requires symbolic_state refined entries in
+let refine (at_call : State.symbolic_state) location ~by refined entries ~havoc ~describe_ensures =
   let executed =
     Option.map
       (fun (specify, describe) ->

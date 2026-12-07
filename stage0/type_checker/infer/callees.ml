@@ -94,11 +94,16 @@ let find_record_fields state at type_ =
   | type_ -> Error (report_not_a_record type_)
 
 let find_opaque_error (state : State.state) at type_path type_ =
-  if Members.are_fields_visible state.lookups ~package:state.package type_path then None
-  else
+  if not (Members.are_fields_visible state.lookups ~package:state.package type_path) then
     Some
       (State.make_error_type state
          (Opaque_construction { at; type_ = State.normalize_known state type_ }))
+  else if State.declares_potential state type_path && State.find_owning_type state <> Some type_path
+  then
+    Some
+      (State.make_error_type state
+         (Potential_construction { at; type_ = State.normalize_known state type_ }))
+  else None
 
 let make_field_parameters ~keeps_unlisted (fields : Types.field list) =
   List.map
@@ -357,7 +362,8 @@ let resolve_static_call state ?expected (value : Syntax.expression) type_ (membe
       prepare_construction state ?expected ~type_arguments value path (Some member.text)
   | Types.Named _ | Types.Parameter _ -> (
       match Name_lookup.resolve_method state type_ member.text with
-      | Error traits ->
+      | Error (traits, used_imports) ->
+          State.record_used_imports state used_imports;
           Unknown
             (State.make_error_type state
                (Ambiguous_static_method
@@ -380,7 +386,8 @@ let resolve_static_call state ?expected (value : Syntax.expression) type_ (membe
                         name = member.text;
                       }))
           | _ -> Unknown (report_unknown_static_method state type_ member arguments))
-      | Ok (Visible (Trait_method (trait, method_))) ->
+      | Ok (Visible (Trait_method (trait, method_, used_imports))) ->
+          State.record_used_imports state used_imports;
           resolve_trait_method_through_type state value type_ trait method_
       | Ok (Visible (Type_method method_path | List_method method_path)) -> (
           match read_method_signature state method_path with
@@ -472,7 +479,7 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
   let find_method_receiver : Name_lookup.resolved_method -> Language.Mode.t option = function
     | Type_method method_path | List_method method_path ->
         Option.map fst (read_method_signature state method_path).receiver
-    | Trait_method (_, method_) -> method_.method_receiver
+    | Trait_method (_, method_, _) -> method_.method_receiver
   in
   let report_wrong_receiver ~wanted ~expected =
     State.make_error_type state
@@ -483,7 +490,7 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
     | Name_lookup.Type_method method_path | List_method method_path ->
         prepare_method_with_receiver state env ?expected ~type_arguments value ~receiver:base
           ~receiver_type:written_receiver_type method_path
-    | Trait_method (trait, method_) ->
+    | Trait_method (trait, method_, _) ->
         prepare_trait_method_with_receiver state value ~receiver:base
           ~receiver_type:
             (if is_implemented_by_the_view trait then written_receiver_type else receiver_type)
@@ -493,7 +500,8 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
   | Ok (Hidden hidden) -> Unknown (Members.make_hidden_error state (Written member.id) hidden)
   | Ok Absent -> (
       match Name_lookup.find_method_of_an_unmet_impl state receiver_type member.text with
-      | Some (trait, method_) ->
+      | Some (trait, method_, used_imports) ->
+          State.record_used_imports state used_imports;
           prepare_trait_method_with_receiver state value ~receiver:base ~receiver_type trait method_
             ~type_arguments
       | None ->
@@ -506,11 +514,21 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
                     name = member.text;
                   })))
   | Ok (Visible resolved) -> (
+      (match resolved with
+      | Trait_method (_, _, used_imports) -> State.record_used_imports state used_imports
+      | Type_method _ | List_method _ -> ());
       let method_receiver = find_method_receiver resolved in
       let view_implements =
         match resolved with
-        | Trait_method (trait, _) -> is_implemented_by_the_view trait
+        | Trait_method (trait, _, _) -> is_implemented_by_the_view trait
         | Type_method _ | List_method _ -> false
+      in
+      let is_view_for_receiver (receiver : Language.Mode.t) =
+        match receiver with
+        | Mut ->
+            Types.is_view
+              (State.normalize state (Modes.read_mutated_type state base written_receiver_type))
+        | Read | Own -> is_view_receiver
       in
       match method_receiver with
       | None ->
@@ -518,9 +536,7 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
             (report_wrong_receiver
                ~wanted:(Option.value ~default:Language.Mode.Read keyword_mode)
                ~expected:None)
-      | Some ((Mut | Own) as receiver)
-        when is_view_receiver && (not view_implements)
-             && not (receiver = Mut && Modes.is_index_view state base) ->
+      | Some ((Mut | Own) as receiver) when is_view_for_receiver receiver && not view_implements ->
           Rejected
             (State.make_error_type state
                (View_receiver { at = Written member.id; name = member.text; receiver }))
@@ -549,7 +565,8 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
                 Modes.note_place_without_keyword state env base ~needs:Own;
               prepare resolved
           | Some mode -> Rejected (report_wrong_receiver ~wanted:mode ~expected:(Some Own))))
-  | Error _ ->
+  | Error (_, used_imports) ->
+      State.record_used_imports state used_imports;
       Rejected
         (State.make_error_type state
            (Ambiguous_method_call
@@ -561,29 +578,19 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
 
 let reject_specification_call state (env : State.env) (value : Syntax.expression) (path : Path.t)
     (signature : Types.signature) =
-  if (not signature.specification_only) || env.specification then None
+  if (not signature.is_proof_only) || env.specification then None
   else
-    let specification_type =
-      List.find_map Types.find_specification_only_type
-        (Types.extract_result_type signature.output
-        :: List.map (fun (parameter : Types.parameter_info) -> parameter.type_) signature.parameters
-        )
-    in
     Some
       (Types.Error
-         (State.report_specification_only state
-            (Specification_call_in_code
+         (State.report_proof_only state
+            (Proof_only_call_in_code
                {
                  at = Written value.id;
                  callee = path;
                  call =
-                   (match
-                      ( Interface.Definition.find_interface state.lookups.interface path,
-                        specification_type )
-                    with
-                   | Some (Theorem_interface _), _ -> Theorem_call
-                   | _, Some specification_type -> Mentions specification_type
-                   | _, None -> Specification_function_call);
+                   (match Interface.Definition.find_interface state.lookups.interface path with
+                   | Some (Theorem_interface _) -> Theorem_call
+                   | _ -> Proof_function_call);
                })))
 
 let finish_call state env (value : Syntax.expression) completion arguments left_out =

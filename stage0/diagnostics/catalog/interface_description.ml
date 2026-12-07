@@ -29,6 +29,9 @@ let show_signature (signature : Types.signature) =
            signature.parameters))
     (Types.show_output signature.output)
 
+let show_named_signature name (signature : Types.signature) =
+  (if signature.is_proof_only then "proof fn " else "") ^ name ^ show_signature signature
+
 let show_property : Types.property -> string = function
   | Copyable -> "is `Copyable`"
   | Plain -> "is `Plain`"
@@ -303,8 +306,9 @@ let describe : Interface.t -> Nodes.description = function
   | Missing_method { at = origin; name; signature; trait } ->
       make Missing_member (Build.at origin)
         (say
-           (Printf.sprintf "This `impl` must give `%s%s`, which `%s` declares." name
-              (show_signature signature) (Path.show_name trait)))
+           (Printf.sprintf "This `impl` must give `%s`, which `%s` declares."
+              (show_named_signature name signature)
+              (Path.show_name trait)))
   | Implements_built_in_capability { at = origin; capability } ->
       make Implements_built_in_capability (Build.at origin)
         (say
@@ -363,8 +367,8 @@ let describe : Interface.t -> Nodes.description = function
         (say
            (Printf.sprintf
               "`%s` adds clauses to `%s.%s`, and the body of that method proves them, so `%s` is \
-               implemented for `%s` in the package that writes the `impl` of `%s` for it. This \
-               package writes none."
+               implemented for `%s` in the module that writes the `impl` of `%s` for it. This \
+               module writes none."
               (Path.show_name trait) (Path.show declared.trait) name (Path.show_name trait)
               (Types.show for_type) (Types.show_trait declared)))
   | Undeclared_method { at = origin; trait; name } ->
@@ -385,8 +389,9 @@ let describe : Interface.t -> Nodes.description = function
   | Impl_signature_mismatch { at = origin; name; signature; trait } ->
       make Signature_mismatch (Build.at origin)
         (say
-           (Printf.sprintf "`%s` must have the signature `%s%s` that `%s` declares." name name
-              (show_signature signature) (Path.show_name trait)))
+           (Printf.sprintf "`%s` must have the signature `%s` that `%s` declares." name
+              (show_named_signature name signature)
+              (Path.show_name trait)))
   | Uses_beyond_impl { at = origin; name } ->
       make Impl_uses (Build.at origin)
         (say
@@ -422,19 +427,13 @@ let describe : Interface.t -> Nodes.description = function
               "This public definition mentions `%s`, which other packages cannot name. Make `%s` \
                public, or this definition not."
               (Path.show path) (Path.show path)))
-  | Method_outside_package { at = origin; owner; package } ->
-      make Method_outside_package (Build.at origin)
+  | Method_outside_module { at = origin; owner; home } ->
+      make Method_outside_module (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` is defined in the package `%s`, so its methods and constants must be too. A \
-               function of this package can take it as a parameter instead."
-              (Path.show owner) (Path.show_package package)))
-  | Method_outside_module { at = origin; owner } ->
-      make Method_outside_package (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`%s` is private to its module, so its methods and constants must be in that module."
-              (Path.show owner)))
+              "`%s` is defined in the module `%s`, so its methods and constants must be too. A \
+               function of this module can take it as a parameter instead."
+              (Path.show owner) (Path.show_module home)))
   | System_not_provided { at = origin; recipient } ->
       make No_real_implementation (Build.at origin)
         (say
@@ -480,6 +479,18 @@ let describe : Interface.t -> Nodes.description = function
            "A type that declares a `cost potential` is not `Plain`: an implicit copy would \
             duplicate the potential, and a caller could spend it twice. Derive `Copyable`, whose \
             `copy()` pays for the potential of the copy.")
+  | Potential_requires_opaque { at = origin } ->
+      make Potential_requires_opaque (Build.at origin)
+        (say
+           "A public type that declares a `cost potential` must be `public opaque type`, so other \
+            packages cannot construct it or mutate its fields without accounting for its \
+            potential.")
+  | Amortized_without_potential { at = origin } ->
+      make Amortized_without_potential (Build.at origin)
+        (say
+           "`cost amortized` is allowed only on methods of a type that declares `cost potential`. \
+            Callers treat an amortized bound like an ordinary `O(...)` bound, so write `cost` \
+            without `amortized`.")
   | View_by_value_field { at = origin; field; field_type; failure } ->
       let shown = Types.show field_type in
       make Cannot_derive (Build.at origin)
@@ -661,8 +672,9 @@ let describe : Interface.t -> Nodes.description = function
   | Restated_signature { at = origin; name; declared_by; signature } ->
       make Signature_mismatch (Build.at origin)
         (say
-           (Printf.sprintf "`%s` restates `%s.%s`, so it has the signature `%s%s%s`." name
-              (Path.show declared_by) name name (show_signature signature)
+           (Printf.sprintf "`%s` restates `%s.%s`, so it has the signature `%s%s`." name
+              (Path.show declared_by) name
+              (show_named_signature name signature)
               (match Types.list_capabilities signature.uses with
               | [] -> ""
               | capabilities ->
@@ -675,28 +687,28 @@ let describe : Interface.t -> Nodes.description = function
                no default: a call on a known type names the `impl`'s method, which would not show \
                the default. Remove the default, or give `%s` a body."
               name name))
-  | Proof_bound_unmet { at = origin; generic; bound } ->
-      make Unsatisfied_bound (Build.at origin)
-        (say
-           (Printf.sprintf
-              "The `impl` does not require `%s: %s`, so this proof cannot assume it: the law is \
-               proven for every type that the `impl` is for."
-              generic (Types.show_trait bound)))
   | Unknown_law { at = origin; trait; law } ->
       make Unknown_member (Build.at origin)
         (say (Printf.sprintf "`%s` has no law `%s`." (Types.show_trait trait) law))
-  | Law_without_impl { at = origin; for_type; trait } ->
-      make No_impl (Build.at origin)
+  | Proof_only_type { at = origin; type_; place } ->
+      make Proof_only (Build.at origin)
         (say
-           (Printf.sprintf "`%s` does not implement `%s`, so it has no law of it to keep."
-              (Types.show for_type) (Types.show_trait trait)))
-  | Specification_only_field { at = origin; type_ } ->
-      make Specification_only (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`%s` exists only in specifications and has no representation in code that runs, so \
-               it is not the type of a field."
-              (Types.show type_)))
+           (match place with
+           | Field_place ->
+               Printf.sprintf
+                 "`%s` exists only in proofs and has no representation in code that runs, so it is \
+                  not the type of a field."
+                 (Types.show type_)
+           | Signature_place ->
+               Printf.sprintf
+                 "`%s` exists only in proofs and has no representation in code that runs. Declare \
+                  the function as `proof fn` to use it in the signature."
+                 (Types.show type_)
+           | Constant_place ->
+               Printf.sprintf
+                 "`%s` exists only in proofs and has no representation in code that runs, so it is \
+                  not the type of a constant. Use a `proof fn` instead."
+                 (Types.show type_)))
   | Not_granted { at = origin; granted; package; capability } ->
       {
         code = Capabilities Not_granted;

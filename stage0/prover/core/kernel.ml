@@ -42,7 +42,7 @@ let merge_known_on_paths (paths : (Logic.term * State.symbolic_state) list) =
   in
   (aliases, lends)
 
-let name_path_condition (symbolic_state : State.symbolic_state) condition =
+let name_path_condition (symbolic_state : State.symbolic_state) ~parent condition =
   match condition with
   | Logic.Boolean _ | Logic.Symbol _ -> condition
   | _ when (not symbolic_state.makes_obligations) || Logic.mentions symbolic_state.bound condition
@@ -51,7 +51,19 @@ let name_path_condition (symbolic_state : State.symbolic_state) condition =
   | _ ->
       let path = Facts.declare_fresh symbolic_state "path" Logic.Bool in
       Facts.define symbolic_state path condition;
+      Query.note_path_parent symbolic_state.query ~child:path ~parent;
       path
+
+let assume_valid_on_every_path (joined : State.symbolic_state) ty
+    (values : (Logic.term * State.symbolic_state * Logic.term) list) merged =
+  if
+    Validity.has_invariants joined.environment ty
+    && (not (Validity.is_known_valid joined ty merged))
+    && List.for_all
+         (fun (_, (symbolic_state : State.symbolic_state), term) ->
+           Validity.is_known_valid symbolic_state ty term)
+         values
+  then Validity.assume_valid joined ty merged
 
 let merge ?value_type ~condition
     (paths : (Logic.term * State.symbolic_state * Logic.term option) list) =
@@ -120,18 +132,20 @@ let merge ?value_type ~condition
         Locals.fold (fun key _ keys -> Locals.add key () keys) symbolic_state.locals keys)
       Locals.empty paths
   in
-  let locals =
+  let joined_locals =
     Locals.mapi
       (fun id () ->
         match find_held (fun symbolic_state -> Locals.find_opt id symbolic_state.locals) with
-        | Some values ->
-            let sort =
-              match Encoding.find_local_type first id with
-              | Some ty -> Encoding.sort_of ty
-              | None -> (
-                  match values with (_, _, Logic.Boolean _) :: _ -> Logic.Bool | _ -> Logic.Int)
-            in
-            define "joined" sort values
+        | Some values -> (
+            match Encoding.find_local_type first id with
+            | Some ty -> (define "joined" (Encoding.sort_of ty) values, Some (ty, values))
+            | None ->
+                ( define "joined"
+                    (match values with
+                    | (_, _, Logic.Boolean _) :: _ -> Logic.Bool
+                    | _ -> Logic.Int)
+                    values,
+                  None ))
         | None -> (
             match
               List.find_map
@@ -139,10 +153,11 @@ let merge ?value_type ~condition
                   Locals.find_opt id symbolic_state.locals)
                 paths
             with
-            | Some term -> term
+            | Some term -> (term, None)
             | None -> Facts.raise_bug "a local that no path binds"))
       keys
   in
+  let locals = Locals.map fst joined_locals in
   let types =
     List.fold_left
       (fun types (_, (symbolic_state : State.symbolic_state), _) ->
@@ -172,7 +187,7 @@ let merge ?value_type ~condition
           Facts.define first symbol amount;
           symbol)
   in
-  let value =
+  let joined_value =
     let values =
       List.filter_map
         (fun (on, symbolic_state, value) ->
@@ -182,18 +197,27 @@ let merge ?value_type ~condition
     if values = [] || List.length values <> List.length paths then None
     else
       match value_type with
-      | Some ty -> Some (define "value" (Encoding.sort_of ty) values)
-      | None -> Some (choose values)
+      | Some ty -> Some (define "value" (Encoding.sort_of ty) values, Some (ty, values))
+      | None -> Some (choose values, None)
   in
   let merge_part pick =
     match (Option.map Encoding.sort_of first.lent_part_type, find_held pick) with
     | Some sort, Some values -> Some (define "part" sort values)
     | _ -> pick first
   in
-  ( State.join_state first ~condition ~locals ~types ~aliases ~lends ~spent
+  let joined =
+    State.join_state first ~condition ~locals ~types ~aliases ~lends ~spent
       ~result:(merge_part (fun symbolic_state -> symbolic_state.result))
-      ~final_result:(merge_part (fun symbolic_state -> symbolic_state.final_result)),
-    value )
+      ~final_result:(merge_part (fun symbolic_state -> symbolic_state.final_result))
+  in
+  let assume_joined_valid (merged, typed_values) =
+    Option.iter
+      (fun (ty, values) -> assume_valid_on_every_path joined ty values merged)
+      typed_values
+  in
+  Locals.iter (fun _ joined_local -> assume_joined_valid joined_local) joined_locals;
+  Option.iter assume_joined_valid joined_value;
+  (joined, Option.map fst joined_value)
 
 let join_either ~(outer : State.symbolic_state) ~condition
     ((entered : State.symbolic_state), (after : State.symbolic_state))
@@ -205,7 +229,9 @@ let join_either ~(outer : State.symbolic_state) ~condition
             after.condition == entered.condition
             && after_otherwise.condition == entered_otherwise.condition
           then outer.condition
-          else name_path_condition outer (Logic.( ||| ) after.condition after_otherwise.condition))
+          else
+            name_path_condition outer ~parent:outer.condition
+              (Logic.( ||| ) after.condition after_otherwise.condition))
        [ (condition, after, None); (Logic.not_ condition, after_otherwise, None) ])
 
 let branch (symbolic_state : State.symbolic_state) condition ~then_ ~else_ ~choose =
@@ -242,12 +268,15 @@ let join ?value_type symbolic_states =
   | [] -> None
   | [ (symbolic_state, value) ] -> Some (symbolic_state, value)
   | (first, _) :: _ ->
+      let conditions =
+        List.map
+          (fun ((symbolic_state : State.symbolic_state), _) -> symbolic_state.condition)
+          symbolic_states
+      in
       let condition =
         name_path_condition first
-          (Logic.disjunction
-             (List.map
-                (fun ((symbolic_state : State.symbolic_state), _) -> symbolic_state.condition)
-                symbolic_states))
+          ~parent:(Query.find_common_parent first.query conditions)
+          (Logic.disjunction conditions)
       in
       Some
         (merge ?value_type ~condition
@@ -282,7 +311,8 @@ let list_preserved_validity (entry : State.symbolic_state) (changed : State.chan
           Some
             ( root_description,
               ty,
-              Validity.make_validity entry ~assuming:true ty before,
+              (if Validity.is_known_valid entry ty before then Logic.Boolean true
+               else Validity.make_validity entry ~assuming:true ty before),
               fun (at : State.symbolic_state) -> Option.map snd (Encoding.find_root at root) )
       | Some _ | None -> None)
     (List.sort_uniq compare
@@ -291,12 +321,7 @@ let list_preserved_validity (entry : State.symbolic_state) (changed : State.chan
 let assume_preserved_validity (after : State.symbolic_state) (preserved : preserved_validity) =
   List.iter
     (fun (_, ty, valid_on_entry, read) ->
-      match read after with
-      | Some term ->
-          Facts.assume after
-            (Logic.( ==> ) valid_on_entry
-               (Validity.make_validity after ~assuming:true ~deep:true ty term))
-      | None -> ())
+      Option.iter (Validity.assume_valid ~premise:valid_on_entry after ty) (read after))
     preserved
 
 let check_preserved_validity (end_ : State.symbolic_state) location (preserved : preserved_validity)
@@ -307,8 +332,7 @@ let check_preserved_validity (end_ : State.symbolic_state) location (preserved :
       | Some term ->
           Obligations.oblige end_ location
             (Preserved_invariant { type_ = ty; value = described })
-            (Logic.( ==> ) valid_on_entry
-               (Validity.make_validity end_ ~assuming:false ~deep:true ty term))
+            (Logic.( ==> ) valid_on_entry (Validity.make_validity end_ ~assuming:false ty term))
       | None -> ())
     preserved
 
@@ -334,9 +358,4 @@ let havoc (symbolic_state : State.symbolic_state) (changed : State.changed_part 
   (after, preserved)
 
 let forget_changes (symbolic_state : State.symbolic_state) (changed : State.changed_part list) =
-  let after, _ = havoc symbolic_state changed in
-  let roots =
-    List.sort_uniq compare
-      (List.map (fun (part : State.changed_part) -> (part.root, part.declared_root_type)) changed)
-  in
-  Potentials.spend_forgotten roots ~before:symbolic_state ~after
+  fst (havoc symbolic_state changed)

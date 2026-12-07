@@ -559,7 +559,7 @@ test "records, tuple types, and invariants" {
 
 ### Methods
 
-Methods are named `Type.method` in the type's package. A method taking `self`,
+Methods are named `Type.method` in the type's module. A method taking `self`,
 `mut self`, or `own self` is called with dot syntax (`frame.area()`) or
 qualified (`Rectangle.area(frame)`); a method without `self` is an associated
 function/constructor (`Rectangle.square(10)`). Truss has no overloading: every
@@ -1420,7 +1420,7 @@ test "generics" {
   may declare default parameter values.
 - Trait methods terminate by default unless declared `uses RunForever`.
 - Supertraits use `:` (`trait Ordered: Equal`).
-- **Orphan / coherence rules:** an `impl` must live in the package of the
+- **Orphan / coherence rules:** an `impl` must live in the module of the
   trait, the target type, or the outermost type of one of the trait's type
   arguments. Each type has at most one `impl` per trait.
 - **Method lookup:** dot calls search the type's own methods and all traits it
@@ -1469,7 +1469,7 @@ test "traits and conditional impl" {
 |---|---|---|
 | `Equal` | `==`, `!=` | `derives` or manual |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | `derives` (requires `Equal`) or manual |
-| `Encode` | `encoding`, the words that `hash` writes, where no unequal value's words start with another's | `derives Hash` writes it, or manual |
+| `Encode` | `proof fn encoding`, the words that `hash` writes, where no unequal value's words start with another's | `derives Hash` writes it, or manual |
 | `Hash` | `Map` key / `Set` element: `hash`, which writes the words of `encoding`, and `tiebreak`, a total order that agrees with `==` | `derives` (requires `Equal`; writes `Encode` too) or manual |
 | `Default` | `Type.default()` | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
@@ -1775,8 +1775,82 @@ Clauses, invariants, laws, and proofs use Truss's specification language:
 | `xs.model()` | Mathematical `Sequence`, `FiniteSet`, or `FiniteMap` view of a collection |
 
 Arithmetic in specifications uses exact `Integer` (no overflow, mixed integer
-comparisons allowed). Only pure terminating functions (or capability-polymorphic
-functions given a pure callback) may appear in specifications.
+comparisons allowed). Only `proof fn` declarations and pure terminating
+functions (or capability-polymorphic functions given a pure callback) may appear
+in specifications.
+
+### Proof functions
+
+A `proof fn` is a specification-only function that is never compiled. Its body
+is a specification (with exact `Integer` arithmetic, type-domain quantifiers,
+and proof-only types such as `Integer`, `Sequence`, `FiniteSet`, and
+`FiniteMap`). A `proof fn` can be called or used as a value only in
+specifications and proofs.
+
+| Declaration | Compiled | Body | Use for |
+|---|---|---|---|
+| Pure `fn` | Yes | Runtime code | Computations called at runtime and in specifications |
+| `proof fn` | No | Specification | Specification predicates, mathematical helpers over runtime or proof-only types, and specification trait methods such as `core.Model.model` and `Encode.encoding` |
+| `theorem` | No | Proof | Lemmas that establish an `ensures` postcondition from `requires` preconditions, including proofs by induction |
+
+A `proof fn` may accept and return runtime types, proof-only types, or both.
+Plain `fn` declarations, `let` constants, and `type` fields cannot mention
+proof-only types, and runtime code cannot call a `proof fn` or use one as a
+value (`error[types.proof_only]`).
+
+A `proof fn` may also be a method on a type, a trait, or an `impl`. A trait
+method and its `impl` method must agree on `proof fn`: `core.Model.model` and
+`Encode.encoding` are `proof fn` methods, so their implementations are declared
+with `proof fn`.
+
+```truss
+use standard.core
+
+type BoundedCounter(value: UInt64, limit: UInt64)
+  invariant self.value <= self.limit
+
+impl core.Model for BoundedCounter {
+  type Value = Integer
+
+  proof fn model(self) -> Integer
+    ensures result == self.value
+  {
+    self.value
+  }
+}
+
+proof fn is_sorted(items: List[Int64]) -> Bool
+  ensures result == (forall index in 0..items.length() =>
+    index == 0 || items[index - 1] <= items[index])
+{
+  forall index in 0..items.length() =>
+    index == 0 || items[index - 1] <= items[index]
+}
+
+fn BoundedCounter.increment(mut self)
+  requires self.value < self.limit
+  ensures self.model() == old(self.model()) + 1
+{
+  self.value += 1
+}
+
+fn ordered_pair(first: Int64, second: Int64) -> List[Int64]
+  ensures is_sorted(result)
+{
+  if first <= second {
+    [first, second]
+  } else {
+    [second, first]
+  }
+}
+
+test "proof functions" {
+  var counter = BoundedCounter(value: 0, limit: 3)
+  mut counter.increment()
+  assert counter.value == 1
+  assert ordered_pair(5, 2) == [2, 5]
+}
+```
 
 ### Cost bounds
 

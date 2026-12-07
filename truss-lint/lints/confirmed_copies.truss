@@ -1,0 +1,188 @@
+use mir.mir
+use ownership.diagnostics
+use ownership.ownership
+use packages.project
+use pipeline
+use support.diagnostic
+use support.path
+use type_checker.names
+
+let largest_greedy_round_count: UInt64 = 3
+
+type CopyCandidate(definition: names.DefinitionId, finding: Finding)
+
+fn list_candidate_definitions(candidates: List[CopyCandidate]) -> List[names.DefinitionId] {
+  var definitions: List[names.DefinitionId] = []
+  for candidate in candidates {
+    if !definitions.contains(candidate.definition) {
+      mut definitions.push(candidate.definition)
+    }
+  }
+  definitions
+}
+
+fn list_definition_candidates(candidates: List[CopyCandidate], definition: names.DefinitionId) -> List[CopyCandidate] {
+  var definition_candidates: List[CopyCandidate] = []
+  for candidate in candidates {
+    if candidate.definition == definition {
+      mut definition_candidates.push(candidate.copy())
+    }
+  }
+  definition_candidates
+}
+
+fn rewrite_packages(
+  packages: List[project.Package],
+  file_table: names.FileTable,
+  trials: List[CopyCandidate],
+) -> List[project.Package]
+  uses Panic
+{
+  var source_paths: List[String] = []
+  for trial in trials {
+    if !source_paths.contains(trial.finding.source_path) {
+      mut source_paths.push(trial.finding.source_path.copy())
+    }
+  }
+  var rewritten = packages.copy()
+  for source_path in source_paths {
+    var edits: List[Edit] = []
+    for trial in trials {
+      if trial.finding.source_path == source_path {
+        mut edits.append_items(trial.finding.edits)
+      }
+    }
+    let Some(file_source) = find_file_source(file_table, manifests: [], source_path: source_path) else {
+      Panic.crash("a copy in `${source_path}`, which is not a source file of the program")
+    }
+    if !replace_package_file(mut rewritten, source_path, text: apply_edits(file_source.text, edits)) {
+      Panic.crash("a copy in `${source_path}`, which no package holds")
+    }
+  }
+  rewritten
+}
+
+fn has_error_in(rewritten: pipeline.FrontendOutput, definition: names.DefinitionId) -> Bool
+  uses Panic
+{
+  let program_file = rewritten.file_table.read_file_of(rewritten.declaration_table, definition)
+  let definition_span = rewritten.file_table.locate_definition(definition)
+  rewritten.diagnostics.any(fn(item) {
+    item.diagnostic.is_error()
+      && item.file == program_file.file_path
+      && definition_span.start <= item.diagnostic.span.start
+      && item.diagnostic.span.stop <= definition_span.stop
+  })
+}
+
+fn passes_checks(
+  frontend: pipeline.FrontendOutput,
+  rewritten: pipeline.FrontendOutput,
+  definition: names.DefinitionId,
+  baseline: Map[names.DefinitionId, ownership.OwnershipResult],
+  results: Map[names.DefinitionId, ownership.OwnershipResult],
+) -> Bool
+  uses Panic
+{
+  if rewritten.declaration_table.find_path(definition) != frontend.declaration_table.find_path(definition) {
+    return false
+  }
+  if has_error_in(rewritten, definition) {
+    return false
+  }
+  let Some(original_result) = baseline.get(definition) else {
+    return false
+  }
+  let Some(result) = results.get(definition) else {
+    return false
+  }
+  for item in result.diagnostics {
+    if diagnostics.describe(rewritten.declaration_table, item).severity == diagnostic.Severity.Error {
+      return false
+    }
+  }
+  result.must_be_disjoint.length() <= original_result.must_be_disjoint.length()
+}
+
+type GreedyTrial(definition: names.DefinitionId, accepted: List[CopyCandidate], next_index: UInt64)
+
+fn list_findings_of(candidates: List[CopyCandidate]) -> List[Finding] {
+  var findings: List[Finding] = []
+  for candidate in candidates {
+    mut findings.push(candidate.finding.copy())
+  }
+  findings
+}
+
+fn list_greedy_trials(greedy: List[GreedyTrial], candidates: List[CopyCandidate]) -> List[CopyCandidate] {
+  var trials: List[CopyCandidate] = []
+  for entry in greedy {
+    mut trials.append_items(entry.accepted)
+    let definition_candidates = list_definition_candidates(candidates, entry.definition)
+    if definition_candidates.get(entry.next_index) is Some(next) {
+      mut trials.push(next.copy())
+    }
+  }
+  trials
+}
+
+fn confirm_copies(
+  frontend: pipeline.FrontendOutput,
+  mir_table: mut mir.MirTable,
+  packages: List[project.Package],
+  target_packages: List[path.Package],
+  candidates: List[CopyCandidate],
+  report_progress: (fn(pipeline.Progress) uses generic Granted),
+) -> List[Finding]
+  uses Panic, RunForever, generic Granted
+{
+  if candidates.is_empty() {
+    return []
+  }
+  let baseline = pipeline.check_ownership_of(frontend, mut mir_table, list_candidate_definitions(candidates))
+  var trials = candidates.copy()
+  var greedy: List[GreedyTrial] = []
+  var confirmed: List[Finding] = []
+  for round in 0..largest_greedy_round_count.saturating_add(1) {
+    if trials.is_empty() {
+      break
+    }
+    let trial_definitions = list_candidate_definitions(trials)
+    let rewritten_packages = rewrite_packages(packages, frontend.file_table, trials)
+    let Ok(rewritten) = pipeline.check_selected_bodies(rewritten_packages, target_packages, trial_definitions, report_progress) else {
+      break
+    }
+    var rewritten_mir_table = mir.MirTable.default()
+    let results = pipeline.check_ownership_of(rewritten, mut rewritten_mir_table, trial_definitions)
+    if round == 0 {
+      for definition in trial_definitions {
+        if passes_checks(frontend, rewritten, definition, baseline, results) {
+          mut confirmed.append(list_findings_of(list_definition_candidates(trials, definition)))
+        } else if list_definition_candidates(candidates, definition).length() > 1 {
+          mut greedy.push(GreedyTrial(definition, accepted: [], next_index: 0))
+        }
+      }
+    } else {
+      var next_greedy: List[GreedyTrial] = []
+      for entry in greedy {
+        let accepted = if passes_checks(frontend, rewritten, entry.definition, baseline, results) {
+          list_definition_candidates(trials, entry.definition)
+        } else {
+          entry.accepted.copy()
+        }
+        let next_index = entry.next_index.saturating_add(1)
+        if next_index < list_definition_candidates(candidates, entry.definition).length() {
+          mut next_greedy.push(GreedyTrial(definition: entry.definition, own accepted, next_index))
+        } else {
+          mut confirmed.append(list_findings_of(accepted))
+        }
+      }
+      greedy = own next_greedy
+    }
+    trials = list_greedy_trials(greedy, candidates)
+  }
+  for entry in greedy {
+    mut confirmed.append(list_findings_of(entry.accepted))
+  }
+  confirmed
+}

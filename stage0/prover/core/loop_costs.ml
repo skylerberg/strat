@@ -1,8 +1,8 @@
-type gain = No_gain | Whole_potential | Potential_without_elements | Whole_potential_deducted
+type gain = No_gain | Declared_potential_deducted
 type one_iteration_bound = { spent_at_head : Logic.term; bound : Logic.term }
 
 type rule =
-  | Clause_bound of { written : Mir.cost; gained_at_head : Logic.term option; mutable gain : gain }
+  | Clause_bound of { written : Mir.cost }
   | Per_iteration of {
       rules : (gain * Logic.term) list;
       mutable one_iteration_bound : one_iteration_bound option;
@@ -23,27 +23,13 @@ type t = {
   changed : State.changed_part list;
 }
 
-let read_declared_part_type (environment : State.environment) (part : State.changed_part) =
-  List.fold_left
-    (fun declared field ->
-      match
-        Option.bind
-          (Encoding.find_declared_fields environment declared)
-          (List.assoc_opt (None, field))
-      with
-      | Some field_type -> field_type
-      | None ->
-          Facts.raise_bug "a loop changes the field `%s`, which `%s` does not declare" field
-            (Types.show declared))
-    part.declared_root_type part.fields
-
 let measure_held_gains (entry : State.symbolic_state) (changed : State.changed_part list) =
   let held =
     List.filter_map
       (fun part ->
         Option.map
-          (fun _ ->
-            ( read_declared_part_type entry.environment part,
+          (fun (ty, _) ->
+            ( ty,
               fun (at : State.symbolic_state) -> Option.map snd (Encoding.find_changed_part at part)
             ))
           (Encoding.find_changed_part entry part))
@@ -55,50 +41,28 @@ let measure_held_gains (entry : State.symbolic_state) (changed : State.changed_p
         match read at with Some term -> Logic.add total (measure at ty term) | None -> total)
       Costs.zero held
   in
-  let measure_whole = sum_held (fun at ty term -> Potentials.compute_potential at ty term)
-  and measure_elements =
-    sum_held (fun _ ty term ->
-        Potentials.compute_elements_potential entry.environment entry.query ty term)
+  let measure_declared =
+    sum_held (fun at ty term -> Potentials.compute_declared_potential at ty term)
   in
   lazy
     (let holds_potential =
-       List.exists (fun (ty, _) -> Potentials.has_potential entry.environment entry.query ty) held
+       List.exists (fun (ty, _) -> Potentials.has_declared_potential entry.environment ty) held
      in
-     let whole_on_entry = measure_whole entry in
-     let elements_on_entry = measure_elements entry in
-     let rec measure_gained gain (at : State.symbolic_state) =
+     let declared_on_entry = measure_declared entry in
+     let measure_gained gain (at : State.symbolic_state) =
        match gain with
        | No_gain -> Costs.zero
-       | Whole_potential -> Logic.subtract (measure_whole at) whole_on_entry
-       | Whole_potential_deducted -> Logic.subtract whole_on_entry (measure_whole at)
-       | Potential_without_elements ->
-           Logic.subtract
-             (measure_gained Whole_potential at)
-             (Logic.subtract (measure_elements at) elements_on_entry)
+       | Declared_potential_deducted -> Logic.subtract declared_on_entry (measure_declared at)
      in
-     ( (if holds_potential then [ Whole_potential ] else [])
-       @ (No_gain :: (if elements_on_entry = Costs.zero then [] else [ Potential_without_elements ])),
+     ( (if holds_potential then [ Declared_potential_deducted; No_gain ] else [ No_gain ]),
        measure_gained ))
 
 let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Mir.loop_clause list)
     ~held_gains =
   List.map
     (fun (counter : Costs.counter) ->
-      let gains, measure_gained = Lazy.force held_gains in
-      let measure_gained =
-        if counter.amortized then measure_gained
-        else fun gain at ->
-          Counters.make_potential_credit symbolic_state.query (measure_gained gain at)
-      in
-      let gains =
-        if counter.amortized then
-          List.filter_map
-            (function
-              | Whole_potential -> Some Whole_potential_deducted
-              | No_gain -> Some No_gain
-              | Potential_without_elements | Whole_potential_deducted -> None)
-            gains
-        else gains
+      let gains, measure_gained =
+        if counter.amortized then Lazy.force held_gains else ([ No_gain ], fun _ _ -> Costs.zero)
       in
       let entry = Counters.lookup_spent symbolic_state counter in
       let written =
@@ -114,22 +78,13 @@ let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Mir.loop_
       in
       let rule =
         match written with
-        | Some written ->
-            let gained_at_head =
-              if List.mem Whole_potential gains && counter.counting <> Exactly then
-                Some (Facts.declare_fresh symbolic_state "gained" Logic.Int)
-              else None
-            in
-            Clause_bound { written; gained_at_head; gain = No_gain }
+        | Some written -> Clause_bound { written }
         | None ->
-            let needs_whole_potential = counter.counting = Exactly in
             Per_iteration
               {
                 rules =
-                  List.filter_map
-                    (fun gain ->
-                      if gain = Potential_without_elements && needs_whole_potential then None
-                      else Some (gain, Facts.declare_fresh symbolic_state "per" Logic.Int))
+                  List.map
+                    (fun gain -> (gain, Facts.declare_fresh symbolic_state "per" Logic.Int))
                     gains;
                 one_iteration_bound = None;
               }
@@ -180,9 +135,9 @@ let check_entry (symbolic_state : State.symbolic_state) costs =
       | Per_iteration _ -> ())
     costs
 
-let enter (symbolic_state : State.symbolic_state) ~entry clauses ~holds ~changed =
+let enter (symbolic_state : State.symbolic_state) ~entry clauses ~changed =
   let costs =
-    list_loop_costs symbolic_state clauses ~held_gains:(measure_held_gains symbolic_state holds)
+    list_loop_costs symbolic_state clauses ~held_gains:(measure_held_gains symbolic_state changed)
   in
   check_entry entry costs;
   {
@@ -215,12 +170,8 @@ let enter_head (head : State.symbolic_state) loop ~iterations =
     (fun cost ->
       let at_head = Counters.lookup_spent head cost.counter in
       match cost.rule with
-      | Clause_bound { written; gained_at_head; _ } ->
-          let since =
-            Logic.add
-              (Logic.subtract at_head cost.entry)
-              (Option.value gained_at_head ~default:Costs.zero)
-          in
+      | Clause_bound { written } ->
+          let since = Logic.subtract at_head cost.entry in
           let amount = read_amount (State.without_obligations head) written in
           Facts.assume head (make_clause_bound cost.counter ~since ~amount)
       | Per_iteration { rules; _ } ->
@@ -258,16 +209,6 @@ let is_written_in_home_package (environment : State.environment) callee =
       = 0
   | Some (Inherited _, _) | None -> false
 
-let explain_uncounted_potential (environment : State.environment) (call : Amounts.call_amount)
-    metric : Catalog.Prover.unbounded =
-  Uncounted_potential
-    {
-      metric;
-      callee = call.callee;
-      call = call.call;
-      is_editable = is_written_in_home_package environment call.callee;
-    }
-
 let describe_part (part : State.changed_part) : Catalog.Prover.changed_part =
   { root = part.root_description; fields = part.fields }
 
@@ -279,7 +220,6 @@ let explain_changing_cost (head : State.symbolic_state) (call : Amounts.call_amo
   in
   Changing_cost
     {
-      is_amortized = List.exists Costs.mentions_potential parts;
       call = call.call;
       values =
         List.filter_map
@@ -315,10 +255,6 @@ let explain_unbounded_iteration (head : State.symbolic_state) (counter : Costs.c
           editable = List.filter (is_written_in_home_package head.environment) unstated;
           counts_units = counter.counting = Units;
         }
-  | Metric metric, [], call :: _
-    when counter.amortized && (not call.counts_potential)
-         && List.exists Costs.mentions_potential (list_call_parts call) ->
-      explain_uncounted_potential head.environment call metric
   | Metric _, [], call :: _ ->
       explain_changing_cost head call ~changed ~parts:(list_call_parts call)
   | (Metric _ | Calls _), _, _ -> Unbounded_iteration
@@ -345,40 +281,13 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
           ~start:(Counters.lookup_spent head cost.counter)
           (Counters.lookup_spent symbolic_state cost.counter)
       in
-      let spends_potential =
-        List.exists
-          (fun symbolic_state -> Costs.mentions_potential (measure_spent symbolic_state))
-          symbolic_states
-      in
       match cost.rule with
-      | Clause_bound clause ->
-          let moves_in_potential () =
-            let held_at_head =
-              Costs.list_potentials
-                (Logic.normalize_linear (cost.measure_gained Whole_potential head))
-            in
-            let is_moved_in term =
-              Costs.mentions_potential term && not (List.mem term held_at_head)
-            in
-            List.exists
-              (fun symbolic_state ->
-                Costs.grows_with ~varies:is_moved_in (measure_spent symbolic_state))
-              symbolic_states
-          in
-          clause.gain <-
-            (if Option.is_none clause.gained_at_head || not spends_potential then No_gain
-             else if moves_in_potential () then Potential_without_elements
-             else Whole_potential);
-          Option.iter
-            (fun gained -> Facts.define head gained (cost.measure_gained clause.gain head))
-            clause.gained_at_head;
+      | Clause_bound { written } ->
           List.iter
             (fun (symbolic_state, moment) ->
-              oblige_clause symbolic_state cost clause.written ~moment
+              oblige_clause symbolic_state cost written ~moment
                 ~since:
-                  (Logic.add
-                     (Logic.subtract (Counters.lookup_spent symbolic_state cost.counter) cost.entry)
-                     (cost.measure_gained clause.gain symbolic_state)))
+                  (Logic.subtract (Counters.lookup_spent symbolic_state cost.counter) cost.entry))
             (List.map (fun exit_state -> (exit_state, Catalog.Prover.After_iteration)) ends
             @ List.map (fun exit_state -> (exit_state, Catalog.Prover.Where_left)) breaks)
       | Per_iteration per_iteration -> (
@@ -396,11 +305,8 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
               else Logic.normalize_linear (Logic.add (measure_spent symbolic_state) gained)
             in
             let spent = List.map measure_iteration symbolic_states in
-            let amortize amount = Logic.normalize_linear (Costs.take_potential_as_zero amount) in
             let most =
-              match
-                if gain = Potential_without_elements then List.map amortize spent else spent
-              with
+              match spent with
               | [] -> Costs.zero
               | first :: rest -> List.fold_left Logic.larger first rest
             in
@@ -408,23 +314,20 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
           in
           let rec find_bounded unbounded = function
             | [] -> Error unbounded
-            | (gain, _) :: rules when gain <> No_gain && not spends_potential ->
-                find_bounded unbounded rules
             | ((gain, _) as rule) :: rules -> (
                 let per, spent, most = measure_most rule in
                 match Costs.find_cost_bound ~varies ~facts most with
                 | Some bound -> Ok (gain, per, spent, bound)
                 | None ->
                     find_bounded
-                      (if gain = Whole_potential_deducted then unbounded else most :: unbounded)
+                      (if gain = Declared_potential_deducted then unbounded else most :: unbounded)
                       rules)
           in
           match find_bounded [] per_iteration.rules with
           | Ok (gain, per, spent, bound) ->
               Facts.define head per bound;
               (match constant_count with
-              | Some (iterations, count)
-                when cost.counter.counting = Units && gain = No_gain && not spends_potential ->
+              | Some (iterations, count) when cost.counter.counting = Units && gain = No_gain ->
                   let spent_at_head = Counters.lookup_spent head cost.counter in
                   let bound = Logic.add cost.entry (Logic.at_least_zero per) in
                   Facts.assume head
@@ -443,10 +346,9 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
                 | [] -> []
                 | first :: rest -> List.filter (fun part -> List.for_all (List.mem part) rest) first
               in
-              Obligations.oblige ~holds_when:cost.holds_when head location
+              Obligations.reject ~holds_when:cost.holds_when head location
                 (Unbounded_iteration_cost
-                   (explain_unbounded_iteration head cost.counter ~changed:loop.changed ~parts))
-                (Logic.Boolean false)))
+                   (explain_unbounded_iteration head cost.counter ~changed:loop.changed ~parts))))
     loop.costs
 
 let leave ~(clause_at : State.symbolic_state) (exit_ : State.symbolic_state) loop ~iterations ~most
@@ -458,7 +360,7 @@ let leave ~(clause_at : State.symbolic_state) (exit_ : State.symbolic_state) loo
       (fun cost ->
         let at = Counters.lookup_spent exit_ cost.counter in
         match cost.rule with
-        | Clause_bound { written; gain; _ } ->
+        | Clause_bound { written } ->
             let amount = read_amount (State.without_obligations clause_at) written in
             let counted =
               match cost.counter.counting with
@@ -468,8 +370,7 @@ let leave ~(clause_at : State.symbolic_state) (exit_ : State.symbolic_state) loo
               | Exactly -> amount
             in
             ( cost.counter,
-              Logic.add
-                (Logic.subtract (Logic.add cost.entry counted) (cost.measure_gained gain clause_at))
+              Logic.add (Logic.add cost.entry counted)
                 (Costs.since ~start:(Counters.lookup_spent clause_at cost.counter) at) )
         | Per_iteration { rules; one_iteration_bound } -> (
             List.iter

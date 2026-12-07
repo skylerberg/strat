@@ -35,8 +35,8 @@ let parse_type_head cursor : Syntax.type_head =
   { path; generics; id = Cursor.allocate_id_from cursor start }
 
 let parse_definition_name cursor =
-  match (Cursor.peek_kind cursor, Cursor.peek_ahead cursor 1) with
-  | Upper _, _ | Lower _, Punctuation Dot ->
+  match Cursor.peek_kind cursor with
+  | Upper _ ->
       let head = parse_type_head cursor in
       Cursor.expect_punctuation cursor Dot;
       Syntax.Member_name (head, Atoms.lower_name cursor Method_name_after_dot)
@@ -117,24 +117,29 @@ let parse_body cursor =
       end
       else Cursor.fail cursor Body_start
 
-let parse_signature cursor ~name ~method_ : Syntax.signature =
+let parse_signature cursor ~is_proof_fn ~name ~method_ : Syntax.signature =
   let generics = Parse_expression.parse_generics cursor in
   let parameters = parse_parameters cursor ~method_ in
   let result = parse_result cursor in
   let clauses = parse_clauses cursor in
-  { name; generics; parameters; result; clauses }
+  { is_proof_fn; name; generics; parameters; result; clauses }
 
-let parse_function_signature cursor ~name =
+let parse_function_signature cursor ~is_proof_fn ~name =
   let method_ = match name with Syntax.Member_name _ -> true | Plain_name _ -> false in
-  parse_signature cursor ~name ~method_
+  parse_signature cursor ~is_proof_fn ~name ~method_
 
-let parse_members cursor ~parse_member ~error =
+let parse_members cursor ~allow_proof_fn ~allow_law_proof ~parse_member ~error =
   Parse_expression.expect_body_opening cursor;
   List.partition_map Fun.id
     (Cursor.parse_lines cursor
        ~parse_item:(fun cursor ->
          let start = Cursor.index cursor in
-         if Cursor.is_keyword cursor Fn then Either.Right (Cursor.skip_piece cursor)
+         let is_member_piece =
+           Cursor.is_keyword cursor Fn
+           || Cursor.is_keyword cursor Proof
+              && (allow_law_proof || (allow_proof_fn && Cursor.peek_ahead cursor 1 = Keyword Fn))
+         in
+         if is_member_piece then Either.Right (Cursor.skip_piece cursor)
          else
            let kind = parse_member cursor in
            Either.Left { Syntax.kind; id = Cursor.allocate_id_from cursor start })
@@ -183,8 +188,8 @@ let parse_capability_member cursor : Syntax.capability_member = Cursor.fail curs
 
 type container = In_trait | In_impl | In_capability
 
-let parse_method_kind cursor ~(container : container) ~name =
-  let signature = parse_signature cursor ~name ~method_:true in
+let parse_method_kind cursor ~(container : container) ~is_proof_fn ~name =
+  let signature = parse_signature cursor ~is_proof_fn ~name ~method_:true in
   let kind =
     match container with
     | In_trait -> (
@@ -207,18 +212,40 @@ let parse_method_kind cursor ~(container : container) ~name =
 
 let parse_method cursor ~container : Syntax.definition =
   let start = Cursor.index cursor in
-  Cursor.advance cursor;
-  let intended = Some Syntax.Intended_function in
-  let kind =
-    match Atoms.lower_name cursor Method_name with
-    | exception Cursor.Failed -> Syntax.Definition_error { intended; name = None }
-    | name -> (
-        let name = Syntax.Plain_name name in
-        match parse_method_kind cursor ~container ~name with
-        | kind -> kind
-        | exception Cursor.Failed -> Definition_error { intended; name = Some name })
-  in
-  make_definition_node cursor start None kind
+  if
+    container = In_impl && Cursor.is_keyword cursor Proof
+    && Cursor.peek_ahead cursor 1 <> Keyword Fn
+  then begin
+    Cursor.advance cursor;
+    let kind =
+      match Atoms.lower_name cursor Law_name with
+      | exception Cursor.Failed -> Syntax.Definition_error { intended = None; name = None }
+      | law -> (
+          match
+            let body = parse_body cursor in
+            if not (Cursor.is_at_end cursor) then Cursor.fail cursor Line_break_after_method;
+            Syntax.Law_proof { law; body }
+          with
+          | kind -> kind
+          | exception Cursor.Failed -> Syntax.Definition_error { intended = None; name = None })
+    in
+    make_definition_node cursor start None kind
+  end
+  else begin
+    let is_proof_fn = Cursor.accept_keyword cursor Proof in
+    Cursor.advance cursor;
+    let intended = Some Syntax.Intended_function in
+    let kind =
+      match Atoms.lower_name cursor Method_name with
+      | exception Cursor.Failed -> Syntax.Definition_error { intended; name = None }
+      | name -> (
+          let name = Syntax.Plain_name name in
+          match parse_method_kind cursor ~container ~is_proof_fn ~name with
+          | kind -> kind
+          | exception Cursor.Failed -> Definition_error { intended; name = Some name })
+    in
+    make_definition_node cursor start None kind
+  end
 
 let parse_fields cursor : Syntax.field list =
   let parse_field cursor : Syntax.field =
@@ -295,7 +322,8 @@ let parse_trait cursor ~name =
     if Cursor.accept_punctuation cursor Colon then Parse_expression.parse_bounds cursor else []
   in
   let members, methods =
-    parse_members cursor ~parse_member:parse_trait_member ~error:Trait_member_error
+    parse_members cursor ~allow_proof_fn:true ~allow_law_proof:false
+      ~parse_member:parse_trait_member ~error:Trait_member_error
   in
   (Syntax.Trait { name; generics; requires; members }, methods)
 
@@ -310,7 +338,8 @@ let parse_impl cursor =
       else []
     in
     let members, methods =
-      parse_members cursor ~parse_member:parse_capability_member ~error:Capability_member_error
+      parse_members cursor ~allow_proof_fn:false ~allow_law_proof:false
+        ~parse_member:parse_capability_member ~error:Capability_member_error
     in
     (Syntax.Capability_impl { capability; type_; uses; members }, methods)
   end
@@ -324,14 +353,16 @@ let parse_impl cursor =
     Cursor.expect_keyword cursor For;
     let type_ = parse_type_head cursor in
     let members, methods =
-      parse_members cursor ~parse_member:parse_impl_member ~error:Impl_member_error
+      parse_members cursor ~allow_proof_fn:true ~allow_law_proof:true
+        ~parse_member:parse_impl_member ~error:Impl_member_error
     in
     (Syntax.Impl { trait_; type_; members }, methods)
   end
 
 let parse_capability cursor ~name =
   let members, methods =
-    parse_members cursor ~parse_member:parse_capability_member ~error:Capability_member_error
+    parse_members cursor ~allow_proof_fn:false ~allow_law_proof:false
+      ~parse_member:parse_capability_member ~error:Capability_member_error
   in
   (Syntax.Capability { name; members }, methods)
 
@@ -365,15 +396,6 @@ let parse_theorem cursor ~name =
   let clauses = parse_clauses cursor in
   Syntax.Theorem { name; generics; parameters; clauses; body = Parse_expression.parse_body cursor }
 
-let parse_law_proof cursor =
-  Cursor.advance cursor;
-  let trait_ = Parse_expression.parse_path_type cursor in
-  Cursor.expect_punctuation cursor Dot;
-  let law = Atoms.lower_name cursor Law_name in
-  Cursor.expect_keyword cursor For;
-  let type_ = parse_type_head cursor in
-  Syntax.Law_proof { trait_; law; type_; body = Parse_expression.parse_body cursor }
-
 type empty = |
 
 let parse_top_level cursor ~parse_function =
@@ -384,7 +406,7 @@ let parse_top_level cursor ~parse_function =
     (match (visibility, opaque, kind) with
     | _, None, _
     | Some Public_opaque, Some _, Either.Left (Syntax.Type_definition _, _)
-    | _, Some _, Left ((Impl _ | Capability_impl _ | Test _ | Law_proof _), _) ->
+    | _, Some _, Left ((Impl _ | Capability_impl _ | Test _), _) ->
         ()
     | _, Some opaque, _ -> Cursor.report cursor opaque.span Misplaced_opaque);
     if not (Cursor.is_at_end cursor) then Cursor.fail cursor Line_break_after_definition;
@@ -417,7 +439,8 @@ let parse_top_level cursor ~parse_function =
     | Keyword Fn ->
         parse_named Intended_function
           ~parse_name:(fun () -> parse_definition_name cursor)
-          ~make_written_name:Fun.id ~parse:(parse_function cursor)
+          ~make_written_name:Fun.id
+          ~parse:(parse_function cursor ~is_proof_fn:false)
     | word
       when Contextual_keyword.of_token word = Some Tuple
            && Cursor.peek_ahead cursor 1 = Keyword Type ->
@@ -456,10 +479,15 @@ let parse_top_level cursor ~parse_function =
           ~parse_name:(fun () -> Atoms.lower_name cursor Theorem_name)
           ~make_written_name:make_plain
           ~parse:(fun name -> Either.Left (parse_theorem cursor ~name, []))
-    | Keyword Proof ->
-        reject_visibility Law_proof_owner;
-        parse_unnamed (fun () -> Either.Left (parse_law_proof cursor, []))
-    | kind when visibility = None && Atoms.begins_statement kind ->
+    | Keyword Proof when Cursor.peek_ahead cursor 1 = Keyword Fn ->
+        Cursor.advance cursor;
+        parse_named Intended_function
+          ~parse_name:(fun () -> parse_definition_name cursor)
+          ~make_written_name:Fun.id
+          ~parse:(parse_function cursor ~is_proof_fn:true)
+    | kind
+      when visibility = None && Atoms.begins_statement kind
+           && (kind <> Keyword Proof || Cursor.peek_ahead cursor 1 = Punctuation (Open Curly)) ->
         parse_unnamed (fun () ->
             Cursor.report cursor (Cursor.peek cursor).span Statement_at_top_level;
             raise Cursor.Failed)
@@ -471,8 +499,9 @@ let parse_top_level cursor ~parse_function =
     kind
 
 let parse_definition cursor : Syntax.definition * Split.piece list =
-  let parse_function cursor name : (Syntax.definition_kind * Split.piece list, empty) Either.t =
-    let signature = parse_function_signature cursor ~name in
+  let parse_function cursor ~is_proof_fn name :
+      (Syntax.definition_kind * Split.piece list, empty) Either.t =
+    let signature = parse_function_signature cursor ~is_proof_fn ~name in
     Left (Function { signature; body = parse_body cursor }, [])
   in
   match parse_top_level cursor ~parse_function with
@@ -484,8 +513,8 @@ type example =
   | Signature_alone of Syntax.visibility option * Syntax.signature
 
 let parse_example cursor =
-  let parse_function cursor name =
-    let signature = parse_function_signature cursor ~name in
+  let parse_function cursor ~is_proof_fn name =
+    let signature = parse_function_signature cursor ~is_proof_fn ~name in
     match parse_optional_body cursor with
     | Some body -> Either.Left (Syntax.Function { signature; body }, [])
     | None -> Right signature

@@ -430,6 +430,12 @@ let describe : Inference.t -> Nodes.description = function
         (say
            (Printf.sprintf "`%s` is opaque, so only its own package can build it."
               (Types.show type_)))
+  | Potential_construction { at = origin; type_ } ->
+      make Private_field (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` declares `cost potential`, so only its own methods can construct it."
+              (Types.show type_)))
   | Mut_base_of_with { at = origin } ->
       make Wrong_mode (Build.at origin)
         (say "`with` takes ownership of its base, so the base is passed `own`, not `mut`.")
@@ -609,7 +615,7 @@ let describe : Inference.t -> Nodes.description = function
         (say "`Self` is a type. Build a value of it, or call one of its methods.")
   | Quantifier_over_type_in_code { at = origin; quantifier } ->
       let keyword = match quantifier with Forall -> "forall" | Exists -> "exists" in
-      make Specification_only (Build.at origin)
+      make Proof_only (Build.at origin)
         (say
            (Printf.sprintf
               "`%s` over a whole type cannot run, so it is only for specifications and the bodies \
@@ -668,7 +674,7 @@ let describe : Inference.t -> Nodes.description = function
       make Not_callable (Build.at origin)
         (say (Printf.sprintf "`%s` is not a function or a type, so it cannot be called." name))
   | Callback_ensures_in_code { at = origin; name } ->
-      make Specification_only (Build.at origin)
+      make Proof_only (Build.at origin)
         (say
            (Printf.sprintf
               "`%s.ensures` names the postcondition of the function passed for `%s`, so it appears \
@@ -790,6 +796,12 @@ let describe : Inference.t -> Nodes.description = function
         :: say
              "` is a view, and a view is read-only, so nothing is written through it. Write \
               through the place that it views.")
+  | Potential_field_mutation { at = origin; by; type_ } ->
+      make (code_of_mutation by) (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` declares `cost potential`, so only its own methods can mutate its fields."
+              (Types.show type_)))
   | Mutation_in_formula { at = origin; by } ->
       make Not_in_specification (Build.at origin)
         (say
@@ -1004,9 +1016,9 @@ let describe : Inference.t -> Nodes.description = function
   | Value_for_type_argument { at = origin } ->
       make Argument_kind (Build.at origin)
         (say "A `UInt64` value is given where a type argument is expected.")
-  | Specification_call_in_code { at = origin; callee; call } ->
+  | Proof_only_call_in_code { at = origin; callee; call } ->
       let name = Build.show_callee callee in
-      make Specification_only (Build.at origin)
+      make Proof_only (Build.at origin)
         (say
            (match call with
            | Theorem_call ->
@@ -1014,14 +1026,14 @@ let describe : Inference.t -> Nodes.description = function
                  "`%s` is a theorem, so it is called only in specifications and proofs, which are \
                   not compiled."
                  name
-           | Mentions specification_type ->
+           | Proof_function_call ->
                Printf.sprintf
-                 "`%s` mentions `%s`, which exists only in specifications, so it is called only in \
-                  specifications."
-                 name (Types.show specification_type)
-           | Specification_function_call ->
-               Printf.sprintf
-                 "`%s` is for specifications only, so it is called only in specifications." name))
+                 "`%s` is a `proof fn`, so it is called only in specifications and proofs." name))
+  | Proof_function_as_value { at = origin; callee } ->
+      make Proof_only (Build.at origin)
+        (say
+           (Printf.sprintf "`%s` is a `proof fn`, so it is used only in specifications and proofs."
+              (Build.show_callee callee)))
   | Not_an_integer_operand { at = origin; operator; excluded } ->
       make No_impl (Build.at origin)
         (say
@@ -1292,13 +1304,13 @@ let describe : Inference.t -> Nodes.description = function
         (say
            (Printf.sprintf "A quantifier cannot go over %s: it does not implement `core.Iterable`."
               (show_shown type_)))
-  | Specification_only_type { at = origin; subject; type_; specification_type } ->
+  | Proof_only_type { at = origin; subject; type_; specification_type } ->
       let subject =
         match subject with
         | Binding_subject binding -> [ Description.Text "`"; Build.quote binding; Text "`" ]
         | Value_subject -> [ Text "This value" ]
       in
-      make Specification_only (Build.at origin)
+      make Proof_only (Build.at origin)
         (subject
         @ say
             (if Types.equal type_ specification_type then

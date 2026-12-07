@@ -1,5 +1,3 @@
-exception Blocks_credited_potential of string list
-
 type lambda_bound = {
   bound : Logic.term;
   mutable obligations : Obligations.deferred list;
@@ -17,8 +15,6 @@ type private_state = {
   mutable recursive_costs_assumed : int;
   mutable unbounded_method_costs : (Logic.symbol * (Path.t * Types.ty)) list;
   lambdas : lambda_record Tables.Term_table.t;
-  mutable credited_holders : string list;
-  mutable newly_blocked_holders : string list;
 }
 
 let private_state =
@@ -27,8 +23,6 @@ let private_state =
         recursive_costs_assumed = 0;
         unbounded_method_costs = [];
         lambdas = Tables.Term_table.create 8;
-        credited_holders = [];
-        newly_blocked_holders = [];
       })
 
 let read_private_state query = Query.read_private_state query private_state
@@ -137,123 +131,20 @@ let count (symbolic_state : State.symbolic_state) (sources : (Costs.counter * Ty
     symbolic_state
     (List.map (fun counter -> (counter, Costs.zero)) counters)
 
-let spend (symbolic_state : State.symbolic_state) (amount_of : Costs.counter -> Logic.term) =
+let spend (symbolic_state : State.symbolic_state) ?(note = fun _ _ -> ())
+    (amount_of : Costs.counter -> Logic.term) =
   State.set_costs symbolic_state
     (List.map
-       (fun (counter, term) -> (counter, Logic.add term (amount_of counter)))
+       (fun (counter, term) ->
+         let amount = amount_of counter in
+         note counter amount;
+         (counter, Logic.add term amount))
        symbolic_state.spent)
 
 let declare_unknown_amount (symbolic_state : State.symbolic_state) (counter : Costs.counter) =
   let amount = Facts.declare_fresh symbolic_state "spent" Logic.Int in
   Facts.assume symbolic_state (Logic.less_equal (Costs.least_amount counter.resource) amount);
   amount
-
-let make_potential_credit (query : Query.t) change =
-  if Option.is_none (Query.find_argument_sorts query Costs.credit_symbol) then begin
-    let is_credited = Logic.Symbol.Variable { label = "cost.is_credited"; numbers = [] }
-    and saved = Logic.Symbol.Variable { label = "cost.saved"; numbers = [] } in
-    Query.declare query (Logic.Constant (is_credited, Logic.Bool));
-    Query.declare query (Logic.Function (Costs.credit_symbol, [ Logic.Int ], Logic.Int));
-    let applied = Logic.Apply (Costs.credit_symbol, [ Logic.Symbol saved ]) in
-    Query.add_theorem query ~because:(Defines (Logic.Symbol Costs.credit_symbol))
-      (Logic.forall ~trigger:[ applied ]
-         ( [ (saved, Logic.Int) ],
-           Logic.equal applied
-             (Logic.ite (Logic.Symbol is_credited) (Logic.Symbol saved) Costs.zero) ))
-  end;
-  let sums, constant = Logic.linearize change in
-  let credit part = Logic.Apply (Costs.credit_symbol, [ part ]) in
-  Logic.add
-    (Logic.combine_linear (List.map (fun (part, factor) -> (credit part, factor)) sums, Z.zero))
-    (if Z.equal constant Z.zero then Costs.zero else credit (Logic.Integer constant))
-
-let whole_values = "*"
-
-let list_blocked_holders (environment : State.environment) (query : Query.t) =
-  (read_private_state query).newly_blocked_holders @ environment.blocked_holders
-
-let count_held_potential (environment : State.environment) (query : Query.t) ~holder change =
-  if List.mem holder (list_blocked_holders environment query) then Logic.at_least_zero change
-  else begin
-    let private_state = read_private_state query in
-    if change <> Costs.zero && not (List.mem holder private_state.credited_holders) then
-      private_state.credited_holders <- holder :: private_state.credited_holders;
-    change
-  end
-
-let count_declared_potential (environment : State.environment) (query : Query.t) ~(of_ : Types.ty)
-    change =
-  match Types.erase_views of_ with
-  | Named { path; _ } -> count_held_potential environment query ~holder:(Path.show path) change
-  | _ -> count_held_potential environment query ~holder:whole_values change
-
-let count_whole_potential (environment : State.environment) (query : Query.t) change =
-  count_held_potential environment query ~holder:whole_values change
-
-let rec list_reached_types (environment : State.environment) ?(entered = []) (ty : Types.ty) =
-  match Types.erase_views ty with
-  | Named { path; arguments } when not (List.exists (Path.equal path) entered) ->
-      Path.show path
-      :: List.concat_map
-           (list_reached_types environment ~entered:(path :: entered))
-           (Call_edges.list_instance_field_types environment.lookups.interface ty
-           @ List.filter_map (function Types.Type argument -> Some argument | _ -> None) arguments)
-  | _ -> []
-
-let block_saved_potential (environment : State.environment) (query : Query.t) (held : Types.ty list)
-    =
-  let private_state = read_private_state query in
-  let blocked = list_blocked_holders environment query in
-  match
-    List.filter
-      (fun holder -> not (List.mem holder blocked))
-      (List.sort_uniq String.compare
-         (match List.concat_map (list_reached_types environment) held with
-         | [] -> []
-         | reached -> whole_values :: reached))
-  with
-  | [] -> ()
-  | reached ->
-      if List.exists (fun holder -> List.mem holder private_state.credited_holders) reached then
-        raise (Blocks_credited_potential (reached @ blocked));
-      private_state.newly_blocked_holders <- reached @ private_state.newly_blocked_holders
-
-let spend_operation (symbolic_state : State.symbolic_state) ~potential_change ~held
-    ?(note = fun _ _ -> ()) (charge_of : Costs.counter -> Costs.charge) =
-  let change = Option.map Lazy.from_fun potential_change in
-  spend symbolic_state (fun counter ->
-      let ({ amount; counted } : Costs.charge) = charge_of counter in
-      let find_change () =
-        match Option.map Lazy.force change with
-        | change -> change
-        | exception Facts.Unsupported _ -> None
-      in
-      let amount =
-        match (counted, counter.amortized) with
-        | No_potential, false -> amount
-        | (Potential_change | Potential_growth), true ->
-            block_saved_potential symbolic_state.environment symbolic_state.query (held ());
-            amount
-        | No_potential, true -> (
-            match find_change () with
-            | Some change ->
-                Logic.add amount
-                  (count_whole_potential symbolic_state.environment symbolic_state.query change)
-            | None -> declare_unknown_amount symbolic_state counter)
-        | Potential_change, false -> (
-            match find_change () with
-            | Some change ->
-                Logic.subtract amount (make_potential_credit symbolic_state.query change)
-            | None -> declare_unknown_amount symbolic_state counter)
-        | Potential_growth, false -> (
-            match find_change () with
-            | Some change ->
-                Logic.subtract amount
-                  (make_potential_credit symbolic_state.query (Logic.at_least_zero change))
-            | None -> amount)
-      in
-      note counter amount;
-      amount)
 
 let spend_quantifier (symbolic_state : State.symbolic_state) ~count ~mark ~bound
     ~(before : State.symbolic_state) ~(after : State.symbolic_state) =
@@ -304,9 +195,7 @@ let enter_lambda (inside : State.symbolic_state) (function_type : Types.function
         in
         match cost.resource with
         | Metric metric ->
-            let counter =
-              { Costs.resource = Metric metric; counting; amortized = cost.amortized }
-            in
+            let counter = { Costs.resource = Metric metric; counting; amortized = false } in
             Some (counter, cost.bound)
         | Calls _ -> None)
       function_type.costs

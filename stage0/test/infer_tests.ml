@@ -754,9 +754,10 @@ let () =
   Harness.test
     "a local's method that only UInt8 declares gives the local its default type at the call"
     (fun () ->
-      Support.expect_one_diagnostic ~setup:make_standard_packages ~file:"standard.probe"
-        ~check:check_as_standard_library Fixtures.Infer.local_calling_a_method_of_uint8_alone
-        "types.unknown_member" ~says:"`Int64` has no method `twice`.");
+      Support.expect_one_diagnostic ~setup:make_standard_packages
+        ~file:"standard.numbers.unsigned/probe" ~check:check_as_standard_library
+        Fixtures.Infer.local_calling_a_method_of_uint8_alone "types.unknown_member"
+        ~says:"`Int64` has no method `twice`.");
   Harness.test
     "a literal's method that two traits declare, neither sealed, is looked up on its default type"
     (fun () ->
@@ -1536,7 +1537,7 @@ let () =
       expect_type text "name" ~occurrence:2 "view String";
       expect_type text "count" ~occurrence:4 "Int64";
       expect_type text "index" ~occurrence:2 "UInt64";
-      expect_type text "byte" ~occurrence:4 "UInt8");
+      expect_type text "byte" ~occurrence:5 "UInt8");
   Harness.test "a tuple pattern names the fields in their order" (fun () ->
       expect_one_diagnostic Fixtures.Infer.tuple_pattern_names_fields_out_of_order
         "types.out_of_order" ~says:"`value` here would bind the field `key`");
@@ -1671,6 +1672,9 @@ let () =
          "types.wrong_mode");
    Harness.test "an assignment through an index calls `assign` without `IndexMut`" (fun () ->
        expect_fine (readings ^ assign ^ Fixtures.Infer.assignment_through_an_index_of_readings));
+   Harness.test "an assignment through an index of a field calls `assign` without `IndexMut`"
+     (fun () ->
+       expect_fine (readings ^ assign ^ Fixtures.Infer.assignment_through_an_index_of_a_field));
    Harness.test "a compound assignment through an index needs `IndexMut`" (fun () ->
        expect_one_diagnostic ~says:"Assign the whole element with `=`."
          (readings ^ assign ^ Fixtures.Infer.compound_assignment_through_an_index_of_readings)
@@ -2126,11 +2130,9 @@ let () =
   Harness.test "a trait method without a body has its clauses checked" (fun () ->
       expect_one_diagnostic Fixtures.Infer.trait_method_ensuring_a_sum_with_true "types.no_impl");
   Harness.test "a quantifier over a type in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.quantifier_over_int64_in_a_body
-        "types.specification_only");
+      expect_one_diagnostic Fixtures.Infer.quantifier_over_int64_in_a_body "types.proof_only");
   Harness.test "a quantifier over a type in a test" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.quantifier_over_a_type_in_a_test
-        "types.specification_only");
+      expect_one_diagnostic Fixtures.Infer.quantifier_over_a_type_in_a_test "types.proof_only");
   Harness.test "a quantifier's range from an Integer to a UInt64 is a range of Integer" (fun () ->
       let text = Fixtures.Infer.range_in_a_specification_from_an_integer_to_a_uint64 in
       expect_fine text;
@@ -2139,27 +2141,26 @@ let () =
       expect_one_diagnostic Fixtures.Infer.quantifier_over_a_float_range "types.not_iterable";
       expect_fine Fixtures.Infer.quantifier_over_a_character_range);
   Harness.test "a local of type Integer in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.integer_local_in_a_body "types.specification_only"
+      expect_one_diagnostic Fixtures.Infer.integer_local_in_a_body "types.proof_only"
         ~says:"`big` has the type `Integer`");
   Harness.test "a local whose type holds Integer in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.list_of_integers_in_a_body "types.specification_only"
+      expect_one_diagnostic Fixtures.Infer.list_of_integers_in_a_body "types.proof_only"
         ~says:"which holds `Integer`");
   Harness.test "a model in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.model_of_a_list_in_a_body "types.specification_only"
+      expect_one_diagnostic Fixtures.Infer.model_of_a_list_in_a_body "types.proof_only"
         ~says:"`Sequence[Int64]`");
   Harness.test "a range of a model is a Sequence with Integer bounds" (fun () ->
       let text = Fixtures.Infer.range_of_a_model in
       expect_fine text;
       expect_type text "items.model()[1..]" "Sequence[Int64]");
   Harness.test "a field of type Integer" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.box_of_an_integer "types.specification_only");
+      expect_one_diagnostic Fixtures.Infer.box_of_an_integer "types.proof_only");
   Harness.test "a variant's field of type Sequence" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.variant_holding_a_sequence "types.specification_only");
-  Harness.test "a constant of type Integer is read in specifications" (fun () ->
-      expect_fine Fixtures.Infer.integer_constant_read_in_requires);
+      expect_one_diagnostic Fixtures.Infer.variant_holding_a_sequence "types.proof_only");
+  Harness.test "a constant of type Integer is rejected" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.integer_constant_read_in_requires "types.proof_only");
   Harness.test "a constant of type Integer in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.integer_constant_read_in_a_body
-        "types.specification_only");
+      expect_one_diagnostic Fixtures.Infer.integer_constant_read_in_a_body "types.proof_only");
   Harness.test "a default of a function for specifications only is a specification" (fun () ->
       expect_fine Fixtures.Infer.specification_function_with_a_default);
   Harness.test "a loop clause of a compiled body reads a Sequence" (fun () ->
@@ -2173,14 +2174,24 @@ let () =
       expect_one_diagnostic Fixtures.Infer.theorem_as_a_value "types.not_a_value"
         ~says:"is a theorem, so it is not a value");
   Harness.test "a theorem call in a compiled body" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.body_calling_a_theorem "types.specification_only"
+      expect_one_diagnostic Fixtures.Infer.body_calling_a_theorem "types.proof_only"
         ~says:"is a theorem");
   Harness.test "a theorem is called in a theorem and in a proof block" (fun () ->
       expect_fine Fixtures.Infer.theorem_called_by_a_theorem_and_a_proof_block);
-  Harness.test "a call of a function for specifications only in a compiled body is reported once"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Infer.body_calling_a_specification_function
-        "types.specification_only" ~says:"`scaled` mentions `Integer`");
+  Harness.test "a call of a proof fn in a compiled body is reported once" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.body_calling_a_specification_function "types.proof_only"
+        ~says:"`scaled` is a `proof fn`");
+  Harness.test "a plain fn cannot mention a proof-only type in its signature" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.plain_fn_with_integer_parameter "types.proof_only"
+        ~says:"Declare the function as `proof fn`");
+  Harness.test "a proof fn over runtime types cannot be called in a compiled body" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.proof_fn_over_runtime_types_called_in_body
+        "types.proof_only" ~says:"`is_positive` is a `proof fn`");
+  Harness.test "a proof fn cannot be used as a value in a compiled body" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.proof_fn_as_value_in_body "types.proof_only"
+        ~says:"`is_positive` is a `proof fn`");
+  Harness.test "a proof fn over runtime types works in specifications and has a proof body"
+    (fun () -> expect_fine Fixtures.Infer.proof_fn_over_runtime_types_in_specification);
   Harness.test "a theorem cannot hold a loop" (fun () ->
       expect_one_diagnostic Fixtures.Infer.theorem_with_a_loop "types.not_in_specification");
   Harness.test "a proof block cannot hold a loop" (fun () ->
@@ -2240,7 +2251,16 @@ let () =
         "A `potential` is an integer, not `String`." );
     ];
   Harness.test "the arguments of log and power and a potential of integers check cleanly" (fun () ->
-      expect_fine Fixtures.Infer.integer_logs_powers_and_potentials)
+      expect_fine Fixtures.Infer.integer_logs_powers_and_potentials);
+  Harness.test "constructing a type with cost potential outside its methods is an error" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.construct_potential_type_outside_methods
+        "types.private_field" ~says:"declares `cost potential`, so only its own methods"
+        ~at:("Bucket(count", 2));
+  Harness.test "mutating a field of a type with cost potential outside its methods is an error"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.mutate_potential_type_field_outside_methods
+        "types.not_assignable" ~says:"declares `cost potential`, so only its own methods"
+        ~at:("bucket.count", 1))
 
 let identity = Fixtures.Infer.identity
 
@@ -2436,7 +2456,7 @@ let () =
         "types.not_callable");
   Harness.test "`.ensures` appears only in specifications" (fun () ->
       expect_one_diagnostic "fn f(visit: fn(Int64) -> Int64) -> Bool {\n  visit.ensures(1, 2)\n}\n"
-        "types.specification_only");
+        "types.proof_only");
   Harness.test "`.ensures` takes each input, a mut input twice, and then the result" (fun () ->
       expect_one_diagnostic
         "fn f(visit: fn(Int64) -> Int64) -> Bool\n  ensures visit.ensures(1)\n{\n  todo\n}\n"
@@ -2757,7 +2777,7 @@ let () =
         ~at:("if true { true } else { false }", 1));
   Harness.test "the condition of an assertion by evaluation is code, in a theorem too" (fun () ->
       expect_one_diagnostic Fixtures.Infer.assertion_by_evaluation_over_a_whole_type
-        "types.specification_only")
+        "types.proof_only")
 
 let () =
   Harness.test "a bit-vector assertion names only integers and booleans" (fun () ->
@@ -3191,4 +3211,174 @@ let () =
   Harness.test "a lambda cannot assign a function that may modify its captures" (fun () ->
       expect_one_diagnostic Fixtures.Infer.lambda_assigning_a_listed_function "types.not_assignable");
   Harness.test "a function whose parameter may modify its captures is bound by a let" (fun () ->
-      expect_fine Fixtures.Infer.function_taking_a_capture_modifying_parameter_bound_by_let)
+      expect_fine Fixtures.Infer.function_taking_a_capture_modifying_parameter_bound_by_let);
+  Harness.test "a field destructured from a view element of a mut loop is not assignable" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.view_element_fields_destructured_by_a_mut_loop
+        "types.not_assignable");
+  Harness.test "a field of an index whose output is a view is not assignable" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.field_written_through_an_index_of_views
+        "types.not_assignable");
+  Harness.test "a mut method cannot be called on an index whose output is a view" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.mut_method_called_on_an_index_of_views
+        "types.wrong_receiver");
+  Harness.test "a field destructured from a view field of a mut match is not assignable" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.view_field_destructured_by_a_mut_match
+        "types.not_assignable");
+  Harness.test "a field of a view cannot be lent without a mut keyword" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.view_field_lent_without_mut_keyword "types.wrong_mode");
+  Harness.test "a mut match on a mutable map entry binds mutable fields" (fun () ->
+      expect_fine Fixtures.Infer.mut_match_on_a_mutable_map_entry)
+
+let () =
+  let ext = ("app.ext", Fixtures.Infer.scoped_extension_trait) in
+  let ext_other = ("app.ext_other", Fixtures.Infer.scoped_second_extension_trait) in
+  let hierarchy =
+    [
+      ("app.base", Fixtures.Infer.scoped_supertrait_base);
+      ("app.derived", Fixtures.Infer.scoped_supertrait_derived);
+      ("app.things", Fixtures.Infer.scoped_home_types);
+    ]
+  in
+  let make_caller ?(imports = "") ?(signature = "fn f(x: Int64) -> Int64") body =
+    Printf.sprintf "%s%s {\n  %s\n}\n" imports signature body
+  in
+  Harness.test "dot-calls and type-qualified lookups reject unimported extension traits" (fun () ->
+      expect_one_diagnostic ~others:[ ext ] (make_caller "x.doubled()") "types.unknown_member";
+      expect_one_diagnostic ~others:[ ext ]
+        (make_caller ~signature:"fn f() -> Int64" "Int64.unit()")
+        "types.unknown_member";
+      expect_one_diagnostic ~others:[ ext ]
+        (make_caller ~signature:"fn f() -> fn(Int64) -> Int64" "Int64.doubled")
+        "types.unknown_member");
+  Harness.test "importing a trait module brings its methods into scope and counts as used"
+    (fun () ->
+      expect_no_diagnostics
+        [ ext; ("app.main", make_caller ~imports:"use app.ext\n\n" "x.doubled()") ];
+      expect_no_diagnostics
+        [
+          ext;
+          ( "app.main",
+            make_caller ~imports:"use app.ext\n\n" ~signature:"fn f() -> Int64" "Int64.unit()" );
+        ];
+      expect_no_diagnostics
+        [
+          ext;
+          ( "app.main",
+            make_caller ~imports:"use app.ext\n\n" ~signature:"fn f() -> fn(Int64) -> Int64"
+              "Int64.doubled" );
+        ];
+      expect_no_diagnostics
+        [
+          ext;
+          ( "app.main",
+            make_caller ~imports:"use app.ext\n\n"
+              ~signature:"fn f(x: Int64) -> Int64\n  requires x.doubled() == x" "x" );
+        ]);
+  Harness.test "a qualified trait call works without importing the trait's module" (fun () ->
+      expect_no_diagnostics [ ext; ("app.main", make_caller "app.ext.Extended.doubled(x)") ]);
+  Harness.test
+    "importing one of two extension traits resolves unambiguously; importing both is ambiguous"
+    (fun () ->
+      expect_no_diagnostics
+        [ ext; ext_other; ("app.main", make_caller ~imports:"use app.ext\n\n" "x.doubled()") ];
+      expect_one_diagnostic ~others:[ ext; ext_other ]
+        (make_caller ~imports:"use app.ext\nuse app.ext_other\n\n" "x.doubled()")
+        "types.ambiguous_method");
+  Harness.test "a trait import belongs only to the file that writes use" (fun () ->
+      let packages =
+        Support.setup
+          [
+            ext;
+            ("app.main/with_use", make_caller ~imports:"use app.ext\n\n" "x.doubled()");
+            ("app.main/without_use", make_caller ~signature:"fn g(x: Int64) -> Int64" "x.doubled()");
+          ]
+      in
+      (match check packages (Support.parse_file "app.main/with_use") with
+      | [] -> ()
+      | reported -> Harness.fail "with_use: %s" (String.concat "; " (Support.list_codes reported)));
+      match Support.list_codes (check packages (Support.parse_file "app.main/without_use")) with
+      | [ "types.unknown_member" ] -> ()
+      | reported -> Harness.fail "without_use: %s" (String.concat "; " reported));
+  Harness.test
+    "written and derived impls in the type's own module are in scope without importing the trait"
+    (fun () ->
+      expect_no_diagnostics
+        (hierarchy
+        @ [
+            ( "app.main",
+              make_caller ~imports:"use app.things\n\n"
+                ~signature:"fn f(thing: things.Thing, viewed: view things.Thing) -> Int64"
+                "thing.base_value() + viewed.base_value() + things.Thing.base_value(thing)" );
+          ]);
+      expect_no_diagnostics
+        (hierarchy
+        @ [
+            ( "app.main",
+              make_caller ~imports:"use app.things\n\n"
+                ~signature:
+                  "fn f[Sink: standard.serialization.Serializer](thing: things.Thing, sink: mut \
+                   Sink)"
+                "thing.serialize(mut sink)" );
+          ]);
+      expect_one_diagnostic ~others:hierarchy
+        (make_caller ~imports:"use app.base\nuse app.things\n\n"
+           ~signature:"fn f(thing: things.Thing) -> Int64" "thing.base_value()")
+        "resolve.unused_import");
+  Harness.test "supertraits of in-scope traits are in scope only when the subtrait impl holds"
+    (fun () ->
+      expect_no_diagnostics
+        (hierarchy @ [ ("app.main", make_caller ~imports:"use app.derived\n\n" "x.base_value()") ]);
+      expect_one_diagnostic ~others:hierarchy (make_caller "x.base_value()") "types.unknown_member";
+      expect_no_diagnostics
+        (hierarchy
+        @ [
+            ( "app.main",
+              make_caller ~imports:"use app.things\n\n"
+                ~signature:"fn f(sub: things.SubThing) -> Int64" "sub.base_value()" );
+          ]);
+      let packages =
+        Support.setup
+          (hierarchy
+          @ [
+              ( "app.main",
+                "use app.derived\n\n\
+                 type PlainBox(value: Int64)\n\n\
+                 fn f(items: List[PlainBox]) -> Int64 {\n\
+                \  items.base_value()\n\
+                 }\n" );
+            ])
+      in
+      let codes = Support.list_codes (check packages (Support.parse_file "app.main")) in
+      if not (List.mem "types.unknown_member" codes) then
+        Harness.fail "expected types.unknown_member, got [%s]" (String.concat "; " codes));
+  Harness.test "a private inherent method takes precedence over an imported extension trait"
+    (fun () ->
+      let packages =
+        Support.setup
+          [
+            ("app.ext_shape", Fixtures.Infer.scoped_extension_on_shape);
+            ("app.shapes", Fixtures.Infer.scoped_shape_importing_extension);
+          ]
+      in
+      let file = Support.parse_file "app.shapes" in
+      (match check packages file with
+      | [] -> ()
+      | reported -> Harness.fail "%s" (String.concat "; " (Support.list_codes reported)));
+      let callees =
+        List.concat_map
+          (fun (declaration : Names.declaration) ->
+            match declaration.key.path with
+            | Top { name = "f"; _ } ->
+                List.filter_map
+                  (fun (node : Core.expression) ->
+                    match node.kind with Call { callee; _ } -> Some callee.target | _ -> None)
+                  (Support.collect_core_nodes packages declaration.key).expressions
+            | _ -> [])
+          (Support.list_declarations packages file.module_)
+      in
+      match callees with
+      | [
+       Function { path = Method { name = "measure"; _ }; _ }; Trait_method { name = "measure"; _ };
+      ] ->
+          ()
+      | _ -> Harness.fail "unexpected callees for inherent vs imported extension trait")

@@ -1,0 +1,921 @@
+use support.language
+use support.path
+use support.source
+use syntax
+use syntax.walk
+use token
+use type_checker.infer
+use type_checker.names
+
+type IndexLoop(
+  loop_id: source.NodeId,
+  index: syntax.Node[syntax.Name],
+  pattern: source.NodeId,
+  iterable: source.NodeId,
+  start_digits: String,
+  stop: syntax.Node[syntax.Expression],
+  body: syntax.Node[syntax.Block],
+)
+
+type ExitGuard(condition: syntax.Node[syntax.Expression], statement: source.NodeId, block: source.NodeId, exit: source.NodeId)
+
+type BranchGuard(condition: syntax.Node[syntax.Expression], scope: source.NodeId, is_holding: Bool)
+
+type NonEmptyGuard(list: syntax.Node[syntax.Expression], statement: source.NodeId, block: source.NodeId, exit: source.NodeId)
+
+type IndexLoopCollector(
+  loops: List[IndexLoop],
+  exit_guards: List[ExitGuard],
+  branch_guards: List[BranchGuard],
+  non_empty_guards: List[NonEmptyGuard],
+)
+
+fn match_index_loop(statement: syntax.Node[syntax.Statement]) -> Option[IndexLoop] {
+  let For(mode, pattern, annotation: None, iterable, clauses, body) = statement.syntax else {
+    return None
+  }
+  if mode != language.LoopMode.Sequential || !clauses.is_empty() {
+    return None
+  }
+  let Binding(index) = pattern.syntax else {
+    return None
+  }
+  let Range(start: Some(range_start), stop: Some(range_stop), is_inclusive: false) = iterable.syntax else {
+    return None
+  }
+  let Integer(digits) = range_start.syntax else {
+    return None
+  }
+  Some(
+    IndexLoop(
+      loop_id: statement.id,
+      index: index.copy(),
+      pattern: pattern.id,
+      iterable: iterable.id,
+      start_digits: digits.copy(),
+      stop: range_stop.copy(),
+      body: body.copy(),
+    ),
+  )
+}
+
+fn find_exit_guard(statement: syntax.Node[syntax.Statement], block: source.NodeId) -> Option[ExitGuard] {
+  let Expression(value) = statement.syntax else {
+    return None
+  }
+  let If(condition, then_block, ..) = value.syntax else {
+    return None
+  }
+  let Some(last) = then_block.syntax.statements.last() else {
+    return None
+  }
+  let Expression(value: exit) = last.syntax else {
+    return None
+  }
+  Some(ExitGuard(condition: condition.copy(), statement: statement.id, block, exit: exit.id))
+}
+
+fn find_get_zero_receiver(expression: syntax.Node[syntax.Expression]) -> Option[view syntax.Node[syntax.Expression]] {
+  let Call(callee, arguments) = expression.syntax else {
+    return None
+  }
+  let Member(base, name: method) = callee.syntax else {
+    return None
+  }
+  if method.syntax.text != "get" || arguments.length() != 1 {
+    return None
+  }
+  let argument = arguments.first()?
+  if argument.label is Some(_) {
+    return None
+  }
+  if argument.value.syntax is Integer(digits) && digits == "0" {
+    Some(base)
+  } else {
+    None
+  }
+}
+
+fn find_non_empty_guard(statement: syntax.Node[syntax.Statement], block: source.NodeId) -> Option[NonEmptyGuard] {
+  let Let(pattern, value, else_block: Some(else_body), ..) = statement.syntax else {
+    return None
+  }
+  let Variant(name, ..) = pattern.syntax else {
+    return None
+  }
+  if name.syntax.text != "Some" {
+    return None
+  }
+  let list = find_get_zero_receiver(value)?
+  let last = else_body.syntax.statements.last()?
+  let Expression(value: exit) = last.syntax else {
+    return None
+  }
+  Some(NonEmptyGuard(list: list.copy(), statement: statement.id, block, exit: exit.id))
+}
+
+impl BlockVisitor for IndexLoopCollector {
+  fn visit_block(mut self, block: syntax.Node[syntax.Block], role: BlockRole) {
+    for statement in block.syntax.statements {
+      if find_exit_guard(statement, block: block.id) is Some(exit_guard) {
+        mut self.exit_guards.push(own exit_guard)
+      }
+      if find_non_empty_guard(statement, block: block.id) is Some(non_empty_guard) {
+        mut self.non_empty_guards.push(own non_empty_guard)
+      }
+      if match_index_loop(statement) is Some(index_loop) {
+        mut self.loops.push(own index_loop)
+      }
+    }
+  }
+}
+
+impl walk.Visitor for IndexLoopCollector {
+  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression]) {
+    match expression.syntax {
+      If(condition, then_block, else_block) => {
+        mut self.branch_guards.push(BranchGuard(condition: condition.copy(), scope: then_block.id, is_holding: true))
+        if else_block is Some(else_body) {
+          mut self.branch_guards.push(BranchGuard(condition: condition.copy(), scope: else_body.id, is_holding: false))
+        }
+      }
+      Match(arms, ..) =>
+        for arm in arms {
+          if arm.syntax.guard is Some(guard) {
+            mut self.branch_guards.push(BranchGuard(condition: guard.copy(), scope: arm.syntax.body.id, is_holding: true))
+          }
+        }
+      _ => {}
+    }
+    visit_expression_blocks(mut self, expression)
+  }
+
+  fn visit_statement(mut self, statement: syntax.Node[syntax.Statement]) {
+    visit_statement_blocks(mut self, statement)
+  }
+}
+
+fn collect_index_loops(definition: syntax.Node[syntax.Definition]) -> IndexLoopCollector {
+  var collector = IndexLoopCollector(loops: [], exit_guards: [], branch_guards: [], non_empty_guards: [])
+  visit_definition_body(mut collector, definition)
+  walk.walk_definition(mut collector, definition)
+  own collector
+}
+
+fn is_named(expression: syntax.Node[syntax.Expression], name: String) -> Bool {
+  expression.syntax is ValueName(written) && written.syntax.text == name
+}
+
+fn find_nullary_call(expression: syntax.Node[syntax.Expression], name: String) -> Option[view syntax.Node[syntax.Expression]] {
+  let Call(callee, arguments) = expression.syntax else {
+    return None
+  }
+  let Member(base, name: method) = callee.syntax else {
+    return None
+  }
+  if arguments.is_empty() && method.syntax.text == name {
+    Some(base)
+  } else {
+    None
+  }
+}
+
+fn is_plain_subscript(items: List[syntax.BracketItem], index_name: String) -> Bool {
+  items.length() == 1 && items.first() is Some(Item(value)) && is_named(value, index_name)
+}
+
+fn has_index_item(items: List[syntax.BracketItem], index_name: String) -> Bool {
+  items.any(fn(bracket_item) {
+    match bracket_item {
+      Item(value) => match value.syntax {
+        Range(start, stop, ..) =>
+          (start is Some(range_start) && is_named(range_start, index_name)) || (stop is Some(range_stop) && is_named(range_stop, index_name))
+        _ => is_named(value, index_name)
+      }
+      ItemConstraint(..) | ItemType(_) => false
+    }
+  })
+}
+
+type Subscript(bracket: source.NodeId, base: syntax.Node[syntax.Expression])
+
+type IndexUseScan(index_name: String, use_count: UInt64, subscripts: List[Subscript], is_positional: Bool)
+
+impl walk.Visitor for IndexUseScan {
+  capability Uses = RunForever
+
+  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression])
+    uses RunForever
+  {
+    match expression.syntax {
+      ValueName(name) =>
+        if name.syntax.text == self.index_name {
+          self.use_count = self.use_count.saturating_add(1)
+        }
+      Bracket(base, items) =>
+        if is_plain_subscript(items, self.index_name) {
+          mut self.subscripts.push(Subscript(bracket: expression.id, base: base.copy()))
+        } else if has_index_item(items, self.index_name) {
+          self.is_positional = true
+        }
+      Binary(operator: Operation(_), left, right) =>
+        if is_named(left, self.index_name) || is_named(right, self.index_name) {
+          self.is_positional = true
+        }
+      Prefix(operator, operand) =>
+        if operator != syntax.PrefixOperator.Not && is_named(operand, self.index_name) {
+          self.is_positional = true
+        }
+      Call(callee, ..) =>
+        if callee.syntax is Member(base, ..) && is_named(base, self.index_name) {
+          self.is_positional = true
+        }
+      _ => {}
+    }
+    walk.walk_expression_children(mut self, expression)
+  }
+
+  fn visit_statement(mut self, statement: syntax.Node[syntax.Statement])
+    uses RunForever
+  {
+    if statement.syntax is Assignment(operator: Compound(_), value, ..) && is_named(value, self.index_name) {
+      self.is_positional = true
+    }
+    walk.walk_statement_children(mut self, statement)
+  }
+}
+
+fn scan_index_uses(index_loop: IndexLoop) -> IndexUseScan
+  uses RunForever
+{
+  var scan = IndexUseScan(index_name: index_loop.index.syntax.text.copy(), use_count: 0, subscripts: [], is_positional: false)
+  walk.walk_block(mut scan, index_loop.body)
+  own scan
+}
+
+type IndexedList(place: PlacePath, base: source.NodeId, subscripts: List[source.NodeId])
+
+fn group_subscripts(tables: infer.PublishedTables, subscripts: List[Subscript]) -> Option[List[IndexedList]] {
+  var lists: List[IndexedList] = []
+  for subscript in subscripts {
+    let place = read_place_path(subscript.base)?
+    if find_list_element(read_node_type(tables, subscript.base.id)?) is None {
+      return None
+    }
+    var is_grouped = false
+    for indexed_list in mut lists {
+      if !is_grouped && is_same_place(tables, indexed_list.place, place) {
+        mut indexed_list.subscripts.push(subscript.bracket)
+        is_grouped = true
+      }
+    }
+    if !is_grouped {
+      mut lists.push(IndexedList(own place, base: subscript.base.id, subscripts: [subscript.bracket]))
+    }
+  }
+  Some(own lists)
+}
+
+fn find_list_query(tables: infer.PublishedTables, expression: syntax.Node[syntax.Expression], query: String) -> Option[PlacePath] {
+  let receiver = find_nullary_call(expression, name: query)?
+  if find_list_element(read_node_type(tables, receiver.id)?) is None {
+    return None
+  }
+  read_place_path(receiver)
+}
+
+type LengthFact =
+  | SameLength(first: PlacePath, second: PlacePath)
+  | AtMost(shorter: PlacePath, longer: PlacePath)
+  | AtLeast(list: PlacePath, minimum: UInt64)
+
+type LengthTerm = LengthOf(list: PlacePath) | Constant(value: UInt64)
+
+type ScopedFacts(facts: List[LengthFact], holds_from: UInt64, scope: source.Span)
+
+fn negate_comparison(comparison: language.Comparison) -> language.Comparison {
+  match comparison {
+    Equal => language.Comparison.NotEqual
+    NotEqual => language.Comparison.Equal
+    Less => language.Comparison.GreaterEqual
+    LessEqual => language.Comparison.Greater
+    Greater => language.Comparison.LessEqual
+    GreaterEqual => language.Comparison.Less
+  }
+}
+
+fn converse_comparison(comparison: language.Comparison) -> language.Comparison {
+  match comparison {
+    Equal => language.Comparison.Equal
+    NotEqual => language.Comparison.NotEqual
+    Less => language.Comparison.Greater
+    LessEqual => language.Comparison.GreaterEqual
+    Greater => language.Comparison.Less
+    GreaterEqual => language.Comparison.LessEqual
+  }
+}
+
+fn find_minimum_length(comparison: language.Comparison, value: UInt64) -> Option[UInt64] {
+  match comparison {
+    Equal | GreaterEqual => Some(value)
+    Greater => value.checked_add(1)
+    NotEqual if value == 0 => Some(1)
+    _ => None
+  }
+}
+
+fn read_length_term(tables: infer.PublishedTables, expression: syntax.Node[syntax.Expression]) -> Option[LengthTerm] {
+  match expression.syntax {
+    Integer(digits) => Some(LengthTerm.Constant(value: UInt64.parse(digits).ok()?))
+    Parenthesized(inner) => read_length_term(tables, inner)
+    _ => Some(LengthTerm.LengthOf(list: find_list_query(tables, expression, query: "length")?))
+  }
+}
+
+fn bound_length(list: PlacePath, value: UInt64, comparison: language.Comparison) -> List[LengthFact] {
+  match find_minimum_length(comparison, value) {
+    Some(minimum) => [LengthFact.AtLeast(list: list.copy(), minimum)]
+    None => []
+  }
+}
+
+fn compare_length_terms(left: LengthTerm, right: LengthTerm, comparison: language.Comparison) -> List[LengthFact] {
+  match left {
+    LengthOf(list) => match right {
+      LengthOf(list: other) => match comparison {
+        Equal => [LengthFact.SameLength(first: list.copy(), second: other.copy())]
+        Less | LessEqual => [LengthFact.AtMost(shorter: list.copy(), longer: other.copy())]
+        Greater | GreaterEqual => [LengthFact.AtMost(shorter: other.copy(), longer: list.copy())]
+        NotEqual => []
+      }
+      Constant(value) => bound_length(list, value, comparison)
+    }
+    Constant(value) => match right {
+      LengthOf(list) => bound_length(list, value, comparison: converse_comparison(comparison))
+      Constant(_) => []
+    }
+  }
+}
+
+fn list_length_facts(tables: infer.PublishedTables, condition: syntax.Node[syntax.Expression], is_holding: Bool) -> List[LengthFact] {
+  match condition.syntax {
+    Parenthesized(inner) => list_length_facts(tables, inner, is_holding)
+    Prefix(operator: Not, operand) => list_length_facts(tables, operand, is_holding: !is_holding)
+    Binary(operator: Connective(connective), left, right) => {
+      let is_conjunction = if is_holding {
+        connective == language.Connective.And
+      } else {
+        connective == language.Connective.Or
+      }
+      if !is_conjunction {
+        return []
+      }
+      var facts = list_length_facts(tables, left, is_holding)
+      mut facts.append(list_length_facts(tables, right, is_holding))
+      facts
+    }
+    Binary(operator: Comparison(comparison), left, right) => {
+      let Some(left_term) = read_length_term(tables, left) else {
+        return []
+      }
+      let Some(right_term) = read_length_term(tables, right) else {
+        return []
+      }
+      let holding_comparison = if is_holding {
+        comparison
+      } else {
+        negate_comparison(comparison)
+      }
+      compare_length_terms(left_term, right_term, comparison: holding_comparison)
+    }
+    _ =>
+      if !is_holding && find_list_query(tables, condition, query: "is_empty") is Some(list) {
+        [LengthFact.AtLeast(list: list.copy(), minimum: 1)]
+      } else {
+        []
+      }
+  }
+}
+
+fn list_scoped_facts(
+  code: WrittenCode,
+  tables: infer.PublishedTables,
+  definition: syntax.Node[syntax.Definition],
+  collector: IndexLoopCollector,
+) -> List[ScopedFacts] {
+  var scoped_facts: List[ScopedFacts] = []
+  if definition.syntax is Function(definition: function_definition, ..) {
+    let body_span = code.locate(function_definition.body.id)
+    for clause in function_definition.signature.clauses {
+      if clause.syntax is Requires(value, ..) {
+        mut scoped_facts.push(ScopedFacts(facts: list_length_facts(tables, value, is_holding: true), holds_from: body_span.start, scope: body_span))
+      }
+    }
+  }
+  for exit_guard in collector.exit_guards {
+    if read_node_type(tables, exit_guard.exit) is Some(Never) {
+      mut scoped_facts.push(
+        ScopedFacts(
+          facts: list_length_facts(tables, exit_guard.condition, is_holding: false),
+          holds_from: code.locate(exit_guard.statement).stop,
+          scope: code.locate(exit_guard.block),
+        ),
+      )
+    }
+  }
+  for branch_guard in collector.branch_guards {
+    let scope = code.locate(branch_guard.scope)
+    let facts = list_length_facts(tables, branch_guard.condition, is_holding: branch_guard.is_holding)
+    if !facts.is_empty() {
+      mut scoped_facts.push(ScopedFacts(own facts, holds_from: scope.start, scope))
+    }
+  }
+  for non_empty_guard in collector.non_empty_guards {
+    if read_node_type(tables, non_empty_guard.exit) is Some(Never) {
+      if read_node_type(tables, non_empty_guard.list.id) is Some(list_type) && find_list_element(list_type) is Some(_) {
+        if read_place_path(non_empty_guard.list) is Some(place) {
+          mut scoped_facts.push(
+            ScopedFacts(
+              facts: [LengthFact.AtLeast(list: own place, minimum: 1)],
+              holds_from: code.locate(non_empty_guard.statement).stop,
+              scope: code.locate(non_empty_guard.block),
+            ),
+          )
+        }
+      }
+    }
+  }
+  scoped_facts
+}
+
+fn is_changed_in(code: WrittenCode, tables: infer.PublishedTables, mutations: Mutations, place: PlacePath, span: source.Span) -> Bool {
+  mutations.places.any(fn(mutated) {
+    let offset = code.locate(mutated.root.origin()).start
+    span.start <= offset && offset < span.stop && is_overlapping(tables, mutated, place)
+  })
+}
+
+fn is_fact_changed(code: WrittenCode, tables: infer.PublishedTables, mutations: Mutations, fact: LengthFact, span: source.Span) -> Bool {
+  match fact {
+    SameLength(first, second) => is_changed_in(code, tables, mutations, first, span) || is_changed_in(code, tables, mutations, second, span)
+    AtMost(shorter, longer) => is_changed_in(code, tables, mutations, shorter, span) || is_changed_in(code, tables, mutations, longer, span)
+    AtLeast(list, ..) => is_changed_in(code, tables, mutations, list, span)
+  }
+}
+
+fn list_facts_at(
+  code: WrittenCode,
+  tables: infer.PublishedTables,
+  mutations: Mutations,
+  scoped_facts: List[ScopedFacts],
+  loop_span: source.Span,
+) -> List[LengthFact] {
+  var facts: List[LengthFact] = []
+  for scoped in scoped_facts {
+    let is_covering = scoped.scope.start <= loop_span.start && scoped.holds_from <= loop_span.start && loop_span.stop <= scoped.scope.stop
+    if !is_covering {
+      continue
+    }
+    let since = source.span_between(scoped.holds_from, stop: code.file_source.text.length())
+    for fact in scoped.facts {
+      if !is_fact_changed(code, tables, mutations, fact, span: since) {
+        mut facts.push(fact.copy())
+      }
+    }
+  }
+  facts
+}
+
+fn is_same_pair(tables: infer.PublishedTables, first: PlacePath, second: PlacePath, fact: LengthFact) -> Bool {
+  let SameLength(first: known_first, second: known_second) = fact else {
+    return false
+  }
+  let is_in_order = is_same_place(tables, known_first, first) && is_same_place(tables, known_second, second)
+  let is_reversed = is_same_place(tables, known_first, second) && is_same_place(tables, known_second, first)
+  is_in_order || is_reversed
+}
+
+type NameCollector(names: List[String])
+
+impl walk.Visitor for NameCollector {
+  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression]) {
+    if expression.syntax is ValueName(name) {
+      mut self.names.push(name.syntax.text.copy())
+    }
+  }
+
+  fn visit_pattern(mut self, pattern: syntax.Node[syntax.Pattern]) {
+    if pattern.syntax is Binding(name) {
+      mut self.names.push(name.syntax.text.copy())
+    }
+  }
+}
+
+fn list_names_in_scope(definition: syntax.Node[syntax.Definition]) -> List[String] {
+  var collector = NameCollector(names: [])
+  if definition.syntax is Function(definition: function_definition, ..) {
+    for parameter in function_definition.signature.parameters {
+      if parameter.syntax is NamedParameter(name, ..) {
+        mut collector.names.push(name.syntax.text.copy())
+      }
+    }
+  }
+  walk.walk_definition(mut collector, definition)
+  own collector.names
+}
+
+fn singularize(plural: String) -> Option[String] {
+  if plural.strip_suffix("indices") is Some(prefix) {
+    return Some("${prefix}index")
+  }
+  if plural.strip_suffix("ies") is Some(stem) && !stem.is_empty() {
+    return Some("${stem}y")
+  }
+  if plural.ends_with("sses") || plural.ends_with("shes") || plural.ends_with("ches") || plural.ends_with("xes") {
+    return Some(plural.strip_suffix("es")?.copy())
+  }
+  if plural.ends_with("ss") || plural.ends_with("us") || plural.ends_with("is") {
+    return None
+  }
+  let stem = plural.strip_suffix("s")?
+  if stem.is_empty() {
+    None
+  } else {
+    Some(stem.copy())
+  }
+}
+
+fn PlacePath.last_name(self) -> String {
+  match self.fields.last() {
+    Some(field) => field.copy()
+    None => match self.root {
+      SelfRoot(..) => "self"
+      LocalRoot(name, ..) => name.copy()
+    }
+  }
+}
+
+fn PlacePath.qualifier_name(self) -> Option[String] {
+  if self.fields.is_empty() {
+    return None
+  }
+  let split = self.fields.split_last()?
+  match split.rest.last() {
+    Some(parent) => Some(parent.copy())
+    None => match self.root {
+      SelfRoot(..) => None
+      LocalRoot(name, ..) => Some(name.copy())
+    }
+  }
+}
+
+fn choose_element_name(place: PlacePath, used_names: List[String]) -> Option[String] {
+  let list_name = place.last_name()
+  var candidates: List[String] = []
+  let singular_candidate = if list_name == "self" {
+    Some("element")
+  } else if singularize(list_name) is Some(singular) {
+    if token.find_word(singular) is Some(_) {
+      Some("${singular}_value")
+    } else {
+      Some(singular.copy())
+    }
+  } else {
+    None
+  }
+  if singular_candidate is Some(singular) {
+    mut candidates.push(singular.copy())
+  }
+  if place.qualifier_name() is Some(qualifier) {
+    match singular_candidate {
+      Some(singular) => mut candidates.push("${qualifier}_${singular}")
+      None => mut candidates.push("${qualifier}_${list_name}")
+    }
+  }
+  mut candidates.push("${list_name}_element")
+  for suffix in 2..10 {
+    mut candidates.push("${list_name}_element_${suffix}")
+  }
+  for candidate in candidates {
+    if !used_names.contains(candidate) {
+      return Some(candidate.copy())
+    }
+  }
+  None
+}
+
+type FoldedBinding(name: String, deletion: Edit)
+
+fn statement_mentions_name(statement: syntax.Node[syntax.Statement], target_name: String) -> Bool {
+  var collector = NameCollector(names: [])
+  walk.walk_statement_children(mut collector, statement)
+  collector.names.contains(target_name)
+}
+
+fn find_folded_binding(
+  code: WrittenCode,
+  index_loop: IndexLoop,
+  indexed_list: IndexedList,
+  pattern_names: List[String],
+) -> Option[FoldedBinding] {
+  if indexed_list.subscripts.length() != 1 {
+    return None
+  }
+  let single_subscript = indexed_list.subscripts.first()?
+  let statements = index_loop.body.syntax.statements
+  for position, statement in statements.enumerate() {
+    let Let(is_var: false, pattern, annotation: None, value, else_block: None) = statement.syntax else {
+      continue
+    }
+    if value.id != single_subscript {
+      continue
+    }
+    let Binding(name) = pattern.syntax else {
+      return None
+    }
+    let binding_name = name.syntax.text
+    if pattern_names.contains(binding_name) {
+      return None
+    }
+    for earlier in statements[..position] {
+      if statement_mentions_name(earlier, target_name: binding_name) {
+        return None
+      }
+    }
+    let deletion = delete_line(code, statement)?
+    return Some(FoldedBinding(name: binding_name.copy(), own deletion))
+  }
+  None
+}
+
+fn rewrite_index_loop(
+  code: WrittenCode,
+  index_loop: IndexLoop,
+  binding_span: source.Span,
+  names_in_scope: mut List[String],
+  prefix_bindings: List[String],
+  lists: List[IndexedList],
+  iterable: String,
+) -> List[Edit] {
+  var used_names = names_in_scope.copy()
+  var pattern_names = prefix_bindings.copy()
+  var chosen_names: List[String] = []
+  var edits: List[Edit] = []
+  for indexed_list in lists {
+    if find_folded_binding(code, index_loop, indexed_list, pattern_names) is Some(folded) {
+      mut edits.push(own folded.deletion)
+      mut used_names.push(folded.name.copy())
+      mut chosen_names.push(folded.name.copy())
+      mut pattern_names.push(own folded.name)
+      continue
+    }
+    let Some(element) = choose_element_name(indexed_list.place, used_names) else {
+      return []
+    }
+    for bracket in indexed_list.subscripts {
+      mut edits.push(Edit(span: code.locate(bracket), replacement: element.copy()))
+    }
+    mut used_names.push(element.copy())
+    mut chosen_names.push(element.copy())
+    mut pattern_names.push(own element)
+  }
+  mut names_in_scope.append(own chosen_names)
+  mut edits.push(Edit(span: binding_span, replacement: "${pattern_names.join(", ")} in ${iterable}"))
+  edits
+}
+
+type IndexLoopShape =
+  | WholeList(list: IndexedList)
+  | ListSlice(list: IndexedList, start: UInt64)
+  | EnumeratedList(list: IndexedList)
+  | ZippedLists(first: IndexedList, second: IndexedList)
+
+fn classify_pair(
+  tables: infer.PublishedTables,
+  scan: IndexUseScan,
+  lists: List[IndexedList],
+  bound: PlacePath,
+) -> Option[IndexLoopShape] {
+  if scan.use_count != scan.subscripts.length() {
+    return None
+  }
+  let first_indexed = lists.get(0)?
+  let second_indexed = lists.get(1)?
+  let is_first_bounding = is_same_place(tables, first_indexed.place, bound)
+  let bounding_list = if is_first_bounding { first_indexed } else { second_indexed }
+  let other_list = if is_first_bounding { second_indexed } else { first_indexed }
+  Some(IndexLoopShape.ZippedLists(first: bounding_list.copy(), second: other_list.copy()))
+}
+
+fn classify_index_loop(
+  tables: infer.PublishedTables,
+  scan: IndexUseScan,
+  lists: List[IndexedList],
+  bound: PlacePath,
+  start: UInt64,
+) -> Option[IndexLoopShape] {
+  let is_index_only_subscripted = scan.use_count == scan.subscripts.length()
+  if lists.length() == 1 {
+    let list = lists.first()?
+    if is_index_only_subscripted && start == 0 {
+      return Some(IndexLoopShape.WholeList(list.copy()))
+    }
+    if is_index_only_subscripted {
+      return Some(IndexLoopShape.ListSlice(list: list.copy(), start))
+    }
+    if start == 0 {
+      return Some(IndexLoopShape.EnumeratedList(list.copy()))
+    }
+    return None
+  }
+  if start != 0 {
+    return None
+  }
+  if lists.length() == 2 {
+    return classify_pair(tables, scan, lists, bound)
+  }
+  None
+}
+
+fn read_subscript(code: WrittenCode, list: IndexedList) -> Option[String] {
+  code.read(list.subscripts.first()?)
+}
+
+fn is_at_most_pair(tables: infer.PublishedTables, shorter: PlacePath, longer: PlacePath, fact: LengthFact) -> Bool {
+  let AtMost(shorter: known_shorter, longer: known_longer) = fact else {
+    return false
+  }
+  is_same_place(tables, known_shorter, shorter) && is_same_place(tables, known_longer, longer)
+}
+
+fn report_index_loop(
+  code: WrittenCode,
+  tables: infer.PublishedTables,
+  facts: List[LengthFact],
+  names_in_scope: mut List[String],
+  index_loop: IndexLoop,
+  shape: IndexLoopShape,
+) -> Option[ShapeFinding] {
+  let loop_span = code.locate(index_loop.loop_id)
+  let iterable_stop = code.locate(index_loop.iterable).stop
+  let header = code.file_source.slice(source.span_between(loop_span.start, stop: iterable_stop))?
+  let binding_span = source.span_between(code.locate(index_loop.pattern).start, stop: iterable_stop)
+  let span = source.span_between(loop_span.start, stop: loop_span.start.saturating_add(3))
+  match shape {
+    WholeList(list) => {
+      let list_text = code.read(list.base)?
+      let message = "`${header}` reads only `${read_subscript(code, list)?}`: iterate `${list_text}`"
+      let edits = rewrite_index_loop(
+        code,
+        index_loop,
+        binding_span,
+        mut names_in_scope,
+        prefix_bindings: [],
+        lists: [list.copy()],
+        iterable: list_text,
+      )
+      Some(ShapeFinding(span, own message, own edits))
+    }
+    ListSlice(list, start) => {
+      let list_text = code.read(list.base)?
+      let slice = "${list_text}[${index_loop.start_digits}..]"
+      let reads = "`${header}` reads only `${read_subscript(code, list)?}`: iterate `${slice}`"
+      let is_evident = facts.any(fn(fact) { fact is AtLeast(list: known, minimum) && minimum >= start && is_same_place(tables, known, list.place) })
+      if !is_evident {
+        let message = "${reads}, which requires `${list_text}.length() >= ${index_loop.start_digits}`; nothing before the loop establishes that, so there is no fix"
+        return Some(ShapeFinding(span, own message, edits: []))
+      }
+      let edits = rewrite_index_loop(
+        code,
+        index_loop,
+        binding_span,
+        mut names_in_scope,
+        prefix_bindings: [],
+        lists: [list.copy()],
+        iterable: slice,
+      )
+      Some(ShapeFinding(span, message: own reads, own edits))
+    }
+    EnumeratedList(list) => {
+      let list_text = code.read(list.base)?
+      let index_name = index_loop.index.syntax.text
+      let enumerated = "${list_text}.enumerate()"
+      let message = "`${header}` reads `${read_subscript(code, list)?}` and uses `${index_name}` itself: iterate `${enumerated}`"
+      let edits = rewrite_index_loop(
+        code,
+        index_loop,
+        binding_span,
+        mut names_in_scope,
+        prefix_bindings: [index_name.copy()],
+        lists: [list.copy()],
+        iterable: enumerated,
+      )
+      Some(ShapeFinding(span, own message, own edits))
+    }
+    ZippedLists(first, second) => {
+      let zipped = "${code.read(first.base)?}.zip(${code.read(second.base)?})"
+      let reads = "`${header}` reads only `${read_subscript(code, first)?}` and `${read_subscript(code, second)?}`: iterate `${zipped}`"
+      let has_same_length = facts.any(fn(fact) { is_same_pair(tables, first.place, second.place, fact) })
+      if !has_same_length {
+        if facts.any(fn(fact) { is_at_most_pair(tables, shorter: first.place, longer: second.place, fact: fact) }) {
+          return None
+        }
+        return Some(ShapeFinding(span, message: "${reads}, which crashes unless the two lengths are equal; nothing before the loop establishes that they are, so there is no fix", edits: []))
+      }
+      let edits = rewrite_index_loop(
+        code,
+        index_loop,
+        binding_span,
+        mut names_in_scope,
+        prefix_bindings: [],
+        lists: [first.copy(), second.copy()],
+        iterable: zipped,
+      )
+      Some(ShapeFinding(span, message: own reads, own edits))
+    }
+  }
+}
+
+type AnalyzedIndexLoop(
+  scan: IndexUseScan,
+  lists: List[IndexedList],
+  bound: PlacePath,
+  start: UInt64,
+)
+
+fn analyze_index_loop(
+  code: WrittenCode,
+  tables: infer.PublishedTables,
+  mutations: Mutations,
+  index_loop: IndexLoop,
+) -> Option[AnalyzedIndexLoop]
+  uses RunForever
+{
+  let scan = scan_index_uses(index_loop)
+  if scan.is_positional {
+    return None
+  }
+  let lists = group_subscripts(tables, scan.subscripts)?
+  let body_span = code.locate(index_loop.body.id)
+  let is_list_changed = lists.any(fn(indexed_list) { is_changed_in(code, tables, mutations, indexed_list.place, body_span) })
+  if lists.is_empty() || is_list_changed {
+    return None
+  }
+  let bound = find_list_query(tables, index_loop.stop, query: "length")?
+  let is_bound_indexed = lists.any(fn(indexed_list) { is_same_place(tables, indexed_list.place, bound) })
+  if !is_bound_indexed {
+    return None
+  }
+  let start = UInt64.parse(index_loop.start_digits).ok()?
+  Some(AnalyzedIndexLoop(own scan, own lists, own bound, start))
+}
+
+fn check_index_loop(
+  code: WrittenCode,
+  tables: infer.PublishedTables,
+  mutations: Mutations,
+  scoped_facts: List[ScopedFacts],
+  names_in_scope: mut List[String],
+  index_loop: IndexLoop,
+) -> Option[ShapeFinding]
+  uses RunForever
+{
+  let analyzed = analyze_index_loop(code, tables, mutations, index_loop)?
+  let shape = classify_index_loop(tables, analyzed.scan, analyzed.lists, analyzed.bound, analyzed.start)?
+  let facts = list_facts_at(code, tables, mutations, scoped_facts, loop_span: code.locate(index_loop.loop_id))
+  report_index_loop(code, tables, facts, mut names_in_scope, index_loop, shape)
+}
+
+public fn check_index_loops(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  inferences: infer.InferenceTable,
+  packages: List[path.Package],
+) -> List[Finding]
+  uses Panic, RunForever
+{
+  var findings: List[Finding] = []
+  for definition in list_written_definitions(declaration_table, packages) {
+    let Some(checked) = inferences.find_checked(definition) else {
+      continue
+    }
+    let written_definition = file_table.read_definition(definition)
+    let collector = collect_index_loops(written_definition)
+    if collector.loops.is_empty() {
+      continue
+    }
+    let code = WrittenCode(
+      file_source: file_table.read_file_of(declaration_table, definition).file_source.copy(),
+      positions: file_table.read_positions(definition).copy(),
+    )
+    let mutations = list_mutations(written_definition)
+    let scoped_facts = list_scoped_facts(code, checked.tables, written_definition, collector)
+    var names_in_scope = list_names_in_scope(written_definition)
+    for index_loop in collector.loops {
+      if check_index_loop(code, checked.tables, mutations, scoped_facts, mut names_in_scope, index_loop) is Some(reported) {
+        mut findings.push(reported.to_finding(Lint.IndexLoop, source_path: code.file_source.path))
+      }
+    }
+  }
+  findings
+}

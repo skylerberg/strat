@@ -245,7 +245,11 @@ and show_expression (value : Syntax.expression) =
       make_form "fn"
         [
           make_form "" (list show_lambda_parameter parameters);
-          make_form "modifies" (list show_expression modified_captures);
+          make_form "modifies"
+            (list
+               (fun (modified : Syntax.modified_capture) ->
+                 match modified.kind with Capture_self -> "self" | Capture_name name -> name.text)
+               modified_captures);
           show_block body;
         ]
   | If { condition; then_; else_ } ->
@@ -419,7 +423,9 @@ let show_law ({ name; parameters; requires; body } : Syntax.law) =
     @ [ show_block body ])
 
 let show_function_definition (definition : Syntax.function_definition) =
-  make_form "fn" (show_signature definition.signature @ [ show_block definition.body ])
+  make_form
+    (if definition.signature.is_proof_fn then "proof fn" else "fn")
+    (show_signature definition.signature @ [ show_block definition.body ])
 
 let show_field (field : Syntax.field) =
   match field.kind with
@@ -440,7 +446,8 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
   let body =
     match definition.kind with
     | Function function_ -> show_function_definition function_
-    | Method_declaration declared -> make_form "fn" (show_signature declared)
+    | Method_declaration declared ->
+        make_form (if declared.is_proof_fn then "proof fn" else "fn") (show_signature declared)
     | Type_definition { is_tuple; name; generics = parameters; body; clauses } ->
         let body =
           match body with
@@ -539,9 +546,7 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
            ]
           @ list show_clause clauses
           @ [ show_block body ])
-    | Law_proof { trait_; law; type_; body } ->
-        make_form "proof"
-          [ show_path_type trait_ ^ "." ^ law.text; "for"; show_type_head type_; show_block body ]
+    | Law_proof { law; body } -> make_form "proof" [ law.text; show_block body ]
     | Definition_error { intended; name } ->
         make_form "error"
           [ show_optional show_intended_keyword intended; show_optional show_definition_name name ]

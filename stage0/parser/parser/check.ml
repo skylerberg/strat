@@ -152,28 +152,27 @@ let check_parameters ?(lends = false) cursor (parameters : Syntax.parameter list
       | Self_parameter _ | Parameter_error -> ())
     parameters
 
-let rec check_trait_arguments cursor ~is_law_proof (trait_ : Syntax.path_type) =
+let rec check_trait_arguments cursor (trait_ : Syntax.path_type) =
   List.iter
     (function
-      | Syntax.Type_argument type_ | Constraint (_, type_) ->
-          check_trait_argument cursor ~is_law_proof type_
+      | Syntax.Type_argument type_ | Constraint (_, type_) -> check_trait_argument cursor type_
       | Count _ | Count_name _ -> ())
     trait_.arguments
 
-and check_trait_argument cursor ~is_law_proof (type_ : Syntax.type_expression) =
+and check_trait_argument cursor (type_ : Syntax.type_expression) =
   let report_associated_type () =
     report cursor type_.id
-      (Associated_type_argument { argument = Cursor.read_file_span cursor type_.id; is_law_proof })
+      (Associated_type_argument { argument = Cursor.read_file_span cursor type_.id })
   in
   match type_.kind with
-  | Path_type path -> check_trait_arguments cursor ~is_law_proof path
-  | Function_type _ -> report cursor type_.id (Function_type_argument { is_law_proof })
+  | Path_type path -> check_trait_arguments cursor path
+  | Function_type _ -> report cursor type_.id Function_type_argument
   | Associated _ | Self_type (Some _) -> report_associated_type ()
-  | Tuple_type elements -> List.iter (check_trait_argument cursor ~is_law_proof) elements
-  | View_type viewed -> check_trait_argument cursor ~is_law_proof viewed
+  | Tuple_type elements -> List.iter (check_trait_argument cursor) elements
+  | View_type viewed -> check_trait_argument cursor viewed
   | Self_type None | Type_error -> ()
 
-let check_header_trait cursor ~is_law_proof (trait_ : Syntax.path_type) =
+let check_header_trait cursor (trait_ : Syntax.path_type) =
   List.iter
     (function
       | Syntax.Constraint (name, type_) ->
@@ -188,11 +187,10 @@ let check_header_trait cursor ~is_law_proof (trait_ : Syntax.path_type) =
                  constraint_ = span;
                  name = name.text;
                  chosen = Cursor.read_file_span cursor type_.id;
-                 is_law_proof;
                })
       | Type_argument _ | Count _ | Count_name _ -> ())
     trait_.arguments;
-  check_trait_arguments cursor ~is_law_proof trait_
+  check_trait_arguments cursor trait_
 
 let make_specification_visitor cursor =
   { Syntax_walk.ignore_all with expression = check_expression cursor (enter_specification plain) }
@@ -208,6 +206,30 @@ let check_function_name cursor (name : Syntax.definition_name) =
   if name.text = "old" then report cursor name.id Function_named_old
   else if name.text = "identical" then report cursor name.id Function_named_identical
 
+let check_proof_signature cursor (signature : Syntax.signature) =
+  let reject_mode id = function
+    | Some Syntax.Mut -> report cursor id (Not_in_proof_function Proof_mut_parameter)
+    | Some Syntax.Own -> report cursor id (Not_in_proof_function Proof_own_parameter)
+    | None -> ()
+  in
+  List.iter
+    (fun (parameter : Syntax.parameter) ->
+      match parameter.kind with
+      | Self_parameter mode | Named_parameter { mode; _ } -> reject_mode parameter.id mode
+      | Parameter_error -> ())
+    signature.parameters;
+  (match signature.result with
+  | Some (Lends type_) -> report cursor type_.id (Not_in_proof_function Proof_lends)
+  | Some (Returns _) | None -> ());
+  List.iter
+    (fun (clause : Syntax.clause) ->
+      match clause.kind with
+      | Uses _ -> report cursor clause.id (Not_in_proof_function Proof_uses)
+      | Cost _ -> report cursor clause.id (Not_in_proof_function Proof_cost)
+      | Modifies _ -> report cursor clause.id (Not_in_proof_function Proof_modifies)
+      | Requires _ | Ensures _ | Decreases _ | Clause_error -> ())
+    signature.clauses
+
 let check_signature cursor (signature : Syntax.signature) =
   check_function_name cursor signature.name;
   Syntax_walk.walk_definition_name (make_specification_visitor cursor) signature.name;
@@ -217,11 +239,14 @@ let check_signature cursor (signature : Syntax.signature) =
   (match signature.result with
   | Some (Returns type_ | Lends type_) -> check_types cursor plain type_
   | None -> ());
-  check_clauses cursor signature.clauses
+  check_clauses cursor signature.clauses;
+  if signature.is_proof_fn then check_proof_signature cursor signature
 
 let check_function_definition cursor (definition : Syntax.function_definition) =
   check_signature cursor definition.signature;
-  check_block cursor { plain with is_function_body = true } definition.body
+  check_block cursor
+    { plain with is_function_body = true; is_specification = definition.signature.is_proof_fn }
+    definition.body
 
 let check_fields cursor (fields : Syntax.field list) =
   List.iter
@@ -265,7 +290,7 @@ let check_definition cursor (definition : Syntax.definition) =
           | Associated_type _ | Associated_capability _ | Trait_member_error -> ())
         members
   | Impl { trait_; type_; members } ->
-      check_header_trait cursor ~is_law_proof:false trait_;
+      check_header_trait cursor trait_;
       check_generic_parameters cursor type_.generics;
       List.iter
         (fun (member : Syntax.impl_member Syntax.node) ->
@@ -274,7 +299,7 @@ let check_definition cursor (definition : Syntax.definition) =
           | Capability_definition _ | Impl_member_error -> ())
         members
   | Capability_impl { capability; type_; _ } ->
-      check_header_trait cursor ~is_law_proof:false capability;
+      check_header_trait cursor capability;
       check_generic_parameters cursor type_.generics
   | Capability _ -> ()
   | Constant { type_; value; _ } ->
@@ -286,8 +311,5 @@ let check_definition cursor (definition : Syntax.definition) =
       check_parameters cursor theorem_parameters;
       check_clauses cursor theorem_clauses;
       check_block cursor (enter_proof plain) body
-  | Law_proof { trait_; type_; body; _ } ->
-      check_header_trait cursor ~is_law_proof:true trait_;
-      check_generic_parameters cursor type_.generics;
-      check_block cursor (enter_proof plain) body
+  | Law_proof { body; _ } -> check_block cursor (enter_proof plain) body
   | Definition_error _ -> ()

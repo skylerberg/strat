@@ -96,6 +96,7 @@ val find_evidence :
   list_bounds:bounds ->
   ?depth:int ->
   ?checks_conditions:bool ->
+  ?visible_packages:Path.package list ->
   Types.ty ->
   Types.trait_reference ->
   solution option
@@ -116,7 +117,16 @@ type matched_impl = {
   substitution : Types.substitution;
 }
 
-val list_matching_impls : Lookups.t -> Types.ty -> Types.trait_reference -> matched_impl list
+val list_matching_impls :
+  ?visible_packages:Path.package list ->
+  Lookups.t ->
+  Types.ty ->
+  Types.trait_reference ->
+  matched_impl list
+
+type placement = By_trait_or_type | By_arguments of int list | Misplaced
+
+val find_placement : Types.impl_interface -> module_:Path.module_ -> placement
 
 val decide_property_trait :
   Lookups.t -> list_bounds:bounds -> Path.t -> Types.ty -> Properties.decision option

@@ -8,7 +8,7 @@ type t =
   | After_no_words
   | After_concatenation
   | Concatenation_preserves_divergence
-  | Encodings_diverge
+  | Join_encodings_preserves_laws
   | Seed
   | Run_seed
   | Seed_total
@@ -62,6 +62,8 @@ type t =
   | Instant
   | Duration
   | File_path
+  | File_read
+  | File_write
   | Tasks
   | System_error
   | Serialize
@@ -69,8 +71,6 @@ type t =
   | Serializer
   | Deserializer
   | Serialization_error
-  | Deserialize_required
-  | Deserialize_optional
   | Unknown_variant
   | Write_fully
   | Writing_append
@@ -198,7 +198,7 @@ let items =
     (After_no_words, [ "core" ], "after_no_words");
     (After_concatenation, [ "core" ], "after_concatenation");
     (Concatenation_preserves_divergence, [ "core" ], "concatenation_preserves_divergence");
-    (Encodings_diverge, [ "core" ], "encodings_diverge");
+    (Join_encodings_preserves_laws, [ "core" ], "join_encodings_preserves_laws");
     (Seed, [ "core" ], "Seed");
     (Run_seed, [ "core" ], "seed");
     (Seed_total, [ "core" ], "seed_total");
@@ -252,6 +252,8 @@ let items =
     (Instant, [ "time" ], "Instant");
     (Duration, [ "time" ], "Duration");
     (File_path, [ "files" ], "Path");
+    (File_read, [ "capabilities" ], "FileRead");
+    (File_write, [ "capabilities" ], "FileWrite");
     (Tasks, [ "capabilities" ], "Tasks");
     (System_error, [ "capabilities" ], "SystemError");
     (Serialize, [ "serialization" ], "Serialize");
@@ -259,8 +261,6 @@ let items =
     (Serializer, [ "serialization" ], "Serializer");
     (Deserializer, [ "serialization" ], "Deserializer");
     (Serialization_error, [ "serialization" ], "Error");
-    (Deserialize_required, [ "serialization" ], "required");
-    (Deserialize_optional, [ "serialization" ], "optional");
     (Unknown_variant, [ "serialization" ], "unknown_variant");
     (Write_fully, [ "system"; "calls" ], "write_fully");
     (Writing_append, [ "writing" ], "append");
@@ -445,6 +445,20 @@ let builtin_types_by_path =
           Language.Builtin_type.all))
 
 let find_builtin_type path = Path.Map.find_opt path builtin_types_by_path
+
+let locate_builtin_module : Language.Builtin_type.t -> Path.module_ = function
+  | Int8 | Int16 | Int32 | Int64 -> Path.make_standard_module [ "numbers"; "signed" ]
+  | UInt8 | UInt16 | UInt32 | UInt64 -> Path.make_standard_module [ "numbers"; "unsigned" ]
+  | Float32 | Float64 -> Path.make_standard_module [ "numbers"; "floats" ]
+  | Array -> Path.make_standard_module [ "list"; "array" ]
+  | Character -> Path.make_standard_module [ "text"; "character" ]
+  | Bool | Unit | Never | Integer | Storage | View | Handle | Shared ->
+      Path.make_standard_module [ "core" ]
+
+let locate_home_module path =
+  match find_builtin_type path with
+  | Some builtin -> locate_builtin_module builtin
+  | None -> Path.locate_module path
 
 let is_built_from_elements path =
   find_builtin_type path = Some Array

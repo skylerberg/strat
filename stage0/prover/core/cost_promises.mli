@@ -15,7 +15,6 @@ val list_promises :
   Logic.term Locals.t ->
   Mir.cost list ->
   inherited:bool ->
-  counts_provider_potential:bool ->
   promise list
 
 val enter_definition :

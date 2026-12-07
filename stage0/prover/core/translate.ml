@@ -1,6 +1,5 @@
 let make_environment ?node ?(condition = []) ?(keeps = State.Every_capability) ?ruled_out
-    ?blocked_holders ?proven_laws (lookups : Lookups.t) ~home ~current ~terminates ~measures
-    ~inherits_precondition =
+    ?proven_laws (lookups : Lookups.t) ~home ~current ~terminates ~measures ~inherits_precondition =
   let node = Option.value node ~default:current in
   let inductive_heads = Cycles.list_inductive_heads lookups node in
   {
@@ -18,7 +17,6 @@ let make_environment ?node ?(condition = []) ?(keeps = State.Every_capability) ?
     terminates;
     measures;
     termination = lazy (lookups.find_termination node);
-    blocked_holders = Option.value blocked_holders ~default:[];
     proven_laws;
     inductive_heads;
     policy = { keeps; ruled_out };
@@ -45,27 +43,12 @@ let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
       List.concat_map (fun (outcome : Obligation.outcome) -> outcome.failed_evaluations) outcomes;
   }
 
-let start_proof ?blocked_holders ?proven_laws (lookups : Lookups.t) (source : State.source) ~current
-    =
+let start_proof ?proven_laws (lookups : Lookups.t) (source : State.source) ~current =
   State.make_empty_state
-    (make_environment lookups ?blocked_holders ?proven_laws ~home:source.key ~current
-       ~terminates:false ~measures:[] ~inherits_precondition:false)
-    (Query.create ()) source
-
-let is_capability_implementation (lookups : Lookups.t) (path : Path.t) =
-  match path with
-  | Method { owner; _ } -> (
-      match Interface.Definition.find_impl_interface lookups.interface owner with
-      | Some impl ->
-          (Interface.Definition.read_trait_interface lookups.interface impl.implements.trait)
-            .is_capability
-      | None -> false)
-  | _ -> false
-
-let rec run_blocking ?blocked_holders translate =
-  try translate ?blocked_holders ()
-  with Counters.Blocks_credited_potential blocked_holders ->
-    run_blocking ~blocked_holders translate
+    (make_environment lookups ?proven_laws ~home:source.key ~current ~terminates:false ~measures:[]
+       ~inherits_precondition:false)
+    (Query.create ~is_hidden:(Encoding.is_hidden_from lookups ~current))
+    source
 
 let bind_parameters (empty : State.symbolic_state) (parameters : Mir.parameter list) =
   let bound =
@@ -257,20 +240,20 @@ type entered_function = {
 type run = {
   environment : State.environment;
   signature : Types.signature option;
-  is_specification_only : bool;
+  is_proof_only : bool;
   available : Types.capability_set;
 }
 
-let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Lookups.t)
-    (source : State.source) ~path (contract : Mir.contract) =
+let make_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source : State.source) ~path
+    (contract : Mir.contract) =
   let signature =
     Option.map
       (Types.map_signature (Types.substitute_erased substitution))
       (Interface.Impls.read_signature lookups.interface path)
   in
-  let is_specification_only =
+  let is_proof_only =
     match signature with
-    | Some (signature : Types.signature) -> signature.specification_only
+    | Some (signature : Types.signature) -> signature.is_proof_only
     | None -> false
   in
   let uses =
@@ -286,7 +269,7 @@ let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Loo
          (Types.list_capabilities
             (Conditions.decide_available lookups ~current:path ~condition uses)))
   in
-  let terminates = is_specification_only || not (Types.may_use (Built_in Run_forever) available) in
+  let terminates = is_proof_only || not (Types.may_use (Built_in Run_forever) available) in
   let keeps : State.kept =
     match (ruled_out, condition) with
     | Some capability, _ -> Capabilities [ capability ]
@@ -319,7 +302,7 @@ let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Loo
       contract.decreases
   in
   let environment =
-    make_environment lookups ~condition ~keeps ?ruled_out ?blocked_holders ~home ~current:path
+    make_environment lookups ~condition ~keeps ?ruled_out ~home ~current:path
       ~node:
         (Call_edges.resolve_node
            { interface = lookups.interface; mir = lookups.mir }
@@ -328,7 +311,7 @@ let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Loo
       ~inherits_precondition:
         (Option.is_some (Interface.Impls.find_implemented_method lookups.interface path))
   in
-  { environment; signature; is_specification_only; available }
+  { environment; signature; is_proof_only; available }
 
 let resolve_clause_sets (environment : State.environment) (query : Query.t) (source : State.source)
     ~path (contract : Mir.contract) =
@@ -362,13 +345,13 @@ let resolve_clause_sets (environment : State.environment) (query : Query.t) (sou
 
 let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~substitution ~condition
     (contract : Mir.contract) =
-  let { environment; signature; is_specification_only; available } = run in
+  let { environment; signature; is_proof_only; available } = run in
   let lookups = environment.lookups and parameters = contract.parameters in
   let output = match signature with Some { output = Returns ty; _ } -> Some ty | _ -> None in
   let start =
     bind_parameters
-      (State.make_empty_state ~substitution ~is_ghost:is_specification_only ~available environment
-         query source)
+      (State.make_empty_state ~substitution ~is_ghost:is_proof_only ~available environment query
+         source)
       parameters
   in
   let start =
@@ -395,8 +378,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
     when condition = []
          && lookups.may_abort environment.node
          && Types.states_no_allocation declared.costs ->
-      Obligations.oblige start Whole_definition (May_not_return_under_no_allocation This_method)
-        (Logic.Boolean false)
+      Obligations.reject start Whole_definition (May_not_return_under_no_allocation This_method)
   | Some _ | None -> ());
   let output = Option.map (Encoding.substitute_type start) output in
   let start =
@@ -407,17 +389,15 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
   in
   (start, output)
 
-let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Lookups.t)
-    (source : State.source) ~path (query : Query.t) =
+let enter_function ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source : State.source)
+    ~path (query : Query.t) =
   let contract =
     match Mir.read_contract lookups.mir path with
     | Some { form; _ } -> form
     | None -> Facts.raise_bug "`%s` has no MIR of its contract" (Names.show_key source.key)
   in
   let parameters = contract.parameters in
-  let run =
-    make_run ~substitution ~condition ?ruled_out ?blocked_holders lookups source ~path contract
-  in
+  let run = make_run ~substitution ~condition ?ruled_out lookups source ~path contract in
   let environment = run.environment in
   let own, inherited, added, clause_sets =
     resolve_clause_sets environment query source ~path contract
@@ -468,7 +448,6 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
     | Some { form; _ } -> form
     | None -> Facts.raise_bug "`%s` has a body and no MIR" (Names.show_key source.key)
   in
-  let counts_provider_potential = is_capability_implementation lookups path in
   let cases =
     List.map
       (fun (clauses : State.clauses) ->
@@ -476,8 +455,7 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
           clauses;
           costs =
             Cost_promises.list_promises environment query clauses.callee
-              (bind_values clauses entry).locals clauses.costs ~inherited:clauses.inherited
-              ~counts_provider_potential;
+              (bind_values clauses entry).locals clauses.costs ~inherited:clauses.inherited;
           bind_values = bind_values clauses;
         })
       clause_sets
@@ -548,8 +526,7 @@ let check_returned_values entered
   let exit_location = Facts.locate symbolic_state return_origin in
   (match (returned, entered.output) with
   | Some term, Some output ->
-      Validity.check_valid symbolic_state exit_location output term ~deep:true
-        ~moment:Returned_value
+      Validity.check_valid symbolic_state exit_location output term ~moment:Returned_value
   | _ -> ());
   List.iter
     (fun (parameter : Mir.parameter) ->
@@ -561,7 +538,7 @@ let check_returned_values entered
               | Self -> Self_at_return
               | _ -> Mut_parameter_at_return (Facts.read_parameter_name parameter)
             in
-            Validity.check_valid symbolic_state exit_location ty term ~deep:true ~moment
+            Validity.check_valid symbolic_state exit_location ty term ~moment
         | None -> ())
     entered.parameters
 
@@ -589,11 +566,8 @@ let check_return entered ({ symbolic_state; returned; return_origin } : State.fu
 
 let translate_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source : State.source)
     ~path =
-  run_blocking @@ fun ?blocked_holders () ->
-  let query = Query.create () in
-  let entered =
-    enter_function ~substitution ~condition ?ruled_out ?blocked_holders lookups source ~path query
-  in
+  let query = Query.create ~is_hidden:(Encoding.is_hidden_from lookups ~current:path) in
+  let entered = enter_function ~substitution ~condition ?ruled_out lookups source ~path query in
   let exits =
     Reader.read_body
       (Ghost_state.enter ~obliges_witnesses:true entered.start entered.code)
@@ -657,19 +631,46 @@ let translate_function ?(substitution = Types.no_substitution) (lookups : Lookup
 
 let list_induction_cases (start : State.symbolic_state) (law : Mir.law) types terms =
   match (law.parameters, types, terms) with
-  | (local, _) :: _, value_type :: _, value :: _ when start.environment.inductive_heads <> [] -> (
+  | (local, _) :: _ :: _, value_type :: _, value :: _ when start.environment.inductive_heads <> []
+    -> (
       match
         (Mir.find_local_name local, Encoding.find_constructors start.environment value_type)
       with
       | Some name, Some (_ :: _ :: _ as constructors) ->
-          List.filter_map
-            (fun (variant, _) ->
-              Option.map
-                (fun variant_name ->
-                  ( { Catalog.Prover.value = name; variant = variant_name },
-                    Logic.Is (Encoding.make_constructor_symbol value_type variant, value) ))
-                variant)
-            constructors
+          let is_constructor variant =
+            Logic.is (Encoding.make_constructor_symbol value_type variant) value
+          in
+          let named =
+            List.filter_map
+              (fun (variant, fields) ->
+                Option.map (fun variant_name -> (variant, variant_name, fields)) variant)
+              constructors
+          in
+          let fieldless, with_fields = List.partition (fun (_, _, fields) -> fields = []) named in
+          let fieldless_cases =
+            match fieldless with
+            | [] -> []
+            | [ (variant, variant_name, _) ] ->
+                [
+                  ( Some { Catalog.Prover.value = name; variant = variant_name },
+                    is_constructor variant );
+                ]
+            | _ ->
+                [
+                  ( None,
+                    Logic.disjunction
+                      (List.map (fun (variant, _, _) -> is_constructor variant) fieldless) );
+                ]
+          in
+          let payload_cases =
+            List.map
+              (fun (variant, variant_name, _) ->
+                ( Some { Catalog.Prover.value = name; variant = variant_name },
+                  is_constructor variant ))
+              with_fields
+          in
+          let cases = fieldless_cases @ payload_cases in
+          if List.length cases < 2 then [] else cases
       | _ -> [])
   | _ -> []
 
@@ -706,7 +707,7 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
       law.requires;
     let start =
       List.fold_left
-        (fun (start : State.symbolic_state) ((proof_source : State.source), renaming) ->
+        (fun (start : State.symbolic_state) (proof_source : State.source) ->
           let proof =
             match Mir.find_code (lookups.mir.read_body_part proof_source.key) with
             | Some proof -> proof
@@ -726,14 +727,15 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
             List.fold_left2
               (fun (locals, types) (local, type_) term ->
                 ( Locals.add (Core_local local) term locals,
-                  Locals.add (Core_local local) (Types.substitute_erased renaming type_) types ))
+                  Locals.add (Core_local local) type_ types ))
               (start.locals, start.types) parameters
               (List.take (List.length parameters) terms)
           in
           State.restrict start
             (Logic.not_
                (Values.run_proof_definition
-                  (State.make_clause_state start proof_source ~locals ~types ~substitution:renaming)
+                  (State.make_clause_state start proof_source ~locals ~types
+                     ~substitution:Types.no_substitution)
                   proof)))
         start
         (List.filter_map (fun (name, proof) -> if name = law.name then Some proof else None) proofs)
@@ -746,8 +748,7 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
     in
     match list_induction_cases start law types terms with
     | [] -> oblige None start
-    | cases ->
-        List.iter (fun (case, is_case) -> oblige (Some case) (State.restrict start is_case)) cases
+    | cases -> List.iter (fun (case, is_case) -> oblige case (State.restrict start is_case)) cases
   end
 
 let translate_laws (lookups : Lookups.t) (source : State.source) ~impl ~trait ~for_type ~proofs ~at
@@ -781,7 +782,7 @@ let is_generic_owner (interface : Interface.Lookups.t) (owner : Path.t) =
       | None -> true)
 
 let find_failed_evaluation (lookups : Lookups.t) path code =
-  if Cycles.is_computed_constant lookups.interface path code then
+  if Cycles.is_computed_constant code then
     match lookups.find_run (Constant path) with
     | Some (Failed stop) -> Some (Catalog.Prover.Unevaluated { path; stop })
     | Some (Evaluated _ | Unfinished _) | None -> None

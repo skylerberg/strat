@@ -4,7 +4,6 @@ type stage =
   | Synthesize
   | Resolve
   | Resolve_grant
-  | Check_imports
   | Evaluate_constant
   | Elaborate_header
   | Elaborate
@@ -12,6 +11,7 @@ type stage =
   | Check_signature
   | Check_contract
   | Check_body
+  | Check_imports
   | List_calls
   | Group_recursion
   | Find_aborts
@@ -80,12 +80,10 @@ type lookup =
   | Contained
   | Module_declarations
   | File_declarations
-  | Members
-  | Traits_declaring
+  | Module_traits
   | Impls_of_type
   | Impls_of_trait
   | Impls_of_trait_for_type
-  | Law_proofs
   | Tests
 
 type entity = Definition | Import | Package | Item

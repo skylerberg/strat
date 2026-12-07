@@ -257,14 +257,12 @@ let find_lambda_definition (symbolic_state : State.symbolic_state)
     let explored, supposed = Facts.suppose symbolic_state "explored" in
     let mark = Query.mark symbolic_state.query in
     let evaluated =
-      try
-        run_lambda_body
-          ~enter:(fun inside -> bind_parameters inside written.code entries)
-          (State.without_obligations
-             (State.with_bound (State.with_result (State.stop_counting supposed) None) bound_names))
-          ~lambdas:written.lambdas written.code
-          ~type_:(Encoding.substitute_type symbolic_state function_type.return_type)
-      with Facts.Unsupported _ -> None
+      run_lambda_body
+        ~enter:(fun inside -> bind_parameters inside written.code entries)
+        (State.without_obligations
+           (State.with_bound (State.with_result (State.stop_counting supposed) None) bound_names))
+        ~lambdas:written.lambdas written.code
+        ~type_:(Encoding.substitute_type symbolic_state function_type.return_type)
     in
     let quantified = List.map (fun (name, _, _) -> name) symbolic_state.binders in
     let enclosing_parameters =
@@ -344,9 +342,7 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
       ~may_abort:symbolic_state.environment.lookups.may_abort
   in
   if symbolic_state.makes_obligations && Types.states_no_allocation function_type.costs && may_abort
-  then
-    Obligations.oblige symbolic_state location (May_not_return_under_no_allocation This_lambda)
-      (Logic.Boolean false);
+  then Obligations.reject symbolic_state location (May_not_return_under_no_allocation This_lambda);
   let states_application = Callbacks.is_in_the_logic function_type && not may_abort in
   let link_logic_value term =
     Option.iter
@@ -434,13 +430,12 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
       List.iter
         (fun ((exit_ : State.symbolic_state), returned) ->
           Option.iter
-            (fun term ->
-              Validity.check_valid exit_ location output_type term ~deep:true ~moment:Lambda_result)
+            (fun term -> Validity.check_valid exit_ location output_type term ~moment:Lambda_result)
             returned;
           List.iter
             (fun (local, lent_type, moment) ->
               Option.iter
-                (fun term -> Validity.check_valid exit_ location lent_type term ~deep:true ~moment)
+                (fun term -> Validity.check_valid exit_ location lent_type term ~moment)
                 (Locals.find_opt (Core_local local) exit_.locals))
             (List.map
                (fun (_, local, input_type) ->
@@ -550,7 +545,6 @@ let make_passed_values (symbolic_state : State.symbolic_state) ~at (callee : Cal
                  origin = Some site.origin;
                  passed_place = None;
                  type_ = Encoding.substitute_type symbolic_state site.type_;
-                 declared_type = Encoding.substitute_declared_type symbolic_state site.type_;
                  term;
                  is_lent_capture = false;
                } ))

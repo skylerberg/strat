@@ -1,5 +1,6 @@
 use mir.mir
 use prover.diagnostics
+use prover.encoding
 use prover.logic
 use standard.math
 use standard_library.intrinsic
@@ -10,50 +11,62 @@ use type_checker.interface
 use type_checker.names
 use type_checker.types
 
-type AppliedCall(symbolic_state: SymbolicState, result: logic.Term, end_lend: Option[EndLend])
+type AppliedCall(result: logic.Term, end_lend: Option[EndLend])
 
 type HavocMutResult(
-  after: SymbolicState,
   written: List[PositionTerm],
   pending_checks: List[ChangedElementCheck],
 )
 
 type ModelledCall =
   | ByContract(applied: AppliedCall)
-  | WithoutContract(returned: Option[StateTerm])
+  | WithoutContract(returned: Option[logic.Term])
   | LentWithoutContract(applied: AppliedCall)
 
 fn name_call_term(query: mut Query, value_type: types.Type, term: logic.Term) -> logic.Term
   uses Panic, RunForever
 {
   let holds_call = logic.exists_subterm(
+    query.arena,
     term,
     fn(subterm: logic.Term) {
-      match subterm {
-        Apply(symbol: Function(..) | ForCallee(kind: Limited, ..), ..) => true
+      match query.arena.read_term(subterm) {
+        Apply(symbol, ..) => match query.arena.read_symbol(symbol) {
+          Function(..) | ForCallee(kind: Limited, ..) => true
+          _ => false
+        }
         _ => false
       }
     },
   )
   if !holds_call {
-    return term.copy()
+    return term
   }
-  let symbol = logic.Symbol.NamedTerm(term: term.copy())
-  let named = logic.Term.Symbol(symbol: symbol.copy())
-  if query_begin_once(mut query.stated, Stated.ValueOf(symbol: symbol.copy())) {
-    query_declare(
-      mut query,
-      logic.Declaration.Constant(symbol: own symbol, sort: sort_of(value_type)),
+  let symbol = mut query.arena.intern_symbol(logic.SymbolNode.NamedTerm(term: term))
+  let named = mut query.arena.symbol_term(symbol)
+  if query_begin_once(mut query.stated, Stated.ValueOf(symbol: symbol)) {
+    let value_sort = encoding.sort_of(mut query.arena, value_type)
+    query_declare(mut query.declarations, mut query.declared, mut query.definitions,
+      logic.Declaration.Constant(symbol: symbol, sort: value_sort),
     )
     query_define(mut query, defined: named, value: term)
   }
   named
 }
 
+fn find_position_term(entries: List[PositionTerm], position: UInt64) -> Option[logic.Term] {
+  for entry in entries {
+    if entry.position == position {
+      return Some(entry.term)
+    }
+  }
+  None
+}
+
 fn find_written_value(written: List[PositionTerm], position: UInt64, term: logic.Term) -> logic.Term {
   match find_position_term(written, position) {
-    Some(written_term) => written_term.copy()
-    None => term.copy()
+    Some(written_term) => written_term
+    None => term
   }
 }
 
@@ -61,13 +74,13 @@ fn havoc_mut_arguments(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
-  symbolic_state: SymbolicState,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
   values: List[Passed],
   list_modified: (fn(mut Query, UInt64) -> Option[List[types.Modified]] uses generic Granted),
 ) -> Result[HavocMutResult, ProverAbort]
   uses Panic, RunForever, generic Granted
 {
-  var current = symbolic_state.copy()
   var written: List[PositionTerm] = []
   var pending_checks: List[ChangedElementCheck] = []
   for passed in values {
@@ -75,55 +88,30 @@ fn havoc_mut_arguments(
       if passed.passed_place is Some(place_info) {
         let modified = if passed.is_lent_capture { None } else { list_modified(mut query, passed.position) }
         let changed = match modified {
-          Some(parts) => havoc_modified_parts(mut query, context, environment, symbolic_state: current, value_type: passed.value_type, before: passed.term, parts: parts)?
+          Some(parts) => havoc_modified_parts(mut query, context, environment, scope, symbolic_state: symbolic_state, value_type: passed.value_type, before: passed.term, parts: parts)?
           None => None
         }
         let term = match changed {
-          Some(modified_term) => modified_term.copy()
-          None => arrive(mut query, symbolic_state: current, prefix: "changed", value_type: passed.value_type)
+          Some(modified_term) => modified_term
+          None => arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "changed", value_type: passed.value_type)
         }
-        let write_result = write_passed_place(mut query, context, environment, symbolic_state: current, place_info: place_info, new_value: term)?
-        current = own write_result.symbolic_state
-        mut written.push(PositionTerm(position: passed.position, term: own term))
-        mut pending_checks.append(own write_result.pending_checks)
+        let checks = write_passed_place(mut query, context, environment, scope, symbolic_state: mut symbolic_state, place_info: place_info, new_value: term)?
+        mut written.push(PositionTerm(position: passed.position, term: term))
+        mut pending_checks.append(own checks)
       }
     }
   }
   Ok(
     HavocMutResult(
-      after: own current,
       written: own written,
       pending_checks: own pending_checks,
     ),
   )
 }
 
-fn flush_element_checks(
-  query: mut Query,
-  context: ProverContext,
-  environment: ProofEnvironment,
-  after: SymbolicState,
-  checks: List[ChangedElementCheck],
-) -> Result[Unit, ProverAbort]
-  uses Panic, RunForever
-{
-  for check in checks {
-    check_changed_element(
-      mut query,
-      context,
-      environment,
-      restrict_state(after.copy(), check.condition.copy()),
-      check.origin,
-      check.element_type,
-      check.element,
-    )?
-  }
-  Ok(Unit)
-}
-
 fn find_lacked_capability(
   available: types.CapabilitySet,
-  callee: Callee,
+  uses_capabilities: types.CapabilitySet,
   substitution: types.Substitution,
   conditional: mir.ConditionalUse,
 ) -> Option[types.Capability] {
@@ -132,7 +120,7 @@ fn find_lacked_capability(
     types.make_capability_set([conditional.target_capability.copy()]),
   )
   for item in types.list_uses(substituted) {
-    if !types.may_use(item.base, available) && !types.has_capability(item.base, callee.uses_capabilities) {
+    if !types.may_use(item.base, available) && !types.has_capability(item.base, uses_capabilities) {
       return Some(item.base.copy())
     }
   }
@@ -142,7 +130,7 @@ fn find_lacked_capability(
 fn list_passed_arguments(values: List[Passed]) -> List[PositionTerm] {
   var result: List[PositionTerm] = []
   for passed in values {
-    mut result.push(PositionTerm(position: passed.position, term: passed.term.copy()))
+    mut result.push(PositionTerm(position: passed.position, term: passed.term))
   }
   result
 }
@@ -150,13 +138,15 @@ fn list_passed_arguments(values: List[Passed]) -> List[PositionTerm] {
 fn read_entry_state_for_call(
   substitutions: ClauseSubstitutions,
   values: List[Passed],
-  base: SymbolicState,
+  scope: SymbolicScope,
+  condition: logic.Term,
   clauses: Clauses,
-) -> SymbolicState
+) -> ScopedState
   uses Panic
 {
   make_entry_state(
-    base,
+    scope,
+    condition,
     clauses,
     list_passed_arguments(values),
     apply_clause_substitution(substitutions, clauses.inherited, clauses.bindings),
@@ -167,7 +157,8 @@ fn oblige_preconditions(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
-  symbolic_state: SymbolicState,
+  scope: SymbolicScope,
+  state_condition: logic.Term,
   callee: Callee,
   callee_definition: names.DefinitionId,
   substitutions: ClauseSubstitutions,
@@ -179,53 +170,54 @@ fn oblige_preconditions(
 ) -> Result[logic.Term, ProverAbort]
   uses Panic, RunForever
 {
-  if recursive_callee is Some(recursive) {
-    let callee_entry = read_entry_state_for_call(substitutions, values, symbolic_state, contract.callee_clauses)
+  if recursive_callee is Some(_) {
+    let callee_entry = read_entry_state_for_call(substitutions, values, scope, state_condition, contract.callee_clauses)
     check_recursive_call(
       mut query,
       context,
       environment,
-      symbolic_state,
+      scope,
+      state_condition,
       location,
       origin,
       callee_definition,
       contract.callee_clauses.decreases_clauses,
-      is_self_call: recursive == environment.node,
-      callee_entry: callee_entry,
+      callee_scope: callee_entry.scope,
+      callee_entry: callee_entry.symbolic_state,
     )?
   }
   let call_info = diagnostics.Call(at: location, callee: Some(callee_definition))
   let precondition_clauses = select_precondition_clauses(contract)
-  let required = if symbolic_state.callees_whose_requires_are_read.contains(callee_definition) {
-    logic.Term.Boolean(value: true)
+  let required = if scope.guards.callees_whose_requires_are_read.contains(callee_definition) {
+    logic.true_term()
   } else {
-    let entry = guard_requires(
-      read_entry_state_for_call(substitutions, values, symbolic_state, precondition_clauses),
-      callee_definition,
-    )
+    let entry = read_entry_state_for_call(substitutions, values, scope, state_condition, precondition_clauses)
+    let entry_scope = guard_requires(own entry.scope, callee_definition)
     var req_terms: List[logic.Term] = []
     for requirement in precondition_clauses.preconditions {
       let clause = requirement.clause
-      let evaluated = read_specification(mut query, context, environment, symbolic_state: entry, formula: clause)?
+      let evaluated = read_specification(mut query, context, environment, scope: entry_scope, symbolic_state: entry.symbolic_state, formula: clause)?
       let quoted = quote_origin(precondition_clauses.callee, clause.origin)
       oblige(
         mut query,
-        context.declaration_table,
-        context.interface_table,
-        environment,
-        symbolic_state,
+        environment.gate,
+        scope.quantifiers,
+        scope.makes_obligations,
+        scope.available,
+        scope.obligation_condition,
+        state_condition,
         location,
         diagnostics.Obligation.PreconditionMayFail(
           clause: quoted,
           call: call_info,
         ),
-        evaluated.term,
+        evaluated,
         Some(quoted),
         holds_when: Some(clause.holds_when),
       )
-      mut req_terms.push(evaluated.term.copy())
+      mut req_terms.push(evaluated)
     }
-    logic.conjunction(own req_terms)
+    logic.conjunction(mut query.arena, req_terms)
   }
   let callee_sub = apply_clause_substitution(
     substitutions,
@@ -233,31 +225,32 @@ fn oblige_preconditions(
     contract.callee_clauses.bindings,
   )
   for conditional in contract.callee_clauses.conditional_uses {
-    if find_lacked_capability(symbolic_state.available, callee, substitution: callee_sub, conditional: conditional) is Some(cap) {
-      let entry = read_entry_state_for_call(substitutions, values, symbolic_state, contract.callee_clauses)
-      for requirement in conditional.unless_requirements {
-        let clause = requirement.clause
-        let evaluated = read_specification(mut query, context, environment, symbolic_state: entry, formula: clause)?
+    if find_lacked_capability(scope.available, callee.uses_capabilities, substitution: callee_sub, conditional: conditional) is Some(cap) {
+      let entry = read_entry_state_for_call(substitutions, values, scope, state_condition, contract.callee_clauses)
+      for clause in conditional.unless_conditions {
+        let evaluated = read_specification(mut query, context, environment, scope: entry.scope, symbolic_state: entry.symbolic_state, formula: clause)?
         let quoted = quote_origin(contract.callee_clauses.callee, clause.origin)
         oblige(
           mut query,
-          context.declaration_table,
-          context.interface_table,
-          environment,
-          symbolic_state,
+          environment.gate,
+          scope.quantifiers,
+          scope.makes_obligations,
+          scope.available,
+          scope.obligation_condition,
+          state_condition,
           location,
           diagnostics.Obligation.PreconditionMayUse(
             capability_value: cap.copy(),
             clause: quoted,
             call: call_info,
           ),
-          evaluated.term,
+          evaluated,
           Some(quoted),
         )
       }
     }
   }
-  Ok(own required)
+  Ok(required)
 }
 
 fn apply_logic_function(
@@ -288,25 +281,28 @@ fn apply_logic_function(
   var arguments: List[logic.Term] = []
   var is_on_bound_values = false
   for entry in own passed {
-    mut sorts.push(sort_of(entry.value_type))
-    if logic.mentions(call.at_call_bound, entry.term) {
+    mut sorts.push(encoding.sort_of(mut query.arena, entry.value_type))
+    if logic.mentions(query.arena, call.at_call_bound, entry.term) {
       is_on_bound_values = true
     }
-    mut arguments.push(own entry.term)
+    mut arguments.push(entry.term)
   }
   let function_symbol = declare_contract_function(
-    mut query,
-    call.definition.callee,
-    call.definition.type_arguments,
+    mut query.arena,
+    mut query.declarations,
+    mut query.declared,
+    mut query.definitions,
+    call.callee,
+    call.type_arguments,
     sorts,
     call.result_type,
   )
-  if context.member_table.find_method_member(context.declaration_table, call.definition.callee) is Some(member) {
+  if context.member_table.find_method_member(context.declaration_table, call.callee) is Some(member) {
     if parameters.length() == 1 && implements_model_method(context.interface_table, member) {
       let self_param = parameters[0]
       if self_param.local is SelfLocal {
         let sub = apply_clause_substitution(
-          call.definition.substitutions,
+          call.substitutions,
           call.contract.callee_clauses.inherited,
           call.contract.callee_clauses.bindings,
         )
@@ -314,9 +310,6 @@ fn apply_logic_function(
         let normalized = match
           interface.normalize(
             context.interface_table,
-            context.declaration_table,
-            context.member_table,
-            context.impl_table,
             environment.bounds,
             type_value: substituted,
           )
@@ -340,8 +333,8 @@ fn apply_logic_function(
     mut query,
     bound: bound,
     path_condition: path_condition,
-    callee: call.definition.callee,
-    type_arguments: call.definition.type_arguments,
+    callee: call.callee,
+    type_arguments: call.type_arguments,
     sorts: sorts,
     result_type: call.result_type,
     arguments: arguments,
@@ -360,58 +353,37 @@ fn assume_changed_validity(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
-  after: SymbolicState,
+  scope: SymbolicScope,
+  path_condition: logic.Term,
   values: List[Passed],
   changed: List[PositionTerm],
-  left_valid: Option[logic.Term],
+  premise: logic.Term = logic.true_term(),
 ) -> Result[Unit, ProverAbort]
   uses Panic, RunForever
 {
   for passed in values {
     if passed.mode == language.Mode.Mut {
       if find_position_term(changed, passed.position) is Some(term) {
-        let valid = make_validity(mut query, context, environment, symbolic_state: after, assuming: true, value_type: passed.value_type, term: term)?
-        let fact = match left_valid {
-          Some(left) => logic.implies(left.copy(), conclusion: own valid)
-          None => own valid
-        }
-        assume_fact(mut query.facts, mut query.scopes, bound: after.bound, path_condition: after.condition, term: fact)
+        assume_valid(
+          mut query,
+          context,
+          environment,
+          scope,
+          path_condition,
+          value_type: passed.value_type,
+          term: term,
+          premise: premise,
+        )?
       }
     }
   }
   Ok(Unit)
 }
 
-fn count_type_nodes(value_type: types.Type) -> UInt64
-  uses RunForever
-{
-  match value_type {
-    Named(arguments, ..) => {
-      var total: UInt64 = 1
-      for argument in arguments {
-        if argument is Type(inner) {
-          total = total.saturating_add(count_type_nodes(inner))
-        }
-      }
-      total
-    }
-    Function(function_type) => {
-      var total = count_type_nodes(function_type.return_type).saturating_add(1)
-      for input in function_type.parameters {
-        total = total.saturating_add(count_type_nodes(input.value))
-      }
-      total
-    }
-    Projection(base, ..) => count_type_nodes(base).saturating_add(1)
-    _ => 1
-  }
-}
-
 fn is_abstracted_trait_call(
   is_assuming_law: Bool,
   context: ProverContext,
   environment: ProofEnvironment,
-  bound: List[logic.Symbol],
   definition_entry: Option[DefinitionEntry],
   called_method: Option[TraitMethodInfo],
 ) -> Bool
@@ -419,13 +391,8 @@ fn is_abstracted_trait_call(
 {
   if environment.proven_laws is Some(proven)
     && called_method is Some(trait_method)
-    && !bound.is_empty()
   {
     let is_same_type = trait_method.self_type == proven.for_type
-    let is_ordering = match trait_method.self_type {
-      Named(definition: type_definition, ..) => names.is_well_known(well_known.Item.Ordering, type_definition)
-      _ => false
-    }
     var has_equal_supertrait = false
     for required in interface.list_bound_closure(
       context.interface_table,
@@ -438,7 +405,6 @@ fn is_abstracted_trait_call(
     }
     let is_supertrait_equal = is_assuming_law
       && names.is_well_known(well_known.Item.Equal, trait_method.trait_reference.trait_definition)
-      && !is_ordering
       && !names.is_well_known(well_known.Item.Equal, proven.trait_reference.trait_definition)
       && has_equal_supertrait
     let matches_trait =
@@ -455,24 +421,25 @@ fn compute_instantiation_size(
   is_assuming_law: Bool,
   context: ProverContext,
   environment: ProofEnvironment,
-  bound: List[logic.Symbol],
   definition_entry: Option[DefinitionEntry],
   instantiating: List[InstantiationGuard],
-  definition: CalleeDefinition,
+  callee: names.DefinitionId,
+  type_arguments: List[types.Argument],
+  trait_method: Option[TraitMethodInfo],
 ) -> Option[UInt64]
   uses Panic, RunForever
 {
-  if is_abstracted_trait_call(is_assuming_law, context, environment, bound, definition_entry, definition.trait_method) {
+  if is_abstracted_trait_call(is_assuming_law, context, environment, definition_entry, trait_method) {
     return None
   }
   var size: UInt64 = 0
-  for argument in definition.type_arguments {
+  for argument in type_arguments {
     if argument is Type(arg_type) {
-      size = size.saturating_add(count_type_nodes(arg_type))
+      size = size.saturating_add(types.count_nodes(arg_type))
     }
   }
   for guard in instantiating {
-    if definition.callee == guard.callee && !(size < guard.size) {
+    if callee == guard.callee && !(size < guard.size) {
       return None
     }
   }
@@ -483,6 +450,7 @@ fn state_call_axiom(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
+  scope: SymbolicScope,
   after: SymbolicState,
   call: CallRecord,
   applied: Option[LogicApplication],
@@ -493,9 +461,9 @@ fn state_call_axiom(
     && !may_use_for_every_value(
       context,
       environment.current,
-      environment.condition,
+      environment.gate.condition,
       capability_value: types.Capability.BuiltIn(builtin: language.BuiltinCapability.Panic),
-      uses_set: call.callee.uses_capabilities,
+      uses_set: call.uses_capabilities,
     )
   {
     if applied is Some(logic_app) {
@@ -503,12 +471,13 @@ fn state_call_axiom(
         mut query,
         context,
         environment,
+        scope,
         outer: after,
         application: logic_app.application,
         contract: call.contract,
-        substitutions: call.definition.substitutions,
+        substitutions: call.substitutions,
         result_type: call.result_type,
-        group_member: call.callee.group_member,
+        group_member: call.group_member,
         is_on_bound_values: logic_app.is_on_bound_values,
       )?
     }
@@ -521,7 +490,8 @@ fn assume_call_ensures(
   context: ProverContext,
   environment: ProofEnvironment,
   call: CallRecord,
-  after: SymbolicState,
+  scope: SymbolicScope,
+  after_condition: logic.Term,
   changed: List[PositionTerm],
   applied: Option[LogicApplication],
   result_term: logic.Term,
@@ -532,43 +502,46 @@ fn assume_call_ensures(
 {
   let arguments = list_passed_arguments(call.values)
   let callee_sub = apply_clause_substitution(
-    call.definition.substitutions,
+    call.substitutions,
     call.contract.callee_clauses.inherited,
     call.contract.callee_clauses.bindings,
   )
   var proves_domain = true
   for conditional in call.contract.callee_clauses.conditional_uses {
-    if find_lacked_capability(call.at_call_available, call.callee, substitution: callee_sub, conditional: conditional) is None {
+    if find_lacked_capability(call.at_call_available, call.uses_capabilities, substitution: callee_sub, conditional: conditional) is None {
       proves_domain = false
     }
   }
   var exits: List[PositionTerm] = []
   for entry in arguments {
     let exit_term = match find_position_term(changed, entry.position) {
-      Some(updated) => own updated
-      None => entry.term.copy()
+      Some(updated) => updated
+      None => entry.term
     }
-    mut exits.push(PositionTerm(position: entry.position, term: own exit_term))
+    mut exits.push(PositionTerm(position: entry.position, term: exit_term))
   }
   var defining_term: Option[logic.Term] = None
   for clauses in list_clause_sets(call.contract) {
-    var ensures_state = make_exit_state(
-      after,
+    let ensures_scoped = make_exit_state(
+      scope,
+      after_condition,
       clauses,
       entries: arguments,
       exits: exits,
-      result_term: Some(result_term.copy()),
-      substitution: apply_clause_substitution(call.definition.substitutions, clauses.inherited, clauses.bindings),
+      result_term: Some(result_term),
+      substitution: apply_clause_substitution(call.substitutions, clauses.inherited, clauses.bindings),
     )
+    let ensures_scope = own ensures_scoped.scope
+    var ensures_state = own ensures_scoped.symbolic_state
     if final_value is Some(final_term) {
-      ensures_state = with_final_result(own ensures_state, final_term.copy())
+      ensures_state = with_final_result(own ensures_state, final_term)
     }
     for clause in clauses.postconditions {
       let in_axiom = match applied {
         Some(logic_app) =>
           logic_app.application.is_limited
             || (proves_domain && contract_axiom_states(
-              query.axiom_clauses,
+              query.axioms.axiom_clauses,
               logic_app.application,
               clauses.callee,
               clause.origin,
@@ -576,167 +549,44 @@ fn assume_call_ensures(
         None => false
       }
       if is_kept(clause) && !in_axiom {
-        match read_specification(mut query, context, environment, ensures_state, formula: clause) {
-          Ok(evaluated) => {
-            assume_fact(
-              mut query.facts,
-              mut query.scopes,
-              bound: after.bound,
-              path_condition: after.condition,
-              term: logic.implies(call.required.copy(), conclusion: evaluated.term.copy()),
-            )
-            if defining_term is None {
-              if applied is Some(logic_app) {
-                defining_term = find_contract_definition(logic_app.application, evaluated.term)
-              }
+        let evaluated = read_specification(mut query, context, environment, scope: ensures_scope, symbolic_state: ensures_state, formula: clause)?
+        if !fact_list_mentions_hidden_field(query.arena, query.facts.entries, term: evaluated) {
+          let guarded = logic.implies(mut query.arena, call.required, conclusion: evaluated)
+          assume_fact(
+            mut query.arena,
+            mut query.facts,
+            bound: scope.quantifiers.bound,
+            path_condition: after_condition,
+            term: guarded,
+          )
+          if defining_term is None {
+            if applied is Some(logic_app) {
+              defining_term = find_contract_definition(query.arena, logic_app.application, evaluated)
             }
           }
-          Err(Unsupported(_)) => {}
-          Err(BlocksCreditedPotential(blocked)) =>
-            return Err(ProverAbort.BlocksCreditedPotential(blocked_holders: own blocked))
         }
       }
     }
   }
-  Ok(own defining_term)
+  Ok(defining_term)
 }
 
-fn end_lend_action(
-  query: mut Query,
+fn is_proven_structural_equal_call(
   context: ProverContext,
-  environment: ProofEnvironment,
-  ended: SymbolicState,
-  end_lend: EndLend,
-  final_value: logic.Term,
-) -> Result[SymbolicState, ProverAbort]
+  node: names.DefinitionId,
+  callee: Callee,
+  definition: CalleeDefinition,
+  recursive_callee: Option[names.DefinitionId],
+) -> Bool
   uses Panic, RunForever
 {
-  match end_lend {
-    EndContractLend(call, applied, result, where_lent) => {
-      var receiver_values: List[Passed] = []
-      for passed in call.values {
-        if passed.position == 0 {
-          mut receiver_values.push(passed.copy())
-        }
-      }
-      let havoc = havoc_mut_arguments(
-        mut query,
-        context,
-        environment,
-        symbolic_state: ended,
-        values: receiver_values,
-        list_modified: fn(inner_query: mut Query, position: UInt64) {
-          list_callee_modified_parts(
-            mut inner_query.callees,
-            inner_query.current,
-            context,
-            call.definition.callee,
-            position,
-          )
-        },
-      )?
-      var changed = havoc.written.copy()
-      mut changed.append_items(where_lent)
-      let left_valid = make_validity(
-        mut query,
-        context,
-        environment,
-        havoc.after.copy(),
-        assuming: false,
-        deep: true,
-        value_type: call.result_type,
-        term: final_value,
-      )?
-      assume_changed_validity(
-        mut query,
-        context,
-        environment,
-        havoc.after,
-        call.values,
-        havoc.written,
-        Some(own left_valid),
-      )?
-      check_valid(
-        mut query,
-        context,
-        environment,
-        havoc.after.copy(),
-        locate_source(call.at_call_source, call.site.origin),
-        call.result_type,
-        term: final_value,
-        deep: true,
-        moment: diagnostics.InvariantMoment.WhenLendEnds,
-      )?
-      if compute_instantiation_size(
-        query.is_assuming_law,
-        context,
-        environment,
-        bound: havoc.after.bound,
-        definition_entry: havoc.after.definition_entry,
-        instantiating: call.at_call_instantiating,
-        definition: call.definition,
-      ) is Some(size) {
-        let _ = assume_call_ensures(
-          mut query,
-          context,
-          environment,
-          call,
-          after: guard_instantiation(havoc.after.copy(), call.definition.callee, size),
-          changed: changed,
-          applied: applied,
-          result_term: result,
-          final_value: Some(final_value.copy()),
-          is_kept: fn(clause: mir.Formula) {
-            !holds_where_lent(clause)
-          },
-        )?
-      }
-      let after = spend_contract_call(
-        mut query,
-        context,
-        environment,
-        before: ended,
-        after: havoc.after,
-        site: call.site,
-        callee: call.callee,
-        definition: call.definition,
-        contract: call.contract,
-        values: call.values,
-        changed: changed,
-        result_term: result,
-        result_type: call.declared_result_type,
-        final_value: Some(final_value.copy()),
-        is_recursive: call.is_recursive,
-      )?
-      flush_element_checks(mut query, context, environment, after, havoc.pending_checks)?
-      Ok(own after)
-    }
-    EndUncontractedLend(location, callee, definition, values, result_type) => {
-      check_valid(
-        mut query,
-        context,
-        environment,
-        symbolic_state: ended,
-        location: location,
-        value_type: result_type,
-        term: final_value,
-        deep: true,
-        moment: diagnostics.InvariantMoment.WhenLendEnds,
-      )?
-      let havoc = havoc_mut_arguments(
-        mut query,
-        context,
-        environment,
-        symbolic_state: ended,
-        values: values,
-        list_modified: fn(inner_query: mut Query, position: UInt64) {
-          list_callee_modified_parts(mut inner_query.callees, inner_query.current, context, definition.callee, position)
-        },
-      )?
-      let after = spend_call_without_a_contract(mut query, context, environment, symbolic_state: havoc.after, callee: callee, values: values)?
-      flush_element_checks(mut query, context, environment, after, havoc.pending_checks)?
-      Ok(own after)
-    }
+  match definition.trait_method {
+    Some(trait_method) =>
+      recursive_callee is None
+        && callee.group_member is None
+        && names.is_well_known_method(well_known.Method.EqualEqual, trait_method.method)
+        && is_proven_structural_equal(context, node, trait_method.self_type)
+    None => false
   }
 }
 
@@ -744,7 +594,8 @@ fn call_contract(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
-  symbolic_state: SymbolicState,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
   site: InvocationSite,
   callee: Callee,
   definition: CalleeDefinition,
@@ -754,11 +605,14 @@ fn call_contract(
 ) -> Result[AppliedCall, ProverAbort]
   uses Panic, RunForever
 {
-  let is_logic_call = contract.is_logic_function
+  let is_structural_equal = raw_values.length() == 2
+    && is_proven_structural_equal_call(context, environment.node, callee, definition, recursive_callee)
+  let is_logic_call = !is_structural_equal
+    && contract.is_logic_function
     && remove_panic(callee.uses_capabilities) == types.no_capabilities()
   var values: List[Passed] = []
   for passed in raw_values {
-    if is_logic_call && passed.mode != language.Mode.Mut && !logic.mentions(symbolic_state.bound, passed.term) {
+    if is_logic_call && passed.mode != language.Mode.Mut && !logic.mentions(query.arena, scope.quantifiers.bound, passed.term) {
       var named_passed = passed.copy()
       named_passed.term = name_call_term(mut query, passed.value_type, passed.term)
       mut values.push(own named_passed)
@@ -770,194 +624,232 @@ fn call_contract(
     mut query,
     context,
     environment,
-    symbolic_state,
+    scope,
+    symbolic_state.condition,
     callee,
     definition.callee,
     definition.substitutions,
     contract,
     values,
-    locate_source(symbolic_state.source, site.origin),
+    locate_source(scope.source, site.origin),
     site.origin,
     recursive_callee,
   )?
-  let declared_result_type = substitute_declared_type(
-    symbolic_state.substitution,
-    context,
+  let result_type = substitute_type(
+    scope.substitution,
+    context.interface_table,
     environment.bounds,
     site.site_type,
   )
   let call = CallRecord(
-    at_call_source: symbolic_state.source,
-    at_call_bound: symbolic_state.bound.copy(),
-    at_call_instantiating: symbolic_state.instantiating.copy(),
-    at_call_available: symbolic_state.available.copy(),
+    at_call_source: scope.source,
+    at_call_bound: scope.quantifiers.bound.copy(),
+    at_call_instantiating: scope.guards.instantiating.copy(),
+    at_call_available: scope.available.copy(),
     site: site.copy(),
-    callee: callee.copy(),
-    definition: definition.copy(),
+    callee: definition.callee,
+    uses_capabilities: callee.uses_capabilities.copy(),
+    group_member: callee.group_member,
+    substitutions: definition.substitutions.copy(),
+    type_arguments: definition.type_arguments.copy(),
+    trait_method: definition.trait_method.copy(),
+    capability_method: definition.capability_method,
     contract: contract.copy(),
     values: values.copy(),
-    required: own required,
-    declared_result_type: declared_result_type.copy(),
-    result_type: types.erase_views(declared_result_type),
-    may_abort: callee_may_abort(mut query.callees, query.current, context, definition),
+    required: required,
+    result_type: own result_type,
+    may_abort: callee_may_abort(mut query.callees, context, definition),
     is_recursive: recursive_callee is Some(_),
   )
-  let is_unspecified_application = call.may_abort && symbolic_state.is_ghost
+  let is_unspecified_application = call.may_abort && scope.is_ghost
   let havoc = havoc_mut_arguments(
     mut query,
     context,
     environment,
-    symbolic_state,
+    scope,
+    mut symbolic_state,
     values,
     list_modified: fn(inner_query: mut Query, position: UInt64) {
-      list_callee_modified_parts(mut inner_query.callees, inner_query.current, context, definition.callee, position)
+      list_callee_modified_parts(mut inner_query.callees, context, definition.callee, position)
     },
   )?
   let applied = if is_logic_call {
-    apply_logic_function(mut query, context, environment, havoc.after.bound, havoc.after.condition, call)
+    apply_logic_function(mut query, context, environment, scope.quantifiers.bound, symbolic_state.condition, call)
   } else {
     None
   }
-  let result = match applied {
-    Some(logic_app) => logic_app.application.term.copy()
-    None => arrive(mut query, symbolic_state: havoc.after, prefix: "result", value_type: call.result_type)
+  let result = if is_structural_equal && values.length() == 2 {
+    logic.equal(mut query.arena, values[0].term, right: values[1].term)
+  } else {
+    match applied {
+      Some(logic_app) => logic_app.application.term
+      None => arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "result", value_type: call.result_type)
+    }
+  }
+  let result_condition = if scope.makes_obligations {
+    symbolic_state.condition
+  } else {
+    logic.conjoin_condition(mut query.arena, symbolic_state.condition, added: call.required)
   }
   if is_unspecified_application {
-    if result is Apply(symbol, ..) {
-      mut query.withheld.insert(symbol.copy(), value: definition.callee)
+    if query.arena.read_term(result) is Apply(symbol, ..) {
+      mut query.withheld.insert(symbol, value: definition.callee)
     }
   } else {
     assume_valid(
       mut query,
       context,
       environment,
-      restrict_unless_proven(havoc.after.copy(), precondition: call.required),
+      scope,
+      result_condition,
       call.result_type,
       term: result,
     )?
   }
-  assume_changed_validity(mut query, context, environment, havoc.after, values, havoc.written, left_valid: None)?
-  let defining_term = match compute_instantiation_size(
-    query.is_assuming_law,
-    context,
-    environment,
-    symbolic_state.bound,
-    symbolic_state.definition_entry,
-    symbolic_state.instantiating,
-    definition,
-  ) {
-    Some(size) => {
-      let guarded = guard_instantiation(havoc.after.copy(), definition.callee, size)
-      state_call_axiom(mut query, context, environment, after: guarded, call: call, applied: applied)?
-      if is_unspecified_application {
-        None
-      } else {
-        match contract.result_kind {
-          LendsResult => {
-            let where_lent = assume_call_ensures(
-              mut query,
-              context,
-              environment,
-              call,
-              after: guarded,
-              changed: havoc.written,
-              applied: applied,
-              result_term: result,
-              final_value: Some(result.copy()),
-              is_kept: fn(clause: mir.Formula) {
-                holds_where_lent(clause)
-              },
-            )?
-            let at_lend_end = assume_call_ensures(
-              mut query,
-              context,
-              environment,
-              call,
-              after: guarded,
-              changed: havoc.written,
-              applied: applied,
-              result_term: result,
-              final_value: Some(result.copy()),
-              is_kept: fn(clause: mir.Formula) {
-                !holds_where_lent(clause)
-              },
-            )?
-            match where_lent {
-              Some(term) => Some(term.copy())
-              None => own at_lend_end
+  assume_changed_validity(mut query, context, environment, scope, symbolic_state.condition, values, havoc.written)?
+  let defining_term = if is_structural_equal {
+    None
+  } else {
+    match compute_instantiation_size(
+      query.axioms.is_assuming_law,
+      context,
+      environment,
+      scope.definition_entry,
+      scope.guards.instantiating,
+      definition.callee,
+      definition.type_arguments,
+      definition.trait_method,
+    ) {
+      Some(size) => {
+        let guarded_scope = guard_instantiation(scope.copy(), definition.callee, size)
+        state_call_axiom(mut query, context, environment, scope: guarded_scope, after: symbolic_state, call: call, applied: applied)?
+        if is_unspecified_application {
+          None
+        } else {
+          match contract.result_kind {
+            LendsResult => {
+              let where_lent = assume_call_ensures(
+                mut query,
+                context,
+                environment,
+                call,
+                scope: guarded_scope,
+                after_condition: symbolic_state.condition,
+                changed: havoc.written,
+                applied: applied,
+                result_term: result,
+                final_value: Some(result),
+                is_kept: fn(clause: mir.Formula) {
+                  holds_where_lent(clause)
+                },
+              )?
+              let at_lend_end = assume_call_ensures(
+                mut query,
+                context,
+                environment,
+                call,
+                scope: guarded_scope,
+                after_condition: symbolic_state.condition,
+                changed: havoc.written,
+                applied: applied,
+                result_term: result,
+                final_value: Some(result),
+                is_kept: fn(clause: mir.Formula) {
+                  !holds_where_lent(clause)
+                },
+              )?
+              match where_lent {
+                Some(term) => Some(term)
+                None => at_lend_end
+              }
             }
+            ReturnsResult =>
+              assume_call_ensures(
+                mut query,
+                context,
+                environment,
+                call,
+                scope: guarded_scope,
+                after_condition: symbolic_state.condition,
+                changed: havoc.written,
+                applied: applied,
+                result_term: result,
+                final_value: None,
+                is_kept: fn(_: mir.Formula) {
+                  true
+                },
+              )?
           }
-          ReturnsResult =>
-            assume_call_ensures(
-              mut query,
-              context,
-              environment,
-              call,
-              after: guarded,
-              changed: havoc.written,
-              applied: applied,
-              result_term: result,
-              final_value: None,
-              is_kept: fn(_: mir.Formula) {
-                true
-              },
-            )?
         }
       }
+      None => None
     }
-    None => None
   }
   if !is_unspecified_application {
     if applied is Some(logic_app) {
-      assume_can_call(mut query, symbolic_state: havoc.after, application: logic_app.application, arguments: logic_app.arguments)
+      assume_can_call(mut query, scope.quantifiers, symbolic_state: symbolic_state, application: logic_app.application, arguments: logic_app.arguments)
     }
   }
   let returned = match defining_term {
-    Some(term) => term.copy()
-    None => result.copy()
+    Some(term) => {
+      if !is_unspecified_application
+        && !is_known_valid(mut query.arena, query.facts.entries, query.validity.valid_values, result_condition, call.result_type, term)
+      {
+        assume_valid(
+          mut query,
+          context,
+          environment,
+          scope,
+          result_condition,
+          call.result_type,
+          term,
+        )?
+      }
+      term
+    }
+    None => result
   }
   if contract.result_kind == ResultKind.LendsResult && callee.is_lending {
-    flush_element_checks(mut query, context, environment, havoc.after, havoc.pending_checks)?
+    run_pending_element_checks(mut query, context, environment, scope, symbolic_state, havoc.pending_checks)?
     var where_lent_changed: List[PositionTerm] = []
     for entry in havoc.written {
       if entry.position != 0 {
-        mut where_lent_changed.push(entry.copy())
+        mut where_lent_changed.push(entry)
       }
     }
     Ok(
       AppliedCall(
-        symbolic_state: havoc.after.copy(),
-        result: own returned,
+        result: returned,
         end_lend: Some(
           EndLend.EndContractLend(
             call: own call,
             applied: own applied,
-            result: own result,
+            result: result,
             where_lent: own where_lent_changed,
           ),
         ),
       ),
     )
   } else {
-    let after = spend_contract_call(
+    spend_contract_call(
       mut query,
       context,
       environment,
-      before: symbolic_state,
-      after: havoc.after,
+      scope,
+      after: mut symbolic_state,
       site: site,
-      callee: callee,
-      definition: definition,
+      callee: definition.callee,
+      uses_capabilities: callee.uses_capabilities,
+      substitutions: definition.substitutions,
+      trait_method: definition.trait_method,
+      capability_method: definition.capability_method,
       contract: contract,
       values: values,
-      changed: havoc.written,
       result_term: result,
-      result_type: call.declared_result_type,
-      final_value: None,
       is_recursive: call.is_recursive,
     )?
-    flush_element_checks(mut query, context, environment, after, havoc.pending_checks)?
-    Ok(AppliedCall(symbolic_state: own after, result: own returned, end_lend: None))
+    run_pending_element_checks(mut query, context, environment, scope, symbolic_state, havoc.pending_checks)?
+    Ok(AppliedCall(result: returned, end_lend: None))
   }
 }
 
@@ -965,7 +857,8 @@ fn call_definition_without_a_contract(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
-  symbolic_state: SymbolicState,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
   location: diagnostics.Location,
   callee: Callee,
   definition: CalleeDefinition,
@@ -974,28 +867,50 @@ fn call_definition_without_a_contract(
 ) -> Result[ModelledCall, ProverAbort]
   uses Panic, RunForever
 {
+  let is_unspecified_application = callee_may_abort(mut query.callees, context, definition) && scope.is_ghost
   let havoc = havoc_mut_arguments(
     mut query,
     context,
     environment,
-    symbolic_state,
+    scope,
+    mut symbolic_state,
     values,
     list_modified: fn(inner_query: mut Query, position: UInt64) {
-      list_callee_modified_parts(mut inner_query.callees, inner_query.current, context, definition.callee, position)
+      list_callee_modified_parts(mut inner_query.callees, context, definition.callee, position)
     },
   )?
+  assume_changed_validity(
+    mut query,
+    context,
+    environment,
+    scope,
+    symbolic_state.condition,
+    values,
+    havoc.written,
+  )?
   if callee.is_lending {
-    let result = arrive(mut query, symbolic_state: havoc.after, prefix: "result", value_type: result_type)
+    let result = arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "result", value_type: result_type)
+    if !is_unspecified_application {
+      assume_valid(
+        mut query,
+        context,
+        environment,
+        scope,
+        path_condition: symbolic_state.condition,
+        value_type: result_type,
+        term: result,
+      )?
+    }
     Ok(
       ModelledCall.LentWithoutContract(
         applied: AppliedCall(
-          symbolic_state: havoc.after.copy(),
-          result: own result,
+          result: result,
           end_lend: Some(
             EndLend.EndUncontractedLend(
               location: location,
-              callee: callee.copy(),
-              definition: definition.copy(),
+              callee: definition.callee,
+              uses_capabilities: callee.uses_capabilities.copy(),
+              capability_method: definition.capability_method,
               values: values.copy(),
               result_type: result_type.copy(),
             ),
@@ -1004,54 +919,66 @@ fn call_definition_without_a_contract(
       ),
     )
   } else {
-    let after = spend_call_without_a_contract(mut query, context, environment, symbolic_state: havoc.after, callee: callee, values: values)?
-    flush_element_checks(mut query, context, environment, after, havoc.pending_checks)?
-    let result = arrive(mut query, symbolic_state: after, prefix: "result", value_type: result_type)
-    Ok(ModelledCall.WithoutContract(returned: Some(StateTerm(symbolic_state: own after, term: own result))))
+    spend_call_without_a_contract(
+      mut query,
+      context,
+      environment,
+      scope,
+      symbolic_state: mut symbolic_state,
+      uses_capabilities: callee.uses_capabilities,
+      capability_method: definition.capability_method,
+      values: values,
+    )?
+    run_pending_element_checks(mut query, context, environment, scope, symbolic_state, havoc.pending_checks)?
+    let result = arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "result", value_type: result_type)
+    if !is_unspecified_application {
+      assume_valid(
+        mut query,
+        context,
+        environment,
+        scope,
+        path_condition: symbolic_state.condition,
+        value_type: result_type,
+        term: result,
+      )?
+    }
+    Ok(ModelledCall.WithoutContract(returned: Some(result)))
   }
 }
 
 fn find_compiler_given_result(
-  symbolic_state: SymbolicState,
+  arena: mut logic.Arena,
   trait_method: TraitMethodInfo,
   values: List[Passed],
-) -> Option[ModelledCall] {
-  let method_kind = names.find_well_known_member(trait_method.trait_reference.trait_definition, trait_method.name)
+) -> Option[ModelledCall]
+  uses Panic
+{
+  let method_kind = names.find_well_known_method(trait_method.method)
   match method_kind {
     Some(FixedWidthIntegerMinimumValue | FixedWidthIntegerMaximumValue | FixedWidthIntegerBitWidth) => {
       if values.is_empty() && types.find_integer_bits(trait_method.self_type) is Some(bits) {
         let returned = match method_kind {
           Some(FixedWidthIntegerMinimumValue) => match types.find_integer_range(trait_method.self_type) {
-            Some(range) => Some(StateTerm(symbolic_state: symbolic_state.copy(), term: logic.Term.Integer(value: range.low.copy())))
+            Some(range) => Some(mut arena.integer(range.low.copy()))
             None => None
           }
           Some(FixedWidthIntegerMaximumValue) => match types.find_integer_range(trait_method.self_type) {
-            Some(range) => Some(StateTerm(symbolic_state: symbolic_state.copy(), term: logic.Term.Integer(value: range.high.copy())))
+            Some(range) => Some(mut arena.integer(range.high.copy()))
             None => None
           }
           Some(FixedWidthIntegerBitWidth) =>
-            Some(
-              StateTerm(
-                symbolic_state: symbolic_state.copy(),
-                term: logic.Term.Integer(value: math.BigInteger.from(bits.bits)),
-              ),
-            )
+            Some(mut arena.integer(math.BigInteger.from(bits.bits)))
           _ => None
         }
-        return Some(ModelledCall.WithoutContract(returned: own returned))
+        return Some(ModelledCall.WithoutContract(returned: returned))
       }
       None
     }
     Some(EqualEqual) =>
-      if values.length() == 2 && is_equality_identity(trait_method.self_type) {
+      if values.length() == 2 && encoding.is_equality_identity(trait_method.self_type) {
         Some(
           ModelledCall.WithoutContract(
-            returned: Some(
-              StateTerm(
-                symbolic_state: symbolic_state.copy(),
-                term: logic.equal(values[0].term.copy(), right: values[1].term.copy()),
-              ),
-            ),
+            returned: Some(logic.equal(mut arena, values[0].term, right: values[1].term)),
           ),
         )
       } else {
@@ -1065,13 +992,13 @@ fn call_function_value(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
-  symbolic_state: SymbolicState,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
   site: InvocationSite,
-  through: Option[TypedTerm],
+  through: Option[encoding.TypedTerm],
   values: List[Passed],
   result_type: types.Type,
-  declared_result_type: types.Type,
-) -> Result[StateTerm, ProverAbort]
+) -> Result[logic.Term, ProverAbort]
   uses Panic, RunForever
 {
   let function_type = match through {
@@ -1082,20 +1009,21 @@ fn call_function_value(
     None => Panic.crash("Prover: a call through a value that is not a function")
   }
   let called = match through {
-    Some(typed) => typed.term.copy()
+    Some(typed) => typed.term
     None => Panic.crash("Prover: a call through a value that is not a function")
   }
-  let location = locate_source(symbolic_state.source, site.origin)
+  let location = locate_source(scope.source, site.origin)
   var entries: List[logic.Term] = []
   for passed in values {
     if !passed.is_lent_capture {
-      mut entries.push(passed.term.copy())
+      mut entries.push(passed.term)
     }
   }
   let is_defined = oblige_callback_requires(
     mut query,
     context,
     environment,
+    scope,
     symbolic_state,
     site,
     called,
@@ -1105,50 +1033,60 @@ fn call_function_value(
     mut query,
     context,
     environment,
-    symbolic_state,
+    scope,
+    mut symbolic_state,
     values,
     list_modified: fn(_: mut Query, position: UInt64) {
       types.list_modified_parts(function_type.modified_parts, position)
     },
   )?
   let result = if is_callback_in_the_logic(function_type) {
-    let term = apply_function(function_type, callee: called, arguments: entries)
-    let restricted = restrict_unless_proven(havoc.after.copy(), precondition: is_defined)
+    let term = apply_function(mut query.arena, function_type, callee: called, arguments: entries)
+    let fact_condition = if scope.makes_obligations {
+      symbolic_state.condition
+    } else {
+      logic.conjoin_condition(mut query.arena, symbolic_state.condition, added: is_defined)
+    }
+    let range_fact = encoding.make_in_range(mut query.arena, result_type, term)
     assume_fact(
+      mut query.arena,
       mut query.facts,
-      mut query.scopes,
-      restricted.bound,
-      restricted.condition,
-      make_in_range(result_type, term),
+      scope.quantifiers.bound,
+      fact_condition,
+      range_fact,
     )
-    own term
+    term
   } else {
-    arrive(mut query, symbolic_state: havoc.after, prefix: "result", value_type: result_type)
+    arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "result", value_type: result_type)
   }
-  let is_unspecified_application = symbolic_state.is_ghost && !types.never_allocates(function_type)
+  let is_unspecified_application = scope.is_ghost && !types.never_allocates(function_type)
   if !is_unspecified_application {
+    let result_condition = if scope.makes_obligations {
+      symbolic_state.condition
+    } else {
+      logic.conjoin_condition(mut query.arena, symbolic_state.condition, added: is_defined)
+    }
     assume_valid(
       mut query,
       context,
       environment,
-      restrict_unless_proven(havoc.after.copy(), precondition: is_defined),
+      scope,
+      result_condition,
       result_type,
       term: result,
     )?
   }
-  let after = spend_indirect_call(
+  spend_indirect_call(
     mut query,
     context,
-    environment,
-    before: symbolic_state,
-    after: havoc.after,
+    environment.bounds,
+    environment.gate,
+    scope,
+    after: mut symbolic_state,
     location: location,
     function_type: function_type,
     called: called,
     values: values,
-    changed: havoc.written,
-    result_type: declared_result_type,
-    result_term: result,
   )?
   if !is_unspecified_application {
     var exits: List[logic.Term] = []
@@ -1157,53 +1095,63 @@ fn call_function_value(
         mut exits.push(find_written_value(havoc.written, passed.position, passed.term))
       }
     }
-    assume_callback_returned(
-      mut query,
-      context,
-      environment,
-      restrict_unless_proven(after.copy(), precondition: is_defined),
-      function_type,
-      called,
-      entries,
-      exits,
-      result_term: result,
-    )?
-  }
-  for passed in values {
-    if find_position_term(havoc.written, passed.position) is Some(written_term) {
-      assume_valid(
+    if scope.makes_obligations {
+      assume_callback_returned(
         mut query,
         context,
         environment,
-        symbolic_state: after,
-        value_type: passed.value_type,
-        term: written_term,
+        scope,
+        symbolic_state,
+        function_type,
+        called,
+        entries,
+        exits,
+        result_term: result,
       )?
+    } else {
+      let saved_condition = symbolic_state.condition
+      symbolic_state.condition = logic.conjoin_condition(mut query.arena, symbolic_state.condition, added: is_defined)
+      let assumed = assume_callback_returned(
+        mut query,
+        context,
+        environment,
+        scope,
+        symbolic_state,
+        function_type,
+        called,
+        entries,
+        exits,
+        result_term: result,
+      )
+      symbolic_state.condition = saved_condition
+      assumed?
     }
   }
-  flush_element_checks(mut query, context, environment, after, havoc.pending_checks)?
-  Ok(StateTerm(symbolic_state: own after, term: own result))
+  assume_changed_validity(mut query, context, environment, scope, symbolic_state.condition, values, havoc.written)?
+  run_pending_element_checks(mut query, context, environment, scope, symbolic_state, havoc.pending_checks)?
+  Ok(result)
 }
 
 fn call_intrinsic(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
-  symbolic_state: SymbolicState,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
   site: InvocationSite,
   operation: intrinsic.Operation,
   type_arguments: List[types.Argument],
   values: List[Passed],
   result_type: types.Type,
-  declared_result_type: types.Type,
-) -> Result[StateTerm, ProverAbort]
+) -> Result[logic.Term, ProverAbort]
   uses Panic, RunForever
 {
   let havoc = havoc_mut_arguments(
     mut query,
     context,
     environment,
-    symbolic_state,
+    scope,
+    mut symbolic_state,
     values,
     list_modified: fn(_: mut Query, _: UInt64) {
       None
@@ -1216,14 +1164,15 @@ fn call_intrinsic(
   var type_list: List[types.Type] = []
   for argument in type_arguments {
     if argument is Type(arg_type) {
-      mut type_list.push(substitute_type(havoc.after.substitution, context, environment.bounds, arg_type))
+      mut type_list.push(substitute_type(scope.substitution, context.interface_table, environment.bounds, arg_type))
     }
   }
   let result = translate_intrinsic(
     mut query,
     context,
     environment,
-    symbolic_state: havoc.after,
+    scope,
+    symbolic_state: symbolic_state,
     site: site,
     operation: operation,
     type_list: type_list,
@@ -1231,26 +1180,24 @@ fn call_intrinsic(
     changed: changed,
     result_type: result_type,
   )?
-  let after = spend_intrinsic(
+  spend_intrinsic(
     mut query,
-    context,
-    environment,
-    symbolic_state: havoc.after,
+    scope.quantifiers,
+    path_condition: symbolic_state.condition,
+    spent: mut symbolic_state.spent,
     operation: operation,
     values: values,
-    changed: havoc.written,
-    result_type: declared_result_type,
-    result_term: result,
   )?
-  flush_element_checks(mut query, context, environment, after, havoc.pending_checks)?
-  Ok(StateTerm(symbolic_state: own after, term: own result))
+  run_pending_element_checks(mut query, context, environment, scope, symbolic_state, havoc.pending_checks)?
+  Ok(result)
 }
 
 fn call_definition(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
-  symbolic_state: SymbolicState,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
   site: InvocationSite,
   location: diagnostics.Location,
   callee: Callee,
@@ -1269,7 +1216,8 @@ fn call_definition(
             mut query,
             context,
             environment,
-            symbolic_state,
+            scope,
+            mut symbolic_state,
             site,
             callee,
             definition,
@@ -1280,168 +1228,7 @@ fn call_definition(
         ),
       )
     None =>
-      call_definition_without_a_contract(mut query, context, environment, symbolic_state, location, callee, definition, values, result_type)
-  }
-}
-
-fn apply_lend(
-  query: mut Query,
-  context: ProverContext,
-  environment: ProofEnvironment,
-  symbolic_state: SymbolicState,
-  site: InvocationSite,
-  callee: Callee,
-  through: Option[TypedTerm],
-  values: List[Passed],
-) -> Result[Option[AppliedCall], ProverAbort]
-  uses Panic, RunForever
-{
-  let location = locate_source(symbolic_state.source, site.origin)
-  check_ruled_out_uses(mut query, context, environment, symbolic_state, site.origin, callee.uses_capabilities)
-  let declared_result_type = substitute_declared_type(
-    symbolic_state.substitution,
-    context,
-    environment.bounds,
-    site.site_type,
-  )
-  let result_type = types.erase_views(declared_result_type)
-  match callee.target {
-    IntrinsicTarget(..) => {}
-    DefinitionTarget(_) | FunctionValueTarget => {
-      for passed in values {
-        check_valid(
-          mut query,
-          context,
-          environment,
-          symbolic_state,
-          location,
-          passed.value_type,
-          passed.term,
-          deep: true,
-          moment: diagnostics.InvariantMoment.WhenPassed(
-            call: diagnostics.Call(at: location, callee: None),
-          ),
-        )?
-      }
-    }
-  }
-  let recursive_callee = find_recursive_callee(
-    mut query,
-    context,
-    environment,
-    symbolic_state,
-    location,
-    callee.group_member,
-  )
-  let modelled = match callee.target {
-    DefinitionTarget(definition) => {
-      if definition.trait_method is Some(trait_method) {
-        let call_result = if find_compiler_given_result(symbolic_state, trait_method, values) is Some(given_result) {
-          own given_result
-        } else {
-          call_definition(
-            mut query,
-            context,
-            environment,
-            symbolic_state,
-            site,
-            location,
-            callee,
-            definition,
-            values,
-            result_type,
-            recursive_callee,
-          )?
-        }
-        assume_laws(
-          mut query,
-          context,
-          environment,
-          symbolic_state,
-          trait_method.trait_reference,
-          trait_method.self_type,
-          trait_method.name,
-        )?
-        own call_result
-      } else {
-        call_definition(
-          mut query,
-          context,
-          environment,
-          symbolic_state,
-          site,
-          location,
-          callee,
-          definition,
-          values,
-          result_type,
-          recursive_callee,
-        )?
-      }
-    }
-    FunctionValueTarget =>
-      ModelledCall.WithoutContract(
-        returned: Some(
-          call_function_value(
-            mut query,
-            context,
-            environment,
-            symbolic_state,
-            site,
-            through,
-            values,
-            result_type,
-            declared_result_type,
-          )?,
-        ),
-      )
-    IntrinsicTarget(operation, type_arguments) =>
-      ModelledCall.WithoutContract(
-        returned: Some(
-          call_intrinsic(
-            mut query,
-            context,
-            environment,
-            symbolic_state,
-            site,
-            operation,
-            type_arguments,
-            values,
-            result_type,
-            declared_result_type,
-          )?,
-        ),
-      )
-  }
-  match own modelled {
-    ByContract(applied) => Ok(Some(own applied))
-    WithoutContract(returned) => {
-      reject_uncompared_recursion(
-        mut query,
-        context.declaration_table,
-        context.interface_table,
-        environment,
-        symbolic_state,
-        location,
-        recursive_callee,
-      )
-      match own returned {
-        Some(ft) => Ok(Some(AppliedCall(symbolic_state: own ft.symbolic_state, result: own ft.term, end_lend: None)))
-        None => Ok(None)
-      }
-    }
-    LentWithoutContract(applied) => {
-      reject_uncompared_recursion(
-        mut query,
-        context.declaration_table,
-        context.interface_table,
-        environment,
-        symbolic_state,
-        location,
-        recursive_callee,
-      )
-      Ok(Some(own applied))
-    }
+      call_definition_without_a_contract(mut query, context, environment, scope, mut symbolic_state, location, callee, definition, values, result_type)
   }
 }
 
@@ -1449,16 +1236,17 @@ fn apply_call(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
-  symbolic_state: SymbolicState,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
   site: InvocationSite,
   callee: Callee,
-  through: Option[TypedTerm],
+  through: Option[encoding.TypedTerm],
   values: List[Passed],
-) -> Result[Option[StateTerm], ProverAbort]
+) -> Result[Option[logic.Term], ProverAbort]
   uses Panic, RunForever
 {
-  match apply_lend(mut query, context, environment, symbolic_state, site, callee, through, values)? {
-    Some(applied) => Ok(Some(StateTerm(symbolic_state: own applied.symbolic_state, term: own applied.result)))
+  match apply_lend(mut query, context, environment, scope, mut symbolic_state, site, callee, through, values)? {
+    Some(applied) => Ok(Some(applied.result))
     None => Ok(None)
   }
 }

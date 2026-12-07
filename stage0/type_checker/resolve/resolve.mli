@@ -2,6 +2,7 @@ module Namespace = Namespace
 
 module Prelude : sig
   val find_type : string -> Path.module_ option
+  val trait_paths : Path.t list
 end
 
 module Scope : sig

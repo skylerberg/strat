@@ -288,6 +288,10 @@ let () =
       expect_proven Fixtures.Prover.tree_hash_hinting_the_words_it_writes);
   Harness.test "the laws of derived `Hash` over mutually recursive types are proven" (fun () ->
       expect_proven Fixtures.Prover.derived_hash_over_mutually_recursive_types);
+  Harness.test "derived `Deserialize` over direct and list-recursive types proves termination"
+    (fun () -> expect_proven Fixtures.Prover.derived_deserialize_of_recursive_types);
+  Harness.test "derived `Deserialize` over mutually recursive types proves termination" (fun () ->
+      expect_proven Fixtures.Prover.derived_deserialize_of_mutually_recursive_types);
   Harness.test "an assertion in a law proof is checked" (fun () ->
       expect_not_proven Fixtures.Prover.law_proof_asserting_a_false_condition "prover.assertion");
   Harness.test "a slice of a sequence's slice is a sequence" (fun () ->
@@ -300,6 +304,19 @@ let () =
     "the laws of a derived `Hash` over a sum of fieldless variants and variants with large fields \
      are proven" (fun () ->
       expect_proven Fixtures.Prover.derived_hash_of_a_sum_of_fieldless_and_field_variants);
+  Harness.test "derived Encode law proofs emit no assertion obligations" (fun () ->
+      let database =
+        Support.make_database
+          (Support.setup
+             [ ("app.main", Fixtures.Prover.derived_hash_of_a_sum_of_fieldless_and_field_variants) ])
+      in
+      let assertions =
+        List.filter
+          (fun ((site : Database.proof_site), _) -> site.code = "prover.assertion")
+          (Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ]))
+      in
+      if assertions <> [] then
+        Harness.fail "expected 0 assertion obligations, got %d" (List.length assertions));
   Harness.test "an encoding that skips a field breaks the injective law of `Encode`" (fun () ->
       expect_not_proven Fixtures.Prover.hash_writing_one_of_two_fields "prover.law"
         ~says:"Encode.encoding_is_injective");
@@ -310,6 +327,62 @@ let () =
     (fun () -> expect_proven Fixtures.Prover.derived_laws_over_a_field_whose_type_holds_itself);
   Harness.test "a law proven by induction is proven once for each constructor of its first value"
     (fun () -> expect_proven Fixtures.Prover.derived_ordering_of_paths_with_eight_variants);
+  Harness.test "a derived Hash delegates tiebreak to a derived Ordered, so Hash needs no induction"
+    (fun () ->
+      let source = Fixtures.Prover.recursive_sum_deriving_hash_and_ordered in
+      expect_proven source;
+      let database = Support.make_database (Support.setup [ ("app.main", source) ]) in
+      let queries =
+        Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ])
+      in
+      let hash_law_queries =
+        List.filter
+          (fun ((site : Database.proof_site), _) ->
+            site.code = "prover.law" && String.starts_with ~prefix:"The law `Hash." site.shows)
+          queries
+      in
+      if List.length hash_law_queries <> 3 then
+        Harness.fail "expected 3 Hash law obligations, got %d" (List.length hash_law_queries));
+  Harness.test
+    "an inductive law collapses fieldless variants into one case and leaves one-parameter laws \
+     unsplit" (fun () ->
+      let source = Fixtures.Prover.recursive_sum_with_fieldless_and_payload_variants in
+      expect_proven source;
+      let database = Support.make_database (Support.setup [ ("app.main", source) ]) in
+      let queries =
+        Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ])
+      in
+      let count_law prefix =
+        List.length
+          (List.filter
+             (fun ((site : Database.proof_site), _) ->
+               site.code = "prover.law" && String.starts_with ~prefix site.shows)
+             queries)
+      in
+      let reflexive = count_law "The law `Equal.reflexive`"
+      and symmetric = count_law "The law `Equal.symmetric`"
+      and transitive = count_law "The law `Equal.transitive`" in
+      if (reflexive, symmetric, transitive) <> (1, 3, 3) then
+        Harness.fail "expected (1, 3, 3) law obligations, got (%d, %d, %d)" reflexive symmetric
+          transitive);
+  Harness.test "a structural derived Equal proves identity and needs no induction for Equal laws"
+    (fun () ->
+      let source = Fixtures.Prover.structural_derived_equal_is_identity in
+      expect_proven source;
+      let database = Support.make_database (Support.setup [ ("app.main", source) ]) in
+      let queries =
+        Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ])
+      in
+      let equal_law_queries =
+        List.filter
+          (fun ((site : Database.proof_site), _) ->
+            site.code = "prover.law" && String.starts_with ~prefix:"The law `Equal." site.shows)
+          queries
+      in
+      if List.length equal_law_queries <> 7 then
+        Harness.fail "expected 7 Equal law obligations, got %d" (List.length equal_law_queries));
+  Harness.test "derived Ordered, Hash, and Encode laws hold for structural Equal fields with bounds"
+    (fun () -> expect_proven Fixtures.Prover.structural_equal_bounded_fields_laws);
   Harness.test "an induction on size proves no law that fails for the smallest values" (fun () ->
       expect_codes Fixtures.Prover.tree_equal_stating_an_order_of_values
         [ "prover.law"; "prover.law" ]);
@@ -469,6 +542,30 @@ let () =
     (fun () ->
       expect_proven_trusting_compiled_code Fixtures.Prover.computed_constants ~code:"prover.ensures"
         ~count:6);
+  Harness.test "an obligation that does not read a computed constant does not trust compiled code"
+    (fun () ->
+      let database =
+        Support.make_database
+          (Support.setup [ ("app.main", Fixtures.Prover.assertion_after_a_computed_constant) ])
+      in
+      let trusts code =
+        List.filter_map
+          (fun (state : Database.proof_state) ->
+            if state.site.code = code then Some (state.is_proven, state.trusts_compiled_code)
+            else None)
+          (Support.list_proof_states database (Support.parse_file "app.main"))
+      in
+      let show states =
+        String.concat ", "
+          (List.map
+             (fun (is_proven, trusts) ->
+               Printf.sprintf "proven %b, trusts compiled code %b" is_proven trusts)
+             states)
+      in
+      match (trusts "prover.ensures", trusts "prover.assertion") with
+      | [ (true, true) ], [ (true, false) ] -> ()
+      | ensured, asserted ->
+          Harness.fail "ensures: [%s]; assertion: [%s]" (show ensured) (show asserted));
   Harness.test
     "code that reads a dependency's computed constant knows its value, and trusts compiled code"
     (fun () ->
@@ -1425,7 +1522,7 @@ let () =
 
 let monoid = Fixtures.Prover.monoid
 
-let make_flag_impl_source empty =
+let make_flag_impl_source ?(extra = "") empty =
   Printf.sprintf
     "impl Monoid for Flag {\n\
     \  fn empty() -> Flag\n\
@@ -1438,8 +1535,8 @@ let make_flag_impl_source empty =
     \  {\n\
     \    Flag(on: self.on || other.on)\n\
     \  }\n\
-     }\n"
-    empty empty
+     %s}\n"
+    empty empty extra
 
 let () =
   Harness.test "an impl's methods keep its trait's law" (fun () ->
@@ -1555,6 +1652,11 @@ let () =
       expect_not_proven
         (span ^ Fixtures.Prover.span_passed_after_breaking_its_invariant)
         "prover.invariant");
+  Harness.test "a value broken on one path must meet its invariant when passed after the join"
+    (fun () ->
+      expect_not_proven
+        (span ^ Fixtures.Prover.span_broken_on_one_path_then_passed)
+        "prover.invariant" ~at:("use_span(range)", 1));
   Harness.test "a private mut self method assumes and preserves its invariant" (fun () ->
       expect_proven (span ^ Fixtures.Prover.private_mut_method_assumes_and_preserves_invariant));
   Harness.test "a private mut self method must preserve its invariant on return" (fun () ->
@@ -1625,7 +1727,14 @@ let () =
       let shows = "`first.length() >= 0` may not hold." in
       Harness.expect_string
         ~expected:(find_query Fixtures.Prover.branch_that_reads_sequence_lengths ~shows)
-        (find_query Fixtures.Prover.branch_that_reads_identical_sequences ~shows))
+        (find_query Fixtures.Prover.branch_that_reads_identical_sequences ~shows));
+  Harness.test "a branch adds nothing to the query of a quantified obligation in its other branch"
+    (fun () ->
+      let shows = "`forall index in 0..first.length() => first[index] >= 0` may not hold." in
+      Harness.expect_string
+        ~expected:(find_query Fixtures.Prover.quantified_assertion_beside_an_empty_branch ~shows)
+        (find_query Fixtures.Prover.quantified_assertion_beside_a_branch_about_another_sequence
+           ~shows))
 
 let () =
   Harness.test "a value or itself is itself, bit for bit" (fun () ->
@@ -1879,16 +1988,6 @@ let () =
         (Support.apply_edit costed
            ("    let _ = item\n  })\n}", "    let _ = [item, item]\n  })\n}"))
         [ "prover.cost" ]);
-  Harness.test "potential that a callee saved pays for no step of a plain bound" (fun () ->
-      expect_codes Fixtures.Prover.false_plain_bounds_paid_for_by_saved_potential
-        (List.init 9 (fun _ -> "prover.cost")));
-  Harness.test "potential that an amortized callee saved pays for no step of an amortized bound"
-    (fun () ->
-      expect_codes Fixtures.Prover.amortized_bound_paid_for_by_saved_potential [ "prover.cost" ]);
-  Harness.test "an amortized bound spends potential that no amortized callee of it saves" (fun () ->
-      expect_proven Fixtures.Prover.amortized_bounds_that_spend_held_potential);
-  Harness.test "potential that a callee saved offsets potential that a later call spends" (fun () ->
-      expect_proven Fixtures.Prover.true_bounds_that_pay_for_saved_potential);
   Harness.test "a specification learns nothing from a function that never returns" (fun () ->
       expect_codes Fixtures.Prover.specification_naming_a_function_that_aborts
         [ "prover.assertion" ]);
@@ -1898,18 +1997,41 @@ let () =
   Harness.test "a specification learns nothing from a method of a bound that may abort" (fun () ->
       expect_codes Fixtures.Prover.specification_naming_a_method_of_a_bound_that_aborts
         [ "prover.assertion" ]);
+  let check_in_standard text =
+    check_file
+      (Support.extend_standard_library (Support.setup [ ("standard.probe", text) ]))
+      (Support.parse_file "standard.probe")
+  in
+  let expect_proven_in_standard text =
+    match check_in_standard text with
+    | [] -> ()
+    | actual ->
+        Harness.fail "%s"
+          (String.concat "; "
+             (List.map (fun (diagnostic : Diagnostic.t) -> diagnostic.message) actual))
+  in
+  let expect_codes_in_standard text expected =
+    match Support.list_codes (check_in_standard text) with
+    | codes when codes = expected -> ()
+    | codes -> Harness.fail "codes [%s]" (String.concat "; " codes)
+  in
   Harness.test "an expected bound holds when the plain bound's average over the seed is below it"
-    (fun () -> expect_proven Fixtures.Prover.expected_cost_of_a_constant_bound);
+    (fun () -> expect_proven_in_standard Fixtures.Prover.expected_cost_of_a_constant_bound);
   Harness.test "an expected bound needs a proof that the plain bound's average is below it"
-    (fun () -> expect_codes Fixtures.Prover.expected_cost_without_an_average [ "prover.cost" ]);
+    (fun () ->
+      expect_codes_in_standard Fixtures.Prover.expected_cost_without_an_average [ "prover.cost" ]);
   Harness.test "an expected bound needs a plain bound to average" (fun () ->
       expect_codes Fixtures.Prover.expected_cost_without_a_plain_bound [ "prover.cost" ]);
   Harness.test "an expected bound averages a plain bound that names the seed" (fun () ->
-      expect_proven Fixtures.Prover.expected_cost_of_a_bound_on_the_seed);
+      expect_proven_in_standard Fixtures.Prover.expected_cost_of_a_bound_on_the_seed);
   Harness.test "an expected bound averages only the factors that name the seed" (fun () ->
-      expect_proven Fixtures.Prover.expected_cost_of_a_scaled_bound_on_the_seed);
+      expect_proven_in_standard Fixtures.Prover.expected_cost_of_a_scaled_bound_on_the_seed);
   Harness.test "an expected bound holds when only the average of the plain bound is known"
-    (fun () -> expect_proven Fixtures.Prover.expected_cost_known_only_on_average);
+    (fun () -> expect_proven_in_standard Fixtures.Prover.expected_cost_known_only_on_average);
+  Harness.test "a caller treats an expected bound like an ordinary O bound" (fun () ->
+      expect_proven_in_standard
+        (Fixtures.Prover.expected_cost_of_a_bound_on_the_seed
+       ^ "\nfn caller() -> UInt64\n  cost time O(1)\n{\n  zero()\n}\n"));
   Harness.test "a call costs at most the least of its callee's plain bounds" (fun () ->
       expect_proven Fixtures.Prover.call_charged_the_least_of_its_callees_bounds);
   Harness.test "a specification learns nothing from a function value that may abort" (fun () ->
@@ -2375,121 +2497,27 @@ let () =
   Harness.test "saving and spending potential are amortized O(1)" (fun () -> expect_proven meter);
   Harness.test "spending potential is not O(1) without it" (fun () ->
       expect_not_proven Fixtures.Prover.meter_spend_not_amortized "prover.cost");
-  Harness.test "a plain bound pays for the potential it is given" (fun () ->
-      expect_proven (meter ^ Fixtures.Prover.meter_spend_within_its_credit));
-  Harness.test "a plain bound that does not pay for the potential it uses" (fun () ->
-      expect_not_proven (meter ^ Fixtures.Prover.meter_spend_in_constant_time) "prover.cost");
-  Harness.test "a loop that spends potential telescopes" (fun () ->
-      expect_proven (meter ^ Fixtures.Prover.meter_spent_within_its_credit));
-  Harness.test "a loop that spends potential it was given is not linear in its count" (fun () ->
-      let actual = list_codes (meter ^ Fixtures.Prover.meter_spent_in_linear_time) in
-      if actual <> [ "prover.cost" ] then Harness.fail "%s" (String.concat ", " actual));
-  Harness.test "a list's potential is its elements', through its model" (fun () ->
-      expect_proven (meter ^ Fixtures.Prover.keep_of_a_list_of_meters));
+  Harness.test "a caller treats an amortized bound like an ordinary O bound" (fun () ->
+      expect_proven (meter ^ Fixtures.Prover.meter_spend_in_constant_time);
+      expect_proven (meter ^ Fixtures.Prover.meter_spent_in_linear_time));
   let encoder = "type Encoder(bytes: List[UInt8])\n\n" in
-  Harness.test "a record with no potential clause holds its parts'" (fun () ->
-      expect_proven (encoder ^ Fixtures.Prover.encoder_uint8));
-  Harness.test "the potential of a type that holds itself is read" (fun () ->
-      expect_proven Fixtures.Prover.chain_potential);
-  Harness.test "a loop that pushes into a record's list is amortized linear" (fun () ->
+  Harness.test "a loop that pushes into a record's list is linear" (fun () ->
       expect_proven (encoder ^ Fixtures.Prover.encoder_bytes));
-  let bag = Fixtures.Prover.bag in
-  Harness.test "a method that lends a part `mut` is not charged for the caller's mutations of it"
-    (fun () -> expect_proven bag);
-  Harness.test "a caller that raises a lent part's potential pays for it" (fun () ->
-      let actual =
-        list_codes (meter ^ bag ^ Fixtures.Prover.meter_credit_raised_through_a_lent_part)
-      in
-      if actual <> [ "prover.cost" ] then Harness.fail "%s" (String.concat ", " actual));
-  Harness.test "a caller that lowers a lent part's potential is paid by it" (fun () ->
-      expect_proven (meter ^ bag ^ Fixtures.Prover.meter_credit_spent_through_a_lent_part));
   Harness.test "a write that raises a declared potential pays for it" (fun () ->
       expect_not_proven Fixtures.Prover.credit_set_by_a_write "prover.cost");
-  Harness.test "a value that a provided capability changes pays for its potential" (fun () ->
-      expect_not_proven
-        (meter ^ Fixtures.Prover.meter_credit_raised_by_a_provided_capability)
-        "prover.cost");
-  Harness.test "a callee with only a plain bound pays for the potential of its result" (fun () ->
-      expect_not_proven
-        (meter ^ Fixtures.Prover.meter_built_by_a_plain_callee_then_spent)
-        "prover.cost");
   Harness.test "a construction pays for the potential its type declares" (fun () ->
       expect_proven (meter ^ Fixtures.Prover.meter_built_with_its_credit));
-  Harness.test "a construction whose potential exceeds the bound is not amortized constant"
-    (fun () ->
+  Harness.test "a construction whose potential exceeds the bound is not constant" (fun () ->
       expect_not_proven (meter ^ Fixtures.Prover.meter_built_in_constant_time) "prover.cost");
   Harness.test "a type that declares a potential is not `Plain`" (fun () ->
       expect_not_proven (meter ^ Fixtures.Prover.meter_copied_implicitly) "ownership.not_owned";
       expect_not_proven Fixtures.Prover.plain_credit_declared "types.cannot_derive");
-  Harness.test "a type parameter bounded by `Plain` holds no potential" (fun () ->
-      expect_proven Fixtures.Prover.plain_values_read_twice);
-  Harness.test "a view holds no potential of the elements it reaches" (fun () ->
-      expect_not_proven (meter ^ Fixtures.Prover.meters_held_then_spent) "prover.cost";
-      expect_not_proven (meter ^ Fixtures.Prover.meter_packed_with_a_view) "prover.cost");
-  Harness.test "a function with a plain bound does not convert to an amortized function type"
-    (fun () ->
-      expect_not_proven
-        (meter ^ Fixtures.Prover.plain_function_passed_as_an_amortized_callback)
-        "types.mismatch");
-  Harness.test "a capability method's bound counts the change in its provider's potential"
-    (fun () ->
-      expect_not_proven (meter ^ Fixtures.Prover.meter_deposit_provided) "prover.cost";
-      expect_proven (meter ^ Fixtures.Prover.meter_ticked_by_a_provided_capability);
-      expect_proven Fixtures.Prover.values_collected_by_a_provided_capability);
-  Harness.test "a cancelled branch's change to a value pays for its potential" (fun () ->
-      expect_not_proven (meter ^ Fixtures.Prover.meter_raised_in_a_cancelled_branch) "prover.cost");
-  Harness.test "an amortized loop over an owned list is linear" (fun () ->
+  Harness.test "a loop over an owned list is linear" (fun () ->
       expect_proven Fixtures.Prover.amortized_loop_over_an_owned_list);
-  Harness.test "a string's bytes move in amortized constant time" (fun () ->
-      expect_proven Fixtures.Prover.amortized_length_of_owned_bytes);
   Harness.test "a potential below zero" (fun () ->
       expect_not_proven "type Debt(owed: Int64)\n  cost potential owed\n" "prover.cost");
   Harness.test "a potential its invariant keeps at or above zero" (fun () ->
-      expect_proven Fixtures.Prover.debt_potential);
-  Harness.test "potential axioms stay linear in the number of types across a composite type DAG"
-    (fun () ->
-      let depth = 12 in
-      let types =
-        "type Level0(items: List[UInt8])\n"
-        ^ String.concat ""
-            (List.init depth (fun index ->
-                 Printf.sprintf "type Level%d = | First(left: Level%d, right: Level%d) | Empty\n"
-                   (index + 1) index index))
-      in
-      let top = Printf.sprintf "Level%d" depth in
-      let program =
-        Printf.sprintf
-          "%s\n\
-           fn keep(value: own %s) -> %s\n\
-          \  cost amortized time O(1)\n\
-           {\n\
-          \  value\n\
-           }\n\n\
-           fn replace(items: mut List[%s], index: UInt64, replacement: own %s)\n\
-          \  requires index < items.length()\n\
-           {\n\
-          \  items[index] = own replacement\n\
-           }\n"
-          types top top top top
-      in
-      expect_proven program;
-      let packages = Support.setup [ ("app.main", program) ] in
-      let prove_key =
-        Support.read_proofs (Support.make_database packages) (Support.parse_file "app.main")
-      in
-      List.iter
-        (fun (declaration : Names.declaration) ->
-          match prove_key declaration.key with
-          | Obligations outcome ->
-              List.iter
-                (fun (obligation : Prover.Obligation.t) ->
-                  let fact_count = List.length obligation.query.facts in
-                  if fact_count > 200 then
-                    Harness.fail "%s produced %d facts in one obligation"
-                      (Names.show_key declaration.key) fact_count)
-                outcome.obligations
-          | Unsupported _ | Not_proven_here -> ())
-        (Support.list_declarations packages (Support.parse_module "app.main")))
+      expect_proven Fixtures.Prover.debt_potential)
 
 let count_holes ?(in_ = fun (_ : Path.t) -> true) text =
   let packages = Support.setup [ ("app.main", text) ] in
@@ -2562,8 +2590,7 @@ let () =
       expect_not_proven Fixtures.Prover.lambda_over_an_empty_type "prover.ensures");
   Harness.test "a todo in a law's proof is a hole that stands for the law" (fun () ->
       let text =
-        monoid ^ make_flag_impl_source "true"
-        ^ "\nproof Monoid.left_identity for Flag {\n  todo\n}\n"
+        monoid ^ make_flag_impl_source ~extra:"\n  proof left_identity {\n    todo\n  }\n" "true"
       in
       expect_proven text;
       if count_holes text <> 1 then Harness.fail "%d holes" (count_holes text))
@@ -2985,6 +3012,36 @@ let () =
       expect_one_termination_failure
         ~says:"Naming `app.main.has_negative` as a value reaches back here"
         Fixtures.Prover.tree_searched_through_a_function_that_makes_its_argument);
+  Harness.test "a function named as a value decreases its measure under its parameter's requires"
+    (fun () ->
+      expect_proven
+        Fixtures.Prover.count_down_named_where_the_requires_of_its_parameter_bounds_its_level);
+  Harness.test "a function named as a value may not decrease where its parameter's requires allows"
+    (fun () ->
+      expect_one_termination_failure
+        ~says:"Naming `app.main.count_down` as a value may not decrease `level`."
+        Fixtures.Prover.count_down_named_where_the_requires_of_its_parameter_allows_its_level);
+  Harness.test
+    "a parameter's requires bounds a named function's measure by a mut argument as passed"
+    (fun () ->
+      expect_proven
+        Fixtures.Prover.drain_named_where_the_requires_of_its_parameter_reads_a_mut_parameter);
+  Harness.test "a function named into a local decreases its measure for every input" (fun () ->
+      expect_one_termination_failure
+        ~says:"Naming `app.main.count_down` as a value may not decrease `level`."
+        Fixtures.Prover.count_down_named_into_a_local);
+  Harness.test "a function without a measure named by a function with one may not end" (fun () ->
+      if
+        not
+          (List.exists
+             (String.includes
+                ~affix:
+                  "Naming `app.main.count_up` as a value reaches back here, and the recursion may \
+                   not end: both functions need a `decreases` clause")
+             (list_termination_messages Fixtures.Prover.count_up_named_by_a_function_with_a_measure))
+      then Harness.fail "expected the naming of count_up to be rejected");
+  Harness.test "a type's method named as a value decreases its measure like a function" (fun () ->
+      expect_proven Fixtures.Prover.level_method_named_where_the_requires_of_its_parameter_bounds_it);
   Harness.test "a compare that compares lists of its own type ends through `max` and `min`"
     (fun () ->
       expect_codes Fixtures.Prover.tree_compare_comparing_its_lists_of_children
@@ -3062,9 +3119,7 @@ let () =
 let () =
   Harness.test "a deque's potential pays for moving half of one list to the other" (fun () ->
       expect_proven Fixtures.Prover.deque_with_potential);
-  Harness.test "a copy pays for the potential it makes" (fun () ->
-      expect_proven Fixtures.Prover.push_copy);
-  Harness.test "a loop of pushed copies is amortized over the copies' time" (fun () ->
+  Harness.test "a loop of pushed copies is bounded by the copies' time" (fun () ->
       expect_proven Fixtures.Prover.append_copies)
 
 let () =
@@ -3083,14 +3138,6 @@ let () =
     (fun () ->
       expect_not_proven Fixtures.Prover.loop_pushing_values_of_a_type_parameter_within_a_small_bound
         "prover.cost");
-  Harness.test
-    "an amortized push onto a list that a callback returned pays for the list's potential"
-    (fun () ->
-      expect_not_proven Fixtures.Prover.amortized_push_onto_a_list_that_a_callback_returns
-        "prover.cost");
-  Harness.test "a push onto a list that a callback returned spends the list's potential" (fun () ->
-      expect_not_proven Fixtures.Prover.loop_pushing_onto_a_list_that_a_callback_returns
-        "prover.cost");
   Harness.test "a loop that pushes the values of a callback's options costs the callback's time"
     (fun () -> expect_proven Fixtures.Prover.loop_pushing_the_values_of_a_callbacks_options);
   Harness.test "a loop that appends a callback's lists costs their lengths and the callback's time"
@@ -3103,11 +3150,6 @@ let () =
         "prover.cost");
   Harness.test "nested loops that push lists of unknown length cost their iterations" (fun () ->
       expect_proven Fixtures.Prover.nested_loops_pushing_lists_of_unknown_length);
-  Harness.test "an amortized bound pays for the potential of the values a loop pushes" (fun () ->
-      expect_not_proven Fixtures.Prover.amortized_loop_pushing_values_of_a_type_parameter
-        "prover.cost");
-  Harness.test "an amortized bound covers the potential of the lists a loop pushes" (fun () ->
-      expect_proven Fixtures.Prover.amortized_loop_pushing_lists_of_known_length);
   Harness.test
     "a loop without a cost clause that pushes a callback's values costs the callback's time"
     (fun () ->
@@ -3116,23 +3158,9 @@ let () =
     (fun () ->
       expect_proven Fixtures.Prover.loop_moving_values_of_a_type_parameter_without_a_cost_clause);
   Harness.test
-    "a loop without a cost clause that pushes onto a list a callback returned spends its potential"
-    (fun () ->
-      expect_not_proven
-        Fixtures.Prover.loop_pushing_onto_a_list_that_a_callback_returns_without_a_cost_clause
-        "prover.cost");
-  Harness.test
     "a loop without a cost clause around one that pushes lists costs both loops' iterations"
     (fun () ->
-      expect_proven Fixtures.Prover.unstated_loop_around_a_loop_pushing_lists_of_unknown_length);
-  Harness.test
-    "a loop's cost clause holds where a callee with only an amortized bound pops its list"
-    (fun () ->
-      expect_proven Fixtures.Prover.loop_popping_through_a_callee_with_only_an_amortized_bound);
-  Harness.test "a loop's cost clause holds where a branch pops its list through such a callee"
-    (fun () ->
-      expect_proven
-        Fixtures.Prover.loop_popping_in_a_branch_through_a_callee_with_only_an_amortized_bound)
+      expect_proven Fixtures.Prover.unstated_loop_around_a_loop_pushing_lists_of_unknown_length)
 
 let check_across library program =
   let packages =
@@ -3159,6 +3187,33 @@ let () =
       with
       | [ { code; _ } ] when Diagnostic.Code.name code = "prover.ensures" -> ()
       | actual -> Harness.fail "%s" (String.concat "; " (Support.list_codes actual)))
+
+let expect_codes_across library program expected =
+  match Support.list_codes (check_across library program) with
+  | codes when codes = expected -> ()
+  | codes -> Harness.fail "codes [%s]" (String.concat "; " codes)
+
+let () =
+  Harness.test "a requires on a hidden field fails at a caller in another package" (fun () ->
+      expect_codes_across Fixtures.Prover.public_counter_with_contracts_on_its_count
+        Fixtures.Prover.counter_taken_after_its_start [ "prover.requires" ]);
+  Harness.test "a requires on a hidden variant fails at a caller in another package" (fun () ->
+      expect_codes_across Fixtures.Prover.public_shape_with_contracts_on_its_variants
+        Fixtures.Prover.side_of_another_packages_square [ "prover.requires" ]);
+  Harness.test "a cost on a hidden field fails the cost clause of a caller in another package"
+    (fun () ->
+      expect_codes_across Fixtures.Prover.public_counter_with_a_cost_on_its_count
+        Fixtures.Prover.walks_bounded_by_a_public_size [ "prover.cost" ]);
+  Harness.test "an ensures on a hidden field gives a caller in another package no fact" (fun () ->
+      expect_codes_across Fixtures.Prover.public_counter_with_contracts_on_its_count
+        Fixtures.Prover.value_of_another_packages_counter [ "prover.ensures" ]);
+  Harness.test "a type that derives Hash over another package's opaque type is proven" (fun () ->
+      expect_codes_across Fixtures.Prover.public_node_id_deriving_hash
+        Fixtures.Prover.node_deriving_hash_over_another_packages_node_id []);
+  Harness.test "a caller in another package reads a constant whose initializer reads a hidden field"
+    (fun () ->
+      expect_codes_across Fixtures.Prover.public_constant_reading_a_hidden_field
+        Fixtures.Prover.another_packages_constant_read [])
 
 let () =
   Harness.test "a caller in another package reads its callee's contract" (fun () ->
@@ -3267,20 +3322,7 @@ let () =
   Harness.test "a loop that pushes on one path onto a `mut` parameter is amortized linear"
     (fun () -> expect_proven Fixtures.Prover.loop_pushing_onto_a_parameter_in_one_branch);
   Harness.test "a loop that pushes on one path is counted by its cost clause" (fun () ->
-      expect_proven Fixtures.Prover.loop_pushing_in_one_branch_with_a_cost_clause);
-  Harness.test "an amortized loop names a mutating callee that states no amortized bound" (fun () ->
-      expect_a_message_saying
-        ~says:
-          "`drop_last` states no `cost amortized time`, so the prover counts `drop_last(mut kept)` \
-           at its plain cost plus the change in potential of the values it mutates or returns. The \
-           prover cannot bound that change by the values this loop does not mutate. Give \
-           `drop_last` a `cost amortized time` clause."
-        (list_diagnostics Fixtures.Prover.loop_calling_a_mutating_callee_without_an_amortized_bound))
-
-let () =
-  Harness.test
-    "a recursive function proves a plain and an amortized bound, each by its own counting"
-    (fun () -> expect_proven Fixtures.Prover.shift_left_all)
+      expect_proven Fixtures.Prover.loop_pushing_in_one_branch_with_a_cost_clause)
 
 let () =
   Harness.test "a callee's clause in another file is named by its file and line" (fun () ->
@@ -3494,20 +3536,12 @@ let () =
       expect_proven Fixtures.Prover.copies_of_a_string_and_a_list_within_their_lengths);
   Harness.test "a copy of a string does not cost constant time" (fun () ->
       expect_not_proven Fixtures.Prover.copy_of_a_string_in_constant_time "prover.cost");
-  Harness.test "a list of views passed `own` or `mut` holds no potential for its elements"
-    (fun () -> expect_proven Fixtures.Prover.list_of_views_passed_on_in_constant_amortized_time);
-  Harness.test "a loop that pushes views is charged no potential for their owners" (fun () ->
-      expect_proven Fixtures.Prover.loops_pushing_views_within_an_amortized_bound);
   Harness.test "a copy of a list of views costs time in its length, whatever the strings' lengths"
     (fun () -> expect_proven Fixtures.Prover.copy_of_a_list_of_views_within_its_length);
   Harness.test "a copy of a list of views does not cost constant time" (fun () ->
       expect_not_proven Fixtures.Prover.copy_of_a_list_of_views_in_constant_time "prover.cost");
-  Harness.test "a view holds no potential, so returning one costs constant amortized time"
-    (fun () -> expect_proven Fixtures.Prover.view_returned_in_constant_amortized_time);
   Harness.test "a finite cursor collects through a bound in its remaining count of nexts" (fun () ->
-      expect_proven Fixtures.Prover.finite_cursor_collected_generically);
-  Harness.test "an amortized call of a supertrait's method through a subtrait bound is counted"
-    (fun () -> expect_proven Fixtures.Prover.amortized_supertrait_method_under_a_subtrait_bound)
+      expect_proven Fixtures.Prover.finite_cursor_collected_generically)
 
 let () =
   Harness.test "sorting is n log n where the element's ordering is constant time" (fun () ->
@@ -3796,6 +3830,44 @@ let () =
       in
       if pruned.facts <> [ under_one_test; under_later_arm ] then
         Harness.fail "kept %s" (String.concat ", " (List.map Logic.show_term pruned.facts)));
+  Harness.test "Hidden_members finds a hidden field inside a named term" (fun () ->
+      let counter =
+        Types.make_named (Top { module_ = Support.parse_module "lib.numbers"; name = "Counter" }) []
+      in
+      let count_of_value =
+        Logic.Apply
+          ( Logic.Symbol.Field { type_ = counter; variant = None; field = "count" },
+            [ Logic.Symbol (Logic.Symbol.Variable { label = "value"; numbers = [] }) ] )
+      in
+      let named = Logic.Symbol (Logic.Symbol.Named_term count_of_value) in
+      let hiding_counter = Logic.Hidden_members.create ~is_hidden:(Types.equal counter) in
+      if not (Logic.Hidden_members.is_mentioned_in hiding_counter named) then
+        Harness.fail "a hidden field inside a named term is missed";
+      let hiding_nothing = Logic.Hidden_members.create ~is_hidden:(fun _ -> false) in
+      if Logic.Hidden_members.is_mentioned_in hiding_nothing named then
+        Harness.fail "a visible field is reported hidden");
+  Harness.test "Hidden_members decides each type's visibility once" (fun () ->
+      let counter =
+        Types.make_named (Top { module_ = Support.parse_module "lib.numbers"; name = "Counter" }) []
+      in
+      let count_of label =
+        Logic.Apply
+          ( Logic.Symbol.Field { type_ = counter; variant = None; field = "count" },
+            [ Logic.Symbol (Logic.Symbol.Variable { label; numbers = [] }) ] )
+      in
+      let compared = Logic.less_equal (count_of "first") (count_of "second") in
+      let named = Logic.Symbol (Logic.Symbol.Named_term (count_of "third")) in
+      let decisions = ref 0 in
+      let members =
+        Logic.Hidden_members.create ~is_hidden:(fun _ ->
+            incr decisions;
+            false)
+      in
+      List.iter
+        (fun term -> ignore (Logic.Hidden_members.is_mentioned_in members term))
+        [ compared; named; compared; named ];
+      ignore (Logic.Hidden_members.is_hidden members counter);
+      if !decisions <> 1 then Harness.fail "decided the visibility of one type %d times" !decisions);
   Harness.test
     "conjoin_condition gives false for a contradiction and keeps a condition that holds the \
      conjunct" (fun () ->
@@ -3836,6 +3908,7 @@ let () =
           ~find_signature:(function
             | Logic.Symbol.Integer_log -> Some ([ Logic.Int; Logic.Int ], Logic.Int) | _ -> None)
           ~list_constructors:(fun _ -> None)
+          ~is_hidden:(fun _ -> false)
           {
             declarations = [ Logic.Constant (free, Logic.Int) ];
             facts = [ quantified ];
@@ -4077,6 +4150,21 @@ let () =
                  diagnostic.message)
           then Harness.fail "message %S" diagnostic.message
       | diagnostics -> Harness.fail "%d diagnostics" (List.length diagnostics));
+  let positive_quantified_query =
+    let positive = Logic.Symbol.Variable { label = "positive"; numbers = [] }
+    and bound = Logic.Symbol.Variable { label = "bound"; numbers = [] } in
+    let apply argument = Logic.Apply (positive, [ argument ]) in
+    {
+      Logic.declarations = [ Logic.Function (positive, [ Logic.Int ], Logic.Int) ];
+      facts =
+        [
+          Logic.forall
+            ~trigger:[ apply (Logic.Symbol bound) ]
+            ([ (bound, Logic.Int) ], Logic.less (Logic.int 0) (apply (Logic.Symbol bound)));
+        ];
+      goal = Logic.less (Logic.int 0) (apply (Logic.int 7));
+    }
+  in
   test
     "a query whose quantified facts exhaust the steps is proven by E-matching, and the next query \
      has model-based instantiation again" (fun () ->
@@ -4088,24 +4176,40 @@ let () =
             then "unsat\n"
             else "unknown\n(:reason-unknown \"canceled\")\n(:rlimit 1000001)\n")
       in
-      let positive = Logic.Symbol.Variable { label = "positive"; numbers = [] }
-      and bound = Logic.Symbol.Variable { label = "bound"; numbers = [] } in
-      let apply argument = Logic.Apply (positive, [ argument ]) in
-      let query =
-        {
-          Logic.declarations = [ Logic.Function (positive, [ Logic.Int ], Logic.Int) ];
-          facts =
-            [
-              Logic.forall
-                ~trigger:[ apply (Logic.Symbol bound) ]
-                ([ (bound, Logic.Int) ], Logic.less (Logic.int 0) (apply (Logic.Symbol bound)));
-            ];
-          goal = Logic.less (Logic.int 0) (apply (Logic.int 7));
-        }
-      in
-      match (solve_one solver (Solver.make_request query)).answer with
+      match (solve_one solver (Solver.make_request positive_quantified_query)).answer with
       | Proven -> ()
       | _ -> Harness.fail "expected the query proven by E-matching");
+  test "a quantified query runs E-matching before model-based instantiation" (fun () ->
+      let inputs = ref [] in
+      let solver =
+        Solver.For_testing.make ~run_z3:(fun input ->
+            inputs := input :: !inputs;
+            if
+              String.includes ~affix:"(set-option :smt.mbqi false)" input
+              && String.ends_with ~suffix:"(set-option :smt.mbqi true)\n" input
+            then "unsat\n"
+            else "unknown\n(:reason-unknown \"canceled\")\n(:rlimit 1000001)\n")
+      in
+      match (solve_one solver (Solver.make_request positive_quantified_query)).answer with
+      | Proven when List.length !inputs = 1 -> ()
+      | Proven -> Harness.fail "expected 1 Z3 call, got %d" (List.length !inputs)
+      | _ -> Harness.fail "expected the query proven by E-matching");
+  test "a quantified query that E-matching cannot decide falls back to model-based instantiation"
+    (fun () ->
+      let inputs = ref [] in
+      let solver =
+        Solver.For_testing.make ~run_z3:(fun input ->
+            inputs := input :: !inputs;
+            if
+              String.includes ~affix:"(set-option :smt.mbqi false)" input
+              || not (String.includes ~affix:"(forall " input)
+            then "unknown\n(:reason-unknown \"(incomplete quantifiers)\")\n(:rlimit 100)\n"
+            else "unsat\n")
+      in
+      match (solve_one solver (Solver.make_request positive_quantified_query)).answer with
+      | Proven when List.length !inputs = 3 -> ()
+      | Proven -> Harness.fail "expected 3 Z3 calls, got %d" (List.length !inputs)
+      | _ -> Harness.fail "expected the query proven by the MBQI fallback");
   test "deciding an edited body runs Z3 only for the queries that changed" (fun () ->
       let file = Support.parse_file "app.main" in
       let database =
@@ -4564,6 +4668,16 @@ let () =
         "prover.requires")
 
 let () =
+  Harness.test "an ensures that the prover cannot read stops the proof of its caller" (fun () ->
+      let source = Fixtures.Prover.caller_of_an_ensures_with_an_intrinsic_at_a_type_parameter in
+      let caller = Support.locate_occurrence ~sub:"fn twice" ~occurrence:1 source in
+      match check_in_standard source with
+      | [ { code; span; _ } ]
+        when Diagnostic.Code.name code = "prover.unsupported" && span.start >= caller ->
+          ()
+      | actual -> Harness.fail "codes [%s]" (String.concat "; " (Support.list_codes actual)))
+
+let () =
   Harness.test "a float converted to a type parameter is unsupported, not unchecked" (fun () ->
       expect_not_proven_in_standard Fixtures.Prover.float_converted_to_a_type_parameter
         "prover.unsupported");
@@ -4653,9 +4767,6 @@ let () =
       expect_not_proven
         Fixtures.Prover.callback_whose_type_states_its_allocations_counted_below_its_bound
         "prover.cost");
-  Harness.test "a plain bound does not take the amortized time that a callback's type states"
-    (fun () ->
-      expect_not_proven Fixtures.Prover.callback_whose_type_states_amortized_time "prover.cost");
   Harness.test "an exact bound counts a callback whose type states an exact bound" (fun () ->
       expect_proven Fixtures.Prover.exact_allocations_through_a_callback_with_an_exact_bound);
   Harness.test "an exact bound does not count a callback that is only bounded above" (fun () ->
@@ -4740,19 +4851,29 @@ let () =
     (fun () -> expect_proven (ticker ^ Fixtures.Prover.tick_twice_of_a_countdown_in_constant_time))
 
 let () =
-  let list_obligations text =
+  let list_obligations ~function_name text =
     let packages = Support.setup [ ("app.main", text) ] in
-    let key = List.hd (Support.list_declarations packages (Support.parse_module "app.main")) in
+    let module_ = Support.parse_module "app.main" in
     match
-      Support.read_proofs (Support.make_database packages) (Support.parse_file "app.main") key.key
+      List.find_opt
+        (fun (declaration : Names.declaration) ->
+          declaration.key.path = Path.Top { module_; name = function_name })
+        (Support.list_declarations packages module_)
     with
-    | Obligations { obligations; _ } -> obligations
-    | _ -> Harness.fail "no obligations"
+    | None -> Harness.fail "the program declares no %s" function_name
+    | Some declaration -> (
+        match
+          Support.read_proofs (Support.make_database packages) (Support.parse_file "app.main")
+            declaration.key
+        with
+        | Obligations { obligations; _ } -> obligations
+        | _ -> Harness.fail "no obligations")
   in
   Harness.test "an untriggered fact that the program writes is named when the solver gives up"
     (fun () ->
       let obligations =
-        list_obligations Fixtures.Prover.index_after_a_push_under_an_untriggered_requires
+        list_obligations ~function_name:"pick"
+          Fixtures.Prover.index_after_a_push_under_an_untriggered_requires
       in
       if
         not
@@ -4763,7 +4884,7 @@ let () =
   Harness.test "a call in an ensures poses no query for an invariant that the return proved"
     (fun () ->
       let obligations =
-        list_obligations
+        list_obligations ~function_name:"clear"
           Fixtures.Prover.ensures_calling_a_predicate_on_a_mut_parameter_with_an_invariant
       in
       if
@@ -4774,8 +4895,121 @@ let () =
             | _ -> false)
           obligations
       then Harness.fail "the argument's invariant is posed again");
+  let is_invariant (obligation : Prover.Obligation.t) =
+    match obligation.obligation with Invariant_may_fail _ -> true | _ -> false
+  in
+  let is_preserved_invariant (obligation : Prover.Obligation.t) =
+    match obligation.obligation with Preserved_invariant _ -> true | _ -> false
+  in
+  let is_assertion (obligation : Prover.Obligation.t) =
+    match obligation.obligation with Assertion_may_fail _ -> true | _ -> false
+  in
+  let is_requires (obligation : Prover.Obligation.t) =
+    Catalog.Prover_description.find_code obligation.obligation = Requires
+  in
+  let expect_obligation_count ~function_name text ~is_counted expected =
+    match List.length (List.filter is_counted (list_obligations ~function_name text)) with
+    | actual when actual = expected -> ()
+    | actual -> Harness.fail "%d obligations, expected %d" actual expected
+  in
+  Harness.test "a `mut` argument poses no query for the invariant that the callee's return proved"
+    (fun () ->
+      expect_obligation_count ~function_name:"add_twice"
+        Fixtures.Prover.bag_passed_after_a_call_that_changes_it ~is_counted:is_invariant 0);
+  Harness.test "a receiver poses no query for its invariant when the lent part was valid at the end"
+    (fun () ->
+      expect_obligation_count ~function_name:"refill"
+        Fixtures.Prover.holder_passed_after_its_lend_ends ~is_counted:is_invariant 0);
+  Harness.test "a value returned where it is built poses its invariant once" (fun () ->
+      expect_obligation_count ~function_name:"make_bag"
+        Fixtures.Prover.bag_returned_where_it_is_built ~is_counted:is_invariant 1);
+  Harness.test "a value known valid on each path poses no query after the paths join" (fun () ->
+      expect_obligation_count ~function_name:"pick"
+        Fixtures.Prover.bag_chosen_on_two_paths_then_passed ~is_counted:is_invariant 0);
+  Harness.test "a value built on each branch of an `if` poses no query after the `if`" (fun () ->
+      expect_obligation_count ~function_name:"pick"
+        Fixtures.Prover.bag_made_on_each_branch_then_passed ~is_counted:is_invariant 0);
+  Harness.test "a value known valid before a join that names its path condition stays known valid"
+    (fun () ->
+      expect_obligation_count ~function_name:"measure"
+        Fixtures.Prover.bag_made_before_a_join_that_names_its_path ~is_counted:is_invariant 0);
+  Harness.test "a fact from before a join that names its path condition discharges an assertion"
+    (fun () ->
+      expect_obligation_count ~function_name:"check_after_join"
+        Fixtures.Prover.assertion_after_a_join_that_names_its_path ~is_counted:is_assertion 0);
+  Harness.test "a field of a valid value poses no query when it is passed" (fun () ->
+      expect_obligation_count ~function_name:"count"
+        Fixtures.Prover.field_of_a_shelf_passed_to_a_call ~is_counted:is_invariant 0);
+  Harness.test "a variant field of a matched valid value poses no query when it is passed"
+    (fun () ->
+      expect_obligation_count ~function_name:"count"
+        Fixtures.Prover.variant_field_of_an_option_bag_passed ~is_counted:is_invariant 0);
+  Harness.test
+    "a recursive variant field passed in a match asserts its validity without posing a query"
+    (fun () ->
+      expect_proven Fixtures.Prover.recursive_variant_field_passed_in_match;
+      expect_obligation_count ~function_name:"member_is_bounded"
+        Fixtures.Prover.recursive_variant_field_passed_in_match ~is_counted:is_invariant 0);
+  Harness.test "wrapping a valid value in a variant poses no query when it is returned" (fun () ->
+      expect_obligation_count ~function_name:"wrap"
+        Fixtures.Prover.variant_field_of_an_option_bag_passed ~is_counted:is_invariant 0);
+  Harness.test "a constant poses no query for its invariant when it is passed" (fun () ->
+      expect_obligation_count ~function_name:"measure" Fixtures.Prover.constant_bag_passed_to_a_call
+        ~is_counted:is_invariant 0);
+  Harness.test "a value pulled from a cursor poses no query for its invariant in the loop body"
+    (fun () ->
+      expect_obligation_count ~function_name:"trim_pieces"
+        Fixtures.Prover.string_pulled_from_a_cursor_passed ~is_counted:is_invariant 0);
+  Harness.test "a value valid on entry to a loop poses no query where the loop passes it" (fun () ->
+      expect_obligation_count ~function_name:"reset_each"
+        Fixtures.Prover.bag_reset_in_each_iteration ~is_counted:is_invariant 0);
+  Harness.test "an iteration that ends with a value known valid poses no preserved invariant"
+    (fun () ->
+      expect_obligation_count ~function_name:"reset_each"
+        Fixtures.Prover.bag_reset_in_each_iteration ~is_counted:is_preserved_invariant 0);
+  Harness.test "indexing a sequence by a quantifier bound in `0..length` poses no requires query"
+    (fun () ->
+      expect_obligation_count ~function_name:"every_element_equals_itself"
+        Fixtures.Prover.quantifier_indexing_sequence_within_its_range ~is_counted:is_requires 0);
+  Harness.test "a dead constructor arm in an `ensures` match poses no obligation" (fun () ->
+      expect_obligation_count ~function_name:"empty_lookup"
+        Fixtures.Prover.ensures_matching_option_on_none_return
+        ~is_counted:(fun _ -> true)
+        0);
+  Harness.test "Logic.is and integer self-comparisons fold statically" (fun () ->
+      let value = Logic.Symbol (Logic.Symbol.Variable { label = "value"; numbers = [] }) in
+      if Logic.less_equal value value <> Logic.Boolean true then
+        Harness.fail "less_equal on one term did not fold to true";
+      if Logic.greater_equal value value <> Logic.Boolean true then
+        Harness.fail "greater_equal on one term did not fold to true";
+      if Logic.less value value <> Logic.Boolean false then
+        Harness.fail "less on one term did not fold to false";
+      if Logic.greater value value <> Logic.Boolean false then
+        Harness.fail "greater on one term did not fold to false";
+      let option_type =
+        Types.Named
+          {
+            path = Well_known.make_path Option;
+            arguments = [ Types.Type (Types.make_builtin Integer) ];
+          }
+      in
+      let some_ctor = Logic.Symbol.Constructor { type_ = option_type; variant = Some "Some" }
+      and none_ctor = Logic.Symbol.Constructor { type_ = option_type; variant = Some "None" } in
+      let none_term = Logic.Apply (none_ctor, [])
+      and some_term = Logic.Apply (some_ctor, [ Logic.int 1 ]) in
+      if Logic.is some_ctor some_term <> Logic.Boolean true then
+        Harness.fail "is on the same constructor did not fold to true";
+      if Logic.is some_ctor none_term <> Logic.Boolean false then
+        Harness.fail "is on another constructor did not fold to false";
+      let subject = Logic.Symbol.Variable { label = "subject"; numbers = [] } in
+      if
+        Logic.substitute [ (subject, none_term) ] (Logic.is some_ctor (Logic.Symbol subject))
+        <> Logic.Boolean false
+      then Harness.fail "substitute did not fold is on another constructor");
   Harness.test "an untriggered fact of the standard library is not named" (fun () ->
-      let obligations = list_obligations Fixtures.Prover.list_index_from_a_map in
+      let obligations =
+        list_obligations ~function_name:"group" Fixtures.Prover.list_index_from_a_map
+      in
       if
         not
           (List.exists
@@ -5558,3 +5792,12 @@ let () =
   Harness.test "a type invariant checks preconditions of calls inside it" (fun () ->
       expect_codes Fixtures.Prover.type_invariant_checks_call_preconditions
         [ "prover.ensures"; "prover.invariant" ])
+
+let () =
+  Harness.test "a loop calling a method that modifies a hidden field proves without crashing"
+    (fun () ->
+      Support.expect_no_diagnostics ~check
+        [
+          ("app.lib", Fixtures.Prover.meter_with_a_hidden_field);
+          ("app.main", Fixtures.Prover.loop_modifying_a_hidden_field);
+        ])
