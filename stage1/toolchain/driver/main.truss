@@ -1,5 +1,6 @@
 use codegen.profile
 use database
+use mir.mir
 use packages.manifest
 use packages.project
 use packages.standard_sources
@@ -9,7 +10,10 @@ use standard.environment
 use standard.files
 use support.language
 use support.path
+use support.x86_64_level
+use type_checker.interface
 use type_checker.names
+use type_checker.resolve
 
 type CliCommand =
   | NewCommand(name: String)
@@ -467,45 +471,270 @@ fn resolve_compiler_version() -> Option[String]
   Some("${manifest.truss_version()}:${resolved}:${metadata.length}:${metadata.modified.unix_nanoseconds()}")
 }
 
-fn check_frontend_for_command(
-  working_directory: files.Path,
-  project_root: files.Path,
-  all_packages: List[project.Package],
-  target_packages: List[path.Package],
-) -> Result[pipeline.FrontendOutput, pipeline.FrontendErrors]
-  uses Clock, Environment, FileRead, FileWrite, Panic, RunForever, StatusLine
+type CheckedProgram(
+  symbol_table: names.SymbolTable,
+  package_graph: names.PackageGraph,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
+  intrinsic_table: names.IntrinsicTable,
+  resolutions: resolve.ResolutionTable,
+  interface_table: interface.InterfaceTable,
+  problems: List[project.Problem],
+  holes: List[pipeline.Hole],
+  reported: List[pipeline.Reported],
+  mir_table: mir.MirTable,
+  proof_graph: pipeline.ProofGraph,
+)
+
+type CheckedStagesOutcome =
+  | ReadyProgram(program: CheckedProgram)
+  | FrontendFailed(errors: pipeline.FrontendErrors)
+  | CannotRun(message: String)
+
+fn open_database_for_command(working_directory: files.Path) -> Option[(database.Store, String)]
+  uses Environment, FileRead, FileWrite, Panic, RunForever
 {
-  if resolve_compiler_version() is Some(compiler_version) {
-    if open_code_database(working_directory) is Some(opened_store) {
-      var store = own opened_store
-      let workspace_root = match project_root.text() {
-        Some(text) => text.copy()
-        None => "${project_root}"
+  let Some(compiler_version) = resolve_compiler_version() else {
+    return None
+  }
+  let Some(store) = open_code_database(working_directory) else {
+    return None
+  }
+  Some((own store, own compiler_version))
+}
+
+fn make_failed_frontend_program(
+  frontend: own pipeline.FrontendOutput,
+  holes: own List[pipeline.Hole],
+) -> CheckedStagesOutcome {
+  CheckedStagesOutcome.ReadyProgram(
+    CheckedProgram(
+      symbol_table: own frontend.symbol_table,
+      package_graph: own frontend.package_graph,
+      file_table: own frontend.file_table,
+      declaration_table: own frontend.declaration_table,
+      member_table: own frontend.member_table,
+      default_table: own frontend.default_table,
+      impl_table: own frontend.impl_table,
+      intrinsic_table: own frontend.intrinsic_table,
+      resolutions: own frontend.resolutions,
+      interface_table: own frontend.interface_table,
+      problems: own frontend.problems,
+      own holes,
+      reported: own frontend.diagnostics,
+      mir_table: mir.MirTable.default(),
+      proof_graph: pipeline.ProofGraph.default(),
+    ),
+  )
+}
+
+fn finish_checked_stages_without_database(
+  frontend: own pipeline.FrontendOutput,
+  holes: own List[pipeline.Hole],
+  project_root: files.Path,
+  x86_64: x86_64_level.Level,
+  skip_proofs: Bool,
+) -> CheckedStagesOutcome
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, StatusLine, Tasks
+{
+  let lowered = pipeline.lower_and_check_ownership(
+    frontend,
+    report_progress: fn(progress) { show_pipeline_progress(progress) },
+  )
+  var reported = frontend.diagnostics.copy()
+  mut reported.append_items(lowered.diagnostics)
+  var mir_table = own lowered.mir_table
+  let proof_closure = if !skip_proofs {
+    pipeline.prepare_proof_closure(
+      frontend,
+      mut mir_table,
+      own lowered.disjoint_pairs,
+      lowered.diagnostics,
+      report_progress: fn(progress) { show_pipeline_progress(progress) },
+    )
+  } else {
+    None
+  }
+  let _ = own frontend.inferences
+  var proof_graph = pipeline.ProofGraph.default()
+  if own proof_closure is Some(closure) {
+    match pipeline.prove(
+      frontend.interface_table,
+      frontend.file_table,
+      frontend.declaration_table,
+      frontend.member_table,
+      frontend.default_table,
+      frontend.impl_table,
+      frontend.intrinsic_table,
+      mir_table,
+      own closure,
+      project_root,
+      x86_64,
+      frontend.checked_ids,
+      report_progress: fn(progress) { show_pipeline_progress(progress) },
+    ) {
+      Ok(proved) => {
+        mut reported.append(own proved.reported)
+        proof_graph = own proved.proof_graph
       }
-      let database_context = pipeline.DatabaseContext(
-        own workspace_root,
-        own compiler_version,
-        now: Clock.now().unix_seconds(),
-      )
-      let outcome = pipeline.check_frontend_in_database(
-        all_packages,
-        target_packages,
-        mut store,
-        database_context,
-        report_progress: fn(progress) { show_pipeline_progress(progress) },
-      )
-      let _ = own store.close()
-      match own outcome {
-        Checked(output, ..) => return Ok(own output)
-        Failed(errors) => return Err(own errors)
-        StoreError(_) | EncodeError(_) => {}
+      Err(message) => {
+        StatusLine.abandon_stage()
+        return CheckedStagesOutcome.CannotRun(own message)
       }
     }
   }
-  pipeline.check_frontend(
+  CheckedStagesOutcome.ReadyProgram(
+    CheckedProgram(
+      symbol_table: own frontend.symbol_table,
+      package_graph: own frontend.package_graph,
+      file_table: own frontend.file_table,
+      declaration_table: own frontend.declaration_table,
+      member_table: own frontend.member_table,
+      default_table: own frontend.default_table,
+      impl_table: own frontend.impl_table,
+      intrinsic_table: own frontend.intrinsic_table,
+      resolutions: own frontend.resolutions,
+      interface_table: own frontend.interface_table,
+      problems: own frontend.problems,
+      own holes,
+      own reported,
+      own mir_table,
+      own proof_graph,
+    ),
+  )
+}
+
+fn run_checked_stages_without_database(
+  project_root: files.Path,
+  x86_64: x86_64_level.Level,
+  all_packages: List[project.Package],
+  target_packages: List[path.Package],
+  skip_proofs: Bool,
+) -> CheckedStagesOutcome
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, StatusLine, Tasks
+{
+  let frontend = match pipeline.check_frontend(
     all_packages,
     target_packages,
     report_progress: fn(progress) { show_pipeline_progress(progress) },
+  ) {
+    Ok(output) => own output
+    Err(errors) => return CheckedStagesOutcome.FrontendFailed(own errors)
+  }
+  let holes = pipeline.list_holes(frontend)
+  if pipeline.has_errors(frontend.diagnostics) {
+    return make_failed_frontend_program(own frontend, own holes)
+  }
+  finish_checked_stages_without_database(own frontend, own holes, project_root, x86_64, skip_proofs)
+}
+
+fn run_checked_stages_with_database(
+  store: mut database.Store,
+  compiler_version: String,
+  project_root: files.Path,
+  x86_64: x86_64_level.Level,
+  all_packages: List[project.Package],
+  target_packages: List[path.Package],
+  skip_proofs: Bool,
+) -> CheckedStagesOutcome
+  uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, StatusLine, Tasks
+{
+  let workspace_root = match project_root.text() {
+    Some(text) => text.copy()
+    None => "${project_root}"
+  }
+  let database_context = pipeline.DatabaseContext(
+    own workspace_root,
+    compiler_version: compiler_version.copy(),
+    now: Clock.now().unix_seconds(),
+  )
+  let frontend, session = match pipeline.check_frontend_in_database(
+    all_packages,
+    target_packages,
+    mut store,
+    database_context,
+    report_progress: fn(progress) { show_pipeline_progress(progress) },
+  ) {
+    Checked(output, session, ..) => (own output, own session)
+    Failed(errors) => return CheckedStagesOutcome.FrontendFailed(own errors)
+    StoreError(_) | EncodeError(_) =>
+      return run_checked_stages_without_database(project_root, x86_64, all_packages, target_packages, skip_proofs)
+  }
+  let holes = pipeline.list_holes(frontend)
+  if pipeline.has_errors(frontend.diagnostics) {
+    return make_failed_frontend_program(own frontend, own holes)
+  }
+
+  let lowered = match pipeline.lower_and_check_ownership_in_database(
+    frontend,
+    mut store,
+    session,
+    report_progress: fn(progress) { show_pipeline_progress(progress) },
+  ) {
+    LoweredInDatabase(lowered, ..) => own lowered
+    MirStoreError(_) | MirEncodeError(_) =>
+      return finish_checked_stages_without_database(own frontend, own holes, project_root, x86_64, skip_proofs)
+  }
+  var reported = frontend.diagnostics.copy()
+  mut reported.append_items(lowered.diagnostics)
+  var mir_table = own lowered.mir_table
+  let _ = own frontend.inferences
+  var proof_graph = pipeline.ProofGraph.default()
+  if !skip_proofs && !pipeline.has_errors(reported) {
+    match pipeline.prove_in_database(
+      frontend.interface_table,
+      frontend.symbol_table,
+      frontend.package_graph,
+      frontend.file_table,
+      frontend.declaration_table,
+      frontend.member_table,
+      frontend.default_table,
+      frontend.impl_table,
+      frontend.intrinsic_table,
+      frontend.resolutions,
+      mut mir_table,
+      own lowered.disjoint_pairs,
+      mut store,
+      session,
+      project_root,
+      x86_64,
+      frontend.checked_ids,
+      report_progress: fn(progress) { show_pipeline_progress(progress) },
+    ) {
+      ProvedInDatabase(proved, ..) => {
+        mut reported.append(own proved.reported)
+        proof_graph = own proved.proof_graph
+      }
+      ProofFailed(message) => {
+        StatusLine.abandon_stage()
+        return CheckedStagesOutcome.CannotRun(own message)
+      }
+      ProofStoreError(_) | ProofEncodeError(_) =>
+        return run_checked_stages_without_database(project_root, x86_64, all_packages, target_packages, skip_proofs)
+    }
+  }
+
+  CheckedStagesOutcome.ReadyProgram(
+    CheckedProgram(
+      symbol_table: own frontend.symbol_table,
+      package_graph: own frontend.package_graph,
+      file_table: own frontend.file_table,
+      declaration_table: own frontend.declaration_table,
+      member_table: own frontend.member_table,
+      default_table: own frontend.default_table,
+      impl_table: own frontend.impl_table,
+      intrinsic_table: own frontend.intrinsic_table,
+      resolutions: own frontend.resolutions,
+      interface_table: own frontend.interface_table,
+      problems: own frontend.problems,
+      own holes,
+      own reported,
+      own mir_table,
+      own proof_graph,
+    ),
   )
 }
 
@@ -617,15 +846,32 @@ fn run_checked_command(
   }
 
   let shows_holes = command is CheckCommand(shows_holes: true)
-  let checked = check_frontend_for_command(
-    working_directory,
-    project_root,
-    all_packages,
-    target_packages,
-  )
-  let frontend = match own checked {
-    Ok(output) => own output
-    Err(frontend_errors) => {
+  let checked_stages = match open_database_for_command(working_directory) {
+    Some((opened_store, compiler_version)) => {
+      var store = own opened_store
+      let outcome = run_checked_stages_with_database(
+        mut store,
+        compiler_version,
+        project_root,
+        x86_64,
+        all_packages,
+        target_packages,
+        skip_proofs: options.skip_proofs,
+      )
+      let _ = own store.close()
+      own outcome
+    }
+    None => run_checked_stages_without_database(
+      project_root,
+      x86_64,
+      all_packages,
+      target_packages,
+      skip_proofs: options.skip_proofs,
+    )
+  }
+  let program = match own checked_stages {
+    ReadyProgram(program) => own program
+    FrontendFailed(frontend_errors) => {
       print_report(
         sources: frontend_errors.sources,
         problems: [],
@@ -637,77 +883,33 @@ fn run_checked_command(
       )
       return CommandOutcome.Exit(ExitCode.failure)
     }
-  }
-  let holes = pipeline.list_holes(frontend)
-  if pipeline.has_errors(frontend.diagnostics) {
-    let sources = pipeline.list_reported_sources(frontend.file_table, frontend.diagnostics)
-    print_report(sources, frontend.problems, frontend.diagnostics, holes, is_colored, shows_holes, is_json: options.is_json)
-    return CommandOutcome.Exit(ExitCode.failure)
+    CannotRun(message) => return report_cannot_run(message)
   }
 
-  let lowered = pipeline.lower_and_check_ownership(
-    frontend,
-    report_progress: fn(progress) { show_pipeline_progress(progress) },
+  let sources = pipeline.list_reported_sources(program.file_table, program.reported)
+  print_report(
+    sources,
+    program.problems,
+    program.reported,
+    program.holes,
+    is_colored,
+    shows_holes,
+    is_json: options.is_json,
   )
-  var reported = frontend.diagnostics.copy()
-  mut reported.append_items(lowered.diagnostics)
-  var mir_table = own lowered.mir_table
-  let proof_closure = if !options.skip_proofs {
-    pipeline.prepare_proof_closure(
-      frontend,
-      mut mir_table,
-      own lowered.disjoint_pairs,
-      lowered.diagnostics,
-      report_progress: fn(progress) { show_pipeline_progress(progress) },
-    )
-  } else {
-    None
-  }
-  let _ = own frontend.inferences
-  var proof_graph = pipeline.ProofGraph.default()
-  if own proof_closure is Some(closure) {
-    match pipeline.prove(
-      frontend.interface_table,
-      frontend.file_table,
-      frontend.declaration_table,
-      frontend.member_table,
-      frontend.default_table,
-      frontend.impl_table,
-      frontend.intrinsic_table,
-      mir_table,
-      own closure,
-      project_root,
-      x86_64,
-      frontend.checked_ids,
-      report_progress: fn(progress) { show_pipeline_progress(progress) },
-    ) {
-      Ok(proved) => {
-        mut reported.append(own proved.reported)
-        proof_graph = own proved.proof_graph
-      }
-      Err(message) => {
-        StatusLine.abandon_stage()
-        return report_cannot_run(message)
-      }
-    }
-  }
-
-  let sources = pipeline.list_reported_sources(frontend.file_table, reported)
-  print_report(sources, frontend.problems, reported, holes, is_colored, shows_holes, is_json: options.is_json)
-  if pipeline.has_errors(reported) {
+  if pipeline.has_errors(program.reported) {
     return CommandOutcome.Exit(ExitCode.failure)
   }
 
   match command {
     CheckCommand(..) => CommandOutcome.Exit(ExitCode.success)
     BuildCommand(output, is_dev) => {
-      let entry = match find_single_entry_point(frontend.declaration_table, target_packages) {
+      let entry = match find_single_entry_point(program.declaration_table, target_packages) {
         Ok(entry_point) => own entry_point
         Err(message) => return report_cannot_run(message)
       }
       let output_path = match output {
         Some(written) => place_path(working_directory, written)
-        None => working_directory.join(path.show_package(frontend.declaration_table.locate_package(entry)))
+        None => working_directory.join(path.show_package(program.declaration_table.locate_package(entry)))
       }
       let build_profile = if is_dev {
         profile.Profile.Development
@@ -717,19 +919,19 @@ fn run_checked_command(
       let built = build_main(
         project_root,
         x86_64,
-        frontend.interface_table,
-        frontend.symbol_table,
-        frontend.package_graph,
-        frontend.file_table,
-        frontend.declaration_table,
-        frontend.member_table,
-        frontend.default_table,
-        frontend.impl_table,
-        frontend.intrinsic_table,
-        own mir_table,
-        frontend.resolutions,
+        program.interface_table,
+        program.symbol_table,
+        program.package_graph,
+        program.file_table,
+        program.declaration_table,
+        program.member_table,
+        program.default_table,
+        program.impl_table,
+        program.intrinsic_table,
+        own program.mir_table,
+        program.resolutions,
         entry,
-        proof_graph,
+        program.proof_graph,
         build_profile,
         output_path: Some(own output_path),
         is_kept: true,
@@ -740,7 +942,7 @@ fn run_checked_command(
       }
     }
     RunCommand(is_release, program_arguments) => {
-      let entry = match find_single_entry_point(frontend.declaration_table, target_packages) {
+      let entry = match find_single_entry_point(program.declaration_table, target_packages) {
         Ok(entry_point) => own entry_point
         Err(message) => return report_cannot_run(message)
       }
@@ -752,32 +954,35 @@ fn run_checked_command(
       let built = build_main(
         project_root,
         x86_64,
-        frontend.interface_table,
-        frontend.symbol_table,
-        frontend.package_graph,
-        frontend.file_table,
-        frontend.declaration_table,
-        frontend.member_table,
-        frontend.default_table,
-        frontend.impl_table,
-        frontend.intrinsic_table,
-        own mir_table,
-        frontend.resolutions,
+        program.interface_table,
+        program.symbol_table,
+        program.package_graph,
+        program.file_table,
+        program.declaration_table,
+        program.member_table,
+        program.default_table,
+        program.impl_table,
+        program.intrinsic_table,
+        own program.mir_table,
+        program.resolutions,
         entry,
-        proof_graph,
+        program.proof_graph,
         build_profile,
         output_path: None,
         is_kept: false,
       )
       match own built {
-        Ok(program) => CommandOutcome.RunProgram(own program, arguments: program_arguments.copy())
+        Ok(program_path) => CommandOutcome.RunProgram(
+          program: own program_path,
+          arguments: program_arguments.copy(),
+        )
         Err(code) => CommandOutcome.Exit(code)
       }
     }
     TestCommand(name_filter, ..) => {
       let tests = collect_tests(
-        frontend.file_table,
-        frontend.declaration_table,
+        program.file_table,
+        program.declaration_table,
         target_packages,
         name_filter,
         project_root,
@@ -788,23 +993,23 @@ fn run_checked_command(
           project_root,
           x86_64,
           command_project.loaded.layout.time_limit_ms,
-          frontend.interface_table,
-          frontend.symbol_table,
-          frontend.package_graph,
-          frontend.file_table,
-          frontend.declaration_table,
-          frontend.member_table,
-          frontend.default_table,
-          frontend.impl_table,
-          frontend.intrinsic_table,
-          own mir_table,
-          frontend.resolutions,
+          program.interface_table,
+          program.symbol_table,
+          program.package_graph,
+          program.file_table,
+          program.declaration_table,
+          program.member_table,
+          program.default_table,
+          program.impl_table,
+          program.intrinsic_table,
+          own program.mir_table,
+          program.resolutions,
           tests,
         ),
       )
     }
     InstallCommand(root, binary_name, ..) => {
-      let entry = match find_single_entry_point(frontend.declaration_table, target_packages) {
+      let entry = match find_single_entry_point(program.declaration_table, target_packages) {
         Ok(entry_point) => own entry_point
         Err(message) => return report_cannot_run(message)
       }
@@ -814,25 +1019,25 @@ fn run_checked_command(
       }
       let installed_name = match binary_name {
         Some(written) => written.copy()
-        None => default_binary_name(frontend.declaration_table.locate_package(entry))
+        None => default_binary_name(program.declaration_table.locate_package(entry))
       }
       CommandOutcome.Exit(
         run_install_command(
           project_root,
           x86_64,
-          frontend.interface_table,
-          frontend.symbol_table,
-          frontend.package_graph,
-          frontend.file_table,
-          frontend.declaration_table,
-          frontend.member_table,
-          frontend.default_table,
-          frontend.impl_table,
-          frontend.intrinsic_table,
-          own mir_table,
-          frontend.resolutions,
+          program.interface_table,
+          program.symbol_table,
+          program.package_graph,
+          program.file_table,
+          program.declaration_table,
+          program.member_table,
+          program.default_table,
+          program.impl_table,
+          program.intrinsic_table,
+          own program.mir_table,
+          program.resolutions,
           entry,
-          proof_graph,
+          program.proof_graph,
           bin_directory,
           binary_name: installed_name,
           is_json: options.is_json,

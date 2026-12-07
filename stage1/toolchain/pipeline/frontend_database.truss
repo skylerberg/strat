@@ -7,6 +7,7 @@ use standard.sqlite
 use support.grant
 use support.language
 use support.path
+use syntax
 use syntax.printer
 use type_checker.interface
 use type_checker.names
@@ -39,7 +40,7 @@ public type DatabaseStats(
   derives Equal
 
 public type DatabaseFrontendOutcome =
-  | Checked(output: FrontendOutput, stats: DatabaseStats, package_ids: Map[path.Package, UInt64])
+  | Checked(output: FrontendOutput, stats: DatabaseStats, session: DatabaseSession)
   | Failed(errors: FrontendErrors)
   | StoreError(error: sqlite.Error)
   | EncodeError(error: database.EncodeError)
@@ -88,10 +89,11 @@ type InterfaceFingerprint(
   constant_value: Option[interface.ConstantOutcome],
   type_facts: Option[interface.TypeFacts],
   merged_signature: Option[types.Signature],
+  contract_text: Option[String],
 )
   derives serialization.Serialize
 
-type SyncedContext(
+public opaque type DatabaseSession(
   package_ids_by_name: Map[path.Package, UInt64],
   active_package_ids: List[UInt64],
   db_to_local_def: Map[UInt64, names.DefinitionId],
@@ -101,12 +103,16 @@ type SyncedContext(
   real_db_declarations: Set[UInt64],
 )
 
+public fn DatabaseSession.package_ids(self) -> view Map[path.Package, UInt64] {
+  self.package_ids_by_name
+}
+
 type FrontendStages(
   resolutions: resolve.ResolutionTable,
   used_imports: Map[names.DefinitionId, List[String]],
   interface_table: interface.InterfaceTable,
   stats: DatabaseStats,
-  package_ids: Map[path.Package, UInt64],
+  session: DatabaseSession,
 )
 
 type DatabaseStagesOutcome =
@@ -376,7 +382,7 @@ fn sync_packages_to_store(
   active_packages: List[project.Package],
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
-) -> Result[SyncedContext, sqlite.Error]
+) -> Result[DatabaseSession, sqlite.Error]
   uses Panic, RunForever
 {
   let ordered_packages = order_packages_by_dependency(active_packages)
@@ -507,7 +513,7 @@ fn sync_packages_to_store(
   }
 
   Ok(
-    SyncedContext(
+    DatabaseSession(
       own package_ids_by_name,
       own active_package_ids,
       own db_to_local_def,
@@ -583,21 +589,21 @@ fn extract_stored_interface(
 
 fn load_stored_stages(
   store: mut database.Store,
-  synced: SyncedContext,
+  session: DatabaseSession,
 ) -> Result[(Map[names.DefinitionId, StoredResolution], Map[names.DefinitionId, StoredInterface]), sqlite.Error]
   uses Panic, RunForever
 {
   var stored_interfaces: Map[names.DefinitionId, StoredInterface] = Map.with_capacity(64)
   var stored_resolutions: Map[names.DefinitionId, StoredResolution] = Map.with_capacity(64)
 
-  for package_id in synced.active_package_ids {
+  for package_id in session.active_package_ids {
     let interface_blobs = mut store.list_clean_stage_blobs(package_id, stage: database.Stage.Interface)?
     for entry in interface_blobs {
-      if synced.db_to_local_def.get(entry.declaration_id) is Some(local_id) {
+      if session.db_to_local_def.get(entry.declaration_id) is Some(local_id) {
         if database.decode[StoredInterface](
           entry.blob,
-          synced.db_to_local_def,
-          synced.db_to_local_file,
+          session.db_to_local_def,
+          session.db_to_local_file,
         ) is Ok(decoded) {
           mut stored_interfaces.insert(local_id, value: own decoded)
         }
@@ -605,12 +611,12 @@ fn load_stored_stages(
     }
     let resolved_blobs = mut store.list_clean_stage_blobs(package_id, stage: database.Stage.Resolve)?
     for entry in resolved_blobs {
-      if synced.db_to_local_def.get(entry.declaration_id) is Some(local_id) {
+      if session.db_to_local_def.get(entry.declaration_id) is Some(local_id) {
         if stored_interfaces.contains(local_id) {
           match database.decode[StoredResolution](
             entry.blob,
-            synced.db_to_local_def,
-            synced.db_to_local_file,
+            session.db_to_local_def,
+            session.db_to_local_file,
           ) {
             Ok(decoded) => mut stored_resolutions.insert(local_id, value: own decoded)
             Err(_) => {
@@ -635,17 +641,106 @@ fn load_stored_stages(
   Ok((own stored_resolutions, own stored_interfaces))
 }
 
-fn lookup_real_db_id(synced: SyncedContext, definition_id: names.DefinitionId) -> Option[UInt64] {
-  match synced.local_to_db_def.get(definition_id) {
-    Some(db_id) if synced.real_db_declarations.contains(db_id) => Some(db_id)
+fn lookup_real_db_id(session: DatabaseSession, definition_id: names.DefinitionId) -> Option[UInt64] {
+  match session.local_to_db_def.get(definition_id) {
+    Some(db_id) if session.real_db_declarations.contains(db_id) => Some(db_id)
     _ => None
   }
 }
 
+fn update_dependency_bits(
+  store: mut database.Store,
+  updates: List[database.DeclarationDependencies],
+  cleared_bits: UInt64,
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  if updates.is_empty() {
+    return Ok(Unit)
+  }
+  let keep_mask = UInt64.maximum ^ cleared_bits
+  var merged_updates: List[database.DeclarationDependencies] = List.with_capacity(updates.length())
+  for update in updates {
+    let existing = mut store.list_dependencies(update.dependent_id)?
+    var combined_edges: List[database.DependencyEdge] = List.with_capacity(
+      existing.length() + update.edges.length(),
+    )
+    for edge in existing {
+      let retained_bits = edge.depth.bits & keep_mask
+      if retained_bits != 0 {
+        mut combined_edges.push(
+          database.DependencyEdge(
+            target_id: edge.target_id,
+            depth: database.DependencyDepth(bits: retained_bits),
+          ),
+        )
+      }
+    }
+    mut combined_edges.append_items(update.edges)
+    mut merged_updates.push(
+      database.DeclarationDependencies(dependent_id: update.dependent_id, edges: own combined_edges),
+    )
+  }
+  mut store.replace_dependencies_batch(merged_updates)
+}
+
+fn extract_contract_fingerprint(
+  file_table: names.FileTable,
+  definition_id: names.DefinitionId,
+) -> Option[String]
+  uses Panic
+{
+  let definition = file_table.read_definition(definition_id)
+  match definition.syntax {
+    Function(definition: written, ..) => Some(printer.show_signature(written.signature))
+    MethodDeclaration(signature) => Some(printer.show_signature(signature))
+    Theorem(name, generics, parameters, clauses, ..) => Some(
+      printer.show_signature(
+        syntax.Signature(
+          is_proof_fn: true,
+          name: syntax.DefinitionName.PlainName(name: name.copy()),
+          generics: generics.copy(),
+          parameters: parameters.copy(),
+          output: None,
+          clauses: clauses.copy(),
+        ),
+      ),
+    )
+    TypeDefinition(..) | Capability(..) => Some(printer.show_definition(definition))
+    Trait(visibility, name, generics, supertraits, members) => {
+      var contract_members: List[syntax.Node[syntax.TraitMember]] = []
+      for member in members {
+        if !(member.syntax is Method(..)) {
+          mut contract_members.push(member.copy())
+        }
+      }
+      Some(
+        printer.show_definition(
+          syntax.Node(
+            syntax: syntax.Definition.Trait(
+              visibility,
+              name: name.copy(),
+              generics: generics.copy(),
+              supertraits: supertraits.copy(),
+              members: own contract_members,
+            ),
+            id: definition.id,
+          ),
+        ),
+      )
+    }
+    Impl(..) | CapabilityImpl(..) | Constant(..) | Test(..) | LawProof(..) => None
+  }
+}
+
 fn compute_interface_hash(
+  file_table: names.FileTable,
+  definition_id: names.DefinitionId,
   stored_interface: StoredInterface,
-  synced: SyncedContext,
-) -> Result[List[UInt8], database.EncodeError] {
+  session: DatabaseSession,
+) -> Result[List[UInt8], database.EncodeError]
+  uses Panic
+{
   let fingerprint = InterfaceFingerprint(
     header: stored_interface.header.copy(),
     trait_header: stored_interface.trait_header.copy(),
@@ -654,14 +749,16 @@ fn compute_interface_hash(
     constant_value: stored_interface.constant_value.copy(),
     type_facts: stored_interface.type_facts.copy(),
     merged_signature: stored_interface.merged_signature.copy(),
+    contract_text: extract_contract_fingerprint(file_table, definition_id),
   )
-  let encoded = database.encode(fingerprint, synced.local_to_db_def, synced.local_to_db_file)?
+  let encoded = database.encode(fingerprint, session.local_to_db_def, session.local_to_db_file)?
   Ok(sha256_bytes(encoded.bytes))
 }
 
 fn persist_computed_definitions(
   store: mut database.Store,
-  synced: SyncedContext,
+  session: DatabaseSession,
+  file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
   member_table: names.MemberTable,
   resolutions: resolve.ResolutionTable,
@@ -676,7 +773,7 @@ fn persist_computed_definitions(
   var dependency_updates: List[database.DeclarationDependencies] = List.with_capacity(computed_ids.length())
 
   for definition_id in computed_ids {
-    let Some(db_id) = lookup_real_db_id(synced, definition_id) else {
+    let Some(db_id) = lookup_real_db_id(session, definition_id) else {
       return Err(PersistError.Encode(database.EncodeError.UnknownDefinition(definition: definition_id)))
     }
     let resolved_definition = resolutions.read(definition_id)
@@ -694,30 +791,30 @@ fn persist_computed_definitions(
     }
     let encoded_resolution = match database.encode(
       stored_resolution,
-      synced.local_to_db_def,
-      synced.local_to_db_file,
+      session.local_to_db_def,
+      session.local_to_db_file,
     ) {
       Ok(blob) => own blob
       Err(error) => return Err(PersistError.Encode(own error))
     }
     let encoded_interface = match database.encode(
       stored_interface,
-      synced.local_to_db_def,
-      synced.local_to_db_file,
+      session.local_to_db_def,
+      session.local_to_db_file,
     ) {
       Ok(blob) => own blob
       Err(error) => return Err(PersistError.Encode(own error))
     }
-    let interface_hash = match compute_interface_hash(stored_interface, synced) {
+    let interface_hash = match compute_interface_hash(file_table, definition_id, stored_interface, session) {
       Ok(hash) => own hash
       Err(error) => return Err(PersistError.Encode(own error))
     }
 
     let impl_trait_id, impl_type_id = match stored_interface.elaborated.interface {
       ImplInterface(impl_interface) => {
-        let trait_db = lookup_real_db_id(synced, impl_interface.trait.trait_definition)
+        let trait_db = lookup_real_db_id(session, impl_interface.trait.trait_definition)
         let type_db = match interface.find_head(impl_interface.for_type) {
-          Some(head) => lookup_real_db_id(synced, head)
+          Some(head) => lookup_real_db_id(session, head)
           None => None
         }
         (trait_db, type_db)
@@ -730,23 +827,23 @@ fn persist_computed_definitions(
         + encoded_interface.referenced_definitions.length(),
     )
     for target_id in encoded_resolution.referenced_definitions {
-      if target_id != db_id && synced.real_db_declarations.contains(target_id) {
+      if target_id != db_id && session.real_db_declarations.contains(target_id) {
         mut dependency_targets.insert(target_id)
       }
     }
     for target_id in encoded_interface.referenced_definitions {
-      if target_id != db_id && synced.real_db_declarations.contains(target_id) {
+      if target_id != db_id && session.real_db_declarations.contains(target_id) {
         mut dependency_targets.insert(target_id)
       }
     }
     let declaration = declaration_table.read_declaration(definition_id)
     if declaration.container is Some(container_id) {
-      if lookup_real_db_id(synced, container_id) is Some(container_db) && container_db != db_id {
+      if lookup_real_db_id(session, container_id) is Some(container_db) && container_db != db_id {
         mut dependency_targets.insert(container_db)
       }
     }
     if member_table.find_declared_trait_method(definition_id) is Some(trait_method_id) {
-      if lookup_real_db_id(synced, trait_method_id) is Some(trait_method_db) && trait_method_db != db_id {
+      if lookup_real_db_id(session, trait_method_id) is Some(trait_method_db) && trait_method_db != db_id {
         mut dependency_targets.insert(trait_method_db)
       }
     }
@@ -781,7 +878,7 @@ fn persist_computed_definitions(
     Ok(changed) => own changed
     Err(error) => return Err(PersistError.Store(own error))
   }
-  if mut store.replace_dependencies_batch(dependency_updates) is Err(error) {
+  if update_dependency_bits(mut store, dependency_updates, cleared_bits: database.depth_interface_bit) is Err(error) {
     return Err(PersistError.Store(own error))
   }
   Ok(own changed_ids)
@@ -807,11 +904,11 @@ fn run_resolve_and_interfaces_in_database(
 ) -> DatabaseStagesOutcome
   uses Panic, RunForever, generic Granted
 {
-  let synced = match sync_packages_to_store(mut store, database_context, active_packages, file_table, declaration_table) {
+  let session = match sync_packages_to_store(mut store, database_context, active_packages, file_table, declaration_table) {
     Ok(result) => own result
     Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
   }
-  let initial_resolutions, initial_interfaces = match load_stored_stages(mut store, synced) {
+  let initial_resolutions, initial_interfaces = match load_stored_stages(mut store, session) {
     Ok(loaded) => own loaded
     Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
   }
@@ -879,7 +976,8 @@ fn run_resolve_and_interfaces_in_database(
     if !dirty_ids.is_empty() {
       let changed_db_ids = match persist_computed_definitions(
         mut store,
-        synced,
+        session,
+        file_table,
         declaration_table,
         member_table,
         resolutions,
@@ -898,7 +996,7 @@ fn run_resolve_and_interfaces_in_database(
         }
         for dependent in dependents {
           if dependent.depth.has_interface() {
-            if synced.db_to_local_def.get(dependent.dependent_id) is Some(dependent_local_id) {
+            if session.db_to_local_def.get(dependent.dependent_id) is Some(dependent_local_id) {
               if stored_interfaces.contains(dependent_local_id) && !dirty_set.contains(dependent_local_id) {
                 mut newly_invalidated.push(dependent_local_id)
               }
@@ -923,7 +1021,7 @@ fn run_resolve_and_interfaces_in_database(
             interface_loaded: loaded,
             interface_computed: computed,
           ),
-          package_ids: own synced.package_ids_by_name,
+          own session,
         ),
       )
     }

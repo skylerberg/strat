@@ -1,0 +1,235 @@
+use database
+use mir.mir
+use mir.reachable
+use prover.core
+use standard.serialization
+use standard.sqlite
+use type_checker.names
+
+public type MirDatabaseStats(
+  mir_loaded: UInt64 = 0,
+  mir_computed: UInt64 = 0,
+)
+  derives Equal
+
+public type DatabaseMirOutcome =
+  | LoweredInDatabase(lowered: Lowered, stats: MirDatabaseStats)
+  | MirStoreError(error: sqlite.Error)
+  | MirEncodeError(error: database.EncodeError)
+
+type StoredMir(
+  body_part: Option[mir.BodyPart],
+  contract_part: Option[mir.ContractPart],
+  disjoint_pairs: List[core.DisjointPair],
+  ownership_checked: Bool,
+)
+  derives serialization.Serialize, serialization.Deserialize
+
+fn load_stored_mir(
+  store: mut database.Store,
+  session: DatabaseSession,
+  mir_table: mut mir.MirTable,
+  disjoint_pairs: mut Map[names.DefinitionId, List[core.DisjointPair]],
+) -> Result[Set[names.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  var ownership_loaded: Set[names.DefinitionId] = Set.with_capacity(64)
+  for package_id in session.active_package_ids {
+    let mir_blobs = mut store.list_clean_stage_blobs(package_id, stage: database.Stage.Mir)?
+    for entry in mir_blobs {
+      if session.db_to_local_def.get(entry.declaration_id) is Some(local_id) {
+        if database.decode[StoredMir](
+          entry.blob,
+          session.db_to_local_def,
+          session.db_to_local_file,
+        ) is Ok(decoded) {
+          if own decoded.body_part is Some(body_part) {
+            mut mir_table.insert_body_part(local_id, own body_part)
+          }
+          if own decoded.contract_part is Some(contract_part) {
+            mut mir_table.insert_contract_part(local_id, own contract_part)
+          }
+          if decoded.ownership_checked {
+            if !decoded.disjoint_pairs.is_empty() {
+              mut disjoint_pairs.insert(local_id, value: own decoded.disjoint_pairs)
+            }
+            mut ownership_loaded.insert(local_id)
+          }
+        }
+      }
+    }
+  }
+  Ok(own ownership_loaded)
+}
+
+fn persist_mir_entries(
+  store: mut database.Store,
+  session: DatabaseSession,
+  mir_table: mir.MirTable,
+  disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
+  definition_ids: List[names.DefinitionId],
+  ownership_checked: Bool,
+) -> Result[Unit, PersistError]
+  uses Panic, RunForever
+{
+  if definition_ids.is_empty() {
+    return Ok(Unit)
+  }
+  var mir_writes: List[database.MirWrite] = List.with_capacity(definition_ids.length())
+  var dependency_updates: List[database.DeclarationDependencies] = List.with_capacity(definition_ids.length())
+
+  for definition_id in definition_ids {
+    let Some(db_id) = lookup_real_db_id(session, definition_id) else {
+      return Err(PersistError.Encode(database.EncodeError.UnknownDefinition(definition: definition_id)))
+    }
+    let body_part = match mir_table.find_body_part(definition_id) {
+      Some(part) => Some(part.copy())
+      None => None
+    }
+    let contract_part = match mir_table.find_contract_part(definition_id) {
+      Some(part) => Some(part.copy())
+      None => None
+    }
+    var pairs = if ownership_checked {
+      match disjoint_pairs.get(definition_id) {
+        Some(entries) => entries.copy()
+        None => []
+      }
+    } else {
+      []
+    }
+    mut pairs.sort_unique()
+    let stored_mir = StoredMir(
+      own body_part,
+      own contract_part,
+      disjoint_pairs: own pairs,
+      ownership_checked,
+    )
+    let encoded_mir = match database.encode(
+      stored_mir,
+      session.local_to_db_def,
+      session.local_to_db_file,
+    ) {
+      Ok(blob) => own blob
+      Err(error) => return Err(PersistError.Encode(own error))
+    }
+    let mir_hash = sha256_bytes(encoded_mir.bytes)
+    var edges: List[database.DependencyEdge] = List.with_capacity(encoded_mir.referenced_definitions.length())
+    for target_id in encoded_mir.referenced_definitions {
+      if target_id != db_id && session.real_db_declarations.contains(target_id) {
+        mut edges.push(database.DependencyEdge(target_id, depth: database.DependencyDepth.contract()))
+      }
+    }
+    mut mir_writes.push(
+      database.MirWrite(
+        declaration_id: db_id,
+        mir: own encoded_mir.bytes,
+        own mir_hash,
+      ),
+    )
+    if !edges.is_empty() {
+      mut dependency_updates.push(database.DeclarationDependencies(dependent_id: db_id, own edges))
+    }
+  }
+
+  if mut store.write_mir(mir_writes) is Err(error) {
+    return Err(PersistError.Store(own error))
+  }
+  if update_dependency_bits(mut store, dependency_updates, cleared_bits: 0) is Err(error) {
+    return Err(PersistError.Store(own error))
+  }
+  Ok(Unit)
+}
+
+public fn lower_and_check_ownership_in_database(
+  frontend: FrontendOutput,
+  store: mut database.Store,
+  session: DatabaseSession,
+  report_progress: (fn(Progress) uses generic Granted),
+) -> DatabaseMirOutcome
+  uses Panic, RunForever, generic Granted
+{
+  var mir_table = mir.MirTable.default()
+  var disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]] = Map.with_capacity(
+    frontend.checked_ids.length(),
+  )
+  let ownership_loaded = match load_stored_mir(mut store, session, mut mir_table, mut disjoint_pairs) {
+    Ok(loaded) => own loaded
+    Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
+  }
+
+  var unlowered_ids: List[names.DefinitionId] = []
+  var unchecked_ids: List[names.DefinitionId] = []
+  var computed_ids: List[names.DefinitionId] = []
+  for definition_id in frontend.checked_ids {
+    let needs_lowering = mir_table.find_body_part(definition_id) is None
+      || mir_table.find_contract_part(definition_id) is None
+    let needs_ownership = !ownership_loaded.contains(definition_id)
+    if needs_lowering {
+      mut unlowered_ids.push(definition_id)
+    }
+    if needs_ownership {
+      mut unchecked_ids.push(definition_id)
+    }
+    if needs_lowering || needs_ownership {
+      mut computed_ids.push(definition_id)
+    }
+  }
+
+  if !unlowered_ids.is_empty() {
+    reachable.lower_checked(
+      frontend.interface_table,
+      mut mir_table,
+      frontend.inferences,
+      unlowered_ids,
+      report_progress: fn(activity, completed, total) {
+        report_progress(Progress.Step(activity: activity.copy(), completed: completed, total: total))
+      },
+    )
+  }
+
+  var reported: List[Reported] = []
+  let diagnostic_ids = if !unchecked_ids.is_empty() {
+    run_ownership_pass_into(
+      frontend.interface_table,
+      frontend.file_table,
+      frontend.declaration_table,
+      frontend.member_table,
+      frontend.intrinsic_table,
+      frontend.inferences,
+      mir_table,
+      unchecked_ids,
+      mut disjoint_pairs,
+      mut reported,
+      report_progress,
+    )
+  } else {
+    Set.with_capacity(0)
+  }
+
+  var clean_computed_ids: List[names.DefinitionId] = List.with_capacity(computed_ids.length())
+  for definition_id in computed_ids {
+    if !diagnostic_ids.contains(definition_id) {
+      mut clean_computed_ids.push(definition_id)
+    }
+  }
+  match persist_mir_entries(
+    mut store,
+    session,
+    mir_table,
+    disjoint_pairs,
+    definition_ids: clean_computed_ids,
+    ownership_checked: true,
+  ) {
+    Ok(_) => {}
+    Err(Store(error)) => return DatabaseMirOutcome.MirStoreError(own error)
+    Err(Encode(error)) => return DatabaseMirOutcome.MirEncodeError(own error)
+  }
+
+  let mir_computed = computed_ids.length()
+  let mir_loaded = frontend.checked_ids.length().saturating_subtract(mir_computed)
+  DatabaseMirOutcome.LoweredInDatabase(
+    lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: own reported),
+    stats: MirDatabaseStats(mir_loaded, mir_computed),
+  )
+}
