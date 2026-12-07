@@ -40,7 +40,7 @@ let rec is_known_valid (symbolic_state : State.symbolic_state) ty term =
   | Logic.Apply (Logic.Symbol.Field { type_ = owner_type; variant = Some name; _ }, [ whole ]) ->
       is_known_valid symbolic_state owner_type whole
       && Query.holds symbolic_state.query ~under:symbolic_state.condition
-           (Logic.Is (Encoding.make_constructor_symbol owner_type (Some name), whole))
+           (Logic.is (Encoding.make_constructor_symbol owner_type (Some name)) whole)
   | _ -> false
 
 let note_valid (symbolic_state : State.symbolic_state) ty term =
@@ -320,13 +320,9 @@ let read_invariants (symbolic_state : State.symbolic_state) ty term =
 
 let guard_variant ty variant term part =
   match (variant, part) with
-  | _, Logic.Boolean true -> part
-  | Some name, _ -> (
-      let constructor = Encoding.make_constructor_symbol ty (Some name) in
-      match term with
-      | Logic.Apply (built, _) when built = constructor -> part
-      | _ -> Logic.( ==> ) (Logic.Is (constructor, term)) part)
-  | None, _ -> part
+  | _, Logic.Boolean true | None, _ -> part
+  | Some name, _ ->
+      Logic.( ==> ) (Logic.is (Encoding.make_constructor_symbol ty (Some name)) term) part
 
 let map_parts (environment : State.environment) ty term make =
   let is_possible variant =

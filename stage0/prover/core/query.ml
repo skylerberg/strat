@@ -267,7 +267,7 @@ let rec state_value (declarations : Logic.declaration list) (term : Logic.term) 
               constructors
           with
           | Some (constructor, selectors) ->
-              Logic.Is (constructor, term)
+              Logic.is constructor term
               :: List.concat_map
                    (fun ((selector : Logic.symbol), field_sort) ->
                      match selector with

@@ -641,7 +641,7 @@ let list_induction_cases (start : State.symbolic_state) (law : Mir.law) types te
               Option.map
                 (fun variant_name ->
                   ( { Catalog.Prover.value = name; variant = variant_name },
-                    Logic.Is (Encoding.make_constructor_symbol value_type variant, value) ))
+                    Logic.is (Encoding.make_constructor_symbol value_type variant) value ))
                 variant)
             constructors
       | _ -> [])

@@ -327,7 +327,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
     | None -> Facts.raise_bug "`Cursor.next` did not return"
   in
   let some_variant = Some (Well_known.show_variant Option_some) in
-  let has_another = Logic.Is (Encoding.make_constructor_symbol option_type some_variant, pulled) in
+  let has_another = Logic.is (Encoding.make_constructor_symbol option_type some_variant) pulled in
   let inside = State.restrict after has_another in
   let element =
     Values.project_field inside option_type some_variant
