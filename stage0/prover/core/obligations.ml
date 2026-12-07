@@ -112,7 +112,13 @@ let oblige_goal ~is_refutable ?cited ?(is_proven_by_evaluation = false) ?holds_w
           (not is_proven_by_evaluation) && symbolic_state.makes_obligations
           && Query.holds symbolic_state.query ~under:condition goal
     in
-    if not is_held then
+    if is_held then
+      begin if
+        not
+          (Logic.mentions symbolic_state.bound goal || Logic.mentions symbolic_state.bound condition)
+      then Facts.assume ~under:condition symbolic_state goal
+      end
+    else
       match
         make_deferred_under ~condition ?holds_when symbolic_state location obligation
           (Query.add_quantifier_facts symbolic_state.query
