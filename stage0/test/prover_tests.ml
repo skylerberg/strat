@@ -5809,4 +5809,6 @@ let () =
   Harness.test "a type checks its second invariant clause" (fun () ->
       expect_not_proven Fixtures.Prover.second_type_invariant_clause_checked "prover.invariant");
   Harness.test "a nested recursive type constructor proves its type invariant" (fun () ->
-      expect_proven Fixtures.Prover.recursive_type_validity_proves_for_nested_constructor)
+      expect_proven Fixtures.Prover.recursive_type_validity_proves_for_nested_constructor);
+  Harness.test "a generic impl law proof does not assume the law it proves" (fun () ->
+      expect_not_proven Fixtures.Prover.generic_impl_law_proof_does_not_assume_self "prover.law")
