@@ -458,9 +458,12 @@ let havoc_whole_arguments symbolic_state values =
 let call_definition_without_a_contract (symbolic_state : State.symbolic_state) location
     (callee : Callee.t) (definition : Callee.definition) (values : State.passed list) ~result_type =
   let list_modified = Contracts.list_modified_parts symbolic_state.environment definition.path in
-  let havoc_and_spend symbolic_state =
+  let is_unspecified_application =
+    Callee.may_abort symbolic_state.environment definition && symbolic_state.is_ghost
+  in
+  let havoc_and_spend ?premise symbolic_state =
     let havoc = havoc_mut symbolic_state values ~list_modified in
-    assume_changed_validity havoc.after values ~changed:havoc.written;
+    assume_changed_validity ?premise havoc.after values ~changed:havoc.written;
     let symbolic_state = Amounts.spend_call_without_a_contract havoc.after callee values in
     havoc.end_writes symbolic_state;
     symbolic_state
@@ -471,7 +474,7 @@ let call_definition_without_a_contract (symbolic_state : State.symbolic_state) l
       let symbolic_state = havoc.after in
       assume_changed_validity symbolic_state values ~changed:havoc.written;
       let result = Encoding.arrive symbolic_state "result" result_type in
-      Validity.assume_valid symbolic_state result_type result;
+      if not is_unspecified_application then Validity.assume_valid symbolic_state result_type result;
       Lent_without_contract
         {
           symbolic_state;
@@ -480,12 +483,16 @@ let call_definition_without_a_contract (symbolic_state : State.symbolic_state) l
             Some
               (fun ended final ->
                 Validity.check_valid ended location result_type final ~moment:When_lend_ends;
-                havoc_and_spend ended);
+                let premise =
+                  if ended.makes_obligations then Logic.Boolean true
+                  else Validity.make_validity ended ~assuming:false result_type final
+                in
+                havoc_and_spend ~premise ended);
         }
   | false ->
       let symbolic_state = havoc_and_spend symbolic_state in
       let result = Encoding.arrive symbolic_state "result" result_type in
-      Validity.assume_valid symbolic_state result_type result;
+      if not is_unspecified_application then Validity.assume_valid symbolic_state result_type result;
       Without_contract (Some (symbolic_state, result))
 
 let find_compiler_given_result (symbolic_state : State.symbolic_state)
