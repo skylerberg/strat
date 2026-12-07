@@ -210,7 +210,7 @@ let assume_laws (symbolic_state : State.symbolic_state) (trait : Types.trait_ref
                 Option.iter
                   (fun impl ->
                     List.iter (Query.add_hole top_level.query)
-                      (Contracts.list_law_holes environment.lookups impl required ty law.name))
+                      (Contracts.list_law_holes environment.lookups impl law.name))
                   impl;
                 List.iter
                   (Query.add_theorem top_level.query

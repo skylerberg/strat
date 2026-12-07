@@ -25,7 +25,7 @@ type t =
   | Default of { owner : t; variant : string option; name : string }
   | Impl of { module_ : module_; trait : reference; for_type : t }
   | Test of { module_ : module_; name : string }
-  | Law_proof of { module_ : module_; trait : reference; law : string; for_type : t }
+  | Law_proof of { owner : t; law : string }
   | Unresolved of { file : file; names : string list }
 
 and reference = { path : t; arguments : argument list; associated : (string * argument) list }

@@ -680,7 +680,7 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
       law.requires;
     let start =
       List.fold_left
-        (fun (start : State.symbolic_state) ((proof_source : State.source), renaming) ->
+        (fun (start : State.symbolic_state) (proof_source : State.source) ->
           let proof =
             match Mir.find_code (lookups.mir.read_body_part proof_source.key) with
             | Some proof -> proof
@@ -700,14 +700,15 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
             List.fold_left2
               (fun (locals, types) (local, type_) term ->
                 ( Locals.add (Core_local local) term locals,
-                  Locals.add (Core_local local) (Types.substitute_erased renaming type_) types ))
+                  Locals.add (Core_local local) type_ types ))
               (start.locals, start.types) parameters
               (List.take (List.length parameters) terms)
           in
           State.restrict start
             (Logic.not_
                (Values.run_proof_definition
-                  (State.make_clause_state start proof_source ~locals ~types ~substitution:renaming)
+                  (State.make_clause_state start proof_source ~locals ~types
+                     ~substitution:Types.no_substitution)
                   proof)))
         start
         (List.filter_map (fun (name, proof) -> if name = law.name then Some proof else None) proofs)

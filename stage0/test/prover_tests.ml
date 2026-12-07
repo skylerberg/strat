@@ -1449,7 +1449,7 @@ let () =
 
 let monoid = Fixtures.Prover.monoid
 
-let make_flag_impl_source empty =
+let make_flag_impl_source ?(extra = "") empty =
   Printf.sprintf
     "impl Monoid for Flag {\n\
     \  fn empty() -> Flag\n\
@@ -1462,8 +1462,8 @@ let make_flag_impl_source empty =
     \  {\n\
     \    Flag(on: self.on || other.on)\n\
     \  }\n\
-     }\n"
-    empty empty
+     %s}\n"
+    empty empty extra
 
 let () =
   Harness.test "an impl's methods keep its trait's law" (fun () ->
@@ -2520,8 +2520,7 @@ let () =
       expect_not_proven Fixtures.Prover.lambda_over_an_empty_type "prover.ensures");
   Harness.test "a todo in a law's proof is a hole that stands for the law" (fun () ->
       let text =
-        monoid ^ make_flag_impl_source "true"
-        ^ "\nproof Monoid.left_identity for Flag {\n  todo\n}\n"
+        monoid ^ make_flag_impl_source ~extra:"\n  proof left_identity {\n    todo\n  }\n" "true"
       in
       expect_proven text;
       if count_holes text <> 1 then Harness.fail "%d holes" (count_holes text))

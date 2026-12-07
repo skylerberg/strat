@@ -171,13 +171,12 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
     find_key =
       (fun (path : Path.t) ->
         match path with
-        | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } | Law_proof { module_; _ }
-          ->
+        | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } ->
             let key : Names.key = { module_; path; ordinal = 0 } in
             look_up Declaration key (fun schema id ->
                 if module_ = Well_known.intrinsic_module then None
                 else Option.map (fun _ -> key) (Store.find_declared store schema ~id))
-        | Method _ | Member_constant _ ->
+        | Method _ | Member_constant _ | Law_proof _ ->
             let path_id = Ids.of_path path in
             note Members path_id "";
             List.nth_opt
@@ -268,17 +267,6 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
           (Ids.of_trait_for_type ~trait ~type_)
           (Path.show_package package);
         List.map snd (list_impl_entries package (Impls_of_trait_for_type { trait; type_ })));
-    list_law_proofs =
-      (fun package (name : Names.law_proof_name) ->
-        note Law_proofs
-          (Ids.of_law_proofs ~package:(Path.show_package package) ~trait:(Ids.of_path name.trait)
-             ~law:name.law ~type_:(Ids.of_path name.type_head))
-          "";
-        List.filter_map
-          (fun definition ->
-            Option.map decode_key (Store.find_definition_key store (locate package) ~id:definition))
-          (Store.list_law_proofs store (locate package) ~package:(Path.show_package package)
-             ~trait:(Ids.of_path name.trait) ~law:name.law ~type_:(Ids.of_path name.type_head)));
   }
 
 type change = { lookup : Kind.lookup; scope : int; name : string; is_spans_only : bool }
@@ -369,10 +357,6 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
           (Impls_of_trait_for_type, Ids.of_trait_for_type ~trait ~type_, package);
         ]
     | _ -> fail "impl")
-  @ list_differing "law_proof" [ "package"; "trait"; "law"; "type" ] (function
-    | [| Text package; Integer trait; Text law; Integer type_ |] ->
-        [ (Kind.Law_proofs, Ids.of_law_proofs ~package ~trait ~law ~type_, "") ]
-    | _ -> fail "law_proof")
   @ list_differing "dependency" [ "package" ] (function
     | [| Text package |] -> [ (Kind.Dependencies, Store.identify package, "") ]
     | _ -> fail "dependency")
@@ -524,7 +508,7 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
         consider Members row.path "" (fun () -> Obj.repr (lookups.find_key key.path));
         consider Traits_declaring (Ids.of_package package) member (fun () ->
             Obj.repr (lookups.list_traits_declaring package member))
-    | Member_constant _, _ ->
+    | Member_constant _, _ | Law_proof _, _ ->
         consider Members row.path "" (fun () -> Obj.repr (lookups.find_key key.path))
     | Test { name; _ }, _ ->
         consider Tests (Ids.of_package package) name (fun () ->
@@ -675,22 +659,6 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
       (List.sort_uniq compare
          (List.map (fun (_, _, trait, type_) -> (trait, type_)) (impls_before @ impls_after)))
   end;
-  List.iter
-    (fun (row : Store.law_proof) ->
-      add Law_proofs
-        (Ids.of_law_proofs ~package:package_name ~trait:row.trait ~law:row.law ~type_:row.type_)
-        "")
-    (Store.replace_module_law_proofs store ~package:package_name ~module_:module_id
-       (List.map
-          (fun ((name : Names.law_proof_name), key) : Store.law_proof ->
-            {
-              definition = Ids.of_key key;
-              module_ = module_id;
-              trait = Ids.of_path name.trait;
-              law = name.law;
-              type_ = Ids.of_path name.type_head;
-            })
-          declarations.law_proofs));
   List.iter2
     (fun ((lookup : Kind.lookup), scope, name, read) before ->
       if compare before (read ()) <> 0 then add lookup scope name)

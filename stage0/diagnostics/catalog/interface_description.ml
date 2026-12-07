@@ -693,21 +693,9 @@ let describe : Interface.t -> Nodes.description = function
                no default: a call on a known type names the `impl`'s method, which would not show \
                the default. Remove the default, or give `%s` a body."
               name name))
-  | Proof_bound_unmet { at = origin; generic; bound } ->
-      make Unsatisfied_bound (Build.at origin)
-        (say
-           (Printf.sprintf
-              "The `impl` does not require `%s: %s`, so this proof cannot assume it: the law is \
-               proven for every type that the `impl` is for."
-              generic (Types.show_trait bound)))
   | Unknown_law { at = origin; trait; law } ->
       make Unknown_member (Build.at origin)
         (say (Printf.sprintf "`%s` has no law `%s`." (Types.show_trait trait) law))
-  | Law_without_impl { at = origin; for_type; trait } ->
-      make No_impl (Build.at origin)
-        (say
-           (Printf.sprintf "`%s` does not implement `%s`, so it has no law of it to keep."
-              (Types.show for_type) (Types.show_trait trait)))
   | Proof_only_type { at = origin; type_; place } ->
       make Proof_only (Build.at origin)
         (say

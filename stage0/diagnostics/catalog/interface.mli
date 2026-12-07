@@ -255,9 +255,7 @@ type t =
       signature : Types.signature;
     }
   | Default_without_body of { at : Source.origin; name : string }
-  | Proof_bound_unmet of { at : Source.origin; generic : string; bound : Types.trait_reference }
   | Unknown_law of { at : Source.origin; trait : Types.trait_reference; law : string }
-  | Law_without_impl of { at : Source.origin; for_type : Types.ty; trait : Types.trait_reference }
   | Not_granted of {
       at : Source.origin;
       granted : granted;

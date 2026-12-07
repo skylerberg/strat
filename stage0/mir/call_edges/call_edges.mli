@@ -74,13 +74,7 @@ type type_use = { type_ : Types.ty; origin : Source.origin option }
 type instance_use = { used : type_use; dependencies : Path.t list }
 
 val list_instance_uses : lookups -> Path.t -> instance_use list
-
-val list_law_proofs :
-  lookups ->
-  Path.package ->
-  Types.trait_reference ->
-  Types.ty ->
-  (string * Path.key * Types.substitution) list
+val list_law_proofs : lookups -> Path.t -> (string * Path.key) list
 
 type assumed_laws = {
   impl : Path.t;

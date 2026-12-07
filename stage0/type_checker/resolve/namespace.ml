@@ -225,6 +225,7 @@ let list_file_declarations (scope : scope) ~text ~first_index (top_levels : Synt
     | Function { signature; _ } | Method_declaration signature ->
         let name = (Names.extract_signature_name signature).text in
         declare (Method { owner; name }) Method (signature.generics <> [])
+    | Law_proof { law; _ } -> declare (Law_proof { owner; law = law.text }) Law_proof false
     | Definition_error { name = Some (Plain_name name | Member_name (_, name)); _ } ->
         declare (Method { owner; name = name.text }) Method false
     | _ -> None
@@ -258,20 +259,13 @@ let list_file_declarations (scope : scope) ~text ~first_index (top_levels : Synt
           ^ String.concat "" (List.map (fun (_, (text : Syntax.text)) -> text.value) name.rest)
         in
         declare (Test { module_; name = text }) Test false
-    | Law_proof { trait_; law; type_; _ } ->
-        let trait, for_type = resolve_local_header item trait_ type_ in
-        make_written index
-          ~visibility:(derive_header_visibility scope.symbols trait for_type)
-          item
-          (Law_proof { module_; trait; law = law.text; for_type })
-          Law_proof false
     | Definition_error { name = Some (Member_name (head, name)); intended } ->
         let owner = resolve_owner head in
         if intended = Some Intended_constant then
           declare (Member_constant { owner; name = name.text }) Member_constant false
         else declare (Method { owner; name = name.text }) Method false
     | Function _ | Type_definition _ | Trait _ | Capability _ | Constant _ | Theorem _
-    | Method_declaration _ | Definition_error _ ->
+    | Method_declaration _ | Law_proof _ | Definition_error _ ->
         Option.bind (find_entry item.value) (fun (entry : Names.entry) ->
             make_written index ~visibility:entry.visibility item
               (Top { module_; name = entry.name })
@@ -329,14 +323,6 @@ let find_impl_heads (symbols : Names.symbol_table) (impl : Path.t) =
       Some (trait, for_type)
   | _ -> None
 
-let find_law_proof_entry (symbols : Names.symbol_table) (declaration : Names.declaration) =
-  match declaration.key.path with
-  | Law_proof { trait = { path = trait; _ }; law; for_type; _ }
-    when is_head_kind symbols trait ~kinds:[ Trait ]
-         && is_head_kind symbols for_type ~kinds:[ Type ] ->
-      Some ({ trait; law; type_head = for_type } : Names.law_proof_name)
-  | _ -> None
-
 type declared_definition = {
   declaration : Names.declaration;
   file : Path.file;
@@ -352,7 +338,6 @@ type module_declarations = {
   definitions : declared_definition list;
   imports : (Path.file * import list) list;
   impls : ((Path.t * Path.t) * Path.t) list;
-  law_proofs : (Names.law_proof_name * Names.key) list;
   diagnostics : (Names.key * Catalog.diagnostic) list;
 }
 
@@ -374,16 +359,6 @@ let list_impls symbols (written : written list) =
       if is_first written then
         List.map (fun heads -> (heads, impl)) (Option.to_list (find_impl_heads symbols impl))
       else [])
-    written
-
-let list_law_proofs symbols (written : written list) =
-  List.filter_map
-    (fun (written : written) ->
-      if is_first written then
-        Option.map
-          (fun name -> (name, written.declaration.key))
-          (find_law_proof_entry symbols written.declaration)
-      else None)
     written
 
 let list_definitions (written : written list) =
@@ -463,6 +438,5 @@ let declare_module symbols ~visible_packages (files : parsed_file list) =
     definitions = list_definitions (written @ derived);
     imports = List.map (fun declared -> (declared.parsed.file, declared.imports)) declared_files;
     impls = written_impls @ list_impls symbols derived;
-    law_proofs = list_law_proofs symbols (written @ derived);
     diagnostics = List.concat_map snd derived_files;
   }

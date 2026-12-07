@@ -51,7 +51,7 @@ type t =
   | Default of { owner : t; variant : string option; name : string }
   | Impl of { module_ : module_; trait : reference; for_type : t }
   | Test of { module_ : module_; name : string }
-  | Law_proof of { module_ : module_; trait : reference; law : string; for_type : t }
+  | Law_proof of { owner : t; law : string }
   | Unresolved of { file : file; names : string list }
 
 and reference = { path : t; arguments : argument list; associated : (string * argument) list }
@@ -66,17 +66,22 @@ let is_entry_point = function
   | _ -> false
 
 let rec locate_package = function
-  | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } | Law_proof { module_; _ } ->
-      module_.package
-  | Method { owner; _ } | Member_constant { owner; _ } | Default { owner; _ } ->
+  | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } -> module_.package
+  | Method { owner; _ }
+  | Member_constant { owner; _ }
+  | Default { owner; _ }
+  | Law_proof { owner; _ } ->
       locate_package owner
   | Unresolved { file; _ } -> file.module_.package
 
 let rec is_resolved = function
   | Top _ | Test _ -> true
-  | Method { owner; _ } | Member_constant { owner; _ } | Default { owner; _ } -> is_resolved owner
-  | Impl { trait; for_type; _ } | Law_proof { trait; for_type; _ } ->
-      is_resolved_reference trait && is_resolved for_type
+  | Method { owner; _ }
+  | Member_constant { owner; _ }
+  | Default { owner; _ }
+  | Law_proof { owner; _ } ->
+      is_resolved owner
+  | Impl { trait; for_type; _ } -> is_resolved_reference trait && is_resolved for_type
   | Unresolved _ -> false
 
 and is_resolved_reference { path; arguments; associated } =
@@ -92,8 +97,7 @@ and is_resolved_argument = function
 let rec show_name = function
   | Top { name; _ } | Test { name; _ } -> name
   | Impl { trait; for_type; _ } -> show_name trait.path ^ " for " ^ show_name for_type
-  | Law_proof { trait; law; for_type; _ } ->
-      show_name trait.path ^ "." ^ law ^ " for " ^ show_name for_type
+  | Law_proof { law; _ } -> law
   | Unresolved { names; _ } -> String.concat "." names
   | Method { name; _ } | Member_constant { name; _ } | Default { name; _ } -> name
 
@@ -107,9 +111,7 @@ let rec show = function
       Printf.sprintf "%s.impl %s for %s" (show_module module_) (show_reference trait)
         (show for_type)
   | Test { module_; name } -> Printf.sprintf "%s.test %S" (show_module module_) name
-  | Law_proof { module_; trait; law; for_type } ->
-      Printf.sprintf "%s.proof %s.%s for %s" (show_module module_) (show_reference trait) law
-        (show for_type)
+  | Law_proof { owner; law } -> Printf.sprintf "%s.proof %s" (show owner) law
   | Unresolved { names; _ } -> String.concat "." names
 
 and show_reference { path; arguments; associated } =

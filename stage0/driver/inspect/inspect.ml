@@ -91,7 +91,8 @@ let read_goal ~path ~read_trait (written : written) =
   in
   match (written.definition.kind, path) with
   | Theorem { clauses; _ }, _ | Function { signature = { clauses; _ }; _ }, _ -> of_clauses clauses
-  | Law_proof _, Path.Law_proof { trait = { path = trait_path; _ }; law; _ } -> (
+  | Law_proof _, Path.Law_proof { owner = Path.Impl { trait = { path = trait_path; _ }; _ }; law }
+    -> (
       match
         Option.bind (read_trait trait_path) (fun trait ->
             Option.map (fun law -> (trait, law)) (find_law trait law))

@@ -1802,51 +1802,6 @@ let replace_module_impls store ~package ~module_ impls =
         ])
     impls
 
-type law_proof = { definition : int; module_ : int; trait : int; law : string; type_ : int }
-
-let list_law_proofs store schema ~package ~trait ~law ~type_ =
-  Sql.list_rows store.sql
-    (Printf.sprintf
-       "SELECT definition FROM %s.law_proof WHERE package = ?1 AND trait = ?2 AND law = ?3 AND \
-        type = ?4"
-       (name_schema schema))
-    [ Text package; Integer trait; Text law; Integer type_ ]
-    (fun row -> Sql.read_integer row 0)
-
-let replace_module_law_proofs store ~package ~module_ law_proofs =
-  let before =
-    Sql.list_rows store.sql
-      "SELECT definition, trait, law, type FROM main.law_proof WHERE module = ?1"
-      [ Integer module_ ] (fun row ->
-        {
-          definition = Sql.read_integer row 0;
-          module_;
-          trait = Sql.read_integer row 1;
-          law = Sql.read_text row 2;
-          type_ = Sql.read_integer row 3;
-        })
-  in
-  let list_missing_from others rows = List.filter (fun row -> not (List.mem row others)) rows in
-  match list_missing_from law_proofs before @ list_missing_from before law_proofs with
-  | [] -> []
-  | differing ->
-      Sql.run store.sql "DELETE FROM main.law_proof WHERE module = ?1" [ Integer module_ ];
-      List.iter
-        (fun (law_proof : law_proof) ->
-          Sql.run store.sql
-            "INSERT OR REPLACE INTO main.law_proof (definition, package, module, trait, law, type) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-            [
-              Integer law_proof.definition;
-              Text package;
-              Integer law_proof.module_;
-              Integer law_proof.trait;
-              Text law_proof.law;
-              Integer law_proof.type_;
-            ])
-        law_proofs;
-      differing
-
 let has_module store schema ~module_ =
   let schema = name_schema schema in
   Sql.has_row store.sql
