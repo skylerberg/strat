@@ -9,11 +9,10 @@ type checked = {
 
 type contract = { checked : checked; counts : Form.counts }
 
-val check_contract :
-  Lookups.t -> Names.key -> (contract * Catalog.diagnostic list, Catalog.diagnostic list) result
+type 'value outcome = {
+  result : ('value * Catalog.diagnostic list, Catalog.diagnostic list) result;
+  used_imports : string list;
+}
 
-val check_body :
-  Lookups.t ->
-  Names.key ->
-  contract ->
-  (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
+val check_contract : Lookups.t -> Names.key -> contract outcome
+val check_body : Lookups.t -> Names.key -> contract -> checked outcome

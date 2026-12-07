@@ -233,23 +233,16 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
             List.map
               (fun ((_, declaration) : _ * Names.declaration) -> declaration.key)
               (list_written schema (Of_container id))));
-    list_traits_declaring =
-      (fun package name ->
-        note Traits_declaring (Ids.of_package package) name;
-        let traits =
-          List.sort
-            (fun (_, left) (_, right) -> compare left right)
-            (List.map
-               (fun (trait, file, position) ->
-                 ((decode_key trait).path, (decode_file file, position)))
-               (Store.list_containers_of_member store (locate package)
-                  ~package:(Path.show_package package) ~member:name
-                  ~container_kind:(rank kinds Trait)))
-        in
-        List.fold_left
-          (fun distinct (trait, _) ->
-            if List.exists (Path.equal trait) distinct then distinct else distinct @ [ trait ])
-          [] traits);
+    list_module_traits =
+      (fun module_ ->
+        let module_id = Ids.of_module module_ in
+        note Module_traits module_id "";
+        List.filter_map
+          (fun (declaration : Names.declaration) ->
+            if declaration.kind = Trait && declaration.key.ordinal = 0 then
+              Some (declaration.key.path, declaration.visibility)
+            else None)
+          (list_sorted (locate module_.package) (Of_module module_id)));
     list_impls_of_type =
       (fun package type_ ->
         let id = Ids.of_path type_ in
@@ -294,38 +287,20 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
   @ list_differing "entry" [ "module"; "name" ] (function
     | [| Integer module_; Text name |] -> [ (Kind.Entry, module_, name) ]
     | _ -> fail "entry")
-  @ list_differing "definition" [ "id"; "package"; "module"; "kind"; "member"; "container"; "file" ]
-      (function
-      | [| Integer id; Text package; Integer module_; Integer kind; member; container; file |] ->
-          let package = Store.identify package in
-          let name_members container_id =
-            List.concat_map
-              (fun schema ->
-                List.filter_map
-                  (fun (row : Store.definition) -> row.member)
-                  (Store.list_definitions store schema (Of_container container_id)))
-              schemas
-          in
-          List.map
-            (fun (lookup : Kind.lookup) -> (lookup, id, ""))
-            [ Declaration; Tree; Text; Place; Imports; Container ]
-          @ [ (Kind.Module_declarations, module_, "") ]
-          @ List.map
-              (fun container -> (Kind.Contained, container, ""))
-              (Option.to_list (read_optional "definition" container))
-          @ List.map
-              (fun file -> (Kind.File_declarations, file, ""))
-              (Option.to_list (read_optional "definition" file))
-          @ (if kind = rank kinds Method then
-               match member with
-               | Text member -> [ (Kind.Traits_declaring, package, member) ]
-               | _ -> []
-             else [])
-          @
-          if kind = rank kinds Trait then
-            List.map (fun member -> (Kind.Traits_declaring, package, member)) (name_members id)
-          else []
-      | _ -> fail "definition")
+  @ list_differing "definition" [ "id"; "module"; "kind"; "container"; "file" ] (function
+    | [| Integer id; Integer module_; Integer kind; container; file |] ->
+        List.map
+          (fun (lookup : Kind.lookup) -> (lookup, id, ""))
+          [ Declaration; Tree; Text; Place; Imports; Container ]
+        @ [ (Kind.Module_declarations, module_, "") ]
+        @ List.map
+            (fun container -> (Kind.Contained, container, ""))
+            (Option.to_list (read_optional "definition" container))
+        @ List.map
+            (fun file -> (Kind.File_declarations, file, ""))
+            (Option.to_list (read_optional "definition" file))
+        @ if kind = rank kinds Trait then [ (Kind.Module_traits, module_, "") ] else []
+    | _ -> fail "definition")
   @ list_differing "syntax" [ "definition" ] (function
     | [| Integer definition |] -> [ (Kind.Tree, definition, "") ]
     | _ -> fail "syntax")
@@ -479,24 +454,10 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
                  (fun (row : Store.definition) -> row.key)
                  (Store.list_definitions store Main (Of_container container)))))
       row.container;
-    if row.kind = rank kinds Trait then begin
-      let consider_member member =
-        consider Traits_declaring (Ids.of_package package) member (fun () ->
-            Obj.repr (lookups.list_traits_declaring package member))
-      in
-      List.iter
-        (fun (contained : Store.definition) -> Option.iter consider_member contained.member)
-        (Store.list_definitions store Main (Of_container row.id));
-      List.iter
-        (fun ((contained : Store.definition), _) ->
-          if contained.container = Some row.id then Option.iter consider_member contained.member)
-        rows
-    end;
-    match (key.path, row.member) with
-    | Method _, Some member ->
-        consider Traits_declaring (Ids.of_package package) member (fun () ->
-            Obj.repr (lookups.list_traits_declaring package member))
-    | Test { name; _ }, _ ->
+    if row.kind = rank kinds Trait then
+      consider Module_traits module_id "" (fun () -> Obj.repr (lookups.list_module_traits module_));
+    match key.path with
+    | Test { name; _ } ->
         consider Tests (Ids.of_package package) name (fun () ->
             Obj.repr (list_tests store package name))
     | _ -> ()

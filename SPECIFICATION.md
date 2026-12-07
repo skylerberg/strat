@@ -3098,25 +3098,42 @@ type Priority =
 
 ### Method lookup
 
-- Dot-call lookup searches the receiver's inherent methods plus trait
-  methods implemented for the type from the standard library, the calling
-  package, and its direct manifest dependencies. Traits need not be
-  imported.
+- Dot-call lookup (`receiver.method(...)`) and type-qualified lookup
+  (`Type.method`) search the type's inherent methods and its in-scope trait
+  methods.
+- For a type parameter or associated-type projection, the in-scope traits
+  are its bounds and their supertraits.
+- For a concrete type `T` in a file of module `M`, a visible trait `Tr`
+  implemented for `T` is in scope if at least one of the following holds:
+  1. `Tr` is in the [prelude](#the-prelude).
+  2. `Tr` is declared in `M`.
+  3. `Tr` is declared in a module imported by the file via `use`.
+  4. The `impl Tr for T` (written or derived) is declared in `T`'s own
+     module (for `view T`, `T`'s own module).
+  5. `Tr` is a supertrait of another visible trait implemented for `T` that
+     is in scope by rules 1–4.
+- Syntax-directed trait uses — operators, indexing (`[]`), `for` loops,
+  collection literals, and tagged templates — resolve their traits without
+  requiring `use`. Qualified trait calls (`mod.Trait.method(x)`) resolve by
+  path and require no `use`.
 - Lookup considers only methods and traits visible in the calling module
   ([Visibility](#visibility)), skipping inaccessible candidates.
 - A view inherits its viewed type's read-only methods. An `Array` inherits
   `List`'s `self` and `mut self` methods for any name not defined by `Array`
-  itself or its traits, passing the full range `values[..]` as receiver (so
-  `values.contains(1)` is `List.contains(values[..], item: 1)`). In the
-  conflict rules below, these `List` methods count as `Array`'s inherent
-  methods.
+  itself or its in-scope traits, passing the full range `values[..]` as
+  receiver (so `values.contains(1)` is `List.contains(values[..], item: 1)`).
+  In the conflict rule below, these `List` methods count as `Array`'s
+  inherent methods.
 - Qualified calls (`String.trim(name)`) pass `self` as the first unlabeled
   argument.
-- Ambiguous dot-calls across unrelated traits are an error, resolved via
-  qualified syntax (`Ordered.compare(first, second)`). A subtrait and its
-  supertrait do not conflict.
-- No module may see both an inherent method and a trait method on the same
-  type with the same name.
+- Ambiguous dot-calls and type-qualified lookups across unrelated in-scope
+  traits are an error, resolved via qualified syntax
+  (`Ordered.compare(first, second)`). A subtrait and its supertrait do not
+  conflict.
+- An `impl` cannot give a type a trait method with the same name as an
+  inherent method or member constant visible in the `impl`'s module. When a
+  type's private inherent method and an imported trait method share a name
+  in the type's module, the inherent method takes precedence.
 
 ## Tests
 
@@ -3417,7 +3434,9 @@ let settings = json.parse(text)?
   definition of the module, and not from the prelude is written with its
   module.
 - A `use` belongs to its file. Each file of a module imports the modules it
-  names.
+  names, and brings those modules' visible traits into dot-call and
+  type-qualified method lookup ([Method lookup](#method-lookup)). A `use`
+  that only brings a trait method into scope counts as used.
 - There are no import aliases. A full path works without a `use`, and
   importing two modules with the same last name is an error.
 

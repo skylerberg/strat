@@ -3228,3 +3228,157 @@ let () =
       expect_one_diagnostic Fixtures.Infer.view_field_lent_without_mut_keyword "types.wrong_mode");
   Harness.test "a mut match on a mutable map entry binds mutable fields" (fun () ->
       expect_fine Fixtures.Infer.mut_match_on_a_mutable_map_entry)
+
+let () =
+  let ext = ("app.ext", Fixtures.Infer.scoped_extension_trait) in
+  let ext_other = ("app.ext_other", Fixtures.Infer.scoped_second_extension_trait) in
+  let hierarchy =
+    [
+      ("app.base", Fixtures.Infer.scoped_supertrait_base);
+      ("app.derived", Fixtures.Infer.scoped_supertrait_derived);
+      ("app.things", Fixtures.Infer.scoped_home_types);
+    ]
+  in
+  let make_caller ?(imports = "") ?(signature = "fn f(x: Int64) -> Int64") body =
+    Printf.sprintf "%s%s {\n  %s\n}\n" imports signature body
+  in
+  Harness.test "dot-calls and type-qualified lookups reject unimported extension traits" (fun () ->
+      expect_one_diagnostic ~others:[ ext ] (make_caller "x.doubled()") "types.unknown_member";
+      expect_one_diagnostic ~others:[ ext ]
+        (make_caller ~signature:"fn f() -> Int64" "Int64.unit()")
+        "types.unknown_member";
+      expect_one_diagnostic ~others:[ ext ]
+        (make_caller ~signature:"fn f() -> fn(Int64) -> Int64" "Int64.doubled")
+        "types.unknown_member");
+  Harness.test "importing a trait module brings its methods into scope and counts as used"
+    (fun () ->
+      expect_no_diagnostics
+        [ ext; ("app.main", make_caller ~imports:"use app.ext\n\n" "x.doubled()") ];
+      expect_no_diagnostics
+        [
+          ext;
+          ( "app.main",
+            make_caller ~imports:"use app.ext\n\n" ~signature:"fn f() -> Int64" "Int64.unit()" );
+        ];
+      expect_no_diagnostics
+        [
+          ext;
+          ( "app.main",
+            make_caller ~imports:"use app.ext\n\n" ~signature:"fn f() -> fn(Int64) -> Int64"
+              "Int64.doubled" );
+        ];
+      expect_no_diagnostics
+        [
+          ext;
+          ( "app.main",
+            make_caller ~imports:"use app.ext\n\n"
+              ~signature:"fn f(x: Int64) -> Int64\n  requires x.doubled() == x" "x" );
+        ]);
+  Harness.test "a qualified trait call works without importing the trait's module" (fun () ->
+      expect_no_diagnostics [ ext; ("app.main", make_caller "app.ext.Extended.doubled(x)") ]);
+  Harness.test
+    "importing one of two extension traits resolves unambiguously; importing both is ambiguous"
+    (fun () ->
+      expect_no_diagnostics
+        [ ext; ext_other; ("app.main", make_caller ~imports:"use app.ext\n\n" "x.doubled()") ];
+      expect_one_diagnostic ~others:[ ext; ext_other ]
+        (make_caller ~imports:"use app.ext\nuse app.ext_other\n\n" "x.doubled()")
+        "types.ambiguous_method");
+  Harness.test "a trait import belongs only to the file that writes use" (fun () ->
+      let packages =
+        Support.setup
+          [
+            ext;
+            ("app.main/with_use", make_caller ~imports:"use app.ext\n\n" "x.doubled()");
+            ("app.main/without_use", make_caller ~signature:"fn g(x: Int64) -> Int64" "x.doubled()");
+          ]
+      in
+      (match check packages (Support.parse_file "app.main/with_use") with
+      | [] -> ()
+      | reported -> Harness.fail "with_use: %s" (String.concat "; " (Support.list_codes reported)));
+      match Support.list_codes (check packages (Support.parse_file "app.main/without_use")) with
+      | [ "types.unknown_member" ] -> ()
+      | reported -> Harness.fail "without_use: %s" (String.concat "; " reported));
+  Harness.test
+    "written and derived impls in the type's own module are in scope without importing the trait"
+    (fun () ->
+      expect_no_diagnostics
+        (hierarchy
+        @ [
+            ( "app.main",
+              make_caller ~imports:"use app.things\n\n"
+                ~signature:"fn f(thing: things.Thing, viewed: view things.Thing) -> Int64"
+                "thing.base_value() + viewed.base_value() + things.Thing.base_value(thing)" );
+          ]);
+      expect_no_diagnostics
+        (hierarchy
+        @ [
+            ( "app.main",
+              make_caller ~imports:"use app.things\n\n"
+                ~signature:
+                  "fn f[Sink: standard.serialization.Serializer](thing: things.Thing, sink: mut \
+                   Sink)"
+                "thing.serialize(mut sink)" );
+          ]);
+      expect_one_diagnostic ~others:hierarchy
+        (make_caller ~imports:"use app.base\nuse app.things\n\n"
+           ~signature:"fn f(thing: things.Thing) -> Int64" "thing.base_value()")
+        "resolve.unused_import");
+  Harness.test "supertraits of in-scope traits are in scope only when the subtrait impl holds"
+    (fun () ->
+      expect_no_diagnostics
+        (hierarchy @ [ ("app.main", make_caller ~imports:"use app.derived\n\n" "x.base_value()") ]);
+      expect_one_diagnostic ~others:hierarchy (make_caller "x.base_value()") "types.unknown_member";
+      expect_no_diagnostics
+        (hierarchy
+        @ [
+            ( "app.main",
+              make_caller ~imports:"use app.things\n\n"
+                ~signature:"fn f(sub: things.SubThing) -> Int64" "sub.base_value()" );
+          ]);
+      let packages =
+        Support.setup
+          (hierarchy
+          @ [
+              ( "app.main",
+                "use app.derived\n\n\
+                 type PlainBox(value: Int64)\n\n\
+                 fn f(items: List[PlainBox]) -> Int64 {\n\
+                \  items.base_value()\n\
+                 }\n" );
+            ])
+      in
+      let codes = Support.list_codes (check packages (Support.parse_file "app.main")) in
+      if not (List.mem "types.unknown_member" codes) then
+        Harness.fail "expected types.unknown_member, got [%s]" (String.concat "; " codes));
+  Harness.test "a private inherent method takes precedence over an imported extension trait"
+    (fun () ->
+      let packages =
+        Support.setup
+          [
+            ("app.ext_shape", Fixtures.Infer.scoped_extension_on_shape);
+            ("app.shapes", Fixtures.Infer.scoped_shape_importing_extension);
+          ]
+      in
+      let file = Support.parse_file "app.shapes" in
+      (match check packages file with
+      | [] -> ()
+      | reported -> Harness.fail "%s" (String.concat "; " (Support.list_codes reported)));
+      let callees =
+        List.concat_map
+          (fun (declaration : Names.declaration) ->
+            match declaration.key.path with
+            | Top { name = "f"; _ } ->
+                List.filter_map
+                  (fun (node : Core.expression) ->
+                    match node.kind with Call { callee; _ } -> Some callee.target | _ -> None)
+                  (Support.collect_core_nodes packages declaration.key).expressions
+            | _ -> [])
+          (Support.list_declarations packages file.module_)
+      in
+      match callees with
+      | [
+       Function { path = Method { name = "measure"; _ }; _ }; Trait_method { name = "measure"; _ };
+      ] ->
+          ()
+      | _ -> Harness.fail "unexpected callees for inherent vs imported extension trait")

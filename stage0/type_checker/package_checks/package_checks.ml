@@ -132,8 +132,8 @@ let check_method_names (lookups : Lookups.t) (declaration : Names.declaration)
         | Some key ->
             let member_declaration = lookups.names.read_declaration key in
             if
-              Names.is_visible_to_package ~package:declaration.key.module_.package
-                member_declaration.key.module_ member_declaration.visibility
+              Names.is_visible ~from:declaration.key.module_ member_declaration.key.module_
+                member_declaration.visibility
             then Some key
             else None
         | None -> None
