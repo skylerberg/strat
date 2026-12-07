@@ -1014,6 +1014,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
   in
   let rec fact_need fact symbols =
     match fact with
+    | Boolean false -> `Always
     | Operation (Implies, [ _; (Forall _ as inner) ]) -> fact_need inner symbols
     | Forall _ when is_written fact -> `Any_symbol symbols
     | Forall (variables, trigger, body) -> (
@@ -1072,8 +1073,9 @@ let prune ~find_signature ~list_axioms ~is_written query =
   Array.iteri
     (fun index (_, need) ->
       match need with
+      | `Always -> ready_facts := index :: !ready_facts
       | `Any_symbol symbols ->
-          if symbols = [] || List.exists (Symbol_table.mem reached) symbols then
+          if List.exists (Symbol_table.mem reached) symbols then
             ready_facts := index :: !ready_facts
           else
             let registered = Symbol_table.create (max 4 (List.length symbols)) in
