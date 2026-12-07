@@ -2350,4 +2350,10 @@ let () =
       expect_one_diagnostic Fixtures.Ownership.call_mutating_list_beside_element_alias
         "ownership.conflicting_loan");
   Harness.test "a call can pass disjoint variant fields from `match mut` when one is `mut`"
-    (fun () -> expect_fine Fixtures.Ownership.call_mutating_disjoint_variant_fields)
+    (fun () -> expect_fine Fixtures.Ownership.call_mutating_disjoint_variant_fields);
+  Harness.test "a `match mut` scrutinee cannot be passed beside its binding passed `mut`" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.match_mut_scrutinee_passed_beside_its_binding
+        "ownership.conflicting_loan");
+  Harness.test "a let view of a place conflicts with mut of its owner in the same call" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.let_view_of_a_place_passed_beside_mut_of_its_owner
+        "ownership.conflicting_loan")

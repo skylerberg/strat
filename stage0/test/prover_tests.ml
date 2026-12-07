@@ -5801,3 +5801,14 @@ let () =
           ("app.lib", Fixtures.Prover.meter_with_a_hidden_field);
           ("app.main", Fixtures.Prover.loop_modifying_a_hidden_field);
         ])
+
+let () =
+  Harness.test "a constructor checks the type invariant of a mutated argument" (fun () ->
+      expect_not_proven Fixtures.Prover.constructor_argument_checks_broken_invariant
+        "prover.invariant");
+  Harness.test "a type checks its second invariant clause" (fun () ->
+      expect_not_proven Fixtures.Prover.second_type_invariant_clause_checked "prover.invariant");
+  Harness.test "a nested recursive type constructor proves its type invariant" (fun () ->
+      expect_proven Fixtures.Prover.recursive_type_validity_proves_for_nested_constructor);
+  Harness.test "a generic impl law proof does not assume the law it proves" (fun () ->
+      expect_not_proven Fixtures.Prover.generic_impl_law_proof_does_not_assume_self "prover.law")
