@@ -339,6 +339,28 @@ let () =
       in
       if List.length hash_law_queries <> 3 then
         Harness.fail "expected 3 Hash law obligations, got %d" (List.length hash_law_queries));
+  Harness.test
+    "an inductive law collapses fieldless variants into one case and leaves one-parameter laws \
+     unsplit" (fun () ->
+      let source = Fixtures.Prover.recursive_sum_with_fieldless_and_payload_variants in
+      expect_proven source;
+      let database = Support.make_database (Support.setup [ ("app.main", source) ]) in
+      let queries =
+        Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ])
+      in
+      let count_law prefix =
+        List.length
+          (List.filter
+             (fun ((site : Database.proof_site), _) ->
+               site.code = "prover.law" && String.starts_with ~prefix site.shows)
+             queries)
+      in
+      let reflexive = count_law "The law `Equal.reflexive`"
+      and symmetric = count_law "The law `Equal.symmetric`"
+      and transitive = count_law "The law `Equal.transitive`" in
+      if (reflexive, symmetric, transitive) <> (1, 3, 3) then
+        Harness.fail "expected (1, 3, 3) law obligations, got (%d, %d, %d)" reflexive symmetric
+          transitive);
   Harness.test "an induction on size proves no law that fails for the smallest values" (fun () ->
       expect_codes Fixtures.Prover.tree_equal_stating_an_order_of_values
         [ "prover.law"; "prover.law" ]);
