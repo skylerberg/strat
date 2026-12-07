@@ -532,6 +532,29 @@ let () =
       then Codegen_support.fail "expected short hashed type name, got %S" pair_name;
       if not (String.includes ~affix:expected c_file) then
         Codegen_support.fail "no %S in:\n%s" expected c_file);
+  Codegen_support.test "byte constants emit inline C string literals with no static array"
+    (fun () ->
+      let printer =
+        Codegen_support.define_function "printer"
+          (Codegen_support.function_ []
+             [
+               Codegen_support.block
+                 [
+                   Echo
+                     {
+                       text = Constant (Bytes "index out of bounds");
+                       length = Lowered.make_uint64_constant 19;
+                       site = { definition = Codegen_support.definition "printer"; offset = 0 };
+                     };
+                 ]
+                 (Return None);
+             ])
+      in
+      let c_file = render_c_file (Codegen_support.make_shape_env ()) [ (printer, External) ] in
+      if not (String.includes ~affix:"((void *)\"index out of bounds\")" c_file) then
+        Codegen_support.fail "expected inline string literal in:\n%s" c_file;
+      if String.includes ~affix:"static const uint8_t" c_file then
+        Codegen_support.fail "unexpected static byte array in:\n%s" c_file);
   Codegen_support.test "emitting the same program twice gives the same C" (fun () ->
       let program = [ (bump, Emit_c.External) ] in
       Codegen_support.expect_string
@@ -630,7 +653,6 @@ let () =
             (Emit_c.For_testing.render_name ~item:greet part)
             (Emit_c.make_symbol (Codegen_support.code_item function_name)))
         [
-          (Byte_constant 0, "greet_bytes_0");
           (Static 0, "greet_static_0");
           (Nested_function 0, "greet_Nested_0");
           (Nested_body 0, "greet_Nested_0_body");

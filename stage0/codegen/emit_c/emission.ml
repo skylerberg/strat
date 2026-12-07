@@ -1,9 +1,9 @@
 type t = {
   types : C_types.t;
   item : Lowered.Item.t;
-  bytes : (string, int) Hashtbl.t;
   mutable references : Lowered.Item.t list;
   mutable sites : Lowered.site list;
+  mutable development_sites : Lowered.site list;
   mutable capabilities : Path.t list;
   mutable prototypes : (C_text.t * C_text.t) list;
   mutable statics : C_text.t list;
@@ -18,9 +18,9 @@ let create env ~item =
   {
     types = C_types.create env ~owner:(Some item);
     item;
-    bytes = Hashtbl.create 16;
     references = [];
     sites = [];
+    development_sites = [];
     capabilities = [];
     prototypes = [];
     statics = [];
@@ -43,8 +43,9 @@ let render_called_item emission item =
   emission.called <- add_once ~equal:Lowered.Item.equal item emission.called;
   render_item emission item
 
-let render_site emission site : C_text.t =
-  emission.sites <- site :: emission.sites;
+let render_site ?(development_only = false) emission site : C_text.t =
+  if development_only then emission.development_sites <- site :: emission.development_sites
+  else emission.sites <- site :: emission.sites;
   Concat [ Text "&"; Name (Site site) ]
 
 let render_capability emission capability : C_text.t =
@@ -60,14 +61,6 @@ let declare_prototype emission symbol declaration =
   if not (List.mem_assoc symbol emission.prototypes) then
     emission.prototypes <- (symbol, declaration) :: emission.prototypes
 
-let render_bytes_name emission text : C_text.t =
-  match Hashtbl.find_opt emission.bytes text with
-  | Some index -> Name (Byte_constant index)
-  | None ->
-      let index = Hashtbl.length emission.bytes in
-      Hashtbl.replace emission.bytes text index;
-      Name (Byte_constant index)
-
 let use_helper emission helper : C_text.t =
   emission.helpers_used <- add_once ~equal:( = ) helper emission.helpers_used;
   Name (Helper helper)
@@ -78,8 +71,3 @@ let add_static emission render : C_text.t =
   name
 
 let list_references emission = List.rev emission.references
-
-let list_bytes emission =
-  List.sort
-    (fun (first, _) (second, _) -> Int.compare first second)
-    (Hashtbl.fold (fun text index entries -> (index, text) :: entries) emission.bytes [])

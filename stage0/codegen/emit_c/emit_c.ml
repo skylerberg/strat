@@ -15,7 +15,10 @@ let item (fragment : fragment) = fragment.item
 let references (fragment : fragment) = fragment.references
 let reads_seed (fragment : fragment) = fragment.reads_seed
 let called (fragment : fragment) = fragment.called
-let sites (fragment : fragment) = fragment.sites
+
+let sites (fragment : fragment) =
+  List.sort_uniq compare (fragment.sites @ fragment.development_sites)
+
 let failures (fragment : fragment) = fragment.failures
 let hash (fragment : fragment) = fragment.hash
 
@@ -106,18 +109,6 @@ type position = { file : string; line : int; column : int }
 
 let generated_file = "<generated>"
 
-let render_string_literal text =
-  let buffer = Buffer.create (String.length text + 2) in
-  Buffer.add_char buffer '"';
-  String.iter
-    (fun character ->
-      if character = '"' || character = '\\' || character < ' ' || character > '~' then
-        Buffer.add_string buffer (Printf.sprintf "\\%03o" (Char.code character))
-      else Buffer.add_char buffer character)
-    text;
-  Buffer.add_char buffer '"';
-  Buffer.contents buffer
-
 type presumed_location = { presumed_file : string; presumed_line : int }
 
 type line_writer = {
@@ -134,7 +125,7 @@ let write_line_control writer ~file ~line =
   if is_same_file then Buffer.add_string writer.buffer (Printf.sprintf "#line %d\n" line)
   else
     Buffer.add_string writer.buffer
-      (Printf.sprintf "#line %d %s\n" line (render_string_literal file));
+      (Printf.sprintf "#line %d %s\n" line (C_values.render_string_literal file));
   writer.presumed <- Some { presumed_file = file; presumed_line = line }
 
 let place_line writer (site : Lowered.site option) =
@@ -146,7 +137,7 @@ let place_line writer (site : Lowered.site option) =
       if presumed <> Some { presumed_file = file; presumed_line = line } then
         write_line_control writer ~file ~line
 
-let write_segment writer ({ site; text } : C_text.segment) =
+let write_segment writer ({ site; text; _ } : C_text.segment) =
   let length = String.length text in
   let rec write_from start =
     if start < length then begin
@@ -238,10 +229,7 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
         "#define TRUSS_UNREACHABLE() truss_runtime_compiler_bug()\n\
          #define TRUSS_CHECK_OBLIGATION(violation, message, length, site, trace) ((violation) ? \
          truss_runtime_panic(message, length, site, trace) : (void)0)\n"
-    | Release ->
-        "#define TRUSS_UNREACHABLE() __builtin_unreachable()\n\
-         #define TRUSS_CHECK_OBLIGATION(violation, message, length, site, trace) \
-         ((void)(violation), (void)(message), (void)(length), (void)(site), (void)(trace))\n");
+    | Release -> "#define TRUSS_UNREACHABLE() __builtin_unreachable()\n");
   let helpers_used =
     List.concat_map (fun ((fragment : fragment), _) -> fragment.helpers) fragments
   in
@@ -304,13 +292,18 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
                layout.alignment))
         layout)
     keys;
+  let fragment_sites (fragment : fragment) =
+    match profile with
+    | Development -> fragment.sites @ fragment.development_sites
+    | Release -> fragment.sites
+  in
   List.iter
     (fun site ->
       Buffer.add_string buffer
         (Printf.sprintf "extern const struct truss_site %s;\n"
            (Mangling.render_reference (Site site))))
     (List.sort_uniq compare
-       (List.concat_map (fun ((fragment : fragment), _) -> fragment.sites) fragments));
+       (List.concat_map (fun ((fragment : fragment), _) -> fragment_sites fragment) fragments));
   List.iter
     (fun capability ->
       Buffer.add_string buffer
@@ -326,7 +319,7 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
     (fun ((fragment : fragment), _) -> Buffer.add_string buffer fragment.definition)
     fragments;
   let list_segments (text : Fragment.function_text) : C_text.segment list =
-    { site = text.opening; text = text.header } :: text.body
+    { site = text.opening; is_development_only = false; text = text.header } :: text.body
   in
   match profile with
   | Development ->
@@ -346,8 +339,15 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
           is_at_line_start = true;
         }
       in
-      write_segment writer { site = None; text = Buffer.contents buffer };
-      List.iter (fun text -> List.iter (write_segment writer) (list_segments text)) function_texts;
+      write_segment writer
+        { site = None; is_development_only = false; text = Buffer.contents buffer };
+      List.iter
+        (fun text ->
+          List.iter
+            (fun (segment : C_text.segment) ->
+              if not segment.is_development_only then write_segment writer segment)
+            (list_segments text))
+        function_texts;
       Buffer.contents writer.buffer
 
 let list_copies ~is_worked_on ~find_fragment (fragment : fragment) =
@@ -405,8 +405,8 @@ let render_sites_file ~resolve_position:resolve sites =
     (C_runtime.runtime_declarations
      :: List.map
           (fun (file, symbol) ->
-            Printf.sprintf "static const uint8_t %s%s;\n" symbol
-              (C_values.render_bytes_initializer file))
+            Printf.sprintf "static const uint8_t %s[] = %s;\n" symbol
+              (C_values.render_string_literal file))
           file_symbols
     @ List.map
         (fun (site, (position : position)) ->
