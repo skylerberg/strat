@@ -4,7 +4,7 @@ let find_syntax path =
   match (Filename.basename path, Filename.extension path) with
   | _, (".ml" | ".mli") -> Some Ocaml
   | _, ".mly" -> Some (Markers [ "/*"; "//"; "(*" ])
-  | _, (".c" | ".js") -> Some (Markers [ "/*"; "//" ])
+  | _, (".c" | ".js" | ".rs") -> Some (Markers [ "/*"; "//" ])
   | _, ".css" -> Some (Markers [ "/*" ])
   | _, (".html" | ".md") -> Some (Markers [ "<!--" ])
   | ("dune" | "dune-project"), _ -> Some (Markers [ ";"; "#|" ])
