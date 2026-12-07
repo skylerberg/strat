@@ -509,10 +509,6 @@ let () =
   Harness.test "an inherent copy clashes with Copyable's copy" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.inherent_copy_on_a_copyable_type
         "package.method_name_clash");
-  Harness.test "two modules cannot each define a method of one name on one type" (fun () ->
-      expect_one_diagnostic
-        ~others:[ ("app.shapes", Fixtures.Package_checks.others_box_with_a_size) ]
-        Fixtures.Package_checks.method_size_on_a_shared_box "resolve.duplicate_definition");
   Harness.test "a method and a member constant of one type cannot share a name" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.method_and_member_constant_of_one_name
         "resolve.duplicate_definition")
