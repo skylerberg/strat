@@ -157,13 +157,10 @@ let check_method_location (state : Checking.state) (head : Syntax.type_head) =
   match owner with
   | Some (Top { module_ = owner_module; name } as owner) -> (
       match state.elaboration.names.symbols.find_entry owner_module name with
-      | Some { kind = Type; visibility; _ } ->
-          if owner_module.package <> state.key.module_.package then
-            Checking.report state
-              (Method_outside_package
-                 { at = Written head.id; owner; package = owner_module.package })
-          else if visibility = Private && owner_module <> state.key.module_ then
-            Checking.report state (Method_outside_module { at = Written head.id; owner })
+      | Some { kind = Type; _ } ->
+          let home = Well_known.locate_home_module owner in
+          if home <> state.key.module_ then
+            Checking.report state (Method_outside_module { at = Written head.id; owner; home })
       | _ -> ())
   | _ -> ()
 

@@ -327,9 +327,8 @@ val find_place : t -> schema -> definition:int -> (string * int) option
 val find_file_order : t -> schema -> definition:int -> (string * int) option
 val find_text : t -> schema -> definition:int -> string option
 val find_definition_key : t -> schema -> id:int -> string option
-val list_path_keys : t -> schema -> path:int -> origin:int -> string list
 
-type declared = { kind : int; visibility : int; is_generic : bool }
+type declared = { kind : int; visibility : int; is_generic : bool; origin : int }
 
 val find_declared : t -> schema -> id:int -> declared option
 

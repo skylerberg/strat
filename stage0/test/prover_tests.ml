@@ -300,6 +300,19 @@ let () =
     "the laws of a derived `Hash` over a sum of fieldless variants and variants with large fields \
      are proven" (fun () ->
       expect_proven Fixtures.Prover.derived_hash_of_a_sum_of_fieldless_and_field_variants);
+  Harness.test "derived Encode law proofs emit no assertion obligations" (fun () ->
+      let database =
+        Support.make_database
+          (Support.setup
+             [ ("app.main", Fixtures.Prover.derived_hash_of_a_sum_of_fieldless_and_field_variants) ])
+      in
+      let assertions =
+        List.filter
+          (fun ((site : Database.proof_site), _) -> site.code = "prover.assertion")
+          (Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ]))
+      in
+      if assertions <> [] then
+        Harness.fail "expected 0 assertion obligations, got %d" (List.length assertions));
   Harness.test "an encoding that skips a field breaks the injective law of `Encode`" (fun () ->
       expect_not_proven Fixtures.Prover.hash_writing_one_of_two_fields "prover.law"
         ~says:"Encode.encoding_is_injective");
@@ -310,6 +323,44 @@ let () =
     (fun () -> expect_proven Fixtures.Prover.derived_laws_over_a_field_whose_type_holds_itself);
   Harness.test "a law proven by induction is proven once for each constructor of its first value"
     (fun () -> expect_proven Fixtures.Prover.derived_ordering_of_paths_with_eight_variants);
+  Harness.test "a derived Hash delegates tiebreak to a derived Ordered, so Hash needs no induction"
+    (fun () ->
+      let source = Fixtures.Prover.recursive_sum_deriving_hash_and_ordered in
+      expect_proven source;
+      let database = Support.make_database (Support.setup [ ("app.main", source) ]) in
+      let queries =
+        Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ])
+      in
+      let hash_law_queries =
+        List.filter
+          (fun ((site : Database.proof_site), _) ->
+            site.code = "prover.law" && String.starts_with ~prefix:"The law `Hash." site.shows)
+          queries
+      in
+      if List.length hash_law_queries <> 3 then
+        Harness.fail "expected 3 Hash law obligations, got %d" (List.length hash_law_queries));
+  Harness.test
+    "an inductive law collapses fieldless variants into one case and leaves one-parameter laws \
+     unsplit" (fun () ->
+      let source = Fixtures.Prover.recursive_sum_with_fieldless_and_payload_variants in
+      expect_proven source;
+      let database = Support.make_database (Support.setup [ ("app.main", source) ]) in
+      let queries =
+        Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ])
+      in
+      let count_law prefix =
+        List.length
+          (List.filter
+             (fun ((site : Database.proof_site), _) ->
+               site.code = "prover.law" && String.starts_with ~prefix site.shows)
+             queries)
+      in
+      let reflexive = count_law "The law `Equal.reflexive`"
+      and symmetric = count_law "The law `Equal.symmetric`"
+      and transitive = count_law "The law `Equal.transitive`" in
+      if (reflexive, symmetric, transitive) <> (1, 3, 3) then
+        Harness.fail "expected (1, 3, 3) law obligations, got (%d, %d, %d)" reflexive symmetric
+          transitive);
   Harness.test "an induction on size proves no law that fails for the smallest values" (fun () ->
       expect_codes Fixtures.Prover.tree_equal_stating_an_order_of_values
         [ "prover.law"; "prover.law" ]);
