@@ -1657,10 +1657,7 @@ let () =
         (find_query Fixtures.Prover.branch_that_reads_identical_sequences ~shows));
   Harness.test "a branch adds nothing to the query of a quantified obligation in its other branch"
     (fun () ->
-      let shows =
-        "`0 <= key && key < self.length()` may not hold for the call to `Sequence.at` that \
-         `first[index]` makes."
-      in
+      let shows = "`forall index in 0..first.length() => first[index] >= 0` may not hold." in
       Harness.expect_string
         ~expected:(find_query Fixtures.Prover.quantified_assertion_beside_an_empty_branch ~shows)
         (find_query Fixtures.Prover.quantified_assertion_beside_a_branch_about_another_sequence
@@ -4803,6 +4800,9 @@ let () =
   let is_assertion (obligation : Prover.Obligation.t) =
     match obligation.obligation with Assertion_may_fail _ -> true | _ -> false
   in
+  let is_requires (obligation : Prover.Obligation.t) =
+    Catalog.Prover_description.find_code obligation.obligation = Requires
+  in
   let expect_obligation_count ~function_name text ~is_counted expected =
     match List.length (List.filter is_counted (list_obligations ~function_name text)) with
     | actual when actual = expected -> ()
@@ -4863,6 +4863,45 @@ let () =
     (fun () ->
       expect_obligation_count ~function_name:"reset_each"
         Fixtures.Prover.bag_reset_in_each_iteration ~is_counted:is_preserved_invariant 0);
+  Harness.test "indexing a sequence by a quantifier bound in `0..length` poses no requires query"
+    (fun () ->
+      expect_obligation_count ~function_name:"every_element_equals_itself"
+        Fixtures.Prover.quantifier_indexing_sequence_within_its_range ~is_counted:is_requires 0);
+  Harness.test "a dead constructor arm in an `ensures` match poses no obligation" (fun () ->
+      expect_obligation_count ~function_name:"empty_lookup"
+        Fixtures.Prover.ensures_matching_option_on_none_return
+        ~is_counted:(fun _ -> true)
+        0);
+  Harness.test "Logic.is and integer self-comparisons fold statically" (fun () ->
+      let value = Logic.Symbol (Logic.Symbol.Variable { label = "value"; numbers = [] }) in
+      if Logic.less_equal value value <> Logic.Boolean true then
+        Harness.fail "less_equal on one term did not fold to true";
+      if Logic.greater_equal value value <> Logic.Boolean true then
+        Harness.fail "greater_equal on one term did not fold to true";
+      if Logic.less value value <> Logic.Boolean false then
+        Harness.fail "less on one term did not fold to false";
+      if Logic.greater value value <> Logic.Boolean false then
+        Harness.fail "greater on one term did not fold to false";
+      let option_type =
+        Types.Named
+          {
+            path = Well_known.make_path Option;
+            arguments = [ Types.Type (Types.make_builtin Integer) ];
+          }
+      in
+      let some_ctor = Logic.Symbol.Constructor { type_ = option_type; variant = Some "Some" }
+      and none_ctor = Logic.Symbol.Constructor { type_ = option_type; variant = Some "None" } in
+      let none_term = Logic.Apply (none_ctor, [])
+      and some_term = Logic.Apply (some_ctor, [ Logic.int 1 ]) in
+      if Logic.is some_ctor some_term <> Logic.Boolean true then
+        Harness.fail "is on the same constructor did not fold to true";
+      if Logic.is some_ctor none_term <> Logic.Boolean false then
+        Harness.fail "is on another constructor did not fold to false";
+      let subject = Logic.Symbol.Variable { label = "subject"; numbers = [] } in
+      if
+        Logic.substitute [ (subject, none_term) ] (Logic.is some_ctor (Logic.Symbol subject))
+        <> Logic.Boolean false
+      then Harness.fail "substitute did not fold is on another constructor");
   Harness.test "an untriggered fact of the standard library is not named" (fun () ->
       let obligations =
         list_obligations ~function_name:"group" Fixtures.Prover.list_index_from_a_map

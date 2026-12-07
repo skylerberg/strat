@@ -140,11 +140,19 @@ let list_children = function
   | Forall (_, triggers, body) -> triggers @ [ body ]
   | Exists (_, body) -> [ body ]
 
+let is constructor argument =
+  match (constructor, argument) with
+  | ( Symbol.Constructor { type_; variant },
+      Apply (Symbol.Constructor { type_ = built_type; variant = built_variant }, _) )
+    when Types.equal type_ built_type ->
+      Boolean (variant = built_variant)
+  | _ -> Is (constructor, argument)
+
 let map_children transform = function
   | (Symbol _ | Integer _ | Boolean _ | Bits _) as term -> term
   | Apply (name, arguments) -> Apply (name, List.map transform arguments)
   | Operation (operator, arguments) -> Operation (operator, List.map transform arguments)
-  | Is (constructor, argument) -> Is (constructor, transform argument)
+  | Is (constructor, argument) -> is constructor (transform argument)
   | Forall (bound, triggers, body) -> Forall (bound, List.map transform triggers, transform body)
   | Exists (bound, body) -> Exists (bound, transform body)
 
@@ -486,6 +494,7 @@ let multiply left right =
 let compare_integers operator holds_for_order left right =
   match (left, right) with
   | Integer x, Integer y -> Boolean (holds_for_order (Z.compare x y))
+  | _ when left == right || left = right -> Boolean (holds_for_order 0)
   | _ -> Operation (operator, [ left; right ])
 
 let less = compare_integers Less (fun order -> order < 0)
@@ -1005,6 +1014,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
   in
   let rec fact_need fact symbols =
     match fact with
+    | Boolean false -> `Always
     | Operation (Implies, [ _; (Forall _ as inner) ]) -> fact_need inner symbols
     | Forall _ when is_written fact -> `Any_symbol symbols
     | Forall (variables, trigger, body) -> (
@@ -1063,6 +1073,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
   Array.iteri
     (fun index (_, need) ->
       match need with
+      | `Always -> ready_facts := index :: !ready_facts
       | `Any_symbol symbols ->
           if List.exists (Symbol_table.mem reached) symbols then
             ready_facts := index :: !ready_facts
