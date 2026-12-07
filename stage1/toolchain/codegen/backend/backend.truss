@@ -10,6 +10,7 @@ use codegen.startup
 use mir.mir
 use standard.files
 use standard.processes
+use standard.tasks
 use standard_library.libc
 use support.path
 use type_checker.interface
@@ -788,9 +789,8 @@ fn Backend.resolve_linked_units(
 }
 
 let unit_batch_size: UInt64 = 64
-let parallel_batch_window: UInt64 = 8
 
-type SortedUnitIndex(symbol: String, index: UInt64)
+type SortedUnit(symbol: String, unit: CompiledUnit)
 
 type StaticCompileJob(
   object_name: String,
@@ -800,19 +800,16 @@ type StaticCompileJob(
   outcome: Result[files.Path, String],
 )
 
-type BatchCompileJob(
-  object_name: String,
-  source_name: String,
-  fragments: List[emit_c.Fragment],
+type BatchOutcome(
+  batch_index: UInt64,
   outcome: Result[files.Path, String],
 )
 
 fn Backend.compile_unit_batches(
   self,
   build_profile: profile.Profile,
-  units: List[CompiledUnit],
-  sorted_indices: List[SortedUnitIndex],
-  unit_file_count: UInt64,
+  all_fragments: List[emit_c.Fragment],
+  sorted_items: List[lowered.Item],
   static_compiled_count: UInt64,
   file_count: UInt64,
   compiled_header: Option[c_compiler.CompiledHeader],
@@ -828,85 +825,110 @@ fn Backend.compile_unit_batches(
   let is_worked_on = self.is_worked_on
   let lowered_items = self.lowered_items
   let use_shared_types = compiled_header is Some(_)
-  var batch_object_paths: List[files.Path] = List.with_capacity(unit_file_count)
-  var batch_compiled_count = static_compiled_count
-  var offset: UInt64 = 0
-  var batch_index: UInt64 = 0
-  while offset < sorted_indices.length() {
-    var batch_jobs: List[BatchCompileJob] = List.with_capacity(parallel_batch_window)
-    while offset < sorted_indices.length() && batch_jobs.length() < parallel_batch_window {
-      let remaining = sorted_indices.length() - offset
-      let count = remaining.min(unit_batch_size)
-      var batch_fragments: List[emit_c.Fragment] = List.with_capacity(count)
-      var single_item_name = ""
-      for position in offset..(offset + count) {
-        let unit_index = sorted_indices[position].index
-        if unit_index < units.length() {
-          let unit = units[unit_index]
-          if count == 1 {
-            single_item_name = lowered.show_item(declaration_table, unit.item)
+  let total_fragments = all_fragments.length()
+  let total_batches = (total_fragments / unit_batch_size).saturating_add(
+    if total_fragments % unit_batch_size == 0 { 0 } else { 1 },
+  )
+  if total_batches == 0 {
+    return Ok([])
+  }
+  let processor_count = Environment.platform().processor_count
+  let worker_count = (if processor_count > 0 { processor_count } else { 1 }).min(total_batches)
+  let next_batch: tasks.Cell[UInt64] = tasks.Cell.new(0)
+  let outcomes = tasks.Channel[BatchOutcome].new(capacity: worker_count * 2)
+  var worker_slots: List[UInt64] = List.with_capacity(worker_count)
+  for worker in 0..worker_count {
+    mut worker_slots.push(worker)
+  }
+  var ordered_outcomes: List[Option[Result[files.Path, String]]] = List.with_capacity(total_batches)
+  for index in 0..total_batches
+    invariant ordered_outcomes.length() == index
+  {
+    mut ordered_outcomes.push(None)
+  }
+  concurrent {
+    {
+      concurrent for _ in worker_slots {
+        while true {
+          let claimed = next_batch.update(fn(cursor: mut UInt64) {
+            let current = cursor
+            if cursor < total_batches {
+              cursor = cursor + 1
+            }
+            current
+          })
+          if claimed >= total_batches {
+            break
           }
-          mut batch_fragments.push(unit.fragment.copy())
+          let start = claimed * unit_batch_size
+          let count = (total_fragments - start).min(unit_batch_size)
+          let end = start + count
+          let source_name = if count == 1 && start < sorted_items.length() {
+            lowered.show_item(declaration_table, sorted_items[start])
+          } else {
+            "batch ${claimed} (${count} items)"
+          }
+          var local_layout_env = memory_layout.LayoutEnvironment.create(
+            compiler.system,
+            compute_shape: fn(shape_type) {
+              lowering.compute_lowering_shape(interface_table, declaration_table, member_table, shape_type)
+            },
+          )
+          let rendered = emit_c.render_units(
+            declaration_table,
+            mut local_layout_env,
+            build_profile,
+            resolve_position: fn(site) {
+              lowering.resolve_position(lowering_context.declaration_table, lowering_context.file_table, site)
+            },
+            is_worked_on: fn(package) { is_worked_on(package) },
+            find_fragment: fn(called) {
+              match lowered_items.get(called) {
+                Some(Ok(Compiled(copy) | Folded(fragment: copy, ..))) => Some(copy.copy())
+                _ => None
+              }
+            },
+            fragments: all_fragments[start..end],
+            use_shared_types: use_shared_types,
+          )
+          let object_path = compiler.objects_directory.join("batch_${claimed}.o")
+          let source = c_compiler.Source(
+            name: own source_name,
+            contents: c_compiler.Contents.Code,
+            text: own rendered,
+          )
+          let outcome = match c_compiler.compile_source(
+            compiler,
+            build_profile,
+            source,
+            object_path,
+            header: compiled_header.copy(),
+          ) {
+            Ok(_) => Ok(own object_path)
+            Err(message) => Err(own message)
+          }
+          let _ = outcomes.send(BatchOutcome(batch_index: claimed, outcome: own outcome))
         }
       }
-      let source_name = if count == 1 {
-        own single_item_name
-      } else {
-        "batch ${batch_index} (${count} items)"
-      }
-      mut batch_jobs.push(BatchCompileJob(
-        object_name: "batch_${batch_index}.o",
-        source_name: own source_name,
-        fragments: own batch_fragments,
-        outcome: Err(""),
-      ))
-      offset += count
-      batch_index += 1
+      outcomes.close()
     }
-    concurrent for job in mut batch_jobs {
-      var local_layout_env = memory_layout.LayoutEnvironment.create(
-        compiler.system,
-        compute_shape: fn(shape_type) {
-          lowering.compute_lowering_shape(interface_table, declaration_table, member_table, shape_type)
-        },
-      )
-      let rendered = emit_c.render_units(
-        declaration_table,
-        mut local_layout_env,
-        build_profile,
-        resolve_position: fn(site) {
-          lowering.resolve_position(lowering_context.declaration_table, lowering_context.file_table, site)
-        },
-        is_worked_on: fn(package) { is_worked_on(package) },
-        find_fragment: fn(called) {
-          match lowered_items.get(called) {
-            Some(Ok(Compiled(copy) | Folded(fragment: copy, ..))) => Some(copy.copy())
-            _ => None
-          }
-        },
-        fragments: job.fragments,
-        use_shared_types: use_shared_types,
-      )
-      let object_path = compiler.objects_directory.join(job.object_name)
-      let source = c_compiler.Source(name: job.source_name.copy(), contents: c_compiler.Contents.Code, text: own rendered)
-      job.outcome = match c_compiler.compile_source(
-        compiler,
-        build_profile,
-        source,
-        object_path,
-        header: compiled_header.copy(),
-      ) {
-        Ok(_) => Ok(own object_path)
-        Err(message) => Err(own message)
+    {
+      var completed = static_compiled_count
+      while outcomes.receive() is Some(entry) {
+        if entry.batch_index < ordered_outcomes.length() {
+          ordered_outcomes[entry.batch_index] = Some(own entry.outcome)
+        }
+        completed = completed.saturating_add(1)
+        report_progress(Progress.Compiling(compiled: completed, total: file_count))
       }
     }
-    batch_compiled_count = batch_compiled_count.saturating_add(batch_jobs.length())
-    report_progress(Progress.Compiling(compiled: batch_compiled_count, total: file_count))
-    for job in own batch_jobs {
-      match own job.outcome {
-        Ok(path) => mut batch_object_paths.push(own path)
-        Err(message) => return Err(own message)
-      }
+  }
+  var batch_object_paths: List[files.Path] = List.with_capacity(total_batches)
+  for slot in own ordered_outcomes {
+    match own slot {
+      Some(Ok(path)) => mut batch_object_paths.push(own path)
+      Some(Err(message)) => return Err(own message)
+      None => return Err("batch compilation ended without producing an object")
     }
   }
   Ok(own batch_object_paths)
@@ -939,25 +961,20 @@ fn Backend.build_executable_from_roots(
       )
     }
   }
-  var sorted_indices: List[SortedUnitIndex] = List.with_capacity(units.length())
-  for index, units_element in units.enumerate() {
-    mut sorted_indices.push(
-      SortedUnitIndex(
-        symbol: emit_c.make_symbol(self.lowering_context.declaration_table, units_element.item),
-        index: index,
-      ),
-    )
+  var sorted_units: List[SortedUnit] = List.with_capacity(units.length())
+  for unit in own units {
+    let symbol = emit_c.make_symbol(self.lowering_context.declaration_table, unit.item)
+    mut sorted_units.push(SortedUnit(symbol: own symbol, unit: own unit))
   }
-  mut sorted_indices.sort_by_stable(fn(left, right) { left.symbol.compare(right.symbol) })
+  mut sorted_units.sort_by_stable(fn(left, right) { left.symbol.compare(right.symbol) })
 
   var all_sites: List[lowered.Site] = []
-  var all_fragments: List[emit_c.Fragment] = List.with_capacity(sorted_indices.length())
-  for sorted_index in sorted_indices {
-    let unit_index = sorted_index.index
-    if unit_index < units.length() {
-      mut all_sites.append_items(units[unit_index].fragment.sites_for_profile(build_profile))
-      mut all_fragments.push(units[unit_index].fragment.copy())
-    }
+  var sorted_items: List[lowered.Item] = List.with_capacity(sorted_units.length())
+  var all_fragments: List[emit_c.Fragment] = List.with_capacity(sorted_units.length())
+  for entry in own sorted_units {
+    mut all_sites.append_items(entry.unit.fragment.sites_for_profile(build_profile))
+    mut sorted_items.push(own entry.unit.item)
+    mut all_fragments.push(own entry.unit.fragment)
   }
 
   let compiler = self.compiler
@@ -997,8 +1014,8 @@ fn Backend.build_executable_from_roots(
       outcome: Err(""),
     ),
   ]
-  let unit_file_count = (sorted_indices.length() / unit_batch_size).saturating_add(
-    if sorted_indices.length() % unit_batch_size == 0 { 0 } else { 1 },
+  let unit_file_count = (all_fragments.length() / unit_batch_size).saturating_add(
+    if all_fragments.length() % unit_batch_size == 0 { 0 } else { 1 },
   )
   let file_count = static_jobs.length().saturating_add(unit_file_count)
   report_progress(Progress.Compiling(compiled: 0, total: file_count))
@@ -1020,12 +1037,12 @@ fn Backend.build_executable_from_roots(
     }
   }
 
-  var object_paths: List[files.Path] = List.with_capacity((units.length() / unit_batch_size) + 4)
+  var object_paths: List[files.Path] = List.with_capacity((all_fragments.length() / unit_batch_size) + 4)
   if !static_object_paths.is_empty() {
     mut object_paths.push(static_object_paths[0].copy())
   }
 
-  if !sorted_indices.is_empty() {
+  if !all_fragments.is_empty() {
     let batch_result = if unit_file_count > 1 {
       var types_layout_env = memory_layout.LayoutEnvironment.create(
         compiler.system,
@@ -1048,9 +1065,8 @@ fn Backend.build_executable_from_roots(
         body: fn(compiled_header) {
           self.compile_unit_batches(
             build_profile,
-            units,
-            sorted_indices,
-            unit_file_count,
+            all_fragments,
+            sorted_items,
             static_compiled_count,
             file_count,
             compiled_header: Some(compiled_header.copy()),
@@ -1061,9 +1077,8 @@ fn Backend.build_executable_from_roots(
     } else {
       self.compile_unit_batches(
         build_profile,
-        units,
-        sorted_indices,
-        unit_file_count,
+        all_fragments,
+        sorted_items,
         static_compiled_count,
         file_count,
         compiled_header: None,
