@@ -459,7 +459,45 @@ let () =
       with
       | [ code; data ] ->
           if code = data then Codegen_support.fail "code and data share the object %s" code
-      | _ -> failwith "two sources did not make two objects")
+      | _ -> failwith "two sources did not make two objects");
+  Codegen_support.test "a shared precompiled header compiles batch units without leaking its path"
+    (fun () ->
+      let directory = Filename.concat (Lazy.force Codegen_support.scratch) "pch-objects" in
+      let c_compiler =
+        match C_compiler.find ~x86_64_level:X86_64_level.default ~objects:directory () with
+        | Ok c_compiler -> c_compiler
+        | Error message -> failwith message
+      in
+      let header_reads = ref 0 in
+      let shared_header () =
+        incr header_reads;
+        "#line 1 \"<generated>\"\n\
+         typedef __UINT64_TYPE__ uint64_t;\n\
+         struct shared_pair { uint64_t a; uint64_t b; };\n"
+      in
+      let sources =
+        [
+          C_compiler.make_source ~uses_header:true ~name:"batch" Code
+            "#line 3 \"example/main.truss\"\n\
+             uint64_t sum(struct shared_pair p) { return p.a + p.b; }\n";
+        ]
+      in
+      match C_compiler.For_testing.compile_objects ~shared_header c_compiler Release sources with
+      | Ok [ path ] -> (
+          Codegen_support.expect_int ~expected:1 !header_reads;
+          let object_bytes = In_channel.with_open_bin path In_channel.input_all in
+          if not (String.includes ~affix:"example/main.truss" object_bytes) then
+            Codegen_support.fail "the object does not name example/main.truss";
+          if String.includes ~affix:directory object_bytes then
+            Codegen_support.fail "the object names %s" directory;
+          match
+            C_compiler.For_testing.compile_objects ~shared_header c_compiler Release sources
+          with
+          | Ok [ _ ] -> Codegen_support.expect_int ~expected:1 !header_reads
+          | Ok _ -> failwith "one source made several objects"
+          | Error message -> failwith message)
+      | Ok _ -> failwith "one source made several objects"
+      | Error message -> failwith message)
 
 let large_frame_program =
   {|#define _GNU_SOURCE

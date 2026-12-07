@@ -12,16 +12,24 @@ val find :
 val make_fingerprint : t -> Profile.t -> string
 
 type contents = Code | Data
-type source = { name : string; contents : contents; text_hash : string; read_text : unit -> string }
+
+type source = {
+  name : string;
+  contents : contents;
+  uses_header : bool;
+  text_hash : string;
+  read_text : unit -> string;
+}
 
 val hash_text : string -> string
-val make_source : name:string -> contents -> string -> source
+val make_source : ?uses_header:bool -> name:string -> contents -> string -> source
 
 type progress = Compiling of { compiled : int; total : int } | Linking of { objects : int }
 
 val build_executable :
   ?report_progress:(progress -> unit) ->
   ?dsym_bundle:string ->
+  ?shared_header:(unit -> string) ->
   t ->
   Profile.t ->
   sources:source list ->
@@ -33,5 +41,7 @@ module For_testing : sig
   val has_sanitizer : t -> bool
   val split_flags : string -> (string list, string) result
   val compile : t -> Profile.t -> text:string -> output:string -> (unit, string) result
-  val compile_objects : t -> Profile.t -> source list -> (string list, string) result
+
+  val compile_objects :
+    ?shared_header:(unit -> string) -> t -> Profile.t -> source list -> (string list, string) result
 end
