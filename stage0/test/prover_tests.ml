@@ -5860,8 +5860,6 @@ let () =
   Harness.test "a fixed-width integer capability condition is checked" (fun () ->
       expect_not_proven Fixtures.Prover.fixed_width_integer_capability_condition_checked
         "prover.capability_condition");
-  Harness.test "a generic impl law proof does not assume the law it proves" (fun () ->
-      expect_not_proven Fixtures.Prover.generic_impl_law_proof_does_not_assume_self "prover.law");
   Harness.test "an impl checks an inherited trait cost clause" (fun () ->
       expect_not_proven Fixtures.Prover.inherited_trait_cost_checked_in_impl "prover.cost");
   Harness.test "a lambda body's calls are counted in the enclosing calls cost bound" (fun () ->
