@@ -190,17 +190,14 @@ let apply_logic_function (after : State.symbolic_state) (call : call) =
       }
   end
 
-let assume_changed_validity (after : State.symbolic_state) (values : State.passed list) ~changed
-    ~left_valid =
+let assume_changed_validity ?premise (after : State.symbolic_state) (values : State.passed list)
+    ~changed =
   List.iter
     (fun (passed : State.passed) ->
       if passed.mode = Language.Mode.Mut then
-        match List.assoc_opt passed.position changed with
-        | Some term ->
-            let valid = Validity.make_validity after ~assuming:true passed.type_ term in
-            Facts.assume after
-              (match left_valid with Some left -> Logic.( ==> ) left valid | None -> valid)
-        | None -> ())
+        Option.iter
+          (Validity.assume_valid ?premise after passed.type_)
+          (List.assoc_opt passed.position changed))
     values
 
 let is_abstracted_trait_call (symbolic_state : State.symbolic_state)
@@ -333,12 +330,14 @@ let end_lend (call : call) ~applied ~result ~where_lent (ended : State.symbolic_
   in
   let after = havoc.after and written = List.rev havoc.written in
   let changed = written @ where_lent in
-  assume_changed_validity after call.values ~changed:written
-    ~left_valid:
-      (Some (Validity.make_validity after ~assuming:false ~deep:true call.result_type final));
   Validity.check_valid after
     (Facts.locate call.at_call call.site.origin)
-    call.result_type final ~deep:true ~moment:When_lend_ends;
+    call.result_type final ~moment:When_lend_ends;
+  let premise =
+    if after.makes_obligations then Logic.Boolean true
+    else Validity.make_validity after ~assuming:false call.result_type final
+  in
+  assume_changed_validity ~premise after call.values ~changed:written;
   Option.iter
     (fun enter ->
       ignore
@@ -403,7 +402,7 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
     | Logic.Apply (symbol, _) -> Query.note_withheld symbolic_state.query symbol definition.path
     | _ -> ()
   else Validity.assume_valid (State.restrict_unless_proven after required) call.result_type result;
-  assume_changed_validity after values ~changed ~left_valid:None;
+  assume_changed_validity after values ~changed;
   let defining_term =
     Option.bind (enter_instantiation symbolic_state definition) (fun enter ->
         state_axiom (enter after) call applied;
@@ -425,6 +424,13 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
         Contract_axioms.assume_can_call after application ~arguments)
       applied;
   let returned = Option.value defining_term ~default:result in
+  if not is_unspecified_application then
+    Option.iter
+      (fun defined ->
+        let assumed_state = State.restrict_unless_proven after required in
+        if not (Validity.is_known_valid assumed_state call.result_type defined) then
+          Validity.assume_valid assumed_state call.result_type defined)
+      defining_term;
   match (contract.result_kind, callee.is_lending) with
   | `Lends, true ->
       havoc.end_writes after;
@@ -454,27 +460,33 @@ let call_definition_without_a_contract (symbolic_state : State.symbolic_state) l
   let list_modified = Contracts.list_modified_parts symbolic_state.environment definition.path in
   let havoc_and_spend symbolic_state =
     let havoc = havoc_mut symbolic_state values ~list_modified in
+    assume_changed_validity havoc.after values ~changed:havoc.written;
     let symbolic_state = Amounts.spend_call_without_a_contract havoc.after callee values in
     havoc.end_writes symbolic_state;
     symbolic_state
   in
   match callee.is_lending with
   | true ->
-      let symbolic_state = (havoc_mut symbolic_state values ~list_modified).after in
+      let havoc = havoc_mut symbolic_state values ~list_modified in
+      let symbolic_state = havoc.after in
+      assume_changed_validity symbolic_state values ~changed:havoc.written;
+      let result = Encoding.arrive symbolic_state "result" result_type in
+      Validity.assume_valid symbolic_state result_type result;
       Lent_without_contract
         {
           symbolic_state;
-          result = Encoding.arrive symbolic_state "result" result_type;
+          result;
           end_lend =
             Some
               (fun ended final ->
-                Validity.check_valid ended location result_type final ~deep:true
-                  ~moment:When_lend_ends;
+                Validity.check_valid ended location result_type final ~moment:When_lend_ends;
                 havoc_and_spend ended);
         }
   | false ->
       let symbolic_state = havoc_and_spend symbolic_state in
-      Without_contract (Some (symbolic_state, Encoding.arrive symbolic_state "result" result_type))
+      let result = Encoding.arrive symbolic_state "result" result_type in
+      Validity.assume_valid symbolic_state result_type result;
+      Without_contract (Some (symbolic_state, result))
 
 let find_compiler_given_result (symbolic_state : State.symbolic_state)
     ({ trait; self_type; evidence; name } : Callee.trait_method) (values : State.passed list) =
@@ -551,12 +563,7 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
       function_type called ~entries
       ~exits:(List.map (find_written havoc) inputs)
       ~result;
-  List.iter
-    (fun (passed : State.passed) ->
-      Option.iter
-        (Validity.assume_valid symbolic_state passed.type_)
-        (List.assoc_opt passed.position havoc.written))
-    values;
+  assume_changed_validity symbolic_state values ~changed:havoc.written;
   havoc.end_writes symbolic_state;
   (symbolic_state, result)
 
@@ -591,7 +598,7 @@ let apply_lend (symbolic_state : State.symbolic_state) (site : Invocation.site) 
   | Definition _ | Function_value ->
       List.iter
         (fun (passed : State.passed) ->
-          Validity.check_valid symbolic_state location passed.type_ passed.term ~deep:true
+          Validity.check_valid symbolic_state location passed.type_ passed.term
             ~moment:(When_passed { at = location; callee = None }))
         values);
   let recursive_callee =
