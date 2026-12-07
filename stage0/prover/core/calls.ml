@@ -1,10 +1,22 @@
+let rec is_flat_projection = function
+  | Logic.Symbol _ -> true
+  | Logic.Apply (Logic.Symbol.Field _, [ argument ]) -> is_flat_projection argument
+  | _ -> false
+
 let name_term query ty term =
-  let holds_call =
-    Logic.exists_subterm (function
-      | Logic.Apply ((Logic.Symbol.Function _ | Logic.Symbol.Limited _), _) -> true
-      | _ -> false)
+  let needs_name =
+    match term with
+    | Logic.Apply ((Logic.Symbol.Function _ | Logic.Symbol.Limited _), [ argument ])
+      when is_flat_projection argument ->
+        false
+    | _ ->
+        Logic.exists_subterm
+          (function
+            | Logic.Apply ((Logic.Symbol.Function _ | Logic.Symbol.Limited _), _) -> true
+            | _ -> false)
+          term
   in
-  if not (holds_call term) then term
+  if not needs_name then term
   else
     let symbol = Logic.Symbol.Named_term term in
     let named = Logic.Symbol symbol in

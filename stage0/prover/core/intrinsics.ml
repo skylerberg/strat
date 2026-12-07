@@ -5,6 +5,14 @@ let make_sequence_range (symbolic_state : State.symbolic_state) element sequence
     ~result_type:(Encoding.make_sequence_type element)
     [ sequence; start; stop ]
 
+let find_sequence_length (symbolic_state : State.symbolic_state) (sequence : Types.ty) ~element
+    ~model =
+  match Types.strip_view sequence with
+  | Types.Named { path; arguments = [ Types.Type _; Types.Value count ]; _ }
+    when Well_known.find_builtin_type path = Some Array ->
+      Models.make_value_term symbolic_state count
+  | _ -> Models.make_sequence_length element model
+
 let apply_range (symbolic_state : State.symbolic_state) ~node (site : Invocation.site)
     ~(base_type : Types.ty) ~collection ~low ~high =
   let location = Facts.locate symbolic_state site.origin in
@@ -29,7 +37,7 @@ let apply_range (symbolic_state : State.symbolic_state) ~node (site : Invocation
       | Some model -> model
       | None -> Facts.raise_unsupported location (Range_of base_type)
   in
-  let length = Models.make_sequence_length element model in
+  let length = find_sequence_length symbolic_state base_type ~element ~model in
   let is_whole =
     match (low, high) with Logic.Integer start, None -> Z.equal start Z.zero | _ -> false
   in
@@ -452,9 +460,8 @@ let read_sequence_element (symbolic_state : State.symbolic_state) (sequence : Ty
     ~node ~origin =
   let element = find_sequence_element symbolic_state sequence in
   let model = find_sequence_model symbolic_state sequence term in
-  let is_in_bounds =
-    Logic.(less_equal (int 0) index &&& less index (Models.make_sequence_length element model))
-  in
+  let length = find_sequence_length symbolic_state sequence ~element ~model in
+  let is_in_bounds = Logic.(less_equal (int 0) index &&& less index length) in
   oblige_in_bounds symbolic_state ~origin is_in_bounds;
   Validity.note_place symbolic_state ~node ~origin (One index);
   let read = index_element symbolic_state.environment symbolic_state.query element model index in

@@ -4261,7 +4261,21 @@ let () =
                 | Logic.Function (Logic.Symbol.Can_call _, _, _) -> true
                 | Logic.Function _ | Constant _ | Definition _ | Datatype _ -> false)
               query.declarations
-          then Harness.fail "the query declares a can-call atom: %s" (Logic.show_query query))
+          then Harness.fail "the query declares a can-call atom: %s" (Logic.show_query query));
+  let expect_no_obligations ~name fixture code =
+    expect_proven fixture;
+    match list_obligation_queries ~name fixture code with
+    | [] -> ()
+    | queries -> Harness.fail "expected 0 obligations, got %d" (List.length queries)
+  in
+  test "indexing an array within its constant count poses no out-of-bounds obligation" (fun () ->
+      expect_no_obligations ~name:"fill_array" Fixtures.Prover.array_loop_bounds_discharge
+        Out_of_bounds);
+  test
+    "indexing a list model inside a quantifier over its model length poses no requires obligation"
+    (fun () ->
+      expect_no_obligations ~name:"all_positive"
+        Fixtures.Prover.quantifier_sequence_model_bounds_discharge Requires)
 
 let () =
   Harness.test "a range of a whole array is within it" (fun () ->
