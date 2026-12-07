@@ -128,7 +128,13 @@ type line_writer = {
 }
 
 let write_line_control writer ~file ~line =
-  Buffer.add_string writer.buffer (Printf.sprintf "#line %d %s\n" line (render_string_literal file));
+  let is_same_file =
+    match writer.presumed with Some { presumed_file; _ } -> presumed_file = file | None -> false
+  in
+  if is_same_file then Buffer.add_string writer.buffer (Printf.sprintf "#line %d\n" line)
+  else
+    Buffer.add_string writer.buffer
+      (Printf.sprintf "#line %d %s\n" line (render_string_literal file));
   writer.presumed <- Some { presumed_file = file; presumed_line = line }
 
 let place_line writer (site : Lowered.site option) =
