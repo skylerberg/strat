@@ -288,6 +288,10 @@ let () =
       expect_proven Fixtures.Prover.tree_hash_hinting_the_words_it_writes);
   Harness.test "the laws of derived `Hash` over mutually recursive types are proven" (fun () ->
       expect_proven Fixtures.Prover.derived_hash_over_mutually_recursive_types);
+  Harness.test "derived `Deserialize` over direct and list-recursive types proves termination"
+    (fun () -> expect_proven Fixtures.Prover.derived_deserialize_of_recursive_types);
+  Harness.test "derived `Deserialize` over mutually recursive types proves termination" (fun () ->
+      expect_proven Fixtures.Prover.derived_deserialize_of_mutually_recursive_types);
   Harness.test "an assertion in a law proof is checked" (fun () ->
       expect_not_proven Fixtures.Prover.law_proof_asserting_a_false_condition "prover.assertion");
   Harness.test "a slice of a sequence's slice is a sequence" (fun () ->

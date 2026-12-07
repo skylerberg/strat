@@ -1339,10 +1339,10 @@ fn serve(listener: mut Listener)
 
   | Edge closing the cycle | Requirement |
   |---|---|
-  | Direct call, written `impl` method, or trait call on `Self` | Size-change termination, or `decreases` on every function in the cycle |
+  | Direct call, written or derived `impl` method, or trait call on `Self` | Size-change termination, or `decreases` on every function in the cycle |
   | Function named as a value | As for a direct call (below) |
   | `impl` passed for a bound | Size-change termination (`decreases` is not tracked through a bound) |
-  | Derived or inherited trait method | Rejected |
+  | Inherited trait method | Rejected |
   | `provide` | Rejected |
 
   Functions declaring `RunForever` are not rejected; recursive calls are
@@ -3080,7 +3080,7 @@ type Priority =
 | `Ordered` | Variants in declaration order, then fields in declaration order |
 | `Default` | For a record, each field's written default, or its type's `default()` for a field without one. The value must meet the type's invariant |
 | `serialization.Serialize` | A record as its fields by name, in declaration order. A variant with no fields as its name, and a variant with fields as a record of them under its name |
-| `serialization.Deserialize` | The same form, read back. A missing field takes its default if it has one, and a missing field of type `Option` is `None`. Cannot be derived for a type with an `invariant` clause |
+| `serialization.Deserialize` | The same form, read back, with `decreases source.remaining()`. A missing field takes its default if it has one, and a missing field of type `Option` is `None`. Direct fields and top-level `Option` and `List` fields deserialize elements directly rather than through a trait bound, so recursive and mutually recursive types verify termination. Cannot be derived for a type with an `invariant` clause |
 | `Copyable`, `Plain` | Nothing: an opaque type declares that it copies (see [Copying](#copying)) |
 
 - Every field has the trait, and a derived trait's required traits are

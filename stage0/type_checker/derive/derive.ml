@@ -183,6 +183,22 @@ let let_statement writer ?annotation name value =
          else_ = None;
        })
 
+let var_statement writer ?annotation name value =
+  statement writer
+    (Let
+       {
+         is_var = true;
+         pattern = pattern writer (Binding (lower_name writer name));
+         annotation;
+         value;
+         else_ = None;
+       })
+
+let wildcard_statement writer value =
+  statement writer
+    (Let
+       { is_var = false; pattern = pattern writer Wildcard; annotation = None; value; else_ = None })
+
 let binary writer operator left right =
   expression writer (Binary { operator; operator_id = id writer; left; right })
 
@@ -843,7 +859,7 @@ let build_serialize_body writer shape =
                      variants)));
         ]
 
-let build_deserialize_body writer ~type_path ~generics shape =
+let build_deserialize_body writer ~resolve_type ~type_parameters ~type_path ~generics shape =
   let source_mut () = mut_expression writer (local writer "source") in
   let source_type () = parameter_type writer (upper_name writer unwritable_source_parameter) in
   let try_expression inner = expression writer (Try inner) in
@@ -854,19 +870,180 @@ let build_deserialize_body writer ~type_path ~generics shape =
     mut_expression writer
       (try_expression (call writer (member writer (local writer "source") method_) arguments))
   in
-  let read_field helper (field : field_info) =
-    let callee =
-      expression writer
-        (Bracket
-           ( resolved_function_expression writer (Well_known.make_path helper),
-             [ Item_type (clone_type_expression writer field.type_); Item_type (source_type ()) ] ))
-    in
-    try_expression
-      (call writer callee
-         [
-           argument (source_mut ());
-           argument ~label:(lower_name writer "name") (string_literal writer field.name);
-         ])
+  let source_remaining () = call writer (member writer (local writer "source") "remaining") [] in
+  let old_source_remaining () =
+    call writer (local writer "old") [ argument (source_remaining ()) ]
+  in
+  let variant_name_pattern name =
+    pattern writer (Variant { name = upper_name writer name; fields = None })
+  in
+  let step_counter = ref 0 in
+  let next_step () =
+    let step = !step_counter in
+    step_counter := step + 1;
+    step
+  in
+  let find_container_argument ~target (type_ : Syntax.type_expression) =
+    match type_.kind with
+    | Path_type { path; arguments = [ Type_argument inner ]; _ }
+      when not (path.modules = [] && List.mem path.last.text type_parameters) -> (
+        match resolve_type path with
+        | Some resolved when Well_known.is target resolved -> Some inner
+        | Some _ | None -> None)
+    | _ -> None
+  in
+  let rec read_value ~in_loop (type_ : Syntax.type_expression) =
+    match find_container_argument ~target:Option type_ with
+    | Some inner ->
+        let step = next_step () in
+        let result_name = Printf.sprintf "__derived_option_%d" step in
+        let inner_name = Printf.sprintf "__derived_inner_%d" step in
+        let missing_pattern =
+          pattern writer
+            (Alternatives [ variant_name_pattern "Absent"; variant_name_pattern "Null" ])
+        in
+        let missing_arm =
+          block_arm writer [ missing_pattern ]
+            (block writer
+               [
+                 statement writer (Expression (call_source "skip" []));
+                 statement writer (Expression (well_known_variant writer Option_none));
+               ])
+        in
+        let present_arm =
+          block_arm writer
+            [ pattern writer Wildcard ]
+            (block writer
+               [
+                 let_statement writer inner_name (read_value ~in_loop inner);
+                 statement writer
+                   (Expression
+                      (call writer
+                         (well_known_variant writer Option_some)
+                         [ argument (own_expression writer (local writer inner_name)) ]));
+               ])
+        in
+        let matched =
+          match_on writer
+            (call writer (member writer (local writer "source") "kind") [])
+            [ missing_arm; present_arm ]
+        in
+        expression writer
+          (Block
+             (block writer
+                [
+                  let_statement writer
+                    ~annotation:(clone_type_expression writer type_)
+                    result_name matched;
+                  statement writer (Expression (own_expression writer (local writer result_name)));
+                ]))
+    | None -> (
+        match if in_loop then None else find_container_argument ~target:List type_ with
+        | Some element ->
+            let step = next_step () in
+            let items_name = Printf.sprintf "__derived_items_%d" step in
+            let element_name = Printf.sprintf "__derived_elem_%d" step in
+            let invariant_clause : Syntax.loop_clause =
+              {
+                kind =
+                  Invariant
+                    (binary writer (Comparison Less) (source_remaining ()) (old_source_remaining ()));
+                condition = [];
+                id = id writer;
+              }
+            in
+            let decreases_clause : Syntax.loop_clause =
+              { kind = Loop_decreases [ source_remaining () ]; condition = []; id = id writer }
+            in
+            let push_call =
+              mut_expression writer
+                (call writer
+                   (member writer (local writer items_name) "push")
+                   [ argument (own_expression writer (local writer element_name)) ])
+            in
+            let loop_statement =
+              statement writer
+                (While
+                   {
+                     condition = call_source "next_element" [];
+                     clauses = [ invariant_clause; decreases_clause ];
+                     body =
+                       block writer
+                         [
+                           let_statement writer element_name (read_value ~in_loop:true element);
+                           statement writer (Expression push_call);
+                         ];
+                   })
+            in
+            expression writer
+              (Block
+                 (block writer
+                    [
+                      statement writer (Expression (try_call_source "begin_list" []));
+                      var_statement writer
+                        ~annotation:(clone_type_expression writer type_)
+                        items_name (expression writer (List []));
+                      loop_statement;
+                      statement writer (Expression (call_source "end_list" []));
+                      statement writer
+                        (Expression (own_expression writer (local writer items_name)));
+                    ]))
+        | None ->
+            let step = next_step () in
+            let outcome_name = Printf.sprintf "__derived_res_%d" step in
+            let outcome_type =
+              well_known_type writer Result
+                ~arguments:
+                  [
+                    Type_argument (clone_type_expression writer type_);
+                    Type_argument (well_known_type writer Serialization_error);
+                  ]
+            in
+            let call_deserialize =
+              call_trait_method writer Deserialize "deserialize" [ argument (source_mut ()) ]
+            in
+            expression writer
+              (Block
+                 (block writer
+                    [
+                      let_statement writer ~annotation:outcome_type outcome_name call_deserialize;
+                      statement writer
+                        (Expression
+                           (try_expression (own_expression writer (local writer outcome_name))));
+                    ])))
+  in
+  let read_required_field (field : field_info) =
+    expression writer
+      (Block
+         (block writer
+            [
+              wildcard_statement writer
+                (call_source "field" [ argument (string_literal writer field.name) ]);
+              statement writer (Expression (read_value ~in_loop:false field.type_));
+            ]))
+  in
+  let read_optional_field (field : field_info) =
+    let step = next_step () in
+    let value_name = Printf.sprintf "__derived_val_%d" step in
+    expression writer
+      (If
+         {
+           condition = call_source "field" [ argument (string_literal writer field.name) ];
+           then_ =
+             block writer
+               [
+                 let_statement writer value_name (read_value ~in_loop:false field.type_);
+                 statement writer
+                   (Expression
+                      (call writer
+                         (well_known_variant writer Option_some)
+                         [ argument (own_expression writer (local writer value_name)) ]));
+               ];
+           else_ =
+             Some
+               (block writer
+                  [ statement writer (Expression (well_known_variant writer Option_none)) ]);
+         })
   in
   let build_fields_then_return ~is_tuple ?variant ?(needs_wildcard = false) ~end_method
       (fields : field_info list) =
@@ -879,11 +1056,16 @@ let build_deserialize_body writer ~type_path ~generics shape =
     let read_statements =
       List.map
         (fun (index, field) ->
-          let_statement writer (required_name index) (read_field Deserialize_required field))
+          let_statement writer (required_name index) (read_required_field field))
         required
       @ List.map
           (fun (index, field) ->
-            let_statement writer (optional_name index) (read_field Deserialize_optional field))
+            let option_type =
+              well_known_type writer Option
+                ~arguments:[ Type_argument (clone_type_expression writer field.type_) ]
+            in
+            let_statement writer ~annotation:option_type (optional_name index)
+              (read_optional_field field))
           defaulted
     in
     let make_construct pairs =
@@ -1115,7 +1297,8 @@ let has_type_parameters (generics : Syntax.generic_parameter list) =
       | Value_parameter _ | Generic_error -> false)
     generics
 
-let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_method =
+let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type_path ~generics
+    ~shape derived_method =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
   let self_parameter ?mode () : Syntax.parameter = node writer (Syntax.Self_parameter mode) in
@@ -1289,6 +1472,18 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
                 Type_argument (well_known_type writer Serialization_error);
               ]
         in
+        let decreases_clause : Syntax.clause list =
+          if shape = No_body then []
+          else
+            [
+              {
+                kind =
+                  Decreases [ call writer (member writer (local writer "source") "remaining") [] ];
+                condition = [];
+                id = id writer;
+              };
+            ]
+        in
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
@@ -1296,12 +1491,15 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
             generics = [ source_parameter ];
             parameters = [ named_parameter ~mode:Mut "source" source_type ];
             result = Some (Returns return_type);
-            clauses = [];
+            clauses = decreases_clause;
           }
         in
         let body =
           if shape = No_body then None
-          else Some (build_deserialize_body writer ~type_path ~generics shape)
+          else
+            Some
+              (build_deserialize_body writer ~resolve_type ~type_parameters ~type_path ~generics
+                 shape)
         in
         (signature, body)
   in
@@ -1333,8 +1531,8 @@ let list_law_proofs ~shape = function
       ]
   | Equal | Hash | Ordered | Default | Serialize | Deserialize -> []
 
-let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics ~shape
-    ~delegates_tiebreak kind : Syntax.top_level =
+let make_impl_top_level ~resolve_type ~type_parameters ~type_item ~entry_span ~trait_path ~type_path
+    ~generics ~shape ~delegates_tiebreak kind : Syntax.top_level =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
   let impl_generics = List.map (clone_generic writer ~extra_bound:(Some trait_path)) generics in
@@ -1355,7 +1553,8 @@ let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics 
   let definition = finish_item type_item builder impl_definition in
   let methods =
     List.map
-      (make_method_item ~type_item ~entry_span ~type_path ~generics ~shape)
+      (make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type_path ~generics
+         ~shape)
       (list_derived_methods ~delegates_tiebreak kind)
   in
   let law_proofs =
@@ -1398,9 +1597,8 @@ let expand ~resolve_type ~written_impl_heads (key : Names.key)
             Path.equal written_trait trait && Path.equal for_type type_path)
           written_impl_heads
       in
-      let entries =
-        list_entries ~resolve_type ~parameters:(Names.list_parameter_names generics) clauses
-      in
+      let type_parameters = Names.list_parameter_names generics in
+      let entries = list_entries ~resolve_type ~parameters:type_parameters clauses in
       let is_derived_trait wanted =
         List.exists
           (function
@@ -1449,7 +1647,7 @@ let expand ~resolve_type ~written_impl_heads (key : Names.key)
                   | Some _ when key.ordinal > 0 -> (impls, rejections)
                   | Some kind ->
                       let make (trait_path, kind) =
-                        make_impl_top_level ~type_item:item
+                        make_impl_top_level ~resolve_type ~type_parameters ~type_item:item
                           ~entry_span:item.positions.spans.(written.id) ~trait_path ~type_path
                           ~generics ~shape ~delegates_tiebreak kind
                       in

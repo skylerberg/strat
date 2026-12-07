@@ -71,8 +71,6 @@ type t =
   | Serializer
   | Deserializer
   | Serialization_error
-  | Deserialize_required
-  | Deserialize_optional
   | Unknown_variant
   | Write_fully
   | Writing_append
@@ -263,8 +261,6 @@ let items =
     (Serializer, [ "serialization" ], "Serializer");
     (Deserializer, [ "serialization" ], "Deserializer");
     (Serialization_error, [ "serialization" ], "Error");
-    (Deserialize_required, [ "serialization" ], "required");
-    (Deserialize_optional, [ "serialization" ], "optional");
     (Unknown_variant, [ "serialization" ], "unknown_variant");
     (Write_fully, [ "system"; "calls" ], "write_fully");
     (Writing_append, [ "writing" ], "append");
