@@ -1,5 +1,6 @@
 use codegen.backend
 use database
+use mir.call_edges
 use mir.mir
 use mir.reachable
 use packages.project_diagnostics
@@ -7,6 +8,7 @@ use prover.core
 use standard.files
 use standard.serialization
 use standard.sqlite
+use standard_library.intrinsic
 use support.language
 use support.x86_64_level
 use type_checker.interface
@@ -28,6 +30,7 @@ public type DatabaseProofOutcome =
 type StoredProof(
   holes: List[core.Hole],
   relied_on: List[names.DefinitionId],
+  non_aborting_closure: List[names.DefinitionId],
 )
   derives Equal, serialization.Serialize, serialization.Deserialize
 
@@ -64,16 +67,78 @@ fn translate_stored_proof(
   Some(ProofNode(own holes, relied_on: stored.relied_on.copy()))
 }
 
+fn validate_non_aborting_closure(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  intrinsic_table: names.IntrinsicTable,
+  mir_table: mir.MirTable,
+  closure: List[names.DefinitionId],
+  run_facts_by_def: mut Map[names.DefinitionId, call_edges.RunFacts],
+) -> Bool
+  uses Panic, RunForever
+{
+  var closure_set: Set[names.DefinitionId] = Set.with_capacity(closure.length())
+  for target in closure {
+    mut closure_set.insert(target)
+  }
+  for target in closure {
+    if intrinsic_table.find_contracted_operation(target) is Some(operation) {
+      if intrinsic.may_abort(operation) {
+        return false
+      }
+      continue
+    }
+    if call_edges.is_proof_only(interface_table, declaration_table, member_table, target) {
+      continue
+    }
+    if interface.find_form_source(interface_table, declaration_table, member_table, target) is Some(source_id) {
+      if mir_table.find_body_part(source_id) is None {
+        return false
+      }
+    }
+    let facts = match run_facts_by_def.get(target) {
+      Some(existing) => existing.copy()
+      None => {
+        let computed = call_edges.list_run_facts(
+          interface_table,
+          declaration_table,
+          member_table,
+          intrinsic_table,
+          mir_table,
+          definition: target,
+        )
+        mut run_facts_by_def.insert(target, value: computed.copy())
+        own computed
+      }
+    }
+    if facts.has_abort_site {
+      return false
+    }
+    for callee in facts.callees {
+      if !closure_set.contains(callee) {
+        return false
+      }
+    }
+  }
+  true
+}
+
 fn load_stored_proofs(
   store: mut database.Store,
   session: DatabaseSession,
+  interface_table: interface.InterfaceTable,
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  intrinsic_table: names.IntrinsicTable,
+  mir_table: mir.MirTable,
   proof_graph: mut ProofGraph,
 ) -> Result[Set[names.DefinitionId], sqlite.Error]
   uses Panic, RunForever
 {
   var loaded_ids: Set[names.DefinitionId] = Set.with_capacity(64)
+  var run_facts_by_def: Map[names.DefinitionId, call_edges.RunFacts] = Map.with_capacity(64)
   for package_id in session.active_package_ids {
     let proof_blobs = mut store.list_clean_stage_blobs(package_id, stage: database.Stage.Prove)?
     for entry in proof_blobs {
@@ -83,9 +148,19 @@ fn load_stored_proofs(
           session.db_to_local_def,
           session.db_to_local_file,
         ) is Ok(decoded) {
-          if translate_stored_proof(file_table, declaration_table, decoded) is Some(proof_node) {
-            mut proof_graph.nodes.insert(local_id, own proof_node)
-            mut loaded_ids.insert(local_id)
+          if validate_non_aborting_closure(
+            interface_table,
+            declaration_table,
+            member_table,
+            intrinsic_table,
+            mir_table,
+            closure: decoded.non_aborting_closure,
+            run_facts_by_def: mut run_facts_by_def,
+          ) {
+            if translate_stored_proof(file_table, declaration_table, decoded) is Some(proof_node) {
+              mut proof_graph.nodes.insert(local_id, own proof_node)
+              mut loaded_ids.insert(local_id)
+            }
           }
         }
       }
@@ -163,10 +238,54 @@ fn list_evaluated_definitions(evaluations: List[core.Evaluation]) -> Set[names.D
   evaluated
 }
 
+fn collect_non_aborting_closure(
+  graph: reachable.DependencyGraph,
+  node_indices: Map[names.DefinitionId, UInt64],
+  aborting: Set[names.DefinitionId],
+  definition_id: names.DefinitionId,
+) -> List[names.DefinitionId]
+  uses RunForever
+{
+  var visited: Set[UInt64] = Set.with_capacity(16)
+  var stack: List[UInt64] = []
+  if node_indices.get(definition_id) is Some(self_index) {
+    if !aborting.contains(definition_id) && mut visited.insert_new(self_index) {
+      mut stack.push(self_index)
+    }
+    if graph.proof_dependencies.get(self_index) is Some(dependencies) {
+      for target_index in dependencies {
+        if graph.nodes.get(target_index) is Some(target) && !aborting.contains(target) {
+          if mut visited.insert_new(target_index) {
+            mut stack.push(target_index)
+          }
+        }
+      }
+    }
+  }
+  var closure: List[names.DefinitionId] = []
+  while mut stack.pop() is Some(current) {
+    if graph.nodes.get(current) is Some(node) {
+      mut closure.push(node)
+    }
+    if graph.runs.get(current) is Some(callees) {
+      for callee_index in callees {
+        if graph.nodes.get(callee_index) is Some(callee) && !aborting.contains(callee) {
+          if mut visited.insert_new(callee_index) {
+            mut stack.push(callee_index)
+          }
+        }
+      }
+    }
+  }
+  mut closure.sort_unique()
+  closure
+}
+
 fn build_proof_dependency_edges(
   session: DatabaseSession,
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
   graph: reachable.DependencyGraph,
   node_indices: Map[names.DefinitionId, UInt64],
   recursion_groups: Map[names.DefinitionId, List[names.DefinitionId]],
@@ -195,16 +314,21 @@ fn build_proof_dependency_edges(
     if evaluated_definitions.contains(entry.definition_id) {
       collect_reachable_references(graph, start_index: node_index, targets: mut body_local_targets)
     }
-    if interface_table.find_elaborated(entry.definition_id) is Some(elaborated)
-      && !elaborated.cost_operands.is_empty()
-    {
-      if graph.references.get(node_index) is Some(references) {
-        for target_index in references {
-          if graph.nodes.get(target_index) is Some(target) {
-            mut body_local_targets.insert(target)
-          }
-        }
-      }
+    let has_cost_clause = match interface.find_signature(
+      interface_table,
+      declaration_table,
+      member_table,
+      entry.definition_id,
+    ) {
+      Some(signature) => !signature.costs.is_empty()
+      None => false
+    }
+    let has_cost_operands = match interface_table.find_elaborated(entry.definition_id) {
+      Some(elaborated) => !elaborated.cost_operands.is_empty()
+      None => false
+    }
+    if has_cost_clause || has_cost_operands {
+      collect_reachable_references(graph, start_index: node_index, targets: mut body_local_targets)
     }
   }
 
@@ -275,6 +399,7 @@ fn persist_passing_proofs(
   session: DatabaseSession,
   interface_table: interface.InterfaceTable,
   declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
   definitions: List[ProvedDefinition],
   graph: reachable.DependencyGraph,
   evaluations: List[core.Evaluation],
@@ -284,6 +409,7 @@ fn persist_passing_proofs(
   let node_indices = list_node_indices(graph.nodes)
   let recursion_groups = reachable.list_cyclic_groups(graph.nodes, graph.references)
   let proof_groups = reachable.list_cyclic_groups(graph.nodes, graph.proof_dependencies)
+  let aborting_definitions = reachable.list_aborting_definitions(graph)
   let evaluated_definitions = list_evaluated_definitions(evaluations)
 
   var proof_writes: List[database.ProofWrite] = List.with_capacity(definitions.length())
@@ -296,9 +422,16 @@ fn persist_passing_proofs(
     let Some(db_id) = lookup_real_db_id(session, entry.definition_id) else {
       return Err(PersistError.Encode(database.EncodeError.UnknownDefinition(definition: entry.definition_id)))
     }
+    let non_aborting_closure = collect_non_aborting_closure(
+      graph,
+      node_indices,
+      aborting: aborting_definitions,
+      definition_id: entry.definition_id,
+    )
     let stored_proof = StoredProof(
       holes: entry.holes.copy(),
       relied_on: entry.relied_on.copy(),
+      own non_aborting_closure,
     )
     let encoded_proof = match database.encode(
       stored_proof,
@@ -312,6 +445,7 @@ fn persist_passing_proofs(
       session,
       interface_table,
       declaration_table,
+      member_table,
       graph,
       node_indices,
       recursion_groups,
@@ -333,8 +467,7 @@ fn persist_passing_proofs(
   if mut store.write_proof(proof_writes) is Err(error) {
     return Err(PersistError.Store(own error))
   }
-  if update_dependency_bits(
-    mut store,
+  if mut store.update_dependencies_batch(
     dependency_updates,
     cleared_bits: database.depth_contract_bit | database.depth_body_bit,
   ) is Err(error) {
@@ -367,7 +500,17 @@ public fn prove_in_database(
   uses Environment, FileRead, FileWrite, Processes, Handles, Panic, RunForever, Tasks, generic Granted
 {
   var proof_graph = ProofGraph.default()
-  let loaded_ids = match load_stored_proofs(mut store, session, file_table, declaration_table, mut proof_graph) {
+  let loaded_ids = match load_stored_proofs(
+    mut store,
+    session,
+    interface_table,
+    file_table,
+    declaration_table,
+    member_table,
+    intrinsic_table,
+    mir_table,
+    mut proof_graph,
+  ) {
     Ok(loaded) => own loaded
     Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
   }
@@ -448,6 +591,7 @@ public fn prove_in_database(
     session,
     interface_table,
     declaration_table,
+    member_table,
     output.definitions,
     output.graph,
     output.evaluations,
