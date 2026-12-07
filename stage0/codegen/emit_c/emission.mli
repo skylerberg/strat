@@ -12,6 +12,7 @@ type t = {
   mutable calls : (Path.t * int) list;
   mutable failures : (C_runtime.failure * Lowered.site) list;
   mutable reads_seed : bool;
+  mutable uses_sqlite : bool;
 }
 
 val create : Memory_layout.env -> item:Lowered.Item.t -> t

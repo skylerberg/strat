@@ -126,6 +126,7 @@ type intrinsic =
   | Shared_unlock
   | Blocking_begin
   | Blocking_end
+  | Sqlite of Intrinsic.sqlite
 
 type target =
   | Direct of { function_ : function_ref; signature : signature }

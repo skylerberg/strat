@@ -353,25 +353,28 @@ let quote_response_word path =
   Buffer.add_char buffer '"';
   Buffer.contents buffer
 
-let link compiler flags ~objects ~output =
+let link compiler flags ~objects ~libraries ~output =
   let response = output ^ ".objects" in
   Out_channel.with_open_bin response (fun channel ->
       List.iter (fun path -> output_string channel (quote_response_word path ^ "\n")) objects);
   let result =
-    Process.run compiler.command (flags @ [ "@" ^ response; "-o"; output; "-lm"; "-pthread" ])
+    Process.run compiler.command
+      (flags @ [ "@" ^ response; "-o"; output; "-lm"; "-pthread" ] @ libraries)
   in
   (try Sys.remove response with Sys_error _ -> ());
   match result with 0, _, _ -> Ok () | _, out, err -> Error (out ^ err)
 
 let lto_objects_built = Atomic.make 0
 
-let link_with_dsym_bundle compiler flags ~objects ~output ~bundle =
+let link_with_dsym_bundle compiler flags ~objects ~libraries ~output ~bundle =
   let lto_objects =
     Filename.concat compiler.objects
       (Printf.sprintf "lto.%d.%d" (Unix.getpid ()) (Atomic.fetch_and_add lto_objects_built 1))
   in
   let result =
-    match link compiler (("-Wl,-object_path_lto," ^ lto_objects) :: flags) ~objects ~output with
+    match
+      link compiler (("-Wl,-object_path_lto," ^ lto_objects) :: flags) ~objects ~libraries ~output
+    with
     | Error _ as error -> error
     | Ok () -> (
         match Process.run "dsymutil" [ output; "-o"; bundle ] with
@@ -382,16 +385,16 @@ let link_with_dsym_bundle compiler flags ~objects ~output ~bundle =
   File_system.remove lto_objects;
   result
 
-let build_executable ?(report_progress = ignore) ?dsym_bundle ?shared_header compiler profile
-    ~sources ~output =
+let build_executable ?(report_progress = ignore) ?dsym_bundle ?shared_header ?(libraries = [])
+    compiler profile ~sources ~output =
   match compile_objects ~report_progress ?shared_header compiler profile sources with
   | Error message -> Error message
   | Ok objects -> (
       report_progress (Linking { objects = List.length objects });
       let flags = list_link_flags compiler profile in
       match dsym_bundle with
-      | None -> link compiler flags ~objects ~output
-      | Some bundle -> link_with_dsym_bundle compiler flags ~objects ~output ~bundle)
+      | None -> link compiler flags ~objects ~libraries ~output
+      | Some bundle -> link_with_dsym_bundle compiler flags ~objects ~libraries ~output ~bundle)
 
 module For_testing = struct
   let reject_warnings compiler =

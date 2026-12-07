@@ -30,6 +30,7 @@ val build_executable :
   ?report_progress:(progress -> unit) ->
   ?dsym_bundle:string ->
   ?shared_header:(unit -> string) ->
+  ?libraries:string list ->
   t ->
   Profile.t ->
   sources:source list ->

@@ -62,6 +62,8 @@ type t =
   | Instant
   | Duration
   | File_path
+  | File_read
+  | File_write
   | Tasks
   | System_error
   | Serialize
@@ -252,6 +254,8 @@ let items =
     (Instant, [ "time" ], "Instant");
     (Duration, [ "time" ], "Duration");
     (File_path, [ "files" ], "Path");
+    (File_read, [ "capabilities" ], "FileRead");
+    (File_write, [ "capabilities" ], "FileWrite");
     (Tasks, [ "capabilities" ], "Tasks");
     (System_error, [ "capabilities" ], "SystemError");
     (Serialize, [ "serialization" ], "Serialize");
