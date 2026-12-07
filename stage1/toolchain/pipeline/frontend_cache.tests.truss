@@ -1,0 +1,444 @@
+use database
+use packages.project
+use support.diagnostic
+use support.path
+use support.testing
+use type_checker.types
+
+fn open_memory_store() -> database.Store
+  uses Panic, RunForever
+{
+  match database.Store.open_memory() {
+    Ok(store) => own store
+    Err(error) => Panic.crash("could not open memory store: ${error}")
+  }
+}
+
+type CheckedCacheResult(
+  output: FrontendOutput,
+  stats: CacheStats,
+  package_ids: Map[path.Package, UInt64],
+)
+
+fn check_cached(
+  store: mut database.Store,
+  all_packages: List[project.Package],
+  target: String,
+  cache: CacheContext,
+) -> CheckedCacheResult
+  uses Panic, RunForever
+{
+  match check_frontend_cached(
+    all_packages,
+    [path.Package(parts: [target.copy()])],
+    mut store,
+    cache,
+    report_progress: fn(_) {},
+  ) {
+    Checked(output, stats, package_ids) => CheckedCacheResult(own output, stats, own package_ids)
+    Failed(errors) => {
+      var details: List[String] = []
+      for item in errors.diagnostics {
+        mut details.push("${item.diagnostic.message}")
+      }
+      Panic.crash("expected cached frontend check to succeed, got ${errors.diagnostics.length()} diagnostics: ${details.join("; ")}")
+    }
+    StoreError(error) => Panic.crash("unexpected store error: ${error}")
+  }
+}
+
+fn expect_cached_errors(
+  store: mut database.Store,
+  all_packages: List[project.Package],
+  target: String,
+  cache: CacheContext,
+) -> FrontendErrors
+  uses Panic, RunForever
+{
+  match check_frontend_cached(
+    all_packages,
+    [path.Package(parts: [target.copy()])],
+    mut store,
+    cache,
+    report_progress: fn(_) {},
+  ) {
+    Checked(..) => Panic.crash("expected cached frontend check to fail")
+    Failed(errors) => own errors
+    StoreError(error) => Panic.crash("unexpected store error: ${error}")
+  }
+}
+
+fn describe_package_interfaces(
+  output: FrontendOutput,
+  package_name: String,
+) -> List[String] {
+  let target_package = path.Package(parts: [package_name.copy()])
+  var descriptions: List[String] = []
+  for definition_id in output.declaration_table.list_package_definitions(target_package) {
+    let shown_path = output.declaration_table.show(definition_id)
+    let summary = match output.interface_table.find_interface(definition_id) {
+      Some(FunctionInterface(signature)) => {
+        let output_type = match signature.output {
+          Returns(value) | Lends(value) => value.copy()
+        }
+        "fn ${shown_path}(${signature.parameters.length()}) -> ${types.show_unnamed(output_type)}"
+      }
+      Some(TypeInterface(_)) => "type ${shown_path}"
+      Some(TraitInterface(_)) => "trait ${shown_path}"
+      Some(ImplInterface(_)) => "impl ${shown_path}"
+      Some(ConstantInterface(constant_interface)) => "let ${shown_path}: ${types.show_unnamed(constant_interface.constant_type)}"
+      Some(TestInterface(_)) => "test ${shown_path}"
+      Some(TheoremInterface(_)) => "theorem ${shown_path}"
+      Some(LawProofInterface(..)) => "proof ${shown_path}"
+      None => "none ${shown_path}"
+    }
+    mut descriptions.push(own summary)
+  }
+  mut descriptions.sort()
+  descriptions
+}
+
+fn make_immutable_set(names: List[String]) -> Set[path.Package] {
+  var packages: Set[path.Package] = Set.with_capacity(names.length())
+  for name in names {
+    mut packages.insert(path.Package(parts: [name.copy()]))
+  }
+  packages
+}
+
+test "cold check populates cache and warm check hits every declaration"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let app_source = """
+    public type Counter(value: Int64)
+
+    public fn keep(counter: Counter) -> Counter {
+      Counter(value: counter.value)
+    }
+
+    public fn wrap(counter: Counter) -> Counter {
+      keep(keep(counter))
+    }
+
+    """
+  let packages = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: app_source),
+  ]
+  let cache = CacheContext(workspace_root: "/workspace/warm")
+
+  let cold = check_cached(mut store, packages, target: "app", cache: cache)
+  let total_definitions = cold.output.file_table.list_ids().length()
+  assert total_definitions > 0
+  assert cold.stats == CacheStats(
+    resolved_hits: 0,
+    resolved_misses: total_definitions,
+    interface_hits: 0,
+    interface_misses: total_definitions,
+  )
+
+  let warm = check_cached(mut store, packages, target: "app", cache: cache)
+  assert warm.stats == CacheStats(
+    resolved_hits: total_definitions,
+    resolved_misses: 0,
+    interface_hits: total_definitions,
+    interface_misses: 0,
+  )
+
+  let uncached = check_target(packages, target: "app")
+  testing.expect_strings(
+    "warm interfaces match uncached",
+    expected: describe_package_interfaces(uncached, package_name: "app"),
+    actual: describe_package_interfaces(warm.output, package_name: "app"),
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(warm.output.diagnostics, package: "app"))
+  let _ = own store.close()
+}
+
+test "body edit re-elaborates only the edited function via early cutoff"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn helper(value: Int64) -> Int64 {
+      value
+    }
+
+    public fn caller(value: Int64) -> Int64 {
+      helper(value)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let source_v2 = """
+    public fn helper(value: Int64) -> Int64 {
+      let copied: Int64 = value
+      copied
+    }
+
+    public fn caller(value: Int64) -> Int64 {
+      helper(value)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let cache = CacheContext(workspace_root: "/workspace/body-edit")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let cold = check_cached(mut store, packages_v1, target: "app", cache: cache)
+  let total_definitions = cold.output.file_table.list_ids().length()
+  assert cold.stats.interface_misses == total_definitions
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let edited = check_cached(mut store, packages_v2, target: "app", cache: cache)
+  assert edited.stats == CacheStats(
+    resolved_hits: total_definitions - 1,
+    resolved_misses: 1,
+    interface_hits: total_definitions - 1,
+    interface_misses: 1,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(edited.output.diagnostics, package: "app"))
+  let _ = own store.close()
+}
+
+test "signature edit invalidates both the edited declaration and its callers"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public fn helper(value: Int64) -> Int64 {
+      value
+    }
+
+    public fn caller(value: Int64) -> Int64 {
+      helper(value)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let source_v2 = """
+    public fn helper(value: Int64, extra: Int64 = 1) -> Int64 {
+      let _ = value
+      extra
+    }
+
+    public fn caller(value: Int64) -> Int64 {
+      helper(value)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let source_v3 = """
+    public fn helper(value: Bool) -> Bool {
+      value
+    }
+
+    public fn caller(value: Int64) -> Int64 {
+      helper(value)
+    }
+
+    public fn unrelated(flag: Bool) -> Bool {
+      !flag
+    }
+
+    """
+  let cache = CacheContext(workspace_root: "/workspace/sig-edit")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let cold = check_cached(mut store, packages_v1, target: "app", cache: cache)
+  let total_definitions = cold.output.file_table.list_ids().length()
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let updated = check_cached(mut store, packages_v2, target: "app", cache: cache)
+  assert updated.stats == CacheStats(
+    resolved_hits: total_definitions - 2,
+    resolved_misses: 2,
+    interface_hits: total_definitions - 2,
+    interface_misses: 2,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(updated.output.diagnostics, package: "app"))
+
+  let packages_v3 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v3),
+  ]
+  let errors = expect_cached_errors(mut store, packages_v3, target: "app", cache: cache)
+  testing.expect_codes(
+    list_package_diagnostics(errors.diagnostics, package: "app"),
+    expected: [
+      diagnostic.Code.Types(diagnostic.TypesCode.Mismatch),
+      diagnostic.Code.Types(diagnostic.TypesCode.Mismatch),
+    ],
+  )
+  let _ = own store.close()
+}
+
+test "two workspaces share the same immutable dependency package and hit cache on cold check"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let shared_source = """
+    public type Pair(left: Int64, right: Int64)
+
+    public fn pick_left(pair: Pair) -> Int64 {
+      pair.left
+    }
+
+    """
+  let app_a_source = """
+    use shared
+
+    public fn run_a() -> Int64 {
+      shared.pick_left(shared.Pair(left: 1, right: 2))
+    }
+
+    """
+  let app_b_source = """
+    use shared
+
+    public fn run_b() -> Int64 {
+      shared.pick_left(shared.Pair(left: 3, right: 4))
+    }
+
+    """
+  let immutable = make_immutable_set(["standard", "shared"])
+  let shared_pkg = path.Package(parts: ["shared"])
+
+  let packages_a = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("shared", text: shared_source),
+    make_source_package("app_a", text: app_a_source, dependencies: ["shared"]),
+  ]
+  let result_a = check_cached(
+    mut store,
+    packages_a,
+    target: "app_a",
+    cache: CacheContext(workspace_root: "/workspace/a", immutable_packages: immutable.copy()),
+  )
+  let shared_id_a = result_a.package_ids.get(shared_pkg)
+  assert shared_id_a is Some(_)
+  assert result_a.stats.interface_hits == 0
+
+  let packages_b = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("shared", text: shared_source),
+    make_source_package("app_b", text: app_b_source, dependencies: ["shared"]),
+  ]
+  let result_b = check_cached(
+    mut store,
+    packages_b,
+    target: "app_b",
+    cache: CacheContext(workspace_root: "/workspace/b", immutable_packages: immutable.copy()),
+  )
+  let shared_id_b = result_b.package_ids.get(shared_pkg)
+  assert shared_id_b == shared_id_a
+
+  let app_b_definitions = result_b.output.declaration_table.list_package_definitions(
+    path.Package(parts: ["app_b"]),
+  ).length()
+  let total_b = result_b.output.file_table.list_ids().length()
+  assert result_b.stats == CacheStats(
+    resolved_hits: total_b - app_b_definitions,
+    resolved_misses: app_b_definitions,
+    interface_hits: total_b - app_b_definitions,
+    interface_misses: app_b_definitions,
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(result_b.output.diagnostics, package: "app_b"))
+  let _ = own store.close()
+}
+
+test "adding a new function and trait impl invalidates cleanly and matches uncached output"
+  uses Panic, RunForever
+{
+  var store = open_memory_store()
+  let source_v1 = """
+    public trait Score {
+      fn score(self) -> Int64
+    }
+
+    public type Token(value: Int64)
+
+    public fn read_token(token: Token) -> Int64 {
+      token.value
+    }
+
+    """
+  let source_v2 = """
+    public trait Score {
+      fn score(self) -> Int64
+    }
+
+    public type Token(value: Int64)
+
+    impl Score for Token {
+      fn score(self) -> Int64 {
+        self.value
+      }
+    }
+
+    public fn read_token(token: Token) -> Int64 {
+      token.value
+    }
+
+    public fn measure[Item: Score](item: Item) -> Int64 {
+      item.score()
+    }
+
+    public fn score_token(token: Token) -> Int64 {
+      measure(token)
+    }
+
+    """
+  let cache = CacheContext(workspace_root: "/workspace/structural")
+  let packages_v1 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v1),
+  ]
+  let _ = check_cached(mut store, packages_v1, target: "app", cache: cache)
+
+  let packages_v2 = [
+    make_source_package("standard", text: clean_source),
+    make_source_package("app", text: source_v2),
+  ]
+  let cached_v2 = check_cached(mut store, packages_v2, target: "app", cache: cache)
+  let uncached_v2 = check_target(packages_v2, target: "app")
+  testing.expect_strings(
+    "structural edit interfaces match uncached",
+    expected: describe_package_interfaces(uncached_v2, package_name: "app"),
+    actual: describe_package_interfaces(cached_v2.output, package_name: "app"),
+  )
+  testing.expect_no_diagnostics(list_package_diagnostics(cached_v2.output.diagnostics, package: "app"))
+
+  let warm_v2 = check_cached(mut store, packages_v2, target: "app", cache: cache)
+  let total_v2 = warm_v2.output.file_table.list_ids().length()
+  assert warm_v2.stats == CacheStats(
+    resolved_hits: total_v2,
+    resolved_misses: 0,
+    interface_hits: total_v2,
+    interface_misses: 0,
+  )
+  let _ = own store.close()
+}
