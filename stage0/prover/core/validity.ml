@@ -24,12 +24,15 @@ let list_valid_at (query : Query.t) term =
     (Tables.Term_table.find_opt (Query.read_private_state query private_state).valid_values term)
     ~default:[]
 
-let rec is_known_valid (symbolic_state : State.symbolic_state) ty term =
+let is_noted_valid (symbolic_state : State.symbolic_state) ty term =
   List.exists
     (fun (valid_type, condition) ->
       Types.equal valid_type ty
       && Query.encloses symbolic_state.query condition ~inner:symbolic_state.condition)
     (list_valid_at symbolic_state.query term)
+
+let rec is_known_valid (symbolic_state : State.symbolic_state) ty term =
+  is_noted_valid symbolic_state ty term
   ||
   match term with
   | Logic.Apply (Logic.Symbol.Field { type_ = owner_type; variant = None; _ }, [ whole ]) ->
@@ -529,10 +532,13 @@ let assume_parts_valid (symbolic_state : State.symbolic_state) ty term =
             make_typed_validity symbolic_state ~includes_ranges:false field_type part)))
 
 let check_valid (symbolic_state : State.symbolic_state) location ty term ~moment =
-  if symbolic_state.makes_obligations && not (is_known_valid symbolic_state ty term) then begin
-    (match make_checked_validity symbolic_state ty term with
-    | Logic.Boolean true -> ()
-    | valid ->
-        Obligations.oblige symbolic_state location (Invariant_may_fail { type_ = ty; moment }) valid);
+  if symbolic_state.makes_obligations && not (is_noted_valid symbolic_state ty term) then begin
+    (if not (is_known_valid symbolic_state ty term) then
+       match make_checked_validity symbolic_state ty term with
+       | Logic.Boolean true -> ()
+       | valid ->
+           Obligations.oblige symbolic_state location
+             (Invariant_may_fail { type_ = ty; moment })
+             valid);
     assume_valid symbolic_state ty term
   end

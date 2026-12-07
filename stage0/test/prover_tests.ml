@@ -4841,6 +4841,12 @@ let () =
     (fun () ->
       expect_obligation_count ~function_name:"count"
         Fixtures.Prover.variant_field_of_an_option_bag_passed ~is_counted:is_invariant 0);
+  Harness.test
+    "a recursive variant field passed in a match asserts its validity without posing a query"
+    (fun () ->
+      expect_proven Fixtures.Prover.recursive_variant_field_passed_in_match;
+      expect_obligation_count ~function_name:"member_is_bounded"
+        Fixtures.Prover.recursive_variant_field_passed_in_match ~is_counted:is_invariant 0);
   Harness.test "wrapping a valid value in a variant poses no query when it is returned" (fun () ->
       expect_obligation_count ~function_name:"wrap"
         Fixtures.Prover.variant_field_of_an_option_bag_passed ~is_counted:is_invariant 0);
