@@ -73,6 +73,7 @@ type lookups = {
   list_imports : key -> (string * Path.module_) list;
   split_module : string list -> Path.module_ option;
   list_dependency_names : Path.package -> Path.package list;
+  list_standard_packages : unit -> Path.package list;
   find_key : Path.t -> key option;
   read_declaration : key -> declaration;
   list_declarations : Path.module_ -> declaration list;
@@ -90,22 +91,33 @@ type lookups = {
   list_impls_of_trait_for_type : Path.package -> trait:Path.t -> type_:Path.t -> Path.t list;
 }
 
+let list_implicit_standard_packages lookups package =
+  if Path.is_standard_package package then
+    if package = Path.standard_package then [] else [ Path.standard_package ]
+  else lookups.list_standard_packages ()
+
 let list_visible_packages lookups package =
-  List.sort_uniq compare (package :: Path.standard_package :: lookups.list_dependency_names package)
+  List.sort_uniq Path.compare_package
+    (package
+    :: (list_implicit_standard_packages lookups package @ lookups.list_dependency_names package))
 
 let list_transitive_dependencies lookups package =
   let rec close seen = function
     | [] -> seen
     | name :: rest when List.mem name seen -> close seen rest
-    | name :: rest -> close (name :: seen) (lookups.list_dependency_names name @ rest)
+    | name :: rest ->
+        close (name :: seen)
+          (list_implicit_standard_packages lookups name @ lookups.list_dependency_names name @ rest)
   in
-  let standard = if package = Path.standard_package then [] else [ Path.standard_package ] in
   List.filter
     (fun name -> name <> package)
-    (close [] (standard @ lookups.list_dependency_names package))
+    (close []
+       (list_implicit_standard_packages lookups package @ lookups.list_dependency_names package))
 
 let is_package_visible ~(from : Path.module_) ~dependencies package =
-  package = from.package || package = Path.standard_package || List.mem package dependencies
+  package = from.package || package = Path.standard_package
+  || (Path.is_standard_package package && not (Path.is_standard_package from.package))
+  || List.mem package dependencies
 
 let is_visible_module lookups ~(from : Path.module_) (module_ : Path.module_) =
   is_package_visible ~from

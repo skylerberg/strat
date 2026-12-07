@@ -251,11 +251,34 @@ let check_files ~list_diagnostics database files =
   in
   if rendered <> [] then fail "the source has diagnostics:\n%s" (String.concat "" rendered)
 
+let group_standard_packages files =
+  let names =
+    List.sort_uniq Path.compare_package
+      (List.map (fun ((file : Path.file), _) -> file.module_.package) files)
+  in
+  List.map
+    (fun name ->
+      let dependencies =
+        match
+          List.find_opt
+            (fun (package : Project.package) -> package.name = name)
+            Standard_library.packages
+        with
+        | Some package -> package.dependencies
+        | None -> []
+      in
+      let package_files =
+        List.filter (fun ((file : Path.file), _) -> file.module_.package = name) files
+      in
+      ({ Project.name; dependencies; files = package_files } : Project.package))
+    names
+
 let load_files ~standard files =
+  let extended_packages = group_standard_packages standard in
   let database =
     Database.For_testing.extend_package
       ~loaded:(Lazy.force standard_package_database)
-      (make_standard_package standard :: make_example_package files)
+      (extended_packages @ make_example_package files)
   in
   let extended_modules = List.map (fun ((file : Path.file), _) -> file.module_) standard in
   let extended_sources =
@@ -265,7 +288,11 @@ let load_files ~standard files =
   in
   check_files ~list_diagnostics:Database.list_file_diagnostics database
     (extended_sources @ standard @ files);
-  (database, create_backend ~packages:[ Path.standard_package; example.package ] database)
+  let target_packages =
+    List.map (fun (package : Project.package) -> package.name) extended_packages
+    @ [ example.package ]
+  in
+  (database, create_backend ~packages:target_packages database)
 
 let load ?(roots = []) ?profile text =
   let files = [ (example_file, text) ] in

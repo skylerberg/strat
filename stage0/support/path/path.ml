@@ -28,13 +28,14 @@ let list_module_parts module_ = module_.package @ module_.modules
 let show_module module_ = String.concat "." (list_module_parts module_)
 
 let split_module ~is_package parts =
-  let rec split package = function
-    | [] -> None
+  let rec split matched package = function
+    | [] -> matched
     | part :: modules ->
         let package = package @ [ part ] in
-        if is_package package then Some { package; modules } else split package modules
+        let matched = if is_package package then Some { package; modules } else matched in
+        split matched package modules
   in
-  split [] parts
+  split None [] parts
 
 type file = { module_ : module_; name : string }
 
@@ -58,6 +59,7 @@ and reference = { path : t; arguments : argument list; associated : (string * ar
 and argument = Named of reference | Parameter of string | Count of Z.t | Constant of t
 
 let standard_package = [ "standard" ]
+let is_standard_package = function "standard" :: _ -> true | _ -> false
 let make_standard_module modules = { package = standard_package; modules }
 let make_standard_path modules name = Top { module_ = make_standard_module modules; name }
 

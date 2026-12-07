@@ -12,17 +12,28 @@ let list_dependency_names (database : Tracker.t) (package : Path.package) =
        (Store.locate_schema database.store package)
        ~package:(Path.show_package package))
 
+let list_standard_packages (database : Tracker.t) =
+  List.sort_uniq Path.compare_package
+    (Path.standard_package
+    :: List.filter Path.is_standard_package (Store.list_known_packages database.store))
+
 let sort_in_dependency_order database packages =
   let visited = Hashtbl.create 8 in
   let order = ref [] in
   let rec visit package =
     if not (Hashtbl.mem visited package) then begin
       Hashtbl.replace visited package ();
-      List.iter visit (List.sort Path.compare_package (list_dependency_names database package));
+      let implicit =
+        if Path.is_standard_package package then
+          if package = Path.standard_package then [] else [ Path.standard_package ]
+        else list_standard_packages database
+      in
+      List.iter visit
+        (List.sort_uniq Path.compare_package (implicit @ list_dependency_names database package));
       order := package :: !order
     end
   in
-  visit Path.standard_package;
+  List.iter visit (list_standard_packages database);
   List.iter visit packages;
   List.rev !order
 
@@ -31,6 +42,7 @@ let make_names (database : Tracker.t) (recorder : Tracker.recorder) =
     Declarations.make_lookups database.store
       ~note:(fun lookup scope name -> recorder.note Reads (Lookup lookup) scope name)
       ~is_package:(is_package database) ~list_dependency_names:(list_dependency_names database)
+      ~list_standard_packages:(fun () -> list_standard_packages database)
   in
   if recorder == Tracker.untracked then names
   else

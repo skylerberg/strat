@@ -64,6 +64,10 @@ let replace_routes store routes =
       routes
 
 let list_project store = store.project
+
+let list_known_packages store =
+  List.sort_uniq Path.compare_package (store.project @ List.map fst store.routes)
+
 let replace_project store project = store.project <- project
 
 let locate_schema store package =

@@ -68,10 +68,34 @@ and rank (environment : State.environment) query ty term =
   | Types.Named { path; arguments = [ Types.Type element ] }
     when environment.ranking && Path.equal path Encoding.sequence_path ->
       ignore (index_sequence environment query element term (Logic.int 0))
+  | Types.Named { path; arguments = [ Types.Type key; Types.Type value ] as arguments }
+    when environment.ranking && Well_known.is Finite_map path
+         && Encoding.find_constructors environment value <> None ->
+      Query.run_once query (Ranked_elements ty) (fun () ->
+          let map_symbol = Logic.Symbol.Variable { label = "ranked.map"; numbers = [] }
+          and key_symbol = Logic.Symbol.Variable { label = "ranked.key"; numbers = [] } in
+          let ranked = Logic.Symbol map_symbol and key_term = Logic.Symbol key_symbol in
+          let key_sort = Encoding.sort_of key in
+          let contains =
+            make_finite_function query Well_known.Finite_map_contains_key ~arguments Logic.Bool
+              [ (key_term, key_sort) ]
+              ranked
+          and value_term =
+            make_finite_function query Well_known.Finite_map_get ~arguments (Encoding.sort_of value)
+              [ (key_term, key_sort) ]
+              ranked
+          in
+          let below = rank environment query value value_term in
+          let fact =
+            Logic.forall
+              ( [ (map_symbol, Encoding.sort_of ty); (key_symbol, key_sort) ],
+                Logic.(contains ==> less below (rank environment query ty ranked)) )
+          in
+          Query.add_theorem query ~because:Lemma fact)
   | _ -> ());
   Logic.Apply (Logic.Symbol.Rank ty, [ term ])
 
-let make_finite_function query method_ ~arguments output inputs =
+and make_finite_function query method_ ~arguments output inputs =
   let symbol =
     Logic.Symbol.Function
       { callee = Well_known.make_method_path method_; type_arguments = arguments }

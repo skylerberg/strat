@@ -161,7 +161,7 @@ let lay_out (files_in : files) root =
       (fun (directory, (manifest : Manifest.t)) ->
         match manifest.package with
         | None -> None
-        | Some package when root = Project && package.name = Path.standard_package ->
+        | Some package when root = Project && Path.is_standard_package package.name ->
             report_problem directory Standard_name;
             None
         | Some package -> (
@@ -418,7 +418,7 @@ let resolve_path_packages ~lay_out_root (project_layout : layout) =
         (fun (_, (package : Manifest.package)) -> package.name = name)
         project_layout.packages
     in
-    if name = Path.standard_package then begin
+    if Path.is_standard_package name then begin
       report_problem Standard_name;
       None
     end

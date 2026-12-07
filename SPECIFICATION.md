@@ -3439,13 +3439,21 @@ beside the package's manifest are its root module, `weather`.
   such as `weather` or `acme.climate.weather`. The module `forecast` of
   `acme.climate.weather` is `acme.climate.weather.forecast`.
 - Every path starts with a package name, including inside the package.
-  The package of a path is the visible package whose name is a prefix of the
-  path, and the names after it are modules.
-- No package name in a build is a proper prefix of another. With the
-  packages `acme.climate` and `acme.climate.weather`, the path
+  The package of a path is the visible package with the longest name that is
+  a prefix of the path, and the names after it are modules.
+- No non-standard package name in a build is a proper prefix of another.
+  With the packages `acme.climate` and `acme.climate.weather`, the path
   `acme.climate.weather.forecast` would be ambiguous: it could be the module
   `weather.forecast` of `acme.climate` or the module `forecast` of
   `acme.climate.weather`.
+- The package name `standard` and every name starting with `standard.` are
+  reserved for the standard library. The standard library consists of the
+  base package `standard` and sub-packages `standard.<name>`, such as
+  `standard.http` and `standard.math`. Non-standard packages can use any
+  standard package without listing it in `[dependencies]` and without
+  granting it capabilities. Between `standard.<name>` packages, ordinary
+  `[dependencies]` and capability grants apply, while base `standard` is
+  implicitly available.
 - A path holds no version.
 - The modules of a package may use each other in a cycle.
 

@@ -38,10 +38,7 @@ let open_file path =
   match
     List.find_opt (fun ((file : Path.file), _) -> Path.show_file file = path) Standard_library.files
   with
-  | Some (file, _) ->
-      ( Database.create
-          [ { name = Path.standard_package; dependencies = []; files = Standard_library.files } ],
-        file )
+  | Some (file, _) -> (Database.create Standard_library.packages, file)
   | None when Sys.file_exists path -> find_package_file path
   | None ->
       exit_with_error

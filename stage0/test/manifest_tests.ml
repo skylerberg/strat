@@ -289,4 +289,21 @@ let () =
         Harness.fail "wrote %S" added);
   Harness.test "a dependency a manifest already lists is not added again" (fun () ->
       let text = "[package]\nname = \"a\"\n[dependencies]\njson = [\"Clock\"]\n" in
-      if Manifest.add_dependency text [ "json" ] <> text then Harness.fail "changed")
+      if Manifest.add_dependency text [ "json" ] <> text then Harness.fail "changed");
+  Harness.test "split_module matches the longest visible package prefix" (fun () ->
+      let visible = [ [ "standard" ]; [ "standard"; "http" ] ] in
+      let is_package package = List.mem package visible in
+      if
+        Path.split_module ~is_package [ "standard"; "http"; "date" ]
+        <> Some { Path.package = [ "standard"; "http" ]; modules = [ "date" ] }
+      then Harness.fail "did not pick longest prefix for standard.http.date";
+      if
+        Path.split_module ~is_package [ "standard"; "core" ]
+        <> Some { Path.package = [ "standard" ]; modules = [ "core" ] }
+      then Harness.fail "did not pick base standard for standard.core");
+  Harness.test "is_standard_package recognizes standard and standard subpackages" (fun () ->
+      if not (Path.is_standard_package [ "standard" ]) then Harness.fail "rejected standard";
+      if not (Path.is_standard_package [ "standard"; "http" ]) then
+        Harness.fail "rejected standard.http";
+      if Path.is_standard_package [ "app" ] then Harness.fail "accepted app";
+      if Path.is_standard_package [ "acme"; "standard" ] then Harness.fail "accepted acme.standard")

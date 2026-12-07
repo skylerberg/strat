@@ -47,6 +47,7 @@ type lookups = {
   list_imports : key -> (string * Path.module_) list;
   split_module : string list -> Path.module_ option;
   list_dependency_names : Path.package -> Path.package list;
+  list_standard_packages : unit -> Path.package list;
   find_key : Path.t -> key option;
   read_declaration : key -> declaration;
   list_declarations : Path.module_ -> declaration list;

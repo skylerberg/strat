@@ -6,6 +6,7 @@ use standard_library.well_known
 use support.diagnostic
 use support.path
 use support.source
+use token
 use type_checker.elaborator
 use type_checker.front_diagnostics
 use type_checker.infer
@@ -153,31 +154,54 @@ type DeclaredPackages(
   derive_diagnostics: List[resolve.DeriveDiagnosticEntry],
 )
 
-fn parse_packages(
-  all_packages: List[project.Package],
+type StandardScanState = Ready | SawStandard | SawStandardDot
+
+fn collect_referenced_standard_packages(
+  tables: token.Tables,
+  known_standard_packages: Set[path.Package],
+  referenced: mut Set[path.Package],
+) {
+  var state = StandardScanState.Ready
+  for entry in tables.tokens {
+    match entry.kind {
+      Newline => {}
+      Lower(name_index) => {
+        let text = tables.name(name_index)
+        if state is SawStandardDot {
+          let candidate = path.Package(parts: ["standard", text.copy()])
+          if known_standard_packages.contains(candidate) {
+            mut referenced.insert(own candidate)
+          }
+        }
+        state = if text == "standard" { StandardScanState.SawStandard } else { StandardScanState.Ready }
+      }
+      Punctuation(Dot) => {
+        state = if state is SawStandard { StandardScanState.SawStandardDot } else { StandardScanState.Ready }
+      }
+      _ => {
+        state = StandardScanState.Ready
+      }
+    }
+  }
+}
+
+fn parse_into(
+  packages: List[project.Package],
   reported_packages: Set[path.Package],
+  known_standard_packages: Set[path.Package],
+  referenced_standard: mut Set[path.Package],
+  symbol_table: mut names.SymbolTable,
+  parsed_by_file: mut Map[path.FilePath, resolve.ParsedFile],
+  package_grants: mut List[interface.PackageGrantEntry],
+  syntax_diagnostics: mut List[Reported],
+  unparsed_sources: mut List[SourceFile],
+  parsed_count: mut UInt64,
+  total_files: UInt64,
   report_progress: (fn(Progress) uses generic Granted),
-) -> ParsedPackages
+)
   uses Panic, generic Granted
 {
-  var symbol_table = names.SymbolTable.default()
-  var parsed_by_file: Map[path.FilePath, resolve.ParsedFile] = Map.with_capacity(64)
-  var syntax_diagnostics: List[Reported] = []
-  var unparsed_sources: List[SourceFile] = []
-
-  let intrinsic_module = well_known.intrinsic_module()
-  mut symbol_table.add_module(intrinsic_module.copy())
-  for entry in resolve.builtin_entries() {
-    mut symbol_table.insert_entry(intrinsic_module, entry.name, entry.copy())
-  }
-
-  var file_count: UInt64 = 0
-  for package in all_packages {
-    file_count = file_count.saturating_add(package.files.length())
-  }
-  var parsed_count: UInt64 = 0
-  var package_grants: List[interface.PackageGrantEntry] = []
-  for package in all_packages {
+  for package in packages {
     for dependency in package.dependencies {
       mut package_grants.push(
         interface.PackageGrantEntry(
@@ -188,11 +212,15 @@ fn parse_packages(
       )
     }
     let is_reported = reported_packages.contains(package.name)
+    let scans_standard = !path.is_standard_package(package.name) && !known_standard_packages.is_empty()
     for package_file in package.files {
-      report_progress(Progress.Step(activity: "parsing", completed: parsed_count, total: file_count))
+      report_progress(Progress.Step(activity: "parsing", completed: parsed_count, total: total_files))
       parsed_count = parsed_count.saturating_add(1)
       mut symbol_table.add_module(package_file.file.module_path.copy())
       let lexed = lexer.lex(source.Source.decode(package_file.path, package_file.bytes))
+      if scans_standard {
+        collect_referenced_standard_packages(lexed.lexed.tables, known_standard_packages, mut referenced_standard)
+      }
       let syntax_file, positions = match parser.parse(own lexed.lexed, lexed.diagnostics) {
         Ok(parsed) => own parsed
         Err(descriptions) => {
@@ -228,6 +256,47 @@ fn parse_packages(
       )
     }
   }
+}
+
+fn parse_packages(
+  all_packages: List[project.Package],
+  reported_packages: Set[path.Package],
+  report_progress: (fn(Progress) uses generic Granted),
+) -> ParsedPackages
+  uses Panic, generic Granted
+{
+  var symbol_table = names.SymbolTable.default()
+  var parsed_by_file: Map[path.FilePath, resolve.ParsedFile] = Map.with_capacity(64)
+  var syntax_diagnostics: List[Reported] = []
+  var unparsed_sources: List[SourceFile] = []
+  var package_grants: List[interface.PackageGrantEntry] = []
+  var referenced_standard: Set[path.Package] = Set.with_capacity(0)
+
+  let intrinsic_module = well_known.intrinsic_module()
+  mut symbol_table.add_module(intrinsic_module.copy())
+  for entry in resolve.builtin_entries() {
+    mut symbol_table.insert_entry(intrinsic_module, entry.name, entry.copy())
+  }
+
+  var file_count: UInt64 = 0
+  for package in all_packages {
+    file_count = file_count.saturating_add(package.files.length())
+  }
+  var parsed_count: UInt64 = 0
+  parse_into(
+    all_packages,
+    reported_packages,
+    Set.with_capacity(0),
+    mut referenced_standard,
+    mut symbol_table,
+    mut parsed_by_file,
+    mut package_grants,
+    mut syntax_diagnostics,
+    mut unparsed_sources,
+    mut parsed_count,
+    file_count,
+    report_progress,
+  )
   ParsedPackages(
     own symbol_table,
     file_count,
@@ -393,17 +462,112 @@ fn run_frontend(
 ) -> Result[FrontendOutput, SyntaxErrors]
   uses Panic, RunForever, generic Granted
 {
-  let package_graph = make_package_graph(all_packages)
-  let checked_packages = graph.reachable(target_packages, successors: fn(package) {
-    package_graph.list_dependency_names(package).copy()
+  let full_package_graph = make_package_graph(all_packages)
+  let explicit_packages = graph.reachable(target_packages, successors: fn(package) {
+    full_package_graph.list_dependency_names(package).copy()
   })
-  let reported_packages = collect_visible_packages(package_graph, checked_packages)
-  let parsed = parse_packages(all_packages, reported_packages, report_progress)
-  if !parsed.syntax_errors.diagnostics.is_empty() {
-    report_progress(Progress.StageEnded)
-    return Err(own parsed.syntax_errors)
+  var known_standard_packages: Set[path.Package] = Set.with_capacity(32)
+  var explicit_package_list: List[project.Package] = []
+  var explicit_file_count: UInt64 = 0
+  for package in all_packages {
+    if path.is_standard_package(package.name) {
+      mut known_standard_packages.insert(package.name.copy())
+    }
+    if explicit_packages.contains(package.name) {
+      explicit_file_count = explicit_file_count.saturating_add(package.files.length())
+      mut explicit_package_list.push(package.copy())
+    }
   }
-  let declared = declare_parsed(own parsed, all_packages, package_graph, reported_packages, report_progress)
+
+  var parsed_symbol_table = names.SymbolTable.default()
+  var parsed_by_file: Map[path.FilePath, resolve.ParsedFile] = Map.with_capacity(64)
+  var parsed_package_grants: List[interface.PackageGrantEntry] = []
+  var syntax_diagnostics: List[Reported] = []
+  var unparsed_sources: List[SourceFile] = []
+  var referenced_standard: Set[path.Package] = Set.with_capacity(8)
+
+  let intrinsic_module = well_known.intrinsic_module()
+  mut parsed_symbol_table.add_module(intrinsic_module.copy())
+  for entry in resolve.builtin_entries() {
+    mut parsed_symbol_table.insert_entry(intrinsic_module, entry.name, entry.copy())
+  }
+
+  var parsed_count: UInt64 = 0
+  parse_into(
+    explicit_package_list,
+    explicit_packages,
+    known_standard_packages,
+    mut referenced_standard,
+    mut parsed_symbol_table,
+    mut parsed_by_file,
+    mut parsed_package_grants,
+    mut syntax_diagnostics,
+    mut unparsed_sources,
+    mut parsed_count,
+    explicit_file_count,
+    report_progress,
+  )
+  if !syntax_diagnostics.is_empty() {
+    report_progress(Progress.StageEnded)
+    return Err(SyntaxErrors(diagnostics: own syntax_diagnostics, sources: own unparsed_sources))
+  }
+
+  var standard_roots: List[path.Package] = []
+  if known_standard_packages.contains(path.standard_package()) {
+    mut standard_roots.push(path.standard_package().copy())
+  }
+  for package in referenced_standard {
+    mut standard_roots.push(package.copy())
+  }
+  let used_standard = graph.reachable(standard_roots, successors: fn(package) {
+    full_package_graph.list_dependency_names(package).copy()
+  })
+
+  var checked_packages: Set[path.Package] = explicit_packages.copy()
+  for package in used_standard {
+    mut checked_packages.insert(package.copy())
+  }
+  var active_packages: List[project.Package] = []
+  var remaining_standard: List[project.Package] = []
+  var total_files = explicit_file_count
+  for package in all_packages {
+    if checked_packages.contains(package.name) {
+      mut active_packages.push(package.copy())
+      if !explicit_packages.contains(package.name) {
+        total_files = total_files.saturating_add(package.files.length())
+        mut remaining_standard.push(package.copy())
+      }
+    }
+  }
+  parse_into(
+    remaining_standard,
+    checked_packages,
+    Set.with_capacity(0),
+    mut referenced_standard,
+    mut parsed_symbol_table,
+    mut parsed_by_file,
+    mut parsed_package_grants,
+    mut syntax_diagnostics,
+    mut unparsed_sources,
+    mut parsed_count,
+    total_files,
+    report_progress,
+  )
+  if !syntax_diagnostics.is_empty() {
+    report_progress(Progress.StageEnded)
+    return Err(SyntaxErrors(diagnostics: own syntax_diagnostics, sources: own unparsed_sources))
+  }
+
+  let package_graph = make_package_graph(active_packages)
+  let reported_packages = collect_visible_packages(package_graph, checked_packages)
+  let parsed = ParsedPackages(
+    symbol_table: own parsed_symbol_table,
+    file_count: total_files,
+    own parsed_by_file,
+    package_grants: own parsed_package_grants,
+    syntax_errors: SyntaxErrors(diagnostics: [], sources: []),
+  )
+  let declared = declare_parsed(own parsed, active_packages, package_graph, reported_packages, report_progress)
   let symbol_table = own declared.symbol_table
   let file_table = own declared.file_table
   let declaration_table = own declared.declaration_table
@@ -549,7 +713,7 @@ fn run_frontend(
   }
 
   var problems: List[project.Problem] = []
-  for package in all_packages {
+  for package in active_packages {
     if target_packages.contains(package.name) && find_used_packages(
       declaration_table,
       inferences,
@@ -560,8 +724,8 @@ fn run_frontend(
   }
 
   let function_values = package_checks.list_function_values(inferences)
-  for package_index, package in all_packages.enumerate() {
-    report_progress(Progress.Step(activity: "checking packages", completed: package_index, total: all_packages.length()))
+  for package_index, package in active_packages.enumerate() {
+    report_progress(Progress.Step(activity: "checking packages", completed: package_index, total: active_packages.length()))
     if checked_packages.contains(package.name) {
       let package_diagnostics = package_checks.check_package(
         interface_table,

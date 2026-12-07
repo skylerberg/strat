@@ -8,6 +8,7 @@ val make_lookups :
   note:(Kind.lookup -> int -> string -> unit) ->
   is_package:(Path.package -> bool) ->
   list_dependency_names:(Path.package -> Path.package list) ->
+  list_standard_packages:(unit -> Path.package list) ->
   Names.lookups
 
 val make_source : Store.t -> note:(Kind.lookup -> int -> string -> unit) -> Names.source

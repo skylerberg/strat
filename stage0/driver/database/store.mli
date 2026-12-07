@@ -14,6 +14,7 @@ val list_attached : t -> string list
 val locate_attached : t -> string -> schema option
 val replace_routes : t -> (Path.package * schema) list -> unit
 val list_project : t -> Path.package list
+val list_known_packages : t -> Path.package list
 val replace_project : t -> Path.package list -> unit
 val locate_schema : t -> Path.package -> schema
 val commit : t -> unit

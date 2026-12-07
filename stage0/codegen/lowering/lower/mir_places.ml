@@ -22,7 +22,7 @@ let locate_site state (origin : Source.origin) =
 let find_reported_site (state : Lowering.state) : Lowered.operand option =
   match state.frame.mir with
   | Some { lending = Some { site; _ }; _ }
-    when Path.locate_package state.frame.code.definition = Path.standard_package ->
+    when Path.is_standard_package (Path.locate_package state.frame.code.definition) ->
       Some site
   | _ -> None
 

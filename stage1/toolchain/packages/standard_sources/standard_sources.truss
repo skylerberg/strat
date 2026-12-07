@@ -7,26 +7,14 @@ fn is_skipped_standard_directory(name: String) -> Bool {
   name.is_empty() || name.starts_with(".") || name == "_build"
 }
 
-fn parse_standard_file_path(relative_path: String) -> Option[path.FilePath] {
-  let stripped = match relative_path.strip_suffix(".truss") {
-    Some(value) => value.copy()
-    None => return None
-  }
+fn split_relative_segments(relative_path: String) -> List[String] {
   var segments: List[String] = []
-  for part in stripped.split("/") {
+  for part in relative_path.split("/") {
     if !part.is_empty() {
       mut segments.push(part.copy())
     }
   }
-  let Some(stem) = mut segments.pop() else {
-    return None
-  }
-  Some(
-    path.FilePath(
-      module_path: path.ModulePath(package: path.standard_package().copy(), modules: own segments),
-      name: own stem,
-    ),
-  )
+  segments
 }
 
 fn has_standard_core(directory: files.Path) -> Bool
@@ -68,14 +56,59 @@ fn locate_standard_directory(search_start: files.Path) -> Option[files.Path]
   }
 }
 
-public fn load_standard_package(search_start: files.Path) -> Result[project.Package, String]
+type StandardManifest(
+  directory_segments: List[String],
+  directory_path: String,
+  package_manifest: manifest.Package,
+)
+
+type StandardSource(
+  directory_segments: List[String],
+  stem: String,
+  bytes: List[UInt8],
+)
+
+fn find_enclosing_manifest(
+  manifests_by_directory: Map[List[String], path.Package],
+  directory_segments: List[String],
+) -> Option[(List[String], path.Package)]
+  uses RunForever
+{
+  var candidate = directory_segments.copy()
+  while true {
+    if manifests_by_directory.get(candidate) is Some(package_name) {
+      let matched_package = package_name.copy()
+      return Some((own candidate, own matched_package))
+    }
+    if candidate.is_empty() {
+      return None
+    }
+    let _ = mut candidate.pop()
+  }
+}
+
+fn drop_directory_prefix(prefix: List[String], segments: List[String]) -> List[String] {
+  if prefix.length() <= segments.length() {
+    segments[prefix.length()..].copy()
+  } else {
+    []
+  }
+}
+
+public fn load_standard_packages(search_start: files.Path) -> Result[List[project.Package], String]
   uses Environment, FileRead, RunForever
 {
   let Some(standard_root) = locate_standard_directory(search_start) else {
     return Err("could not locate the standard library directory; set TRUSS_STANDARD to its path")
   }
+  let root_text = match standard_root.text() {
+    Some(shown) => shown.copy()
+    None => "standard".copy()
+  }
   var pending: List[String] = ["".copy()]
-  var package_files: List[project.PackageFile] = []
+  var manifests: List[StandardManifest] = []
+  var manifests_by_directory: Map[List[String], path.Package] = Map.with_capacity(32)
+  var sources: List[StandardSource] = []
   while mut pending.pop() is Some(relative_directory) {
     let directory_path = if relative_directory.is_empty() {
       standard_root.copy()
@@ -94,6 +127,7 @@ public fn load_standard_package(search_start: files.Path) -> Result[project.Pack
     }
     mut names.sort()
     var subdirectories: List[String] = []
+    let directory_segments = split_relative_segments(relative_directory)
     for name in names {
       let relative = "${files.Path.new(relative_directory).join(name)}"
       match kinds_by_name.get(name) {
@@ -103,19 +137,47 @@ public fn load_standard_package(search_start: files.Path) -> Result[project.Pack
           }
         }
         Some(File) => {
-          if name.ends_with(".truss") && !name.ends_with(".tests.truss") {
+          if name == "truss.toml" {
+            let full_path = standard_root.join(relative)
+            let bytes = match FileRead.read(full_path) {
+              Ok(contents) => own contents
+              Err(error) => return Err("failed to read standard library manifest ${relative}: ${error}")
+            }
+            let text = match String.from_utf8(own bytes) {
+              Ok(decoded) => own decoded
+              Err(_) => return Err("standard library manifest ${relative} is not valid UTF-8")
+            }
+            let parsed = match manifest.parse(text) {
+              Ok(parsed_manifest) => own parsed_manifest
+              Err(_) => return Err("standard library manifest ${relative} is malformed")
+            }
+            let Some(package_manifest) = own parsed.package else {
+              return Err("standard library manifest ${relative} has no [package] table")
+            }
+            let manifest_dir = match directory_path.text() {
+              Some(shown) => shown.copy()
+              None => root_text.copy()
+            }
+            mut manifests_by_directory.insert(directory_segments.copy(), package_manifest.name.copy())
+            mut manifests.push(
+              StandardManifest(
+                directory_segments: directory_segments.copy(),
+                directory_path: own manifest_dir,
+                own package_manifest,
+              ),
+            )
+          } else if name.ends_with(".truss") && !name.ends_with(".tests.truss") {
             let full_path = standard_root.join(relative)
             let bytes = match FileRead.read(full_path) {
               Ok(contents) => own contents
               Err(error) => return Err("failed to read standard library file ${relative}: ${error}")
             }
-            if parse_standard_file_path(relative) is Some(file_path) {
-              let shown_path = path.show_file(file_path)
-              mut package_files.push(
-                project.PackageFile(
-                  file: own file_path,
-                  path: own shown_path,
-                  bytes: own bytes,
+            if name.strip_suffix(".truss") is Some(stem) {
+              mut sources.push(
+                StandardSource(
+                  directory_segments: directory_segments.copy(),
+                  stem: stem.copy(),
+                  own bytes,
                 ),
               )
             }
@@ -127,22 +189,49 @@ public fn load_standard_package(search_start: files.Path) -> Result[project.Pack
     mut subdirectories.reverse()
     mut pending.append(own subdirectories)
   }
-  mut package_files.sort_by_stable(fn(left, right) { left.file.compare(right.file) })
-  let root_text = match standard_root.text() {
-    Some(shown) => shown.copy()
-    None => "standard".copy()
-  }
-  Ok(
-    project.Package(
-      name: path.standard_package().copy(),
-      directory: own root_text,
-      manifest: manifest.Package(
-        name: path.standard_package().copy(),
-        truss: Some(manifest.truss_version().copy()),
-        dependencies: [],
+
+  var files_by_package: Map[path.Package, List[project.PackageFile]] = Map.with_capacity(manifests.length())
+  for entry in own sources {
+    let Some((package_directory, package_name)) = find_enclosing_manifest(
+      manifests_by_directory,
+      entry.directory_segments,
+    ) else {
+      return Err("no manifest found for standard library file ${entry.stem}.truss")
+    }
+    let modules = drop_directory_prefix(package_directory, entry.directory_segments)
+    let file_path = path.FilePath(
+      module_path: path.ModulePath(package: package_name.copy(), own modules),
+      name: own entry.stem,
+    )
+    let shown_path = path.show_file(file_path)
+    mut files_by_package.get_or_insert(own package_name, default: []).push(
+      project.PackageFile(
+        file: own file_path,
+        path: own shown_path,
+        bytes: own entry.bytes,
       ),
-      dependencies: [],
-      files: own package_files,
-    ),
-  )
+    )
+  }
+
+  var packages: List[project.Package] = List.with_capacity(manifests.length())
+  for entry in own manifests {
+    let package_name = entry.package_manifest.name.copy()
+    let dependencies = entry.package_manifest.dependencies.copy()
+    var package_files = match mut files_by_package.take(package_name) {
+      Some(listed) => own listed
+      None => []
+    }
+    mut package_files.sort_by_stable(fn(left, right) { left.file.compare(right.file) })
+    mut packages.push(
+      project.Package(
+        name: own package_name,
+        directory: own entry.directory_path,
+        manifest: own entry.package_manifest,
+        own dependencies,
+        files: own package_files,
+      ),
+    )
+  }
+  mut packages.sort_by_stable(fn(left, right) { left.name.compare(right.name) })
+  Ok(own packages)
 }

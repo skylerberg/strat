@@ -98,7 +98,7 @@ let make_source store ~note : Names.source =
   }
 
 let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_package
-    ~list_dependency_names : Names.lookups =
+    ~list_dependency_names ~list_standard_packages : Names.lookups =
   let locate (package : Path.package) = Store.locate_schema store package in
   let look_up (lookup : Kind.lookup) (key : Names.key) read =
     let id = Ids.of_key key in
@@ -168,6 +168,10 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
       (fun package ->
         note Dependencies (Ids.of_package package) "";
         list_dependency_names package);
+    list_standard_packages =
+      (fun () ->
+        note Packages 0 "";
+        list_standard_packages ());
     find_key =
       (fun (path : Path.t) ->
         let lookup =
@@ -440,6 +444,7 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
       ~note:(fun _ _ _ -> ())
       ~is_package:(fun _ -> false)
       ~list_dependency_names:(fun _ -> [])
+      ~list_standard_packages:(fun () -> [ Path.standard_package ])
   in
   let rows =
     List.map

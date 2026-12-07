@@ -1,5 +1,5 @@
 let is_restricted_module ~(from : Path.module_) (module_ : Path.module_) =
-  module_ = Well_known.intrinsic_module && from.package <> Path.standard_package
+  module_ = Well_known.intrinsic_module && not (Path.is_standard_package from.package)
 
 let split_full_module ~visible_packages first rest : Path.module_ =
   match

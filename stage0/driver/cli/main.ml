@@ -498,7 +498,7 @@ let with_directory directory work =
       work ())
 
 let describe_building package =
-  if Path.compare_package package Path.standard_package = 0 then "checking the standard library"
+  if Path.is_standard_package package then "checking the standard library"
   else "checking package " ^ Path.show_package package
 
 let show_database_progress : Database.progress option -> unit = function

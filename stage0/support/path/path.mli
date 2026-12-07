@@ -32,6 +32,7 @@ and reference = { path : t; arguments : argument list; associated : (string * ar
 and argument = Named of reference | Parameter of string | Count of Z.t | Constant of t
 
 val standard_package : package
+val is_standard_package : package -> bool
 val make_standard_module : string list -> module_
 val make_standard_path : string list -> string -> t
 val is_entry_point : t -> bool

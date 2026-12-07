@@ -76,7 +76,7 @@ let obtain_package_database ?building key ~build =
 let combine_package_databases (loaded : loaded list) =
   let standard, others =
     List.partition
-      (fun (loaded : loaded) -> loaded.package = Path.standard_package)
+      (fun (loaded : loaded) -> Path.is_standard_package loaded.package)
       (List.sort (fun left right -> Path.compare_package left.package right.package) loaded)
   in
   List.map (fun (loaded : loaded) -> loaded.package_database) standard
@@ -114,15 +114,23 @@ let load_package_database (package : Project.package) ~hash ~visible =
       Hashtbl.replace loaded_package_databases key loaded;
       loaded
 
-let standard_package : Project.package =
-  { name = Path.standard_package; dependencies = []; files = Standard_library.files }
-
 let standard_hash =
   lazy
     (Registry.Content.hash
-       (List.map
-          (fun (file, text) -> (Project.make_file_path ~directory:"" file, text))
-          Standard_library.files))
+       (List.concat_map
+          (fun (package : Project.package) ->
+            let manifest_entry =
+              ( Path.show_package_directory package.name ^ "/truss.toml",
+                String.concat "\n"
+                  (List.map
+                     (fun ({ package = dep; capabilities } : Manifest.dependency) ->
+                       Path.show_package dep ^ "="
+                       ^ String.concat "," (List.map Grant.show_capability capabilities))
+                     package.dependencies) )
+            in
+            manifest_entry
+            :: List.map (fun (file, text) -> (Path.show_file file, text)) package.files)
+          Standard_library.packages))
 
 let locate_standard_working_database () =
   let cache = open_cache () in
@@ -137,7 +145,8 @@ let open_standard_working_database ~wait =
   let open_with_lock lock =
     try
       let database =
-        Database.open_file path ~compiler:Compiler_version.digest ~loaded:[] [ standard_package ]
+        Database.open_file path ~compiler:Compiler_version.digest ~loaded:[]
+          Standard_library.packages
       in
       ( database,
         fun () ->
@@ -153,11 +162,17 @@ let open_standard_working_database ~wait =
     match Lock_file.acquire_if_free lock_path with
     | Some lock -> open_with_lock lock
     | None ->
-        let database = Database.create [ standard_package ] in
+        let database = Database.create Standard_library.packages in
         (database, fun () -> Database.close database)
 
 let reject_standard_diagnostics database =
-  match Database.list_dependency_diagnostics database Path.standard_package with
+  let failed =
+    List.concat_map
+      (fun (package : Project.package) ->
+        Database.list_dependency_diagnostics database package.name)
+      Standard_library.packages
+  in
+  match failed with
   | [] -> ()
   | failed ->
       Compiler_bug.raise_bug ~stage:"Workspace" "the standard library has diagnostics:\n%s"
@@ -182,11 +197,11 @@ let load_standard_package () =
   | None ->
       let loaded =
         {
-          package = standard_package.name;
+          package = Path.standard_package;
           hash;
           key;
           package_database =
-            obtain_package_database ~building:standard_package.name key
+            obtain_package_database ~building:Path.standard_package key
               ~build:build_standard_package;
         }
       in

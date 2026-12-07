@@ -29,7 +29,9 @@ let resolve_grant names ~package capabilities : Environment.grant =
         resolved;
   }
 
-let needs_grant ~package ~of_ = of_ <> package && of_ <> Path.standard_package
+let needs_grant ~package ~of_ =
+  of_ <> package && of_ <> Path.standard_package
+  && not (Path.is_standard_package of_ && not (Path.is_standard_package package))
 
 let list_missing (lookups : Lookups.t) ~package ~of_ (uses : Types.capability_set) =
   if not (needs_grant ~package ~of_) then []

@@ -21,10 +21,7 @@ let () =
   let is_wanted ((file : Path.file), _) =
     wanted = [] || List.mem (Path.show_module file.module_) wanted
   in
-  let database =
-    Database.create
-      [ { name = Path.standard_package; dependencies = []; files = Standard_library.files } ]
-  in
+  let database = Database.create Standard_library.packages in
   let show channel (name, queries, seconds, failed) =
     Printf.fprintf channel "%8.2f s %6d queries  %s%s\n%!" seconds queries name
       (if failed = 0 then "" else Printf.sprintf " (%d not proven)" failed)
