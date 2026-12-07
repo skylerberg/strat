@@ -685,10 +685,10 @@ let paint ~is_colored style text =
   else
     let start =
       match style with
-      | Bold -> "\027[1m"
-      | Margin -> "\027[1;34m"
-      | Severity Error -> "\027[1;31m"
-      | Severity Warning -> "\027[1;33m"
+      | Bold -> "\027[0;1m"
+      | Margin -> "\027[0;1;34m"
+      | Severity Error -> "\027[0;1;31m"
+      | Severity Warning -> "\027[0;1;33m"
     in
     start ^ text ^ "\027[0m"
 
