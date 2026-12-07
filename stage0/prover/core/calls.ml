@@ -203,16 +203,11 @@ let assume_changed_validity ?premise (after : State.symbolic_state) (values : St
 let is_abstracted_trait_call (symbolic_state : State.symbolic_state)
     (definition : Callee.definition) =
   match (symbolic_state.environment.proven_laws, definition.trait_method) with
-  | Some (proven_trait, proven_type), Some trait_method when symbolic_state.bound <> [] ->
+  | Some (proven_trait, proven_type), Some trait_method ->
       let is_same_type = Types.equal trait_method.self_type proven_type in
-      let is_structural_equal =
-        Interface.Properties.is_structural_equal symbolic_state.environment.lookups.interface
-          trait_method.self_type
-      in
       let is_supertrait_equal =
         Laws.is_assuming_law symbolic_state.query
         && Well_known.is Equal trait_method.trait.trait
-        && (not is_structural_equal)
         && (not (Well_known.is Equal proven_trait.trait))
         && List.exists
              (fun (required : Types.trait_reference) -> Well_known.is Equal required.trait)
@@ -346,11 +341,27 @@ let end_lend (call : call) ~applied ~result ~where_lent (ended : State.symbolic_
   havoc.end_writes after;
   after
 
+let is_proven_structural_equal_call (symbolic_state : State.symbolic_state) (callee : Callee.t)
+    (definition : Callee.definition) ~recursive_callee =
+  match definition.trait_method with
+  | Some trait_method ->
+      Option.is_none recursive_callee
+      && Option.is_none callee.group_member
+      && Well_known.is_method Equal_equal
+           (Path.Method { owner = trait_method.trait.trait; name = trait_method.name })
+      && Encoding.is_proven_structural_equal symbolic_state.environment trait_method.self_type
+  | None -> false
+
 let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.site)
     (callee : Callee.t) (definition : Callee.definition) (contract : State.contract)
     (values : State.passed list) ~recursive_callee =
+  let is_structural_equal =
+    List.length values = 2
+    && is_proven_structural_equal_call symbolic_state callee definition ~recursive_callee
+  in
   let is_logic_call =
-    contract.is_logic_function && Facts.remove_panic callee.uses = Types.no_capabilities
+    (not is_structural_equal) && contract.is_logic_function
+    && Facts.remove_panic callee.uses = Types.no_capabilities
   in
   let values =
     if is_logic_call then
@@ -391,9 +402,10 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
   let after = havoc.after and changed = List.rev havoc.written in
   let applied = if is_logic_call then apply_logic_function after call else None in
   let result =
-    match applied with
-    | Some { application; _ } -> application.term
-    | None -> Encoding.arrive after "result" call.result_type
+    match (is_structural_equal, values, applied) with
+    | true, [ left; right ], _ -> Logic.equal left.term right.term
+    | _, _, Some { application; _ } -> application.term
+    | _, _, None -> Encoding.arrive after "result" call.result_type
   in
   if is_unspecified_application then
     match result with
@@ -402,19 +414,21 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
   else Validity.assume_valid (State.restrict_unless_proven after required) call.result_type result;
   assume_changed_validity after values ~changed;
   let defining_term =
-    Option.bind (enter_instantiation symbolic_state definition) (fun enter ->
-        state_axiom (enter after) call applied;
-        if is_unspecified_application then None
-        else
-          let assume = assume_ensures call ~after:(enter after) ~changed ~applied ~result in
-          match contract.result_kind with
-          | `Lends -> (
-              let where_lent = assume ~final:(Some result) Lending.holds_where_lent in
-              let at_lend_end =
-                assume ~final:(Some result) (fun clause -> not (Lending.holds_where_lent clause))
-              in
-              match where_lent with Some _ -> where_lent | None -> at_lend_end)
-          | `Returns -> assume ~final:None (fun _ -> true))
+    if is_structural_equal then None
+    else
+      Option.bind (enter_instantiation symbolic_state definition) (fun enter ->
+          state_axiom (enter after) call applied;
+          if is_unspecified_application then None
+          else
+            let assume = assume_ensures call ~after:(enter after) ~changed ~applied ~result in
+            match contract.result_kind with
+            | `Lends -> (
+                let where_lent = assume ~final:(Some result) Lending.holds_where_lent in
+                let at_lend_end =
+                  assume ~final:(Some result) (fun clause -> not (Lending.holds_where_lent clause))
+                in
+                match where_lent with Some _ -> where_lent | None -> at_lend_end)
+            | `Returns -> assume ~final:None (fun _ -> true))
   in
   if not is_unspecified_application then
     Option.iter
@@ -626,8 +640,15 @@ let apply_lend (symbolic_state : State.symbolic_state) (site : Invocation.site) 
           | Some given -> given
           | None -> call_definition definition
         in
-        Laws.assume_laws symbolic_state trait_method.trait trait_method.self_type
-          ~method_name:trait_method.name;
+        let is_identity_equal =
+          Well_known.is_method Equal_equal
+            (Path.Method { owner = trait_method.trait.trait; name = trait_method.name })
+          && (Encoding.is_equality_identity symbolic_state.environment trait_method.self_type
+             || is_proven_structural_equal_call symbolic_state callee definition ~recursive_callee)
+        in
+        if not is_identity_equal then
+          Laws.assume_laws symbolic_state trait_method.trait trait_method.self_type
+            ~method_name:trait_method.name;
         result
     | Definition definition -> call_definition definition
     | Function_value ->

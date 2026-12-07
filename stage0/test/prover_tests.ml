@@ -375,8 +375,10 @@ let () =
             site.code = "prover.law" && String.starts_with ~prefix:"The law `Equal." site.shows)
           queries
       in
-      if List.length equal_law_queries <> 9 then
-        Harness.fail "expected 9 Equal law obligations, got %d" (List.length equal_law_queries));
+      if List.length equal_law_queries <> 7 then
+        Harness.fail "expected 7 Equal law obligations, got %d" (List.length equal_law_queries));
+  Harness.test "derived Ordered, Hash, and Encode laws hold for structural Equal fields with bounds"
+    (fun () -> expect_proven Fixtures.Prover.structural_equal_bounded_fields_laws);
   Harness.test "an induction on size proves no law that fails for the smallest values" (fun () ->
       expect_codes Fixtures.Prover.tree_equal_stating_an_order_of_values
         [ "prover.law"; "prover.law" ]);
