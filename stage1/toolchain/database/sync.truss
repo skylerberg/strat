@@ -28,7 +28,7 @@ public type FileInput(
   path: String,
   source_hash: List[UInt8],
   source: String,
-  imports: Option[List[FileImport]],
+  imports: Option[List[UInt8]],
   declarations: List[DeclarationInput],
 )
   derives Equal
@@ -73,16 +73,16 @@ type PendingContainer(
 
 type StructuralInvalidations(
   private_modules: Set[String],
-  internal_modules: Set[String],
-  public_modules: Set[String],
+  internal_changed: Bool,
+  public_changed: Bool,
   impl_changed: Bool,
 )
 
 fn empty_invalidations() -> StructuralInvalidations {
   StructuralInvalidations(
     private_modules: Set.with_capacity(4),
-    internal_modules: Set.with_capacity(4),
-    public_modules: Set.with_capacity(4),
+    internal_changed: false,
+    public_changed: false,
     impl_changed: false,
   )
 }
@@ -94,8 +94,8 @@ fn record_visibility_change(
 ) {
   match visibility {
     Private => mut invalidations.private_modules.insert(module.copy())
-    Internal => mut invalidations.internal_modules.insert(module.copy())
-    Public | PublicOpaque => mut invalidations.public_modules.insert(module.copy())
+    Internal => invalidations.internal_changed = true
+    Public | PublicOpaque => invalidations.public_changed = true
   }
 }
 
@@ -112,173 +112,34 @@ fn record_structural_declaration(
   }
 }
 
-fn query_package_name_in_tx(
-  transaction: mut sqlite.Database,
-  package_id: UInt64,
-) -> Result[String, sqlite.Error]
-  uses Panic, RunForever
-{
-  let name = query_one_checked(
-    mut transaction,
-    sql: "SELECT name FROM package WHERE id = ?1",
-    arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
-    read: fn(row) { row_text(row, column: 0) },
-  )?
-  match own name {
-    Some(text) => Ok(own text)
-    None => Err(corrupt_row_error("unknown package ${package_id}"))
-  }
-}
-
-fn import_matches_module(
-  imported_module: String,
-  package_name: String,
-  module: String,
-) -> Bool {
-  if imported_module == module {
-    return true
-  }
-  if !package_name.is_empty() && !module.is_empty() && imported_module == "${package_name}.${module}" {
-    return true
-  }
-  module.is_empty() && imported_module == package_name
-}
-
-fn imports_blob_references_any_module(
-  imports_blob: Option[List[UInt8]],
-  package_name: String,
-  modules: List[String],
-) -> Result[Bool, sqlite.Error] {
-  match imports_blob {
-    None => Ok(true)
-    Some(bytes) => {
-      let entries = decode_imports(bytes)?
-      for entry in entries {
-        for module in modules {
-          if import_matches_module(entry.module, package_name, module) {
-            return Ok(true)
-          }
-        }
-      }
-      Ok(false)
-    }
-  }
-}
-
 fn apply_structural_invalidations_in_tx(
   transaction: mut sqlite.Database,
   package_id: UInt64,
-  package_name: String,
   invalidations: StructuralInvalidations,
 ) -> Result[Unit, sqlite.Error]
-  uses Panic, RunForever
+  uses RunForever
 {
-  var dirty_modules: Set[String] = Set.with_capacity(invalidations.private_modules.length())
-  for module in invalidations.private_modules {
-    mut dirty_modules.insert(module.copy())
-  }
-  for module in invalidations.internal_modules {
-    mut dirty_modules.insert(module.copy())
-  }
-  for module in invalidations.public_modules {
-    mut dirty_modules.insert(module.copy())
-  }
-  for module in dirty_modules {
-    mark_module_dirty_in_tx(mut transaction, package_id, module, stage: Stage.Resolve)?
-  }
-
-  var visible_in_package: List[String] = []
-  var seen_visible: Set[String] = Set.with_capacity(invalidations.internal_modules.length())
-  for module in invalidations.internal_modules {
-    if mut seen_visible.insert_new(module.copy()) {
-      mut visible_in_package.push(module.copy())
-    }
-  }
-  for module in invalidations.public_modules {
-    if mut seen_visible.insert_new(module.copy()) {
-      mut visible_in_package.push(module.copy())
-    }
-  }
-  if !visible_in_package.is_empty() {
-    let package_files = query_all_checked(
+  if invalidations.public_changed {
+    mark_package_and_local_dependents_dirty_in_tx(
       mut transaction,
-      sql: "SELECT id, module, imports FROM file WHERE package_id = ?1",
-      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
-      read: fn(row) {
-        let id = row_uint64(row, column: 0)?
-        let module = row_text(row, column: 1)?
-        let imports_blob = row_optional_blob(row, column: 2)?
-        Ok((id, own module, own imports_blob))
-      },
+      package_id,
+      stage: Stage.Resolve,
+      clear_proof: false,
     )?
-    for file_entry in own package_files {
-      let file_id, file_module, imports_blob = own file_entry
-      if !dirty_modules.contains(file_module) {
-        if imports_blob_references_any_module(imports_blob, package_name, modules: visible_in_package)? {
-          mark_file_dirty_in_tx(mut transaction, file_id, stage: Stage.Resolve)?
-        }
-      }
+  } else if invalidations.internal_changed {
+    mark_package_dirty_in_tx(mut transaction, package_id, stage: Stage.Resolve)?
+  } else {
+    for module in invalidations.private_modules {
+      mark_module_dirty_in_tx(mut transaction, package_id, module, stage: Stage.Resolve)?
     }
   }
-
-  if !invalidations.public_modules.is_empty() {
-    var public_module_list: List[String] = List.with_capacity(invalidations.public_modules.length())
-    for module in invalidations.public_modules {
-      mut public_module_list.push(module.copy())
-    }
-    let downstream_packages = query_all_checked(
-      mut transaction,
-      sql: """
-        WITH RECURSIVE downstream_local(id) AS (
-          SELECT pd.package_id
-          FROM package_dependency pd
-          JOIN package p ON p.id = pd.package_id
-          WHERE pd.dependency_id = ?1 AND p.workspace_root IS NOT NULL
-          UNION
-          SELECT pd.package_id
-          FROM package_dependency pd
-          JOIN downstream_local dl ON pd.dependency_id = dl.id
-          JOIN package p ON p.id = pd.package_id
-          WHERE p.workspace_root IS NOT NULL
-        )
-        SELECT id FROM downstream_local
-        """,
-      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
-      read: fn(row) { row_uint64(row, column: 0) },
-    )?
-    let affects_prelude = package_name == "standard" && invalidations.public_modules.contains("core")
-    for downstream_package_id in downstream_packages {
-      if affects_prelude {
-        let _ = mut transaction.execute(
-          "UPDATE declaration SET dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ?1 THEN ?1 ELSE dirty_from_pass END WHERE package_id = ?2",
-          arguments: [
-            sqlite.Value.Integer(value: Stage.Resolve.code()),
-            sqlite.Value.Integer(value: downstream_package_id.to_signed_bits()),
-          ],
-        )?
-      } else {
-        let downstream_files = query_all_checked(
-          mut transaction,
-          sql: "SELECT id, imports FROM file WHERE package_id = ?1",
-          arguments: [sqlite.Value.Integer(value: downstream_package_id.to_signed_bits())],
-          read: fn(row) {
-            let id = row_uint64(row, column: 0)?
-            let imports_blob = row_optional_blob(row, column: 1)?
-            Ok((id, own imports_blob))
-          },
-        )?
-        for downstream_file in own downstream_files {
-          let downstream_file_id, imports_blob = own downstream_file
-          if imports_blob_references_any_module(imports_blob, package_name, modules: public_module_list)? {
-            mark_file_dirty_in_tx(mut transaction, file_id: downstream_file_id, stage: Stage.Resolve)?
-          }
-        }
-      }
-    }
-  }
-
   if invalidations.impl_changed {
-    invalidate_package_and_local_dependents_in_tx(mut transaction, package_id, stage: Stage.Interface)?
+    mark_package_and_local_dependents_dirty_in_tx(
+      mut transaction,
+      package_id,
+      stage: Stage.Interface,
+      clear_proof: true,
+    )?
   }
   Ok(Unit)
 }
@@ -429,7 +290,6 @@ fn sync_file_in_tx(
     return Ok(FileSyncResult(file_id: stored_file.id, changed: false))
   }
 
-  let encoded_imports = encode_imports(file_input.imports)
   let file_id, imports_changed = match existing_file {
     None => {
       let _ = mut transaction.execute(
@@ -440,20 +300,20 @@ fn sync_file_in_tx(
           sqlite.Value.Text(value: file_input.path.copy()),
           sqlite.Value.Blob(value: file_input.source_hash.copy()),
           sqlite.Value.Text(value: file_input.source.copy()),
-          optional_blob_value(encoded_imports),
+          optional_blob_value(file_input.imports),
         ],
       )?
       (transaction.last_insert_rowid().to_unsigned_bits(), false)
     }
     Some(stored_file) => {
-      let did_imports_change = stored_file.imports != encoded_imports
+      let did_imports_change = stored_file.imports != file_input.imports
       let _ = mut transaction.execute(
         "UPDATE file SET module = ?1, source_hash = ?2, source = ?3, imports = ?4 WHERE id = ?5",
         arguments: [
           sqlite.Value.Text(value: file_input.module.copy()),
           sqlite.Value.Blob(value: file_input.source_hash.copy()),
           sqlite.Value.Text(value: file_input.source.copy()),
-          optional_blob_value(encoded_imports),
+          optional_blob_value(file_input.imports),
           sqlite.Value.Integer(value: stored_file.id.to_signed_bits()),
         ],
       )?
@@ -684,7 +544,6 @@ public fn Store.sync_file(
   uses Panic, RunForever
 {
   mut self.database.write_transaction(fn(transaction) {
-    let package_name = query_package_name_in_tx(mut transaction, package_id)?
     var declaration_ids_by_key: Map[DeclarationKey, UInt64] = Map.with_capacity(file.declarations.length())
     var pending_containers: List[PendingContainer] = []
     var invalidations = empty_invalidations()
@@ -702,12 +561,7 @@ public fn Store.sync_file(
       declaration_ids_by_key,
       pending_containers,
     )?
-    apply_structural_invalidations_in_tx(
-      mut transaction,
-      package_id,
-      package_name,
-      invalidations,
-    )?
+    apply_structural_invalidations_in_tx(mut transaction, package_id, invalidations)?
     Ok(sync_result)
   })
 }
@@ -720,7 +574,6 @@ public fn Store.remove_file(
   uses Panic, RunForever
 {
   mut self.database.write_transaction(fn(transaction) {
-    let package_name = query_package_name_in_tx(mut transaction, package_id)?
     let existing_file_id = query_one_checked(
       mut transaction,
       sql: "SELECT id FROM file WHERE package_id = ?1 AND path = ?2",
@@ -735,12 +588,7 @@ public fn Store.remove_file(
       Some(file_id) => {
         var invalidations = empty_invalidations()
         remove_file_in_tx(mut transaction, file_id, mut invalidations)?
-        apply_structural_invalidations_in_tx(
-          mut transaction,
-          package_id,
-          package_name,
-          invalidations,
-        )?
+        apply_structural_invalidations_in_tx(mut transaction, package_id, invalidations)?
         Ok(true)
       }
     }
@@ -755,7 +603,6 @@ public fn Store.sync_package_files(
   uses Panic, RunForever
 {
   mut self.database.write_transaction(fn(transaction) {
-    let package_name = query_package_name_in_tx(mut transaction, package_id)?
     let existing_files = query_all_checked(
       mut transaction,
       sql: "SELECT id, path FROM file WHERE package_id = ?1",
@@ -810,12 +657,7 @@ public fn Store.sync_package_files(
       declaration_ids_by_key,
       pending_containers,
     )?
-    apply_structural_invalidations_in_tx(
-      mut transaction,
-      package_id,
-      package_name,
-      invalidations,
-    )?
+    apply_structural_invalidations_in_tx(mut transaction, package_id, invalidations)?
     Ok(PackageSyncSummary(changed_files, removed_files, unchanged_files))
   })
 }
