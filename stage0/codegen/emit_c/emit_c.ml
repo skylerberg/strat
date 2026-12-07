@@ -16,8 +16,10 @@ let references (fragment : fragment) = fragment.references
 let reads_seed (fragment : fragment) = fragment.reads_seed
 let called (fragment : fragment) = fragment.called
 
-let sites (fragment : fragment) =
-  List.sort_uniq compare (fragment.sites @ fragment.development_sites)
+let sites ?(profile = Profile.Development) (fragment : fragment) =
+  match profile with
+  | Development -> List.sort_uniq compare (fragment.sites @ fragment.development_sites)
+  | Release -> fragment.sites
 
 let failures (fragment : fragment) = fragment.failures
 let hash (fragment : fragment) = fragment.hash
