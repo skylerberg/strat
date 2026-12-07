@@ -8,6 +8,18 @@ use type_checker.interface
 use type_checker.names
 use type_checker.types
 
+type PendingObligation =
+  | Deferred(
+    fact_count: UInt64,
+    condition: logic.Term,
+    location: diagnostics.Location,
+    obligation: diagnostics.Obligation,
+    goal: logic.Term,
+    cited: Option[diagnostics.Quoted],
+    is_refutable: Bool,
+  )
+  | Ready(obligation: Obligation)
+
 fn find_ruled_out(policy: ObligationPolicy, available: types.CapabilitySet) -> Option[RuledOut] {
   match policy.ruled_out {
     Some(ruled_out) =>
@@ -504,4 +516,278 @@ fn check_ruled_out_uses(
     }
     None => {}
   }
+}
+
+fn state_evaluated_value(
+  arena: mut logic.Arena,
+  declarations: List[logic.Declaration],
+  term: logic.Term,
+  sort: logic.Sort,
+  value: EvaluatedValue,
+) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let sort_node = arena.read_sort(sort)
+  match sort_node {
+    Bool => match value {
+      BooleanValue(holds) => [logic.equal(mut arena, term, right: arena.boolean(holds))]
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    Int => match value {
+      IntegerValue(number) => {
+        let integer_term = mut arena.integer(number.copy())
+        [logic.equal(mut arena, term, right: integer_term)]
+      }
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    Float(exponent, significand) => match value {
+      FloatValue(number) => {
+        let float_term = make_float_literal(mut arena, FloatFormat(exponent, significand), value: number)
+        [logic.equal(mut arena, term, right: float_term)]
+      }
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    TypeSort(value_type) => match value {
+      ElementsValue(_) => []
+      ConstructedValue(variant, fields) => {
+        var found_constructors: Option[List[logic.Constructor]] = None
+        for declaration in declarations {
+          if declaration is Datatype(sort: declared, constructors) && declared == sort {
+            found_constructors = Some(constructors.copy())
+          }
+        }
+        match found_constructors {
+          None => []
+          Some(constructors) => {
+            if constructors.length() == 1
+              && constructors[0].symbol == arena.unit_symbol()
+              && constructors[0].fields.is_empty()
+            {
+              return []
+            }
+            let matched_constructor: Option[logic.Constructor] = match variant {
+              None => if constructors.length() == 1 {
+                Some(constructors[0].copy())
+              } else {
+                None
+              }
+              Some(variant_index) => if variant_index.index < constructors.length() {
+                Some(constructors[variant_index.index].copy())
+              } else {
+                None
+              }
+            }
+            match own matched_constructor {
+              Some(constructor_decl) => {
+                var facts: List[logic.Term] = [
+                  mut arena.is_constructor(constructor: constructor_decl.symbol, argument: term),
+                ]
+                for index, selector_decl in constructor_decl.fields.enumerate() {
+                  match arena.read_symbol(selector_decl.symbol).copy() {
+                    Field(field, ..) => {
+                      var matched_field: Option[EvaluatedValue] = None
+                      for field_entry in fields {
+                        if field_entry.field.index == index {
+                          matched_field = Some(field_entry.value.copy())
+                        }
+                      }
+                      match own matched_field {
+                        Some(field_value) => {
+                          let applied = mut arena.apply(symbol: selector_decl.symbol, arguments: [term])
+                          let nested = state_evaluated_value(
+                            mut arena,
+                            declarations,
+                            applied,
+                            selector_decl.sort,
+                            field_value,
+                          )
+                          mut facts.append(own nested)
+                        }
+                        None => Panic.crash("Prover: an evaluation gave no value for the field ${field}")
+                      }
+                    }
+                    _ => Panic.crash("Prover: a datatype's selector is not a field")
+                  }
+                }
+                facts
+              }
+              None =>
+                Panic.crash("Prover: an evaluation gave a variant that `${types.show_unnamed(arena.read_type(value_type))}` does not have")
+            }
+          }
+        }
+      }
+      _ => Panic.crash("Prover: an evaluation gave a value of another sort")
+    }
+    FunctionSort(..) => Panic.crash("Prover: an evaluation gave a value of another sort")
+  }
+}
+
+fn query_make_obligation(
+  query: mut Query,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  current: names.DefinitionId,
+  facts_before: List[logic.Term],
+  condition: logic.Term,
+  location: diagnostics.Location,
+  obligation: diagnostics.Obligation,
+  goal: logic.Term,
+) -> Obligation
+  uses Panic, RunForever
+{
+  let guarded_goal = logic.implies(mut query.arena, condition, conclusion: goal)
+  let raw_query = logic.Query(
+    declarations: query.declarations.copy(),
+    facts: facts_before.copy(),
+    goal: guarded_goal,
+  )
+  let written_quantifiers = query.facts.written_quantifiers
+  let pruned_step = logic.prune(
+    mut query.arena,
+    find_signature: fn(inner: mut logic.Arena, symbol: logic.Symbol) {
+      find_symbol_signature(mut inner, symbol)
+    },
+    list_axioms: fn(inner: mut logic.Arena, symbol: logic.Symbol) {
+      list_symbol_axioms(mut inner, current, declaration_table, interface_table, symbol)
+    },
+    is_written: fn(term: logic.Term) {
+      written_quantifiers.contains(term)
+    },
+    query: own raw_query,
+  )
+  let hidden_types = query.facts.entries.hidden_types
+  let pruned = logic.declare_derived(
+    mut query.arena,
+    find_signature: fn(inner: mut logic.Arena, symbol: logic.Symbol) {
+      find_symbol_signature(mut inner, symbol)
+    },
+    list_constructors: fn(inner: mut logic.Arena, value_type: logic.TypeId) {
+      list_type_constructors(mut inner, current, declaration_table, interface_table, value_type)
+    },
+    is_hidden: fn(value_type: logic.TypeId) {
+      hidden_types.contains(value_type)
+    },
+    query: own pruned_step,
+  )
+  let has_untriggered = !written_quantifiers.is_empty() && logic.has_untriggered_fact(
+    query.arena,
+    pruned,
+    is_counted: fn(term: logic.Term) {
+      written_quantifiers.contains(term)
+    },
+  )
+  var withheld_callees: List[names.DefinitionId] = []
+  if !query.withheld.is_empty() {
+    for declaration in pruned.declarations {
+      if declaration is Function(symbol, ..) {
+        if query.withheld.get(symbol) is Some(callee) {
+          mut withheld_callees.push(callee)
+        }
+      }
+    }
+  }
+  mut withheld_callees.sort_unique()
+  var run_facts: List[logic.Term] = []
+  var failed_runs: List[diagnostics.FailedRun] = []
+  if !query.runs.is_empty() {
+    var mentioned: Set[logic.Symbol] = Set.with_capacity(64)
+    for symbol in logic.list_free_constants(query.arena, pruned.goal) {
+      mut mentioned.insert(symbol)
+    }
+    for fact in pruned.facts {
+      for symbol in logic.list_free_constants(query.arena, fact) {
+        mut mentioned.insert(symbol)
+      }
+    }
+    for declaration in pruned.declarations {
+      if declaration is Definition(body, ..) {
+        for symbol in logic.list_free_constants(query.arena, body) {
+          mut mentioned.insert(symbol)
+        }
+      }
+    }
+    for declaration in pruned.declarations {
+      if declaration is Constant(symbol, sort)
+        && mentioned.contains(symbol)
+        && query.runs.get(symbol) is Some(noted)
+      {
+        match noted.run {
+          Evaluated(value) => {
+            let symbol_term = mut query.arena.symbol_term(symbol)
+            let stated = state_evaluated_value(
+              mut query.arena,
+              pruned.declarations,
+              symbol_term,
+              sort,
+              value,
+            )
+            mut run_facts.append(own stated)
+          }
+          Unfinished(reason) | Failed(reason) => mut failed_runs.push(
+            match noted.evaluation {
+              ConstantValue(constant) =>
+                diagnostics.FailedRun.ConstantRun(constant, reason: reason.copy())
+              Assertion(..) => diagnostics.FailedRun.AssertionRun(reason: reason.copy())
+            },
+          )
+        }
+      }
+    }
+  }
+  let has_run_result = !run_facts.is_empty()
+  var facts = own pruned.facts
+  mut facts.append(own run_facts)
+  let negated_goal = logic.not(mut query.arena, goal)
+  let refutation = Some(logic.implies(mut query.arena, condition, conclusion: negated_goal))
+  Obligation(
+    obligation: obligation.copy(),
+    instance: diagnostics.Instance(builtins: [], condition: []),
+    location: location,
+    cited: None,
+    query: logic.Query(declarations: own pruned.declarations, facts: own facts, goal: pruned.goal),
+    has_untriggered_written_fact: has_untriggered,
+    withheld: own withheld_callees,
+    refutation: refutation,
+    has_run_result: has_run_result,
+    failed_runs: own failed_runs,
+  )
+}
+
+fn finalize_obligations(
+  query: mut Query,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  current: names.DefinitionId,
+) -> List[Obligation]
+  uses Panic, RunForever
+{
+  let entries = own query.obligations
+  query.obligations = []
+  var finalized: List[Obligation] = List.with_capacity(entries.length())
+  for entry in own entries {
+    match own entry {
+      Ready(obligation) => mut finalized.push(own obligation)
+      Deferred(fact_count, condition, location, obligation, goal, cited, is_refutable) => {
+        let facts = fact_list_stated_before(query.facts.entries, fact_count)
+        var built = query_make_obligation(
+          mut query,
+          declaration_table,
+          interface_table,
+          current,
+          facts_before: facts,
+          condition: condition,
+          location: location,
+          obligation: obligation,
+          goal: goal,
+        )
+        built.cited = cited
+        if !is_refutable {
+          built.refutation = None
+        }
+        mut finalized.push(own built)
+      }
+    }
+  }
+  finalized
 }
