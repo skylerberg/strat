@@ -89,9 +89,15 @@ let list_references = function
   | Compiled fragment | Folded (_, fragment) -> Emit_c.references fragment
   | Evaluate (evaluator, _) -> [ evaluator; test_runner ]
 
+type sites = { release : Lowered.site list; development : Lowered.site list }
+
 let list_sites = function
-  | Compiled fragment | Folded (_, fragment) -> Emit_c.sites fragment
-  | Evaluate _ -> []
+  | Compiled fragment | Folded (_, fragment) ->
+      {
+        release = Emit_c.sites ~profile:Release fragment;
+        development = Emit_c.sites ~profile:Development fragment;
+      }
+  | Evaluate _ -> { release = []; development = [] }
 
 let is_evaluated = function Evaluate _ -> true | Compiled _ | Folded _ -> false
 

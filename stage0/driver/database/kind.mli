@@ -80,7 +80,6 @@ type lookup =
   | Contained
   | Module_declarations
   | File_declarations
-  | Members
   | Traits_declaring
   | Impls_of_type
   | Impls_of_trait

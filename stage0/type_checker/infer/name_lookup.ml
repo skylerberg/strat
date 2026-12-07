@@ -311,17 +311,19 @@ and check_explicit_type_arguments ?(head = 0) state (value : Syntax.expression) 
           match errors with [] -> Ok () | error :: _ -> Error error)
 
 and list_implemented_trait_lookups ?checks_conditions (state : State.state) self_type name =
+  let visible_packages = Lazy.force state.visible_packages in
   List.filter_map
     (fun (lookup : Path.t Names.lookup) ->
       match lookup with
       | Visible trait | Hidden (trait, _) ->
           let reference = Instantiation.make_fresh_trait_reference state trait in
-          if Option.is_some (State.find_evidence ?checks_conditions state self_type reference) then
-            Some (Names.map_visible (fun _ -> reference) lookup)
+          if
+            Option.is_some
+              (State.find_evidence ?checks_conditions ~visible_packages state self_type reference)
+          then Some (Names.map_visible (fun _ -> reference) lookup)
           else None
       | Absent -> None)
-    (Names.list_declaring_trait_lookups state.lookups.names
-       ~visible_packages:(Lazy.force state.visible_packages)
+    (Names.list_declaring_trait_lookups state.lookups.names ~visible_packages
        ~from:state.key.module_ name)
 
 and lookup_trait_method (state : State.state) name (candidate : Types.trait_reference Names.lookup)

@@ -35,8 +35,8 @@ let parse_type_head cursor : Syntax.type_head =
   { path; generics; id = Cursor.allocate_id_from cursor start }
 
 let parse_definition_name cursor =
-  match (Cursor.peek_kind cursor, Cursor.peek_ahead cursor 1) with
-  | Upper _, _ | Lower _, Punctuation Dot ->
+  match Cursor.peek_kind cursor with
+  | Upper _ ->
       let head = parse_type_head cursor in
       Cursor.expect_punctuation cursor Dot;
       Syntax.Member_name (head, Atoms.lower_name cursor Method_name_after_dot)

@@ -71,6 +71,43 @@ fn run_captured(program: String, arguments: List[String]) -> Result[processes.Ou
   Processes.run(command)
 }
 
+fn run_with_input(
+  program: String,
+  arguments: List[String],
+  input_text: String,
+) -> Result[processes.Output, SystemError]
+  uses Handles, Processes, RunForever, Tasks
+{
+  let command = processes.Command.new(program)
+    .arguments(arguments)
+    .input(processes.Redirect.Pipe)
+    .output(processes.Redirect.Pipe)
+    .error_output(processes.Redirect.Pipe)
+  var child = Processes.spawn(command)?
+  var output_bytes: List[UInt8] = []
+  var error_bytes: List[UInt8] = []
+  let child_input = mut child.take_input()
+  let child_output = mut child.take_output()
+  let child_error = mut child.take_error_output()
+  concurrent {
+    if own child_input is Some(input_pipe) {
+      var writer = own input_pipe
+      let _ = mut writer.write_text(input_text)
+      let _ = own writer.close()
+    }
+    if own child_output is Some(output_pipe) {
+      var reader = own output_pipe
+      let _ = mut reader.read_to_end(mut output_bytes)
+    }
+    if own child_error is Some(error_pipe) {
+      var reader = own error_pipe
+      let _ = mut reader.read_to_end(mut error_bytes)
+    }
+  }
+  let status = mut child.wait()?
+  Ok(processes.Output(status: status, output: own output_bytes, error_output: own error_bytes))
+}
+
 fn identify(command: String) -> Result[String, String]
   uses Processes
 {
@@ -87,93 +124,11 @@ fn identify(command: String) -> Result[String, String]
   }
 }
 
-type FlagScan =
-  | BetweenFlags
-  | Unquoted
-  | AfterBackslash
-  | SingleQuoted
-  | DoubleQuoted
-  | DoubleQuotedAfterBackslash
-
-fn is_blank(character: Character) -> Bool {
-  match character {
-    Character" " | Character"\t" | Character"\n" | Character"\r" => true
-    _ => false
-  }
-}
-
-fn scan_unquoted(flags: mut List[String], flag: mut String, character: Character) -> FlagScan {
-  match character {
-    Character"'" => FlagScan.SingleQuoted
-    Character"\"" => FlagScan.DoubleQuoted
-    Character"\\" => FlagScan.AfterBackslash
-    _ => {
-      if is_blank(character) {
-        mut flags.push(flag.copy())
-        mut flag.clear()
-        FlagScan.BetweenFlags
-      } else {
-        mut flag.push_character(character)
-        FlagScan.Unquoted
-      }
-    }
-  }
-}
-
 fn split_flags(text: String) -> Result[List[String], String] {
-  var flags: List[String] = []
-  var flag = ""
-  var scan = FlagScan.BetweenFlags
-  for character in text.characters() {
-    scan = match scan {
-      BetweenFlags => {
-        if is_blank(character) {
-          FlagScan.BetweenFlags
-        } else {
-          scan_unquoted(mut flags, mut flag, character)
-        }
-      }
-      Unquoted => scan_unquoted(mut flags, mut flag, character)
-      AfterBackslash => {
-        mut flag.push_character(character)
-        FlagScan.Unquoted
-      }
-      SingleQuoted => match character {
-        Character"'" => FlagScan.Unquoted
-        _ => {
-          mut flag.push_character(character)
-          FlagScan.SingleQuoted
-        }
-      }
-      DoubleQuoted => match character {
-        Character"\"" => FlagScan.Unquoted
-        Character"\\" => FlagScan.DoubleQuotedAfterBackslash
-        _ => {
-          mut flag.push_character(character)
-          FlagScan.DoubleQuoted
-        }
-      }
-      DoubleQuotedAfterBackslash => {
-        match character {
-          Character"\"" | Character"\\" => {}
-          _ => mut flag.push_character(Character"\\")
-        }
-        mut flag.push_character(character)
-        FlagScan.DoubleQuoted
-      }
-    }
+  match processes.split_shell_words(text) {
+    Ok(flags) => Ok(own flags)
+    Err(error) => Err("${flags_variable()} has ${error}")
   }
-  match scan {
-    BetweenFlags => {}
-    Unquoted => mut flags.push(own flag)
-    AfterBackslash => {
-      mut flag.push_character(Character"\\")
-      mut flags.push(own flag)
-    }
-    SingleQuoted => return Err("${flags_variable()} has an unclosed ' quote")
-    DoubleQuoted | DoubleQuotedAfterBackslash => return Err("${flags_variable()} has an unclosed \" quote")
-  }
-  Ok(own flags)
 }
 
 fn find_added_flags() -> Result[List[String], String]
@@ -403,6 +358,18 @@ public fn with_precompiled_header[Value](
   outcome
 }
 
+fn compile_header_arguments(identity: String, header: Option[CompiledHeader]) -> List[String] {
+  if header is Some(compiled_header) {
+    if is_clang(identity) {
+      ["-include-pch", path_string(compiled_header.compiled_path)]
+    } else {
+      ["-include", path_string(compiled_header.header_path)]
+    }
+  } else {
+    []
+  }
+}
+
 public fn compile_file(
   compiler: Compiler,
   build_profile: profile.Profile,
@@ -413,16 +380,7 @@ public fn compile_file(
 ) -> Result[Unit, String]
   uses Environment, Processes
 {
-  var extra_arguments: List[String] = []
-  if header is Some(compiled_header) {
-    if is_clang(compiler.identity) {
-      mut extra_arguments.push("-include-pch")
-      mut extra_arguments.push(path_string(compiled_header.compiled_path))
-    } else {
-      mut extra_arguments.push("-include")
-      mut extra_arguments.push(path_string(compiled_header.header_path))
-    }
-  }
+  var extra_arguments = compile_header_arguments(compiler.identity, header)
   mut extra_arguments.push("-x")
   mut extra_arguments.push("c")
   mut extra_arguments.push("-c")
@@ -439,29 +397,33 @@ public fn compile_source(
   object_path: files.Path,
   header: Option[CompiledHeader] = None,
 ) -> Result[Unit, String]
-  uses Environment, FileWrite, Processes
+  uses Environment, FileWrite, Handles, Processes, RunForever, Tasks
 {
+  var arguments = compile_flags(compiler, build_profile, contents: source.contents)
+  mut arguments.append(compilation_directory_flags(build_profile))
+  mut arguments.append(compile_header_arguments(compiler.identity, header))
+  mut arguments.push("-x")
+  mut arguments.push("c")
+  mut arguments.push("-c")
+  mut arguments.push("-")
+  mut arguments.push("-o")
+  mut arguments.push(path_string(object_path))
   let source_path = object_path.with_extension("c")
-  match FileWrite.write_text(source_path, contents: source.text) {
-    Ok(_) => {}
-    Err(error) => return Err("cannot write ${path_string(source_path)}: ${error}")
-  }
-  match compile_file(
-    compiler,
-    build_profile,
-    contents: source.contents,
-    source_path: source_path,
-    object_path: object_path,
-    header: header,
-  ) {
-    Ok(_) => {
-      if !should_retain_source() {
-        let _ = FileWrite.remove(source_path)
+  match run_with_input(compiler.command, arguments, input_text: source.text) {
+    Ok(output) => {
+      if output.status.is_success() {
+        if should_retain_source() {
+          let _ = FileWrite.write_text(source_path, contents: source.text)
+        }
+        Ok(Unit)
+      } else {
+        let _ = FileWrite.write_text(source_path, contents: source.text)
+        Err("${source.name} does not compile (kept as ${path_string(source_path)}):\n${combine_process_output(output)}")
       }
-      Ok(Unit)
     }
-    Err(message) => {
-      Err("${source.name} does not compile (kept as ${path_string(source_path)}):\n${message}")
+    Err(error) => {
+      let _ = FileWrite.write_text(source_path, contents: source.text)
+      Err("${source.name} does not compile (kept as ${path_string(source_path)}):\ncannot run ${compiler.command}: ${error}")
     }
   }
 }

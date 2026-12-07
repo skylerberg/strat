@@ -65,14 +65,16 @@ let is_entry_point = function
   | Top { module_ = { modules = []; _ }; name = "main" } -> true
   | _ -> false
 
-let rec locate_package = function
-  | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } -> module_.package
+let rec locate_module = function
+  | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } -> module_
   | Method { owner; _ }
   | Member_constant { owner; _ }
   | Default { owner; _ }
   | Law_proof { owner; _ } ->
-      locate_package owner
-  | Unresolved { file; _ } -> file.module_.package
+      locate_module owner
+  | Unresolved { file; _ } -> file.module_
+
+let locate_package path = (locate_module path).package
 
 let rec is_resolved = function
   | Top _ | Test _ -> true
