@@ -1,5 +1,7 @@
-use pipeline
+use packages.manifest
+use packages.project
 use support.diagnostic
+use support.grant
 use support.path
 use support.source
 use support.testing
@@ -8,16 +10,207 @@ use syntax.walk
 use type_checker.names
 use type_checker.resolve
 
+type ProbeFile(name: String, text: String)
+
+type ProbeDependency(dependent: String, dependency: String, capabilities: List[grant.Capability] = [])
+
+type Probe(files: List[ProbeFile], dependencies: List[ProbeDependency] = [])
+
+fn parse_probe_module(text: String) -> path.ModulePath
+  uses Panic
+{
+  let Some(names) = path.parse_names(text.replace("~", replacement: ".")) else {
+    Panic.crash("${text.quoted()} is not a module path")
+  }
+  let package_length = text.split("~").length()
+  if package_length == 0 || names.length() < package_length {
+    Panic.crash("${text.quoted()} is not a module path")
+  }
+  path.ModulePath(
+    package: path.Package(parts: names[..package_length].copy()),
+    modules: names[package_length..].copy(),
+  )
+}
+
+fn parse_probe_package(text: String) -> path.Package
+  uses Panic
+{
+  parse_probe_module(text).package.copy()
+}
+
+fn parse_probe_file(text: String) -> path.FilePath
+  uses Panic
+{
+  match text.split_once("/") {
+    Some(parts) => path.FilePath(module_path: parse_probe_module(parts.first), name: parts.second.copy())
+    None => {
+      let module_path = parse_probe_module(text)
+      let name = match module_path.modules.last() {
+        Some(last) => last.copy()
+        None => "main".copy()
+      }
+      path.FilePath(own module_path, own name)
+    }
+  }
+}
+
+fn make_probe_packages(probe: Probe) -> List[project.Package]
+  uses Panic
+{
+  var probe_packages: List[path.Package] = []
+  for file in probe.files {
+    let file_package = parse_probe_file(file.name).module_path.package
+    if !probe_packages.contains(file_package) {
+      mut probe_packages.push(own file_package)
+    }
+  }
+  mut probe_packages.sort()
+  var packages: List[project.Package] = []
+  for package in probe_packages {
+    var dependencies: List[manifest.Dependency] = []
+    for entry in probe.dependencies {
+      if parse_probe_package(entry.dependent) == package {
+        mut dependencies.push(
+          manifest.Dependency(
+            package: parse_probe_package(entry.dependency),
+            capabilities: entry.capabilities.copy(),
+          ),
+        )
+      }
+    }
+    var package_files: List[project.PackageFile] = []
+    for file in probe.files {
+      let file_path = parse_probe_file(file.name)
+      if file_path.module_path.package == package {
+        let shown = path.show_file(file_path)
+        mut package_files.push(project.PackageFile(file: own file_path, path: own shown, bytes: file.text.bytes().copy()))
+      }
+    }
+    mut packages.push(
+      project.Package(
+        name: package.copy(),
+        directory: path.show_package_directory(package),
+        manifest: manifest.Package(
+          name: package.copy(),
+          truss: Some(manifest.truss_version().copy()),
+          dependencies: dependencies.copy(),
+        ),
+        dependencies: own dependencies,
+        files: own package_files,
+      ),
+    )
+  }
+  packages
+}
+
+fn list_probe_targets(packages: List[project.Package]) -> List[path.Package] {
+  var targets: List[path.Package] = []
+  for package in packages {
+    if package.name != path.standard_package() {
+      mut targets.push(package.name.copy())
+    }
+  }
+  targets
+}
+
+fn select_diagnostics(reported: List[Reported], passes: List[Pass]) -> List[diagnostic.Diagnostic[source.Span]] {
+  var selected: List[diagnostic.Diagnostic[source.Span]] = []
+  for item in reported {
+    if passes.contains(item.pass) {
+      mut selected.push(item.diagnostic.copy())
+    }
+  }
+  selected
+}
+
+fn select_file_diagnostics(
+  reported: List[Reported],
+  file: String,
+  passes: List[Pass],
+) -> List[diagnostic.Diagnostic[source.Span]]
+  uses Panic
+{
+  let file_path = parse_probe_file(file)
+  var selected: List[diagnostic.Diagnostic[source.Span]] = []
+  for item in reported {
+    if item.file == file_path && passes.contains(item.pass) {
+      mut selected.push(item.diagnostic.copy())
+    }
+  }
+  selected
+}
+
+type ResolvedProbe(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  resolutions: resolve.ResolutionTable,
+)
+
+fn run_probe_frontend_alone(probe: Probe) -> Result[FrontendOutput, FrontendErrors]
+  uses Panic, RunForever
+{
+  let packages = make_probe_packages(probe)
+  check_frontend(packages, list_probe_targets(packages), report_progress: fn(_) {})
+}
+
+fn check_probe_frontend_alone(probe: Probe) -> ResolvedProbe
+  uses Panic, RunForever
+{
+  let packages = make_probe_packages(probe)
+  let package_graph = make_package_graph(packages)
+  let parsed = parse_packages(packages, reports_errors: true, report_progress: fn(_) {})
+  let syntax_diagnostics = select_diagnostics(
+    parsed.syntax_errors.diagnostics,
+    passes: [Pass.Lexing, Pass.Parsing],
+  )
+  if !syntax_diagnostics.is_empty() {
+    Panic.crash("the test input does not parse: ${testing.show_diagnostics(syntax_diagnostics)}")
+  }
+  let declared = declare_parsed(own parsed, packages, package_graph, reports_errors: true, report_progress: fn(_) {})
+  let all_ids = declared.file_table.list_ids()
+  match resolve.resolve_all(
+    declared.symbol_table,
+    package_graph,
+    declared.file_table,
+    declared.declaration_table,
+    declared.intrinsic_table,
+    all_ids,
+    report_progress: fn(_, _, _) {},
+  ) {
+    Ok(resolved_program) => ResolvedProbe(
+      file_table: own declared.file_table,
+      declaration_table: own declared.declaration_table,
+      resolutions: own resolved_program.resolutions,
+    )
+    Err(_) => Panic.crash("the test input failed resolution")
+  }
+}
+
+fn list_located_spans(file_table: names.FileTable, definition_id: names.DefinitionId) -> List[source.Span]
+  uses Panic
+{
+  let positions = file_table.read_positions(definition_id)
+  var located: List[source.Span] = []
+  for node_id in positions.list_ids() {
+    mut located.push(positions.locate(node_id))
+  }
+  located
+}
+
 let standard_core: String = """
   public trait Equal {
     fn equal(self, other: Self) -> Bool
+  }
+
+  public trait From[Source] {
+    fn from(value: own Source) -> Self
   }
 
   public type Ordering = Less | Same | Greater
 
   """
 
-let resolve_passes: List[pipeline.Pass] = [pipeline.Pass.Resolution, pipeline.Pass.Imports]
+let resolve_passes: List[Pass] = [Pass.Resolution, Pass.Imports]
 
 fn make_resolve_probe(files: List[ProbeFile], dependencies: List[ProbeDependency] = []) -> Probe {
   var all_files = [
@@ -25,12 +218,13 @@ fn make_resolve_probe(files: List[ProbeFile], dependencies: List[ProbeDependency
     ProbeFile(name: "standard.result", text: "public type Result[Value, Error] = Ok(value: Value) | Err(error: Error)\n"),
     ProbeFile(name: "standard.core", text: standard_core.copy()),
     ProbeFile(name: "standard.list", text: "public opaque type List[Element](length: UInt64)\n"),
+    ProbeFile(name: "standard.text", text: "public opaque type String(length: UInt64)\n"),
   ]
   mut all_files.append(files.copy())
   Probe(files: own all_files, dependencies: dependencies.copy())
 }
 
-fn list_resolve_reported(files: List[ProbeFile], dependencies: List[ProbeDependency] = []) -> List[pipeline.Reported]
+fn list_resolve_reported(files: List[ProbeFile], dependencies: List[ProbeDependency] = []) -> List[Reported]
   uses Panic, RunForever
 {
   match run_probe_frontend_alone(make_resolve_probe(files, dependencies: dependencies)) {
@@ -38,7 +232,7 @@ fn list_resolve_reported(files: List[ProbeFile], dependencies: List[ProbeDepende
     Err(frontend_errors) => {
       let syntax_diagnostics = select_diagnostics(
         frontend_errors.diagnostics,
-        passes: [pipeline.Pass.Lexing, pipeline.Pass.Parsing],
+        passes: [Pass.Lexing, Pass.Parsing],
       )
       if !syntax_diagnostics.is_empty() {
         Panic.crash("the test input does not parse: ${testing.show_diagnostics(syntax_diagnostics)}")
@@ -265,7 +459,7 @@ fn list_unparsed_resolve_codes(files: List[ProbeFile], file: String = "app.main"
   }
   let syntax_diagnostics = select_diagnostics(
     frontend_errors.diagnostics,
-    passes: [pipeline.Pass.Lexing, pipeline.Pass.Parsing],
+    passes: [Pass.Lexing, Pass.Parsing],
   )
   if syntax_diagnostics.is_empty() {
     Panic.crash("parsed")
@@ -351,18 +545,18 @@ test "two imports with one last name are an error at the second" uses Panic, Run
 }
 
 fn list_app_item_paths(files: List[ProbeFile]) -> List[path.ItemPath]
-  uses Panic, RunForever
+  uses Panic
 {
-  let frontend = check_probe_frontend_alone(make_resolve_probe(files))
+  let declared = declare_program(make_probe_packages(make_resolve_probe(files)), report_progress: fn(_) {})
   var item_paths: List[path.ItemPath] = []
-  for definition_id in frontend.declaration_table.list_package_definitions(path.Package(parts: ["app"])) {
-    mut item_paths.push(frontend.declaration_table.read_declaration(definition_id).item_path.copy())
+  for definition_id in declared.declaration_table.list_package_definitions(path.Package(parts: ["app"])) {
+    mut item_paths.push(declared.declaration_table.read_declaration(definition_id).item_path.copy())
   }
   item_paths
 }
 
 fn expect_counter_get(files: List[ProbeFile])
-  uses Panic, RunForever
+  uses Panic
 {
   let owner = path.ItemPath.Top(module_path: parse_probe_module("app.main"), name: "Counter")
   if !list_app_item_paths(files).contains(path.ItemPath.Method(owner: own owner, name: "get")) {
@@ -370,7 +564,7 @@ fn expect_counter_get(files: List[ProbeFile])
   }
 }
 
-test "a method's type head names its type" uses Panic, RunForever {
+test "a method's type head names its type" uses Panic {
   let counter_method = """
     type Counter(count: Int64)
 
@@ -382,7 +576,7 @@ test "a method's type head names its type" uses Panic, RunForever {
   expect_counter_get([ProbeFile(name: "app.main", text: counter_method.copy())])
 }
 
-test "a method can be written in another file of its type's module" uses Panic, RunForever {
+test "a method can be written in another file of its type's module" uses Panic {
   let counter_method_in_another_file = """
     fn Counter.get(self) -> Int64 {
       self.count
@@ -463,7 +657,7 @@ test "a trait whose header did not parse is not resolved" uses Panic, RunForever
     }
 
     """
-  expect_no_codes(list_file_resolve_codes([ProbeFile(name: "app.main", text: trait_with_a_broken_header.copy())]))
+  expect_no_codes(list_unparsed_resolve_codes([ProbeFile(name: "app.main", text: trait_with_a_broken_header.copy())]))
 }
 
 fn make_vector_file(package: String) -> ProbeFile {
@@ -1278,15 +1472,9 @@ test "one impl whose view argument is written with two spacings is a duplicate" 
     public type Word(text: String)
 
     impl From[view String] for Word {
-      fn from(value: view String) -> Word {
-        Word(text: value.copy())
-      }
     }
 
     impl From[view  String] for Word {
-      fn from(value: view String) -> Word {
-        Word(text: value.copy())
-      }
     }
 
     """
