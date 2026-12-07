@@ -519,10 +519,17 @@ let () =
           (Codegen_support.make_shape_env ~extra:[ pair_shape ] ())
           [ (holder, External) ]
       in
-      let expected =
-        "_Static_assert(sizeof(truss__Type_test__Pair) == 16 && _Alignof(truss__Type_test__Pair) \
-         == 8, \"layout\");"
+      let pair_name =
+        Emit_c.For_testing.render_name
+          ~item:(Codegen_support.code_item "holder")
+          (Type_name (Type Codegen_support.pair))
       in
+      let expected =
+        Printf.sprintf "_Static_assert(sizeof(%s) == 16 && _Alignof(%s) == 8, \"layout\");"
+          pair_name pair_name
+      in
+      if (not (String.starts_with ~prefix:"truss__T_" pair_name)) || String.length pair_name <> 29
+      then Codegen_support.fail "expected short hashed type name, got %S" pair_name;
       if not (String.includes ~affix:expected c_file) then
         Codegen_support.fail "no %S in:\n%s" expected c_file);
   Codegen_support.test "emitting the same program twice gives the same C" (fun () ->
