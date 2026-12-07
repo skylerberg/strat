@@ -126,7 +126,7 @@ let oblige_goal ~is_refutable ?cited ?(is_proven_by_evaluation = false) ?holds_w
               cited;
               refutation = (if is_refutable then obligation.refutation else None);
             };
-          Facts.assume ~under:condition symbolic_state goal
+          if is_refutable then Facts.assume ~under:condition symbolic_state goal
       | None -> ()
 
 let oblige ?cited ?is_proven_by_evaluation ?holds_when ?under symbolic_state location obligation
