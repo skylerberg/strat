@@ -1321,7 +1321,7 @@ let () =
       | [] -> fail "showed nothing");
   test "a stage's duration is yellow past a second and red past ten seconds" (fun () ->
       expect_strings
-        ~expected:[ "500ms"; "\027[33m2.00s\027[0m"; "\027[31m20.00s\027[0m"; "20.00s" ]
+        ~expected:[ "500ms"; "\027[0;33m2.00s\027[0m"; "\027[0;31m20.00s\027[0m"; "20.00s" ]
         [
           Cli.Output.For_testing.paint_duration ~is_colored:true 500_000;
           Cli.Output.For_testing.paint_duration ~is_colored:true 2_000_000;
@@ -2966,7 +2966,7 @@ let () =
       if status <> 0 then fail "check exited %d:\n%s" status output;
       List.iter
         (fun affix -> if not (String.includes ~affix output) then fail "no %S in %S" affix output)
-        [ "\027[1;33mwarning[usage.unused_function]\027[0m"; "\027[1;33m2 warnings\027[0m" ]);
+        [ "\027[0;1;33mwarning[usage.unused_function]\027[0m"; "\027[0;1;33m2 warnings\027[0m" ]);
   test
     "install builds the program of the package in the directory it names, from -C, into --root/bin"
     (fun () ->
