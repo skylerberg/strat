@@ -1,11 +1,9 @@
 use database
-use packages.manifest
 use packages.project
 use standard.binary
 use standard.cryptography
 use standard.serialization
 use standard.sqlite
-use standard_library.intrinsic
 use support.grant
 use support.language
 use support.path
@@ -15,8 +13,9 @@ use type_checker.names
 use type_checker.resolve
 use type_checker.types
 
-let reserved_definition_count: UInt64 = 320
-let synthetic_definition_base: UInt64 = 9223372036854775808
+let synthetic_reserved_base: UInt64 = 9223372036854775808
+let synthetic_undeclared_base: UInt64 = 13835058055282163712
+let synthetic_undeclared_mask: UInt64 = 4611686018427387903
 
 public fn default_immutable_packages() -> Set[path.Package] {
   var packages: Set[path.Package] = Set.with_capacity(1)
@@ -26,7 +25,7 @@ public fn default_immutable_packages() -> Set[path.Package] {
 
 public type CacheContext(
   workspace_root: String,
-  compiler_version: String = manifest.truss_version().copy(),
+  compiler_version: String,
   immutable_packages: Set[path.Package] = default_immutable_packages(),
   now: Int64 = 0,
 )
@@ -43,6 +42,7 @@ public type CachedFrontendOutcome =
   | Checked(output: FrontendOutput, stats: CacheStats, package_ids: Map[path.Package, UInt64])
   | Failed(errors: FrontendErrors)
   | StoreError(error: sqlite.Error)
+  | EncodeError(error: database.EncodeError)
 
 type OrdinalKey(
   module: String,
@@ -96,6 +96,16 @@ type CachedStagesOutcome =
   | Ready(stages: FrontendStages)
   | StageFailed(errors: FrontendErrors)
   | StageStoreError(error: sqlite.Error)
+  | StageEncodeError(error: database.EncodeError)
+
+type PersistError =
+  | Store(error: sqlite.Error)
+  | Encode(error: database.EncodeError)
+
+type UndeclaredEntry(
+  shown_path: String,
+  definition_id: names.DefinitionId,
+)
 
 fn sha256_bytes(bytes: List[UInt8]) -> List[UInt8] {
   let digest = cryptography.sha256(bytes)
@@ -440,15 +450,43 @@ fn sync_packages_to_store(
     }
   }
 
-  let synthetic_count = reserved_definition_count.saturating_add(intrinsic.operations().length())
-  for index in 0..synthetic_count {
+  let reserved_count = names.reserved_count()
+  for index in 0..reserved_count {
     let local_id = names.DefinitionId(index)
     if !local_to_db_def.contains(local_id) {
-      if synthetic_definition_base.checked_add(index) is Some(synthetic_id) {
+      if synthetic_reserved_base.checked_add(index) is Some(synthetic_id) {
         mut local_to_db_def.insert(local_id, value: synthetic_id)
         mut db_to_local_def.insert(synthetic_id, value: local_id)
       }
     }
+  }
+
+  var undeclared_entries: List[UndeclaredEntry] = List.with_capacity(declaration_table.undeclared_paths.length())
+  for entry in declaration_table.undeclared_paths {
+    if !local_to_db_def.contains(entry.key) {
+      mut undeclared_entries.push(
+        UndeclaredEntry(shown_path: path.show(entry.value), definition_id: entry.key),
+      )
+    }
+  }
+  mut undeclared_entries.sort_by_stable(fn(left, right) {
+    left.shown_path.compare(right.shown_path)
+  })
+  for entry in undeclared_entries {
+    let digest = cryptography.sha256(entry.shown_path.bytes().copy())
+    let raw_hash = UInt64.from_little_endian_bytes(
+      [digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]],
+    )
+    var synthetic_id = synthetic_undeclared_base | (raw_hash & synthetic_undeclared_mask)
+    while db_to_local_def.contains(synthetic_id) {
+      synthetic_id = if synthetic_id == UInt64.maximum {
+        synthetic_undeclared_base
+      } else {
+        synthetic_id + 1
+      }
+    }
+    mut local_to_db_def.insert(entry.definition_id, value: synthetic_id)
+    mut db_to_local_def.insert(synthetic_id, value: entry.definition_id)
   }
 
   Ok(
@@ -528,7 +566,7 @@ fn lookup_real_db_id(synced: SyncedContext, definition_id: names.DefinitionId) -
 fn compute_interface_hash(
   cached_interface: interface.CachedInterface,
   synced: SyncedContext,
-) -> Option[List[UInt8]] {
+) -> Result[List[UInt8], database.EncodeError] {
   let fingerprint = InterfaceFingerprint(
     header: cached_interface.header.copy(),
     trait_header: cached_interface.trait_header.copy(),
@@ -538,10 +576,8 @@ fn compute_interface_hash(
     type_facts: cached_interface.type_facts.copy(),
     merged_signature: cached_interface.merged_signature.copy(),
   )
-  match database.encode(fingerprint, synced.local_to_db_def, synced.local_to_db_file) {
-    Ok(encoded) => Some(sha256_bytes(encoded.bytes))
-    Err(_) => None
-  }
+  let encoded = database.encode(fingerprint, synced.local_to_db_def, synced.local_to_db_file)?
+  Ok(sha256_bytes(encoded.bytes))
 }
 
 fn persist_missed_definitions(
@@ -553,9 +589,7 @@ fn persist_missed_definitions(
   used_imports: Map[names.DefinitionId, List[String]],
   interface_table: interface.InterfaceTable,
   missed_ids: List[names.DefinitionId],
-  cached_resolutions: mut Map[names.DefinitionId, resolve.CachedResolution],
-  cached_interfaces: mut Map[names.DefinitionId, interface.CachedInterface],
-) -> Result[List[UInt64], sqlite.Error]
+) -> Result[List[UInt64], PersistError]
   uses Panic, RunForever
 {
   var resolved_writes: List[database.ResolvedWrite] = List.with_capacity(missed_ids.length())
@@ -564,7 +598,7 @@ fn persist_missed_definitions(
 
   for definition_id in missed_ids {
     let Some(db_id) = lookup_real_db_id(synced, definition_id) else {
-      continue
+      return Err(PersistError.Encode(database.EncodeError.UnknownDefinition(definition: definition_id)))
     }
     let resolved_definition = resolutions.read(definition_id)
     let definition_imports = match used_imports.get(definition_id) {
@@ -579,22 +613,25 @@ fn persist_missed_definitions(
     let Some(cached_interface) = interface_table.extract_cached(definition_id) else {
       continue
     }
-    let Ok(encoded_resolution) = database.encode(
+    let encoded_resolution = match database.encode(
       cached_resolution,
       synced.local_to_db_def,
       synced.local_to_db_file,
-    ) else {
-      continue
+    ) {
+      Ok(blob) => own blob
+      Err(error) => return Err(PersistError.Encode(own error))
     }
-    let Ok(encoded_interface) = database.encode(
+    let encoded_interface = match database.encode(
       cached_interface,
       synced.local_to_db_def,
       synced.local_to_db_file,
-    ) else {
-      continue
+    ) {
+      Ok(blob) => own blob
+      Err(error) => return Err(PersistError.Encode(own error))
     }
-    let Some(interface_hash) = compute_interface_hash(cached_interface, synced) else {
-      continue
+    let interface_hash = match compute_interface_hash(cached_interface, synced) {
+      Ok(hash) => own hash
+      Err(error) => return Err(PersistError.Encode(own error))
     }
 
     let impl_trait_id, impl_type_id = match cached_interface.elaborated.interface {
@@ -656,13 +693,18 @@ fn persist_missed_definitions(
       ),
     )
     mut dependency_updates.push(database.DeclarationDependencies(dependent_id: db_id, own edges))
-    mut cached_resolutions.insert(definition_id, value: own cached_resolution)
-    mut cached_interfaces.insert(definition_id, value: own cached_interface)
   }
 
-  mut store.write_resolved(resolved_writes)?
-  let changed_ids = mut store.write_interface(interface_writes)?
-  mut store.replace_dependencies_batch(dependency_updates)?
+  if mut store.write_resolved(resolved_writes) is Err(error) {
+    return Err(PersistError.Store(own error))
+  }
+  let changed_ids = match mut store.write_interface(interface_writes) {
+    Ok(changed) => own changed
+    Err(error) => return Err(PersistError.Store(own error))
+  }
+  if mut store.replace_dependencies_batch(dependency_updates) is Err(error) {
+    return Err(PersistError.Store(own error))
+  }
   Ok(own changed_ids)
 }
 
@@ -696,20 +738,17 @@ fn run_resolve_and_interfaces_cached(
   }
   var cached_resolutions = own initial_resolutions
   var cached_interfaces = own initial_interfaces
-  var computed_ids: Set[names.DefinitionId] = Set.with_capacity(all_ids.length())
+  var dirty_ids: List[names.DefinitionId] = []
+  var dirty_set: Set[names.DefinitionId] = Set.with_capacity(all_ids.length())
+  for definition_id in all_ids {
+    if !cached_interfaces.contains(definition_id) {
+      mut dirty_ids.push(definition_id)
+      mut dirty_set.insert(definition_id)
+    }
+  }
   var checked_imports = false
 
   while true {
-    var iteration_missed: List[names.DefinitionId] = []
-    var iteration_missed_set: Set[names.DefinitionId] = Set.with_capacity(16)
-    for definition_id in all_ids {
-      if !cached_interfaces.contains(definition_id) {
-        mut iteration_missed.push(definition_id)
-        mut iteration_missed_set.insert(definition_id)
-        mut computed_ids.insert(definition_id)
-      }
-    }
-
     let elaborated = match resolve_and_elaborate_once(
       symbol_table,
       package_graph,
@@ -733,8 +772,8 @@ fn run_resolve_and_interfaces_cached(
     }
     checked_imports = true
 
-    var invalidated: List[names.DefinitionId] = []
-    if !iteration_missed.is_empty() {
+    var newly_invalidated: List[names.DefinitionId] = []
+    if !dirty_ids.is_empty() {
       let changed_db_ids = match persist_missed_definitions(
         mut store,
         synced,
@@ -743,12 +782,11 @@ fn run_resolve_and_interfaces_cached(
         elaborated.resolutions,
         elaborated.used_imports,
         elaborated.interface_table,
-        missed_ids: iteration_missed,
-        cached_resolutions: mut cached_resolutions,
-        cached_interfaces: mut cached_interfaces,
+        missed_ids: dirty_ids,
       ) {
         Ok(changed) => own changed
-        Err(error) => return CachedStagesOutcome.StageStoreError(own error)
+        Err(Store(error)) => return CachedStagesOutcome.StageStoreError(own error)
+        Err(Encode(error)) => return CachedStagesOutcome.StageEncodeError(own error)
       }
       for changed_db_id in changed_db_ids {
         let dependents = match mut store.list_dependents(changed_db_id) {
@@ -758,8 +796,8 @@ fn run_resolve_and_interfaces_cached(
         for dependent in dependents {
           if dependent.depth.has_interface() {
             if synced.db_to_local_def.get(dependent.dependent_id) is Some(dependent_local_id) {
-              if cached_interfaces.contains(dependent_local_id) && !iteration_missed_set.contains(dependent_local_id) {
-                mut invalidated.push(dependent_local_id)
+              if cached_interfaces.contains(dependent_local_id) && !dirty_set.contains(dependent_local_id) {
+                mut newly_invalidated.push(dependent_local_id)
               }
             }
           }
@@ -767,9 +805,9 @@ fn run_resolve_and_interfaces_cached(
       }
     }
 
-    if invalidated.is_empty() {
+    if newly_invalidated.is_empty() {
       let total = all_ids.length()
-      let misses = computed_ids.length()
+      let misses = dirty_set.length()
       let hits = total.saturating_subtract(misses)
       return CachedStagesOutcome.Ready(
         FrontendStages(
@@ -787,7 +825,10 @@ fn run_resolve_and_interfaces_cached(
       )
     }
 
-    for invalidated_id in invalidated {
+    for invalidated_id in newly_invalidated {
+      if mut dirty_set.insert_new(invalidated_id) {
+        mut dirty_ids.push(invalidated_id)
+      }
       let _ = mut cached_interfaces.remove(invalidated_id)
       let _ = mut cached_resolutions.remove(invalidated_id)
     }
