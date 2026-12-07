@@ -800,7 +800,11 @@ let list_linked (database : t) profile roots : Lowering.linked list =
       in
       match (text_hash, row.sites) with
       | Some text_hash, Some sites when not row.is_unevaluated ->
-          Unit { item; text_hash; sites = Marshal.from_string sites 0 }
+          let ({ Lowering.release; development } : Lowering.sites) = Marshal.from_string sites 0 in
+          let sites =
+            match profile with Profile.Development -> development | Release -> release
+          in
+          Unit { item; text_hash; sites }
       | _ -> (
           match find_item_outcome database Facts.lowered item with
           | Some (Value (Ok (Evaluate (evaluator, _)))) -> Evaluated { item; evaluator }

@@ -17,7 +17,7 @@ val item : fragment -> Lowered.Item.t
 val references : fragment -> Lowered.Item.t list
 val reads_seed : fragment -> bool
 val called : fragment -> Lowered.Item.t list
-val sites : fragment -> Lowered.site list
+val sites : ?profile:Profile.t -> fragment -> Lowered.site list
 
 val trace_reachable :
   lookup:(Lowered.Item.t -> fragment option) ->
