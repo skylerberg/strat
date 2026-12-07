@@ -920,4 +920,61 @@ let () =
   Harness.test "loop followed by a block on the next line is a variable and a block" (fun () ->
       let _, diagnostics = Parse_support.parse_body "let x = loop\n{\n  1\n}" in
       if diagnostics <> [] then
-        Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)))
+        Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)));
+  Harness.test "contextual clause keywords are ordinary identifiers" (fun () ->
+      let names =
+        [
+          "cost";
+          "decreases";
+          "derives";
+          "ensures";
+          "invariant";
+          "lends";
+          "modifies";
+          "requires";
+          "unless";
+          "uses";
+          "when";
+        ]
+      in
+      List.iter
+        (fun name ->
+          Parse_support.expect_definition
+            (Printf.sprintf "type Record(%s: Int64)" name)
+            (Printf.sprintf "(type Record ((%s: Int64)))" name);
+          Parse_support.expect_statement
+            (Printf.sprintf "let %s = %s + 1" name name)
+            (Printf.sprintf "(let %s (+ %s 1))" name name))
+        names);
+  Harness.test "contextual clause keywords can start statements on new lines" (fun () ->
+      let _, diagnostics =
+        Parse_support.parse_body "let cost = 1\ncost += 2\nuses(cost)\nrequires"
+      in
+      if diagnostics <> [] then
+        Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)));
+  Harness.test "contextual clause keywords work across line breaks in headers" (fun () ->
+      Parse_support.expect_definition
+        "fn Box.at(mut self)\n\
+        \  lends mut Int64\n\
+        \  requires true\n\
+        \    when Self: Equal\n\
+        \  uses Panic\n\
+        \    unless Self: Equal\n\
+         {\n\
+        \  todo\n\
+         }"
+        "(fn Box.at (mut self) lends mut Int64 (when (requires true) Self: Equal) (uses (unless \
+         Panic Self: Equal)) (block todo))";
+      Parse_support.expect_statement
+        "while invariant\n\
+        \  invariant invariant\n\
+        \    when T: Equal\n\
+        \  decreases cost\n\
+        \  cost time <= cost\n\
+         {\n\
+        \  cost -= 1\n\
+         }"
+        "(while invariant (when (invariant invariant) T: Equal) (decreases cost) (cost time (<= \
+         cost)) (block (-= cost 1)))";
+      Parse_support.expect_statement "let f = fn(x)\n  modifies total\n{\n  total += x\n}"
+        "(let f (fn (x) (modifies total) (block (+= total x))))")

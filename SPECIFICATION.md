@@ -111,10 +111,9 @@ pattern, `Circle` is therefore a constructor and `radius` a binding.
 Reserved everywhere:
 
 ```text
-assert break concurrent continue cost decreases derives echo else ensures exists
-false fn for forall if in invariant is lends let match modifies mut own proof
-provide public requires return self Self todo true unless unreachable use uses
-var view when while with
+assert break concurrent continue echo else exists false fn for forall if in is
+let match mut own proof provide public return self Self todo true unreachable
+use var view while with
 ```
 
 Reserved for later use, and an error if written:
@@ -138,6 +137,10 @@ says, and is an ordinary name elsewhere:
 | `capability` | A capability definition, an associated capability set in a `trait` or `impl`, or after `impl` before a capability path |
 | `test` | A top-level test definition |
 | `theorem` | A top-level theorem definition |
+| `lends` | In a function or method signature: a lent return type (`lends mut T`) |
+| `uses`, `requires`, `ensures`, `decreases`, `modifies`, `cost` | Clauses on a function, method, theorem, lambda (`modifies`), loop (`decreases`, `cost`), type (`cost potential`), `test` (`uses`), `impl capability` (`uses`), `law` (`requires`), or parenthesized function type |
+| `invariant`, `derives` | Clauses on a type definition (`invariant`, `derives`) or a loop (`invariant`) |
+| `when`, `unless` | Conditions on a clause (`when`) or on a capability in `uses` (`unless`) |
 | `amortized`, `expected`, `time`, `allocations`, `allocated_bytes`, `calls`, `O`, `potential` | The fixed words of a `cost` clause |
 | `time(...)`, `allocations(...)`, `allocated_bytes(...)`, `calls(...)` | The cost functions, inside a `cost` bound |
 | `log(...)`, `power(...)` | Functions on exact integers, inside a specification |
@@ -151,9 +154,7 @@ says, and is an ordinary name elsewhere:
 | `generic` | In a `uses` list, before a capability parameter name |
 
 A parameter cannot be named `result`, a lending method's parameter cannot be
-named `final`, and no function can be named `old` or `identical`. The
-keyword `ensures` may also follow `.`, where `visit.ensures(...)` names a
-callback's postcondition (see [Callback contracts](#callback-contracts)). In
+named `final`, and no function can be named `old` or `identical`. In
 `fn wait(time: Duration) cost time O(time.seconds())`, the second `time` is
 the resource and the third is the parameter.
 
@@ -312,9 +313,11 @@ end a statement and the token after it can begin one, outside `(` and `[`:
    statement.
 
 So no `NEWLINE` comes before a closing `}`, and statements, arms, and members
-are separated by `NEWLINE`s. A `NEWLINE` before a `{` that must open a body
-is ignored. A line that starts with `.`, `else`, a clause keyword, `when`,
-`unless`, or a binary operator other than `-` continues the line before:
+are separated by `NEWLINE`s. A `NEWLINE` before a `{` that must open a body,
+or before a clause (`lends`, `uses`, `requires`, `ensures`, `decreases`,
+`modifies`, `cost`, `invariant`, `derives`, `when`, `unless`) in a header, is
+ignored. A line that starts with `.`, `else`, `is`, `with`, or a binary
+operator other than `-` continues the line before:
 
 ```truss
 let active_names = users
@@ -2536,8 +2539,8 @@ if         = "if" expression block [ "else" ( if | block ) ] ;
   operators combine only with themselves, `&&` and `||` do not mix,
   comparisons, `is`, ranges, and `==>` do not chain, and `!` cannot be the
   left operand of `is`. Each of those needs parentheses.
-- `return` and `echo` take everything after them. A `{` right after
-  `return`, on the same line, starts the returned value.
+- `return` and `echo` take everything after them. A `{` or contextual
+  keyword right after `return`, on the same line, starts the returned value.
 - The brackets after a name in an expression hold expressions, which cover
   type names and their arguments but not function types.
 

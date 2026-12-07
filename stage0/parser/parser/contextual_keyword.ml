@@ -21,6 +21,17 @@ type t =
   | Theorem
   | Trait
   | Type
+  | Cost
+  | Decreases
+  | Derives
+  | Ensures
+  | Invariant
+  | Lends
+  | Modifies
+  | Requires
+  | Unless
+  | Uses
+  | When
 
 let spellings =
   ("amortized", Amortized) :: ("expected", Expected)
@@ -45,6 +56,17 @@ let spellings =
       ("theorem", Theorem);
       ("trait", Trait);
       ("type", Type);
+      ("cost", Cost);
+      ("decreases", Decreases);
+      ("derives", Derives);
+      ("ensures", Ensures);
+      ("invariant", Invariant);
+      ("lends", Lends);
+      ("modifies", Modifies);
+      ("requires", Requires);
+      ("unless", Unless);
+      ("uses", Uses);
+      ("when", When);
     ]
 
 let spell word = fst (List.find (fun (_, candidate) -> candidate = word) spellings)
@@ -60,6 +82,24 @@ let accept cursor word =
     true
   end
   else false
+
+let peek_after_optional_newline cursor =
+  match Cursor.peek_kind cursor with
+  | Token.Newline -> of_token (Cursor.peek_ahead cursor 1)
+  | kind -> of_token kind
+
+let is_after_optional_newline cursor word = peek_after_optional_newline cursor = Some word
+
+let accept_after_optional_newline cursor word =
+  match Cursor.peek_kind cursor with
+  | Token.Newline when of_token (Cursor.peek_ahead cursor 1) = Some word ->
+      Cursor.advance cursor;
+      Cursor.advance cursor;
+      true
+  | kind when of_token kind = Some word ->
+      Cursor.advance cursor;
+      true
+  | _ -> false
 
 let resources = List.map (fun metric -> Metric metric) Language.Metric.all @ [ Calls ]
 

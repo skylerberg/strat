@@ -14,6 +14,17 @@ let contextual_keywords : (string * Truss.token) list =
     ("theorem", THEOREM);
     ("trait", TRAIT);
     ("type", TYPE);
+    ("cost", COST);
+    ("decreases", DECREASES);
+    ("derives", DERIVES);
+    ("ensures", ENSURES);
+    ("invariant", INVARIANT);
+    ("lends", LENDS);
+    ("modifies", MODIFIES);
+    ("requires", REQUIRES);
+    ("unless", UNLESS);
+    ("uses", USES);
+    ("when", WHEN);
     ("amortized", AMORTIZED);
     ("expected", EXPECTED);
     ("time", TIME);
@@ -37,12 +48,8 @@ let convert_keyword : Token.keyword -> Truss.token = function
   | Break -> BREAK
   | Concurrent -> CONCURRENT
   | Continue -> CONTINUE
-  | Cost -> COST
-  | Decreases -> DECREASES
-  | Derives -> DERIVES
   | Echo -> ECHO
   | Else -> ELSE
-  | Ensures -> ENSURES
   | Exists -> EXISTS
   | False -> FALSE
   | Fn -> FN
@@ -50,30 +57,23 @@ let convert_keyword : Token.keyword -> Truss.token = function
   | Forall -> FORALL
   | If -> IF
   | In -> IN
-  | Invariant -> INVARIANT
   | Is -> IS
-  | Lends -> LENDS
   | Let -> LET
   | Match -> MATCH
-  | Modifies -> MODIFIES
   | Mut -> MUT
   | Own -> OWN
   | Proof -> PROOF
   | Provide -> PROVIDE
   | Public -> PUBLIC
-  | Requires -> REQUIRES
   | Return -> RETURN
   | Self_value -> SELF
   | Self_type -> SELF_TYPE
   | Todo -> TODO
   | True -> TRUE
-  | Unless -> UNLESS
   | Unreachable -> UNREACHABLE
   | Use -> USE
-  | Uses -> USES
   | Var -> VAR
   | View -> VIEW
-  | When -> WHEN
   | While -> WHILE
   | With -> WITH
 

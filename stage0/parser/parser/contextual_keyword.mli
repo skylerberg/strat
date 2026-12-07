@@ -21,11 +21,25 @@ type t =
   | Theorem
   | Trait
   | Type
+  | Cost
+  | Decreases
+  | Derives
+  | Ensures
+  | Invariant
+  | Lends
+  | Modifies
+  | Requires
+  | Unless
+  | Uses
+  | When
 
 val spellings : (string * t) list
 val of_token : Token.kind -> t option
 val is : Cursor.t -> t -> bool
 val accept : Cursor.t -> t -> bool
+val peek_after_optional_newline : Cursor.t -> t option
+val is_after_optional_newline : Cursor.t -> t -> bool
+val accept_after_optional_newline : Cursor.t -> t -> bool
 val resources : t list
 
 val expect :

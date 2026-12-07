@@ -3,12 +3,8 @@ type keyword =
   | Break
   | Concurrent
   | Continue
-  | Cost
-  | Decreases
-  | Derives
   | Echo
   | Else
-  | Ensures
   | Exists
   | False
   | Fn
@@ -16,30 +12,23 @@ type keyword =
   | Forall
   | If
   | In
-  | Invariant
   | Is
-  | Lends
   | Let
   | Match
-  | Modifies
   | Mut
   | Own
   | Proof
   | Provide
   | Public
-  | Requires
   | Return
   | Self_value
   | Self_type
   | Todo
   | True
-  | Unless
   | Unreachable
   | Use
-  | Uses
   | Var
   | View
-  | When
   | While
   | With
 

@@ -23,10 +23,9 @@ let show_expected = function
   | Trait_member -> "`fn`, `type`, `capability`, or `law` to start a member of the trait"
   | Impl_member -> "`fn`, `type`, `capability`, or `proof` to start a member of the `impl`"
   | Potential_word -> "`potential`; a type's only cost clause is `cost potential expression`"
-  | Function_type_clause keyword ->
+  | Function_type_clause clause ->
       Printf.sprintf
-        "`uses`, `cost`, `modifies`, `requires`, or `ensures`; a function type has no `%s`"
-        (Token.spell_keyword keyword)
+        "`uses`, `cost`, `modifies`, `requires`, or `ensures`; a function type has no `%s`" clause
   | Body_start -> "`{` to start the body"
   | Cost_bound -> "a bound: `O(...)`, `<=`, or `==`"
   | Resource ->
