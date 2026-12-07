@@ -1073,7 +1073,7 @@ let prune ~find_signature ~list_axioms ~is_written query =
     (fun index (_, need) ->
       match need with
       | `Any_symbol symbols ->
-          if List.exists (Symbol_table.mem reached) symbols then
+          if symbols = [] || List.exists (Symbol_table.mem reached) symbols then
             ready_facts := index :: !ready_facts
           else
             let registered = Symbol_table.create (max 4 (List.length symbols)) in
