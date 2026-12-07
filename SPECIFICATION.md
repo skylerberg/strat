@@ -152,6 +152,7 @@ says, and is an ordinary name elsewhere:
 | `final(result)` | In a lending method's `ensures`, the lent part as the caller left it |
 | `by`, `bit_vector`, `evaluation` | After an `assert` condition: `assert condition by bit_vector`, `assert condition by evaluation` |
 | `generic` | In a `uses` list, before a capability parameter name |
+| `transparent` | Before `proof fn`: a `proof fn` whose body is exposed as an `ensures` clause (see [Writing specifications](#writing-specifications)) |
 
 A parameter cannot be named `result`, a lending method's parameter cannot be
 named `final`, and no function can be named `old` or `identical`. In
@@ -922,7 +923,7 @@ public let word: Regex = Regex"[a-z]+"
 ## Functions
 
 ```ebnf
-function      = [ "proof" ] "fn" function_name [ generics ] parameters [ result ]
+function      = [ [ "transparent" ] "proof" ] "fn" function_name [ generics ] parameters [ result ]
                 { clause } body ;
 function_name = LOWER_NAME | member_head "." LOWER_NAME ;
 member_head   = UPPER_NAME [ generics ] ;
@@ -1511,9 +1512,7 @@ fn List[Element].push(mut self, item: own Element)
 #### Expected costs
 
 ```truss
-proof fn parity(value: UInt64) -> Integer
-  ensures result == value % 2
-{
+transparent proof fn parity(value: UInt64) -> Integer {
   value % 2
 }
 
@@ -2902,7 +2901,8 @@ ASCII byte, checked at compile time with no interpolation.
 ```ebnf
 trait        = "trait" UPPER_NAME [ generics ] [ ":" bound ]
                "{" lines(trait_member) "}" ;
-trait_member = signature [ body ]
+trait_member = [ "proof" ] signature [ body ]
+             | "transparent" "proof" signature body
              | "type" UPPER_NAME [ ":" bound ]
              | "capability" UPPER_NAME
              | "law" LOWER_NAME parameters { "requires" expression } block ;
@@ -2913,7 +2913,7 @@ impl_member     = function_member
                 | "type" UPPER_NAME "=" type
                 | "capability" UPPER_NAME "=" capability_use { "," capability_use }
                 | "proof" LOWER_NAME block ;
-function_member = signature body ;
+function_member = [ [ "transparent" ] "proof" ] signature body ;
 ```
 
 ```truss
@@ -3253,7 +3253,7 @@ theorem sorted_up_to(items: List[Int64], last: UInt64)
 
 - Callers always reason about callees through their contracts alone, never
   their bodies (for functions, type methods, trait methods, and `impl`
-  methods).
+  methods); a `transparent proof fn` exposes its body as an `ensures` clause.
 - An `impl`'s laws and restated subtrait clauses are proven from the
   contracts of its type's methods.
 - A derived `Ordered` exposes its comparison definition in its `ensures`.
@@ -3369,6 +3369,12 @@ A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
   `uses`, `cost`, `modifies`, `lends mut`, or `mut`/`own` parameters. A trait
   method and its `impl` method must agree on `proof fn`, except in an `impl`
   for a proof-only type such as `Sequence`, where every method is `proof fn`.
+- A `transparent proof fn` requires a body and exposes its body, with `proof`
+  blocks removed, as an implicit `ensures identical(result, body)` clause. The
+  implicit clause obeys the same visibility and opacity rules as a written
+  `ensures`. A trait method and its `impl` method need not agree on
+  `transparent`; an `impl` overriding a provided `transparent proof fn` must
+  prove its result matches the trait's body.
 - Runtime declarations (`fn`, `let` constants, and `type` fields) and runtime
   bodies cannot mention proof-only types (`Integer`, `Sequence`, `FiniteSet`,
   `FiniteMap`, or types containing them such as `List[Integer]`).

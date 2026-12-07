@@ -11,7 +11,7 @@ let begins_after_internal = function
   | Token.Keyword (Fn | Let | Proof) | Lower ("const" | "static") -> true
   | kind -> (
       match Contextual_keyword.of_token kind with
-      | Some (Type | Tuple | Trait | Impl | Capability | Test | Theorem) -> true
+      | Some (Type | Tuple | Transparent | Trait | Impl | Capability | Test | Theorem) -> true
       | _ -> false)
 
 let parse_visibility cursor =
@@ -125,16 +125,25 @@ let parse_body cursor =
       end
       else Cursor.fail cursor Body_start
 
-let parse_signature cursor ~is_proof_fn ~name ~method_ : Syntax.signature =
+let parse_signature cursor ~is_proof_fn ~is_transparent ~name ~method_ : Syntax.signature =
   let generics = Parse_expression.parse_generics cursor in
   let parameters = parse_parameters cursor ~method_ in
   let result = parse_result cursor in
   let clauses = parse_clauses cursor in
-  { is_proof_fn; name; generics; parameters; result; clauses }
+  { is_proof_fn; is_transparent; name; generics; parameters; result; clauses }
 
-let parse_function_signature cursor ~is_proof_fn ~name =
+let parse_function_signature cursor ~is_proof_fn ~is_transparent ~name =
   let method_ = match name with Syntax.Member_name _ -> true | Plain_name _ -> false in
-  parse_signature cursor ~is_proof_fn ~name ~method_
+  parse_signature cursor ~is_proof_fn ~is_transparent ~name ~method_
+
+let is_transparent_proof_fn_start cursor =
+  Contextual_keyword.of_token (Cursor.peek_kind cursor) = Some Transparent
+  && Cursor.peek_ahead cursor 1 = Keyword Proof
+  && Cursor.peek_ahead cursor 2 = Keyword Fn
+
+let is_transparent_fn_start cursor =
+  Contextual_keyword.of_token (Cursor.peek_kind cursor) = Some Transparent
+  && Cursor.peek_ahead cursor 1 = Keyword Fn
 
 let parse_members cursor ~allow_proof_fn ~allow_law_proof ~parse_member ~error =
   Parse_expression.expect_body_opening cursor;
@@ -143,7 +152,8 @@ let parse_members cursor ~allow_proof_fn ~allow_law_proof ~parse_member ~error =
        ~parse_item:(fun cursor ->
          let start = Cursor.index cursor in
          let is_member_piece =
-           Cursor.is_keyword cursor Fn
+           Cursor.is_keyword cursor Fn || is_transparent_fn_start cursor
+           || (allow_proof_fn && is_transparent_proof_fn_start cursor)
            || Cursor.is_keyword cursor Proof
               && (allow_law_proof || (allow_proof_fn && Cursor.peek_ahead cursor 1 = Keyword Fn))
          in
@@ -196,14 +206,19 @@ let parse_capability_member cursor : Syntax.capability_member = Cursor.fail curs
 
 type container = In_trait | In_impl | In_capability
 
-let parse_method_kind cursor ~(container : container) ~is_proof_fn ~name =
-  let signature = parse_signature cursor ~is_proof_fn ~name ~method_:true in
+let parse_method_kind cursor ~(container : container) ~is_proof_fn ~transparent ~name =
+  let signature =
+    parse_signature cursor ~is_proof_fn ~is_transparent:(Option.is_some transparent) ~name
+      ~method_:true
+  in
   let kind =
     match container with
     | In_trait -> (
         match parse_optional_body cursor with
         | Some body -> Syntax.Function { signature; body }
-        | None -> Method_declaration signature)
+        | None ->
+            Option.iter (fun word -> Cursor.report cursor word Transparent_without_body) transparent;
+            Method_declaration { signature with is_transparent = false })
     | In_impl -> Function { signature; body = parse_body cursor }
     | In_capability ->
         List.iter
@@ -213,7 +228,7 @@ let parse_method_kind cursor ~(container : container) ~is_proof_fn ~name =
                 Cursor.report cursor (Cursor.read_file_span cursor parameter.id) Self_in_capability
             | _ -> ())
           signature.parameters;
-        Method_declaration signature
+        Method_declaration { signature with is_transparent = false }
   in
   if not (Cursor.is_at_end cursor) then Cursor.fail cursor Line_break_after_method;
   kind
@@ -240,6 +255,15 @@ let parse_method cursor ~container : Syntax.definition =
     make_definition_node cursor start None kind
   end
   else begin
+    let transparent =
+      if is_transparent_proof_fn_start cursor then Some (Cursor.take cursor).span
+      else if is_transparent_fn_start cursor then begin
+        let word = (Cursor.take cursor).span in
+        Cursor.report cursor word Misplaced_transparent;
+        None
+      end
+      else None
+    in
     let is_proof_fn = Cursor.accept_keyword cursor Proof in
     Cursor.advance cursor;
     let intended = Some Syntax.Intended_function in
@@ -248,7 +272,7 @@ let parse_method cursor ~container : Syntax.definition =
       | exception Cursor.Failed -> Syntax.Definition_error { intended; name = None }
       | name -> (
           let name = Syntax.Plain_name name in
-          match parse_method_kind cursor ~container ~is_proof_fn ~name with
+          match parse_method_kind cursor ~container ~is_proof_fn ~transparent ~name with
           | kind -> kind
           | exception Cursor.Failed -> Definition_error { intended; name = Some name })
     in
@@ -456,7 +480,21 @@ let parse_top_level cursor ~parse_function =
         parse_named Intended_function
           ~parse_name:(fun () -> parse_definition_name cursor)
           ~make_written_name:Fun.id
-          ~parse:(parse_function cursor ~is_proof_fn:false)
+          ~parse:(parse_function cursor ~is_proof_fn:false ~is_transparent:false)
+    | _, Some Transparent when next = Keyword Proof && Cursor.peek_ahead cursor 2 = Keyword Fn ->
+        Cursor.advance cursor;
+        Cursor.advance cursor;
+        parse_named Intended_function
+          ~parse_name:(fun () -> parse_definition_name cursor)
+          ~make_written_name:Fun.id
+          ~parse:(parse_function cursor ~is_proof_fn:true ~is_transparent:true)
+    | _, Some Transparent when next = Keyword Fn ->
+        let word = (Cursor.take cursor).span in
+        Cursor.report cursor word Misplaced_transparent;
+        parse_named Intended_function
+          ~parse_name:(fun () -> parse_definition_name cursor)
+          ~make_written_name:Fun.id
+          ~parse:(parse_function cursor ~is_proof_fn:false ~is_transparent:false)
     | _, Some Tuple when Contextual_keyword.of_token next = Some Type ->
         parse_type (Some (Cursor.take cursor).span)
     | _, Some Type when has_name_following -> parse_type None
@@ -494,7 +532,7 @@ let parse_top_level cursor ~parse_function =
         parse_named Intended_function
           ~parse_name:(fun () -> parse_definition_name cursor)
           ~make_written_name:Fun.id
-          ~parse:(parse_function cursor ~is_proof_fn:true)
+          ~parse:(parse_function cursor ~is_proof_fn:true ~is_transparent:false)
     | Lower written, _
       when Contextual_keyword.of_token next = Some Type
            && Cursor.peek_ahead cursor 2 <> Punctuation Dot ->
@@ -515,9 +553,9 @@ let parse_top_level cursor ~parse_function =
     kind
 
 let parse_definition cursor : Syntax.definition * Split.piece list =
-  let parse_function cursor ~is_proof_fn name :
+  let parse_function cursor ~is_proof_fn ~is_transparent name :
       (Syntax.definition_kind * Split.piece list, empty) Either.t =
-    let signature = parse_function_signature cursor ~is_proof_fn ~name in
+    let signature = parse_function_signature cursor ~is_proof_fn ~is_transparent ~name in
     Left (Function { signature; body = parse_body cursor }, [])
   in
   match parse_top_level cursor ~parse_function with
@@ -529,8 +567,8 @@ type example =
   | Signature_alone of Syntax.visibility option * Syntax.signature
 
 let parse_example cursor =
-  let parse_function cursor ~is_proof_fn name =
-    let signature = parse_function_signature cursor ~is_proof_fn ~name in
+  let parse_function cursor ~is_proof_fn ~is_transparent name =
+    let signature = parse_function_signature cursor ~is_proof_fn ~is_transparent ~name in
     match parse_optional_body cursor with
     | Some body -> Either.Left (Syntax.Function { signature; body }, [])
     | None -> Right signature

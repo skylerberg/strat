@@ -60,6 +60,7 @@ let find_clauses (lookups : Lookups.t) path callee =
         costs = List.filter (fun (cost : Prover_tree.cost) -> not cost.expected) contract.costs;
         expected_costs = List.filter (fun (cost : Prover_tree.cost) -> cost.expected) contract.costs;
         callbacks = contract.callbacks;
+        transparent_body = contract.transparent_body;
         inherited = false;
         bindings = Types.no_substitution;
       })

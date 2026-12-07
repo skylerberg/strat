@@ -1952,7 +1952,7 @@ let build_contract_clauses form env (clauses : Syntax.clause list) : Core.contra
         | Requires _ | Ensures _ | Decreases _ | Modifies _ | Cost _ | Clause_error -> [])
       clauses
   in
-  { conditional_uses; requires; ensures; decreases; costs }
+  { conditional_uses; requires; ensures; decreases; costs; transparent_body = None }
 
 let build_parameters form env (written : Syntax.parameter list) (signature : Types.signature) :
     Core.parameter list =
@@ -2044,8 +2044,179 @@ let build_structural_equal_ensures form ~origin ~(parameters : Core.parameter li
       [ { Core.holds_when = []; clause } ]
   | _ -> []
 
+let rec strip_proof_blocks (block : Syntax.block) : Syntax.block =
+  {
+    block with
+    statements =
+      List.filter_map
+        (fun (statement : Syntax.statement) ->
+          match statement.kind with Proof _ -> None | _ -> Some (strip_proof_statement statement))
+        block.statements;
+  }
+
+and strip_proof_statement (statement : Syntax.statement) : Syntax.statement =
+  let kind : Syntax.statement_kind =
+    match statement.kind with
+    | Let { is_var; pattern; annotation; value; else_ } ->
+        Let
+          {
+            is_var;
+            pattern;
+            annotation;
+            value = strip_proof_expression value;
+            else_ = Option.map strip_proof_blocks else_;
+          }
+    | Expression value -> Expression (strip_proof_expression value)
+    | Assignment { target; operator; value } ->
+        Assignment
+          { target = strip_proof_expression target; operator; value = strip_proof_expression value }
+    | For { mode; pattern; annotation; iterable; clauses; body } ->
+        For
+          {
+            mode;
+            pattern;
+            annotation;
+            iterable = strip_proof_expression iterable;
+            clauses;
+            body = strip_proof_blocks body;
+          }
+    | While { condition; clauses; body } ->
+        While
+          { condition = strip_proof_expression condition; clauses; body = strip_proof_blocks body }
+    | Concurrent body -> Concurrent (strip_proof_blocks body)
+    | Proof body -> Proof body
+    | Assert { value; by } -> Assert { value = strip_proof_expression value; by }
+    | Statement_error -> Statement_error
+  in
+  { statement with kind }
+
+and strip_proof_expression (expression : Syntax.expression) : Syntax.expression =
+  let kind : Syntax.expression_kind =
+    match expression.kind with
+    | Integer _ | Float _ | String _ | True | False | Todo | Unreachable | Break | Continue
+    | Self_value | Self_type_value | Name _ | Resolved _ | Expression_error ->
+        expression.kind
+    | Member (base, name) -> Member (strip_proof_expression base, name)
+    | Bracket (base, items) ->
+        Bracket
+          ( strip_proof_expression base,
+            List.map
+              (function
+                | Syntax.Item item -> Syntax.Item (strip_proof_expression item)
+                | (Item_constraint _ | Item_type _) as item -> item)
+              items )
+    | Call (callee, arguments) ->
+        Call
+          ( strip_proof_expression callee,
+            List.map
+              (fun (argument : Syntax.argument) ->
+                { argument with value = strip_proof_expression argument.value })
+              arguments )
+    | Try value -> Try (strip_proof_expression value)
+    | With (base, updates) ->
+        With
+          ( strip_proof_expression base,
+            List.map
+              (fun (update : Syntax.update) ->
+                match update.kind with
+                | Syntax.Update { path; value } ->
+                    {
+                      update with
+                      kind = Syntax.Update { path; value = strip_proof_expression value };
+                    }
+                | Update_error -> update)
+              updates )
+    | Prefix (prefix, value) -> Prefix (prefix, strip_proof_expression value)
+    | Mode (mode, value) -> Mode (mode, strip_proof_expression value)
+    | Binary { operator; operator_id; left; right } ->
+        Binary
+          {
+            operator;
+            operator_id;
+            left = strip_proof_expression left;
+            right = strip_proof_expression right;
+          }
+    | Is { value; operator_id; pattern } ->
+        Is { value = strip_proof_expression value; operator_id; pattern }
+    | Range { start; operator_id; stop; inclusive } ->
+        Range
+          {
+            start = Option.map strip_proof_expression start;
+            operator_id;
+            stop = Option.map strip_proof_expression stop;
+            inclusive;
+          }
+    | Quantified { quantifier; binder; body } ->
+        let binder : Syntax.binder =
+          match binder with
+          | Syntax.Binder_in (pattern, iterable) ->
+              Syntax.Binder_in (pattern, strip_proof_expression iterable)
+          | Binder_type _ -> binder
+        in
+        Quantified { quantifier; binder; body = strip_proof_expression body }
+    | Echo value -> Echo (strip_proof_expression value)
+    | Return value -> Return (Option.map strip_proof_expression value)
+    | Parenthesized value -> Parenthesized (strip_proof_expression value)
+    | Tuple_expression elements -> Tuple_expression (List.map strip_proof_expression elements)
+    | List elements -> List (List.map strip_proof_expression elements)
+    | Map entries ->
+        Map
+          (List.map
+             (fun (key, value) -> (strip_proof_expression key, strip_proof_expression value))
+             entries)
+    | Lambda { parameters; modified_captures; body } ->
+        Lambda { parameters; modified_captures; body = strip_proof_blocks body }
+    | If { condition; then_; else_ } ->
+        If
+          {
+            condition = strip_proof_expression condition;
+            then_ = strip_proof_blocks then_;
+            else_ = Option.map strip_proof_blocks else_;
+          }
+    | Match { scrutinees; arms } ->
+        Match
+          {
+            scrutinees = List.map strip_proof_expression scrutinees;
+            arms =
+              List.map
+                (fun (arm : Syntax.arm) ->
+                  {
+                    arm with
+                    guard = Option.map strip_proof_expression arm.guard;
+                    body = strip_proof_statement arm.body;
+                  })
+                arms;
+          }
+    | Provide { implementations; body } ->
+        Provide
+          {
+            implementations = List.map strip_proof_expression implementations;
+            body = strip_proof_blocks body;
+          }
+    | Block block -> Block (strip_proof_blocks block)
+  in
+  { expression with kind }
+
+let build_transparent_ensures form env (signature : Types.signature) (body : Syntax.block) =
+  let block = build_block form env (strip_proof_blocks body) in
+  let output_type =
+    match signature.output with Returns output_type | Lends output_type -> output_type
+  in
+  let origin = make_rewrite_origin body.id in
+  let body_expression =
+    match block with
+    | { statements = []; value = Some value } -> value
+    | _ -> make_synthetic_expression form ~origin output_type (Core.Block block)
+  in
+  let result_expression = make_synthetic_expression form ~origin output_type Core.Result in
+  let clause =
+    make_synthetic_expression form ~origin Types.bool
+      (Core.Identical (result_expression, body_expression))
+  in
+  ({ Core.holds_when = []; clause }, origin)
+
 let build_function_contract form ~(key : Names.key) (written : Syntax.signature)
-    (signature : Types.signature) : Core.definition =
+    ~(transparent_body : Syntax.block option) (signature : Types.signature) : Core.definition =
   let env = make_function_env signature in
   let parameters = build_parameters form env written.parameters signature in
   let contract =
@@ -2065,6 +2236,13 @@ let build_function_contract form ~(key : Names.key) (written : Syntax.signature)
             build_structural_equal_ensures form ~origin:(Source.Written value.id) ~parameters;
         }
     | _ -> build_contract_clauses form env written.clauses
+  in
+  let contract =
+    match transparent_body with
+    | Some body ->
+        let ensured, origin = build_transparent_ensures form env signature body in
+        { contract with ensures = ensured :: contract.ensures; transparent_body = Some origin }
+    | None -> contract
   in
   Function { parameters; contract; body = None }
 
@@ -2183,8 +2361,16 @@ let read_effective_signature form (key : Names.key) =
 let build_contract_definition form ~(key : Names.key) ~(definition : Syntax.definition)
     ~(elaborated : Interface.Environment.elaborated_interface) ~has_syntax_error : Core.definition =
   match (definition.kind, elaborated.interface) with
-  | (Function { signature; _ } | Method_declaration signature), Function_interface _ ->
-      build_function_contract form ~key signature (read_effective_signature form key)
+  | Function { signature; body }, Function_interface _ ->
+      let transparent_body =
+        if signature.is_transparent && not (has_syntax_error Names.Parts.Body) then Some body
+        else None
+      in
+      build_function_contract form ~key signature ~transparent_body
+        (read_effective_signature form key)
+  | Method_declaration signature, Function_interface _ ->
+      build_function_contract form ~key signature ~transparent_body:None
+        (read_effective_signature form key)
   | Type_definition { body = type_body; clauses; _ }, Type_interface interface ->
       build_type form
         ~self:

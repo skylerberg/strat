@@ -493,7 +493,10 @@ let check_ensures entered (symbolic_state : State.symbolic_state) location ~is_c
       let inside = case.bind_values symbolic_state in
       List.iter
         (fun (ensured : Prover_tree.formula) ->
-          if is_checked ensured then
+          let is_own_transparent_body =
+            (not case.clauses.inherited) && case.clauses.transparent_body = Some ensured.origin
+          in
+          if is_checked ensured && not is_own_transparent_body then
             let _, term =
               Validity.read_specification ~holds_when:ensured.holds_when inside ensured
             in

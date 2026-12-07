@@ -1324,6 +1324,7 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
     let signature : Syntax.signature =
       {
         is_proof_fn = false;
+        is_transparent = false;
         name = Plain_name (lower_name writer name);
         generics = [];
         parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
@@ -1354,6 +1355,7 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
+            is_transparent = false;
             name = Plain_name (lower_name writer "equal");
             generics = [];
             parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
@@ -1370,6 +1372,7 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = true;
+            is_transparent = false;
             name = Plain_name (lower_name writer "encoding");
             generics = [];
             parameters = [ self_parameter () ];
@@ -1390,6 +1393,7 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
+            is_transparent = false;
             name = Plain_name (lower_name writer "hash");
             generics = [];
             parameters =
@@ -1424,6 +1428,7 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
+            is_transparent = false;
             name = Plain_name (lower_name writer "default");
             generics = [];
             parameters = [];
@@ -1447,6 +1452,7 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
+            is_transparent = false;
             name = Plain_name (lower_name writer "serialize");
             generics = [ sink_parameter ];
             parameters = [ self_parameter (); named_parameter ~mode:Mut "sink" sink_type ];
@@ -1487,6 +1493,7 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
+            is_transparent = false;
             name = Plain_name (lower_name writer "deserialize");
             generics = [ source_parameter ];
             parameters = [ named_parameter ~mode:Mut "source" source_type ];

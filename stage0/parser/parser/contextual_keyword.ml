@@ -10,6 +10,7 @@ type t =
   | Evaluation
   | Captures
   | Tuple
+  | Transparent
   | Generic
   | Capability
   | Impl
@@ -45,6 +46,7 @@ let spellings =
       ("evaluation", Evaluation);
       ("captures", Captures);
       ("tuple", Tuple);
+      ("transparent", Transparent);
       ("generic", Generic);
       ("capability", Capability);
       ("impl", Impl);

@@ -51,6 +51,7 @@ module Code = struct
     | Let_else_brace
     | Nesting_too_deep
     | Misplaced_opaque
+    | Misplaced_transparent
     | Misplaced_tuple
     | Misplaced_visibility
     | Misplaced_self
@@ -354,6 +355,7 @@ module Code = struct
     | Let_else_brace -> "let_else_brace"
     | Nesting_too_deep -> "nesting_too_deep"
     | Misplaced_opaque -> "misplaced_opaque"
+    | Misplaced_transparent -> "misplaced_transparent"
     | Misplaced_tuple -> "misplaced_tuple"
     | Misplaced_visibility -> "misplaced_visibility"
     | Misplaced_self -> "misplaced_self"

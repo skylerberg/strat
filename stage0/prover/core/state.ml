@@ -10,6 +10,7 @@ type clauses = {
   costs : Prover_tree.cost list;
   expected_costs : Prover_tree.cost list;
   callbacks : (int * Prover_tree.callback) list;
+  transparent_body : Source.origin option;
   inherited : bool;
   bindings : Types.substitution;
 }

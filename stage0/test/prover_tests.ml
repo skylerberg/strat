@@ -5811,4 +5811,32 @@ let () =
   Harness.test "a nested recursive type constructor proves its type invariant" (fun () ->
       expect_proven Fixtures.Prover.recursive_type_validity_proves_for_nested_constructor);
   Harness.test "a generic impl law proof does not assume the law it proves" (fun () ->
-      expect_not_proven Fixtures.Prover.generic_impl_law_proof_does_not_assume_self "prover.law")
+      expect_not_proven Fixtures.Prover.generic_impl_law_proof_does_not_assume_self "prover.law");
+  Harness.test "a transparent proof fn exposes its body to callers" (fun () ->
+      expect_proven Fixtures.Prover.transparent_proof_fn_exposes_body);
+  Harness.test "a transparent proof fn strips proof blocks from its exposed body" (fun () ->
+      expect_proven Fixtures.Prover.transparent_proof_fn_strips_proof_block);
+  Harness.test "a transparent proof fn proves and exposes additional ensures" (fun () ->
+      expect_proven Fixtures.Prover.transparent_proof_fn_with_explicit_ensures);
+  Harness.test "a transparent proof fn rejects a false explicit ensures" (fun () ->
+      expect_not_proven Fixtures.Prover.transparent_proof_fn_false_explicit_ensures "prover.ensures");
+  Harness.test "a transparent proof fn in an impl exposes its body" (fun () ->
+      expect_proven Fixtures.Prover.transparent_proof_fn_in_impl);
+  Harness.test "an impl overriding a provided transparent proof fn must match its body" (fun () ->
+      expect_not_proven Fixtures.Prover.transparent_proof_fn_trait_override_rejected
+        "prover.ensures");
+  Harness.test "a transparent proof fn naming a private helper is opaque outside its module"
+    (fun () ->
+      let packages =
+        Support.setup
+          [
+            ("app.lib", Fixtures.Prover.transparent_proof_fn_hidden_helper);
+            ("app.main", Fixtures.Prover.transparent_proof_fn_hidden_helper_caller);
+          ]
+      in
+      (match Support.list_codes (Support.run_check ~check packages "app.lib") with
+      | [] -> ()
+      | actual -> Harness.fail "app.lib found [%s]" (String.concat "; " actual));
+      match Support.list_codes (Support.run_check ~check packages "app.main") with
+      | [ "prover.ensures" ] -> ()
+      | actual -> Harness.fail "app.main found [%s]" (String.concat "; " actual))

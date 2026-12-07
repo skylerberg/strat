@@ -10,7 +10,7 @@
 %token CAPABILITY IMPL INDIRECT INTERNAL LAW OPAQUE TEST THEOREM TRAIT TYPE
 %token COST DECREASES DERIVES ENSURES INVARIANT LENDS MODIFIES REQUIRES UNLESS USES WHEN
 %token AMORTIZED EXPECTED TIME ALLOCATIONS ALLOCATED_BYTES CALLS BIG_O POTENTIAL
-%token BY BIT_VECTOR EVALUATION TUPLE GENERIC
+%token BY BIT_VECTOR EVALUATION TUPLE TRANSPARENT GENERIC
 
 %token LPAREN RPAREN LBRACKET RBRACKET LBRACE RBRACE COMMA COLON
 %token DOT DOTDOT DOTDOTEQ ARROW FATARROW QUESTION BAR
@@ -84,6 +84,7 @@ lower_name:
   | BIT_VECTOR { () }
   | EVALUATION { () }
   | TUPLE { () }
+  | TRANSPARENT { () }
   | GENERIC { () }
 
 upper_name:
@@ -134,6 +135,7 @@ definition_with_end(TYPE_END, OTHER_END):
 visible_definition(TYPE_END, OTHER_END):
   | function_definition OTHER_END { () }
   | PROOF function_definition OTHER_END { () }
+  | TRANSPARENT PROOF function_definition OTHER_END { () }
   | type_definition_head TYPE_END { () }
   | trait_definition OTHER_END { () }
   | capability_definition OTHER_END { () }
@@ -184,6 +186,9 @@ mode_opt:
 method_head:
   | FN lower_name generics_opt method_parameters { () }
   | PROOF FN lower_name generics_opt method_parameters { () }
+
+transparent_method_head:
+  | TRANSPARENT PROOF FN lower_name generics_opt method_parameters { () }
 
 signature_tail(END_SAME, END_AFTER_NL):
   | ARROW type_expression clauses_tail(END_SAME, END_AFTER_NL) { () }
@@ -449,6 +454,7 @@ trait_members1:
   | method_head signature_tail(trait_method_end_same, trait_method_end_after_nl) { () }
 
 trait_member:
+  | transparent_method_head signature_tail(block, block) { () }
   | TYPE upper_name { () }
   | TYPE upper_name COLON bound_list { () }
   | CAPABILITY upper_name { () }
@@ -488,6 +494,7 @@ impl_members1:
 
 impl_member:
   | method_head signature_tail(block, block) { () }
+  | transparent_method_head signature_tail(block, block) { () }
   | TYPE upper_name EQ type_expression { () }
   | PROOF lower_name newline_opt block { () }
 
