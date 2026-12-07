@@ -74,6 +74,32 @@ type buffer =
   | Array_model
   | Storage_address
 
+type sqlite =
+  | Open
+  | Open_read_only
+  | Open_memory
+  | Close
+  | Busy_timeout
+  | Exec
+  | Prepare
+  | Finalize
+  | Reset
+  | Step
+  | Bind_null
+  | Bind_int64
+  | Bind_float64
+  | Bind_text
+  | Bind_blob
+  | Column_count
+  | Column_type
+  | Column_int64
+  | Column_float64
+  | Column_text
+  | Column_blob
+  | Changes
+  | Last_insert_rowid
+  | Errmsg
+
 type runtime =
   | Crash
   | Handle_from
@@ -95,6 +121,7 @@ type runtime =
   | System_is_architecture of Libc.architecture
   | Libc of Libc.function_
   | Libc_number of Libc.number
+  | Sqlite of sqlite
 
 type operation = Scalar of scalar | Buffer of buffer | Runtime of runtime
 
@@ -169,6 +196,34 @@ let list_buffer_operations =
     Storage_address;
   ]
 
+let sqlite_operations =
+  [
+    Open;
+    Open_read_only;
+    Open_memory;
+    Close;
+    Busy_timeout;
+    Exec;
+    Prepare;
+    Finalize;
+    Reset;
+    Step;
+    Bind_null;
+    Bind_int64;
+    Bind_float64;
+    Bind_text;
+    Bind_blob;
+    Column_count;
+    Column_type;
+    Column_int64;
+    Column_float64;
+    Column_text;
+    Column_blob;
+    Changes;
+    Last_insert_rowid;
+    Errmsg;
+  ]
+
 let list_runtime_operations =
   [
     Crash;
@@ -192,6 +247,7 @@ let list_runtime_operations =
   @ List.map (fun architecture -> System_is_architecture architecture) Libc.architectures
   @ List.map (fun function_ -> Libc function_) Libc.functions
   @ List.map (fun number -> Libc_number number) Libc.numbers
+  @ List.map (fun operation -> Sqlite operation) sqlite_operations
 
 let operations =
   List.map (fun operation -> Scalar operation) list_scalar_operations
@@ -265,6 +321,32 @@ let show_buffer : buffer -> string = function
   | Array_model -> "array_model"
   | Storage_address -> "storage_address"
 
+let show_sqlite : sqlite -> string = function
+  | Open -> "open"
+  | Open_read_only -> "open_read_only"
+  | Open_memory -> "open_memory"
+  | Close -> "close"
+  | Busy_timeout -> "busy_timeout"
+  | Exec -> "exec"
+  | Prepare -> "prepare"
+  | Finalize -> "finalize"
+  | Reset -> "reset"
+  | Step -> "step"
+  | Bind_null -> "bind_null"
+  | Bind_int64 -> "bind_int64"
+  | Bind_float64 -> "bind_float64"
+  | Bind_text -> "bind_text"
+  | Bind_blob -> "bind_blob"
+  | Column_count -> "column_count"
+  | Column_type -> "column_type"
+  | Column_int64 -> "column_int64"
+  | Column_float64 -> "column_float64"
+  | Column_text -> "column_text"
+  | Column_blob -> "column_blob"
+  | Changes -> "changes"
+  | Last_insert_rowid -> "last_insert_rowid"
+  | Errmsg -> "errmsg"
+
 let show_runtime : runtime -> string = function
   | Crash -> "crash"
   | Handle_from -> "handle_from"
@@ -295,6 +377,7 @@ let show_runtime : runtime -> string = function
         if String.starts_with ~prefix:"_" name then String.drop_first 1 name else name
       in
       "libc_" ^ String.lowercase_ascii unprefixed
+  | Sqlite operation -> "sqlite_" ^ show_sqlite operation
 
 let show_operation = function
   | Scalar operation -> show_scalar operation
@@ -370,6 +453,6 @@ let classify_cost = function
   | Buffer (Storage_set_capacity | Storage_with_capacity | Storage_from_array) ->
       { time = Linear_in 0; allocations = Unknown_allocations }
   | Runtime
-      ( Run_test | Libc _ | Coroutine_start | Coroutine_resume | Coroutine_suspend | Tasks_spawn
-      | Shared_new | Shared_update | Shared_key ) ->
+      ( Run_test | Libc _ | Sqlite _ | Coroutine_start | Coroutine_resume | Coroutine_suspend
+      | Tasks_spawn | Shared_new | Shared_update | Shared_key ) ->
       { time = Unbounded_time; allocations = Unknown_allocations }

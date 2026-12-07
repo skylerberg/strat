@@ -19,7 +19,12 @@ type 'value ran =
 type evaluation = string ran
 
 type linked =
-  | Unit of { item : Lowered.Item.t; text_hash : string; sites : Lowered.site list }
+  | Unit of {
+      item : Lowered.Item.t;
+      text_hash : string;
+      sites : Lowered.site list;
+      uses_sqlite : bool;
+    }
   | Evaluated of { item : Lowered.Item.t; evaluator : Lowered.Item.t }
   | Unbuildable of unbuildable
 
@@ -47,7 +52,10 @@ exception Infinite_size of Ground.ty
 val make_env : Libc.system -> Interface.Lookups.t -> Memory_layout.env
 val lower : Libc.system -> Lookups.t -> Lowered.Item.t -> (lowered, unbuildable) result
 val list_references : lowered -> Lowered.Item.t list
-val list_sites : lowered -> Lowered.site list
+
+type sites = { release : Lowered.site list; development : Lowered.site list; uses_sqlite : bool }
+
+val list_sites : lowered -> sites
 val make_data : Memory_layout.env -> Lowered.Item.t -> Ground.ty -> string -> Emit_c.fragment
 val make_computed_at_start : Memory_layout.env -> Lowered.Item.t -> Ground.ty -> Emit_c.fragment
 val is_evaluated : lowered -> bool

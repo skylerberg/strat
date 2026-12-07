@@ -22,15 +22,21 @@ val find_invariants : State.environment -> Types.ty -> (State.source * Mir.formu
 val make_validity :
   State.symbolic_state ->
   assuming:bool ->
-  ?deep:bool ->
   ?includes_ranges:bool ->
   ?includes_part_predicates:bool ->
   Types.ty ->
   Logic.term ->
   Logic.term
 
+val is_known_valid : State.symbolic_state -> Types.ty -> Logic.term -> bool
+
 val assume_valid :
-  ?includes_part_predicates:bool -> State.symbolic_state -> Types.ty -> Logic.term -> unit
+  ?includes_part_predicates:bool ->
+  ?premise:Logic.term ->
+  State.symbolic_state ->
+  Types.ty ->
+  Logic.term ->
+  unit
 
 val assume_parts_valid : State.symbolic_state -> Types.ty -> Logic.term -> unit
 
@@ -39,6 +45,5 @@ val check_valid :
   Obligation.location ->
   Types.ty ->
   Logic.term ->
-  deep:bool ->
   moment:Catalog.Prover.invariant_moment ->
   unit

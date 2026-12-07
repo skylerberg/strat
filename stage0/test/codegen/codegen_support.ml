@@ -173,13 +173,13 @@ let run_program ?(extra = []) ?env ?input ?(profile = Backend.Development)
     C_compiler.build_executable (Lazy.force c_compiler) Development
       ~sources:
         [
-          C_compiler.make_source ~name:"the runtime" (Startup.render_runtime ~tests:false);
-          C_compiler.make_source ~name:"the program"
+          C_compiler.make_source ~name:"the runtime" Code (Startup.render_runtime ~tests:false);
+          C_compiler.make_source ~name:"the program" Code
             (Emit_c.render_file env profile ~resolve_position:test_position
                (List.map (fun fragment -> (fragment, Emit_c.External)) fragments));
-          C_compiler.make_source ~name:"main"
+          C_compiler.make_source ~name:"main" Code
             (Startup.For_testing.render_main_start (Emit_c.make_symbol (code_item "entry")));
-          C_compiler.make_source ~name:"sites"
+          C_compiler.make_source ~name:"sites" Data
             (Emit_c.render_sites_file ~resolve_position:test_position
                (List.concat_map Emit_c.sites fragments));
         ]

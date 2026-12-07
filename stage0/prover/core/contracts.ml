@@ -78,20 +78,20 @@ let list_todo_origins (lookups : Lookups.t) (key : Names.key) =
       List.rev !origins
   | None -> []
 
-let list_law_proofs (lookups : Lookups.t) package (trait : Types.trait_reference)
-    (for_type : Types.ty) =
+let list_law_proofs (lookups : Lookups.t) impl =
   List.map
-    (fun (law, key, renaming) -> (law, (read_source_at_key lookups key, renaming)))
-    (Call_edges.list_law_proofs
-       { interface = lookups.interface; mir = lookups.mir }
-       package trait for_type)
+    (fun (law, key) -> (law, read_source_at_key lookups key))
+    (Call_edges.list_law_proofs { interface = lookups.interface; mir = lookups.mir } impl)
 
 let list_impl_holes (lookups : Lookups.t) (key : Names.key) =
   List.concat_map
-    (fun contained ->
-      List.map
-        (fun origin -> (contained, Obligation.Node origin))
-        (list_todo_origins lookups contained))
+    (fun (contained : Names.key) ->
+      match contained.path with
+      | Path.Method _ ->
+          List.map
+            (fun origin -> (contained, Obligation.Node origin))
+            (list_todo_origins lookups contained)
+      | _ -> [])
     (lookups.list_contained key)
 
 let has_impl_obligations (lookups : Lookups.t) trait =
@@ -99,19 +99,18 @@ let has_impl_obligations (lookups : Lookups.t) trait =
   | Some trait -> trait.laws <> []
   | None -> false
 
-let list_law_holes (lookups : Lookups.t) (impl : Path.t) (trait : Types.trait_reference) for_type
-    name =
+let list_law_holes (lookups : Lookups.t) (impl : Path.t) name =
   match lookups.interface.find_key impl with
   | Some key ->
       list_impl_holes lookups key
       @ List.concat_map
-          (fun (law, ((proof : State.source), _)) ->
+          (fun (law, (proof : State.source)) ->
             if law = name then
               List.map
                 (fun origin -> (proof.key, Obligation.Node origin))
                 (list_todo_origins lookups proof.key)
             else [])
-          (list_law_proofs lookups (Path.locate_package impl) trait for_type)
+          (list_law_proofs lookups impl)
   | None -> []
 
 type known_callee = {

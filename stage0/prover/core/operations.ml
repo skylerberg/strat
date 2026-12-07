@@ -74,7 +74,10 @@ let find_equal (environment : State.environment) (query : Query.t) ty left right
   | _ -> None
 
 let rec make_equality (symbolic_state : State.symbolic_state) (ty : Types.ty) left right =
-  if Encoding.is_equality_identity symbolic_state.environment ty then Logic.equal left right
+  if
+    Encoding.is_equality_identity symbolic_state.environment ty
+    || Encoding.is_proven_structural_equal symbolic_state.environment ty
+  then Logic.equal left right
   else if Encoding.find_float_format ty <> None then make_float_equal left right
   else
     match Types.erase_views ty with

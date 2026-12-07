@@ -73,6 +73,11 @@ let () =
           if has_line_ending_in_color colored then
             Harness.fail "a line ends inside a colored span in %S" colored)
         [
-          (Diagnostic.Error, "\027[1;31merror[lexer.semicolon]\027[0m");
-          (Warning, "\027[1;33mwarning[lexer.semicolon]\027[0m");
+          (Diagnostic.Error, "\027[0;1;31merror[lexer.semicolon]\027[0m");
+          (Warning, "\027[0;1;33mwarning[lexer.semicolon]\027[0m");
         ])
+
+let () =
+  Harness.test "a JSON string escapes control characters as standard.json.quote does" (fun () ->
+      Harness.expect_string ~expected:"\"a\\b\\f\\u0001\127\\\"\\\\\""
+        (Diagnostic.encode_json_string "a\b\012\001\127\"\\"))

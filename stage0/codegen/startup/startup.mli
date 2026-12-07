@@ -1,4 +1,5 @@
 val render_runtime : tests:bool -> string
+val render_sqlite_runtime : string
 
 val render_tests_start :
   time_limit_ms:int ->

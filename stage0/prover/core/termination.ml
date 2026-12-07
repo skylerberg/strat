@@ -177,6 +177,11 @@ let is_rejected_at_its_call (environment : State.environment) (call : Size_chang
   | Function_value _ -> has_decreases ()
   | Dictionary _ -> false
 
+let reached_key (call : Size_change.call) =
+  match call.passage with
+  | Dictionary { owner; _ } -> (call.origin, owner)
+  | Direct_call | Function_value _ -> (call.origin, call.callee)
+
 let check_size_change (symbolic_state : State.symbolic_state) location ~origin ~callee =
   if makes_size_change_obligations symbolic_state then
     match
@@ -186,22 +191,30 @@ let check_size_change (symbolic_state : State.symbolic_state) location ~origin ~
     with
     | Some call ->
         let reached = Query.read_private_state symbolic_state.query reached_calls in
-        reached := (origin, callee) :: !reached;
-        if not (is_rejected_at_its_call symbolic_state.environment call) then
-          oblige_call_without_decrease symbolic_state location call
+        let key = reached_key call in
+        let already_reported =
+          match call.passage with
+          | Dictionary _ -> List.mem key !reached
+          | Direct_call | Function_value _ -> false
+        in
+        if not already_reported then begin
+          reached := key :: !reached;
+          if not (is_rejected_at_its_call symbolic_state.environment call) then
+            oblige_call_without_decrease symbolic_state location call
+        end
     | None -> ()
 
 let reject_unreached_calls_without_decrease (symbolic_state : State.symbolic_state) =
   let environment = symbolic_state.environment in
   if makes_size_change_obligations symbolic_state then begin
-    let reached = !(Query.read_private_state symbolic_state.query reached_calls) in
+    let reached = Query.read_private_state symbolic_state.query reached_calls in
     List.iter
       (fun (call : Size_change.call) ->
-        if
-          (not (List.mem (call.origin, call.callee) reached))
-          && not (is_rejected_at_its_call environment call)
-        then
-          oblige_call_without_decrease symbolic_state (Facts.locate symbolic_state call.origin) call)
+        let key = reached_key call in
+        if (not (List.mem key !reached)) && not (is_rejected_at_its_call environment call) then begin
+          reached := key :: !reached;
+          oblige_call_without_decrease symbolic_state (Facts.locate symbolic_state call.origin) call
+        end)
       (Lazy.force environment.termination).calls_without_decrease
   end
 

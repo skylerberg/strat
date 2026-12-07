@@ -29,7 +29,7 @@ let select snapshot database packages ~paths ~match_ =
         (names.list_declarations_in file))
     (Command_packages.select_files snapshot packages paths)
 
-let label_test test = Path.show_module test.module_ ^ " " ^ Diagnostic.quote test.name
+let label_test test = Path.show_module test.module_ ^ " " ^ Truss_literal.quote test.name
 let show_seconds microseconds = Printf.sprintf "%.1fs" (float microseconds /. 1e6)
 
 let print_indented ?(indent = 4) text =

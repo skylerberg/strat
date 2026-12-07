@@ -56,6 +56,20 @@ let run_assuming_law query run =
   flag := true;
   Fun.protect ~finally:(fun () -> flag := previous) run
 
+let is_congruence_tautology symbols premise holds =
+  let rec apply_equalities term = function
+    | [] -> term
+    | Logic.Operation (Equal, [ Logic.Symbol left; Logic.Symbol right ]) :: rest
+      when List.mem left symbols && List.mem right symbols && left <> right ->
+        let replace = Logic.substitute [ (right, Logic.Symbol left) ] in
+        apply_equalities (replace term) (List.map replace rest)
+    | _ :: rest -> apply_equalities term rest
+  in
+  match apply_equalities holds (Logic.list_conjuncts premise) with
+  | Logic.Boolean true -> true
+  | Logic.Operation (Equal, [ left; right ]) -> left = right
+  | _ -> false
+
 let make_law_fact ?below (symbolic_state : State.symbolic_state) source ~substitution
     (law : Mir.law) =
   let types = list_law_parameter_types ~substitution law in
@@ -74,8 +88,7 @@ let make_law_fact ?below (symbolic_state : State.symbolic_state) source ~substit
                  bind_law_parameters outside source ~substitution law
                    (List.map (fun symbol -> Logic.Symbol symbol) symbols)
                in
-               Option.map
-                 (fun smaller ->
+               Option.bind (bound_law_parameters outside symbols types ~below) (fun smaller ->
                    let premise =
                      Logic.conjunction
                        (List.map
@@ -93,10 +106,12 @@ let make_law_fact ?below (symbolic_state : State.symbolic_state) source ~substit
                           symbols types)
                    in
                    let _, holds = Validity.read_specification inside law.states in
-                   Logic.forall
-                     ( List.map2 (fun symbol ty -> (symbol, Encoding.sort_of ty)) symbols types,
-                       Logic.( ==> ) (Logic.conjunction [ valid; smaller; premise ]) holds ))
-                 (bound_law_parameters outside symbols types ~below))))
+                   if is_congruence_tautology symbols premise holds then None
+                   else
+                     Some
+                       (Logic.forall
+                          ( List.map2 (fun symbol ty -> (symbol, Encoding.sort_of ty)) symbols types,
+                            Logic.( ==> ) (Logic.conjunction [ valid; smaller; premise ]) holds ))))))
   end
 
 let list_applied_functions term =
@@ -210,7 +225,7 @@ let assume_laws (symbolic_state : State.symbolic_state) (trait : Types.trait_ref
                 Option.iter
                   (fun impl ->
                     List.iter (Query.add_hole top_level.query)
-                      (Contracts.list_law_holes environment.lookups impl required ty law.name))
+                      (Contracts.list_law_holes environment.lookups impl law.name))
                   impl;
                 List.iter
                   (Query.add_theorem top_level.query

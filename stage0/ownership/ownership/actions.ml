@@ -152,9 +152,9 @@ let make_place (root : Place.root) (projections : Mir.projection list) : Place.t
   List.fold_left
     (fun (place : Place.t) (projection : Mir.projection) ->
       match projection with
-      | Field field -> { place with steps = place.steps @ [ Field field ] }
+      | Field field | Variant_field { field; _ } ->
+          { place with steps = place.steps @ [ Field field ] }
       | Tuple_element index -> { place with steps = place.steps @ [ Tuple_element index ] }
-      | Variant_field _ -> place
       | Element { node; _ } -> { place with steps = place.steps @ [ Element node ] }
       | Range { node; _ } -> { place with steps = place.steps @ [ Range node ] })
     { root; steps = [] } projections
