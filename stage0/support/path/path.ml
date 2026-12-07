@@ -112,7 +112,8 @@ let rec show = function
   | Impl { module_; trait; for_type } ->
       Printf.sprintf "%s.impl %s for %s" (show_module module_) (show_reference trait)
         (show for_type)
-  | Test { module_; name } -> Printf.sprintf "%s.test %S" (show_module module_) name
+  | Test { module_; name } ->
+      Printf.sprintf "%s.test %s" (show_module module_) (Truss_literal.quote name)
   | Law_proof { owner; law } -> Printf.sprintf "%s.proof %s" (show owner) law
   | Unresolved { names; _ } -> String.concat "." names
 

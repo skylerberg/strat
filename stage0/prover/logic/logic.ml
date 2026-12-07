@@ -377,7 +377,7 @@ let rec show_symbol : symbol -> string = function
   | Generic_value { owner; name } -> Printf.sprintf "generic.%s.%s" (Path.show owner) name
   | Literal { type_; value } ->
       let rec show_literal : Language.Literal.t -> string = function
-        | Text text -> Printf.sprintf "%S" text
+        | Text text -> Truss_literal.quote text
         | Elements elements -> "[" ^ String.concat ", " (List.map show_literal elements) ^ "]"
       in
       Printf.sprintf "literal.%s.%s" (Types.show type_) (show_literal value)
