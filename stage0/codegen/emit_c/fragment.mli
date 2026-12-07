@@ -25,6 +25,7 @@ type t = {
   prototypes : (string * string) list;
   statics : string list;
   sites : Lowered.site list;
+  development_sites : Lowered.site list;
   capabilities : Path.t list;
   helpers : C_runtime.helper list;
   references : Lowered.Item.t list;
@@ -32,6 +33,7 @@ type t = {
   called : Lowered.Item.t list;
   failures : (C_runtime.failure * Lowered.site) list;
   reads_seed : bool;
+  uses_sqlite : bool;
   hash : string;
 }
 

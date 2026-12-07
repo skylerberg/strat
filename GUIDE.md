@@ -559,7 +559,7 @@ test "records, tuple types, and invariants" {
 
 ### Methods
 
-Methods are named `Type.method` in the type's package. A method taking `self`,
+Methods are named `Type.method` in the type's module. A method taking `self`,
 `mut self`, or `own self` is called with dot syntax (`frame.area()`) or
 qualified (`Rectangle.area(frame)`); a method without `self` is an associated
 function/constructor (`Rectangle.square(10)`). Truss has no overloading: every
@@ -1420,7 +1420,7 @@ test "generics" {
   may declare default parameter values.
 - Trait methods terminate by default unless declared `uses RunForever`.
 - Supertraits use `:` (`trait Ordered: Equal`).
-- **Orphan / coherence rules:** an `impl` must live in the package of the
+- **Orphan / coherence rules:** an `impl` must live in the module of the
   trait, the target type, or the outermost type of one of the trait's type
   arguments. Each type has at most one `impl` per trait.
 - **Method lookup:** dot calls search the type's own methods and all traits it
@@ -1796,7 +1796,7 @@ specifications and proofs.
 A `proof fn` may accept and return runtime types, proof-only types, or both.
 Plain `fn` declarations, `let` constants, and `type` fields cannot mention
 proof-only types, and runtime code cannot call a `proof fn` or use one as a
-value (`error[types.specification_only]`).
+value (`error[types.proof_only]`).
 
 A `proof fn` may also be a method on a type, a trait, or an `impl`. A trait
 method and its `impl` method must agree on `proof fn`: `core.Model.model` and

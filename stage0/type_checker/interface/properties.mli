@@ -63,3 +63,5 @@ val decide_storable :
 
 val collect_contents :
   Lookups.t -> normalize:(Types.ty -> Types.ty * Path.t list) -> Types.ty -> contents
+
+val is_structural_equal : Lookups.t -> Types.ty -> bool

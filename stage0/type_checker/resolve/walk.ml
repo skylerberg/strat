@@ -1190,14 +1190,11 @@ let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.def
         resolve_clauses state scope clauses_;
         if not body_broken then run_in_section state Body (fun () -> resolve_block state scope body)
       end
-  | Law_proof { trait_; law; type_; body } ->
+  | Law_proof { law; body } ->
       if not header_broken then begin
-        resolve_type_name state scope type_.path;
-        let scope = resolve_generics state scope ~owner:path type_.generics in
-        resolve_path_type state scope trait_;
         let law_parameters =
-          match (lookup_current_names state).names.(trait_.path.last.id) with
-          | Some (Definition (Trait, trait)) ->
+          match container with
+          | Some (Path.Impl { trait = { path = trait; _ }; _ }, _) ->
               Option.value ~default:[] (find_law_parameters state.lookups trait law.text)
           | _ -> []
         in

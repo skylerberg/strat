@@ -777,6 +777,5 @@ let build_nested parent ~index ~environment build_body =
   C_types.add_environment code.emission.types index environment;
   let builder = start_function (make_builder parent.env ~site:parent.site) ~code in
   let prototype = build_body builder in
-  code.nested <-
-    (index, write_functions builder ~enclosing_symbol:(Nested_function index) prototype)
-    :: code.nested
+  let pieces = write_functions builder ~enclosing_symbol:(Nested_function index) prototype in
+  code.nested <- (index, pieces) :: code.nested

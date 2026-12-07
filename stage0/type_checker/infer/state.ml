@@ -55,7 +55,7 @@ type frame = {
   mutable reported_unmet_bounds : (Types.ty * Types.trait_reference * Catalog.reported) list;
   mutable compiled_expressions : int list;
   mutable compiled_bindings : int list;
-  mutable specification_only_report : Catalog.reported option;
+  mutable proof_only_report : Catalog.reported option;
   origin : Core.origin;
 }
 
@@ -90,6 +90,8 @@ type state = {
   order : Source.Node_order.t;
   signatures : Signatures.t;
   visible_packages : Path.package list Lazy.t;
+  imports : (string * Path.module_) list Lazy.t;
+  mutable used_imports : string list;
   tables : Tables.t;
   mutable diagnostics : Catalog.diagnostic list;
   unifier : Unify.t;
@@ -118,6 +120,13 @@ type check_expression = state -> env -> ?expected:Types.ty -> Syntax.expression 
 let record_diagnostic state (diagnostic : Catalog.diagnostic) =
   state.diagnostics <- diagnostic :: state.diagnostics;
   Catalog.make_reported diagnostic
+
+let record_used_imports state names =
+  List.iter
+    (fun name ->
+      if not (List.mem name state.used_imports) then
+        state.used_imports <- name :: state.used_imports)
+    names
 
 let add_diagnostic state diagnostic = record_diagnostic state (Catalog.Inference diagnostic)
 let report state diagnostic = ignore (add_diagnostic state diagnostic)
@@ -165,21 +174,20 @@ let note_compiled_expression state env (value : Syntax.expression) =
     let frame = read_current_frame state in
     frame.compiled_expressions <- value.id :: frame.compiled_expressions
 
-let report_specification_only state diagnostic =
+let report_proof_only state diagnostic =
   let frame = read_current_frame state in
-  match frame.specification_only_report with
+  match frame.proof_only_report with
   | Some report -> report
   | None ->
       let report = add_diagnostic state diagnostic in
-      frame.specification_only_report <- Some report;
+      frame.proof_only_report <- Some report;
       report
 
-let reject_specification_only_type state ~subject at type_ =
+let reject_proof_only_type state ~subject at type_ =
   Option.map
     (fun specification_type ->
-      report_specification_only state
-        (Specification_only_type { at; subject; type_; specification_type }))
-    (Types.find_specification_only_type type_)
+      report_proof_only state (Proof_only_type { at; subject; type_; specification_type }))
+    (Types.find_proof_only_type type_)
 
 let with_mode (state : state) mode run =
   let enclosing = state.unifier.mode in
@@ -279,7 +287,7 @@ let check_compiled_binding state (id : Syntax.id) =
   match state.tables.local_types.(id) with
   | Some type_ -> (
       match
-        reject_specification_only_type state ~subject:(Binding_subject (Written id)) (Written id)
+        reject_proof_only_type state ~subject:(Binding_subject (Written id)) (Written id)
           (normalize state type_)
       with
       | Some report ->
@@ -295,8 +303,7 @@ let check_compiled_expression state (id : Syntax.id) =
   Option.iter
     (fun type_ ->
       ignore
-        (reject_specification_only_type state ~subject:Value_subject (Written id)
-           (normalize state type_)))
+        (reject_proof_only_type state ~subject:Value_subject (Written id) (normalize state type_)))
     state.tables.types.(id)
 
 let find_domain state type_ =
@@ -437,9 +444,9 @@ let unify_as_hint state actual expected =
 let normalize_trait state trait =
   Types.map_trait (normalize state) (Unify.zonk_trait state.unifier trait)
 
-let find_evidence ?checks_conditions state type_ trait =
+let find_evidence ?checks_conditions ?visible_packages state type_ trait =
   Interface.Impls.find_evidence state.lookups.interface ~list_bounds:(lookup_bounds state)
-    ?checks_conditions (normalize state type_) (normalize_trait state trait)
+    ?checks_conditions ?visible_packages (normalize state type_) (normalize_trait state trait)
 
 let elaborate state id elaboration = state.tables.elaborations.(id) <- Some elaboration
 
@@ -496,3 +503,23 @@ let find_local state (name : Syntax.name) =
 
 let find_local_type state (name : Syntax.name) =
   Option.map (fun (local : local) -> resolve state local.type_) (find_local state name)
+
+let find_owning_type (state : state) =
+  match state.lookups.interface.find_container state.key with
+  | Some container -> (
+      match
+        ( state.lookups.names.read_definition container,
+          state.lookups.interface.read_interface container )
+      with
+      | { kind = Impl _; _ }, Impl_interface { for_type = Types.Named { path; _ }; _ } -> Some path
+      | _ -> None)
+  | None -> (
+      match (state.definition.kind, state.key.path) with
+      | Type_definition _, path -> Some path
+      | _, Method { owner; _ } -> Some owner
+      | _ -> None)
+
+let declares_potential (state : state) path =
+  match Interface.Definition.find_type_interface state.lookups.interface path with
+  | Some interface -> interface.declares_potential
+  | None -> false

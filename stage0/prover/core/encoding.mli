@@ -11,9 +11,6 @@ val find_constructors :
 val find_representation :
   State.environment -> Types.ty -> (string option * (string * Types.ty) list) list option
 
-val find_declared_fields :
-  State.environment -> Types.ty -> ((string option * string) * Types.ty) list option
-
 val find_storage_element : Types.ty -> Types.ty option
 
 val find_storage_wrapper :
@@ -28,7 +25,8 @@ val list_constructors :
   State.environment -> Types.ty -> (Logic.symbol * (Logic.symbol * Logic.sort) list) list option
 
 val test_variant : State.environment -> Query.t -> Types.ty -> string -> Logic.term -> Logic.term
-val is_equality_identity : State.environment -> ?seen:Types.ty list -> Types.ty -> bool
+val is_equality_identity : State.environment -> Types.ty -> bool
+val is_proven_structural_equal : State.environment -> Types.ty -> bool
 val make_in_range : Types.ty -> Logic.term -> Logic.term
 
 val make_in_values :

@@ -39,7 +39,6 @@ type environment = {
   terminates : bool;
   measures : Mir.formula list;
   termination : Size_change.verdict Lazy.t;
-  blocked_holders : string list;
   proven_laws : (Types.trait_reference * Types.ty) option;
   inductive_heads : Path.t list;
   policy : obligation_policy;
@@ -114,7 +113,6 @@ and body_exits = { returns : function_exit list; lends : lent_part list }
 type changed_part = {
   root : Locals.local;
   root_description : Catalog.Prover.value;
-  declared_root_type : Types.ty;
   fields : string list;
 }
 
@@ -129,7 +127,6 @@ type passed = {
   origin : Source.origin option;
   passed_place : passed_place option;
   type_ : Types.ty;
-  declared_type : Types.ty;
   term : Logic.term;
   is_lent_capture : bool;
 }

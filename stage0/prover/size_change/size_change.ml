@@ -1282,8 +1282,7 @@ let summarize (lookups : Call_edges.lookups) path =
 let needs_termination_verdict (interface : Interface.Lookups.t) path =
   match Interface.Impls.read_signature interface path with
   | Some signature ->
-      signature.specification_only
-      || not (Types.has_capability (Built_in Run_forever) signature.uses)
+      signature.is_proof_only || not (Types.has_capability (Built_in Run_forever) signature.uses)
   | None -> true
 
 type component = Level of int | Largest_rank of int list

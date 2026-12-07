@@ -181,45 +181,24 @@ let describe_unbounded = function
              (match callees with [ _ ] -> "states" | _ -> "state")
              clause)
         :: advice
-  | Changing_cost { is_amortized; call; values } -> (
-      let cost, dependency =
-        if is_amortized then ("amortized cost", "the potential of ") else ("cost", "")
-      in
+  | Changing_cost { call; values } -> (
       match values with
       | [] ->
           [
-            Text (Printf.sprintf "The prover cannot bound the %s of `" cost);
+            Text "The prover cannot bound the cost of `";
             quote_in call;
             Text
               "` by the values this loop does not mutate, so it cannot count the loop's cost: give \
                the loop a `cost` clause.";
           ]
       | values ->
-          Description.Text (Printf.sprintf "The %s of `" cost)
-          :: quote_in call
-          :: Text ("` depends on " ^ dependency)
+          Description.Text "The cost of `" :: quote_in call :: Text "` depends on "
           :: join_with_and (List.map describe_changed_part values)
           @ [
               Text
                 ", which this loop changes, so the prover cannot bound the cost of an iteration by \
                  the values the loop does not mutate. Give the loop a `cost` clause.";
             ])
-  | Uncounted_potential { metric; callee; call; is_editable } ->
-      let metric = Language.Metric.show metric in
-      let callee = Printf.sprintf "`%s`" (show_callee callee) in
-      [
-        Text
-          (Printf.sprintf "%s states no `cost amortized %s`, so the prover counts `" callee metric);
-        quote_in call;
-        Text
-          (Printf.sprintf
-             "` at its plain cost plus the change in potential of the values it mutates or \
-              returns. The prover cannot bound that change by the values this loop does not \
-              mutate.%s"
-             (if is_editable then
-                Printf.sprintf " Give %s a `cost amortized %s` clause." callee metric
-              else ""));
-      ]
   | Unbounded_iteration ->
       say
         "The prover cannot bound the cost of one iteration of this loop by the values the loop \
@@ -763,8 +742,7 @@ let advise_other_ways : Diagnostic.Code.prover -> _ = function
   | _ -> []
 
 let show_construct = function
-  | Prover.Potential_of_elements -> "the potential of a collection's elements"
-  | Metric_of_non_trait_method metric ->
+  | Prover.Metric_of_non_trait_method metric ->
       Printf.sprintf "the %s of a function that is not a trait's method"
         (Language.Metric.show metric)
   | Calls_target -> "this `calls` target"

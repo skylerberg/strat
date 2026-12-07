@@ -1802,51 +1802,6 @@ let replace_module_impls store ~package ~module_ impls =
         ])
     impls
 
-type law_proof = { definition : int; module_ : int; trait : int; law : string; type_ : int }
-
-let list_law_proofs store schema ~package ~trait ~law ~type_ =
-  Sql.list_rows store.sql
-    (Printf.sprintf
-       "SELECT definition FROM %s.law_proof WHERE package = ?1 AND trait = ?2 AND law = ?3 AND \
-        type = ?4"
-       (name_schema schema))
-    [ Text package; Integer trait; Text law; Integer type_ ]
-    (fun row -> Sql.read_integer row 0)
-
-let replace_module_law_proofs store ~package ~module_ law_proofs =
-  let before =
-    Sql.list_rows store.sql
-      "SELECT definition, trait, law, type FROM main.law_proof WHERE module = ?1"
-      [ Integer module_ ] (fun row ->
-        {
-          definition = Sql.read_integer row 0;
-          module_;
-          trait = Sql.read_integer row 1;
-          law = Sql.read_text row 2;
-          type_ = Sql.read_integer row 3;
-        })
-  in
-  let list_missing_from others rows = List.filter (fun row -> not (List.mem row others)) rows in
-  match list_missing_from law_proofs before @ list_missing_from before law_proofs with
-  | [] -> []
-  | differing ->
-      Sql.run store.sql "DELETE FROM main.law_proof WHERE module = ?1" [ Integer module_ ];
-      List.iter
-        (fun (law_proof : law_proof) ->
-          Sql.run store.sql
-            "INSERT OR REPLACE INTO main.law_proof (definition, package, module, trait, law, type) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-            [
-              Integer law_proof.definition;
-              Text package;
-              Integer law_proof.module_;
-              Integer law_proof.trait;
-              Text law_proof.law;
-              Integer law_proof.type_;
-            ])
-        law_proofs;
-      differing
-
 let has_module store schema ~module_ =
   let schema = name_schema schema in
   Sql.has_row store.sql
@@ -1917,18 +1872,11 @@ let find_definition_key store schema ~id =
     [ Integer id ]
     (fun row -> Sql.read_blob row 0)
 
-let list_path_keys store schema ~path ~origin =
-  Sql.list_rows store.sql
-    (Printf.sprintf "SELECT key FROM %s.definition WHERE path = ?1 AND origin = ?2 AND ordinal = 0"
-       (name_schema schema))
-    [ Integer path; Integer origin ]
-    (fun row -> Sql.read_blob row 0)
-
-type declared = { kind : int; visibility : int; is_generic : bool }
+type declared = { kind : int; visibility : int; is_generic : bool; origin : int }
 
 let find_declared store schema ~id : declared option =
   Sql.find_row store.sql
-    (Printf.sprintf "SELECT kind, visibility, is_generic FROM %s.definition WHERE id = ?1"
+    (Printf.sprintf "SELECT kind, visibility, is_generic, origin FROM %s.definition WHERE id = ?1"
        (name_schema schema))
     [ Integer id ]
     (fun row ->
@@ -1936,6 +1884,7 @@ let find_declared store schema ~id : declared option =
         kind = Sql.read_integer row 0;
         visibility = Sql.read_integer row 1;
         is_generic = Sql.read_integer row 2 <> 0;
+        origin = Sql.read_integer row 3;
       })
 
 type placement = { file : int option; container : int option }
@@ -1948,17 +1897,6 @@ let find_placement store schema ~id : placement option =
     (Printf.sprintf "SELECT file, container FROM %s.definition WHERE id = ?1" (name_schema schema))
     [ Integer id ]
     (fun row -> { file = read row 0; container = read row 1 })
-
-let list_containers_of_member store schema ~package ~member ~container_kind =
-  let schema = name_schema schema in
-  Sql.list_rows store.sql
-    (Printf.sprintf
-       "SELECT container.key, file.key, method.position FROM %s.definition method CROSS JOIN \
-        %s.definition container ON container.id = method.container CROSS JOIN %s.file ON file.id = \
-        method.file WHERE method.package = ?1 AND method.member = ?2 AND container.kind = ?3 AND \
-        container.ordinal = 0"
-       schema schema schema) [ Text package; Text member; Integer container_kind ] (fun row ->
-      (Sql.read_blob row 0, Sql.read_blob row 1, Sql.read_integer row 2))
 
 let replace_module store ~id ~package ~name ~key =
   Sql.run store.sql

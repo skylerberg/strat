@@ -67,6 +67,32 @@ type buffer =
   | Array_model
   | Storage_address
 
+type sqlite =
+  | Open
+  | Open_read_only
+  | Open_memory
+  | Close
+  | Busy_timeout
+  | Exec
+  | Prepare
+  | Finalize
+  | Reset
+  | Step
+  | Bind_null
+  | Bind_int64
+  | Bind_float64
+  | Bind_text
+  | Bind_blob
+  | Column_count
+  | Column_type
+  | Column_int64
+  | Column_float64
+  | Column_text
+  | Column_blob
+  | Changes
+  | Last_insert_rowid
+  | Errmsg
+
 type runtime =
   | Crash
   | Handle_from
@@ -88,10 +114,12 @@ type runtime =
   | System_is_architecture of Libc.architecture
   | Libc of Libc.function_
   | Libc_number of Libc.number
+  | Sqlite of sqlite
 
 type operation = Scalar of scalar | Buffer of buffer | Runtime of runtime
 
 val operations : operation list
+val show_sqlite : sqlite -> string
 val show_operation : operation -> string
 val make_operation_path : operation -> Path.t
 val has_contract : operation -> bool

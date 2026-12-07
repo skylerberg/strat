@@ -1,7 +1,7 @@
 type resolved_method =
   | Type_method of Path.t
   | List_method of Path.t
-  | Trait_method of Types.trait_reference * Types.trait_method
+  | Trait_method of Types.trait_reference * Types.trait_method * string list
 
 val make_method_owner : State.state -> Types.ty -> Catalog.Inference.method_owner
 val check_name : State.state -> State.env -> Syntax.expression -> Resolve.head -> Types.ty
@@ -24,7 +24,7 @@ val resolve_method :
   State.state ->
   Types.ty ->
   string ->
-  (resolved_method Names.lookup, Types.trait_reference list) Result.t
+  (resolved_method Names.lookup, Types.trait_reference list * string list) Result.t
 
 val check_explicit_type_arguments :
   ?head:int ->
@@ -35,7 +35,10 @@ val check_explicit_type_arguments :
   (unit, Types.ty) result
 
 val find_method_of_an_unmet_impl :
-  State.state -> Types.ty -> string -> (Types.trait_reference * Types.trait_method) option
+  State.state ->
+  Types.ty ->
+  string ->
+  (Types.trait_reference * Types.trait_method * string list) option
 
 val instantiate_trait_method :
   State.state ->

@@ -112,8 +112,7 @@ let check_callback_ensures ~(check_expression : State.check_expression) state en
       | _ when not env.specification ->
           Calls.check_arguments_alone ~check_expression state env arguments
             (Types.Error
-               (State.report_specification_only state
-                  (Callback_ensures_in_code { at; name = last.text })))
+               (State.report_proof_only state (Callback_ensures_in_code { at; name = last.text })))
       | Some label ->
           Calls.check_arguments_alone ~check_expression state env arguments
             (State.make_error_type state

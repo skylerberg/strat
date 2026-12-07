@@ -5,8 +5,8 @@ let () =
          {}"
         "(fn List[Element: Ordered].least (mut self (by: Order (= (. Order Ascending)))) lends mut \
          Element (block))";
-      Parse_support.expect_definition "fn hourly.Forecast.summary(self) -> String { todo }"
-        "(fn hourly.Forecast.summary (self) -> String (block todo))");
+      Parse_support.expect_error "fn hourly.Forecast.summary(self) -> String { todo }"
+        ~code:Unexpected_token ~at:".");
   Harness.test "clauses in the order written" (fun () ->
       Parse_support.expect_definition Fixtures.Parser_rules.clauses_in_the_order_written
         "(fn f ((x: Int64)) -> Int64 (ensures (> result x)) (requires (> x 0)) (decreases x 1) \
@@ -130,12 +130,16 @@ let () =
         "(test \"writes\" (uses FileWrite) (block (assert true)))";
       Parse_support.expect_definition Fixtures.Parser_rules.public_theorem
         "(public (theorem keeps[Element] ((items: List[Element])) (ensures true) (block)))";
-      Parse_support.expect_definition "proof Monoid.associative for Int64 {\n  lemma()\n}"
-        "(proof Monoid.associative for Int64 (block (call lemma)))");
-  Harness.test "a law's proof names its type as an impl does, with generic parameters" (fun () ->
       Parse_support.expect_definition
-        "proof Ordered.transitive for Box[Item: Ordered] {\n  lemma()\n}"
-        "(proof Ordered.transitive for Box[Item: Ordered] (block (call lemma)))");
+        "impl Monoid for Int64 {\n  proof associative {\n    lemma()\n  }\n}"
+        "(impl Monoid for Int64 (proof associative (block (call lemma))))");
+  Harness.test "a law's proof inside a generic impl" (fun () ->
+      Parse_support.expect_definition
+        "impl Ordered for Box[Item: Ordered] {\n  proof transitive {\n    lemma()\n  }\n}"
+        "(impl Ordered for Box[Item: Ordered] (proof transitive (block (call lemma))))");
+  Harness.test "a law's proof is not allowed at the top level" (fun () ->
+      Parse_support.expect_error "proof Monoid.associative for Int64 {\n  lemma()\n}"
+        ~code:Unexpected_token ~at:"proof");
   Harness.test "a test's name is a plain string" (fun () ->
       Parse_support.expect_error "test \"a${b}\" {}" ~code:Interpolation_not_allowed ~at:"\"a");
   Harness.test "an impl takes no visibility" (fun () ->
@@ -157,18 +161,11 @@ let () =
         ~code:Misplaced_associated_type ~at:"Dimension.Scalar";
       Parse_support.expect_error "impl Add[Self.Output] for Meters {}"
         ~code:Misplaced_associated_type ~at:"Self.Output");
-  Harness.test "a law's proof holds no trait argument that an impl cannot hold" (fun () ->
-      Parse_support.expect_error "proof From[fn() -> Int64].round_trips for Handler {}"
-        ~code:Misplaced_function_type ~at:"fn(";
-      Parse_support.expect_error "proof Add[Self.Output].associative for Meters {}"
-        ~code:Misplaced_associated_type ~at:"Self.Output");
   Harness.test "an impl's trait takes no constraint, which its body would override" (fun () ->
       Parse_support.expect_error "impl Cursor[Element = Int64] for Numbers {}"
         ~code:Misplaced_constraint ~at:"Element = Int64";
       Parse_support.expect_error "impl Convert[Int64, Output = Text] for Number {}"
-        ~code:Misplaced_constraint ~at:"Output = Text";
-      Parse_support.expect_error "proof Cursor[Element = Int64].ordered for Numbers {}"
-        ~code:Misplaced_constraint ~at:"Element = Int64");
+        ~code:Misplaced_constraint ~at:"Output = Text");
   Harness.test "an impl's trait arguments may be types, its generic parameters, Self, and counts"
     (fun () ->
       Parse_support.expect_definition "impl Add[Element] for Vector[Element] {}"
@@ -181,8 +178,6 @@ let () =
         "(impl From[Array[UInt8, 32]] for Digest)");
   Harness.test "a test takes no visibility" (fun () ->
       Parse_support.expect_error "internal test \"a\" {}" ~code:Misplaced_visibility ~at:"internal");
-  Harness.test "a law's proof takes no visibility" (fun () ->
-      Parse_support.expect_error "public proof A.b for C {}" ~code:Misplaced_visibility ~at:"public");
   Harness.test "a tuple type" (fun () ->
       Parse_support.expect_definition "tuple type Span(start: UInt64, end: UInt64)"
         "(tuple type Span ((start: UInt64) (end: UInt64)))";
@@ -276,9 +271,12 @@ let () =
       Parse_support.expect_error "fn f()\n  cost amortized allocations <= 0\n{}"
         ~code:Amortized_bound ~at:"amortized";
       Parse_support.expect_error "fn f(visit: fn())\n  cost amortized calls(visit) O(1)\n{}"
-        ~code:Amortized_bound ~at:"amortized";
-      Parse_support.expect_error "fn f(visit: (fn() cost amortized allocations == 0)) {}"
         ~code:Amortized_bound ~at:"amortized");
+  Harness.test "a function type's cost is neither amortized nor expected" (fun () ->
+      Parse_support.expect_error "fn f(visit: (fn() cost amortized time O(1))) {}"
+        ~code:Function_type_cost_bound ~at:"cost";
+      Parse_support.expect_error "fn f(visit: (fn() cost expected time O(1))) {}"
+        ~code:Function_type_cost_bound ~at:"cost");
   Harness.test "a loop's cost is not expected" (fun () ->
       Parse_support.expect_body_error "while a\n  cost expected time O(1)\n{}" ~code:Loop_cost_bound
         ~at:"cost");

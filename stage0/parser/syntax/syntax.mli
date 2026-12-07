@@ -241,7 +241,7 @@ and parameter_kind =
 type result = Returns of type_expression | Lends of type_expression
 
 type signature = {
-  is_proof : bool;
+  is_proof_fn : bool;
   name : definition_name;
   generics : generic_parameter list;
   parameters : parameter list;
@@ -323,7 +323,7 @@ type definition_kind =
       clauses : clause list;
       body : block;
     }
-  | Law_proof of { trait_ : path_type; law : name; type_ : type_head; body : block }
+  | Law_proof of { law : name; body : block }
   | Definition_error of { intended : intended_kind option; name : definition_name option }
 
 type definition = { visibility : visibility option; kind : definition_kind; id : id }

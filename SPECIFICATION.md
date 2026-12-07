@@ -324,7 +324,7 @@ module_path = LOWER_NAME { "." LOWER_NAME } ;
 
 definition = [ visibility ] ( function | type_definition | trait
                             | capability | constant | theorem )
-           | capability_impl | impl | test | law_proof ;
+           | capability_impl | impl | test ;
 visibility = "public" [ "opaque" ] | "internal" ;
 ```
 
@@ -864,7 +864,7 @@ a temporary, which is an error.
 
 ```ebnf
 constant      = "let" constant_name ":" type "=" expression ;
-constant_name = LOWER_NAME | type_head "." LOWER_NAME ;
+constant_name = LOWER_NAME | member_head "." LOWER_NAME ;
 ```
 
 ```truss
@@ -914,7 +914,8 @@ public let word: Regex = Regex"[a-z]+"
 ```ebnf
 function      = [ "proof" ] "fn" function_name [ generics ] parameters [ result ]
                 { clause } body ;
-function_name = LOWER_NAME | type_head "." LOWER_NAME ;
+function_name = LOWER_NAME | member_head "." LOWER_NAME ;
+member_head   = UPPER_NAME [ generics ] ;
 type_head     = [ module_path "." ] UPPER_NAME [ generics ] ;
 
 parameters    = "(" list(parameter) ")" ;
@@ -1338,10 +1339,10 @@ fn serve(listener: mut Listener)
 
   | Edge closing the cycle | Requirement |
   |---|---|
-  | Direct call, written `impl` method, or trait call on `Self` | Size-change termination, or `decreases` on every function in the cycle |
+  | Direct call, written or derived `impl` method, or trait call on `Self` | Size-change termination, or `decreases` on every function in the cycle |
   | Function named as a value | As for a direct call (below) |
   | `impl` passed for a bound | Size-change termination (`decreases` is not tracked through a bound) |
-  | Derived or inherited trait method | Rejected |
+  | Inherited trait method | Rejected |
   | `provide` | Rejected |
 
   Functions declaring `RunForever` are not rejected; recursive calls are
@@ -1451,9 +1452,7 @@ argument-independent upper bound.
   value, making any enclosing bound that mentions it unbounded.
 - A trait method with its own generic or capability parameters supplies a
   callee cost term only when its bound is an integer literal.
-- `time(...)` is undefined for a method that mutates or returns a type with
-  potential (except derived `Default`, whose body cost includes its value's
-  potential), or for an `impl` method that may diverge. `allocations(...)`
+- `time(...)` is undefined for an `impl` method that may diverge. `allocations(...)`
   and `allocated_bytes(...)` are undefined when the `impl` states no bound
   on that resource.
 - A function with an `==` cost bound may call a callback only if the
@@ -1476,37 +1475,28 @@ fn List[Element].push(mut self, item: own Element)
   cost amortized time O(1)
 ```
 
-- A `cost potential` is a non-negative integer expression over a type's
-  fields. A value's total potential is its own potential plus the potential
-  of its parts; `copy()` pays for the copy's potential. Views hold no
-  potential (potential stays with the owner, so `List[view String]` holds
-  only the list's own potential).
-- **Potential follows ownership:** `own` transfers it, `mut` lends it (with
-  the callee's bound accounting for changes), and read-only access leaves it
-  unchanged.
-- Types with `cost potential` (directly or in fields) cannot be `Plain`; a
-  type parameter bounded by `Plain` has zero potential.
-- `cost amortized` applies only to `O(...)` bounds on `time`, `allocations`,
-  or `allocated_bytes` (never `calls`, `<=`, or `==`). It guarantees that
-  actual cost plus the net potential increase of mutated or returned values
-  is `O(f)`.
-- A function may state both a plain bound and an amortized bound on the same
-  resource; callers use whichever kind matches their own clause.
-- **Amortized callers** count an amortized callee at its declared amortized
-  bound without inspecting its potential changes. For a callee with only a
-  plain bound, they add the callee's bound plus the net potential change of
-  values the call mutates, consumes, or returns. They also count potential
-  introduced directly by value construction and field writes.
-- **Plain callers** count a callee's plain bound when present. A callee may
-  state several plain bounds on one resource; each holds, so a call counts
-  the least of them. When calling
-  an amortized-only callee, they count its bound plus any net potential
-  spent (potential saved by one call may offset potential spent by a later
-  call, but never pays for caller steps). Pushing onto a freshly created
-  empty list therefore satisfies a plain bound.
-- **Capability method `O(...)` bounds** (plain or amortized) include changes
-  in the provider's potential, checked in the `impl`. A `provide` block's
-  enclosing plain bound pays for the provider's initial potential on entry.
+- A `cost potential` is a non-negative integer expression over a type's own
+  fields.
+- A `public` type that declares `cost potential` must be `public opaque type`.
+  Only the type's own methods (associated functions, `self` methods, and trait
+  `impl` methods on the type, including derived `Copyable` and `Default`) may
+  construct it or mutate its fields.
+- Types with `cost potential` (directly or in fields) cannot be `Plain`, since
+  an implicit copy would duplicate potential without paying for it. Explicit
+  `copy()` is a method of the type and pays for the copy's potential.
+- `cost amortized` is allowed only on methods of a type that declares
+  `cost potential`, and applies only to `O(...)` bounds on `time`,
+  `allocations`, or `allocated_bytes` (never `calls`, `<=`, or `==`).
+- Inside a method of a type `T` with `cost potential`, constructing a `T`
+  charges its potential, and mutating a field of a `T` charges the change in
+  `T`'s potential. A `cost amortized` clause accounts for signed potential
+  changes (so a decrease in potential pays for work). A non-amortized `O(...)`
+  clause on a method of `T` charges only non-negative potential increases.
+- **All callers treat `cost amortized` bounds identically to ordinary `O(...)`
+  bounds.** Neither callers nor container types interact with another type's
+  potential. An `O(...)` bound on any function therefore bounds amortized
+  asymptotic cost over a program execution, while `<=`, `==`, and `calls(...)`
+  bounds remain worst-case.
 
 #### Expected costs
 
@@ -1560,10 +1550,10 @@ fn probe(count: UInt64) -> UInt64
   `t` with `core.seed()` replaced by `s`. A theorem called in a `proof`
   block, such as `core.seed_total_is_bounded`, bounds each
   `core.seed_total`.
-- Callers count a callee's plain bound, never its expected bound. A function
-  may state a worst-case plain bound beside one that names `core.seed()`,
-  such as `O(log(n))` beside `O(1 + collisions(core.seed()))`, and callers
-  count the least of them.
+- Callers treat a callee's `cost expected` bound identically to an ordinary
+  `O(...)` bound, counting the least of all stated `O(...)` bounds on that
+  resource. `core.seed()` is internal to `standard` so user code cannot observe
+  the seed to construct adversarial inputs.
 
 ### Function types
 
@@ -1594,8 +1584,8 @@ fn for_each(items: List[Item], visit: (fn(Item) modifies captures uses generic G
   functions whose modified parts for each constrained `mut` parameter are a
   subset of its `modifies` clause.** A function type omitting `modifies`
   for a `mut` parameter accepts any function for that parameter.
-- Function-type cost bounds match only bounds of the same kind (plain with
-  plain, amortized with amortized).
+- Function-type cost bounds cannot be `amortized` or `expected`; any `O(...)`
+  bound on the same resource satisfies an `O(...)` function-type cost bound.
 - Clauses written after a definition's return type belong to the definition,
   not the return type.
 - `requires` and `ensures` in a function type define a callback contract
@@ -1765,7 +1755,7 @@ function type, plus the terms `time(visit)`, `allocations(visit)`,
   | Named function | Constant for `time O(n)`; `n` for `allocations`/`allocated_bytes` `<= n` or `== n` (literal `n`) | Holds when its `ensures` holds |
   | Caller's parameter | Caller's own cost term | Caller's own `visit.ensures` |
 
-  Unbounded or `amortized` callbacks provide no value for the corresponding
+  Unbounded callbacks provide no value for the corresponding
   cost term, leaving any caller bound referencing that term unbounded.
 - **Laws over callback behavior are written as implications over
   `visit.ensures`,** so callbacks satisfying the law inherit the conclusion
@@ -1812,9 +1802,7 @@ fn List[Element].zip[Other](self, other: List[Other]) -> Zipped[Element, Other]
 - The type's generic parameters (with any additional bounds needed by the
   method) appear before `.`, and the method exists only when those bounds
   hold. The method's own generic parameters follow its name.
-- A method must be defined in its type's package, where the type is visible.
-  From another module in the package, qualify the type with its module:
-  `fn hourly.Forecast.summary(self) -> String`.
+- A method or member constant must be defined in its type's module.
 - **Truss has no overloading.** Every method on a type or trait has a unique
   name.
 
@@ -2913,7 +2901,8 @@ signature    = "fn" LOWER_NAME [ generics ] parameters [ result ] { clause } ;
 impl            = "impl" path_type "for" type_head "{" lines(impl_member) "}" ;
 impl_member     = function_member
                 | "type" UPPER_NAME "=" type
-                | "capability" UPPER_NAME "=" capability_use { "," capability_use } ;
+                | "capability" UPPER_NAME "=" capability_use { "," capability_use }
+                | "proof" LOWER_NAME block ;
 function_member = signature body ;
 ```
 
@@ -2966,7 +2955,7 @@ trait Ordered: Equal {
   by that method's body (conditionally under the subtrait `impl`'s bounds,
   if any). Callers through either the subtrait bound or the concrete type
   receive the added clauses.
-- **A restating subtrait can be implemented only in the package that owns
+- **A restating subtrait can be implemented only in the module that owns
   the type's supertrait `impl`,** and cannot restate a derived or
   compiler-provided `impl`.
 - **Provided methods:** A trait method with a body is inherited by every
@@ -2982,9 +2971,9 @@ trait Ordered: Equal {
   written for a concrete type (no blanket `impl`s).
 - A generic `impl` places bounds on the implementing type's parameters, as
   in `impl Display for List[Element: Display]`.
-- An `impl` must live in the package of the trait, the implementing type, or
+- An `impl` must live in the module of the trait, the implementing type, or
   the outermost type of one of the trait's type arguments.
-- Trait arguments in an `impl` or law proof cannot contain function types,
+- Trait arguments in an `impl` cannot contain function types,
   associated types (such as `Items.Element` or `Self.Output`), or
   associated-type constraints (`Element = Int64`).
 - An `impl` is in scope wherever its trait and referenced types are visible.
@@ -3091,7 +3080,7 @@ type Priority =
 | `Ordered` | Variants in declaration order, then fields in declaration order |
 | `Default` | For a record, each field's written default, or its type's `default()` for a field without one. The value must meet the type's invariant |
 | `serialization.Serialize` | A record as its fields by name, in declaration order. A variant with no fields as its name, and a variant with fields as a record of them under its name |
-| `serialization.Deserialize` | The same form, read back. A missing field takes its default if it has one, and a missing field of type `Option` is `None`. Cannot be derived for a type with an `invariant` clause |
+| `serialization.Deserialize` | The same form, read back, with `decreases source.remaining()`. A missing field takes its default if it has one, and a missing field of type `Option` is `None`. Direct fields and top-level `Option` and `List` fields deserialize elements directly rather than through a trait bound, so recursive and mutually recursive types verify termination. Cannot be derived for a type with an `invariant` clause |
 | `Copyable`, `Plain` | Nothing: an opaque type declares that it copies (see [Copying](#copying)) |
 
 - Every field has the trait, and a derived trait's required traits are
@@ -3109,25 +3098,42 @@ type Priority =
 
 ### Method lookup
 
-- Dot-call lookup searches the receiver's inherent methods plus trait
-  methods implemented for the type from the standard library, the calling
-  package, and its direct manifest dependencies. Traits need not be
-  imported.
+- Dot-call lookup (`receiver.method(...)`) and type-qualified lookup
+  (`Type.method`) search the type's inherent methods and its in-scope trait
+  methods.
+- For a type parameter or associated-type projection, the in-scope traits
+  are its bounds and their supertraits.
+- For a concrete type `T` in a file of module `M`, a visible trait `Tr`
+  implemented for `T` is in scope if at least one of the following holds:
+  1. `Tr` is in the [prelude](#the-prelude).
+  2. `Tr` is declared in `M`.
+  3. `Tr` is declared in a module imported by the file via `use`.
+  4. The `impl Tr for T` (written or derived) is declared in `T`'s own
+     module (for `view T`, `T`'s own module).
+  5. `Tr` is a supertrait of another visible trait implemented for `T` that
+     is in scope by rules 1–4.
+- Syntax-directed trait uses — operators, indexing (`[]`), `for` loops,
+  collection literals, and tagged templates — resolve their traits without
+  requiring `use`. Qualified trait calls (`mod.Trait.method(x)`) resolve by
+  path and require no `use`.
 - Lookup considers only methods and traits visible in the calling module
   ([Visibility](#visibility)), skipping inaccessible candidates.
 - A view inherits its viewed type's read-only methods. An `Array` inherits
   `List`'s `self` and `mut self` methods for any name not defined by `Array`
-  itself or its traits, passing the full range `values[..]` as receiver (so
-  `values.contains(1)` is `List.contains(values[..], item: 1)`). In the
-  conflict rules below, these `List` methods count as `Array`'s inherent
-  methods.
+  itself or its in-scope traits, passing the full range `values[..]` as
+  receiver (so `values.contains(1)` is `List.contains(values[..], item: 1)`).
+  In the conflict rule below, these `List` methods count as `Array`'s
+  inherent methods.
 - Qualified calls (`String.trim(name)`) pass `self` as the first unlabeled
   argument.
-- Ambiguous dot-calls across unrelated traits are an error, resolved via
-  qualified syntax (`Ordered.compare(first, second)`). A subtrait and its
-  supertrait do not conflict.
-- No module may see both an inherent method and a trait method on the same
-  type with the same name.
+- Ambiguous dot-calls and type-qualified lookups across unrelated in-scope
+  traits are an error, resolved via qualified syntax
+  (`Ordered.compare(first, second)`). A subtrait and its supertrait do not
+  conflict.
+- An `impl` cannot give a type a trait method with the same name as an
+  inherent method or member constant visible in the `impl`'s module. When a
+  type's private inherent method and an imported trait method share a name
+  in the type's module, the inherent method takes precedence.
 
 ## Tests
 
@@ -3162,8 +3168,7 @@ test "config loads with defaults" uses RunForever {
 ## Proofs
 
 ```ebnf
-theorem   = "theorem" LOWER_NAME [ generics ] parameters { clause } block ;
-law_proof = "proof" path_type "." LOWER_NAME "for" type_head block ;
+theorem = "theorem" LOWER_NAME [ generics ] parameters { clause } block ;
 ```
 
 Every promise is proven before a program is built: contracts, invariants,
@@ -3177,8 +3182,14 @@ theorem reverse_twice[Element](items: Sequence[Element])
     identical(items.reversed().reversed()[i], items[i])
 }
 
-proof Ordered.transitive for Box[Item: Ordered] {
-  box_order_is_transitive(first, second: second, third: third)
+impl Ordered for Box[Item: Ordered] {
+  fn compare(self, other: Box[Item]) -> Ordering {
+    self.value.compare(other.value)
+  }
+
+  proof transitive {
+    box_order_is_transitive(first, second: second, third: third)
+  }
 }
 ```
 
@@ -3221,12 +3232,12 @@ theorem sorted_up_to(items: List[Int64], last: UInt64)
   value.** Its body is a proof and never runs.
 - A `proof { }` block in a function body holds the statements that a
   theorem's body holds, and does not run.
-- A law proof's body is checked as the law's body is: it names the law's
-  read-only parameters, `Self` is its type, and the law's `requires` hold. A
-  proof for a generic `impl` names the type as the `impl` does, and is
-  proven once for every type.
-- A law proof's generic parameters must have the exact bounds declared on
-  its `impl`.
+- A `proof <law> { }` member inside an `impl` proves a law declared on that
+  `impl`'s trait (at most once per law; supertrait laws belong in the
+  supertrait's `impl`). Its body is checked as the law's body is: the
+  `impl`'s generic parameters, bounds, and `Self` are in scope alongside the
+  law's read-only parameters, and the law's `requires` hold. A generic `impl`
+  proves its laws once for every instantiation.
 
 ### Bodies and contracts in proofs
 
@@ -3423,7 +3434,9 @@ let settings = json.parse(text)?
   definition of the module, and not from the prelude is written with its
   module.
 - A `use` belongs to its file. Each file of a module imports the modules it
-  names.
+  names, and brings those modules' visible traits into dot-call and
+  type-qualified method lookup ([Method lookup](#method-lookup)). A `use`
+  that only brings a trait method into scope counts as used.
 - There are no import aliases. A full path works without a `use`, and
   importing two modules with the same last name is an error.
 
@@ -3489,11 +3502,11 @@ and the prelude changes only with a language version.
 | `internal` | The whole package |
 | `public` | Every package |
 
-- An `impl`, a test, and a law proof take no visibility. An `impl` has the
-  minimum visibility of its trait and referenced types; a law proof has the
-  visibility of its `impl`.
-- A method or constant written in a trait, a capability, or an `impl` takes
-  no visibility, and is as visible as the definition it is written in.
+- An `impl` and a test take no visibility. An `impl` has the minimum
+  visibility of its trait and referenced types.
+- A method, constant, or law proof written in a trait, a capability, or an
+  `impl` takes no visibility, and is as visible as the definition it is
+  written in.
 - A method or member constant defined on its own, such as `fn Shape.area`,
   has its own visibility.
 - Member lookup (`Shape.unit`, `shape.area()`, `Shape.area(shape)`, pattern

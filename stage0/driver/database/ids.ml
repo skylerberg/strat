@@ -9,5 +9,4 @@ let of_dependency (package : Path.package) (dependency : Path.package) =
   Store.identify (encode (package, dependency))
 
 let of_trait_for_type ~trait ~type_ = Store.identify (encode (trait, type_))
-let of_law_proofs ~package ~trait ~law ~type_ = Store.identify (encode (package, trait, law, type_))
 let of_item (item : Lowered.Item.t) = Store.identify (encode item)

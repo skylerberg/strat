@@ -63,8 +63,6 @@ let is_public = function Public | Public_opaque -> true | Private | Internal -> 
 let is_visible_to_package ~(package : Path.package) (module_ : Path.module_) visibility =
   module_.package = package || is_public visibility
 
-type law_proof_name = { trait : Path.t; law : string; type_head : Path.t }
-
 type symbol_table = {
   find_entry : Path.module_ -> string -> entry option;
   module_exists : Path.module_ -> bool;
@@ -86,11 +84,10 @@ type lookups = {
   read_file_order : key -> file_order;
   find_container : key -> key option;
   list_contained : key -> key list;
-  list_traits_declaring : Path.package -> string -> Path.t list;
+  list_module_traits : Path.module_ -> (Path.t * visibility) list;
   list_impls_of_type : Path.package -> Path.t -> (Path.t * Path.t) list;
   list_impls_of_trait : Path.package -> Path.t -> Path.t list;
   list_impls_of_trait_for_type : Path.package -> trait:Path.t -> type_:Path.t -> Path.t list;
-  list_law_proofs : Path.package -> law_proof_name -> key list;
 }
 
 let list_visible_packages lookups package =
@@ -203,19 +200,3 @@ let map_visible convert = function
   | Visible visible -> Visible (convert visible)
   | Hidden hidden -> Hidden hidden
   | Absent -> Absent
-
-let list_declaring_trait_lookups lookups ~visible_packages ~(from : Path.module_) name =
-  List.concat_map
-    (fun package ->
-      List.map
-        (fun (trait : Path.t) ->
-          match trait with
-          | Top { module_; name = trait_name } ->
-              map_visible snd
-                (lookup_in lookups.symbols ~from module_ trait_name ~is_kind:(fun (kind : named) ->
-                     kind = Trait))
-          | _ ->
-              Compiler_bug.raise_bug ~stage:"Names" "the trait %s is not a top-level definition"
-                (Path.show trait))
-        (lookups.list_traits_declaring package name))
-    visible_packages

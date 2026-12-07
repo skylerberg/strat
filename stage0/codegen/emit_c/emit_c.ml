@@ -14,8 +14,14 @@ type fragment = Fragment.t
 let item (fragment : fragment) = fragment.item
 let references (fragment : fragment) = fragment.references
 let reads_seed (fragment : fragment) = fragment.reads_seed
+let uses_sqlite (fragment : fragment) = fragment.uses_sqlite
 let called (fragment : fragment) = fragment.called
-let sites (fragment : fragment) = fragment.sites
+
+let sites ?(profile = Profile.Development) (fragment : fragment) =
+  match profile with
+  | Development -> List.sort_uniq compare (fragment.sites @ fragment.development_sites)
+  | Release -> fragment.sites
+
 let failures (fragment : fragment) = fragment.failures
 let hash (fragment : fragment) = fragment.hash
 
@@ -106,18 +112,6 @@ type position = { file : string; line : int; column : int }
 
 let generated_file = "<generated>"
 
-let render_string_literal text =
-  let buffer = Buffer.create (String.length text + 2) in
-  Buffer.add_char buffer '"';
-  String.iter
-    (fun character ->
-      if character = '"' || character = '\\' || character < ' ' || character > '~' then
-        Buffer.add_string buffer (Printf.sprintf "\\%03o" (Char.code character))
-      else Buffer.add_char buffer character)
-    text;
-  Buffer.add_char buffer '"';
-  Buffer.contents buffer
-
 type presumed_location = { presumed_file : string; presumed_line : int }
 
 type line_writer = {
@@ -128,7 +122,13 @@ type line_writer = {
 }
 
 let write_line_control writer ~file ~line =
-  Buffer.add_string writer.buffer (Printf.sprintf "#line %d %s\n" line (render_string_literal file));
+  let is_same_file =
+    match writer.presumed with Some { presumed_file; _ } -> presumed_file = file | None -> false
+  in
+  if is_same_file then Buffer.add_string writer.buffer (Printf.sprintf "#line %d\n" line)
+  else
+    Buffer.add_string writer.buffer
+      (Printf.sprintf "#line %d %s\n" line (C_values.render_string_literal file));
   writer.presumed <- Some { presumed_file = file; presumed_line = line }
 
 let place_line writer (site : Lowered.site option) =
@@ -140,7 +140,7 @@ let place_line writer (site : Lowered.site option) =
       if presumed <> Some { presumed_file = file; presumed_line = line } then
         write_line_control writer ~file ~line
 
-let write_segment writer ({ site; text } : C_text.segment) =
+let write_segment writer ({ site; text; _ } : C_text.segment) =
   let length = String.length text in
   let rec write_from start =
     if start < length then begin
@@ -161,18 +161,141 @@ let write_segment writer ({ site; text } : C_text.segment) =
   in
   write_from 0
 
-let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragment * linkage) list)
-    =
-  let types = C_types.create env ~owner:None in
-  let local_types = Key_table.create 16 in
+let render_profile_macros : Profile.t -> string = function
+  | Development ->
+      "#define TRUSS_UNREACHABLE() truss_runtime_compiler_bug()\n\
+       #define TRUSS_CHECK_OBLIGATION(violation, message, length, site, trace) ((violation) ? \
+       truss_runtime_panic(message, length, site, trace) : (void)0)\n"
+  | Release -> "#define TRUSS_UNREACHABLE() __builtin_unreachable()\n"
+
+let render_type_definitions env types local_types ~emit_asserts buffer =
+  let definitions = ref C_types.Keys.empty in
+  let define_key key =
+    match Key_table.find_opt local_types key with
+    | Some defined -> defined
+    | None -> C_types.map_defined render_type_text (C_types.define types key)
+  in
+  let rec close () =
+    let pending =
+      List.filter (fun key -> not (C_types.Keys.mem key !definitions)) (C_types.list_keys types)
+    in
+    if pending <> [] then begin
+      List.iter
+        (fun key -> definitions := C_types.Keys.add key (define_key key) !definitions)
+        pending;
+      close ()
+    end
+  in
+  close ();
+  let keys = C_types.list_keys types in
+  let read_defined key = C_types.Keys.find key !definitions in
   List.iter
-    (fun ((fragment : fragment), _) ->
+    (fun key ->
+      match (read_defined key).definition with
+      | Struct _ ->
+          Buffer.add_string buffer
+            (Printf.sprintf "typedef struct %s %s;\n"
+               (Mangling.render_reference (Type_name key))
+               (Mangling.render_reference (Type_name key)))
+      | Typedef _ | Code_typedef _ -> ())
+    keys;
+  let emitted = ref C_types.Keys.empty in
+  let rec emit_typedef key =
+    if not (C_types.Keys.mem key !emitted) then
+      match C_types.Keys.find_opt key !definitions with
+      | None | Some { definition = Struct _; _ } -> ()
+      | Some
+          ({ definition = (Typedef _ | Code_typedef _) as definition; references } :
+            _ C_types.defined) ->
+          emitted := C_types.Keys.add key () !emitted;
+          List.iter emit_typedef references;
+          Buffer.add_string buffer
+            (match definition with
+            | Typedef c_type ->
+                Printf.sprintf "typedef %s %s;\n" c_type (Mangling.render_reference (Type_name key))
+            | Code_typedef text -> text
+            | Struct _ -> "")
+  in
+  List.iter emit_typedef keys;
+  let rec emit key =
+    if not (C_types.Keys.mem key !emitted) then begin
+      emitted := C_types.Keys.add key () !emitted;
+      match C_types.Keys.find_opt key !definitions with
+      | Some { definition = Struct { body; holds }; _ } ->
+          List.iter emit holds;
+          Buffer.add_string buffer
+            (Printf.sprintf "struct %s {\n%s};\n" (Mangling.render_reference (Type_name key)) body)
+      | None | Some { definition = Typedef _ | Code_typedef _; _ } -> ()
+    end
+  in
+  List.iter emit keys;
+  if emit_asserts then
+    List.iter
+      (fun key ->
+        let layout =
+          match key with
+          | C_text.Type ty -> Some (Memory_layout.of_type env ty)
+          | Block (ty, variant) -> Some (Memory_layout.lay_out_block env ty variant)
+          | Code _ | Environment _ | Evidence _ | Capabilities _ -> None
+        in
+        Option.iter
+          (fun (layout : Memory_layout.t) ->
+            Buffer.add_string buffer
+              (Printf.sprintf
+                 "_Static_assert(sizeof(%s) == %d && _Alignof(%s) == %d, \"layout\");\n"
+                 (Mangling.render_reference (Type_name key))
+                 layout.size
+                 (Mangling.render_reference (Type_name key))
+                 layout.alignment))
+          layout)
+      keys
+
+let render_preamble profile helpers buffer =
+  Buffer.add_string buffer C_runtime.runtime_declarations;
+  Buffer.add_string buffer (render_profile_macros profile);
+  List.iter
+    (fun (helper, text) ->
+      match helpers with
+      | None -> Buffer.add_string buffer text
+      | Some helpers_used when List.mem helper helpers_used -> Buffer.add_string buffer text
+      | Some _ -> ())
+    C_runtime.helpers
+
+let render_types_header env (profile : Profile.t) (fragments : fragment list) =
+  let types = C_types.create env ~owner:None in
+  List.iter
+    (fun (fragment : fragment) ->
       List.iter (C_types.register types) fragment.types;
       List.iter
-        (fun (key, (defined : string C_types.defined)) ->
-          Key_table.replace local_types key defined;
-          C_types.register types key;
+        (fun (_, (defined : string C_types.defined)) ->
           List.iter (C_types.register types) defined.references)
+        fragment.environments)
+    fragments;
+  let buffer = Buffer.create 4096 in
+  Buffer.add_string buffer
+    (Printf.sprintf "#line 1 %s\n" (C_values.render_string_literal generated_file));
+  render_preamble profile None buffer;
+  render_type_definitions env types (Key_table.create 0) ~emit_asserts:true buffer;
+  Buffer.contents buffer
+
+let render_file ?(shared_types = false) env (profile : Profile.t) ~resolve_position
+    (fragments : (fragment * linkage) list) =
+  let types = C_types.create env ~owner:None in
+  let local_types = Key_table.create 16 in
+  let register_non_environments (fragment : fragment) =
+    List.iter (C_types.register types) fragment.types;
+    List.iter
+      (fun (_, (defined : string C_types.defined)) ->
+        List.iter (C_types.register types) defined.references)
+      fragment.environments
+  in
+  List.iter
+    (fun ((fragment : fragment), _) ->
+      if not shared_types then register_non_environments fragment;
+      List.iter
+        (fun (key, defined) ->
+          Key_table.replace local_types key defined;
+          C_types.register types key)
         fragment.environments)
     fragments;
   let render_linkage = function Internal -> "static inline " | External -> "" in
@@ -204,107 +327,26 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
           end)
         fragment.prototypes)
     fragments;
-  let definitions = ref C_types.Keys.empty in
-  let define_key key =
-    match Key_table.find_opt local_types key with
-    | Some defined -> defined
-    | None -> C_types.map_defined render_type_text (C_types.define types key)
-  in
-  let rec close () =
-    let pending =
-      List.filter (fun key -> not (C_types.Keys.mem key !definitions)) (C_types.list_keys types)
-    in
-    if pending <> [] then begin
-      List.iter
-        (fun key -> definitions := C_types.Keys.add key (define_key key) !definitions)
-        pending;
-      close ()
-    end
-  in
-  close ();
-  let keys = C_types.list_keys types in
-  let read_defined key = C_types.Keys.find key !definitions in
   let buffer = Buffer.create 4096 in
-  Buffer.add_string buffer C_runtime.runtime_declarations;
-  Buffer.add_string buffer
-    (match profile with
-    | Development ->
-        "#define TRUSS_UNREACHABLE() truss_runtime_compiler_bug()\n\
-         #define TRUSS_CHECK_OBLIGATION(violation, message, length, site, trace) ((violation) ? \
-         truss_runtime_panic(message, length, site, trace) : (void)0)\n"
-    | Release ->
-        "#define TRUSS_UNREACHABLE() __builtin_unreachable()\n\
-         #define TRUSS_CHECK_OBLIGATION(violation, message, length, site, trace) \
-         ((void)(violation), (void)(message), (void)(length), (void)(site), (void)(trace))\n");
-  let helpers_used =
-    List.concat_map (fun ((fragment : fragment), _) -> fragment.helpers) fragments
+  if not shared_types then begin
+    let helpers_used =
+      List.concat_map (fun ((fragment : fragment), _) -> fragment.helpers) fragments
+    in
+    render_preamble profile (Some helpers_used) buffer
+  end;
+  render_type_definitions env types local_types ~emit_asserts:(not shared_types) buffer;
+  let fragment_sites (fragment : fragment) =
+    match profile with
+    | Development -> fragment.sites @ fragment.development_sites
+    | Release -> fragment.sites
   in
-  List.iter
-    (fun (helper, text) -> if List.mem helper helpers_used then Buffer.add_string buffer text)
-    C_runtime.helpers;
-  List.iter
-    (fun key ->
-      match (read_defined key).definition with
-      | Struct _ ->
-          Buffer.add_string buffer
-            (Printf.sprintf "typedef struct %s %s;\n"
-               (Mangling.render_reference (Type_name key))
-               (Mangling.render_reference (Type_name key)))
-      | Typedef _ | Code_typedef _ -> ())
-    keys;
-  let emitted = ref C_types.Keys.empty in
-  let rec emit_typedef key =
-    if not (C_types.Keys.mem key !emitted) then
-      match (read_defined key).definition with
-      | Struct _ -> ()
-      | (Typedef _ | Code_typedef _) as definition ->
-          emitted := C_types.Keys.add key () !emitted;
-          List.iter emit_typedef (read_defined key).references;
-          Buffer.add_string buffer
-            (match definition with
-            | Typedef c_type ->
-                Printf.sprintf "typedef %s %s;\n" c_type (Mangling.render_reference (Type_name key))
-            | Code_typedef text -> text
-            | Struct _ -> "")
-  in
-  List.iter emit_typedef keys;
-  let rec emit key =
-    if not (C_types.Keys.mem key !emitted) then begin
-      emitted := C_types.Keys.add key () !emitted;
-      match (read_defined key).definition with
-      | Struct { body; holds } ->
-          List.iter emit holds;
-          Buffer.add_string buffer
-            (Printf.sprintf "struct %s {\n%s};\n" (Mangling.render_reference (Type_name key)) body)
-      | Typedef _ | Code_typedef _ -> ()
-    end
-  in
-  List.iter emit keys;
-  List.iter
-    (fun key ->
-      let layout =
-        match key with
-        | C_text.Type ty -> Some (Memory_layout.of_type env ty)
-        | Block (ty, variant) -> Some (Memory_layout.lay_out_block env ty variant)
-        | Code _ | Environment _ | Evidence _ | Capabilities _ -> None
-      in
-      Option.iter
-        (fun (layout : Memory_layout.t) ->
-          Buffer.add_string buffer
-            (Printf.sprintf "_Static_assert(sizeof(%s) == %d && _Alignof(%s) == %d, \"layout\");\n"
-               (Mangling.render_reference (Type_name key))
-               layout.size
-               (Mangling.render_reference (Type_name key))
-               layout.alignment))
-        layout)
-    keys;
   List.iter
     (fun site ->
       Buffer.add_string buffer
         (Printf.sprintf "extern const struct truss_site %s;\n"
            (Mangling.render_reference (Site site))))
     (List.sort_uniq compare
-       (List.concat_map (fun ((fragment : fragment), _) -> fragment.sites) fragments));
+       (List.concat_map (fun ((fragment : fragment), _) -> fragment_sites fragment) fragments));
   List.iter
     (fun capability ->
       Buffer.add_string buffer
@@ -320,7 +362,7 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
     (fun ((fragment : fragment), _) -> Buffer.add_string buffer fragment.definition)
     fragments;
   let list_segments (text : Fragment.function_text) : C_text.segment list =
-    { site = text.opening; text = text.header } :: text.body
+    { site = text.opening; is_development_only = false; text = text.header } :: text.body
   in
   match profile with
   | Development ->
@@ -340,8 +382,15 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
           is_at_line_start = true;
         }
       in
-      write_segment writer { site = None; text = Buffer.contents buffer };
-      List.iter (fun text -> List.iter (write_segment writer) (list_segments text)) function_texts;
+      write_segment writer
+        { site = None; is_development_only = false; text = Buffer.contents buffer };
+      List.iter
+        (fun text ->
+          List.iter
+            (fun (segment : C_text.segment) ->
+              if not segment.is_development_only then write_segment writer segment)
+            (list_segments text))
+        function_texts;
       Buffer.contents writer.buffer
 
 let list_copies ~is_worked_on ~find_fragment (fragment : fragment) =
@@ -359,8 +408,8 @@ let list_copies ~is_worked_on ~find_fragment (fragment : fragment) =
         (List.sort_uniq Lowered.Item.compare fragment.called)
   | _ -> []
 
-let render_units env (profile : Profile.t) ~resolve_position ~is_worked_on ~find_fragment fragments
-    =
+let render_units ?(shared_types = false) env (profile : Profile.t) ~resolve_position ~is_worked_on
+    ~find_fragment fragments =
   let included = Item_table.create (List.length fragments) in
   List.iter (fun (fragment : fragment) -> Item_table.replace included fragment.item ()) fragments;
   let copies =
@@ -380,7 +429,7 @@ let render_units env (profile : Profile.t) ~resolve_position ~is_worked_on ~find
           fragments
     | Release -> []
   in
-  render_file env profile ~resolve_position
+  render_file ~shared_types env profile ~resolve_position
     (List.map (fun fragment -> (fragment, External)) fragments
     @ List.map (fun copy -> (copy, Internal)) copies)
 
@@ -399,8 +448,8 @@ let render_sites_file ~resolve_position:resolve sites =
     (C_runtime.runtime_declarations
      :: List.map
           (fun (file, symbol) ->
-            Printf.sprintf "static const uint8_t %s%s;\n" symbol
-              (C_values.render_bytes_initializer file))
+            Printf.sprintf "static const uint8_t %s[] = %s;\n" symbol
+              (C_values.render_string_literal file))
           file_symbols
     @ List.map
         (fun (site, (position : position)) ->

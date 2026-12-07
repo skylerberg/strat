@@ -201,11 +201,14 @@ let split_batches size items =
   in
   partition [] [] 0 items
 
-let make_batch_source backend ~lock ~make_worker_env index items : C_compiler.source =
+let make_batch_source backend ~lock ~make_worker_env ~use_shared_header index items :
+    C_compiler.source =
   match items with
   | [ (item, text_hash) ] ->
       {
         name = Lowered.Item.to_string item;
+        contents = Code;
+        uses_header = false;
         text_hash;
         read_text =
           (fun () ->
@@ -213,9 +216,14 @@ let make_batch_source backend ~lock ~make_worker_env index items : C_compiler.so
             Mutex.protect lock (fun () -> backend.lookups.read_unit_text backend.profile item));
       }
   | _ ->
-      let text_hash = C_compiler.hash_text (String.concat "" ("batch-v1:" :: List.map snd items)) in
+      let batch_prefix = if use_shared_header then "batch-v2:" else "batch-v1:" in
+      let text_hash =
+        C_compiler.hash_text (String.concat "" (batch_prefix :: List.map snd items))
+      in
       {
         name = Printf.sprintf "batch %d (%d items)" index (List.length items);
+        contents = Code;
+        uses_header = use_shared_header;
         text_hash;
         read_text =
           (fun () ->
@@ -224,7 +232,7 @@ let make_batch_source backend ~lock ~make_worker_env index items : C_compiler.so
               Mutex.protect lock (fun () ->
                   List.map (fun (item, _) -> compile_fragment backend item) items)
             in
-            Emit_c.render_units (make_worker_env ()) backend.profile
+            Emit_c.render_units ~shared_types:use_shared_header (make_worker_env ()) backend.profile
               ~resolve_position:(fun site ->
                 Mutex.protect lock (fun () -> resolve_position backend site))
               ~is_worked_on:(fun package ->
@@ -239,15 +247,17 @@ let make_batch_source backend ~lock ~make_worker_env index items : C_compiler.so
 
 let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
   let linked = list_linked backend roots in
+  let uses_sqlite = List.exists (fun (_, _, _, uses_sqlite) -> uses_sqlite) linked in
   let startup = startup ~initializers:(order_initializers backend linked) in
   let sorted_units =
     List.sort
-      (fun (left_item, _, _) (right_item, _, _) ->
+      (fun (left_item, _, _, _) (right_item, _, _, _) ->
         String.compare (Emit_c.make_symbol left_item) (Emit_c.make_symbol right_item))
       linked
   in
   let batches =
-    split_batches batch_size (List.map (fun (item, text_hash, _) -> (item, text_hash)) sorted_units)
+    split_batches batch_size
+      (List.map (fun (item, text_hash, _, _) -> (item, text_hash)) sorted_units)
   in
   let lock = Mutex.create () in
   let base_env = make_env backend in
@@ -255,14 +265,31 @@ let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
     Memory_layout.create backend.lookups.system ~compute_shape:(fun _ ty ->
         Mutex.protect lock (fun () -> Memory_layout.compute_shape base_env ty))
   in
+  let shared_header () =
+    let fragments =
+      Mutex.protect lock (fun () ->
+          List.map (fun (item, _, _, _) -> compile_fragment backend item) sorted_units)
+    in
+    Emit_c.render_types_header (make_worker_env ()) backend.profile fragments
+  in
+  let use_shared_header =
+    List.length (List.filter (function [ _ ] -> false | _ -> true) batches) > 1
+  in
+  let sqlite_sources =
+    if uses_sqlite then
+      [ C_compiler.make_source ~name:"sqlite runtime" Code Startup.render_sqlite_runtime ]
+    else []
+  in
+  let libraries = if uses_sqlite then [ "-lsqlite3" ] else [] in
   let sources =
-    C_compiler.make_source ~name:"the runtime" (Startup.render_runtime ~tests)
-    :: List.mapi (make_batch_source backend ~lock ~make_worker_env) batches
+    C_compiler.make_source ~name:"the runtime" Code (Startup.render_runtime ~tests)
+    :: sqlite_sources
+    @ List.mapi (make_batch_source backend ~lock ~make_worker_env ~use_shared_header) batches
     @ [
-        C_compiler.make_source ~name:"startup" startup;
-        C_compiler.make_source ~name:"sites"
+        C_compiler.make_source ~name:"startup" Code startup;
+        C_compiler.make_source ~name:"sites" Data
           (Emit_c.render_sites_file ~resolve_position:(resolve_position backend)
-             (List.concat_map (fun (_, _, sites) -> sites) linked));
+             (List.concat_map (fun (_, _, sites, _) -> sites) linked));
       ]
   in
   match
@@ -271,7 +298,7 @@ let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
         | C_compiler.Compiling { compiled; total } ->
             backend.report_progress (Compiling { compiled; total })
         | C_compiler.Linking { objects } -> backend.report_progress (Linking { objects }))
-      ?dsym_bundle backend.c_compiler backend.profile ~sources ~output
+      ?dsym_bundle ~shared_header ~libraries backend.c_compiler backend.profile ~sources ~output
   with
   | Ok () -> ()
   | Error message -> raise_cannot_build (C_compiler_failed message)
@@ -279,7 +306,7 @@ let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
 and order_initializers backend linked =
   let initialized =
     List.filter_map
-      (fun (item, _, _) ->
+      (fun (item, _, _, _) ->
         match item with Lowered.Item.Initializer constant -> Some constant | _ -> None)
       linked
   in
@@ -323,7 +350,8 @@ and list_linked backend roots =
   | [] ->
       List.map
         (function
-          | Lowering.Unit { item; text_hash; sites } -> (item, text_hash, sites)
+          | Lowering.Unit { item; text_hash; sites; uses_sqlite } ->
+              (item, text_hash, sites, uses_sqlite)
           | Evaluated { item; evaluator } -> (
               match find_run backend evaluator with
               | Some (Unfinished stop | Stopped stop) ->

@@ -405,3 +405,12 @@ field, or a lookup to a function so that its crash message can show
 more: the message then shapes the signature of every caller. Where no
 declaration table is in scope, name a definition by its ID, and render a
 type with `types.show_unnamed` or an item with `lowered.show_item_unnamed`.
+
+## Circumventing the proof checker and capability system
+
+Agents MUST never circumvent the proof checker by returning semantically invalid
+results from a function to satisfy the proof or capability system. For example,
+returning 0 as a sentinel value to avoid a crash is strictly forbidden. Using
+saturating math to avoid an overflow is similarly forbidden. Any technique that
+degrades the semantic meaning for the program to satisfy a constraint is the
+wrong approach.
