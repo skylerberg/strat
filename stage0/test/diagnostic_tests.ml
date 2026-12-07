@@ -76,3 +76,8 @@ let () =
           (Diagnostic.Error, "\027[1;31merror[lexer.semicolon]\027[0m");
           (Warning, "\027[1;33mwarning[lexer.semicolon]\027[0m");
         ])
+
+let () =
+  Harness.test "a JSON string escapes control characters as standard.json.quote does" (fun () ->
+      Harness.expect_string ~expected:"\"a\\b\\f\\u0001\127\\\"\\\\\""
+        (Diagnostic.encode_json_string "a\b\012\001\127\"\\"))

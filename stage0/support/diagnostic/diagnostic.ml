@@ -745,12 +745,12 @@ let encode_json_string value =
       match character with
       | "\"" -> Buffer.add_string buffer "\\\""
       | "\\" -> Buffer.add_string buffer "\\\\"
+      | "\b" -> Buffer.add_string buffer "\\b"
+      | "\012" -> Buffer.add_string buffer "\\f"
       | "\n" -> Buffer.add_string buffer "\\n"
       | "\r" -> Buffer.add_string buffer "\\r"
       | "\t" -> Buffer.add_string buffer "\\t"
-      | scalar
-        when String.length scalar = 1 && (Char.code scalar.[0] < 0x20 || Char.code scalar.[0] = 0x7F)
-        ->
+      | scalar when String.length scalar = 1 && Char.code scalar.[0] < 0x20 ->
           Printf.bprintf buffer "\\u%04x" (Char.code scalar.[0])
       | scalar -> Buffer.add_string buffer scalar)
     ~on_invalid:(fun _ -> Buffer.add_string buffer "\xEF\xBF\xBD");
