@@ -58,9 +58,10 @@ let () =
   Harness.test "a public signature cannot mention a private type" (fun () ->
       expect_one_diagnostic Fixtures.Interface.public_function_taking_a_private_type
         "types.private_in_public");
-  Harness.test "a method must be in its type's package" (fun () ->
+  Harness.test "a method and member constant must be in their type's module" (fun () ->
       expect_one_diagnostic "fn Int64.double(self) -> Int64 { todo }\n"
-        "types.method_outside_package");
+        "types.method_outside_module";
+      expect_one_diagnostic "let Int64.answer: Int64 = 42\n" "types.method_outside_module");
   Harness.test "main must have its fixed signature" (fun () ->
       expect_one_diagnostic ~file:"app" "fn main() -> ExitCode { todo }\n" "types.main_signature");
   Harness.test "main with its fixed signature is accepted" (fun () ->
@@ -1170,7 +1171,34 @@ let () =
   Harness.test "a trait that restates a method is implemented where the method's impl is written"
     (fun () ->
       expect_one_diagnostic Fixtures.Interface.impl_of_a_restating_trait_for_another_packages_method
-        "types.missing_required_impl" ~says:"`Drained` adds clauses to `standard.core.Cursor.next`");
+        "types.missing_required_impl" ~says:"`Drained` adds clauses to `standard.core.Cursor.next`";
+      let packages =
+        Support.setup
+          [
+            ( "app.cursor",
+              "use standard.core\n\n\
+               public type Countdown(remaining: UInt64)\n\n\
+               impl core.Cursor for Countdown {\n\
+              \  type Element = UInt64\n\n\
+              \  fn next(mut self) -> Option[UInt64] {\n\
+              \    None\n\
+              \  }\n\
+               }\n" );
+            ( "app.main",
+              "use app.cursor\n\
+               use standard.core\n\n\
+               public trait Drained: core.Cursor {\n\
+              \  fn next(mut self) -> Option[Self.Element]\n\
+              \    uses Self.Uses\n\
+              \    cost time O(1)\n\
+               }\n\n\
+               impl Drained for cursor.Countdown {}\n" );
+          ]
+      in
+      let diagnostics = check packages (Support.parse_file "app.main") in
+      match Support.list_codes diagnostics with
+      | [ "types.missing_required_impl" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
   Harness.test "a definition may name a type whose bound needs the definition" (fun () ->
       List.iter
         (fun text -> expect_no_diagnostics [ ("app.main", text) ])

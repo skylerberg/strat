@@ -173,7 +173,7 @@ module Code = struct
     | Wrong_value_parameter_type
     | Unsatisfied_bound
     | Private_in_public
-    | Method_outside_package
+    | Method_outside_module
     | Not_constant
     | Constant_overflow
     | Constant_not_data
@@ -478,7 +478,7 @@ module Code = struct
     | Wrong_value_parameter_type -> "wrong_value_parameter_type"
     | Unsatisfied_bound -> "unsatisfied_bound"
     | Private_in_public -> "private_in_public"
-    | Method_outside_package -> "method_outside_package"
+    | Method_outside_module -> "method_outside_module"
     | Not_constant -> "not_constant"
     | Constant_overflow -> "constant_overflow"
     | Constant_not_data -> "constant_not_data"

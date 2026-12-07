@@ -754,9 +754,10 @@ let () =
   Harness.test
     "a local's method that only UInt8 declares gives the local its default type at the call"
     (fun () ->
-      Support.expect_one_diagnostic ~setup:make_standard_packages ~file:"standard.probe"
-        ~check:check_as_standard_library Fixtures.Infer.local_calling_a_method_of_uint8_alone
-        "types.unknown_member" ~says:"`Int64` has no method `twice`.");
+      Support.expect_one_diagnostic ~setup:make_standard_packages
+        ~file:"standard.numbers.unsigned/probe" ~check:check_as_standard_library
+        Fixtures.Infer.local_calling_a_method_of_uint8_alone "types.unknown_member"
+        ~says:"`Int64` has no method `twice`.");
   Harness.test
     "a literal's method that two traits declare, neither sealed, is looked up on its default type"
     (fun () ->

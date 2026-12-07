@@ -6,7 +6,7 @@ let excerpt_codes =
     "resolve.unknown_name";
     "resolve.unknown_module";
     "resolve.shadowed_name";
-    "types.method_outside_package";
+    "types.method_outside_module";
     "package.impl_location";
   ]
 

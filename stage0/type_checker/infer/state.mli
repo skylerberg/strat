@@ -182,6 +182,7 @@ val normalize_trait : state -> Types.trait_reference -> Types.trait_reference
 
 val find_evidence :
   ?checks_conditions:bool ->
+  ?visible_packages:Path.package list ->
   state ->
   Types.ty ->
   Types.trait_reference ->

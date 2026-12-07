@@ -17,7 +17,7 @@ let describe : Package.t -> Nodes.description = function
         [
           Text
             (Printf.sprintf
-               "This `impl` must be in the package of `%s`, of `%s`, or of a type its trait's \
+               "This `impl` must be in the module of `%s`, of `%s`, or of a type its trait's \
                 arguments name, so that only one place can hold it."
                (Types.show_trait trait) (Types.show for_type));
         ]

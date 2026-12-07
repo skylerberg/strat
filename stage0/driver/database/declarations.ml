@@ -170,27 +170,28 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
         list_dependency_names package);
     find_key =
       (fun (path : Path.t) ->
-        match path with
-        | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } ->
+        let lookup =
+          match path with
+          | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } -> Some (module_, false)
+          | Method { owner; _ } | Member_constant { owner; _ } ->
+              Some (Well_known.locate_home_module owner, true)
+          | Law_proof { owner; _ } -> Some (Path.locate_module owner, true)
+          | Default _ | Unresolved _ -> None
+        in
+        match lookup with
+        | Some (module_, written_only) ->
             let key : Names.key = { module_; path; ordinal = 0 } in
             look_up Declaration key (fun schema id ->
                 if module_ = Well_known.intrinsic_module then None
-                else Option.map (fun _ -> key) (Store.find_declared store schema ~id))
-        | Method _ | Member_constant _ | Law_proof _ ->
-            let path_id = Ids.of_path path in
-            note Members path_id "";
-            List.nth_opt
-              (List.sort Resolve.Namespace.compare_key
-                 (List.map decode_key
-                    (Store.list_path_keys store
-                       (locate (Path.locate_package path))
-                       ~path:path_id ~origin:written_origin)))
-              0
-        | Default _ | Unresolved _ -> None);
+                else
+                  Option.bind (Store.find_declared store schema ~id) (fun declared ->
+                      if (not written_only) || declared.origin = written_origin then Some key
+                      else None))
+        | None -> None);
     read_declaration =
       (fun key ->
         look_up Declaration key (fun schema id ->
-            let ({ kind; visibility; is_generic } : Store.declared) =
+            let ({ kind; visibility; is_generic; _ } : Store.declared) =
               require key (Store.find_declared store schema ~id)
             in
             {
@@ -293,18 +294,9 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
   @ list_differing "entry" [ "module"; "name" ] (function
     | [| Integer module_; Text name |] -> [ (Kind.Entry, module_, name) ]
     | _ -> fail "entry")
-  @ list_differing "definition"
-      [ "id"; "package"; "module"; "path"; "kind"; "member"; "container"; "file" ] (function
-      | [|
-          Integer id;
-          Text package;
-          Integer module_;
-          Integer path;
-          Integer kind;
-          member;
-          container;
-          file;
-        |] ->
+  @ list_differing "definition" [ "id"; "package"; "module"; "kind"; "member"; "container"; "file" ]
+      (function
+      | [| Integer id; Text package; Integer module_; Integer kind; member; container; file |] ->
           let package = Store.identify package in
           let name_members container_id =
             List.concat_map
@@ -324,9 +316,6 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
           @ List.map
               (fun file -> (Kind.File_declarations, file, ""))
               (Option.to_list (read_optional "definition" file))
-          @ (if kind = rank kinds Method || kind = rank kinds Member_constant then
-               [ (Kind.Members, path, "") ]
-             else [])
           @ (if kind = rank kinds Method then
                match member with
                | Text member -> [ (Kind.Traits_declaring, package, member) ]
@@ -505,11 +494,8 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
     end;
     match (key.path, row.member) with
     | Method _, Some member ->
-        consider Members row.path "" (fun () -> Obj.repr (lookups.find_key key.path));
         consider Traits_declaring (Ids.of_package package) member (fun () ->
             Obj.repr (lookups.list_traits_declaring package member))
-    | Member_constant _, _ | Law_proof _, _ ->
-        consider Members row.path "" (fun () -> Obj.repr (lookups.find_key key.path))
     | Test { name; _ }, _ ->
         consider Tests (Ids.of_package package) name (fun () ->
             Obj.repr (list_tests store package name))
