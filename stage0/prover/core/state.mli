@@ -10,6 +10,7 @@ type clauses = {
   costs : Mir.cost list;
   expected_costs : Mir.cost list;
   callbacks : (int * Mir.callback) list;
+  transparent_body : Source.origin option;
   inherited : bool;
   bindings : Types.substitution;
 }

@@ -48,6 +48,20 @@ let skip_blanks text offset =
   Option.value ~default:(String.length text)
     (String.find_first_index (Fun.negate Char.Ascii.is_blank) ~start:offset text)
 
+let is_transparent_proof_fn_at source offset =
+  let word, stop = read_word source offset in
+  word = "transparent"
+  &&
+  let text = Source.text source in
+  let proof_start = skip_blanks text stop in
+  proof_start > stop
+  &&
+  let proof_word, proof_stop = read_word source proof_start in
+  proof_word = "proof"
+  &&
+  let fn_start = skip_blanks text proof_stop in
+  fn_start > proof_stop && fst (read_word source fn_start) = "fn"
+
 let starts_contextual_definition source offset =
   let word, stop = read_word source offset in
   let text = Source.text source in
@@ -58,14 +72,15 @@ let starts_contextual_definition source offset =
   let following = text.[next] in
   match word with
   | "tuple" -> fst (read_word source next) = "type"
+  | "transparent" -> is_transparent_proof_fn_at source offset
   | "type" | "trait" | "capability" -> is_upper_letter following
   | "impl" -> is_upper_letter following || is_lower_letter following || following = '<'
   | "test" -> following = '"' || following = '$'
   | "theorem" -> is_lower_letter following
   | "internal" -> (
       match fst (read_word source next) with
-      | "fn" | "let" | "proof" | "type" | "tuple" | "trait" | "impl" | "capability" | "test"
-      | "theorem" | "const" | "static" ->
+      | "fn" | "let" | "proof" | "transparent" | "type" | "tuple" | "trait" | "impl" | "capability"
+      | "test" | "theorem" | "const" | "static" ->
           true
       | _ -> false)
   | _ -> false

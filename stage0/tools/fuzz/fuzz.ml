@@ -140,8 +140,8 @@ let judge : Diagnostic.Code.t -> verdict = function
       | Trailing_lambda | As_conversion | Elif | Angle_brackets | Qualified_variant | Macro_call
       | Tuple | Power_operator | Short_declaration | Pipe_operator | Lambda_result_type
       | Impl_parameters | Null_coalescing | Misplaced_condition | Use_after_definition
-      | Misplaced_opaque | Misplaced_tuple | Misplaced_visibility | Misplaced_self
-      | Lends_without_mut | Loop_cost_bound | Amortized_bound | Expected_bound
+      | Misplaced_opaque | Misplaced_transparent | Misplaced_tuple | Misplaced_visibility
+      | Misplaced_self | Lends_without_mut | Loop_cost_bound | Amortized_bound | Expected_bound
       | Function_type_cost_bound | Misplaced_callback_contract | Misplaced_function_type
       | Misplaced_associated_type | Misplaced_constraint | Cost_word | Misplaced_potential
       | Interpolation_not_allowed ) ->

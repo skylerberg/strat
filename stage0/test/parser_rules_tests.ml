@@ -361,7 +361,30 @@ let () =
       Parse_support.expect_error "proof fn f() cost time O(1) {}" ~code:Not_in_proof_function
         ~at:"cost time O(1)";
       Parse_support.expect_error "proof fn f(x: Int64) modifies x {}" ~code:Not_in_proof_function
-        ~at:"modifies x")
+        ~at:"modifies x");
+  Harness.test "transparent applies only to a proof fn with a body" (fun () ->
+      Parse_support.expect_error "transparent fn f() -> Int64 { 1 }" ~code:Misplaced_transparent
+        ~at:"transparent";
+      Parse_support.expect_error "public transparent fn f() -> Int64 { 1 }"
+        ~code:Misplaced_transparent ~at:"transparent";
+      Parse_support.expect_error "trait T {\n  transparent proof fn f(self) -> Integer\n}"
+        ~code:Misplaced_transparent ~at:"transparent";
+      Parse_support.expect_error "impl T for Box {\n  transparent fn f(self) -> Int64 { 1 }\n}"
+        ~code:Misplaced_transparent ~at:"transparent");
+  Harness.test "transparent is an ordinary name outside proof fn" (fun () ->
+      let check_clean source =
+        Parse_support.expect_no_diagnostics source (snd (Parse_support.parse source))
+      in
+      check_clean "fn transparent(transparent: Int64) -> Int64 { transparent }";
+      check_clean "public transparent proof fn f(x: Integer) -> Integer { x }";
+      check_clean "internal transparent proof fn f(x: Integer) -> Integer { x }";
+      check_clean
+        "trait T {\n\
+        \  transparent proof fn f(self) -> Integer { 0 }\n\
+         }\n\
+         impl T for Box {\n\
+        \  transparent proof fn f(self) -> Integer { 0 }\n\
+         }")
 
 let () =
   Harness.test "an error in a statement leaves the next one parsed" (fun () ->

@@ -155,6 +155,7 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | One_field_tuple | Misplaced_tuple_word _ -> Misplaced_tuple
   | Interpolated_test_name | Interpolated_pattern -> Interpolation_not_allowed
   | Misplaced_opaque -> Misplaced_opaque
+  | Misplaced_transparent | Transparent_without_body -> Misplaced_transparent
   | Statement_at_top_level -> Statement_at_top_level
   | Empty_type_arguments | Parenthesized_type | Empty_generic_parameters | Update_label
   | Mixed_collection | Tuple_pattern_annotation | Rest_not_last ->
@@ -413,6 +414,8 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
          already takes a bare pattern, and a sum type's fields belong to its variants."
   | Interpolated_test_name -> say "A test's name cannot have interpolations."
   | Misplaced_opaque -> say "Only a type can be `opaque`."
+  | Misplaced_transparent -> say "Only a `proof fn` can be `transparent`."
+  | Transparent_without_body -> say "A `transparent proof fn` requires a body."
   | Misplaced_tuple_word { written } ->
       say (Printf.sprintf "Only `tuple` can come before `type`, not `%s`." written)
   | Statement_at_top_level ->
