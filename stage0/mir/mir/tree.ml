@@ -298,6 +298,7 @@ type contract = {
   decreases : formula list;
   costs : cost list;
   callbacks : (int * callback) list;
+  transparent_body : Source.origin option;
 }
 
 type type_clauses = { invariants : requirement list; potential : formula option }

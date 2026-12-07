@@ -1658,6 +1658,7 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
               let signature : Syntax.signature =
                 {
                   is_proof_fn = true;
+                  is_transparent = false;
                   name = Plain_name name;
                   generics;
                   parameters;

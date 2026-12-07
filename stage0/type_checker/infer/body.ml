@@ -237,7 +237,12 @@ let check_contract_parts (state : State.state)
     (elaborated : Interface.Environment.elaborated_interface)
     ~(has_syntax_error : Names.Parts.part -> bool) =
   match (state.definition.kind, elaborated.interface) with
-  | (Function { signature; _ } | Method_declaration signature), Function_interface _ ->
+  | Function { signature; body }, Function_interface _ ->
+      let effective = read_effective_signature state in
+      check_function_contract state signature effective;
+      if signature.is_transparent && not (has_syntax_error Body) then
+        check_block state (make_function_env effective) (Form.strip_proof_blocks body)
+  | Method_declaration signature, Function_interface _ ->
       check_function_contract state signature (read_effective_signature state)
   | Type_definition { body = type_body; clauses; _ }, Type_interface interface -> (
       let self =
@@ -503,17 +508,23 @@ let complete (state : State.state) ~build ~check_built =
 let reject_pattern_errors (warnings : Catalog.diagnostic list) checked =
   if List.exists Catalog.is_error warnings then Error warnings else Ok (checked, warnings)
 
+let is_transparent_function (definition : Syntax.definition) =
+  match definition.kind with
+  | Syntax.Function { signature = { is_transparent = true; _ }; _ } -> true
+  | _ -> false
+
 let check_contract (lookups : Lookups.t) (key : Names.key) =
   let definition = lookups.names.read_definition key in
   let is_constant = Names.is_constant (lookups.names.read_declaration key).kind in
+  let reads_body = is_constant || is_transparent_function definition in
   let broken_parts = lookups.names.list_broken_parts key in
   let has_syntax_error part = List.mem part broken_parts in
-  if has_syntax_error Header || (is_constant && has_syntax_error Body) then
+  if has_syntax_error Header || (reads_body && has_syntax_error Body) then
     { result = Error []; used_imports = [] }
   else
     let state, elaborated, context =
       start lookups key definition
-        ~sections:(if is_constant then Resolve.sections else [ Interface; Contract ])
+        ~sections:(if reads_body then Resolve.sections else [ Interface; Contract ])
     in
     infer state context (fun () -> check_contract_parts state elaborated ~has_syntax_error);
     Exported_parts.check state;
@@ -570,7 +581,9 @@ let check_body (lookups : Lookups.t) (key : Names.key) (contract : contract) =
           (fun (body, tables, capability_uses) ->
             let form = Form.attach_body contract.checked.form body in
             reject_pattern_errors
-              (Patterns.check_body lookups key body)
+              (if is_transparent_function definition then
+                 Patterns.check_proof_blocks lookups key body
+               else Patterns.check_body lookups key body)
               {
                 form;
                 tables = Tables.union_published tables contract.checked.tables;

@@ -124,6 +124,7 @@ let find_contract (definition : Core.definition) : Mir.contract option =
                         ]
                     | None -> [])
                   parameters));
+          transparent_body = contract.transparent_body;
         }
   | Test _ ->
       Some
@@ -135,6 +136,7 @@ let find_contract (definition : Core.definition) : Mir.contract option =
           decreases = [];
           costs = [];
           callbacks = [];
+          transparent_body = None;
         }
   | Type _ | Trait _ | Constant _ | Law_proof _ | Empty -> None
 

@@ -225,6 +225,7 @@ type contract = {
   ensures : expression conditional list;
   decreases : expression conditional list;
   costs : cost conditional list;
+  transparent_body : origin option;
 }
 
 type law = {

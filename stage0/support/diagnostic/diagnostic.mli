@@ -51,6 +51,7 @@ module Code : sig
     | Let_else_brace
     | Nesting_too_deep
     | Misplaced_opaque
+    | Misplaced_transparent
     | Misplaced_tuple
     | Misplaced_visibility
     | Misplaced_self

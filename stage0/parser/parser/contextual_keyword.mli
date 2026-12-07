@@ -10,6 +10,7 @@ type t =
   | Evaluation
   | Captures
   | Tuple
+  | Transparent
   | Generic
   | Capability
   | Impl

@@ -37,6 +37,7 @@ let contextual_keywords : (string * Truss.token) list =
     ("bit_vector", BIT_VECTOR);
     ("evaluation", EVALUATION);
     ("tuple", TUPLE);
+    ("transparent", TRANSPARENT);
     ("generic", GENERIC);
   ]
 
@@ -202,7 +203,9 @@ module Snippet = struct
     | Keyword Public, _ -> true
     | ( Lower "internal",
         ( Keyword (Fn | Let | Proof)
-        | Lower ("type" | "tuple" | "trait" | "impl" | "capability" | "test" | "theorem") ) ) ->
+        | Lower
+            ("type" | "tuple" | "transparent" | "trait" | "impl" | "capability" | "test" | "theorem")
+          ) ) ->
         true
     | Lower ("type" | "trait" | "capability"), Upper _ -> true
     | Lower "impl", (Upper _ | Lower _) -> true
@@ -210,6 +213,7 @@ module Snippet = struct
     | Lower "theorem", Lower _ -> true
     | Keyword Fn, (Lower _ | Upper _) -> true
     | Lower "tuple", Lower "type" -> true
+    | Lower "transparent", Keyword Proof -> read_kind 2 = Keyword Fn
     | Keyword Proof, (Upper _ | Keyword Fn) -> true
     | Keyword Let, Upper _ -> (
         match read_kind 2 with Punctuation (Dot | Open Square) -> true | _ -> false)

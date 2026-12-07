@@ -154,6 +154,8 @@ type problem =
   | One_field_tuple
   | Interpolated_test_name
   | Misplaced_opaque
+  | Misplaced_transparent
+  | Transparent_without_body
   | Misplaced_tuple_word of { written : string }
   | Statement_at_top_level
   | Empty_type_arguments
