@@ -201,7 +201,7 @@ let () =
   Harness.test "an unused parameter of a trait's provided method is not reported" (fun () ->
       expect_used Fixtures.Usage.trait_method_body_with_an_unused_parameter);
   Harness.test "an unused parameter of main is not reported" (fun () ->
-      expect_used ~file:"app" Fixtures.Package_checks.entry_point_alone);
+      expect_used ~file:"app.main" Fixtures.Package_checks.entry_point_alone);
   Harness.test "an unused parameter of a function named as a value is not reported" (fun () ->
       expect_used Fixtures.Usage.unused_parameter_of_a_function_named_as_a_value);
   Harness.test "an unused parameter of a function whose body is todo is not reported" (fun () ->

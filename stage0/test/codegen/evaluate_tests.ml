@@ -124,7 +124,8 @@ let () =
             (Diagnostic.Code.name diagnostic.code);
           Codegen_support.expect_string
             ~expected:
-              "The value of `example.spun` cannot be computed: it used more than 5 ms of CPU time"
+              "The value of `example.main.spun` cannot be computed: it used more than 5 ms of CPU \
+               time"
             diagnostic.message
       | actual ->
           Codegen_support.fail "%d diagnostics: %s" (List.length actual) (show_messages actual));

@@ -79,7 +79,9 @@ let () =
         [
           ( "reads an unfinished constant",
             Incomplete,
-            Some "Evaluating `example.table` stopped: todo reached\n  at example/main.truss:2:3" );
+            Some
+              "Evaluating `example.main.table` stopped: todo reached\n  at example/main.truss:2:3"
+          );
           ("reads a finished constant", Passed, None);
         ]);
   Codegen_support.test
@@ -102,7 +104,7 @@ let () =
       with
       | Error failure ->
           Codegen_support.expect_string
-            ~expected:"Evaluating `example.spun` stopped: it used more than 5 ms of CPU time"
+            ~expected:"Evaluating `example.main.spun` stopped: it used more than 5 ms of CPU time"
             (Codegen_support.describe_failure failure)
       | Ok _ -> Codegen_support.fail "the tests ran")
 

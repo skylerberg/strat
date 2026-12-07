@@ -3329,7 +3329,7 @@ let () =
       let actual = read_message Fixtures.Prover.swap_in_a_list_that_may_be_empty in
       if
         not
-          (String.includes ~affix:"The clause that must hold is at `standard/list/elements.truss:"
+          (String.includes ~affix:"The clause that must hold is at `standard/list/list.truss:"
              actual)
       then Harness.fail "message %S" actual)
 

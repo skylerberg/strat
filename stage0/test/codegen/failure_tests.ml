@@ -119,5 +119,5 @@ let () =
             assumed = [];
           }
       in
-      expect_bug ~saying:"while lowering example.Point" (fun () ->
+      expect_bug ~saying:"while lowering example.main.Point" (fun () ->
           ignore (Codegen_support.load ~roots:[ not_code ] "type Point(x: Int64)\n")))
