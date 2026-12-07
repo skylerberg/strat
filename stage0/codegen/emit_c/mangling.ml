@@ -147,7 +147,26 @@ let render_mangled mangled =
   if String.length name <= limit then name
   else String.sub name 0 prefix_length ^ marker "Hash" ^ Blake3.hash_to_hex ~digits:32 name
 
-let render_type_name key = "truss_" ^ marker "T" ^ Blake3.hash_to_hex ~digits:20 (mangle_key key)
+let mix64 value =
+  let step1 =
+    Int64.mul (Int64.logxor value (Int64.shift_right_logical value 30)) 0xbf58476d1ce4e5b9L
+  in
+  let step2 =
+    Int64.mul (Int64.logxor step1 (Int64.shift_right_logical step1 27)) 0x94d049bb133111ebL
+  in
+  Int64.logxor step2 (Int64.shift_right_logical step2 31)
+
+let hash_type_key text =
+  let primary = ref 0xcbf29ce484222325L in
+  let secondary = ref 0x84222325cbf29ce4L in
+  for index = 0 to String.length text - 1 do
+    let byte = Int64.of_int (Char.code text.[index]) in
+    primary := Int64.mul (Int64.logxor !primary byte) 0x100000001b3L;
+    secondary := Int64.mul (Int64.logxor !secondary (Int64.logxor byte 0x5aL)) 0x9e3779b185ebca87L
+  done;
+  Printf.sprintf "%016Lx%04Lx" (mix64 !primary) (Int64.shift_right_logical (mix64 !secondary) 48)
+
+let render_type_name key = "truss_" ^ marker "T" ^ hash_type_key (mangle_key key)
 
 let render_reference ?item ?name_local (reference : C_text.reference) =
   let render_part word index =
