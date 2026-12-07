@@ -56,6 +56,14 @@ public type ProfileArtifact(
 )
   derives Equal
 
+public type ProfileArtifactRow(
+  declaration_id: UInt64,
+  lowered: List[UInt8],
+  lowered_hash: Option[List[UInt8]],
+  test_result: Option[List[UInt8]],
+)
+  derives Equal
+
 public type StageBlob(
   declaration_id: UInt64,
   blob: List[UInt8],
@@ -796,11 +804,12 @@ public fn Store.read_profile_artifact(
       WHERE pa.declaration_id = ?1
         AND pa.profile = ?2
         AND pa.lowered IS NOT NULL
-        AND d.dirty_from_pass IS NULL
+        AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?3)
       """,
     arguments: [
       sqlite.Value.Integer(value: declaration_id.to_signed_bits()),
       sqlite.Value.Integer(value: profile.code()),
+      sqlite.Value.Integer(value: Stage.Mir.code()),
     ],
     read: fn(row) {
       let lowered = row_blob(row, column: 0)?
@@ -809,6 +818,123 @@ public fn Store.read_profile_artifact(
       Ok(ProfileArtifact(own lowered, own lowered_hash, own test_result))
     },
   )
+}
+
+public fn Store.list_clean_profile_artifacts(
+  mut self,
+  package_id: UInt64,
+  profile: Profile,
+) -> Result[List[ProfileArtifactRow], sqlite.Error]
+  uses Panic, RunForever
+{
+  mut self.database.read_transaction(fn(transaction) {
+    query_all_checked(
+      mut transaction,
+      sql: """
+        SELECT pa.declaration_id, pa.lowered, pa.lowered_hash, pa.test_result
+        FROM profile_artifact pa
+        JOIN declaration d ON d.id = pa.declaration_id
+        WHERE d.package_id = ?1
+          AND pa.profile = ?2
+          AND pa.lowered IS NOT NULL
+          AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?3)
+        ORDER BY pa.declaration_id ASC
+        """,
+      arguments: [
+        sqlite.Value.Integer(value: package_id.to_signed_bits()),
+        sqlite.Value.Integer(value: profile.code()),
+        sqlite.Value.Integer(value: Stage.Mir.code()),
+      ],
+      read: fn(row) {
+        let declaration_id = row_uint64(row, column: 0)?
+        let lowered = row_blob(row, column: 1)?
+        let lowered_hash = row_optional_blob(row, column: 2)?
+        let test_result = row_optional_blob(row, column: 3)?
+        Ok(ProfileArtifactRow(declaration_id, own lowered, own lowered_hash, own test_result))
+      },
+    )
+  })
+}
+
+public fn Store.list_package_interface_hashes(
+  mut self,
+  package_id: UInt64,
+) -> Result[List[(UInt64, List[UInt8])], sqlite.Error]
+  uses Panic, RunForever
+{
+  mut self.database.read_transaction(fn(transaction) {
+    query_all_checked(
+      mut transaction,
+      sql: "SELECT id, interface_hash FROM declaration WHERE package_id = ?1 AND interface_hash IS NOT NULL ORDER BY id ASC",
+      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+      read: fn(row) {
+        let declaration_id = row_uint64(row, column: 0)?
+        let interface_hash = row_blob(row, column: 1)?
+        Ok((declaration_id, own interface_hash))
+      },
+    )
+  })
+}
+
+public fn Store.read_test_result(
+  mut self,
+  declaration_id: UInt64,
+  profile: Profile,
+) -> Result[Option[List[UInt8]], sqlite.Error]
+  uses Panic, RunForever
+{
+  query_one_checked(
+    mut self.database,
+    sql: """
+      SELECT pa.test_result
+      FROM profile_artifact pa
+      JOIN declaration d ON d.id = pa.declaration_id
+      WHERE pa.declaration_id = ?1
+        AND pa.profile = ?2
+        AND pa.test_result IS NOT NULL
+        AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?3)
+      """,
+    arguments: [
+      sqlite.Value.Integer(value: declaration_id.to_signed_bits()),
+      sqlite.Value.Integer(value: profile.code()),
+      sqlite.Value.Integer(value: Stage.Mir.code()),
+    ],
+    read: fn(row) { row_blob(row, column: 0) },
+  )
+}
+
+public fn Store.list_profile_test_results(
+  mut self,
+  package_id: UInt64,
+  profile: Profile,
+) -> Result[List[StageBlob], sqlite.Error]
+  uses Panic, RunForever
+{
+  mut self.database.read_transaction(fn(transaction) {
+    query_all_checked(
+      mut transaction,
+      sql: """
+        SELECT pa.declaration_id, pa.test_result
+        FROM profile_artifact pa
+        JOIN declaration d ON d.id = pa.declaration_id
+        WHERE d.package_id = ?1
+          AND pa.profile = ?2
+          AND pa.test_result IS NOT NULL
+          AND (d.dirty_from_pass IS NULL OR d.dirty_from_pass > ?3)
+        ORDER BY pa.declaration_id ASC
+        """,
+      arguments: [
+        sqlite.Value.Integer(value: package_id.to_signed_bits()),
+        sqlite.Value.Integer(value: profile.code()),
+        sqlite.Value.Integer(value: Stage.Mir.code()),
+      ],
+      read: fn(row) {
+        let declaration_id = row_uint64(row, column: 0)?
+        let blob = row_blob(row, column: 1)?
+        Ok(StageBlob(declaration_id, own blob))
+      },
+    )
+  })
 }
 
 public fn Store.write_resolved(
@@ -1531,5 +1657,52 @@ public fn Store.prune_unused_packages(
   if deleted_count > 0 {
     mut self.database.execute_script("PRAGMA incremental_vacuum;")?
   }
+  Ok(deleted_count)
+}
+
+public fn Store.maybe_prune_unused_packages(
+  mut self,
+  now: Int64,
+  retention_seconds: Int64 = 2592000,
+  interval_seconds: Int64 = 86400,
+) -> Result[UInt64, sqlite.Error]
+  uses Panic, RunForever
+{
+  let stored_last_gc = query_one_checked(
+    mut self.database,
+    sql: "SELECT value FROM meta WHERE key = ?1",
+    arguments: [sqlite.Value.Text(value: meta_last_gc_at_key.copy())],
+    read: fn(row) { row_blob(row, column: 0) },
+  )?
+  let last_gc_at: Int64 = match stored_last_gc {
+    Some(bytes) => match decode_int64_bytes(bytes) {
+      Some(timestamp) => timestamp
+      None => 0
+    }
+    None => 0
+  }
+  if last_gc_at > 0 && interval_seconds > 0 {
+    if now < last_gc_at {
+      return Ok(0)
+    }
+    if now - last_gc_at < interval_seconds {
+      return Ok(0)
+    }
+  }
+  let cutoff_timestamp = match now.checked_subtract(retention_seconds) {
+    Some(cutoff) => cutoff
+    None => if retention_seconds > 0 { Int64.minimum } else { Int64.maximum }
+  }
+  let deleted_count = mut self.prune_unused_packages(cutoff_timestamp)?
+  mut self.database.write_transaction(fn(transaction) {
+    let _ = mut transaction.execute(
+      "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      arguments: [
+        sqlite.Value.Text(value: meta_last_gc_at_key.copy()),
+        sqlite.Value.Blob(value: encode_int64_bytes(now)),
+      ],
+    )?
+    Ok(Unit)
+  })?
   Ok(deleted_count)
 }
