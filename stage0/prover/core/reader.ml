@@ -855,7 +855,7 @@ and read_choice (symbolic_state : State.symbolic_state) run (choice : Prover_tre
         ~choose:Logic.ite
   | Cases cases ->
       let rec find_first_taken (current : State.symbolic_state) = function
-        | [] -> Facts.raise_bug "a `match` with no case"
+        | [] -> None
         | (case : Prover_tree.case) :: later ->
             let bound, matches = read_value current run case.tests in
             let after_tests, is_taken =

@@ -63,6 +63,10 @@ let complement integer value =
   if integer.is_signed then Z.lognot value
   else Z.logxor value (Z.pred (Z.shift_left Z.one integer.bits))
 
+let wrap_to_width integer value =
+  if integer.is_signed then Z.signed_extract value 0 integer.bits
+  else Z.extract value 0 integer.bits
+
 let compare_values (comparison : Language.Comparison.t) left right =
   let ordered = Z.compare left right in
   match comparison with
@@ -167,7 +171,7 @@ and evaluate_binary scope ~integer (operator : Syntax.binary) left right =
             Known
               (Integer
                  (match shift with
-                 | Shift_left -> Z.shift_left value (Z.to_int amount)
+                 | Shift_left -> wrap_to_width integer (Z.shift_left value (Z.to_int amount))
                  | Shift_right -> Z.shift_right value (Z.to_int amount)))
       | _, value, _, _ -> stop_at_operator value)
 
