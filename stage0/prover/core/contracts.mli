@@ -45,7 +45,6 @@ val find_integer_literal : Prover_tree.formula -> Z.t option
 val mentions_specification : Prover_tree.formula -> (Prover_tree.specification -> bool) -> bool
 val mentions_result : Prover_tree.formula -> bool
 val mentions_visited : Prover_tree.formula -> bool
-val mentions_final_result : Prover_tree.formula -> bool
 val find_promiser : State.source -> Path.t
 
 val make_entry_state :

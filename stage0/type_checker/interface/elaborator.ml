@@ -291,6 +291,14 @@ let rec elaborate_type context (written : Syntax.type_expression) : Types.ty =
       match elaborate_type context viewed with
       | (Types.Error _ | Types.Hole) as unknown -> unknown
       | type_ -> Types.make_view type_)
+  | Mut_type borrowed -> (
+      match elaborate_type context borrowed with
+      | (Types.Error _ | Types.Hole) as unknown -> unknown
+      | type_ when Types.is_mut type_ ->
+          report_error_type context (Misplaced_mut { at = Written written.id; place = Nested_mut })
+      | type_ when Types.is_view type_ ->
+          report_error_type context (Misplaced_mut { at = Written written.id; place = Mut_view })
+      | type_ -> Types.make_mut type_)
   | Type_error -> Types.Error Catalog.reported_elsewhere
 
 and elaborate_self context (at : Source.origin) =
@@ -1024,9 +1032,16 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
         match parameter.kind with
         | Named_parameter { name; mode; type_; default } ->
             let mode = elaborate_mode mode in
+            let written_type_id = type_.id in
             let type_ =
-              reject_proof_only_in_signature ~at:(Written type_.id)
+              reject_proof_only_in_signature ~at:(Written written_type_id)
                 (elaborate_parameter_type context type_)
+            in
+            let type_ =
+              if Types.exists Types.is_mut type_ then
+                report_error_type context
+                  (Misplaced_mut { at = Written written_type_id; place = Mut_in_parameter })
+              else type_
             in
             Some { Types.name = name.text; mode; type_; has_default = Option.is_some default }
         | Self_parameter _ | Parameter_error -> None)
@@ -1034,13 +1049,15 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
   in
   let output =
     match written.result with
-    | None -> Types.Returns Types.unit
-    | Some (Returns result) ->
-        Types.Returns
-          (reject_proof_only_in_signature ~at:(Written result.id) (elaborate_type context result))
-    | Some (Lends result) ->
-        Types.Lends
-          (reject_proof_only_in_signature ~at:(Written result.id) (elaborate_type context result))
+    | None -> Types.unit
+    | Some result ->
+        let elaborated =
+          reject_proof_only_in_signature ~at:(Written result.id) (elaborate_type context result)
+        in
+        if context.is_in_capability && Types.exists Types.is_mut elaborated then
+          report_error_type context
+            (Misplaced_mut { at = Written result.id; place = Mut_in_capability_method })
+        else elaborated
   in
   let clause_parameters =
     Option.to_list (Option.map (fun (mode, type_) -> { name = Some "self"; mode; type_ }) receiver)
@@ -1590,7 +1607,31 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                          (fun (variant : Syntax.variant) ->
                            {
                              Types.variant_name = variant.name.text;
-                             fields = Option.map (elaborate_fields context) variant.fields;
+                             fields =
+                               Option.map
+                                 (fun fields ->
+                                   let elaborated = elaborate_fields context fields in
+                                   if variant.indirect then
+                                     List.iter2
+                                       (fun (written_field : Syntax.field) (field : Types.field) ->
+                                         if Types.exists Types.is_mut field.field_type then
+                                           ignore
+                                             (record_diagnostic context.diagnostics
+                                                (Misplaced_mut
+                                                   {
+                                                     at = Written written_field.id;
+                                                     place =
+                                                       Mut_in_indirect_variant variant.name.text;
+                                                   })))
+                                       (List.filter
+                                          (fun (field : Syntax.field) ->
+                                            match field.kind with
+                                            | Field_declaration _ -> true
+                                            | Field_error -> false)
+                                          fields)
+                                       elaborated;
+                                   elaborated)
+                                 variant.fields;
                              indirect = variant.indirect;
                            })
                          variants)
@@ -1627,16 +1668,20 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
               in
               let constant_type =
                 let elaborated = elaborate_type context type_ in
-                match Types.find_proof_only_type elaborated with
-                | None -> elaborated
-                | Some specification_type ->
-                    report_error_type context
-                      (Proof_only_type
-                         {
-                           at = Written type_.id;
-                           type_ = specification_type;
-                           place = Constant_place;
-                         })
+                if Types.exists Types.is_mut elaborated then
+                  report_error_type context
+                    (Misplaced_mut { at = Written type_.id; place = Mut_in_constant })
+                else
+                  match Types.find_proof_only_type elaborated with
+                  | None -> elaborated
+                  | Some specification_type ->
+                      report_error_type context
+                        (Proof_only_type
+                           {
+                             at = Written type_.id;
+                             type_ = specification_type;
+                             place = Constant_place;
+                           })
               in
               make_elaborated_interface context (Constant_interface { constant_type })
           | Test { uses; _ } ->
@@ -1647,7 +1692,7 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                      capability_parameters = [];
                      receiver = None;
                      parameters = [];
-                     output = Returns Types.unit;
+                     output = Types.unit;
                      uses = elaborate_capabilities context uses;
                      costs = [];
                      modifies = [];

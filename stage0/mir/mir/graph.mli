@@ -33,7 +33,6 @@ type terminator =
     }
   | Join of { fork : Instructions.node }
   | Iteration_end of { loop : block }
-  | Yield of { part : Instructions.operand; resume : block }
   | Return of Instructions.operand option
   | Cancel of {
       task : Instructions.task;

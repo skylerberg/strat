@@ -64,6 +64,7 @@ let rec show_type_expression (type_ : Syntax.type_expression) =
   | Function_type function_type_ -> show_function_type function_type_
   | Tuple_type elements -> "(" ^ String.concat ", " (list show_type_expression elements) ^ ")"
   | View_type viewed -> "view " ^ show_type_expression viewed
+  | Mut_type borrowed -> "mut " ^ show_type_expression borrowed
   | Type_error -> "error"
 
 and show_path_type (path_type : Syntax.path_type) =
@@ -409,10 +410,7 @@ let show_signature (signature : Syntax.signature) =
   [
     show_definition_name signature.name ^ show_generics signature.generics;
     make_form "" (list show_parameter signature.parameters);
-    (match signature.result with
-    | Some (Returns type_) -> "-> " ^ show_type_expression type_
-    | Some (Lends type_) -> "lends mut " ^ show_type_expression type_
-    | None -> "");
+    (match signature.result with Some type_ -> "-> " ^ show_type_expression type_ | None -> "");
   ]
   @ list show_clause signature.clauses
 

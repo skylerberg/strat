@@ -66,7 +66,8 @@ let relate_place state (place : Mir.place) =
       if
         List.exists
           (function
-            | Mir.Field _ | Tuple_element _ | Variant_field _ | Element _ -> true | Range _ -> false)
+            | Mir.Field _ | Tuple_element _ | Variant_field _ | Element _ -> true
+            | Range _ | Deref -> false)
           place.projections
       then strengthen bounds
       else bounds
@@ -147,8 +148,6 @@ let list_written_places (statement : Prover_tree.statement) : Mir.place list =
       [ target ]
   | Basic (Runtime (Call { destination; call })) ->
       Option.to_list destination @ list_mut_argument_places call
-  | Basic (Runtime (Lend { part; call })) ->
-      { root = Local part; projections = [] } :: list_mut_argument_places call
   | Basic (Runtime (Loan_start { borrowed; mode = Mut; _ })) -> (
       match borrowed with
       | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> [ place ]
@@ -157,7 +156,7 @@ let list_written_places (statement : Prover_tree.statement) : Mir.place list =
   | Basic
       ( Runtime (Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
       | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
-  | For _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Yield _ | Jump _ ->
+  | For _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Jump _ ->
       []
 
 let rec list_written_locals (block : Prover_tree.block) =
@@ -509,7 +508,7 @@ let find_value_maker_with ~allow_projections (lookups : Call_edges.lookups)
     match Interface.Impls.read_signature interface declaration with
     | None -> Some declaration
     | Some signature ->
-        let result = match signature.output with Returns ty | Lends ty -> ty in
+        let result = signature.output in
         let writes_self =
           List.exists
             (fun (parameter : Types.parameter_info) ->
@@ -992,7 +991,7 @@ and walk_statement walk state (statement : Prover_tree.statement) =
         (match (target.root, target.projections) with
         | Local local, [] -> assign state local []
         | _ -> state)
-  | Basic (Runtime (Call { call; _ } | Lend { call; _ })) ->
+  | Basic (Runtime (Call { call; _ })) ->
       record_call walk ~origin call.callee (relate_arguments call) (Some call);
       Some (forget_written state)
   | For { iteration; bindings; body; elements; _ } ->
@@ -1067,7 +1066,6 @@ and walk_statement walk state (statement : Prover_tree.statement) =
   | Basic (Ghost_assert _ | Ghost_assign _ | Ghost_choose _) -> Some state
   | Basic (Runtime (Live _ | Dead _ | Assert _ | Echo _ | Loan_end _ | Loan_start _)) ->
       Some (forget_written state)
-  | Yield _ -> Some state
   | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) -> None
 
 let rec expand_graph walk ~depth (raw : raw_arc list) : graph list =

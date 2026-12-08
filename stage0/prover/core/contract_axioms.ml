@@ -418,8 +418,7 @@ let state_contract outer (application : application) (contract : State.contract)
     state_with_trigger outer application contract ~substitution_of ~result_type ~group_member
   in
   if not application.is_limited then
-    if contract.result_kind = `Returns && not (Types.equal result_type Types.unit) then
-      add ~is_triggered:true
+    if not (Types.equal result_type Types.unit) then add ~is_triggered:true
     else if is_on_bound_values then add ~is_triggered:false
 
 let states (query : Query.t) (application : application) (clauses : State.clauses)

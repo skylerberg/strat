@@ -24,12 +24,11 @@ let list_nested_blocks (statement : Tree.statement) : Tree.block list =
       | Assign_specification
           {
             value =
-              ( Result | Entry _ | Visited | Final_result | Identical _ | Applied _ | Method_cost _
+              ( Result | Entry _ | Visited | Final _ | Identical _ | Applied _ | Method_cost _
               | Map _ | Ghost_call _ | Ghost _ );
             _;
           }
       | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
-  | Yield _
   | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) ->
       []
 
@@ -42,7 +41,7 @@ let rec visit_place visit origin (place : Mir.place) =
       | Range { start; stop; _ } ->
           visit_operand visit start;
           Option.iter (visit_operand visit) stop
-      | Field _ | Tuple_element _ | Variant_field _ -> ())
+      | Field _ | Tuple_element _ | Variant_field _ | Deref -> ())
     place.projections
 
 and visit_operand visit : Mir.operand -> unit = function
@@ -89,8 +88,8 @@ let visit_specification visit (specification : Tree.specification) =
   | Quantified { range = Over_range { start; stop; _ }; _ } ->
       visit_operand start;
       visit_operand stop
-  | Result | Entry _ | Visited | Final_result | Ghost _ | Quantified { range = Over_type _; _ } ->
-      ()
+  | Final operand -> visit_operand operand
+  | Result | Entry _ | Visited | Ghost _ | Quantified { range = Over_type _; _ } -> ()
 
 let visit_statement_places visit (statement : Tree.statement) =
   let visit_operand = visit_operand visit and visit_place = visit_place visit statement.origin in
@@ -104,7 +103,6 @@ let visit_statement_places visit (statement : Tree.statement) =
   | Basic (Runtime (Call { destination; call })) ->
       Option.iter visit_place destination;
       visit_call visit call
-  | Basic (Runtime (Lend { call; _ })) -> visit_call visit call
   | Basic (Runtime (Assert value | Echo value | Loan_start { borrowed = value; _ }))
   | Assert_by_bit_vector { condition = value; _ } ->
       visit_operand value
@@ -127,7 +125,6 @@ let visit_statement_places visit (statement : Tree.statement) =
           | Sequence_element { place; _ } -> visit_place place
           | From_call _ -> ())
         elements
-  | Yield part -> visit_operand part
   | Jump (Return returned) -> Option.iter visit_operand returned
   | Jump (Cancel { returned; _ }) -> Option.iter (fun (value, _) -> visit_operand value) returned
   | Jump (Break | Continue | Unreachable | Written_unreachable | Todo)
@@ -151,7 +148,7 @@ let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
           visit_nested ~on_locals ~on_value visit nested
       | While { loop; _ } | For { loop; _ } -> visit_loop ~on_locals ~on_value visit loop
       | Basic (Runtime _ | Assign_specification _)
-      | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _ ->
+      | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Jump _ ->
           ());
       List.iter (visit_block ~on_locals ~on_value visit) (list_nested_blocks statement))
     block.statements;
@@ -254,6 +251,10 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
   let note_all items = List.iter (fun item -> changed := item :: !changed) items in
   let note origin place = changed := { Mir.origin; place; is_elements = false } :: !changed in
   let note_local origin local = note origin { Mir.root = Local local; projections = [] } in
+  let note_mut_borrow origin = function
+    | Mir.Borrow { place; mode = Language.Mode.Mut; _ } -> note origin place
+    | Borrow { mode = Read | Own; _ } | Use _ | Take _ | Immediate _ -> ()
+  in
   let rec visit (block : Tree.block) =
     List.iter
       (fun (statement : Tree.statement) ->
@@ -267,31 +268,38 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
             List.iter (note origin) (Mir.list_mut_provided_places provided)
         | For { iteration = Pull { cursor; next; _ }; _ } ->
             note_all (Mir.list_passed_changed_places ~list_modified origin next 0 cursor)
-        | Yield (Borrow { place; _ }) -> note origin place
+        | Jump (Return (Some operand)) -> note_mut_borrow origin operand
         | Jump (Cancel { winner; returned; _ }) ->
             note_local origin winner;
-            Option.iter (fun (_, local) -> note_local origin local) returned
+            Option.iter
+              (fun (operand, local) ->
+                note_mut_borrow origin operand;
+                note_local origin local)
+              returned
         | Basic (Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _)
         | Assert_by_bit_vector _ | While _ | Fork _ | Resume _
         | For { iteration = Range _; _ }
-        | Yield (Use _ | Take _ | Immediate _)
-        | Jump (Return _ | Break | Continue | Unreachable | Written_unreachable | Todo) ->
+        | Jump (Return None | Break | Continue | Unreachable | Written_unreachable | Todo) ->
             ());
         List.iter visit (list_nested_blocks statement))
-      block.statements
+      block.statements;
+    Option.iter
+      (function
+        | Mir.Borrow { place; mode = Language.Mode.Mut; origin; _ } -> note origin place
+        | Borrow { mode = Read | Own; _ } | Use _ | Take _ | Immediate _ -> ())
+      block.value
   in
   List.iter visit blocks;
   List.rev !changed
 
 let find_callee (statement : Tree.statement) : Mir.callee option =
   match statement.kind with
-  | Basic (Runtime (Call { call; _ } | Lend { call; _ })) -> Some call.callee
+  | Basic (Runtime (Call { call; _ })) -> Some call.callee
   | For { iteration = Pull { next; _ }; _ } -> Some next
   | Basic
       ( Runtime (Assign _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
       | Assign_specification _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _
       | Evaluated_assert _ )
   | For { iteration = Range _; _ }
-  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _
-    ->
+  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Provide _ | Resume _ | Jump _ ->
       None

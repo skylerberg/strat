@@ -55,7 +55,6 @@ module Code : sig
     | Misplaced_tuple
     | Misplaced_visibility
     | Misplaced_self
-    | Lends_without_mut
     | Repeated_clause
     | Cost_word
     | Loop_cost_bound
@@ -131,7 +130,7 @@ module Code : sig
     | Missing_mode
     | Redundant_mode
     | Wrong_mode
-    | Lent_value
+    | Misplaced_mut
     | Unknown_member
     | Ambiguous_method
     | Ambiguous_associated
@@ -240,8 +239,7 @@ module Code : sig
     | View_crosses_capability
     | Needs_owned
     | Data_race
-    | Lent_part_escapes
-    | Lends_other_parameter
+    | Borrow_escapes
     | Needs_lent_mut
     | Task_outlives_view
     | Undeclared_change

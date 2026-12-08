@@ -145,7 +145,7 @@ let has_bound lookups ~list_bounds type_ trait =
     (fun (bound : Types.trait_reference) -> Path.equal bound.trait trait)
     (list_known_bounds lookups ~list_bounds type_)
 
-type property = Types.property = Copyable | Plain | View | Holds_function
+type property = Types.property = Copyable | Plain | View | Holds_mut | Holds_function
 type occurrence = Environment.occurrence = In_place | Indirect | Function_parameter
 type requirement = Environment.requirement = Never | Requires of Types.ty list
 type exposure = Environment.exposure = Always | If_any of Types.ty list
@@ -162,6 +162,7 @@ let empty : Environment.type_facts =
     copyable = Requires [];
     plain = Requires [];
     view = If_any [];
+    holds_mut = If_any [];
     holds_function = If_any [];
     contains = [];
   }
@@ -175,6 +176,7 @@ let find_stored_conditions (facts : Environment.type_facts) = function
   | Copyable -> of_requirement facts.copyable
   | Plain -> of_requirement facts.plain
   | View -> of_exposure facts.view
+  | Holds_mut -> of_exposure facts.holds_mut
   | Holds_function -> of_exposure facts.holds_function
 
 let list_type_arguments arguments =
@@ -216,7 +218,7 @@ let rec compute_conditions lookups ~facts_of ~resolve ~compute_leaf ?(in_progres
   | Types.Never | Types.Integer -> Some []
   | Types.Error _ | Types.Hole | Types.Variable _ -> Some [ type_ ]
   | Types.Function _ -> (
-      match property with View | Holds_function -> None | Copyable | Plain -> Some [])
+      match property with View | Holds_function -> None | Copyable | Plain | Holds_mut -> Some [])
   | Types.Tuple elements -> combine_each elements
   | Types.Parameter _ | Types.Projection _ -> (
       match strip_projections type_ with
@@ -224,10 +226,16 @@ let rec compute_conditions lookups ~facts_of ~resolve ~compute_leaf ?(in_progres
       | _ -> compute_leaf type_)
   | Types.Named { path; arguments } -> (
       match (Well_known.find_builtin_type path, property) with
-      | Some Storage, Plain | Some View, View | Some Handle, (Copyable | Plain) -> None
+      | Some Storage, Plain
+      | Some View, View
+      | Some Mut, (Copyable | Plain | Holds_mut)
+      | Some Handle, (Copyable | Plain) ->
+          None
       | Some Shared, Copyable -> Some []
       | Some Shared, Plain -> None
-      | Some Shared, View | Some (Shared | View), Holds_function ->
+      | Some Shared, (View | Holds_mut)
+      | Some (Shared | View | Mut), Holds_function
+      | Some Mut, View ->
           combine_each (list_type_arguments arguments)
       | Some (Storage | Array), _ -> combine_each (list_type_arguments arguments)
       | Some _, _ -> Some []
@@ -369,6 +377,7 @@ let compute_facts lookups ~facts_of (interface : Types.type_interface) : Environ
         copyable = to_requirement (find_owned_conditions Copyable);
         plain = to_requirement (find_owned_conditions Plain);
         view = to_exposure (find_conditions View field_types);
+        holds_mut = to_exposure (find_conditions Holds_mut field_types);
         holds_function = to_exposure (find_conditions Holds_function field_types);
         contains =
           List.sort_uniq compare
@@ -441,14 +450,15 @@ let decide_property (lookups : Lookups.t) ~list_bounds ~normalize property type_
       | Copyable ->
           is_bounded (Well_known.make_path Copyable) || is_bounded (Well_known.make_path Plain)
       | Plain -> is_bounded (Well_known.make_path Plain)
-      | View -> ( match strip_projections type_ with Types.Parameter _ -> true | _ -> false)
+      | View | Holds_mut -> (
+          match strip_projections type_ with Types.Parameter _ -> true | _ -> false)
       | Holds_function -> true
     in
     if adds_nothing then Some [] else None
   in
   compute_decision
     ~is_conjunction:
-      (match property with Copyable | Plain -> true | View | Holds_function -> false)
+      (match property with Copyable | Plain -> true | View | Holds_mut | Holds_function -> false)
     (compute_conditions lookups ~facts_of:lookups.read_type_facts ~resolve:normalize ~compute_leaf
        property (normalize type_))
 
@@ -456,9 +466,12 @@ let decide_storable (lookups : Lookups.t) ~list_bounds ~normalize type_ =
   let compute_leaf type_ =
     if has_bound lookups ~list_bounds type_ (Well_known.make_path Storable) then Some [] else None
   in
-  compute_decision ~is_conjunction:true
-    (compute_conditions lookups ~facts_of:lookups.read_type_facts ~resolve:normalize ~compute_leaf
-       View (normalize type_))
+  let check property =
+    compute_decision ~is_conjunction:true
+      (compute_conditions lookups ~facts_of:lookups.read_type_facts ~resolve:normalize ~compute_leaf
+         property (normalize type_))
+  in
+  match check View with Holds -> check Holds_mut | (Fails | Depends_on _) as decision -> decision
 
 let collect_contents (lookups : Lookups.t) ~normalize type_ =
   walk_contents lookups ~facts_of:lookups.read_type_facts ~resolve:normalize (fst (normalize type_))

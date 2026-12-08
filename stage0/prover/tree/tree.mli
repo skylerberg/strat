@@ -13,7 +13,7 @@ and specification =
   | Result
   | Entry of Mir.local
   | Visited
-  | Final_result
+  | Final of Mir.operand
   | Identical of Mir.operand * Mir.operand
   | Applied of {
       function_ : specification_function;
@@ -129,7 +129,6 @@ and statement_kind =
       body : block;
     }
   | Resume of { winner : Mir.local; exits : early_exit list }
-  | Yield of Mir.operand
   | Jump of jump
 
 and jump =

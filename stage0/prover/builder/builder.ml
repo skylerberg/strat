@@ -44,7 +44,7 @@ module In_order = struct
         List.for_all
           (function
             | Mir.Field _ | Mir.Tuple_element _ -> true
-            | Mir.Variant_field _ | Mir.Element _ | Mir.Range _ -> false)
+            | Mir.Variant_field _ | Mir.Deref | Mir.Element _ | Mir.Range _ -> false)
           place.projections
     | Constant _ | Literal _ -> false
 
@@ -112,7 +112,7 @@ let rec runs_code (place : Core.place) =
   match place with
   | Local _ | Constant _ -> false
   | Field { base; _ } -> runs_code base
-  | Element _ | Range _ | Lent _ | Temporary _ -> true
+  | Element _ | Range _ | Deref _ | Temporary _ -> true
 
 let rec is_function_expression (written : Core.expression) =
   match written.kind with
@@ -137,7 +137,7 @@ and list_extended_by_block (body : Core.block) =
 
 and list_extended_by (value : Core.expression) =
   match value.kind with
-  | Use base -> list_extended_by_base base
+  | Use base | Borrow_mut base -> list_extended_by_base base
   | Construct { fields; _ } -> List.concat_map (fun (_, field) -> list_extended_by field) fields
   | Record_update { base; updates } ->
       list_extended_by base @ List.concat_map (fun (_, update) -> list_extended_by update) updates
@@ -165,7 +165,8 @@ and list_extended_by_base (base : Core.place) =
   match base with
   | Temporary written -> written.id :: list_extended_by written
   | Field { base; _ } | Element { base; _ } | Range { base; _ } -> list_extended_by_base base
-  | Local _ | Constant _ | Lent _ -> []
+  | Local _ | Constant _ -> []
+  | Deref { base; _ } -> list_extended_by_base base
 
 let list_names (written : Core.expression) =
   let names = ref [] in
@@ -245,6 +246,9 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
     | Use place_ ->
         let* place_ = lower_place builder place_ in
         Some (Mir.Use { place = place_; type_ = node.type_; origin = node.origin })
+    | Borrow_mut place_ ->
+        let* place_ = lower_place builder place_ in
+        Some (Mir.Borrow { place = place_; type_ = node.type_; mode = Mut; origin = node.origin })
     | Copy copied ->
         let* copied = lower_operand builder Read copied in
         hold (Copy copied)
@@ -478,7 +482,9 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
         Emitter.hold_specification builder node.type_ origin (Map entries)
     | Result -> Emitter.hold_specification builder node.type_ origin Result
     | Visited -> Emitter.hold_specification builder node.type_ origin Visited
-    | Final_result -> Emitter.hold_specification builder node.type_ origin Final_result
+    | Final inner ->
+        let* inner = lower_expression builder inner in
+        Emitter.hold_specification builder node.type_ origin (Final inner)
     | Old inner -> Emitter.run_in_old builder (fun () -> lower_expression builder inner)
     | Identical (first, second) ->
         let* first, second = evaluate_pair builder first second in
@@ -592,7 +598,9 @@ and lower_place builder (written : Core.place) : Mir.place option =
                   sequence = Core_walk.compute_place_type sequence_place;
                   origin;
                 }))
-    | Lent lending -> lower_lent builder lending ~duration:Mir.Rest_of_statement
+    | Deref { base; _ } ->
+        let* base = lower_place builder base in
+        Some (project base Deref)
     | Temporary { kind = Literal value; type_; _ } -> Some (make_literal_place value type_)
     | Temporary written ->
         let* value = lower_expression builder written in
@@ -606,21 +614,6 @@ and lower_held_expression builder (value : Core.expression) =
   Option.map
     (fun operand -> Emitter.hold_operand builder operand value.type_ value.origin)
     (lower_expression builder value)
-
-and lower_lent builder (lending : Core.expression) ~duration : Mir.place option =
-  match lending.kind with
-  | Call ({ is_lending = true; _ } as called) ->
-      let* call = lower_call builder called ~node:lending.id ~origin:lending.origin in
-      let part = Emitter.allocate_local builder (Lent Mut) lending.type_ lending.origin in
-      Emitter.add_lent_part builder part;
-      Emitter.emit_runtime builder (Lend { part; call }) lending.origin;
-      (match call.arguments with
-      | { value = (Borrow _ | Use _) as receiver; _ } :: _ ->
-          ignore (Emitter.start_loan builder receiver Mut duration lending.origin)
-      | _ -> ());
-      Some (Emitter.make_local_place part)
-  | Call _ -> raise_bug "a lent place whose call does not lend"
-  | _ -> raise_bug "a lent place that is not a call"
 
 and lower_function_expression builder (node : Core.expression) ~is_argument :
     (Mir.operand * Mir.function_argument) option =
@@ -1496,11 +1489,7 @@ and lower_statement builder (node : Core.statement) =
                     by_bit_vector = Option.is_some by;
                     reason = Written;
                   }))
-            origin
-      | Yield written -> (
-          match lower_place builder written with
-          | Some part -> Emitter.emit builder (Yield (make_borrow written part Mut)) origin
-          | None -> ()))
+            origin)
 
 and bind_or_match ?matched ?owned builder (pattern : Core.pattern) place ~origin =
   match matched with
@@ -1602,11 +1591,17 @@ and lower_loop_element builder (element : Core.place) ~mode ~count :
     | None -> raise_bug "a loop over elements whose collection no call borrows"
   in
   match element with
-  | Lent lending -> (
-      let* part = lower_lent builder lending ~duration:Loop_body in
-      match part.root with
-      | Local local -> from_call local
-      | Constant _ | Literal _ -> raise_bug "a loop over elements that a constant lends")
+  | Deref { base = Temporary ({ kind = Call called; _ } as borrowing); _ } ->
+      let* call = lower_call builder called ~node:borrowing.id ~origin:borrowing.origin in
+      let part = Emitter.allocate_temporary builder borrowing.type_ borrowing.origin in
+      Emitter.emit_runtime builder
+        (Call { destination = Some (Emitter.make_local_place part); call })
+        borrowing.origin;
+      (match call.arguments with
+      | { value = (Borrow _ | Use _) as receiver; _ } :: _ ->
+          ignore (Emitter.start_loan builder receiver Mut Loop_body borrowing.origin)
+      | _ -> ());
+      Option.map (fun (place, elements) -> (project place Deref, elements)) (from_call part)
   | Temporary ({ kind = Call called; _ } as viewing) ->
       let* call = lower_call builder called ~node:viewing.id ~origin:viewing.origin in
       let part = Emitter.allocate_temporary builder viewing.type_ viewing.origin in
@@ -1630,8 +1625,9 @@ and lower_loop_element builder (element : Core.place) ~mode ~count :
         ( place,
           { Prover_tree.element = Sequence_element { place; mode }; collection = sequence; count }
         )
-  | Local _ | Constant _ | Field _ | Range _ | Temporary _ ->
-      raise_bug "a loop over elements that are neither lent by a call nor elements of a sequence"
+  | Local _ | Constant _ | Field _ | Range _ | Deref _ | Temporary _ ->
+      raise_bug
+        "a loop over elements that are neither borrowed by a call nor elements of a sequence"
 
 and find_lent_place builder part =
   List.find_map
@@ -1639,18 +1635,12 @@ and find_lent_place builder part =
       match statement.kind with
       | Basic
           (Runtime
-             ( Lend
-                 {
-                   part = called;
-                   call =
-                     { arguments = { value = Borrow { place; _ } | Use { place; _ }; _ } :: _; _ };
-                 }
-             | Call
-                 {
-                   destination = Some { root = Local called; projections = [] };
-                   call =
-                     { arguments = { value = Borrow { place; _ } | Use { place; _ }; _ } :: _; _ };
-                 } ))
+             (Call
+                {
+                  destination = Some { root = Local called; projections = [] };
+                  call =
+                    { arguments = { value = Borrow { place; _ } | Use { place; _ }; _ } :: _; _ };
+                }))
         when called = part ->
           Some (Emitter.borrow_place builder place)
       | _ -> None)

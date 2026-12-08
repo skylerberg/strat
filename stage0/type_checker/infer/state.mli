@@ -1,9 +1,17 @@
 type binding = Parameter | Var | Let
-type local = { name : string; type_ : Types.ty; binding : binding; mode : Language.Mode.t }
+
+type local = {
+  name : string;
+  type_ : Types.ty;
+  binding : binding;
+  mode : Language.Mode.t;
+  is_mut_borrow : bool;
+}
+
 type lambda = { id : Syntax.id; modified : Syntax.id list }
 
 type env = {
-  output : Types.result option;
+  output : Types.ty option;
   specification : bool;
   self : Types.ty option;
   self_mode : Language.Mode.t;
@@ -102,8 +110,6 @@ type state = {
   mutable keyword_modes : (Syntax.id * Language.Mode.t) list;
   mutable places_without_keyword : (Syntax.id * Language.Mode.t) list;
   mutable mode_keywords : (Source.node_id * Source.node_id) list;
-  lent_parts : (Syntax.id, unit) Hashtbl.t;
-  lent_tails : (Syntax.id, unit) Hashtbl.t;
   mutable lambdas : lambda list;
   mutable unsolved : Catalog.reported option;
   mutable capability_constraints : subset_constraint list;
@@ -126,7 +132,6 @@ val contains : state -> outer:Syntax.id -> inner:Syntax.id -> bool
 val compare_in_source_order : state -> Syntax.id -> Syntax.id -> int
 val raise_bug : ('a, unit, string, 'b) format4 -> 'a
 val make_error_type : state -> Catalog.Inference.t -> Types.ty
-val mark_lent_tails : state -> Syntax.expression -> unit
 val read_current_frame : state -> frame
 val record : state -> Syntax.expression -> Types.ty -> unit
 val note_compiled_expression : state -> env -> Syntax.expression -> unit
@@ -197,10 +202,25 @@ val decide_property :
   state -> Interface.Properties.property -> Types.ty -> Interface.Properties.decision
 
 val diverges : is_never:(Syntax.expression -> bool) -> Syntax.statement -> bool
-val declare : state -> Syntax.name -> Types.ty -> binding:binding -> mode:Language.Mode.t -> unit
+
+val declare :
+  ?is_mut_borrow:bool ->
+  state ->
+  Syntax.name ->
+  Types.ty ->
+  binding:binding ->
+  mode:Language.Mode.t ->
+  unit
 
 val declare_compiled :
-  state -> env -> Syntax.name -> Types.ty -> binding:binding -> mode:Language.Mode.t -> unit
+  ?is_mut_borrow:bool ->
+  state ->
+  env ->
+  Syntax.name ->
+  Types.ty ->
+  binding:binding ->
+  mode:Language.Mode.t ->
+  unit
 
 val find_target : state -> Syntax.name -> Resolve.target option
 val find_head : state -> Syntax.expression -> Resolve.head option

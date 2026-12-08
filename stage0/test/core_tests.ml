@@ -31,7 +31,7 @@ let rec show_access_path (place : Core.place) =
       ^ Option.fold ~none:"" ~some:show_expression stop
       ^ "]"
   | Constant { path; _ } -> Path.show path
-  | Lent call -> "lent " ^ show_expression call
+  | Deref { base; _ } -> "*" ^ show_access_path base
   | Temporary value -> "temporary " ^ show_expression value
 
 and show_expression (node : Core.expression) =
@@ -413,20 +413,14 @@ let () =
           forms)
 
 let () =
-  expect "a lending function whose body is `todo` evaluates the `todo` and yields nothing"
-    Fixtures.Core.lending_function_whose_body_is_todo
+  expect "a function returning `mut` whose body is `todo` has `todo` as its value"
+    Fixtures.Core.mut_borrow_function_whose_body_is_todo
     (fun form ->
       match form.definition with
-      | Function { body = Some body; _ } ->
-          List.map
-            (fun (statement : Core.statement) ->
-              match statement.kind with
-              | Evaluate { kind = Todo; _ } -> "evaluate todo"
-              | Yield _ -> "yield"
-              | _ -> "another statement")
-            body.statements
+      | Function { body = Some { statements = []; value = Some { kind = Todo; _ }; _ }; _ } ->
+          [ "todo" ]
       | _ -> [])
-    [ "evaluate todo" ]
+    [ "todo" ]
 
 let () =
   let text = Fixtures.Core.described_both in

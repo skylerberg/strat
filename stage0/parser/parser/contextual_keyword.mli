@@ -27,7 +27,6 @@ type t =
   | Derives
   | Ensures
   | Invariant
-  | Lends
   | Modifies
   | Requires
   | Unless

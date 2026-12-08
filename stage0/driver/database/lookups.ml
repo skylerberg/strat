@@ -66,6 +66,11 @@ let make_interface_with (database : Tracker.t) (recorder : Tracker.recorder) ~is
     read_interface;
     read_scope = (fun key -> (of_key elaborated key Tracker.read_value).scope);
     read_type_facts = (fun path -> of_path Facts.type_facts.whole path Tracker.read_value);
+    find_type_facts =
+      (fun path ->
+        match of_path Facts.type_facts.whole path Tracker.find with
+        | Some (Value facts) -> Some facts
+        | Some (Failed | Blocked) | None -> None);
     find_grant =
       (fun package dependency ->
         Tracker.find_value database recorder Facts.grant.whole package
@@ -209,6 +214,7 @@ let memoize_interface (interface : Interface.Lookups.t) : Interface.Lookups.t =
     read_interface = memoize interface.read_interface;
     read_scope = memoize interface.read_scope;
     read_type_facts = memoize interface.read_type_facts;
+    find_type_facts = memoize interface.find_type_facts;
     find_grant = (fun package dependency -> find_grant (package, dependency));
     find_key = memoize interface.find_key;
     find_container = memoize interface.find_container;

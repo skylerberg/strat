@@ -6,7 +6,6 @@ type exit =
   | Continues of State.symbolic_state
   | Leaves_iteration of { loop : Mir.node; symbolic_state : State.symbolic_state }
   | Leaves_branch of { task : Mir.task; exit : Forks.exit }
-  | Lends of State.lent_part
 
 type run = {
   infos : Mir.local_info array;
@@ -38,7 +37,6 @@ let map_exit update = function
       Leaves_iteration { loop; symbolic_state = update symbolic_state }
   | Leaves_branch { task; exit } ->
       Leaves_branch { task; exit = { exit with exited = update exit.exited } }
-  | Lends lent -> Lends { lent with lent_state = update lent.lent_state }
 
 let read_iteration run ~loop ~havoc_other_iterations read =
   let ended, exits = collect_exits run read in
@@ -50,9 +48,6 @@ let read_iteration run ~loop ~havoc_other_iterations read =
         | Breaks symbolic_state -> (ends, havoc_other_iterations symbolic_state :: breaks)
         | Leaves_iteration { loop = left; symbolic_state } when left = loop ->
             (ends, havoc_other_iterations symbolic_state :: breaks)
-        | Lends lent ->
-            leave run (Lends { lent with lent_state = havoc_other_iterations lent.lent_state });
-            (ends, breaks)
         | Returns _ | Leaves_iteration _ | Leaves_branch _ ->
             leave run exit;
             (ends, breaks))
@@ -60,8 +55,8 @@ let read_iteration run ~loop ~havoc_other_iterations read =
   in
   (List.rev ends @ Option.to_list ended, List.rev breaks)
 
-let resolve_callee (symbolic_state : State.symbolic_state) (callee : Mir.callee) ~is_lending =
-  Callee.resolve symbolic_state callee.target ~is_lending ~uses:callee.uses
+let resolve_callee (symbolic_state : State.symbolic_state) (callee : Mir.callee) =
+  Callee.resolve symbolic_state callee.target ~uses:callee.uses
 
 let rec compute_place_type (symbolic_state : State.symbolic_state) run (place : Mir.place) =
   match place.Mir.projections with
@@ -94,6 +89,7 @@ let rec compute_place_type (symbolic_state : State.symbolic_state) run (place : 
       | Field field -> find_field_type None field
       | Tuple_element index -> find_field_type None (string_of_int index)
       | Variant_field { variant; field } -> find_field_type (Some variant) field
+      | Deref -> Types.strip_mut base_type
       | Element _ -> Intrinsics.find_sequence_element symbolic_state base_type
       | Range _ -> (
           match Types.strip_view base_type with
@@ -170,6 +166,7 @@ let rec read_resolved (symbolic_state : State.symbolic_state) run (place : Mir.p
           | Field field -> project_field None field
           | Tuple_element index -> project_field None (string_of_int index)
           | Variant_field { variant; field } -> project_field (Some variant) field
+          | Deref -> project_field None "current"
           | Element { node; index; origin; _ } ->
               Intrinsics.read_sequence_element symbolic_state base_type term
                 (read_index symbolic_state run index)
@@ -241,6 +238,7 @@ let write_resolved (symbolic_state : State.symbolic_state) run (place : Mir.plac
         | Field field -> replace_part None field
         | Tuple_element index -> replace_part None (string_of_int index)
         | Variant_field { variant; field } -> replace_part (Some variant) field
+        | Deref -> replace_part None "current"
         | Element { node; index; origin; _ } ->
             let index = read_index symbolic_state run index in
             let replaced =
@@ -265,7 +263,11 @@ let write_resolved (symbolic_state : State.symbolic_state) run (place : Mir.plac
     if place.Mir.projections = [] then new_value
     else rebuild [] (read_root symbolic_state run place.Mir.root) place.Mir.projections
   in
-  State.bind symbolic_state (Locals.make_key run.infos local)
+  let key = Locals.make_key run.infos local in
+  let symbolic_state =
+    if place.Mir.projections = [] then State.clear_mut_moved symbolic_state key else symbolic_state
+  in
+  State.bind symbolic_state key
     (Encoding.substitute_type symbolic_state run.infos.(local).type_)
     whole
 
@@ -414,6 +416,132 @@ let read_operand (symbolic_state : State.symbolic_state) run (operand : Mir.oper
 let compute_operand_type (symbolic_state : State.symbolic_state) operand =
   Encoding.substitute_type symbolic_state (Mir.extract_operand_type operand)
 
+let holds_mut (symbolic_state : State.symbolic_state) ty =
+  Interface.Impls.holds_mut symbolic_state.environment.lookups.interface
+    ~list_bounds:symbolic_state.environment.bounds ty
+
+let extract_mut_move_path (projections : Mir.projection list) =
+  let rec collect steps = function
+    | [] -> Some (List.rev steps)
+    | Mir.Field field :: rest -> collect (field :: steps) rest
+    | Mir.Tuple_element index :: rest -> collect (string_of_int index :: steps) rest
+    | Mir.Variant_field { variant; field } :: rest -> collect (field :: variant :: steps) rest
+    | (Mir.Deref | Mir.Element _ | Mir.Range _) :: _ -> None
+  in
+  collect [] projections
+
+let read_value_operand (symbolic_state : State.symbolic_state) run (operand : Mir.operand) =
+  match operand with
+  | Borrow { place; mode = Mut; type_; origin } ->
+      let ty = Encoding.substitute_type symbolic_state type_ in
+      if Types.is_mut ty then begin
+        let inner = Types.strip_mut ty in
+        let current = read_place symbolic_state run place in
+        if symbolic_state.makes_obligations then
+          Validity.check_valid symbolic_state
+            (Facts.locate symbolic_state origin)
+            inner current ~moment:Part_borrowed;
+        let final_value = Encoding.arrive symbolic_state "prophecy" inner in
+        Validity.assume_valid symbolic_state inner final_value;
+        let symbolic_state = write_place symbolic_state run place final_value in
+        ( symbolic_state,
+          Logic.Apply (Encoding.make_constructor_symbol ty None, [ current; final_value ]) )
+      end
+      else (symbolic_state, read_place symbolic_state run place)
+  | Use { place; type_; _ } | Take { place; type_; _ } ->
+      let ty = Encoding.substitute_type symbolic_state type_ in
+      let term = read_place symbolic_state run place in
+      let symbolic_state =
+        if holds_mut symbolic_state ty then
+          match (place.root, extract_mut_move_path place.projections) with
+          | Local local, Some path ->
+              State.mark_mut_moved symbolic_state (Locals.make_key run.infos local) path
+          | _ -> symbolic_state
+        else symbolic_state
+      in
+      (symbolic_state, term)
+  | Borrow { mode = Read | Own; _ } | Immediate _ ->
+      (symbolic_state, read_operand symbolic_state run operand)
+
+let read_value_operands (symbolic_state : State.symbolic_state) run operands =
+  let symbolic_state, terms =
+    List.fold_left
+      (fun (symbolic_state, terms) operand ->
+        let symbolic_state, term = read_value_operand symbolic_state run operand in
+        (symbolic_state, term :: terms))
+      (symbolic_state, []) operands
+  in
+  (symbolic_state, List.rev terms)
+
+let rec is_prefix_path prefix path =
+  match (prefix, path) with
+  | [], _ -> true
+  | first :: prefix, second :: path -> first = second && is_prefix_path prefix path
+  | _ :: _, [] -> false
+
+let resolve_dead_borrows (symbolic_state : State.symbolic_state) run (local : Mir.local) =
+  let info = run.infos.(local) in
+  let ty = Encoding.substitute_type symbolic_state info.type_ in
+  if holds_mut symbolic_state ty then
+    let key = Locals.make_key run.infos local in
+    match Locals.find_opt key symbolic_state.locals with
+    | None -> ()
+    | Some term ->
+        let moved = Option.value ~default:[] (Locals.find_opt key symbolic_state.moved_mut_paths) in
+        let rec visit (state : State.symbolic_state) ty term path =
+          let moved_conditions =
+            List.filter_map
+              (fun (cond, moved_path) -> if is_prefix_path moved_path path then Some cond else None)
+              moved
+          in
+          let state =
+            match moved_conditions with
+            | [] -> state
+            | conditions -> State.restrict state (Logic.not_ (Logic.disjunction conditions))
+          in
+          if not (State.is_unreachable state) then
+            if Types.is_mut ty then begin
+              let inner = Types.strip_mut ty in
+              let current = Encoding.select_field state.environment ty None "current" term in
+              let final_value = Encoding.select_field state.environment ty None "final" term in
+              if state.makes_obligations then
+                Validity.check_valid state (Facts.locate state info.origin) inner current
+                  ~moment:When_borrow_ends;
+              Facts.assume state (Logic.equal final_value current)
+            end
+            else if holds_mut state ty then
+              match Encoding.find_constructors state.environment ty with
+              | Some constructors ->
+                  List.iter
+                    (fun (variant, fields) ->
+                      if List.exists (fun (_, field_type) -> holds_mut state field_type) fields then
+                        let variant_state =
+                          match variant with
+                          | None -> state
+                          | Some name ->
+                              State.restrict state
+                                (Encoding.test_variant state.environment state.query ty name term)
+                        in
+                        if not (State.is_unreachable variant_state) then
+                          List.iter
+                            (fun (field, field_type) ->
+                              if holds_mut variant_state field_type then
+                                let field_term =
+                                  Encoding.select_field variant_state.environment ty variant field
+                                    term
+                                in
+                                let step =
+                                  match variant with
+                                  | None -> [ field ]
+                                  | Some name -> [ name; field ]
+                                in
+                                visit variant_state field_type field_term (path @ step))
+                            fields)
+                    constructors
+              | None -> ()
+        in
+        visit symbolic_state ty term []
+
 let find_operand_origin : Mir.operand -> Source.origin option = function
   | Use { origin; _ } | Borrow { origin; _ } | Take { origin; _ } -> Some origin
   | Immediate _ -> None
@@ -489,23 +617,11 @@ let read_call (symbolic_state : State.symbolic_state) run (call : Mir.call) ~res
                     read_operand reading run callee) )
         | _ -> None
       in
-      let callee = resolve_callee symbolic_state call.callee ~is_lending:false in
+      let callee = resolve_callee symbolic_state call.callee in
       let values = evaluate_call_values symbolic_state run ~at:call.origin callee call.arguments in
       Calls.apply_call symbolic_state
         { origin = call.origin; type_ = result_type }
         callee ~through values
-
-let read_lend (symbolic_state : State.symbolic_state) run part (call : Mir.call) =
-  let callee = resolve_callee symbolic_state call.callee ~is_lending:true in
-  let site : Invocation.site = { origin = call.origin; type_ = run.infos.(part).type_ } in
-  let values = evaluate_call_values symbolic_state run ~at:call.origin callee call.arguments in
-  Option.map
-    (fun ({ symbolic_state = after; result; end_lend } : Calls.applied) ->
-      let lent = write_place after run { root = Local part; projections = [] } result in
-      match end_lend with
-      | Some end_lend -> State.bind_lend lent (Locals.make_key run.infos part) end_lend
-      | None -> Facts.raise_bug "a `mut` lend that no call ends")
-    (Calls.apply_lend symbolic_state site callee ~through:None values)
 
 let compute_target_type (symbolic_state : State.symbolic_state) run (target : Mir.place) =
   match target with
@@ -549,7 +665,7 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
   let ty = Encoding.substitute_type symbolic_state site.type_ in
   let translate_operand = read_operand symbolic_state run in
   match value with
-  | Operand value -> (symbolic_state, translate_operand value)
+  | Operand value -> read_value_operand symbolic_state run value
   | Compare { comparison = compared; left; right } ->
       ( symbolic_state,
         Operations.compare_terms
@@ -600,11 +716,15 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
           ~arguments:(List.map find_operand_origin operands) ~fallback:(fun () ->
             Encoding.arrive symbolic_state "result" ty) )
   | Construct { variant; fields; type_ } ->
+      let symbolic_state, field_terms =
+        read_value_operands symbolic_state run (List.map snd fields)
+      in
       Values.apply_construct symbolic_state { site with type_ } variant
-        (List.map (fun (name, field) -> (name, translate_operand field)) fields)
+        (List.map2 (fun (name, _) term -> (name, term)) fields field_terms)
   | Tuple elements ->
+      let symbolic_state, element_terms = read_value_operands symbolic_state run elements in
       Values.apply_construct symbolic_state site None
-        (List.mapi (fun index element -> (string_of_int index, translate_operand element)) elements)
+        (List.mapi (fun index term -> (string_of_int index, term)) element_terms)
   | Array elements ->
       Values.apply_list_literal symbolic_state site (List.map translate_operand elements)
   | Lambda { body; _ } ->
@@ -637,7 +757,11 @@ and read_specification_value (symbolic_state : State.symbolic_state) run
       | None ->
           Facts.raise_bug "`%s` reads `visited` outside a loop's clause"
             (Names.show_key symbolic_state.source.key))
-  | Final_result -> (symbolic_state, Lending.read_final_result symbolic_state)
+  | Final operand ->
+      let ty = compute_operand_type symbolic_state operand in
+      ( symbolic_state,
+        Encoding.select_field symbolic_state.environment ty None "final" (translate_operand operand)
+      )
   | Identical (first, second) ->
       let first_value = translate_operand first and second_value = translate_operand second in
       Values.assume_extensional symbolic_state
@@ -655,7 +779,7 @@ and read_specification_value (symbolic_state : State.symbolic_state) run
   | Method_cost { metric; method_ } ->
       ( symbolic_state,
         Amounts.compute_method_cost symbolic_state metric
-          (Callee.resolve symbolic_state method_ ~is_lending:false ~uses:Types.no_capabilities) )
+          (Callee.resolve symbolic_state method_ ~uses:Types.no_capabilities) )
   | Map entries ->
       Values.apply_map_literal symbolic_state ~ty ~location
         (List.map
@@ -712,7 +836,7 @@ and read_block (symbolic_state : State.symbolic_state) run (block : Prover_tree.
   Option.map
     (fun after ->
       match block.value with
-      | Some value -> (after, read_operand after run value)
+      | Some value -> read_value_operand after run value
       | None -> Facts.raise_bug "a block with no value, whose end control reaches")
     (read_statements symbolic_state run block.statements)
 
@@ -788,7 +912,6 @@ and read_statement (symbolic_state : State.symbolic_state) run (statement : Prov
   | Provide { target; provided; body; _ } ->
       read_provide symbolic_state run statement.origin target provided body
   | Choose { target; choice } -> write_assignment run target (read_choice symbolic_state run choice)
-  | Yield part -> read_yield symbolic_state run statement part
   | Jump jump -> read_jump symbolic_state run statement jump
   | Fork { fork; branches } -> read_fork symbolic_state run statement.origin fork branches
   | Resume { winner; exits } -> read_resume symbolic_state run statement winner exits
@@ -851,31 +974,19 @@ and read_provide (symbolic_state : State.symbolic_state) run origin target provi
       let read = read_providing run ~refresh (fun () -> read_block inside_provide run body) in
       write_assignment run target (Option.map (fun (after, term) -> (refresh after, term)) read))
 
-and read_yield (symbolic_state : State.symbolic_state) run (statement : Prover_tree.statement)
-    (part : Mir.operand) =
-  match part with
-  | Borrow { place; _ } ->
-      let lent, after =
-        Lending.lend_part symbolic_state statement.origin
-          ~handed:(read_operand symbolic_state run part) ~write_back:(fun symbolic_state final ->
-            write_place symbolic_state run place final)
-      in
-      leave run (Lends lent);
-      Some after
-  | Use _ | Take _ | Immediate _ -> Facts.raise_bug "a lent part that is not a place"
-
 and read_jump (symbolic_state : State.symbolic_state) run (statement : Prover_tree.statement)
     (jump : Prover_tree.jump) =
   let location = Facts.locate symbolic_state statement.origin in
   (match jump with
   | Return returned ->
-      leave run
-        (Returns
-           {
-             symbolic_state;
-             returned = Option.map (read_operand symbolic_state run) returned;
-             return_origin = statement.origin;
-           })
+      let symbolic_state, returned =
+        match returned with
+        | Some value ->
+            let symbolic_state, term = read_value_operand symbolic_state run value in
+            (symbolic_state, Some term)
+        | None -> (symbolic_state, None)
+      in
+      leave run (Returns { symbolic_state; returned; return_origin = statement.origin })
   | Break -> leave run (Breaks symbolic_state)
   | Continue -> leave run (Continues symbolic_state)
   | Cancel { task; winner; number; returned } -> (
@@ -888,9 +999,10 @@ and read_jump (symbolic_state : State.symbolic_state) run (statement : Prover_tr
       let symbolic_state =
         match returned with
         | Some (value, local) ->
+            let symbolic_state, term = read_value_operand symbolic_state run value in
             State.bind symbolic_state (Locals.make_key run.infos local)
               (compute_operand_type symbolic_state value)
-              (read_operand symbolic_state run value)
+              term
         | None -> symbolic_state
       in
       match task with
@@ -913,29 +1025,12 @@ and read_fork (symbolic_state : State.symbolic_state) run origin fork
     compute_changes symbolic_state.environment run at [ branch ]
   in
   let read_branch index (branch : Prover_tree.block) ~passes_other_exits_on start =
-    let other_changes =
-      lazy
-        (List.concat
-           (List.mapi
-              (fun other other_branch ->
-                if other = index then [] else list_branch_changes other_branch start)
-              branches))
-    in
     let ended, exits = collect_exits run (fun () -> read_statements start run branch.statements) in
     ( ended,
       List.filter_map
         (fun exit ->
           match exit with
           | Leaves_branch { task; exit } when task = Mir.Branch { fork; index } -> Some exit
-          | Lends lent ->
-              if passes_other_exits_on then
-                leave run
-                  (Lends
-                     {
-                       lent with
-                       lent_state = Kernel.forget_changes lent.lent_state (Lazy.force other_changes);
-                     });
-              None
           | Returns _ | Breaks _ | Continues _ | Leaves_iteration _ | Leaves_branch _ ->
               if passes_other_exits_on then leave run exit;
               None)
@@ -1061,10 +1156,12 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loo
     match elements.element with
     | Sequence_element { mode; _ } -> mode
     | From_call part -> (
-        match run.infos.(part).kind with
-        | Lent mode -> mode
-        | Temporary -> Read
-        | Source _ -> Facts.raise_bug "a loop's element that no call gives")
+        if Types.is_mut run.infos.(part).type_ then Language.Mode.Mut
+        else
+          match run.infos.(part).kind with
+          | Lent mode -> mode
+          | Temporary -> Read
+          | Source _ -> Facts.raise_bug "a loop's element that no call gives")
   in
   let count_kept_by_iterations =
     Option.bind elements (fun (elements : Prover_tree.elements) ->
@@ -1119,7 +1216,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loo
           {
             cursor = make_passed_place run cursor;
             cursor_type = compute_place_type symbolic_state run cursor;
-            next = resolve_callee symbolic_state next ~is_lending:false;
+            next = resolve_callee symbolic_state next;
             next_origin;
           }
   in
@@ -1134,7 +1231,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loo
         Option.map
           (fun (elements : Prover_tree.elements) ->
             match elements.element with
-            | From_call part -> run.infos.(part).type_
+            | From_call part -> Types.strip_mut run.infos.(part).type_
             | Sequence_element { place; _ } -> compute_place_type symbolic_state run place)
           elements;
       invariant_count = count_kept_by_iterations;
@@ -1164,7 +1261,6 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loo
                               ~default:symbolic_state
                           in
                           match statement.kind with
-                          | Basic (Runtime (Lend { part; _ }))
                           | Basic
                               (Runtime
                                  (Call
@@ -1201,7 +1297,8 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Prover_t
            target = { root = Local local; projections = [] };
            value = Operand (Borrow { place; mode = Mut; _ });
            _;
-         }) ->
+         })
+    when not (Types.is_mut run.infos.(local).type_) ->
       let key = Locals.make_key run.infos local in
       Some
         (State.bind_alias symbolic_state key
@@ -1255,26 +1352,8 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Prover_t
                   term ~moment
             | _ -> ())
           locals;
-      let symbolic_state =
-        List.fold_left
-          (fun (symbolic_state : State.symbolic_state) local ->
-            match Locals.find_opt (Locals.make_key run.infos local) symbolic_state.lends with
-            | Some lent ->
-                let final =
-                  read_place
-                    (State.without_obligations symbolic_state)
-                    run
-                    { root = Local local; projections = [] }
-                in
-                List.fold_left
-                  (fun symbolic_state (lent_on, write_back) ->
-                    Kernel.when_ symbolic_state lent_on (fun lent -> write_back lent final))
-                  symbolic_state lent
-            | None -> symbolic_state)
-          symbolic_state (List.rev locals)
-      in
+      List.iter (resolve_dead_borrows symbolic_state run) (List.rev locals);
       Some (State.drop_locals symbolic_state (List.map (Locals.make_key run.infos) locals))
-  | Runtime (Lend { part; call }) -> read_lend symbolic_state run part call
   | Runtime (Assert condition) ->
       Assertions.check_assertion symbolic_state ~origin:statement.origin ~bit_vector:None
         (read_operand symbolic_state run condition);
@@ -1434,8 +1513,7 @@ let read_body (start : State.symbolic_state) ~(lambdas : Prover_tree.body array)
       List.fold_left
         (fun (body_exits : State.body_exits) exit ->
           match exit with
-          | Returns returned -> { body_exits with returns = returned :: body_exits.returns }
-          | Lends lent -> { body_exits with lends = lent :: body_exits.lends }
+          | Returns returned -> { State.returns = returned :: body_exits.returns }
           | Breaks _ | Continues _ | Leaves_iteration _ | Leaves_branch _ ->
               Facts.raise_bug "a jump that leaves a loop or a branch that is not around it")
-        { returns = []; lends = [] } exits
+        { State.returns = [] } exits

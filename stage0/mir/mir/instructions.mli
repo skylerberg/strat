@@ -30,6 +30,7 @@ and projection =
   | Field of string
   | Tuple_element of int
   | Variant_field of { variant : string; field : string }
+  | Deref
   | Element of { node : node; index : operand; sequence : Types.ty; origin : Source.origin }
   | Range of {
       node : node;
@@ -69,13 +70,7 @@ type provided = {
   origin : Source.origin;
 }
 
-type loan_duration =
-  | Loop_body
-  | Provide_body
-  | Rest_of_statement
-  | Operand_evaluation
-  | Alias_scope of source_local
-
+type loan_duration = Loop_body | Provide_body | Operand_evaluation
 type task = Branch of { fork : node; index : int } | Iteration of { loop : node }
 
 type iteration =
@@ -115,7 +110,6 @@ type rvalue =
 type basic =
   | Assign of { target : place; value : rvalue }
   | Call of { destination : place option; call : call }
-  | Lend of { part : local; call : call }
   | Live of local list
   | Dead of local list
   | Assert of operand

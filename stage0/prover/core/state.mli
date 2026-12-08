@@ -20,7 +20,6 @@ type contract = {
   trait_clauses : clauses option;
   restated_clauses : clauses list;
   is_logic_function : bool;
-  result_kind : [ `Returns | `Lends ];
 }
 
 type ruled_out = { capability : Types.capability; condition : Catalog.Prover.quoted list }
@@ -78,11 +77,10 @@ and symbolic_state = private {
   binders : (Logic.symbol * Logic.sort * Logic.term) list;
   substitution : Types.substitution;
   visited : Logic.term option;
-  final_result : Logic.term option;
   spent : (Costs.counter * Logic.term) list;
   conditional_counters : Costs.counter list;
   aliases : (Logic.term * Mir.place) list Locals.t;
-  lends : (Logic.term * (symbolic_state -> Logic.term -> symbolic_state)) list Locals.t;
+  moved_mut_paths : (Logic.term * string list) list Locals.t;
   callbacks : (Logic.term * (Types.function_type * known_function)) list;
   available : Types.capability_set;
   provided : Mir.provided list list;
@@ -92,7 +90,6 @@ and symbolic_state = private {
   obligation_condition : Types.condition;
   is_reading_callback : bool;
   terminates : bool;
-  lent_part_type : Types.ty option;
   definition_entry : definition_entry option;
   ghost_functions : Logic.symbol array;
 }
@@ -111,8 +108,7 @@ and function_exit = {
   return_origin : Source.origin;
 }
 
-and lent_part = { lent_state : symbolic_state; lent_origin : Source.origin }
-and body_exits = { returns : function_exit list; lends : lent_part list }
+and body_exits = { returns : function_exit list }
 
 type changed_part = {
   root : Locals.local;
@@ -203,13 +199,10 @@ val update_local : symbolic_state -> Locals.key -> Logic.term -> symbolic_state
 val snapshot_entry : symbolic_state -> symbolic_state
 val at_entry : symbolic_state -> symbolic_state
 val with_result : symbolic_state -> Logic.term option -> symbolic_state
-val with_final_result : symbolic_state -> Logic.term -> symbolic_state
 val with_visited : symbolic_state -> Logic.term option -> symbolic_state
 val bind_alias : symbolic_state -> Locals.key -> Types.ty -> Mir.place -> symbolic_state
-
-val bind_lend :
-  symbolic_state -> Locals.key -> (symbolic_state -> Logic.term -> symbolic_state) -> symbolic_state
-
+val mark_mut_moved : symbolic_state -> Locals.key -> string list -> symbolic_state
+val clear_mut_moved : symbolic_state -> Locals.key -> symbolic_state
 val drop_locals : symbolic_state -> Locals.key list -> symbolic_state
 
 val bind_callback :
@@ -246,7 +239,6 @@ val guard_validating : symbolic_state -> Types.ty -> symbolic_state
 val guard_instantiation : symbolic_state -> Path.t -> int -> symbolic_state
 val guard_requires : symbolic_state -> Path.t -> symbolic_state
 val with_definition_entry : symbolic_state -> definition_entry -> symbolic_state
-val with_lent_part_type : symbolic_state -> Types.ty -> symbolic_state
 val with_ghost_functions : symbolic_state -> Logic.symbol array -> symbolic_state
 
 val join_state :
@@ -255,8 +247,6 @@ val join_state :
   locals:Logic.term Locals.t ->
   types:Types.ty Locals.t ->
   aliases:(Logic.term * Mir.place) list Locals.t ->
-  lends:(Logic.term * (symbolic_state -> Logic.term -> symbolic_state)) list Locals.t ->
+  moved_mut_paths:(Logic.term * string list) list Locals.t ->
   spent:(Costs.counter * Logic.term) list ->
-  result:Logic.term option ->
-  final_result:Logic.term option ->
   symbolic_state

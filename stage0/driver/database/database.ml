@@ -601,7 +601,7 @@ let find_settled_item_outcome (database : t) fact item =
 let needs_run (database : t) item =
   (match find_item_outcome database Facts.test_key item with
     | Some (Blocked | Value (Error (Todo_types _))) -> false
-    | Some (Value (Ok _ | Error (Unsupported _)) | Failed) | None -> true)
+    | Some (Value (Ok _) | Failed) | None -> true)
   && (match find_item_outcome database Facts.lowered item with
     | Some (Value (Ok (Folded _))) -> false
     | Some (Value (Ok (Compiled _ | Evaluate _) | Error _) | Failed | Blocked) | None -> true)

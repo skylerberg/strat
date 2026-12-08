@@ -263,20 +263,30 @@ public fn list_application_diagnostics(
   for entry in applications {
     let origin = entry.node_id
     match entry.application {
-      TypeApplication(Named(definition, arguments)) =>
-        if find_type_interface(table, definition) is Some(type_interface) {
-          for item in list_bound_diagnostics(
-            table,
-            bounds,
-            origin,
-            definition,
-            type_interface.type_generics,
-            arguments,
-          )? {
-            mut diagnostics.push(item.copy())
+      TypeApplication(applied) => {
+        if applied is Named(definition, arguments) {
+          if find_type_interface(table, definition) is Some(type_interface) {
+            for item in list_bound_diagnostics(
+              table,
+              bounds,
+              origin,
+              definition,
+              type_interface.type_generics,
+              arguments,
+            )? {
+              mut diagnostics.push(item.copy())
+            }
           }
         }
-      TypeApplication(_) => {}
+        if find_invalid_mut_container(table, bounds, applied) is Some(container) {
+          mut diagnostics.push(
+            interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+              origin,
+              place: interface_diagnostics.MisplacedMutPlace.MutInContainer(type_value: own container),
+            ),
+          )
+        }
+      }
       TraitApplication(trait_reference) =>
         if find_trait_interface(table, trait_reference.trait_definition) is Some(trait_interface) {
           for item in list_bound_diagnostics(
@@ -484,7 +494,7 @@ fn check_method_location(
 
 fn list_signature_definitions(signature: types.Signature) -> List[names.DefinitionId] {
   var collected: List[names.DefinitionId] = []
-  collect_mentioned_definitions(types.extract_result_type(signature.output), mut collected)
+  collect_mentioned_definitions(signature.output, mut collected)
   for parameter in signature.parameters {
     collect_mentioned_definitions(parameter.type, mut collected)
   }
@@ -569,7 +579,7 @@ fn check_main(
     false
   }
   let exit_code = match signature.output {
-    Returns(Named(definition, arguments)) if arguments.is_empty() =>
+    Named(definition, arguments) if arguments.is_empty() =>
       names.is_well_known(well_known.Item.ExitCode, definition)
     _ => false
   }
@@ -1184,6 +1194,99 @@ fn check_amortized_clauses(
   }
 }
 
+fn check_function_type_mut_parameters(
+  table: InterfaceTable,
+  state: mut CheckingState,
+  bounds: Bounds,
+  origin: source.NodeId,
+  value_type: types.Type,
+)
+  uses Panic, RunForever
+{
+  match value_type {
+    Function(function_type) => {
+      for parameter in function_type.parameters {
+        if holds_mut_quiet(table, bounds, parameter.type) {
+          report_check(
+            mut state,
+            interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+              origin,
+              place: interface_diagnostics.MisplacedMutPlace.MutInParameter,
+            ),
+          )
+        }
+        check_function_type_mut_parameters(table, mut state, bounds, origin, parameter.type)
+      }
+      check_function_type_mut_parameters(table, mut state, bounds, origin, function_type.return_type)
+    }
+    Named(arguments, ..) => for argument in arguments {
+      if argument is Type(child) {
+        check_function_type_mut_parameters(table, mut state, bounds, origin, child)
+      }
+    }
+    Tuple(elements) => for element in elements {
+      check_function_type_mut_parameters(table, mut state, bounds, origin, element)
+    }
+    Projection(base, ..) => check_function_type_mut_parameters(table, mut state, bounds, origin, base)
+    Parameter(_) | Never | Integer | Variable(_) | Hole => {}
+  }
+}
+
+fn check_signature_mut_placement(
+  table: InterfaceTable,
+  state: mut CheckingState,
+  bounds: Bounds,
+  syntax_parameters: List[syntax.Node[syntax.Parameter]],
+  output_origin: Option[source.NodeId],
+  elaborated: types.Signature,
+  is_in_capability: Bool,
+)
+  uses Panic, RunForever
+{
+  var parameter_origins: List[source.NodeId] = []
+  for parameter in syntax_parameters {
+    if parameter.syntax is NamedParameter(type, ..) {
+      mut parameter_origins.push(type.id)
+    }
+  }
+  for parameter, origin in elaborated.parameters.zip(parameter_origins) {
+    if holds_mut_quiet(table, bounds, parameter.type) {
+      let place = if elaborated.is_proof_only {
+        interface_diagnostics.MisplacedMutPlace.MutInProofFunction
+      } else {
+        interface_diagnostics.MisplacedMutPlace.MutInParameter
+      }
+      report_check(
+        mut state,
+        interface_diagnostics.InterfaceDiagnostic.MisplacedMut(origin, place: own place),
+      )
+    }
+    check_function_type_mut_parameters(table, mut state, bounds, origin, parameter.type)
+  }
+  if output_origin is Some(origin) {
+    if holds_mut_quiet(table, bounds, elaborated.output) {
+      if is_in_capability {
+        report_check(
+          mut state,
+          interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+            origin,
+            place: interface_diagnostics.MisplacedMutPlace.MutInCapabilityMethod,
+          ),
+        )
+      } else if elaborated.is_proof_only && !types.contains_mut(elaborated.output) {
+        report_check(
+          mut state,
+          interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+            origin,
+            place: interface_diagnostics.MisplacedMutPlace.MutInProofFunction,
+          ),
+        )
+      }
+    }
+    check_function_type_mut_parameters(table, mut state, bounds, origin, elaborated.output)
+  }
+}
+
 fn check_definition(
   table: InterfaceTable,
   symbol_table: names.SymbolTable,
@@ -1198,11 +1301,12 @@ fn check_definition(
   uses Panic, RunForever
 {
   let visibility = state.declaration.visibility
+  let checking_bounds = list_checking_bounds(table, state)
   let app_diagnostics = list_application_diagnostics(
     table,
     declaration_table,
     state.declaration.module_path.package,
-    list_checking_bounds(table, state),
+    checking_bounds,
     table.read_elaborated(state.declaration.id).applications,
   )?
   for item in own app_diagnostics {
@@ -1215,6 +1319,20 @@ fn check_definition(
     match file_table.read_definition(state.declaration.id,
     ).syntax, table.read_interface(state.declaration.id) {
       Function(definition: (signature, ..), ..) | MethodDeclaration(signature), FunctionInterface(written) => {
+        let is_in_capability = declaration_table.read_declaration(container).kind == language.DefinitionKind.Capability
+        let output_origin = match signature.output {
+          Some(output_syntax) => Some(output_syntax.id)
+          None => None
+        }
+        check_signature_mut_placement(
+          table,
+          mut state,
+          checking_bounds,
+          syntax_parameters: signature.parameters,
+          output_origin: output_origin,
+          elaborated: written,
+          is_in_capability: is_in_capability,
+        )
         let name = names.extract_signature_name(signature).copy()
         let owner = match declaration_table.read_declaration(container).kind, table.read_interface(container) {
           Impl, ImplInterface(impl_interface) =>
@@ -1290,6 +1408,19 @@ fn check_definition(
   ).syntax, table.read_interface(state.declaration.id) {
     Function(definition: function_definition, ..), FunctionInterface(elaborated) => {
       let signature = function_definition.signature
+      let output_origin = match signature.output {
+        Some(output_syntax) => Some(output_syntax.id)
+        None => None
+      }
+      check_signature_mut_placement(
+        table,
+        mut state,
+        checking_bounds,
+        syntax_parameters: signature.parameters,
+        output_origin: output_origin,
+        elaborated: elaborated,
+        is_in_capability: false,
+      )
       let owner = member_table.find_owner(default_table, state.declaration.id)
       check_amortized_clauses(table, mut state, owner, signature.clauses)
       match signature.name {
@@ -1352,6 +1483,30 @@ fn check_definition(
                 member_kind: interface_diagnostics.MemberKind.FieldMember,
                 member_names: list_field_names(fields),
               )
+            }
+          }
+          if type_interface.shape is Sum(elaborated_variants) {
+            for syntax_variant, elaborated_variant in variants.zip(elaborated_variants) {
+              if syntax_variant.syntax.is_indirect {
+                match syntax_variant.syntax.fields, elaborated_variant.fields {
+                  Some(syntax_fields), Some(elaborated_fields) => {
+                    for syntax_field, elaborated_field in syntax_fields.zip(elaborated_fields) {
+                      if holds_mut_quiet(table, checking_bounds, elaborated_field.type) {
+                        report_check(
+                          mut state,
+                          interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+                            origin: syntax_field.syntax.type.id,
+                            place: interface_diagnostics.MisplacedMutPlace.MutInIndirectVariant(
+                              variant: syntax_variant.syntax.name.syntax.text.copy(),
+                            ),
+                          ),
+                        )
+                      }
+                    }
+                  }
+                  _, _ => {}
+                }
+              }
             }
           }
         }
@@ -1424,20 +1579,46 @@ fn check_definition(
         origin: name.id,
       )
     }
-    Constant(name: PlainName(plain_name), ..), ConstantInterface(constant) => {
-      var mentioned: List[names.DefinitionId] = []
-      collect_mentioned_definitions(constant.type, mut mentioned)
-      check_private_in_public(
-        symbol_table,
-        declaration_table,
-        mut state,
-        visibility,
-        own mentioned,
-        origin: plain_name.id,
-      )
+    Constant(name, type: written_type, ..), ConstantInterface(constant) => {
+      if holds_mut_quiet(table, checking_bounds, constant.type) {
+        report_check(
+          mut state,
+          interface_diagnostics.InterfaceDiagnostic.MisplacedMut(
+            origin: written_type.id,
+            place: interface_diagnostics.MisplacedMutPlace.MutInConstant,
+          ),
+        )
+      }
+      check_function_type_mut_parameters(table, mut state, checking_bounds, origin: written_type.id, value_type: constant.type)
+      match name {
+        PlainName(plain_name) => {
+          var mentioned: List[names.DefinitionId] = []
+          collect_mentioned_definitions(constant.type, mut mentioned)
+          check_private_in_public(
+            symbol_table,
+            declaration_table,
+            mut state,
+            visibility,
+            own mentioned,
+            origin: plain_name.id,
+          )
+        }
+        MemberName(head, ..) =>
+          check_method_location(symbol_table, member_table, default_table, mut state, head)
+      }
     }
     Constant(name: MemberName(head, ..), ..), _ =>
       check_method_location(symbol_table, member_table, default_table, mut state, head)
+    Theorem(parameters: theorem_parameters, ..), TheoremInterface(theorem_signature) =>
+      check_signature_mut_placement(
+        table,
+        mut state,
+        checking_bounds,
+        syntax_parameters: theorem_parameters,
+        output_origin: None,
+        elaborated: theorem_signature,
+        is_in_capability: false,
+      )
     Impl(trait, members, ..), ImplInterface(impl_interface) =>
       check_impl(
         table,

@@ -30,6 +30,7 @@ and projection =
   | Field of string
   | Tuple_element of int
   | Variant_field of { variant : string; field : string }
+  | Deref
   | Element of { node : node; index : operand; sequence : Types.ty; origin : Source.origin }
   | Range of {
       node : node;
@@ -69,13 +70,7 @@ type provided = {
   origin : Source.origin;
 }
 
-type loan_duration =
-  | Loop_body
-  | Provide_body
-  | Rest_of_statement
-  | Operand_evaluation
-  | Alias_scope of source_local
-
+type loan_duration = Loop_body | Provide_body | Operand_evaluation
 type task = Branch of { fork : node; index : int } | Iteration of { loop : node }
 
 type iteration =
@@ -115,7 +110,6 @@ type rvalue =
 type basic =
   | Assign of { target : place; value : rvalue }
   | Call of { destination : place option; call : call }
-  | Lend of { part : local; call : call }
   | Live of local list
   | Dead of local list
   | Assert of operand
@@ -143,11 +137,12 @@ let is_in_sequence (place : place) =
     (fun (projection : projection) ->
       match projection with
       | Element _ | Range _ -> true
-      | Field _ | Tuple_element _ | Variant_field _ -> false)
+      | Field _ | Tuple_element _ | Variant_field _ | Deref -> false)
     place.projections
 
 let rec list_leading_fields : projection list -> string list = function
   | Field field :: projections -> field :: list_leading_fields projections
+  | Deref :: projections -> list_leading_fields projections
   | (Tuple_element _ | Variant_field _ | Element _ | Range _) :: _ | [] -> []
 
 let append_fields (place : place) fields =
@@ -170,7 +165,7 @@ let classify_changed_part (changed : changed) =
     match List.drop (List.length fields) changed.place.projections with
     | [] -> changed.is_elements
     | (Element _ | Range _) :: _ -> true
-    | (Field _ | Tuple_element _ | Variant_field _) :: _ -> false )
+    | (Field _ | Tuple_element _ | Variant_field _ | Deref) :: _ -> false )
 
 let list_passed_changed_places ~list_modified origin callee position place =
   match list_modified callee position with
@@ -197,14 +192,25 @@ let list_call_changed_places ~list_modified origin (call : call) =
          | { mode = Mut; value = Take _ | Immediate _; _ } | { mode = Read | Own; _ } -> [])
        call.arguments)
 
+let list_operand_mut_borrows origin = function
+  | Borrow { place; mode = Language.Mode.Mut; _ } -> [ { origin; place; is_elements = false } ]
+  | Borrow _ | Use _ | Take _ | Immediate _ -> []
+
+let list_rvalue_mut_borrows origin = function
+  | Operand operand -> list_operand_mut_borrows origin operand
+  | Construct { fields; _ } ->
+      List.concat_map (fun (_, operand) -> list_operand_mut_borrows origin operand) fields
+  | Tuple operands | Array operands -> List.concat_map (list_operand_mut_borrows origin) operands
+  | Operation _ | Compare _ | Not _ | Is_variant _ | Convert _ | Copy _ | Function_value _
+  | Lambda _ | Value_parameter _ ->
+      []
+
 let list_basic_changed_places ~list_modified origin = function
-  | Assign { target; value = Operand (Borrow { place; mode = Language.Mode.Mut; _ }) } ->
-      [ { origin; place = target; is_elements = false }; { origin; place; is_elements = false } ]
-  | Assign { target; _ } -> [ { origin; place = target; is_elements = false } ]
+  | Assign { target; value } ->
+      { origin; place = target; is_elements = false } :: list_rvalue_mut_borrows origin value
   | Call { destination; call } ->
       (match destination with
         | Some target -> [ { origin; place = target; is_elements = false } ]
         | None -> [])
       @ list_call_changed_places ~list_modified origin call
-  | Lend { call; _ } -> list_call_changed_places ~list_modified origin call
   | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ -> []

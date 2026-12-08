@@ -210,9 +210,7 @@ let read_ensures (stated : parameter_contract) ~entries ~exits ~result =
 let find_named (symbolic_state : State.symbolic_state) path instantiation :
     State.known_function option =
   let callee =
-    Callee.resolve symbolic_state
-      (Function { path; instantiation })
-      ~is_lending:false ~uses:Types.no_capabilities
+    Callee.resolve symbolic_state (Function { path; instantiation }) ~uses:Types.no_capabilities
   in
   match callee.target with
   | Definition ({ contract = Some contract; substitution_of; type_arguments; _ } as definition) ->

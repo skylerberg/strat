@@ -164,9 +164,28 @@ let () =
       if
         List.exists
           (fun (statement : Mir.Graph.statement) ->
-            match statement.kind with Basic (Lend _) -> true | _ -> false)
+            match statement.kind with
+            | Basic
+                (Call
+                   {
+                     call =
+                       {
+                         callee =
+                           {
+                             target =
+                               ( Function
+                                   { path = Method { name = "element" | "element_mut"; _ }; _ }
+                               | Trait_method { name = "element" | "element_mut"; _ } );
+                             _;
+                           };
+                         _;
+                       };
+                     _;
+                   }) ->
+                true
+            | _ -> false)
           (list_statements body)
-      then Harness.fail "the loop lends its element through a call");
+      then Harness.fail "the loop fetches its element through a call");
   Harness.test "a loop over another collection reads each element from a call of its `element`"
     (fun () ->
       let body = (lower_graph Fixtures.Mir.for_loop_over_an_iterable_row).body in

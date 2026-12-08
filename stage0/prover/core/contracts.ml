@@ -189,7 +189,7 @@ let make_contract ?trait_clauses (environment : State.environment) path callee_c
   let signature = read_signature environment path in
   let is_logic_function =
     match signature with
-    | Some (signature : Types.signature) -> (
+    | Some (signature : Types.signature) ->
         (not
            (Types.exists_capability
               (function
@@ -204,11 +204,13 @@ let make_contract ?trait_clauses (environment : State.environment) path callee_c
              (fun (info : Types.parameter_info) ->
                info.mode <> Language.Mode.Mut && not (Types.may_modify_captures info.type_))
              signature.parameters
-        && match signature.receiver with Some (Mut, _) -> false | _ -> true)
+        && (match signature.receiver with Some (Mut, _) -> false | _ -> true)
+        && not
+             (Interface.Impls.holds_mut environment.lookups.interface
+                ~list_bounds:environment.bounds signature.output)
     | None -> false
   in
-  let result_kind = match signature with Some { output = Lends _; _ } -> `Lends | _ -> `Returns in
-  { State.callee_clauses; trait_clauses; restated_clauses = []; is_logic_function; result_kind }
+  { State.callee_clauses; trait_clauses; restated_clauses = []; is_logic_function }
 
 let select_precondition_clauses (contract : State.contract) =
   match contract.trait_clauses with
@@ -389,9 +391,6 @@ let mentions_result (clause : Prover_tree.formula) =
 
 let mentions_visited (clause : Prover_tree.formula) =
   mentions_specification clause (function Visited -> true | _ -> false)
-
-let mentions_final_result (clause : Prover_tree.formula) =
-  mentions_specification clause (function Final_result -> true | _ -> false)
 
 let find_promiser (source : State.source) =
   match source.key.path with

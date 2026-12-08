@@ -182,7 +182,7 @@ let check_ranges (context : Context.context) (graph : Mir.Graph.t) =
         List.iter
           (fun (statement : Mir.Graph.statement) ->
             match statement.kind with
-            | Basic (Call { call; _ } | Lend { call; _ }) -> check_call call
+            | Basic (Call { call; _ }) -> check_call call
             | Basic _ | Provide_start _ | Provide_end -> ())
           basic.statements)
       body.blocks

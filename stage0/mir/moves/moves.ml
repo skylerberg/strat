@@ -5,7 +5,7 @@ module Place_table = Hashtbl.Make (Structural_key.Make (struct
 end))
 
 let rec take_selected_projections : Mir.projection list -> Mir.projection list = function
-  | ((Field _ | Tuple_element _ | Variant_field _) as projection) :: rest ->
+  | ((Field _ | Tuple_element _ | Variant_field _ | Deref) as projection) :: rest ->
       projection :: take_selected_projections rest
   | (Element _ | Range _) :: _ | [] -> []
 
@@ -52,7 +52,7 @@ and list_index_uses ~is_moving (place : Mir.place) =
           List.concat_map
             (list_operand_uses ~is_moving ~by_value:false)
             (start :: Option.to_list stop)
-      | Field _ | Tuple_element _ | Variant_field _ -> [])
+      | Field _ | Tuple_element _ | Variant_field _ | Deref -> [])
     place.projections
 
 let read ~origin place = { place; origin; moves = false; operand = None; passed = None }
@@ -88,7 +88,6 @@ let list_uses ~is_moving (statement : Mir.Graph.statement) =
   | Basic (Call { destination; call }) ->
       list_call_uses ~is_moving call
       @ Option.fold ~none:[] ~some:(list_index_uses ~is_moving) destination
-  | Basic (Lend { call; _ }) -> list_call_uses ~is_moving call
   | Basic (Assert operand | Echo operand) -> list_operand_uses ~is_moving ~by_value:false operand
   | Provide_start { provided; _ } ->
       List.concat_map
@@ -97,14 +96,7 @@ let list_uses ~is_moving (statement : Mir.Graph.statement) =
         provided
   | Basic (Live _ | Dead _ | Loan_start _ | Loan_end _) | Provide_end -> []
 
-let list_yielded_uses ~is_moving ~owns : Mir.operand -> use list = function
-  | Borrow { place = { root = Local local; projections = [] } as place; type_; origin; _ } as
-    operand
-    when owns local ->
-      [ { place; origin; moves = is_moving type_; operand = Some operand; passed = None } ]
-  | operand -> list_operand_uses ~is_moving ~by_value:true operand
-
-let list_terminator_uses ~is_moving ~owns (basic : Mir.Graph.basic_block) =
+let list_terminator_uses ~is_moving (basic : Mir.Graph.basic_block) =
   let origin = basic.terminator_origin in
   let list_resumption_uses : Mir.Graph.resumption option -> use list = function
     | Some { winner; _ } -> [ read ~origin { root = Local winner; projections = [] } ]
@@ -118,7 +110,6 @@ let list_terminator_uses ~is_moving ~owns (basic : Mir.Graph.basic_block) =
   | For { iteration = Pull { cursor; _ }; resumption; _ } ->
       read ~origin cursor :: list_resumption_uses resumption
   | Fork { resumption; _ } -> list_resumption_uses resumption
-  | Yield { part; _ } -> list_yielded_uses ~is_moving ~owns part
   | Return (Some operand) | Cancel { returned = Some (operand, _); _ } ->
       list_operand_uses ~is_moving ~by_value:true operand
   | Goto _ | Join _ | Iteration_end _
@@ -141,7 +132,6 @@ let list_inits (statement : Mir.Graph.statement) : Mir.place list =
   match statement.kind with
   | Basic (Assign { target; _ }) -> [ target ]
   | Basic (Call { destination; _ }) -> Option.to_list destination
-  | Basic (Lend { part; _ }) -> [ { root = Local part; projections = [] } ]
   | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
   | Provide_start _ | Provide_end ->
       []
@@ -151,8 +141,7 @@ let list_ended (statement : Mir.Graph.statement) =
   | Basic (Dead locals) -> locals
   | Basic _ | Provide_start _ | Provide_end -> []
 
-let list_terminator_moves ~is_moving ~owns basic =
-  list_moved (list_terminator_uses ~is_moving ~owns basic)
+let list_terminator_moves ~is_moving basic = list_moved (list_terminator_uses ~is_moving basic)
 
 type t = {
   paths : path array;
@@ -250,7 +239,7 @@ let apply analysis state statement =
 
 let apply_terminator_moves analysis state basic =
   apply_effects analysis state
-    ~moves:(list_terminator_moves ~is_moving:analysis.is_moving ~owns:analysis.is_owner basic)
+    ~moves:(list_terminator_moves ~is_moving:analysis.is_moving basic)
     ~inits:[] ~ends:[]
 
 let find_status analysis state path =
@@ -357,6 +346,7 @@ let make_owner_test ?(find_passed = fun _ -> None) (body : Mir.Graph.body) =
   in
   let owns local =
     (not (List.mem local body.captures))
+    && (not (Types.is_mut body.locals.(local).type_))
     &&
     match (find_passed local, body.locals.(local).kind) with
     | Some mode, _ -> mode = Language.Mode.Own
@@ -367,10 +357,13 @@ let make_owner_test ?(find_passed = fun _ -> None) (body : Mir.Graph.body) =
     (not (owns local))
     && (not (List.mem local parts))
     &&
-    match (find_passed local, body.locals.(local).kind) with
-    | Some mode, _ -> mode = Language.Mode.Mut
-    | None, (Source { mode = Mut; _ } | Lent Mut) -> true
-    | None, (Source { mode = Read | Own; _ } | Lent (Read | Own) | Temporary) -> false
+    if Types.is_mut body.locals.(local).type_ then
+      match body.locals.(local).kind with Source _ -> true | Temporary | Lent _ -> false
+    else
+      match (find_passed local, body.locals.(local).kind) with
+      | Some mode, _ -> mode = Language.Mode.Mut
+      | None, (Source { mode = Mut; _ } | Lent Mut) -> true
+      | None, (Source { mode = Read | Own; _ } | Lent (Read | Own) | Temporary) -> false
   in
   (owns, is_lent_mut)
 
@@ -395,7 +388,7 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
   let owns, is_lent_mut = make_owner_test ?find_passed body in
   let tracks local = owns local || is_lent_mut local in
   let list_statement_moves = list_moves ~is_moving
-  and list_basic_moves = list_terminator_moves ~is_moving ~owns in
+  and list_basic_moves = list_terminator_moves ~is_moving in
   let candidates = Place_table.create 64 in
   let add path = Place_table.replace candidates path () in
   let consider (place : Mir.place) =
@@ -558,12 +551,6 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
           (list_basic_moves basic);
         match basic.terminator with
         | Return _ -> List.iter drop_local held_at_entry
-        | Yield _ ->
-            Array.iteri
-              (fun position path ->
-                if path.projections = [] && owns path.local then
-                  mark_needed_flags analysis state position)
-              analysis.paths
         | Goto _ | Branch _ | For _ | Fork _ | Join _ | Iteration_end _ | Cancel _ | Unreachable
         | Written_unreachable | Todo ->
             ()
@@ -603,14 +590,12 @@ let compute_live_after analysis (body : Mir.Graph.body) =
         (fun (statement : Mir.Graph.statement) ->
           match statement.kind with
           | Basic (Assign { target = { root = Local local; projections = [] }; value; _ })
-            when not (owns analysis local) ->
+            when (not (owns analysis local)) && not (Types.is_mut body.locals.(local).type_) ->
               bind local
                 (use_locals
                    (List.filter
                       (fun use -> match use.operand with Some (Borrow _) -> true | _ -> false)
                       (list_rvalue_uses ~is_moving:accept_all ~origin:statement.origin value)))
-          | Basic (Lend { part; call }) ->
-              bind part (use_locals (list_call_uses ~is_moving:accept_all call))
           | Basic _ | Provide_start _ | Provide_end -> ())
         basic.statements)
     body.blocks;
@@ -661,8 +646,7 @@ let compute_live_after analysis (body : Mir.Graph.body) =
       positions.(last + 1) <- Array.copy current;
       List.iter
         (fun local -> current.(local) <- true)
-        (list_reads
-           (use_locals (list_terminator_uses ~is_moving:accept_all ~owns:analysis.is_owner basic)));
+        (list_reads (use_locals (list_terminator_uses ~is_moving:accept_all basic)));
       positions.(last) <- Array.copy current;
       List.iteri
         (fun index (read, writes) ->
@@ -683,5 +667,4 @@ let compute_live_after analysis (body : Mir.Graph.body) =
   done;
   fun block step local -> before.(block).(step + 1).(local)
 
-let list_terminator_uses analysis basic =
-  list_terminator_uses ~is_moving:analysis.is_moving ~owns:analysis.is_owner basic
+let list_terminator_uses analysis basic = list_terminator_uses ~is_moving:analysis.is_moving basic

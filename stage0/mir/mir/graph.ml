@@ -35,7 +35,6 @@ type terminator =
     }
   | Join of { fork : Instructions.node }
   | Iteration_end of { loop : block }
-  | Yield of { part : Instructions.operand; resume : block }
   | Return of Instructions.operand option
   | Cancel of {
       task : Instructions.task;
@@ -117,7 +116,6 @@ let make_successors ~is_chained (read : block -> terminator option) count =
             match read loop with
             | Some (For head) -> list_loop_successors head
             | _ -> raise_bug "the end of an iteration names block %d, which is no loop" loop)
-        | _, Yield { resume; _ } -> [ resume ]
         | _, Cancel { task; _ } -> list_group_exits (find_group task)
         | _, (Return _ | Unreachable | Written_unreachable | Todo) -> [])
 
@@ -228,7 +226,6 @@ let canonicalize (closed : basic_block option array) =
               (if is_joined fork.branches fork.fork then Option.map read_target fork.join else None);
             resumption = renumber_resumption fork.resumption;
           }
-    | Yield yielded -> Yield { yielded with resume = read_target yielded.resume }
     | Iteration_end _ -> Iteration_end { loop = renumber_loop at }
     | (Join _ | Cancel _ | Return _ | Unreachable | Written_unreachable | Todo) as other -> other
   in
@@ -280,15 +277,19 @@ let list_changed_places ~list_modified (body : body) =
       match basic.terminator with
       | For { iteration = Pull { cursor; next; _ }; _ } ->
           note_all (Instructions.list_passed_changed_places ~list_modified origin next 0 cursor)
-      | Yield { part = Borrow { place; _ }; _ } -> note origin place
+      | Return (Some (Borrow { place; mode = Language.Mode.Mut; _ })) -> note origin place
       | Cancel { winner; returned; _ } ->
           note_local origin winner;
-          Option.iter (fun (_, local) -> note_local origin local) returned
+          Option.iter
+            (fun (operand, local) ->
+              (match operand with
+              | Instructions.Borrow { place; mode = Language.Mode.Mut; _ } -> note origin place
+              | Borrow _ | Use _ | Take _ | Immediate _ -> ());
+              note_local origin local)
+            returned
       | Goto _ | Branch _
       | For { iteration = Range _; _ }
-      | Fork _ | Join _ | Iteration_end _
-      | Yield { part = Use _ | Take _ | Immediate _; _ }
-      | Return _ | Unreachable | Written_unreachable | Todo ->
+      | Fork _ | Join _ | Iteration_end _ | Return _ | Unreachable | Written_unreachable | Todo ->
           ())
     body.blocks;
   List.rev !changed

@@ -88,7 +88,7 @@ type float_type = Float32 | Float64
 type proof_function_syntax =
   | Proof_mut_parameter
   | Proof_own_parameter
-  | Proof_lends
+  | Proof_mut_result
   | Proof_uses
   | Proof_cost
   | Proof_modifies
@@ -108,7 +108,7 @@ type problem =
   | Misplaced_proof
   | Misplaced_assert
   | Parameter_named_result
-  | Lending_parameter_named_final
+  | Borrow_parameter_named_final
   | Associated_type_argument of { argument : Source.span }
   | Function_type_argument
   | Constraint_on_trait of { constraint_ : Source.span; name : string; chosen : Source.span }
@@ -145,7 +145,6 @@ type problem =
   | Self_outside_method
   | Self_not_first
   | Self_in_capability
-  | Lends_without_mut
   | Repeated_uses
   | Repeated_decreases
   | Repeated_modifies

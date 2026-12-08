@@ -246,7 +246,7 @@ let rec unify ?(modulo_views = false) ?(is_header = fun _ -> false) ?(is_nested 
             ( Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64
             | Bool | Character | Unit ) ->
             true
-        | Some (Never | Integer | Array | Storage | View | Handle | Shared) | None -> false)
+        | Some (Never | Integer | Array | Storage | View | Mut | Handle | Shared) | None -> false)
   in
   let is_view_of_scalar viewed ~scalar =
     is_scalar scalar

@@ -95,7 +95,8 @@ let report_as_conversion cursor ~(as_token : Token.t) ~(target : Syntax.type_exp
   | Path_type { path = { modules = []; last = { text = "Float64"; _ }; _ }; arguments = []; _ } ->
       report_float Float64
   | Type_error -> Cursor.report cursor as_token.span As_unknown_conversion
-  | Path_type _ | Self_type _ | Associated _ | Function_type _ | Tuple_type _ | View_type _ ->
+  | Path_type _ | Self_type _ | Associated _ | Function_type _ | Tuple_type _ | View_type _
+  | Mut_type _ ->
       report Library_conversion
 
 let report_elif cursor ~(elif_token : Token.t) = Cursor.report cursor elif_token.span Elif

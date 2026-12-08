@@ -13,12 +13,6 @@ let name_term query ty term =
         Query.define query named term);
     named
 
-type applied = {
-  symbolic_state : State.symbolic_state;
-  result : Logic.term;
-  end_lend : (State.symbolic_state -> Logic.term -> State.symbolic_state) option;
-}
-
 type havoc = {
   after : State.symbolic_state;
   written : (int * Logic.term) list;
@@ -260,8 +254,7 @@ let state_axiom (after : State.symbolic_state) (call : call) applied =
           ~group_member:call.callee.group_member ~is_on_bound_values)
       applied
 
-let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~applied ~result ~final
-    is_kept =
+let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~applied ~result =
   let arguments = list_arguments call.values in
   let proves_the_axiom_domain =
     List.for_all
@@ -292,12 +285,9 @@ let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~appli
         Contracts.make_exit_state after clauses ~entries:arguments ~exits ~result:(Some result)
           ~substitution:(call.definition.substitution_of clauses)
       in
-      let ensures_state =
-        Option.fold ~none:ensures_state ~some:(State.with_final_result ensures_state) final
-      in
       List.fold_left
         (fun defining_term (clause : Prover_tree.formula) ->
-          if is_kept clause && not (is_in_axiom clauses clause) then
+          if not (is_in_axiom clauses clause) then
             match Validity.read_specification ensures_state clause with
             | _, term when Query.mentions_hidden_field after.query term -> defining_term
             | _, term -> (
@@ -314,32 +304,6 @@ let spend (call : call) (after : State.symbolic_state) ~result =
   Amounts.spend_contract_call after call.site call.callee call.definition call.contract call.values
     ~is_recursive:call.is_recursive ~bind_state:(fun clauses ->
       State.with_result (read_entry_state call.definition call.values after clauses) (Some result))
-
-let end_lend (call : call) ~applied ~result ~where_lent (ended : State.symbolic_state) final =
-  let havoc =
-    havoc_mut ended
-      (List.filter (fun (passed : State.passed) -> passed.position = 0) call.values)
-      ~list_modified:(Contracts.list_modified_parts ended.environment call.definition.path)
-  in
-  let after = havoc.after and written = List.rev havoc.written in
-  let changed = written @ where_lent in
-  Validity.check_valid after
-    (Facts.locate call.at_call call.site.origin)
-    call.result_type final ~moment:When_lend_ends;
-  let premise =
-    if after.makes_obligations then Logic.Boolean true
-    else Validity.make_validity after ~assuming:false call.result_type final
-  in
-  assume_changed_validity ~premise after call.values ~changed:written;
-  Option.iter
-    (fun enter ->
-      ignore
-        (assume_ensures call ~after:(enter after) ~changed ~applied ~result ~final:(Some final)
-           (fun clause -> not (Lending.holds_where_lent clause))))
-    (enter_instantiation call.at_call call.definition);
-  let after = spend call after ~result in
-  havoc.end_writes after;
-  after
 
 let is_proven_structural_equal_call (symbolic_state : State.symbolic_state) (callee : Callee.t)
     (definition : Callee.definition) ~recursive_callee =
@@ -419,16 +383,7 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
       Option.bind (enter_instantiation symbolic_state definition) (fun enter ->
           state_axiom (enter after) call applied;
           if is_unspecified_application then None
-          else
-            let assume = assume_ensures call ~after:(enter after) ~changed ~applied ~result in
-            match contract.result_kind with
-            | `Lends -> (
-                let where_lent = assume ~final:(Some result) Lending.holds_where_lent in
-                let at_lend_end =
-                  assume ~final:(Some result) (fun clause -> not (Lending.holds_where_lent clause))
-                in
-                match where_lent with Some _ -> where_lent | None -> at_lend_end)
-            | `Returns -> assume ~final:None (fun _ -> true))
+          else assume_ensures call ~after:(enter after) ~changed ~applied ~result)
   in
   if not is_unspecified_application then
     Option.iter
@@ -443,69 +398,30 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
         if not (Validity.is_known_valid assumed_state call.result_type defined) then
           Validity.assume_valid assumed_state call.result_type defined)
       defining_term;
-  match (contract.result_kind, callee.is_lending) with
-  | `Lends, true ->
-      havoc.end_writes after;
-      {
-        symbolic_state = after;
-        result = returned;
-        end_lend =
-          Some
-            (end_lend call ~applied ~result
-               ~where_lent:(List.filter (fun (position, _) -> position <> 0) changed));
-      }
-  | (`Lends | `Returns), _ ->
-      let after = spend call after ~result in
-      havoc.end_writes after;
-      { symbolic_state = after; result = returned; end_lend = None }
+  let after = spend call after ~result in
+  havoc.end_writes after;
+  (after, returned)
 
 type modelled =
-  | By_contract of applied
+  | By_contract of (State.symbolic_state * Logic.term)
   | Without_contract of (State.symbolic_state * Logic.term) option
-  | Lent_without_contract of applied
 
 let havoc_whole_arguments symbolic_state values =
   havoc_mut symbolic_state values ~list_modified:(fun _ -> None)
 
-let call_definition_without_a_contract (symbolic_state : State.symbolic_state) location
-    (callee : Callee.t) (definition : Callee.definition) (values : State.passed list) ~result_type =
+let call_definition_without_a_contract (symbolic_state : State.symbolic_state) (callee : Callee.t)
+    (definition : Callee.definition) (values : State.passed list) ~result_type =
   let list_modified = Contracts.list_modified_parts symbolic_state.environment definition.path in
   let is_unspecified_application =
     Callee.may_abort symbolic_state.environment definition && symbolic_state.is_ghost
   in
-  let havoc_and_spend ?premise symbolic_state =
-    let havoc = havoc_mut symbolic_state values ~list_modified in
-    assume_changed_validity ?premise havoc.after values ~changed:havoc.written;
-    let symbolic_state = Amounts.spend_call_without_a_contract havoc.after callee values in
-    havoc.end_writes symbolic_state;
-    symbolic_state
-  in
-  match callee.is_lending with
-  | true ->
-      let havoc = havoc_mut symbolic_state values ~list_modified in
-      let symbolic_state = havoc.after in
-      assume_changed_validity symbolic_state values ~changed:havoc.written;
-      let result = Encoding.arrive symbolic_state "result" result_type in
-      if not is_unspecified_application then Validity.assume_valid symbolic_state result_type result;
-      Lent_without_contract
-        {
-          symbolic_state;
-          result;
-          end_lend =
-            Some
-              (fun ended final ->
-                Validity.check_valid ended location result_type final ~moment:When_lend_ends;
-                let premise =
-                  if ended.makes_obligations then Logic.Boolean true
-                  else Validity.make_validity ended ~assuming:false result_type final
-                in
-                havoc_and_spend ~premise ended);
-        }
-  | false ->
-      let symbolic_state = havoc_and_spend symbolic_state in
-      let result = Encoding.arrive symbolic_state "result" result_type in
-      if not is_unspecified_application then Validity.assume_valid symbolic_state result_type result;
-      Without_contract (Some (symbolic_state, result))
+  let havoc = havoc_mut symbolic_state values ~list_modified in
+  assume_changed_validity havoc.after values ~changed:havoc.written;
+  let symbolic_state = Amounts.spend_call_without_a_contract havoc.after callee values in
+  havoc.end_writes symbolic_state;
+  let result = Encoding.arrive symbolic_state "result" result_type in
+  if not is_unspecified_application then Validity.assume_valid symbolic_state result_type result;
+  Without_contract (Some (symbolic_state, result))
 
 let find_compiler_given_result (symbolic_state : State.symbolic_state)
     ({ trait; self_type; evidence; name } : Callee.trait_method) (values : State.passed list) =
@@ -607,7 +523,7 @@ let call_intrinsic (symbolic_state : State.symbolic_state) ~(site : Invocation.s
   havoc.end_writes symbolic_state;
   (symbolic_state, result)
 
-let apply_lend (symbolic_state : State.symbolic_state) (site : Invocation.site) (callee : Callee.t)
+let apply_call (symbolic_state : State.symbolic_state) (site : Invocation.site) (callee : Callee.t)
     ~through (values : State.passed list) =
   let location = Facts.locate symbolic_state site.origin in
   Obligations.check_ruled_out_uses symbolic_state site.origin callee.uses;
@@ -629,8 +545,7 @@ let apply_lend (symbolic_state : State.symbolic_state) (site : Invocation.site) 
         By_contract
           (call_contract ~recursive_callee symbolic_state site callee definition contract values)
     | None ->
-        call_definition_without_a_contract symbolic_state location callee definition values
-          ~result_type
+        call_definition_without_a_contract symbolic_state callee definition values ~result_type
   in
   let modelled =
     match callee.target with
@@ -662,14 +577,4 @@ let apply_lend (symbolic_state : State.symbolic_state) (site : Invocation.site) 
   | By_contract applied -> Some applied
   | Without_contract returned ->
       Termination.reject_uncompared_recursion symbolic_state location recursive_callee;
-      Option.map
-        (fun (symbolic_state, result) -> { symbolic_state; result; end_lend = None })
-        returned
-  | Lent_without_contract applied ->
-      Termination.reject_uncompared_recursion symbolic_state location recursive_callee;
-      Some applied
-
-let apply_call (symbolic_state : State.symbolic_state) site callee ~through values =
-  Option.map
-    (fun { symbolic_state; result; _ } -> (symbolic_state, result))
-    (apply_lend symbolic_state site callee ~through values)
+      returned
