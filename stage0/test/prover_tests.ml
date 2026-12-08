@@ -5864,3 +5864,53 @@ let () =
   Harness.test
     "a method returning a mutable borrow with a cost clause reading result proves without crashing"
     (fun () -> expect_proven Fixtures.Prover.borrowing_method_cost_reading_result_proves)
+
+let () =
+  Harness.test "a lambda's generalized facts restate no fact of their query" (fun () ->
+      let packages =
+        Support.setup [ ("app.main", Fixtures.Prover.counts_read_by_a_panicking_lambda) ]
+      in
+      let database = Support.make_database packages in
+      let is_lambda_variable ((name : Logic.symbol), _) =
+        match name with
+        | Variable { label; _ } -> String.starts_with ~prefix:"lambda." label
+        | _ -> false
+      in
+      let is_generalized (fact : Logic.term) =
+        match fact with Forall (bound, _, _) -> List.exists is_lambda_variable bound | _ -> false
+      in
+      let rec list_conjuncts (term : Logic.term) =
+        match term with
+        | Operation (And, parts) -> List.concat_map list_conjuncts parts
+        | _ -> [ term ]
+      in
+      let rec list_parts (term : Logic.term) =
+        match term with
+        | Operation (Implies, [ premise; conclusion ]) ->
+            list_conjuncts premise @ list_parts conclusion
+        | _ -> list_conjuncts term
+      in
+      let generalized_count = ref 0 in
+      List.iter
+        (fun (declaration : Names.declaration) ->
+          match Support.read_proofs database (Support.parse_file "app.main") declaration.key with
+          | Obligations { obligations; _ } ->
+              List.iter
+                (fun (obligation : Prover.Obligation.t) ->
+                  let generalized, stated = List.partition is_generalized obligation.query.facts in
+                  List.iter
+                    (fun (fact : Logic.term) ->
+                      incr generalized_count;
+                      match fact with
+                      | Forall (_, _, body) ->
+                          List.iter
+                            (fun part ->
+                              if List.mem part stated then
+                                Harness.fail "a generalized fact restates %s" (Logic.show_term part))
+                            (list_parts body)
+                      | _ -> ())
+                    generalized)
+                obligations
+          | Unsupported _ | Not_proven_here -> ())
+        (Support.list_declarations packages (Support.parse_module "app.main"));
+      if !generalized_count = 0 then Harness.fail "no fact of a query generalizes the lambda")
