@@ -2,21 +2,21 @@ use standard.collections
 use standard.graph
 use standard_library.well_known
 use support.path
+use support.source
 use type_checker.core
 use type_checker.core_walk
 use type_checker.front_diagnostics
-use type_checker.infer
 use type_checker.interface_diagnostics
 use type_checker.names
 use type_checker.types
 
-type InstantiationCollector(
+type BodyFactsCollector(
   owner: names.DefinitionId,
-  edges: List[InstantiationEdge],
-)
-
-type UseCollector(
-  used: List[names.DefinitionId],
+  parameters: List[core.Local],
+  function_values: List[names.DefinitionId],
+  forwarded_reads: List[source.NodeId],
+  instantiations: List[InstantiationEdge],
+  uses: List[names.DefinitionId],
 )
 
 type IndexedEdge(
@@ -56,43 +56,126 @@ fn any_argument_grows(owner: names.DefinitionId, arguments: List[types.Argument]
   arguments.any(fn(argument) { argument_grows(owner, argument) })
 }
 
-impl core_walk.Visitor for InstantiationCollector {
+fn record_constant(used: mut List[names.DefinitionId], constant: core.PatternConstant) {
+  match constant {
+    NamedConstant(constant: named) => mut used.push(named)
+    BooleanConstant(_) | IntegerConstant(_) | StringConstant(_) => {}
+  }
+}
+
+fn record_bound(used: mut List[names.DefinitionId], bound: core.RangeBound) {
+  match bound {
+    ConstantBound(constant) => mut used.push(constant)
+    IntegerBound(_) => {}
+  }
+}
+
+impl core_walk.Visitor for BodyFactsCollector {
   fn visit_callee(mut self, callee: core.Callee) {
     match callee.target {
       Function(callee: target, instantiation) => {
+        mut self.uses.push(target)
         if !instantiation.type_arguments.is_empty() {
-          mut self.edges.push(
+          mut self.instantiations.push(
             InstantiationEdge(target, grows: any_argument_grows(self.owner, instantiation.type_arguments)),
           )
+        }
+      }
+      TraitMethod(..) | CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => {}
+    }
+  }
+
+  fn visit_expression(mut self, expression: core.Expression) {
+    match expression.kind {
+      FunctionValue(function, ..) => {
+        mut self.function_values.push(function)
+        mut self.uses.push(function)
+      }
+      Call(call) => {
+        if call.callee.target is Function(callee, ..) && callee == self.owner {
+          for position, argument in call.arguments.enumerate() {
+            match argument.value {
+              Place(Local(local, origin: Written(node_id), ..)) => {
+                if self.parameters.get(position) == Some(local) {
+                  mut self.forwarded_reads.push(node_id)
+                }
+              }
+              Value(argument_expression) if argument_expression.kind is Use(Local(local, origin: Written(node_id), ..)) => {
+                if self.parameters.get(position) == Some(local) {
+                  mut self.forwarded_reads.push(node_id)
+                }
+              }
+              _ => {}
+            }
+          }
         }
       }
       _ => {}
     }
   }
-}
 
-public fn list_instantiations(
-  declaration_table: names.DeclarationTable,
-  definition_id: names.DefinitionId,
-  definition: core.Definition,
-) -> List[InstantiationEdge]
-  uses Panic
-{
-  var collector = InstantiationCollector(owner: definition_id, edges: [])
-  core_walk.walk_definition(mut collector, definition)
-  let package = declaration_table.read_declaration(definition_id).module_path.package
-  var edges: List[InstantiationEdge] = []
-  for edge in collector.edges {
-    if declaration_table.locate_package(edge.target) == package {
-      mut edges.push(edge)
+  fn visit_place(mut self, place: core.Place) {
+    match place {
+      Constant(constant, ..) => mut self.uses.push(constant)
+      Local(..) | Field(..) | Element(..) | Range(..) | Lent(_) | Temporary(_) => {}
     }
   }
-  edges
+
+  fn visit_pattern(mut self, pattern: core.Pattern) {
+    match pattern.kind {
+      Literal(constant) => record_constant(mut self.uses, constant)
+      EqualTo(value, ..) => record_constant(mut self.uses, value)
+      Range(start, stop, ..) => {
+        record_bound(mut self.uses, start)
+        record_bound(mut self.uses, stop)
+      }
+      Wildcard | Bind(..) | Variant(..) | Record(_) | Tuple(_) | Alternatives(_) => {}
+    }
+  }
+}
+
+public fn extract_body_facts(
+  declaration_table: names.DeclarationTable,
+  definition_id: names.DefinitionId,
+  form: core.Definition,
+) -> BodyFacts
+  uses Panic
+{
+  var parameter_locals: List[core.Local] = []
+  if form.kind is Function(parameters, ..) {
+    for parameter in parameters {
+      mut parameter_locals.push(parameter.local.copy())
+    }
+  }
+  var collector = BodyFactsCollector(
+    owner: definition_id,
+    parameters: own parameter_locals,
+    function_values: [],
+    forwarded_reads: [],
+    instantiations: [],
+    uses: [],
+  )
+  core_walk.walk_definition(mut collector, form)
+  let package = declaration_table.read_declaration(definition_id).module_path.package
+  var instantiations: List[InstantiationEdge] = []
+  for edge in collector.instantiations {
+    if declaration_table.locate_package(edge.target) == package {
+      mut instantiations.push(edge)
+    }
+  }
+  var function_values = own collector.function_values
+  var forwarded_reads = own collector.forwarded_reads
+  var uses = own collector.uses
+  mut function_values.sort_unique()
+  mut forwarded_reads.sort_unique()
+  mut instantiations.sort_unique()
+  mut uses.sort_unique()
+  BodyFacts(own function_values, own forwarded_reads, own instantiations, own uses)
 }
 
 public fn find_growing_cycles(
   declaration_table: names.DeclarationTable,
-  inferences: infer.InferenceTable,
+  body_facts: BodyFactsTable,
   declarations: List[names.Declaration],
 ) -> List[GrowingCycleEntry]
   uses Panic, RunForever
@@ -117,9 +200,8 @@ public fn find_growing_cycles(
     let current = node_definitions[cursor]
     cursor = cursor + 1
     var edges: List[IndexedEdge] = []
-    if inferences.find_checked(current) is Some(checked) {
-      let instantiations = list_instantiations(declaration_table, current, definition: checked.form)
-      for edge in instantiations {
+    if body_facts.find(current) is Some(facts) {
+      for edge in facts.instantiations {
         if declaration_table.is_declared(edge.target) {
           let target_id = mut node_identities.intern(edge.target)
           if target_id == node_definitions.length() {
@@ -182,61 +264,6 @@ fn report_growing_cycle(definition_id: names.DefinitionId) -> List[PlacedDiagnos
   ]
 }
 
-fn record_constant(collector: mut UseCollector, constant: core.PatternConstant) {
-  match constant {
-    NamedConstant(constant: named) => mut collector.used.push(named)
-    BooleanConstant(_) | IntegerConstant(_) | StringConstant(_) => {}
-  }
-}
-
-fn record_bound(collector: mut UseCollector, bound: core.RangeBound) {
-  match bound {
-    ConstantBound(constant) => mut collector.used.push(constant)
-    IntegerBound(_) => {}
-  }
-}
-
-impl core_walk.Visitor for UseCollector {
-  fn visit_callee(mut self, callee: core.Callee) {
-    match callee.target {
-      Function(callee: definition, ..) => mut self.used.push(definition)
-      TraitMethod(..) | CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => {}
-    }
-  }
-
-  fn visit_expression(mut self, expression: core.Expression) {
-    match expression.kind {
-      FunctionValue(function, ..) => mut self.used.push(function)
-      _ => {}
-    }
-  }
-
-  fn visit_place(mut self, place: core.Place) {
-    match place {
-      Constant(constant, ..) => mut self.used.push(constant)
-      Local(..) | Field(..) | Element(..) | Range(..) | Lent(_) | Temporary(_) => {}
-    }
-  }
-
-  fn visit_pattern(mut self, pattern: core.Pattern) {
-    match pattern.kind {
-      Literal(constant) => record_constant(mut self, constant)
-      EqualTo(value, ..) => record_constant(mut self, value)
-      Range(start, stop, ..) => {
-        record_bound(mut self, start)
-        record_bound(mut self, stop)
-      }
-      Wildcard | Bind(..) | Variant(..) | Record(_) | Tuple(_) | Alternatives(_) => {}
-    }
-  }
-}
-
-public fn list_uses(definition: core.Definition) -> List[names.DefinitionId] {
-  var collector = UseCollector(used: [])
-  core_walk.walk_definition(mut collector, definition)
-  collector.used
-}
-
 fn must_be_used(declaration: names.Declaration) -> Bool {
   let is_visible_outside_package = match declaration.visibility {
     Public | PublicOpaque => true
@@ -271,24 +298,24 @@ fn report_unused(declaration: names.Declaration, is_named: Bool) -> PlacedDiagno
 }
 
 public fn classify_uses(
-  inferences: infer.InferenceTable,
+  body_facts: BodyFactsTable,
   declarations: List[names.Declaration],
 ) -> List[ClassifiedUse]
-  uses Panic, RunForever
+  uses RunForever
 {
   var named_by_another: Set[names.DefinitionId] = Set.with_capacity(64)
   var queue: List[names.DefinitionId] = []
 
   for declaration in declarations {
-    let checked = inferences.read_checked(declaration.id)
-    let used_definitions = list_uses(checked.form)
-    let is_root = !must_be_used(declaration)
-    for used in own used_definitions {
-      if declaration.id != used {
-        mut named_by_another.insert(used)
-      }
-      if is_root {
-        mut queue.push(used)
+    if body_facts.find(declaration.id) is Some(facts) {
+      let is_root = !must_be_used(declaration)
+      for used in facts.uses {
+        if declaration.id != used {
+          mut named_by_another.insert(used)
+        }
+        if is_root {
+          mut queue.push(used)
+        }
       }
     }
   }
@@ -299,8 +326,8 @@ public fn classify_uses(
     let current = queue[cursor]
     cursor = cursor + 1
     if mut reachable.insert_new(current) {
-      if inferences.find_checked(current) is Some(checked_target) {
-        for next in list_uses(checked_target.form) {
+      if body_facts.find(current) is Some(facts) {
+        for next in facts.uses {
           if !reachable.contains(next) {
             mut queue.push(next)
           }
