@@ -5909,6 +5909,8 @@ let () =
         "prover.capability_condition");
   Harness.test "a cost bound with a subtracted constant proves" (fun () ->
       expect_proven Fixtures.Prover.cost_bound_with_negative_constant_offset_proves);
+  Harness.test "a callee's cost of a named constant of any size meets every O bound" (fun () ->
+      expect_proven Fixtures.Prover.table_of_a_named_constant_size_in_constant_time);
   Harness.test "a cost bound referencing result uses requires and ensures facts" (fun () ->
       expect_proven Fixtures.Prover.cost_bound_using_result_and_contracts_proves);
   Harness.test "an impl checks preconditions before assuming a decreases measure" (fun () ->
