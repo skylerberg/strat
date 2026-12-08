@@ -1046,17 +1046,16 @@ let build_deserialize_body writer ~resolve_type ~type_parameters ~type_path ~gen
     let read_statements =
       List.map
         (fun (index, field) ->
-          let_statement writer (required_name index) (read_required_field field))
-        required
-      @ List.map
-          (fun (index, field) ->
+          if not field.has_default then
+            let_statement writer (required_name index) (read_required_field field)
+          else
             let option_type =
               well_known_type writer Option
                 ~arguments:[ Type_argument (clone_type_expression writer field.type_) ]
             in
             let_statement writer ~annotation:option_type (optional_name index)
               (read_optional_field field))
-          defaulted
+        indexed
     in
     let make_construct pairs =
       call writer
