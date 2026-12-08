@@ -194,10 +194,10 @@ let make_step_cost (counter : Costs.counter) =
 let spend_step (symbolic_state : State.symbolic_state) =
   Counters.spend symbolic_state make_step_cost
 
-let find_constant_count bounds =
+let find_constant_count ~find_definition bounds =
   List.find_map
     (fun bound ->
-      match Logic.normalize_linear bound with
+      match Logic.normalize_linear (Costs.substitute_integer_constants ~find_definition bound) with
       | Logic.Integer count when Z.gt count Z.one -> Some count
       | _ -> None)
     bounds
@@ -273,7 +273,11 @@ let check_iterations loop_at (head : State.symbolic_state) loop ~iterations ~ite
     if assumes_recursive_costs head.query loop then None
     else
       Option.bind iterations (fun iterations ->
-          Option.map (fun count -> (iterations, count)) (find_constant_count iteration_bounds))
+          Option.map
+            (fun count -> (iterations, count))
+            (find_constant_count
+               ~find_definition:(Query.find_definition head.query)
+               iteration_bounds))
   in
   List.iter
     (fun cost ->

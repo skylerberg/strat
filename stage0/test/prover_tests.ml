@@ -2276,6 +2276,7 @@ let () =
       expect_not_proven (constant_step ^ Fixtures.Prover.range_loop_of_constant_time) "prover.cost");
   Harness.test "a callee's cost of a constant amount of any size meets every O bound" (fun () ->
       expect_proven Fixtures.Prover.table_of_a_constant_size_in_linear_time;
+      expect_proven Fixtures.Prover.table_of_a_shifted_size_in_constant_time;
       expect_proven Fixtures.Prover.callee_of_a_large_constant_time);
   Harness.test "a callee's cost with a constant factor of any size meets the bound without it"
     (fun () -> expect_proven Fixtures.Prover.callee_of_a_constant_factor_in_linear_time);
@@ -2290,6 +2291,18 @@ let () =
       expect_proven Fixtures.Prover.range_loop_of_a_large_constant_count;
       expect_proven Fixtures.Prover.while_loop_of_a_large_constant_count;
       expect_proven Fixtures.Prover.large_constant_loops_per_element);
+  Harness.test "a callee's cost of a named constant of any size meets every O bound" (fun () ->
+      expect_proven Fixtures.Prover.table_of_a_named_constant_size_in_constant_time;
+      expect_proven Fixtures.Prover.table_of_a_derived_constant_size_in_constant_time;
+      expect_proven Fixtures.Prover.table_of_a_shifted_constant_size_in_constant_time);
+  Harness.test "a callee's cost with a named constant factor meets the bound without it" (fun () ->
+      expect_proven Fixtures.Prover.callee_of_a_named_constant_factor_in_linear_time);
+  Harness.test "a callee's cost that grows with an argument times a named constant is not constant"
+    (fun () ->
+      expect_not_proven Fixtures.Prover.callee_of_a_named_constant_factor_in_constant_time
+        "prover.cost");
+  Harness.test "a loop with a named constant count of any size meets every O bound" (fun () ->
+      expect_proven Fixtures.Prover.range_loop_of_a_named_constant_count);
   Harness.test "a loop with a constant count of iterations that grow with an input is not constant"
     (fun () -> expect_not_proven Fixtures.Prover.large_constant_loop_of_linear_calls "prover.cost");
   Harness.test "a loop with a constant count of recursive calls counts every call" (fun () ->
@@ -3952,6 +3965,10 @@ let () =
       (fun (run : Solver.run) -> if run.input_hash = input_hash then Some run.output else None)
       solved.runs
   in
+  test "a query's input names its tactic, so Z3 selects none with a timeout" (fun () ->
+      let input = Solver.show_input (Solver.make_request (make_self_comparison Logic.Less_equal)) in
+      if not (String.includes ~affix:"(set-option :tactic.default_tactic \"(then simplify " input)
+      then Harness.fail "the input names no tactic:\n%s" input);
   test "a stored run is read by its input hash, and Z3 is not run" (fun () ->
       let request = Solver.make_request (make_self_comparison Logic.Greater_equal) in
       let solver = find_solver () in
