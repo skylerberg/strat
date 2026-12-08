@@ -185,6 +185,12 @@ let () =
           (List.mem "package.instantiation_cycle"
              (Support.list_codes (check packages (Support.parse_file "app.main"))))
       then Harness.fail "no cycle");
+  Harness.test "a generic function cannot recurse on a function type of its parameter" (fun () ->
+      expect_one_diagnostic Fixtures.Package_checks.generic_recursing_on_a_function_of_its_parameter
+        "package.instantiation_cycle");
+  Harness.test "a generic function cannot recurse on a tuple of its parameter" (fun () ->
+      expect_one_diagnostic Fixtures.Package_checks.generic_recursing_on_a_tuple_of_its_parameter
+        "package.instantiation_cycle");
   Harness.test
     "of generic functions that instantiate each other, only the one whose call grows is an error"
     (fun () ->
@@ -269,6 +275,15 @@ let () =
   Harness.test "generic types whose arguments grow through each other are both growing" (fun () ->
       let packages =
         Support.setup [ ("app.main", Fixtures.Package_checks.types_growing_through_each_other) ]
+      in
+      match Support.list_codes (check packages (Support.parse_file "app.main")) with
+      | [ "package.growing_type"; "package.growing_type" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
+  Harness.test "generic types that grow through each other behind value parameters are both growing"
+    (fun () ->
+      let packages =
+        Support.setup
+          [ ("app.main", Fixtures.Package_checks.types_growing_behind_a_value_parameter) ]
       in
       match Support.list_codes (check packages (Support.parse_file "app.main")) with
       | [ "package.growing_type"; "package.growing_type" ] -> ()
