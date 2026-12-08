@@ -1,10 +1,9 @@
-use prover.tree
 use mir.callee
-use mir.mir
 use prover.diagnostics
 use prover.encoding
 use prover.logic
-use standard.math
+use prover.tree
+use standard_library.intrinsic
 use standard_library.well_known
 use support.language
 use type_checker.core
@@ -16,13 +15,20 @@ type ReaderExit =
   | Returns(exit: FunctionExit)
   | Breaks(symbolic_state: SymbolicState)
   | Continues(symbolic_state: SymbolicState)
-  | LeavesIteration(loop_node: UInt64, symbolic_state: SymbolicState)
-  | LeavesBranch(task: mir.Task, exit: ForkExit)
+
+type ScopeLocal(
+  local: core.Local,
+  local_type: types.Type,
+  origin: core.Origin,
+  is_var: Bool,
+  active_condition: logic.Term,
+)
 
 type ReaderRun(
-  infos: List[mir.LocalInfo],
   lambdas: List[tree.Body],
   newest_exits: List[ReaderExit],
+  scopes: List[List[ScopeLocal]],
+  compound_target: Option[ResolvedPlace],
 )
 
 type CollectedExits[T](reached: T, exits: List[ReaderExit])
@@ -37,12 +43,45 @@ type CaseBranchStep(
   then_result: Option[BranchTerm],
 )
 
-fn make_reader_run(infos: List[mir.LocalInfo], lambdas: List[tree.Body]) -> ReaderRun {
-  ReaderRun(
-    infos: infos.copy(),
-    lambdas: lambdas.copy(),
-    newest_exits: [],
-  )
+type MatchScrutinee(term: logic.Term, value_type: types.Type, place: Option[ResolvedPlace])
+
+type PatternMatchResult(condition: logic.Term)
+
+fn make_reader_run(lambdas: List[tree.Body]) -> ReaderRun {
+  ReaderRun(lambdas: lambdas.copy(), newest_exits: [], scopes: [], compound_target: None)
+}
+
+fn push_lexical_scope(run: mut ReaderRun) -> UInt64 {
+  let depth = run.scopes.length()
+  mut run.scopes.push([])
+  depth
+}
+
+fn pop_lexical_scope(run: mut ReaderRun, depth: UInt64) -> List[ScopeLocal]
+  uses Panic
+{
+  if run.scopes.length() != depth + 1 {
+    Panic.crash("Prover: lexical scope stack mismatch")
+  }
+  match mut run.scopes.pop() {
+    Some(locals) => own locals
+    None => []
+  }
+}
+
+fn record_scope_local(run: mut ReaderRun, entry: own ScopeLocal) {
+  if !run.scopes.is_empty() {
+    let last_index = run.scopes.length() - 1
+    mut run.scopes[last_index].push(own entry)
+  }
+}
+
+fn append_scope_locals(run: mut ReaderRun, locals: List[ScopeLocal], active_condition: logic.Term) {
+  if run.scopes.is_empty() {
+    return
+  }
+  let last_index = run.scopes.length() - 1
+  mut run.scopes[last_index].append(locals.map(fn(entry) { entry.copy() with (active_condition) }))
 }
 
 fn leave_reader(run: mut ReaderRun, exit: own ReaderExit) {
@@ -51,8 +90,8 @@ fn leave_reader(run: mut ReaderRun, exit: own ReaderExit) {
 
 fn map_reader_exit_result(
   exit: ReaderExit,
-  update: (fn(SymbolicState) -> Result[SymbolicState, ProverAbort] modifies captures uses generic Granted),
-) -> Result[ReaderExit, ProverAbort]
+  update: (fn(SymbolicState) -> Result[SymbolicState, UnsupportedError] modifies captures uses generic Granted),
+) -> Result[ReaderExit, UnsupportedError]
   uses generic Granted
 {
   match exit {
@@ -60,35 +99,20 @@ fn map_reader_exit_result(
       let updated = update(returned.symbolic_state)?
       Ok(
         ReaderExit.Returns(
-          exit: FunctionExit(
-            symbolic_state: own updated,
-            returned: returned.returned,
-            return_origin: returned.return_origin,
-          ),
+          exit: FunctionExit(symbolic_state: own updated, returned: returned.returned, return_origin: returned.return_origin),
         ),
       )
     }
     Breaks(symbolic_state) => Ok(ReaderExit.Breaks(symbolic_state: update(symbolic_state)?))
     Continues(symbolic_state) => Ok(ReaderExit.Continues(symbolic_state: update(symbolic_state)?))
-    LeavesIteration(loop_node, symbolic_state) =>
-      Ok(ReaderExit.LeavesIteration(loop_node: loop_node, symbolic_state: update(symbolic_state)?))
-    LeavesBranch(task, exit: branch_exit) => {
-      let updated = update(branch_exit.exited)?
-      Ok(
-        ReaderExit.LeavesBranch(
-          task: task,
-          exit: ForkExit(exited: own updated, exit_locals: branch_exit.exit_locals.copy()),
-        ),
-      )
-    }
   }
 }
 
 fn collect_reader_exits[T: Storable](
   query: mut Query,
   run: mut ReaderRun,
-  read: (fn(mut Query, mut ReaderRun) -> Result[T, ProverAbort] modifies captures uses generic Granted),
-) -> Result[CollectedExits[T], ProverAbort]
+  read: (fn(mut Query, mut ReaderRun) -> Result[T, UnsupportedError] modifies captures uses generic Granted),
+) -> Result[CollectedExits[T], UnsupportedError]
   uses generic Granted
 {
   let enclosing = own run.newest_exits
@@ -100,194 +124,222 @@ fn collect_reader_exits[T: Storable](
   Ok(CollectedExits(reached: own reached, exits: own collected))
 }
 
-fn resolve_mir_callee(
+fn resolve_tree_callee(
   callees: mut CalleeCache,
   undecided_conditions: mut UndecidedConditions,
   context: ProverContext,
   environment: ProofEnvironment,
   substitution: types.Substitution,
-  callee: mir.Callee,
+  callee: tree.Callee,
 ) -> Callee
   uses Panic, RunForever
 {
   resolve_callee(mut callees, mut undecided_conditions, context, environment, substitution, callee.target, callee.uses)
 }
 
-fn read_operand(
+fn extract_resolved_mut_move_path(projections: List[ResolvedProjection]) -> Option[List[MutPathStep]] {
+  var steps: List[MutPathStep] = []
+  for projection in projections {
+    match projection {
+      Field(field, ..) => mut steps.push(MutPathStep.Field(field))
+      TupleElement(index, ..) => mut steps.push(MutPathStep.TupleElement(index))
+      VariantField(variant, field, ..) => mut steps.push(MutPathStep.VariantField(variant, field))
+      Deref(..) | Element(..) | Range(..) => return None
+    }
+  }
+  Some(own steps)
+}
+
+fn resolve_dead_borrows_at(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: SymbolicState,
-  run: ReaderRun,
-  operand: mir.Operand,
-  is_reading_callback: Bool = false,
-) -> Result[logic.Term, ProverAbort]
+  origin: core.Origin,
+  moved: List[MovedMutPath],
+  value_type: types.Type,
+  term: logic.Term,
+  path: List[MutPathStep],
+) -> Result[Unit, UnsupportedError]
   uses Panic, RunForever
 {
-  match operand {
-    Use(place, ..) | Borrow(place, ..) | Take(place, ..) =>
-      read_place_with_infos(mut query, context, environment, scope, symbolic_state, run.infos, place, is_reading_callback: is_reading_callback)
-    Immediate(value, operand_type) => {
-      let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, operand_type)
-      match value {
-        Unit => Ok(mut query.arena.apply(symbol: logic.unit_symbol(), arguments: []))
-        Integer(number) => Ok(mut query.arena.integer(number.copy()))
-        Float(number) => match encoding.find_float_format(value_type) {
-          Some(format) => Ok(make_float_literal(mut query.arena, format, value: number))
-          None =>
-            Panic.crash("Prover: a float literal of `${types.show(context.declaration_table, value_type)}`")
+  let moved_conditions = moved.filter_map(fn(entry) {
+    if path.starts_with(entry.path) {
+      Some(entry.condition)
+    } else {
+      None
+    }
+  })
+  let active = if moved_conditions.is_empty() {
+    symbolic_state.copy()
+  } else {
+    let any_moved = logic.disjunction(mut query.arena, moved_conditions)
+    restrict_state(mut query.arena, symbolic_state.copy(), logic.not(mut query.arena, any_moved))
+  }
+  if is_state_unreachable(active.condition) {
+    return Ok(Unit)
+  }
+  if types.is_mut(value_type) {
+    let inner = types.strip_mut(value_type)
+    let current = encoding.select_field(
+      mut query.arena, environment.current, context.declaration_table, context.interface_table,
+      value_type, variant: None, field: encoding.mut_current_field, term: term,
+    )
+    let final_value = encoding.select_field(
+      mut query.arena, environment.current, context.declaration_table, context.interface_table,
+      value_type, variant: None, field: encoding.mut_final_field, term: term,
+    )
+    if scope.makes_obligations {
+      check_valid(
+        mut query, context, environment, scope, active.condition, locate_source(scope.source, origin),
+        value_type: inner, term: current, moment: diagnostics.InvariantMoment.WhenBorrowEnds,
+      )?
+    }
+    let resolved_eq = logic.equal(mut query.arena, final_value, right: current)
+    assume_fact(mut query.arena, mut query.facts, scope.quantifiers.bound, active.condition, term: resolved_eq)
+  } else if interface.holds_mut_quiet(context.interface_table, environment.bounds, value_type) {
+    if encoding.find_constructors(environment.current, context.declaration_table, context.interface_table, value_type) is Some(shapes) {
+      for shape in shapes {
+        let has_mut_field = shape.fields.any(fn(entry) {
+          interface.holds_mut_quiet(context.interface_table, environment.bounds, entry.field_type)
+        })
+        if !has_mut_field {
+          continue
         }
-        Boolean(truth) => Ok(logic.boolean(truth))
+        let variant_state = match shape.variant {
+          None => active.copy()
+          Some(variant) => {
+            let test = encoding.test_variant(
+              mut query.arena, environment.current, context.declaration_table, context.interface_table,
+              value_type, variant, term,
+            )
+            restrict_state(mut query.arena, active.copy(), test.term)
+          }
+        }
+        if is_state_unreachable(variant_state.condition) {
+          continue
+        }
+        for field_entry in shape.fields {
+          if interface.holds_mut_quiet(context.interface_table, environment.bounds, field_entry.field_type) {
+            let field_term = encoding.select_field(
+              mut query.arena, environment.current, context.declaration_table, context.interface_table,
+              value_type, shape.variant, field_entry.field, term,
+            )
+            var child_path = path.copy()
+            match shape.variant {
+              Some(variant) => mut child_path.push(MutPathStep.VariantField(variant, field: field_entry.field))
+              None => match types.strip_view(value_type) {
+                AnonymousTuple(_) => mut child_path.push(MutPathStep.TupleElement(index: field_entry.field.index))
+                _ => mut child_path.push(MutPathStep.Field(field: field_entry.field))
+              }
+            }
+            resolve_dead_borrows_at(
+              mut query, context, environment, scope, variant_state, origin, moved,
+              field_entry.field_type, field_term, child_path,
+            )?
+          }
+        }
       }
     }
   }
+  Ok(Unit)
 }
 
-fn compute_operand_type(
-  substitution: types.Substitution,
-  interface_table: interface.InterfaceTable,
-  bounds: interface.Bounds,
-  operand: mir.Operand,
-) -> types.Type
-  uses Panic, RunForever
-{
-  substitute_type(substitution, interface_table, bounds, mir.extract_operand_type(operand))
-}
-
-fn find_operand_origin(operand: mir.Operand) -> Option[core.Origin] {
-  match operand {
-    Use(origin, ..) | Borrow(origin, ..) | Take(origin, ..) => Some(origin)
-    Immediate(..) => None
-  }
-}
-
-fn evaluate_call_values(
-  query: mut Query,
-  context: ProverContext,
-  environment: ProofEnvironment,
-  scope: SymbolicScope,
-  symbolic_state: SymbolicState,
-  run: ReaderRun,
-  at: core.Origin,
-  callee: Callee,
-  arguments: List[mir.Argument],
-) -> Result[List[Passed], ProverAbort]
-  uses Panic, RunForever
-{
-  var call_arguments: List[CallArgument] = []
-  for position, argument in arguments.enumerate() {
-    match argument.function_argument {
-      Some(LambdaExpression(body, origin, lambda_type: function_type)) =>
-        mut call_arguments.push(
-          CallArgument.LambdaArgument(
-            position,
-            mode: argument.mode,
-            site: InvocationSite(origin: origin, site_type: function_type.copy()),
-            lambda: LambdaCode(code: read_lambda_body(run.lambdas, body), lambdas: run.lambdas.copy()),
-          ),
-        )
-      Some(FunctionReference(..)) | None => {
-        let term = read_operand(
-          mut query,
-          context,
-          environment,
-          scope,
-          symbolic_state,
-          run: run,
-          operand: argument.value,
-          is_reading_callback: true,
-        )?
-        mut call_arguments.push(
-          CallArgument.ValueArgument(
-            passed: Passed(
-              position,
-              mode: argument.mode,
-              origin: find_operand_origin(argument.value),
-              passed_place: find_argument_place(run.infos, argument.mode, argument.value),
-              value_type: compute_operand_type(
-                scope.substitution,
-                context.interface_table,
-                environment.bounds,
-                argument.value,
-              ),
-              term: term,
-              is_borrowed_capture: argument.is_borrowed_capture,
-            ),
-          ),
-        )
-      }
-    }
-  }
-  make_passed_values(mut query, context, environment, scope, symbolic_state, at, callee, call_arguments)
-}
-
-fn read_call(
+fn close_scope_locals(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
-  run: ReaderRun,
-  call: mir.Call,
-  site_type: types.Type,
-) -> Result[Option[logic.Term], ProverAbort]
+  locals: List[ScopeLocal],
+) -> Result[Unit, UnsupportedError]
   uses Panic, RunForever
 {
-  if call.callee.target is TraitMethod(method, ..) && call.arguments.length() == 2 {
-    if names.is_well_known_method(well_known.Method.EqualEqual, method) {
-      if call.arguments[1].value is Borrow(place, ..) {
-        if place.projections.is_empty() && place.root is Literal(value: Text(text), ..) {
-          let tested = call.arguments[0].value
-          let tested_type = compute_operand_type(scope.substitution, context.interface_table, environment.bounds, tested)
-          let matched = make_text_match(
-            mut query,
-            context,
-            environment,
-            locate_source(scope.source, call.origin),
-            tested_type,
-            read_operand(mut query, context, environment, scope, symbolic_state, run, tested)?,
-            text,
+  if locals.is_empty() {
+    return Ok(Unit)
+  }
+  if scope.makes_obligations {
+    for entry in locals {
+      let local_key = LocalKey.CoreLocal(local: entry.local.copy())
+      if entry.is_var
+        && !types.is_mut(entry.local_type)
+        && symbolic_state.changed_in_place.contains(entry.local)
+        && symbolic_state.store.locals.get(local_key) is Some(term)
+      {
+        let active_condition = logic.and(mut query.arena, symbolic_state.condition, right: entry.active_condition)
+        if !is_state_unreachable(active_condition) {
+          let moment = diagnostics.InvariantMoment.AtScopeEnd(
+            value: match tree.find_local_name(entry.local) {
+              Some(name) => diagnostics.Value.Named(name: own name)
+              None => diagnostics.Value.Temporary
+            },
+          )
+          check_valid(
+            mut query, context, environment, scope, active_condition, locate_source(scope.source, entry.origin),
+            substitute_type(scope.substitution, context.interface_table, environment.bounds, entry.local_type),
+            term, moment,
           )?
-          return Ok(Some(matched))
         }
       }
     }
   }
-  let through = match call.callee.target {
-    Indirect(callee_operand) => {
-      let term = read_operand(
-        mut query,
-        context,
-        environment,
-        scope,
-        symbolic_state,
-        run: run,
-        operand: callee_operand,
-        is_reading_callback: true,
-      )?
-      Some(
-        encoding.TypedTerm(
-          value_type: compute_operand_type(scope.substitution, context.interface_table, environment.bounds, callee_operand),
-          term: term,
-        ),
-      )
+  var offset: UInt64 = 0
+  while offset < locals.length() {
+    let entry = locals[locals.length() - 1 - offset]
+    let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, entry.local_type)
+    if interface.holds_mut_quiet(context.interface_table, environment.bounds, value_type) {
+      let key = LocalKey.CoreLocal(local: entry.local.copy())
+      if symbolic_state.store.locals.get(key) is Some(term) {
+        let active = restrict_state(mut query.arena, symbolic_state.copy(), entry.active_condition)
+        if !is_state_unreachable(active.condition) {
+          let moved = match symbolic_state.moved_mut_paths.get(key) {
+            Some(entries) => entries.copy()
+            None => []
+          }
+          resolve_dead_borrows_at(
+            mut query, context, environment, scope, active, entry.origin, moved, value_type, term, path: [],
+          )?
+        }
+      }
     }
-    _ => None
+    offset += 1
   }
-  let callee = resolve_mir_callee(mut query.callees, mut query.undecided, context, environment, scope.substitution, call.callee)
-  let values = evaluate_call_values(mut query, context, environment, scope, symbolic_state, run, at: call.origin, callee: callee, arguments: call.arguments)?
-  apply_call(
-    mut query,
-    context,
-    environment,
-    scope,
-    mut symbolic_state,
-    InvocationSite(origin: call.origin, site_type: site_type.copy()),
-    callee,
-    through,
-    values,
-  )
+  var dropped_keys: List[LocalKey] = []
+  for entry in locals {
+    mut dropped_keys.push(LocalKey.CoreLocal(local: entry.local.copy()))
+  }
+  drop_locals(mut symbolic_state, dropped_keys)
+  Ok(Unit)
+}
+
+fn close_exits_with_locals(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  run: mut ReaderRun,
+  exits: List[ReaderExit],
+  locals: List[ScopeLocal],
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  for exit in exits {
+    if locals.is_empty() {
+      leave_reader(mut run, exit.copy())
+    } else {
+      let closed = map_reader_exit_result(
+        exit,
+        update: fn(exit_state: SymbolicState) modifies query {
+          var updated = exit_state.copy()
+          close_scope_locals(mut query, context, environment, scope, mut updated, locals)?
+          Ok(own updated)
+        },
+      )?
+      leave_reader(mut run, own closed)
+    }
+  }
+  Ok(Unit)
 }
 
 fn record_todo(
@@ -298,12 +350,9 @@ fn record_todo(
   condition: logic.Term,
   origin: core.Origin,
 ) {
-  query_add_hole(
-    mut holes,
-    Hole(definition_id: definition_id, origin: origin),
-  )
+  query_add_hole(mut holes, Hole(definition_id, origin))
   if is_ghost {
-    note_unfinished(mut unfinished, condition)
+    mut unfinished.push(condition)
   }
 }
 
@@ -320,685 +369,654 @@ fn oblige_unreachable(
   uses Panic, RunForever
 {
   reject(
-    mut query,
-    gate,
-    quantifiers,
-    makes_obligations,
-    available,
-    obligation_condition,
-    state_condition,
-    location,
-    obligation: diagnostics.Obligation.UnreachableReached,
+    mut query, gate, quantifiers, makes_obligations, available, obligation_condition,
+    state_condition, location, obligation: diagnostics.Obligation.UnreachableReached,
   )
 }
 
-fn extract_mut_move_path(projections: List[mir.Projection]) -> Option[List[MutPathStep]] {
-  var steps: List[MutPathStep] = []
-  for projection in projections {
-    match projection {
-      Field(field) => mut steps.push(MutPathStep.Field(field: field))
-      TupleElement(index) => mut steps.push(MutPathStep.TupleElement(index: index))
-      VariantField(variant, field) => mut steps.push(MutPathStep.VariantField(variant: variant, field: field))
-      Deref | Element(..) | Range(..) => return None
+fn find_record_field_type(
+  current: names.DefinitionId,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  value_type: types.Type,
+  field: types.FieldIndex,
+) -> types.Type
+  uses Panic
+{
+  if encoding.find_constructors(current, declaration_table, interface_table, value_type) is Some(shapes) && !shapes.is_empty() {
+    for entry in shapes[0].fields {
+      if entry.field == field {
+        return entry.field_type.copy()
+      }
     }
   }
-  Some(own steps)
+  Panic.crash("Prover: missing field ${field} on `${types.show(declaration_table, value_type)}`")
 }
 
-fn read_value_operand(
+fn replace_field_path(
+  arena: mut logic.Arena,
+  current: names.DefinitionId,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  value_type: types.Type,
+  field_path: List[types.FieldIndex],
+  offset: UInt64,
+  whole: logic.Term,
+  new_value: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  if offset >= field_path.length() {
+    return new_value
+  }
+  let field = field_path[offset]
+  let updated_field_value = if offset + 1 == field_path.length() {
+    new_value
+  } else {
+    let field_type = find_record_field_type(current, declaration_table, interface_table, value_type, field)
+    let current_field = encoding.select_field(
+      mut arena, current, declaration_table, interface_table, value_type, variant: None, field: field, term: whole,
+    )
+    replace_field_path(
+      mut arena, current, declaration_table, interface_table, field_type, field_path,
+      offset: offset + 1, whole: current_field, new_value: new_value,
+    )
+  }
+  encoding.replace_field(
+    mut arena, current, declaration_table, interface_table, value_type, variant: None,
+    field: field, whole: whole, new_value: updated_field_value,
+  )
+}
+
+fn read_pattern_constant(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  value_type: types.Type,
+  constant: tree.PatternConstant,
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  match constant {
+    BooleanConstant(value) => Ok(logic.boolean(value))
+    IntegerConstant(value) => Ok(mut query.arena.integer(value.copy()))
+    StringConstant(value) => make_literal_value(
+      mut query, context, environment, scope, symbolic_state, value_type, language.Literal.Text(text: value.copy()),
+    )
+    NamedConstant(definition) =>
+      evaluate_constant(mut query, context, environment, scope, definition, types.Substitution.default())
+  }
+}
+
+fn read_range_bound(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  bound: tree.RangeBound,
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  match bound {
+    IntegerBound(value) => Ok(mut query.arena.integer(value.copy()))
+    ConstantBound(constant) =>
+      evaluate_constant(mut query, context, environment, scope, constant, types.Substitution.default())
+  }
+}
+
+fn read_scrutinee(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  operand: mir.Operand,
-  is_reading_callback: Bool = false,
-) -> Result[logic.Term, ProverAbort]
+  expr: tree.Expr,
+) -> Result[Option[MatchScrutinee], UnsupportedError]
   uses Panic, RunForever
 {
-  match operand {
-    Borrow(place, mode: Mut, operand_type, origin) => {
-      let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, operand_type)
-      if types.is_mut(value_type) {
-        let inner = types.strip_mut(value_type)
-        let current = read_place_with_infos(mut query, context, environment, scope, symbolic_state, run.infos, place)?
-        if scope.makes_obligations {
-          check_valid(
-            mut query,
-            context,
-            environment,
-            scope,
-            symbolic_state.condition,
-            locate_source(scope.source, origin),
-            value_type: inner,
-            term: current,
-            moment: diagnostics.InvariantMoment.PartBorrowed,
-          )?
-        }
-        let final_value = arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "prophecy", value_type: inner)
-        assume_valid(mut query, context, environment, scope, symbolic_state.condition, value_type: inner, term: final_value)?
-        write_place(mut query, context, environment, scope, mut symbolic_state, mut run, place, new_value: final_value)?
-        let ctor = encoding.make_constructor_symbol(mut query.arena, value_type, variant: None)
-        Ok(mut query.arena.apply(symbol: ctor, arguments: [current, final_value]))
-      } else {
-        read_place_with_infos(mut query, context, environment, scope, symbolic_state, run.infos, place)
+  let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, expr.expr_type)
+  match expr.kind {
+    Read(place) => {
+      let Some(resolved) = resolve_place(mut query, context, environment, scope, mut symbolic_state, mut run, place)? else {
+        return Ok(None)
       }
+      let term = read_aliased_place(mut query, context, environment, scope, symbolic_state, resolved)?
+      Ok(Some(MatchScrutinee(term, value_type: own value_type, place: Some(own resolved))))
     }
-    Use(place, operand_type, ..) | Take(place, operand_type, ..) => {
-      let term = read_operand(mut query, context, environment, scope, symbolic_state, run, operand, is_reading_callback)?
-      let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, operand_type)
-      if interface.holds_mut_quiet(context.interface_table, environment.bounds, value_type) {
-        if place.root is Local(local) && extract_mut_move_path(place.projections) is Some(path) {
-          mark_mut_moved(
-            mut symbolic_state.moved_mut_paths,
-            make_local_key(run.infos, local),
-            symbolic_state.condition,
-            own path,
-          )
-        }
+    _ => {
+      let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, expr)? else {
+        return Ok(None)
       }
-      Ok(term)
+      Ok(Some(MatchScrutinee(term, value_type: own value_type, place: None)))
     }
-    Borrow(mode: Read | Own, ..) | Immediate(..) =>
-      read_operand(mut query, context, environment, scope, symbolic_state, run, operand, is_reading_callback)
   }
 }
 
-fn resolve_dead_borrows_at(
+fn append_resolved_projection(place: Option[ResolvedPlace], projection: own ResolvedProjection) -> Option[ResolvedPlace] {
+  match place {
+    Some(base_place) => {
+      var projections = base_place.projections.copy()
+      mut projections.push(own projection)
+      Some(ResolvedPlace(root: base_place.root.copy(), projections: own projections))
+    }
+    None => None
+  }
+}
+
+fn match_projected_field(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
-  symbolic_state: SymbolicState,
-  origin: core.Origin,
-  moved: List[MovedMutPath],
-  value_type: types.Type,
-  term: logic.Term,
-  path: List[MutPathStep],
-) -> Result[Unit, ProverAbort]
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  scrutinee: MatchScrutinee,
+  variant: Option[types.VariantIndex],
+  field: types.FieldIndex,
+  projection: own ResolvedProjection,
+  sub_pattern: tree.Pattern,
+) -> Result[logic.Term, UnsupportedError]
   uses Panic, RunForever
 {
-  var moved_conditions: List[logic.Term] = []
-  for entry in moved {
-    if path.starts_with(entry.path) {
-      mut moved_conditions.push(entry.condition)
+  let field_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, sub_pattern.pattern_type)
+  let field_term = project_field(
+    mut query, context, environment, scope.quantifiers, symbolic_state.condition,
+    value_type: scrutinee.value_type, variant: variant, field: field, field_type: field_type, term: scrutinee.term,
+  )
+  let field_place = append_resolved_projection(scrutinee.place, own projection)
+  let sub = match_pattern(
+    mut query, context, environment, scope, mut symbolic_state, mut run, sub_pattern,
+    MatchScrutinee(term: field_term, value_type: own field_type, place: own field_place),
+  )?
+  Ok(sub.condition)
+}
+
+fn match_equal_to_pattern(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  origin: core.Origin,
+  scrutinee: MatchScrutinee,
+  value: tree.PatternConstant,
+  equal: tree.Callee,
+) -> Result[PatternMatchResult, UnsupportedError]
+  uses Panic, RunForever
+{
+  let location = locate_source(scope.source, origin)
+  reject_recursion_through_higher_order_argument(
+    mut query, context, environment, scope, symbolic_state.condition, location,
+    tree.EdgeSite.CallSite(origin, callee: equal.copy(), call: None),
+  )
+  if value is StringConstant(text) && equal.target is TraitMethod(method, ..) {
+    if names.is_well_known_method(well_known.Method.EqualEqual, method) {
+      let matched = make_text_match(mut query, context, environment, location, scrutinee.value_type, scrutinee.term, text)?
+      return Ok(PatternMatchResult(condition: matched))
     }
   }
-  let active = if moved_conditions.is_empty() {
-    symbolic_state.copy()
-  } else {
-    let any_moved = logic.disjunction(mut query.arena, moved_conditions)
-    restrict_state(mut query.arena, symbolic_state.copy(), logic.not(mut query.arena, any_moved))
+  let constant_term = read_pattern_constant(mut query, context, environment, scope, symbolic_state, scrutinee.value_type, value)?
+  let resolved_callee = resolve_tree_callee(mut query.callees, mut query.undecided, context, environment, scope.substitution, equal)
+  let call_arguments = [
+    CallArgument.ValueArgument(
+      passed: Passed(
+        position: 0, mode: language.Mode.Read, origin: Some(origin), passed_place: None,
+        value_type: scrutinee.value_type.copy(), term: scrutinee.term, is_borrowed_capture: false,
+      ),
+    ),
+    CallArgument.ValueArgument(
+      passed: Passed(
+        position: 1, mode: language.Mode.Read, origin: Some(origin), passed_place: None,
+        value_type: scrutinee.value_type.copy(), term: constant_term, is_borrowed_capture: false,
+      ),
+    ),
+  ]
+  let values = make_passed_values(
+    mut query, context, environment, scope, symbolic_state, at: origin, callee: resolved_callee, arguments: call_arguments,
+  )?
+  let outcome = apply_call(
+    mut query, context, environment, scope, mut symbolic_state,
+    InvocationSite(origin, site_type: types.bool_type()), resolved_callee, through: None, values: values,
+  )?
+  match outcome {
+    Some(term) => Ok(PatternMatchResult(condition: term))
+    None => Ok(PatternMatchResult(condition: logic.false_term()))
   }
-  if is_state_unreachable(active.condition) {
-    return Ok(Unit)
+}
+
+fn match_alternatives_pattern(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  patterns: List[tree.Pattern],
+  scrutinee: MatchScrutinee,
+) -> Result[PatternMatchResult, UnsupportedError]
+  uses Panic, RunForever
+{
+  let outer_condition = symbolic_state.condition
+  var remaining_state = symbolic_state.copy()
+  var matched_paths: List[ConditionalState] = []
+  var all_matched = logic.false_term()
+  var bound_locals: List[ScopeLocal] = []
+  var seen_locals: Set[core.Local] = Set.with_capacity(4)
+  for alternative in patterns {
+    if is_state_unreachable(remaining_state.condition) {
+      break
+    }
+    let alt_scope = push_lexical_scope(mut run)
+    var alt_state = remaining_state.copy()
+    let sub = match_pattern(mut query, context, environment, scope, mut alt_state, mut run, alternative, scrutinee)?
+    for entry in pop_lexical_scope(mut run, alt_scope) {
+      if mut seen_locals.insert_new(entry.local.copy()) {
+        mut bound_locals.push(entry.copy())
+      }
+    }
+    let alt_condition = logic.and(mut query.arena, remaining_state.condition, right: sub.condition)
+    restrict_state_in_place(mut query.arena, mut alt_state.condition, sub.condition)
+    if !is_state_unreachable(alt_state.condition) {
+      mut matched_paths.push(ConditionalState(condition: alt_condition, symbolic_state: own alt_state, value: None))
+    }
+    all_matched = logic.or(mut query.arena, all_matched, right: sub.condition)
+    restrict_state_in_place(mut query.arena, mut remaining_state.condition, logic.not(mut query.arena, sub.condition))
   }
-  if types.is_mut(value_type) {
-    let inner = types.strip_mut(value_type)
-    let current = encoding.select_field(
-      mut query.arena,
-      environment.current,
-      context.declaration_table,
-      context.interface_table,
-      value_type,
-      variant: None,
-      field: encoding.mut_current_field,
-      term: term,
-    )
-    let final_value = encoding.select_field(
-      mut query.arena,
-      environment.current,
-      context.declaration_table,
-      context.interface_table,
-      value_type,
-      variant: None,
-      field: encoding.mut_final_field,
-      term: term,
-    )
-    if scope.makes_obligations {
-      check_valid(
+  let active_condition = logic.and(mut query.arena, outer_condition, right: all_matched)
+  append_scope_locals(mut run, bound_locals, active_condition)
+  if matched_paths.length() == 1 {
+    var single = matched_paths[0].symbolic_state.copy()
+    single.condition = outer_condition
+    symbolic_state = own single
+  } else if matched_paths.length() > 1 {
+    var merged = merge_paths(mut query, context, environment, scope, condition: active_condition, paths: matched_paths)?.symbolic_state
+    merged.condition = outer_condition
+    symbolic_state = own merged
+  }
+  Ok(PatternMatchResult(condition: all_matched))
+}
+
+fn dereference_match_scrutinee(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  condition: logic.Term,
+  pattern: tree.Pattern,
+  scrutinee: MatchScrutinee,
+) -> MatchScrutinee
+  uses Panic, RunForever
+{
+  match pattern.kind {
+    Variant(..) | Record(_) | Tuple(_) | Literal(_) | Range(..) | EqualTo(..) if types.is_mut(scrutinee.value_type) => {
+      let inner_type = types.strip_mut(scrutinee.value_type).copy()
+      let inner_term = project_field(
         mut query,
         context,
         environment,
-        scope,
-        active.condition,
-        locate_source(scope.source, origin),
-        value_type: inner,
-        term: current,
-        moment: diagnostics.InvariantMoment.WhenBorrowEnds,
-      )?
+        scope.quantifiers,
+        condition,
+        value_type: scrutinee.value_type,
+        variant: None,
+        field: encoding.mut_current_field,
+        field_type: inner_type,
+        term: scrutinee.term,
+      )
+      let inner_place = append_resolved_projection(
+        scrutinee.place,
+        ResolvedProjection.Deref(value_type: types.strip_mut(pattern.pattern_type).copy()),
+      )
+      MatchScrutinee(term: inner_term, value_type: own inner_type, place: own inner_place)
     }
-    let resolved_eq = logic.equal(mut query.arena, final_value, right: current)
-    assume_fact(
-      mut query.arena,
-      mut query.facts,
-      scope.quantifiers.bound,
-      active.condition,
-      term: resolved_eq,
-    )
-  } else if interface.holds_mut_quiet(context.interface_table, environment.bounds, value_type) {
-    if encoding.find_constructors(environment.current, context.declaration_table, context.interface_table, value_type) is Some(shapes) {
-      for shape in shapes {
-        let has_mut_field = shape.fields.any(fn(entry) {
-          interface.holds_mut_quiet(context.interface_table, environment.bounds, entry.field_type)
-        })
-        if has_mut_field {
-          let variant_state = match shape.variant {
-            None => active.copy()
-            Some(variant) => {
-              let test = encoding.test_variant(
-                mut query.arena,
-                environment.current,
-                context.declaration_table,
-                context.interface_table,
-                value_type,
-                variant,
-                term,
-              )
-              restrict_state(mut query.arena, active.copy(), test.term)
-            }
-          }
-          if !is_state_unreachable(variant_state.condition) {
-            for field_entry in shape.fields {
-              if interface.holds_mut_quiet(context.interface_table, environment.bounds, field_entry.field_type) {
-                let field_term = encoding.select_field(
-                  mut query.arena,
-                  environment.current,
-                  context.declaration_table,
-                  context.interface_table,
-                  value_type,
-                  shape.variant,
-                  field_entry.field,
-                  term,
-                )
-                var child_path = path.copy()
-                match shape.variant {
-                  Some(variant) => mut child_path.push(
-                    MutPathStep.VariantField(variant: variant, field: field_entry.field),
-                  )
-                  None => match types.strip_view(value_type) {
-                    Tuple(_) => mut child_path.push(MutPathStep.TupleElement(index: field_entry.field.index))
-                    _ => mut child_path.push(MutPathStep.Field(field: field_entry.field))
-                  }
-                }
-                resolve_dead_borrows_at(
-                  mut query,
-                  context,
-                  environment,
-                  scope,
-                  variant_state,
-                  origin,
-                  moved,
-                  field_entry.field_type,
-                  field_term,
-                  child_path,
-                )?
-              }
-            }
-          }
-        }
-      }
-    }
+    Wildcard | Bind(..) | Variant(..) | Record(_) | Tuple(_) | Literal(_) | Range(..) | EqualTo(..) | Alternatives(_) =>
+      scrutinee.copy()
   }
-  Ok(Unit)
 }
 
-fn resolve_dead_borrows(
-  query: mut Query,
-  context: ProverContext,
-  environment: ProofEnvironment,
-  scope: SymbolicScope,
-  symbolic_state: SymbolicState,
-  run: ReaderRun,
-  local: UInt64,
-) -> Result[Unit, ProverAbort]
-  uses Panic, RunForever
-{
-  let info = read_local_info(run.infos, local)
-  let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, info.local_type)
-  if !interface.holds_mut_quiet(context.interface_table, environment.bounds, value_type) {
-    return Ok(Unit)
-  }
-  let key = make_local_key(run.infos, local)
-  if symbolic_state.store.locals.get(key) is Some(term) {
-    let moved = match symbolic_state.moved_mut_paths.get(key) {
-      Some(entries) => entries.copy()
-      None => []
-    }
-    resolve_dead_borrows_at(
-      mut query,
-      context,
-      environment,
-      scope,
-      symbolic_state,
-      info.origin,
-      moved,
-      value_type,
-      term,
-      path: [],
-    )?
-  }
-  Ok(Unit)
-}
-
-fn read_rvalue(
+fn match_pattern(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  value: mir.Rvalue,
-  site: InvocationSite,
-  is_reading_callback: Bool = false,
-) -> Result[logic.Term, ProverAbort]
+  pattern: tree.Pattern,
+  scrutinee: MatchScrutinee,
+) -> Result[PatternMatchResult, UnsupportedError]
   uses Panic, RunForever
 {
-  let location = locate_source(scope.source, site.origin)
-  let result_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, site.site_type)
-  match value {
-    Operand(operand) => read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, operand, is_reading_callback: is_reading_callback)
-    Compare(comparison, left, right) => {
-      let left_term = read_operand(mut query, context, environment, scope, symbolic_state, run, left)?
-      let right_term = read_operand(mut query, context, environment, scope, symbolic_state, run, right)?
+  let matched = dereference_match_scrutinee(
+    mut query,
+    context,
+    environment,
+    scope,
+    symbolic_state.condition,
+    pattern,
+    scrutinee,
+  )
+  match pattern.kind {
+    Wildcard => Ok(PatternMatchResult(condition: logic.true_term()))
+    Bind(local, is_var, mode, ..) => {
+      let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, pattern.pattern_type)
+      let key = LocalKey.CoreLocal(local: local.copy())
+      if mode == language.Mode.Mut && !types.is_mut(scrutinee.value_type) {
+        if scrutinee.place is Some(resolved_place) {
+          bind_alias(mut symbolic_state.store.types, mut symbolic_state.aliases, key.copy(), value_type, resolved_place.copy())
+        }
+      }
+      bind_local_in_place(mut symbolic_state.store.types, mut symbolic_state.store.locals, own key, value_type, term: scrutinee.term)
+      if mode == language.Mode.Own && interface.holds_mut_quiet(context.interface_table, environment.bounds, value_type) {
+        if scrutinee.place is Some(resolved_place)
+          && resolved_place.root is Local(local: source_local, ..)
+          && extract_resolved_mut_move_path(resolved_place.projections) is Some(path)
+        {
+          mark_mut_moved(
+            mut symbolic_state.moved_mut_paths, LocalKey.CoreLocal(local: source_local.copy()),
+            symbolic_state.condition, own path,
+          )
+        }
+      }
+      record_scope_local(
+        mut run,
+        ScopeLocal(
+          local: local.copy(), local_type: pattern.pattern_type.copy(), origin: pattern.origin,
+          is_var, active_condition: symbolic_state.condition,
+        ),
+      )
+      Ok(PatternMatchResult(condition: logic.true_term()))
+    }
+    Variant(variant, fields) => {
+      let outer_condition = symbolic_state.condition
+      let tested = encoding.test_variant(
+        mut query.arena, environment.current, context.declaration_table, context.interface_table,
+        value_type: matched.value_type, variant: variant, term: matched.term,
+      )
+      if tested.is_hidden {
+        fact_list_note_hidden_type(mut query.arena, mut query.facts.entries, matched.value_type)
+      }
+      var condition = tested.term
+      var inner_state = restrict_state(mut query.arena, symbolic_state.copy(), tested.term)
+      if !is_state_unreachable(inner_state.condition) {
+        for field_pattern in fields {
+          let sub_cond = match_projected_field(
+            mut query, context, environment, scope, mut inner_state, mut run, matched,
+            variant: Some(variant), field: field_pattern.field,
+            projection: ResolvedProjection.VariantField(variant, field: field_pattern.field, value_type: field_pattern.pattern.pattern_type.copy()),
+            sub_pattern: field_pattern.pattern,
+          )?
+          condition = logic.and(mut query.arena, condition, right: sub_cond)
+          restrict_state_in_place(mut query.arena, mut inner_state.condition, sub_cond)
+        }
+      }
+      inner_state.condition = outer_condition
+      symbolic_state = own inner_state
+      Ok(PatternMatchResult(condition))
+    }
+    Record(fields) => {
+      let outer_condition = symbolic_state.condition
+      var condition = logic.true_term()
+      var inner_state = symbolic_state.copy()
+      for field_pattern in fields {
+        let sub_cond = match_projected_field(
+          mut query, context, environment, scope, mut inner_state, mut run, matched,
+          variant: None, field: field_pattern.field,
+          projection: ResolvedProjection.Field(field: field_pattern.field, value_type: field_pattern.pattern.pattern_type.copy()),
+          sub_pattern: field_pattern.pattern,
+        )?
+        condition = logic.and(mut query.arena, condition, right: sub_cond)
+        restrict_state_in_place(mut query.arena, mut inner_state.condition, sub_cond)
+      }
+      inner_state.condition = outer_condition
+      symbolic_state = own inner_state
+      Ok(PatternMatchResult(condition))
+    }
+    Tuple(elements) => {
+      let outer_condition = symbolic_state.condition
+      var condition = logic.true_term()
+      var inner_state = symbolic_state.copy()
+      for index, element_pattern in elements.enumerate() {
+        let sub_cond = match_projected_field(
+          mut query, context, environment, scope, mut inner_state, mut run, matched,
+          variant: None, field: types.FieldIndex(index),
+          projection: ResolvedProjection.TupleElement(index, value_type: element_pattern.pattern_type.copy()),
+          sub_pattern: element_pattern,
+        )?
+        condition = logic.and(mut query.arena, condition, right: sub_cond)
+        restrict_state_in_place(mut query.arena, mut inner_state.condition, sub_cond)
+      }
+      inner_state.condition = outer_condition
+      symbolic_state = own inner_state
+      Ok(PatternMatchResult(condition))
+    }
+    Literal(constant) => {
+      let constant_term = read_pattern_constant(mut query, context, environment, scope, symbolic_state, matched.value_type, constant)?
+      Ok(PatternMatchResult(condition: compare_terms(mut query.arena, matched.value_type, language.Comparison.Equal, matched.term, constant_term)))
+    }
+    Range(start, stop, is_inclusive) => {
+      let low_term = read_range_bound(mut query, context, environment, scope, start)?
+      let high_term = read_range_bound(mut query, context, environment, scope, stop)?
+      let low_check = compare_terms(mut query.arena, matched.value_type, language.Comparison.GreaterEqual, matched.term, low_term)
+      let high_cmp = if is_inclusive { language.Comparison.LessEqual } else { language.Comparison.Less }
+      let high_check = compare_terms(mut query.arena, matched.value_type, high_cmp, matched.term, high_term)
+      Ok(PatternMatchResult(condition: logic.and(mut query.arena, low_check, right: high_check)))
+    }
+    EqualTo(value, equal) =>
+      match_equal_to_pattern(mut query, context, environment, scope, mut symbolic_state, pattern.origin, matched, value, equal)
+    Alternatives(patterns) =>
+      match_alternatives_pattern(mut query, context, environment, scope, mut symbolic_state, mut run, patterns, scrutinee)
+  }
+}
+
+fn check_widened_function_argument(
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  expr: tree.Expr,
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  if expr.kind is Operator(Convert(conversion: Widen, value: inner, converts_function_expression)) {
+    let actual = substitute_type(scope.substitution, context.interface_table, environment.bounds, inner.expr_type)
+    let expected = substitute_type(scope.substitution, context.interface_table, environment.bounds, expr.expr_type)
+    check_widened(locate_source(scope.source, expr.origin), is_written: converts_function_expression, actual: actual, expected: expected)?
+  }
+  Ok(Unit)
+}
+
+fn read_call_argument(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  position: UInt64,
+  argument: tree.Argument,
+) -> Result[Option[CallArgument], UnsupportedError]
+  uses Panic, RunForever
+{
+  match argument.function_argument {
+    Some(LambdaExpression(body, origin, lambda_type: function_type)) => {
+      check_widened_function_argument(context, environment, scope, argument.value)?
       Ok(
-        compare_terms(
-          mut query.arena,
-          compute_operand_type(scope.substitution, context.interface_table, environment.bounds, left),
-          comparison,
-          left_term,
-          right_term,
+        Some(
+          CallArgument.LambdaArgument(
+            position, mode: argument.mode,
+            site: InvocationSite(origin, site_type: function_type.copy()),
+            lambda: LambdaCode(code: read_lambda_body(run.lambdas, body), lambdas: run.lambdas.copy()),
+          ),
         ),
       )
     }
-    Not(inner) => {
-      Ok(logic.not(mut query.arena, read_operand(mut query, context, environment, scope, symbolic_state, run, inner)?))
-    }
-    IsVariant(place, variant) => {
-      let place_type = compute_place_type(scope.substitution, context, environment.current, environment.bounds, run.infos, place)
-      let tested = encoding.test_variant(
-        mut query.arena,
-        environment.current,
-        context.declaration_table,
-        context.interface_table,
-        value_type: place_type,
-        variant: variant,
-        term: read_place_with_infos(mut query, context, environment, scope, symbolic_state, run.infos, place)?,
-      )
-      if tested.is_hidden {
-        fact_list_note_hidden_type(mut query.arena, mut query.facts.entries, place_type)
-      }
-      Ok(tested.term)
-    }
-    Copy(copied_operand) => {
-      let declared = substitute_declared_type(
-        scope.substitution,
-        context.interface_table,
-        environment.bounds,
-        mir.extract_operand_type(copied_operand),
-      )
-      let term = read_operand(mut query, context, environment, scope, symbolic_state, run, copied_operand)?
-      let literal = match copied_operand {
-        Borrow(place, ..) =>
-          if place.projections.is_empty() && place.root is Literal(value: literal_value, ..) {
-            Some(literal_value.copy())
-          } else {
-            None
+    Some(FunctionReference(..)) | None => {
+      let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, argument.value.expr_type)
+      match argument.value.kind {
+        Read(place) => {
+          let Some(resolved) = resolve_place(mut query, context, environment, scope, mut symbolic_state, mut run, place)? else {
+            return Ok(None)
           }
-        _ => None
-      }
-      spend_copy(mut query, context, environment, scope, symbolic_state.condition, mut symbolic_state.spent, declared, term, literal)?
-      Ok(term)
-    }
-    Convert(conversion, value: operand, converts_function_expression) => match conversion {
-      Widen => {
-        check_widened(
-          location,
-          is_written: converts_function_expression,
-          actual: compute_operand_type(scope.substitution, context.interface_table, environment.bounds, operand),
-          expected: result_type,
-        )?
-        read_operand(mut query, context, environment, scope, symbolic_state, run, operand, is_reading_callback: is_reading_callback)
-      }
-      ToInteger | ToView =>
-        read_operand(mut query, context, environment, scope, symbolic_state, run, operand)
-      FromInteger => {
-        let term = read_operand(mut query, context, environment, scope, symbolic_state, run, operand)?
-        Ok(convert_from_integer(mut query, context.interface_table, environment.bounds, environment.gate, scope, symbolic_state.condition, site, term))
-      }
-    }
-    ValueParameter(parameter) =>
-      Ok(make_value_term(mut query.arena, scope.substitution, types.Value.ValueParameter(parameter)))
-    FunctionValue(function, instantiation, is_argument) =>
-      read_named_function(
-        mut query,
-        context,
-        environment,
-        scope,
-        symbolic_state,
-        site,
-        function,
-        instantiation,
-        is_argument,
-      )
-    Operation(operation, operands, type_arguments) => {
-      var arg_types: List[types.Type] = []
-      for type_argument in type_arguments {
-        if type_argument is Type(argument_type) {
-          mut arg_types.push(substitute_type(scope.substitution, context.interface_table, environment.bounds, argument_type))
-        }
-      }
-      if arg_types.is_empty() {
-        mut arg_types.push(result_type.copy())
-      }
-      var terms: List[logic.Term] = []
-      var argument_origins: List[Option[core.Origin]] = []
-      for operand in operands {
-        mut terms.push(read_operand(mut query, context, environment, scope, symbolic_state, run, operand)?)
-        mut argument_origins.push(find_operand_origin(operand))
-      }
-      translate_primitive_operation(
-        mut query,
-        context.declaration_table,
-        context.interface_table,
-        environment.current,
-        environment.gate,
-        scope,
-        symbolic_state.condition,
-        site,
-        operation,
-        arg_types,
-        terms,
-        argument_origins,
-        fallback: fn(fallback_query: mut Query) {
-          arrive(mut fallback_query, scope.quantifiers, symbolic_state.condition, prefix: "result", value_type: result_type)
-        },
-      )
-    }
-    Construct(variant, fields, constructed_type: construct_type) => {
-      var indexed_terms: List[IndexedTerm] = []
-      for field in fields {
-        let term = read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, field.value)?
-        mut indexed_terms.push(IndexedTerm(field: field.field, term: term))
-      }
-      apply_construct(
-        mut query,
-        context,
-        environment,
-        scope,
-        mut symbolic_state,
-        InvocationSite(origin: site.origin, site_type: construct_type.copy()),
-        variant,
-        indexed_terms,
-      )
-    }
-    Array(elements) => {
-      var terms: List[logic.Term] = []
-      for element in elements {
-        mut terms.push(read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, element)?)
-      }
-      apply_list_literal(mut query, context, environment, scope, symbolic_state, site, terms)
-    }
-    Tuple(elements) => {
-      var indexed_terms: List[IndexedTerm] = []
-      for index, elements_element in elements.enumerate() {
-        let term = read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, elements_element)?
-        mut indexed_terms.push(IndexedTerm(field: types.FieldIndex(index: index), term: term))
-      }
-      apply_construct(
-        mut query,
-        context,
-        environment,
-        scope,
-        mut symbolic_state,
-        site,
-        None,
-        indexed_terms,
-      )
-    }
-    Lambda(body, ..) =>
-      translate_lambda(
-        mut query,
-        context,
-        environment,
-        scope,
-        symbolic_state,
-        site,
-        LambdaCode(code: read_lambda_body(run.lambdas, body), lambdas: run.lambdas.copy()),
-        stated: None,
-      )
-  }
-}
-
-fn read_specification_value(
-  query: mut Query,
-  context: ProverContext,
-  environment: ProofEnvironment,
-  scope: SymbolicScope,
-  symbolic_state: mut SymbolicState,
-  run: mut ReaderRun,
-  specification: tree.Specification,
-  site: InvocationSite,
-) -> Result[logic.Term, ProverAbort]
-  uses Panic, RunForever
-{
-  let location = locate_source(scope.source, site.origin)
-  let result_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, site.site_type)
-  match specification {
-      Result => match symbolic_state.store.result {
-        Some(result) => Ok(result)
-        None => Panic.crash("Prover: `${context.declaration_table.show(scope.source.definition_id)}` reads `result` outside an `ensures`")
-      }
-      Entry(local) => match scope.old_locals.get(make_local_key(run.infos, local)) {
-        Some(term) => Ok(term)
-        None =>
-          Panic.crash(
-            "Prover: `${context.declaration_table.show(scope.source.definition_id)}` reads the entry value of ${describe_local_kind(read_local_info(run.infos, local).kind)}, which the prover did not bind",
-          )
-      }
-      Visited => match scope.visited {
-        Some(visited) => Ok(visited)
-        None => Panic.crash("Prover: `${context.declaration_table.show(scope.source.definition_id)}` reads `visited` outside a loop's clause")
-      }
-      Final(borrow) => {
-        let borrow_type = compute_operand_type(scope.substitution, context.interface_table, environment.bounds, borrow)
-        let term = read_operand(mut query, context, environment, scope, symbolic_state, run, borrow)?
-        Ok(
-          encoding.select_field(
-            mut query.arena,
-            environment.current,
-            context.declaration_table,
-            context.interface_table,
-            value_type: borrow_type,
-            variant: None,
-            field: encoding.mut_final_field,
-            term: term,
-          ),
-        )
-      }
-      Identical(left: first, right: second) => {
-        let first_value = read_operand(mut query, context, environment, scope, symbolic_state, run, first)?
-        let second_value = read_operand(mut query, context, environment, scope, symbolic_state, run, second)?
-        assume_extensional(
-          mut query,
-          context,
-          environment,
-          scope.quantifiers.bound,
-          symbolic_state.condition,
-          compute_operand_type(scope.substitution, context.interface_table, environment.bounds, first),
-          left: first_value,
-          right: second_value,
-        )
-        Ok(logic.equal(mut query.arena, first_value, right: second_value))
-      }
-      Applied(specification_function: function_kind, arguments, unconverted) => {
-        var values: List[logic.Term] = []
-        var argument_types: List[types.Type] = []
-        for argument in arguments {
-          mut values.push(
-            read_operand(mut query, context, environment, scope, symbolic_state, run: run, operand: argument, is_reading_callback: true)?,
-          )
-          mut argument_types.push(compute_operand_type(
-            scope.substitution,
-            context.interface_table,
-            environment.bounds,
-            argument,
-          ))
-        }
-        var substituted_unconverted: List[types.Type] = []
-        for raw_type in unconverted {
-          mut substituted_unconverted.push(substitute_type(
-            scope.substitution,
-            context.interface_table,
-            environment.bounds,
-            raw_type,
-          ))
-        }
-        apply_specification_function(
-          mut query,
-          context,
-          scope.quantifiers.bound,
-          location,
-          function_kind,
-          values,
-          substituted_unconverted,
-          value_types: argument_types,
-        )
-      }
-      MethodCost(metric, method_target) => {
-        let resolved = resolve_callee(
-          mut query.callees,
-          mut query.undecided,
-          context,
-          environment,
-          scope.substitution,
-          method_target,
-          uses_capabilities: types.no_capabilities(),
-        )
-        compute_method_cost(mut query, context, environment, scope, metric, callee: resolved)
-      }
-      Map(entries) => {
-        var map_entries: List[MapLiteralEntry] = []
-        for entry in entries {
-          let key_term = read_operand(mut query, context, environment, scope, symbolic_state, run, entry.key)?
-          let value_term = read_operand(mut query, context, environment, scope, symbolic_state, run, entry.value)?
-          mut map_entries.push(
-            MapLiteralEntry(
-              origin: find_operand_origin(entry.key),
-              key: key_term,
-              entry: value_term,
+          let term = read_aliased_place(mut query, context, environment, scope, symbolic_state, resolved, is_reading_callback: true)?
+          if argument.mode == language.Mode.Own
+            && interface.holds_mut_quiet(context.interface_table, environment.bounds, value_type)
+            && resolved.root is Local(local, ..)
+            && extract_resolved_mut_move_path(resolved.projections) is Some(path)
+          {
+            mark_mut_moved(
+              mut symbolic_state.moved_mut_paths, LocalKey.CoreLocal(local: local.copy()),
+              symbolic_state.condition, own path,
+            )
+          }
+          let passed_place = if argument.mode == language.Mode.Mut { Some(PassedPlace(place: own resolved)) } else { None }
+          Ok(
+            Some(
+              CallArgument.ValueArgument(
+                passed: Passed(
+                  position, mode: argument.mode, origin: Some(argument.value.origin), passed_place: own passed_place,
+                  value_type: own value_type, term, is_borrowed_capture: argument.is_borrowed_capture,
+                ),
+              ),
             ),
           )
         }
-        apply_map_literal(mut query, context, environment, scope, symbolic_state, result_type, location, map_entries)
-      }
-      Quantified(quantifier, range, parameter, matches, body) => {
-        let quantified_range = match range {
-          OverType(range_type) =>
-            QuantifiedRange.RangeOfType(value_type: substitute_type(
-              scope.substitution,
-              context.interface_table,
-              environment.bounds,
-              range_type,
-            ))
-          OverRange(start, stop, is_inclusive: inclusive) =>
-            QuantifiedRange.RangeOfIntegers(
-              low: read_operand(mut query, context, environment, scope, symbolic_state, run, start)?,
-              high: read_operand(mut query, context, environment, scope, symbolic_state, run, stop)?,
-              inclusive,
-              value_type: compute_operand_type(scope.substitution, context.interface_table, environment.bounds, start),
-            )
-        }
-        translate_quantifier_value(
-          mut query,
-          context,
-          environment,
-          scope,
-          mut symbolic_state,
-          mut run,
-          quantifier,
-          quantified_range,
-          parameter,
-          matches,
-          body,
-        )
-      }
-      GhostCall(function, arguments) => {
-        let Some(symbol) = scope.ghost_functions.get(function) else {
-          Panic.crash(
-            "Prover: `${context.declaration_table.show(scope.source.definition_id)}` calls ghost function ${function}, which its tree does not define",
+        _ => {
+          let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, argument.value, is_reading_callback: true)? else {
+            return Ok(None)
+          }
+          Ok(
+            Some(
+              CallArgument.ValueArgument(
+                passed: Passed(
+                  position, mode: argument.mode, origin: Some(argument.value.origin), passed_place: None,
+                  value_type: own value_type, term, is_borrowed_capture: argument.is_borrowed_capture,
+                ),
+              ),
+            ),
           )
         }
-        var values: List[logic.Term] = []
-        for argument in arguments {
-          mut values.push(read_operand(mut query, context, environment, scope, symbolic_state, run, argument)?)
-        }
-        Ok(mut query.arena.apply(symbol: symbol, arguments: own values))
       }
-      Ghost(ghost) => Ok(read_ghost(symbolic_state.store.locals, ghost))
-  }
-}
-
-fn read_statements(
-  query: mut Query,
-  context: ProverContext,
-  environment: ProofEnvironment,
-  scope: SymbolicScope,
-  symbolic_state: mut SymbolicState,
-  run: mut ReaderRun,
-  statements: List[tree.Statement],
-) -> Result[Bool, ProverAbort]
-  uses Panic, RunForever
-{
-  for statement in statements {
-    if !read_statement(mut query, context, environment, scope, symbolic_state: mut symbolic_state, run: mut run, statement: statement)? {
-      return Ok(false)
     }
-    bind_aliased_parts(mut query, context, environment, scope, symbolic_state: mut symbolic_state, infos: run.infos)?
   }
-  Ok(true)
 }
 
-fn read_block(
+fn find_text_literal(expr: tree.Expr) -> Option[String] {
+  match expr.kind {
+    Constant(Literal(Text(text))) => Some(text.copy())
+    Read(place) if place.projections.is_empty() => match place.root {
+      Literal(value: Text(text), ..) => Some(text.copy())
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn read_mut_argument_at_call(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  argument: CallArgument,
+) -> Result[CallArgument, UnsupportedError]
+  uses Panic, RunForever
+{
+  match argument {
+    ValueArgument(passed) => match passed.passed_place {
+      Some(borrowed) => {
+        var at_call = passed.copy()
+        at_call.term = read_aliased_place(mut query, context, environment, scope, symbolic_state, borrowed.place, is_reading_callback: true)?
+        Ok(CallArgument.ValueArgument(passed: own at_call))
+      }
+      None => Ok(argument.copy())
+    }
+    LambdaArgument(..) => Ok(argument.copy())
+  }
+}
+
+fn read_call(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  block: tree.Block,
-) -> Result[Option[logic.Term], ProverAbort]
+  call: tree.Call,
+  site_type: types.Type,
+) -> Result[Option[logic.Term], UnsupportedError]
   uses Panic, RunForever
 {
-  if !read_statements(mut query, context, environment, scope, mut symbolic_state, mut run, block.statements)? {
-    return Ok(None)
+  let location = locate_source(scope.source, call.origin)
+  reject_recursion_through_higher_order_argument(
+    mut query, context, environment, scope, symbolic_state.condition, location,
+    tree.EdgeSite.CallSite(origin: call.origin, callee: call.callee.copy(), call: Some(call.copy())),
+  )
+  if call.callee.target is TraitMethod(method, ..)
+    && call.arguments.length() == 2
+    && names.is_well_known_method(well_known.Method.EqualEqual, method)
+    && find_text_literal(call.arguments[1].value) is Some(text)
+  {
+    let tested = call.arguments[0].value
+    let tested_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, tested.expr_type)
+    let Some(tested_term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, tested)? else {
+      return Ok(None)
+    }
+    return Ok(Some(make_text_match(mut query, context, environment, location, tested_type, tested_term, text)?))
   }
-  match block.value {
-    Some(value) => Ok(Some(read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, value)?))
-    None => Panic.crash("Prover: a block with no value, whose end control reaches")
+  let through = match call.callee.target {
+    Indirect(callee_expr) => {
+      let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, callee_expr, is_reading_callback: true)? else {
+        return Ok(None)
+      }
+      Some(encoding.TypedTerm(value_type: substitute_type(scope.substitution, context.interface_table, environment.bounds, callee_expr.expr_type), term))
+    }
+    _ => None
   }
-}
-
-fn read_value_block(
-  query: mut Query,
-  context: ProverContext,
-  environment: ProofEnvironment,
-  scope: SymbolicScope,
-  symbolic_state: mut SymbolicState,
-  run: mut ReaderRun,
-  block: tree.Block,
-) -> Result[logic.Term, ProverAbort]
-  uses Panic, RunForever
-{
-  match read_block(mut query, context, environment, scope, mut symbolic_state, mut run, block)? {
-    Some(read) => Ok(read)
-    None =>
-      make_unsupported(
-        diagnostics.Location.WholeDefinition,
-        construct: diagnostics.Construct.NonreturningSpecificationCall,
-      )
+  let callee = resolve_tree_callee(mut query.callees, mut query.undecided, context, environment, scope.substitution, call.callee)
+  var parameter_count: UInt64 = 0
+  while parameter_count < call.arguments.length() && !call.arguments[parameter_count].is_borrowed_capture {
+    parameter_count += 1
   }
+  var order: List[UInt64] = []
+  if call.evaluation_order.length() == parameter_count {
+    order = call.evaluation_order.copy()
+  } else {
+    for index in 0..parameter_count {
+      mut order.push(index)
+    }
+  }
+  var evaluated_by_position: Map[UInt64, CallArgument] = [:]
+  for position in order {
+    if position >= call.arguments.length() {
+      Panic.crash("Prover: call argument evaluation order out of bounds")
+    }
+    let Some(evaluated) = read_call_argument(mut query, context, environment, scope, mut symbolic_state, mut run, position, call.arguments[position])? else {
+      return Ok(None)
+    }
+    mut evaluated_by_position.insert(position, own evaluated)
+  }
+  for position in parameter_count..call.arguments.length() {
+    let Some(evaluated) = read_call_argument(mut query, context, environment, scope, mut symbolic_state, mut run, position, call.arguments[position])? else {
+      return Ok(None)
+    }
+    mut evaluated_by_position.insert(position, own evaluated)
+  }
+  var call_arguments: List[CallArgument] = []
+  for position in 0..call.arguments.length() {
+    match evaluated_by_position.get(position) {
+      Some(argument) =>
+        mut call_arguments.push(read_mut_argument_at_call(mut query, context, environment, scope, symbolic_state, argument)?)
+      None => Panic.crash("Prover: call argument ${position} was not evaluated")
+    }
+  }
+  let values = make_passed_values(
+    mut query, context, environment, scope, symbolic_state, at: call.origin, callee: callee, arguments: call_arguments,
+  )?
+  apply_call(
+    mut query, context, environment, scope, mut symbolic_state,
+    InvocationSite(origin: call.origin, site_type: site_type.copy()), callee, through, values,
+  )
 }
 
 fn branch_reader_term(
@@ -1009,173 +1027,160 @@ fn branch_reader_term(
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
   condition: logic.Term,
-  then_branch: (fn(mut Query, mut SymbolicState, mut ReaderRun) -> Result[Option[logic.Term], ProverAbort] uses generic Granted),
-  else_branch: (fn(mut Query, mut SymbolicState, mut ReaderRun) -> Result[Option[logic.Term], ProverAbort] uses generic Granted),
+  then_branch: (fn(mut Query, mut SymbolicState, mut ReaderRun) -> Result[Option[logic.Term], UnsupportedError] uses generic Granted),
+  else_branch: (fn(mut Query, mut SymbolicState, mut ReaderRun) -> Result[Option[logic.Term], UnsupportedError] uses generic Granted),
   choose: (fn(mut logic.Arena, logic.Term, logic.Term, logic.Term) -> logic.Term uses generic Granted),
-) -> Result[Option[logic.Term], ProverAbort]
+) -> Result[Option[logic.Term], UnsupportedError]
   uses Panic, RunForever, generic Granted
 {
   var entered_then = restrict_state(mut query.arena, symbolic_state.copy(), condition)
   let then_condition = entered_then.condition
-  let then_term = if is_state_unreachable(then_condition) {
-    None
-  } else {
-    then_branch(mut query, mut entered_then, mut run)?
-  }
+  let then_term = if is_state_unreachable(then_condition) { None } else { then_branch(mut query, mut entered_then, mut run)? }
   var entered_else = restrict_state(mut query.arena, symbolic_state.copy(), logic.not(mut query.arena, condition))
   let else_condition = entered_else.condition
-  let else_term = if is_state_unreachable(else_condition) {
-    None
-  } else {
-    else_branch(mut query, mut entered_else, mut run)?
-  }
-  match then_term {
-    None => match else_term {
-      None => Ok(None)
-      Some(term) => {
-        symbolic_state = own entered_else
-        Ok(Some(term))
-      }
+  let else_term = if is_state_unreachable(else_condition) { None } else { else_branch(mut query, mut entered_else, mut run)? }
+  match then_term, else_term {
+    None, None => Ok(None)
+    None, Some(term) => {
+      symbolic_state = own entered_else
+      Ok(Some(term))
     }
-    Some(then_value) => match else_term {
-      None => {
-        symbolic_state = own entered_then
-        Ok(Some(then_value))
-      }
-      Some(else_value) => {
-        symbolic_state = join_either(
-          mut query,
-          context,
-          environment,
-          scope,
-          outer_condition: symbolic_state.condition,
-          condition: condition,
-          then_condition: then_condition,
-          after_then: own entered_then,
-          else_condition: else_condition,
-          after_else: own entered_else,
-        )?
-        Ok(Some(choose(mut query.arena, condition, then_value, else_value)))
-      }
+    Some(then_value), None => {
+      symbolic_state = own entered_then
+      Ok(Some(then_value))
+    }
+    Some(then_value), Some(else_value) => {
+      symbolic_state = join_either(
+        mut query, context, environment, scope,
+        outer_condition: symbolic_state.condition, condition: condition, then_condition: then_condition,
+        after_then: own entered_then, else_condition: else_condition, after_else: own entered_else,
+      )?
+      Ok(Some(choose(mut query.arena, condition, then_value, else_value)))
     }
   }
 }
 
-fn read_cases(
+fn read_match_arm_patterns(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  cases: List[tree.Case],
-) -> Result[Option[logic.Term], ProverAbort]
+  scrutinees: List[MatchScrutinee],
+  arm: tree.Arm,
+) -> Result[Option[logic.Term], UnsupportedError]
   uses Panic, RunForever
 {
-  if cases.is_empty() {
-    Panic.crash("Prover: a `match` with no case")
+  let outer_condition = symbolic_state.condition
+  var condition = logic.true_term()
+  var arm_state = symbolic_state.copy()
+  let count = scrutinees.length().min(arm.patterns.length())
+  for index in 0..count {
+    let sub = match_pattern(mut query, context, environment, scope, mut arm_state, mut run, arm.patterns[index], scrutinees[index])?
+    condition = logic.and(mut query.arena, condition, right: sub.condition)
+    restrict_state_in_place(mut query.arena, mut arm_state.condition, sub.condition)
+  }
+  let guarded = match arm.guard {
+    Some(guard_expr) => if is_state_unreachable(arm_state.condition) {
+      logic.false_term()
+    } else {
+      bind_aliased_parts(mut query, context, environment, scope, mut arm_state)?
+      let Some(guard_term) = read_expr(mut query, context, environment, scope, mut arm_state, mut run, guard_expr)? else {
+        return Ok(None)
+      }
+      logic.and(mut query.arena, condition, right: guard_term)
+    }
+    None => condition
+  }
+  arm_state.condition = outer_condition
+  symbolic_state = own arm_state
+  Ok(Some(guarded))
+}
+
+fn read_match(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  scrutinees: List[tree.Expr],
+  arms: List[tree.Arm],
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  if arms.is_empty() {
+    Panic.crash("Prover: a `match` with no arm")
+  }
+  var evaluated_scrutinees: List[MatchScrutinee] = []
+  for scrutinee in scrutinees {
+    let Some(evaluated) = read_scrutinee(mut query, context, environment, scope, mut symbolic_state, mut run, scrutinee)? else {
+      return Ok(None)
+    }
+    mut evaluated_scrutinees.push(own evaluated)
   }
   var steps: List[CaseBranchStep] = []
   var result: Option[BranchTerm] = None
-  for index in 0..cases.length() {
-    let current_case = cases[index]
-    let tested_term = read_value_block(
-      mut query,
-      context,
-      environment,
-      scope,
-      symbolic_state: mut symbolic_state,
-      run: mut run,
-      block: current_case.tests,
+  for index in 0..arms.length() {
+    let arm = arms[index]
+    let outer_condition = symbolic_state.condition
+    let arm_scope = push_lexical_scope(mut run)
+    var arm_state = symbolic_state.copy()
+    let guard_collected = collect_reader_exits(
+      mut query, mut run,
+      read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies arm_state {
+        read_match_arm_patterns(mut inner_query, context, environment, scope, mut arm_state, mut inner_run, evaluated_scrutinees, arm)
+      },
     )?
-    let guarded_term = match current_case.guard {
-      Some(guard_block) => {
-        let branched = branch_reader_term(
-          mut query,
-          context,
-          environment,
-          scope,
-          mut symbolic_state,
-          mut run,
-          tested_term,
-          then_branch: fn(branch_query: mut Query, guarded_state: mut SymbolicState, branch_run: mut ReaderRun) {
-            let value = read_value_block(
-              mut branch_query,
-              context,
-              environment,
-              scope,
-              mut guarded_state,
-              mut branch_run,
-              guard_block,
-            )?
-            Ok(Some(value))
-          },
-          else_branch: fn(_: mut Query, _: mut SymbolicState, _: mut ReaderRun) {
-            Ok(Some(logic.false_term()))
-          },
-          choose: fn(choose_arena: mut logic.Arena, matched: logic.Term, holds: logic.Term, _: logic.Term) {
-            logic.and(mut choose_arena, matched, right: holds)
-          },
-        )?
-        match branched {
-          Some(value) => value
-          None => logic.false_term()
-        }
-      }
-      None => tested_term
+    let arm_locals = pop_lexical_scope(mut run, arm_scope)
+    close_exits_with_locals(mut query, context, environment, scope, mut run, guard_collected.exits, arm_locals)?
+    let Some(guarded_term) = guard_collected.reached else {
+      break
     }
-    if index + 1 == cases.length() {
-      let outer_condition = symbolic_state.condition
-      var entered = restrict_state(mut query.arena, symbolic_state.copy(), guarded_term)
+    if index + 1 == arms.length() {
+      var entered = restrict_state(mut query.arena, own arm_state, guarded_term)
       let entered_condition = entered.condition
       if !is_state_unreachable(entered_condition) {
-        if read_block(mut query, context, environment, scope, symbolic_state: mut entered, run: mut run, block: current_case.value)? is Some(case_term) {
-          result = Some(
-            BranchTerm(
-              symbolic_state: collapse_unchanged_condition(
-                outer_condition: outer_condition,
-                entered_condition: entered_condition,
-                after: own entered,
-              ),
-              term: case_term,
-            ),
-          )
+        bind_aliased_parts(mut query, context, environment, scope, mut entered)?
+        let body_collected = collect_reader_exits(
+          mut query, mut run,
+          read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies entered {
+            read_block_value(mut inner_query, context, environment, scope, mut entered, mut inner_run, arm.body)
+          },
+        )?
+        close_exits_with_locals(mut query, context, environment, scope, mut run, body_collected.exits, arm_locals)?
+        if body_collected.reached is Some(case_term) {
+          close_scope_locals(mut query, context, environment, scope, mut entered, arm_locals)?
+          result = Some(BranchTerm(symbolic_state: collapse_unchanged_condition(mut query.validity.valid_values, outer_condition, entered_condition, after: own entered), term: case_term))
         }
       }
     } else {
-      let outer_condition = symbolic_state.condition
-      let condition = guarded_term
-      var entered_then = restrict_state(mut query.arena, symbolic_state.copy(), condition)
+      var entered_then = restrict_state(mut query.arena, own arm_state, guarded_term)
       let then_condition = entered_then.condition
       let then_result = if is_state_unreachable(then_condition) {
         None
       } else {
-        match read_block(
-          mut query,
-          context,
-          environment,
-          scope,
-          symbolic_state: mut entered_then,
-          run: mut run,
-          block: current_case.value,
-        )? {
-          Some(case_term) => Some(BranchTerm(symbolic_state: own entered_then, term: case_term))
+        bind_aliased_parts(mut query, context, environment, scope, mut entered_then)?
+        let body_collected = collect_reader_exits(
+          mut query, mut run,
+          read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies entered_then {
+            read_block_value(mut inner_query, context, environment, scope, mut entered_then, mut inner_run, arm.body)
+          },
+        )?
+        close_exits_with_locals(mut query, context, environment, scope, mut run, body_collected.exits, arm_locals)?
+        match body_collected.reached {
+          Some(case_term) => {
+            close_scope_locals(mut query, context, environment, scope, mut entered_then, arm_locals)?
+            Some(BranchTerm(symbolic_state: own entered_then, term: case_term))
+          }
           None => None
         }
       }
-      restrict_state_in_place(mut query.arena, mut symbolic_state.condition, logic.not(mut query.arena, condition))
+      restrict_state_in_place(mut query.arena, mut symbolic_state.condition, logic.not(mut query.arena, guarded_term))
       let else_condition = symbolic_state.condition
-      let next_is_unreachable = is_state_unreachable(else_condition)
-      mut steps.push(
-        CaseBranchStep(
-          outer_condition: outer_condition,
-          condition: condition,
-          then_condition: then_condition,
-          else_condition: else_condition,
-          then_result: own then_result,
-        ),
-      )
-      if next_is_unreachable {
+      mut steps.push(CaseBranchStep(outer_condition, condition: guarded_term, then_condition, else_condition, then_result: own then_result))
+      if is_state_unreachable(else_condition) {
         break
       }
     }
@@ -1187,31 +1192,13 @@ fn read_cases(
         match own result {
           None => result = Some(own after_then)
           Some(after_else) => {
-            let then_term = after_then.term
-            let else_term = after_else.term
             let joined = join_either(
-              mut query,
-              context,
-              environment,
-              scope,
-              outer_condition: step.outer_condition,
-              condition: step.condition,
-              then_condition: step.then_condition,
-              after_then: own after_then.symbolic_state,
-              else_condition: step.else_condition,
-              after_else: own after_else.symbolic_state,
+              mut query, context, environment, scope,
+              outer_condition: step.outer_condition, condition: step.condition,
+              then_condition: step.then_condition, after_then: own after_then.symbolic_state,
+              else_condition: step.else_condition, after_else: own after_else.symbolic_state,
             )?
-            result = Some(
-              BranchTerm(
-                symbolic_state: own joined,
-                term: logic.ite(
-                  mut query.arena,
-                  step.condition,
-                  then_branch: then_term,
-                  else_branch: else_term,
-                ),
-              ),
-            )
+            result = Some(BranchTerm(symbolic_state: own joined, term: logic.ite(mut query.arena, step.condition, then_branch: after_then.term, else_branch: after_else.term)))
           }
         }
       }
@@ -1226,171 +1213,786 @@ fn read_cases(
   }
 }
 
-fn read_choice(
+fn prepare_provided(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  choice: tree.Choice,
-) -> Result[Option[logic.Term], ProverAbort]
+  origin: core.Origin,
+  provided: List[tree.Provided],
+) -> Result[Option[List[ResolvedPlace]], UnsupportedError]
   uses Panic, RunForever
 {
-  match choice {
-    Conditional(condition, then_branch: then_block, else_branch: else_block) =>
-      match read_block(mut query, context, environment, scope, mut symbolic_state, mut run, condition)? {
-        None => Ok(None)
-        Some(tested_term) =>
-          branch_reader_term(
-            mut query,
-            context,
-            environment,
-            scope,
-            mut symbolic_state,
-            mut run,
-            tested_term,
-            then_branch: fn(branch_query: mut Query, entered: mut SymbolicState, branch_run: mut ReaderRun) {
-              read_block(
-                mut branch_query,
-                context,
-                environment,
-                scope,
-                symbolic_state: mut entered,
-                run: mut branch_run,
-                block: then_block,
-              )
-            },
-            else_branch: fn(branch_query: mut Query, entered: mut SymbolicState, branch_run: mut ReaderRun) {
-              read_block(
-                mut branch_query,
-                context,
-                environment,
-                scope,
-                symbolic_state: mut entered,
-                run: mut branch_run,
-                block: else_block,
-              )
-            },
-            choose: fn(choose_arena: mut logic.Arena, cond: logic.Term, then_term: logic.Term, else_term: logic.Term) {
-              logic.ite(mut choose_arena, cond, then_branch: then_term, else_branch: else_term)
-            },
-          )
+  let location = locate_source(scope.source, origin)
+  reject_recursion_through_higher_order_argument(
+    mut query, context, environment, scope, symbolic_state.condition, location,
+    tree.EdgeSite.ProvideSite(origin, provided: provided.copy()),
+  )
+  var mut_places: List[ResolvedPlace] = []
+  for implementation in provided {
+    let argument_location = locate_source(scope.source, implementation.value.origin)
+    let value_term = match implementation.value.kind {
+      Read(place) => {
+        let Some(resolved) = resolve_place(mut query, context, environment, scope, mut symbolic_state, mut run, place)? else {
+          return Ok(None)
+        }
+        let term = read_aliased_place(mut query, context, environment, scope, symbolic_state, resolved)?
+        if implementation.mode == language.Mode.Mut {
+          mut mut_places.push(own resolved)
+        }
+        term
       }
-    Cases(cases) => read_cases(mut query, context, environment, scope, mut symbolic_state, mut run, cases)
-    Connective(connective, left: left_block, right: right_block) =>
-      match read_block(mut query, context, environment, scope, mut symbolic_state, mut run, left_block)? {
-        None => Ok(None)
-        Some(left_term) => {
-          let reads_right = match connective {
-            And | Implies => left_term
-            Or => logic.not(mut query.arena, left_term)
+      _ => {
+        let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, implementation.value)? else {
+          return Ok(None)
+        }
+        term
+      }
+    }
+    check_valid(
+      mut query, context, environment, scope, symbolic_state.condition, argument_location,
+      substitute_type(scope.substitution, context.interface_table, environment.bounds, implementation.provided_type),
+      value_term, moment: diagnostics.InvariantMoment.WhenPassed(call: diagnostics.Call(at: location, callee: None)),
+    )?
+  }
+  Ok(Some(own mut_places))
+}
+
+fn refresh_provided_places(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  mut_places: List[ResolvedPlace],
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  for place in mut_places {
+    let expanded = expand_place(mut query.arena, symbolic_state.aliases, place)?
+    let root = ResolvedPlace(root: own expanded.root, projections: [])
+    let root_type = compute_resolved_place_type(scope.substitution, context.interface_table, environment.bounds, root)
+    refresh_passed_place(mut query, context, environment, scope, mut symbolic_state, value_type: root_type, place: PassedPlace(place: own root))?
+  }
+  Ok(Unit)
+}
+
+fn read_if_expr(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  condition: tree.Expr,
+  then_branch: tree.Block,
+  else_branch: Option[tree.Block],
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let condition_scope = push_lexical_scope(mut run)
+  let cond_collected = collect_reader_exits(
+    mut query, mut run,
+    read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies symbolic_state {
+      read_expr(mut inner_query, context, environment, scope, mut symbolic_state, mut inner_run, condition)
+    },
+  )?
+  let condition_locals = pop_lexical_scope(mut run, condition_scope)
+  close_exits_with_locals(mut query, context, environment, scope, mut run, cond_collected.exits, condition_locals)?
+  let Some(tested_term) = cond_collected.reached else {
+    return Ok(None)
+  }
+  branch_reader_term(
+    mut query, context, environment, scope, mut symbolic_state, mut run, tested_term,
+    then_branch: fn(branch_query: mut Query, entered: mut SymbolicState, branch_run: mut ReaderRun) {
+      bind_aliased_parts(mut branch_query, context, environment, scope, mut entered)?
+      let collected = collect_reader_exits(
+        mut branch_query, mut branch_run,
+        read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies entered {
+          read_block_value(mut inner_query, context, environment, scope, mut entered, mut inner_run, then_branch)
+        },
+      )?
+      close_exits_with_locals(mut branch_query, context, environment, scope, mut branch_run, collected.exits, condition_locals)?
+      if collected.reached is Some(term) {
+        close_scope_locals(mut branch_query, context, environment, scope, mut entered, condition_locals)?
+        Ok(Some(term))
+      } else {
+        Ok(None)
+      }
+    },
+    else_branch: fn(branch_query: mut Query, entered: mut SymbolicState, branch_run: mut ReaderRun) {
+      match else_branch {
+        Some(else_block) => {
+          let collected = collect_reader_exits(
+            mut branch_query, mut branch_run,
+            read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies entered {
+              read_block_value(mut inner_query, context, environment, scope, mut entered, mut inner_run, else_block)
+            },
+          )?
+          close_exits_with_locals(mut branch_query, context, environment, scope, mut branch_run, collected.exits, condition_locals)?
+          if collected.reached is Some(term) {
+            close_scope_locals(mut branch_query, context, environment, scope, mut entered, condition_locals)?
+            Ok(Some(term))
+          } else {
+            Ok(None)
           }
-          branch_reader_term(
-            mut query,
-            context,
-            environment,
-            scope,
-            mut symbolic_state,
-            mut run,
-            reads_right,
-            then_branch: fn(branch_query: mut Query, entered: mut SymbolicState, branch_run: mut ReaderRun) {
-              read_block(
-                mut branch_query,
-                context,
-                environment,
-                scope,
-                symbolic_state: mut entered,
-                run: mut branch_run,
-                block: right_block,
-              )
-            },
-            else_branch: fn(_: mut Query, _: mut SymbolicState, _: mut ReaderRun) {
-              Ok(Some(logic.boolean(connective != language.Connective.And)))
-            },
-            choose: fn(choose_arena: mut logic.Arena, _: logic.Term, right_term: logic.Term, _: logic.Term) {
-              match connective {
-                And => logic.and(mut choose_arena, left_term, right_term)
-                Or => logic.or(mut choose_arena, left_term, right_term)
-                Implies => logic.implies(mut choose_arena, left_term, conclusion: right_term)
-              }
-            },
-          )
+        }
+        None => {
+          close_scope_locals(mut branch_query, context, environment, scope, mut entered, condition_locals)?
+          Ok(Some(mut branch_query.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
         }
       }
+    },
+    choose: fn(choose_arena: mut logic.Arena, cond: logic.Term, then_term: logic.Term, else_term: logic.Term) {
+      logic.ite(mut choose_arena, cond, then_branch: then_term, else_branch: else_term)
+    },
+  )
+}
+
+fn read_provide_expr(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  origin: core.Origin,
+  provided: List[tree.Provided],
+  body: tree.Block,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let Some(mut_places) = prepare_provided(mut query, context, environment, scope, mut symbolic_state, mut run, origin, provided)? else {
+    return Ok(None)
+  }
+  let entered_scope = push_provided(scope.copy(), provided)
+  var body_state = symbolic_state.copy()
+  let collected = collect_reader_exits(
+    mut query, mut run,
+    read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies body_state {
+      read_block_value(mut inner_query, context, environment, entered_scope, mut body_state, mut inner_run, body)
+    },
+  )?
+  for exit in collected.exits {
+    let refreshed_exit = map_reader_exit_result(
+      exit,
+      update: fn(exit_state: SymbolicState) modifies query {
+        var updated_exit = exit_state.copy()
+        refresh_provided_places(mut query, context, environment, scope, mut updated_exit, mut_places)?
+        Ok(own updated_exit)
+      },
+    )?
+    leave_reader(mut run, own refreshed_exit)
+  }
+  match collected.reached {
+    Some(term) => {
+      refresh_provided_places(mut query, context, environment, scope, mut body_state, mut_places)?
+      symbolic_state = own body_state
+      Ok(Some(term))
+    }
+    None => Ok(None)
   }
 }
 
-fn read_statement(
+fn read_place_or_copy_expr(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  statement: tree.Statement,
-) -> Result[Bool, ProverAbort]
+  expr: tree.Expr,
+  location: diagnostics.Location,
+  result_type: types.Type,
+  is_reading_callback: Bool,
+) -> Result[Option[logic.Term], UnsupportedError]
   uses Panic, RunForever
 {
-  let location = locate_source(scope.source, statement.origin)
-  reject_recursion_through_higher_order_argument(mut query, context, environment, scope, symbolic_state.condition, location, statement)
-  let reached = match statement.kind {
-    Basic(basic) => read_basic(mut query, context, environment, scope, mut symbolic_state, mut run, statement, basic)
-    AssertByBitVector(names, code, ..) =>
-      read_bit_vector_assertion(mut query, context, environment, scope, mut symbolic_state, mut run, statement, names, code)
-    Provide(target, provided, body, ..) =>
-      read_provide(mut query, context, environment, scope, mut symbolic_state, mut run, statement.origin, target, provided, body)
-    Choose(target, choice) => {
-      let chosen = read_choice(mut query, context, environment, scope, mut symbolic_state, mut run, choice)?
-      write_assignment(mut query, context, environment, scope, mut symbolic_state, mut run, target, read: chosen)
-    }
-    Jump(jump) => read_jump(mut query, context, environment, scope, mut symbolic_state, mut run, statement, jump)
-    Fork(fork, branches, ..) =>
-      read_fork(mut query, context, environment, scope, mut symbolic_state, mut run, statement.origin, fork, branches)
-    While(loop: loop_info, condition, body, failed, compared) =>
-      read_while(
-        mut query,
-        context,
-        environment,
-        scope,
-        mut symbolic_state,
-        mut run,
-        statement,
-        loop_info,
-        condition,
-        body,
-        failed,
-        compared,
-      )
-    For(loop: loop_info, iteration, part, elements, bindings, body, ..) => match loop_info.quantified {
-      Some(quantified_info) =>
-        read_quantifier_loop(
-          mut query,
-          context,
-          environment,
-          scope,
-          mut symbolic_state,
-          mut run,
-          statement,
-          quantified_info.quantifier,
-          quantified_info.decides,
-          iteration,
-          part,
-          elements,
-          bindings,
-          body,
+  match expr.kind {
+    Read(place) => {
+      let Some(resolved) = resolve_place(mut query, context, environment, scope, mut symbolic_state, mut run, place)? else {
+        return Ok(None)
+      }
+      let term = read_aliased_place(mut query, context, environment, scope, symbolic_state, resolved, is_reading_callback: is_reading_callback)?
+      if interface.holds_mut_quiet(context.interface_table, environment.bounds, result_type)
+        && resolved.root is Local(local, ..)
+        && extract_resolved_mut_move_path(resolved.projections) is Some(path)
+      {
+        mark_mut_moved(
+          mut symbolic_state.moved_mut_paths, LocalKey.CoreLocal(local: local.copy()),
+          symbolic_state.condition, own path,
         )
-      None => read_for(mut query, context, environment, scope, mut symbolic_state, mut run, loop_info, iteration, part, elements, loop_bindings: bindings, body: body)
+      }
+      Ok(Some(term))
     }
-  }?
-  if reached {
-    match statement.kind {
-      Fork(resumption: Some(resumed), ..) | For(resumption: Some(resumed), ..) =>
-        return read_resumption(mut query, context, environment, scope, mut symbolic_state, mut run, statement.origin, resumed)
-      _ => {}
+    BorrowMut(place) => {
+      let Some(resolved) = resolve_place(mut query, context, environment, scope, mut symbolic_state, mut run, place)? else {
+        return Ok(None)
+      }
+      if !types.is_mut(result_type) {
+        return Ok(Some(read_aliased_place(mut query, context, environment, scope, symbolic_state, resolved)?))
+      }
+      let inner = types.strip_mut(result_type)
+      let current = read_aliased_place(mut query, context, environment, scope, symbolic_state, resolved)?
+      if scope.makes_obligations {
+        check_valid(
+          mut query, context, environment, scope, symbolic_state.condition, location,
+          value_type: inner, term: current, moment: diagnostics.InvariantMoment.PartBorrowed,
+        )?
+      }
+      let final_value = arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "prophecy", value_type: inner)
+      assume_valid(mut query, context, environment, scope, symbolic_state.condition, value_type: inner, term: final_value)?
+      write_place(mut query, context, environment, scope, mut symbolic_state, resolved, new_value: final_value)?
+      let ctor = encoding.make_constructor_symbol(mut query.arena, result_type, variant: None)
+      Ok(Some(mut query.arena.apply(symbol: ctor, arguments: [current, final_value])))
+    }
+    Copy(value) => {
+      let declared = substitute_declared_type(scope.substitution, context.interface_table, environment.bounds, value.expr_type)
+      let literal: Option[language.Literal] = match value.kind {
+        Constant(Literal(literal_value)) => Some(literal_value.copy())
+        Read(place) if place.projections.is_empty() => match place.root {
+          Literal(value: literal_value, ..) => Some(literal_value.copy())
+          _ => None
+        }
+        _ => None
+      }
+      let term = match value.kind {
+        Read(place) => {
+          let Some(resolved) = resolve_place(mut query, context, environment, scope, mut symbolic_state, mut run, place)? else {
+            return Ok(None)
+          }
+          read_aliased_place(mut query, context, environment, scope, symbolic_state, resolved)?
+        }
+        _ => {
+          let Some(evaluated) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, value)? else {
+            return Ok(None)
+          }
+          evaluated
+        }
+      }
+      spend_copy(mut query, context, environment, scope, symbolic_state.condition, mut symbolic_state.spent, declared, term, literal)?
+      Ok(Some(term))
+    }
+    _ => Panic.crash("Prover: unexpected expression in read_place_or_copy_expr")
+  }
+}
+
+fn read_aggregate_expr(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  aggregate: tree.AggregateExpr,
+  location: diagnostics.Location,
+  result_type: types.Type,
+  site: InvocationSite,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  match aggregate {
+    Construct(variant, fields) => {
+      var indexed_terms: List[IndexedTerm] = []
+      for field in fields {
+        let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, field.value)? else {
+          return Ok(None)
+        }
+        mut indexed_terms.push(IndexedTerm(field: field.field, term))
+      }
+      Ok(Some(apply_construct(mut query, context, environment, scope, mut symbolic_state, site, variant, indexed_terms)?))
+    }
+    Tuple(elements) => {
+      var indexed_terms: List[IndexedTerm] = []
+      for index, element in elements.enumerate() {
+        let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, element)? else {
+          return Ok(None)
+        }
+        mut indexed_terms.push(IndexedTerm(field: types.FieldIndex(index), term))
+      }
+      Ok(Some(apply_construct(mut query, context, environment, scope, mut symbolic_state, site, None, indexed_terms)?))
+    }
+    Array(elements) => {
+      var terms: List[logic.Term] = []
+      for element in elements {
+        let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, element)? else {
+          return Ok(None)
+        }
+        mut terms.push(term)
+      }
+      Ok(Some(apply_list_literal(mut query, context, environment, scope, symbolic_state, site, terms)?))
+    }
+    Map(entries) => {
+      var map_entries: List[MapLiteralEntry] = []
+      for entry in entries {
+        let Some(key_term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, entry.key)? else {
+          return Ok(None)
+        }
+        let Some(value_term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, entry.value)? else {
+          return Ok(None)
+        }
+        mut map_entries.push(MapLiteralEntry(origin: Some(entry.key.origin), key: key_term, entry: value_term))
+      }
+      Ok(Some(apply_map_literal(mut query, context, environment, scope, symbolic_state, result_type, location, map_entries)?))
+    }
+    RecordUpdate(base, updates) => {
+      let Some(base_term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, base)? else {
+        return Ok(None)
+      }
+      var update_terms: List[logic.Term] = []
+      for update in updates {
+        let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, update.value)? else {
+          return Ok(None)
+        }
+        mut update_terms.push(term)
+      }
+      var updated_term = base_term
+      for update, update_term in updates.zip(update_terms) {
+        updated_term = replace_field_path(
+          mut query.arena, environment.current, context.declaration_table, context.interface_table,
+          result_type, update.field_path, offset: 0, whole: updated_term, new_value: update_term,
+        )
+      }
+      if scope.makes_obligations && !types.is_mut(result_type) {
+        check_valid(
+          mut query, context, environment, scope, symbolic_state.condition, location,
+          value_type: result_type, term: updated_term, moment: diagnostics.InvariantMoment.BuiltHere,
+        )?
+      }
+      Ok(Some(updated_term))
     }
   }
-  Ok(reached)
+}
+
+fn read_specification_expr(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  specification: tree.SpecificationExpr,
+  location: diagnostics.Location,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  match specification {
+    Result => match symbolic_state.store.result {
+      Some(result) => Ok(Some(result))
+      None => Panic.crash("Prover: `${context.declaration_table.show(scope.source.definition_id)}` reads `result` outside an `ensures`")
+    }
+    Visited => match scope.visited {
+      Some(visited) => Ok(Some(visited))
+      None => Panic.crash("Prover: `${context.declaration_table.show(scope.source.definition_id)}` reads `visited` outside a loop's clause")
+    }
+    Final(borrow) => {
+      let borrow_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, borrow.expr_type)
+      let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, borrow)? else {
+        return Ok(None)
+      }
+      Ok(
+        Some(
+          encoding.select_field(
+            mut query.arena, environment.current, context.declaration_table, context.interface_table,
+            value_type: borrow_type, variant: None, field: encoding.mut_final_field, term: term,
+          ),
+        ),
+      )
+    }
+    Identical(left, right) => {
+      let Some(first_value) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, left)? else {
+        return Ok(None)
+      }
+      let Some(second_value) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, right)? else {
+        return Ok(None)
+      }
+      let first_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, left.expr_type)
+      assume_extensional(mut query, context, environment, scope.quantifiers.bound, symbolic_state.condition, first_type, left: first_value, right: second_value)
+      Ok(Some(logic.equal(mut query.arena, first_value, right: second_value)))
+    }
+    Applied(specification_function, arguments, unconverted) => {
+      var values: List[logic.Term] = []
+      var argument_types: List[types.Type] = []
+      for argument in arguments {
+        let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, argument, is_reading_callback: true)? else {
+          return Ok(None)
+        }
+        mut values.push(term)
+        mut argument_types.push(substitute_type(scope.substitution, context.interface_table, environment.bounds, argument.expr_type))
+      }
+      var substituted_unconverted: List[types.Type] = []
+      for raw_type in unconverted {
+        mut substituted_unconverted.push(substitute_type(scope.substitution, context.interface_table, environment.bounds, raw_type))
+      }
+      Ok(
+        Some(
+          apply_specification_function(
+            mut query, context, scope.quantifiers.bound, location, specification_function,
+            values, substituted_unconverted, value_types: argument_types,
+          )?,
+        ),
+      )
+    }
+    MethodCost(metric, method_target) => {
+      let resolved = resolve_tree_callee(mut query.callees, mut query.undecided, context, environment, scope.substitution, method_target)
+      Ok(Some(compute_method_cost(mut query, context, environment, scope, metric, callee: resolved)?))
+    }
+    Quantified(quantifier, binder, body) =>
+      translate_quantifier_expr(mut query, context, environment, scope, mut symbolic_state, mut run, quantifier, binder, body)
+    GhostCall(function, arguments) => {
+      let Some(symbol) = scope.ghost_functions.get(function) else {
+        Panic.crash("Prover: `${context.declaration_table.show(scope.source.definition_id)}` calls ghost function ${function}, which its tree does not define")
+      }
+      var values: List[logic.Term] = []
+      for argument in arguments {
+        let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, argument)? else {
+          return Ok(None)
+        }
+        mut values.push(term)
+      }
+      Ok(Some(mut query.arena.apply(symbol, arguments: own values)))
+    }
+    Ghost(ghost) => Ok(Some(read_ghost(symbolic_state.store.locals, ghost)))
+  }
+}
+
+fn read_operator_expr(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  operator: tree.OperatorExpr,
+  location: diagnostics.Location,
+  result_type: types.Type,
+  site: InvocationSite,
+  is_reading_callback: Bool,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  match operator {
+    Operation(operation, arguments, type_arguments) =>
+      read_operation_expr(mut query, context, environment, scope, mut symbolic_state, mut run, operation, arguments, type_arguments, result_type, site)
+    Compare(comparison, left, right) => {
+      let Some(left_term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, left)? else {
+        return Ok(None)
+      }
+      let Some(right_term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, right)? else {
+        return Ok(None)
+      }
+      let left_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, left.expr_type)
+      Ok(Some(compare_terms(mut query.arena, left_type, comparison, left_term, right_term)))
+    }
+    Not(value) => {
+      let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, value)? else {
+        return Ok(None)
+      }
+      Ok(Some(logic.not(mut query.arena, term)))
+    }
+    Connective(connective, left, right) => {
+      let Some(left_term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, left)? else {
+        return Ok(None)
+      }
+      let reads_right = match connective {
+        And | Implies => left_term
+        Or => logic.not(mut query.arena, left_term)
+      }
+      branch_reader_term(
+        mut query, context, environment, scope, mut symbolic_state, mut run, reads_right,
+        then_branch: fn(branch_query: mut Query, entered: mut SymbolicState, branch_run: mut ReaderRun) {
+          read_expr(mut branch_query, context, environment, scope, mut entered, mut branch_run, right)
+        },
+        else_branch: fn(_: mut Query, _: mut SymbolicState, _: mut ReaderRun) {
+          Ok(Some(logic.boolean(connective != language.Connective.And)))
+        },
+        choose: fn(choose_arena: mut logic.Arena, _: logic.Term, right_term: logic.Term, _: logic.Term) {
+          match connective {
+            And => logic.and(mut choose_arena, left_term, right_term)
+            Or => logic.or(mut choose_arena, left_term, right_term)
+            Implies => logic.implies(mut choose_arena, left_term, conclusion: right_term)
+          }
+        },
+      )
+    }
+    Matches(value, pattern) => {
+      let Some(scrutinee) = read_scrutinee(mut query, context, environment, scope, mut symbolic_state, mut run, value)? else {
+        return Ok(None)
+      }
+      Ok(Some(match_pattern(mut query, context, environment, scope, mut symbolic_state, mut run, pattern, scrutinee)?.condition))
+    }
+    Convert(conversion, value, converts_function_expression) => match conversion {
+      Widen => {
+        let actual = substitute_type(scope.substitution, context.interface_table, environment.bounds, value.expr_type)
+        check_widened(location, is_written: converts_function_expression, actual: actual, expected: result_type)?
+        read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, value, is_reading_callback: is_reading_callback)
+      }
+      ToInteger | ToView => read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, value)
+      FromInteger => {
+        let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, value)? else {
+          return Ok(None)
+        }
+        Ok(Some(convert_from_integer(mut query, context.interface_table, environment.bounds, environment.gate, scope, symbolic_state.condition, site, term)))
+      }
+    }
+  }
+}
+
+fn read_control_expr(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  origin: core.Origin,
+  location: diagnostics.Location,
+  control: tree.ControlExpr,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  match control {
+    If(condition, then_branch, else_branch) =>
+      read_if_expr(mut query, context, environment, scope, mut symbolic_state, mut run, condition, then_branch, else_branch)
+    Match(scrutinees, arms) =>
+      read_match(mut query, context, environment, scope, mut symbolic_state, mut run, scrutinees, arms)
+    Block(block) =>
+      read_block_value(mut query, context, environment, scope, mut symbolic_state, mut run, block)
+    Provide(provided, body) =>
+      read_provide_expr(mut query, context, environment, scope, mut symbolic_state, mut run, origin, provided, body)
+    Return(value) => {
+      let returned_term = match value {
+        Some(returned_expr) => {
+          let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, returned_expr)? else {
+            return Ok(None)
+          }
+          Some(term)
+        }
+        None => None
+      }
+      leave_reader(mut run, ReaderExit.Returns(exit: FunctionExit(symbolic_state: symbolic_state.copy(), returned: returned_term, return_origin: origin)))
+      Ok(None)
+    }
+    Break => {
+      leave_reader(mut run, ReaderExit.Breaks(symbolic_state: symbolic_state.copy()))
+      Ok(None)
+    }
+    Continue => {
+      leave_reader(mut run, ReaderExit.Continues(symbolic_state: symbolic_state.copy()))
+      Ok(None)
+    }
+    Todo => {
+      record_todo(mut query.holes, mut query.unfinished, scope.source.definition_id, scope.is_ghost, symbolic_state.condition, origin)
+      Ok(None)
+    }
+    Unreachable => {
+      oblige_unreachable(mut query, environment.gate, scope.quantifiers, scope.makes_obligations, scope.available, scope.obligation_condition, symbolic_state.condition, location)
+      Ok(None)
+    }
+  }
+}
+
+fn read_operation_expr(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  operation: intrinsic.Scalar,
+  arguments: List[tree.Expr],
+  type_arguments: List[types.Argument],
+  result_type: types.Type,
+  site: InvocationSite,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  var arg_types: List[types.Type] = []
+  for type_argument in type_arguments {
+    if type_argument is Type(argument_type) {
+      mut arg_types.push(substitute_type(scope.substitution, context.interface_table, environment.bounds, argument_type))
+    }
+  }
+  if arg_types.is_empty() {
+    mut arg_types.push(result_type.copy())
+  }
+  var terms: List[logic.Term] = []
+  var argument_origins: List[Option[core.Origin]] = []
+  for argument in arguments {
+    let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, argument)? else {
+      return Ok(None)
+    }
+    mut terms.push(term)
+    mut argument_origins.push(Some(argument.origin))
+  }
+  Ok(
+    Some(
+      translate_primitive_operation(
+        mut query, context.declaration_table, context.interface_table, environment.current, environment.gate,
+        scope, symbolic_state.condition, site, operation, arg_types, terms, argument_origins,
+        fallback: fn(fallback_query: mut Query) {
+          arrive(mut fallback_query, scope.quantifiers, symbolic_state.condition, prefix: "result", value_type: result_type)
+        },
+      )?,
+    ),
+  )
+}
+
+fn read_expr(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  expr: tree.Expr,
+  is_reading_callback: Bool = false,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let location = locate_source(scope.source, expr.origin)
+  let result_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, expr.expr_type)
+  let site = InvocationSite(origin: expr.origin, site_type: expr.expr_type.copy())
+  match expr.kind {
+    Constant(constant) => match constant {
+      Unit => Ok(Some(mut query.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
+      Integer(value) => Ok(Some(mut query.arena.integer(value.copy())))
+      Float(value) => match encoding.find_float_format(result_type) {
+        Some(format) => Ok(Some(make_float_literal(mut query.arena, format, value)))
+        None => Panic.crash("Prover: a float literal of `${types.show(context.declaration_table, result_type)}`")
+      }
+      Boolean(value) => Ok(Some(logic.boolean(value)))
+      Literal(literal) => Ok(Some(make_literal_value(mut query, context, environment, scope, symbolic_state, result_type, literal)?))
+    }
+    Read(_) | BorrowMut(_) | Copy(_) =>
+      read_place_or_copy_expr(mut query, context, environment, scope, mut symbolic_state, mut run, expr, location, result_type, is_reading_callback)
+    FunctionValue(function, instantiation, is_argument) => {
+      reject_recursion_through_higher_order_argument(
+        mut query, context, environment, scope, symbolic_state.condition, location,
+        tree.EdgeSite.FunctionValueSite(origin: expr.origin, function: function, instantiation: instantiation.copy()),
+      )
+      Ok(Some(read_named_function(mut query, context, environment, scope, symbolic_state, site, function, instantiation, is_argument)?))
+    }
+    ValueParameter(parameter) =>
+      Ok(Some(make_value_term(mut query.arena, scope.substitution, types.Value.ValueParameter(parameter))))
+    Lambda(body, is_argument, ..) => {
+      reject_recursion_through_higher_order_argument(
+        mut query, context, environment, scope, symbolic_state.condition, location,
+        tree.EdgeSite.LambdaSite(origin: expr.origin, body: body),
+      )
+      if is_argument {
+        Ok(Some(arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "lambda", value_type: result_type)))
+      } else {
+        Ok(Some(translate_lambda(
+          mut query, context, environment, scope, symbolic_state, site,
+          LambdaCode(code: read_lambda_body(run.lambdas, body), lambdas: run.lambdas.copy()), stated: None,
+        )?))
+      }
+    }
+    Call(call) => read_call(mut query, context, environment, scope, mut symbolic_state, mut run, call, expr.expr_type)
+    CurrentTarget => match run.compound_target {
+      Some(target_place) => Ok(Some(read_aliased_place(mut query, context, environment, scope, symbolic_state, target_place)?))
+      None => Panic.crash("Prover: `CurrentTarget` outside a compound assignment")
+    }
+    Operator(operator) =>
+      read_operator_expr(mut query, context, environment, scope, mut symbolic_state, mut run, operator, location, result_type, site, is_reading_callback)
+    Aggregate(aggregate) =>
+      read_aggregate_expr(mut query, context, environment, scope, mut symbolic_state, mut run, aggregate, location, result_type, site)
+    Control(control) =>
+      read_control_expr(mut query, context, environment, scope, mut symbolic_state, mut run, expr.origin, location, control)
+    Specification(specification) =>
+      read_specification_expr(mut query, context, environment, scope, mut symbolic_state, mut run, specification, location)
+  }
+}
+
+fn read_value_expr(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  expr: tree.Expr,
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  match read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, expr)? {
+    Some(term) => Ok(term)
+    None => make_unsupported(diagnostics.Location.WholeDefinition, construct: diagnostics.Construct.NonreturningSpecificationCall)
+  }
+}
+
+fn read_statements(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  statements: List[tree.Statement],
+) -> Result[Bool, UnsupportedError]
+  uses Panic, RunForever
+{
+  for statement in statements {
+    if !read_statement(mut query, context, environment, scope, mut symbolic_state, mut run, statement)? {
+      return Ok(false)
+    }
+    bind_aliased_parts(mut query, context, environment, scope, mut symbolic_state)?
+  }
+  Ok(true)
+}
+
+fn read_block_value(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  block: tree.Block,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let block_scope = push_lexical_scope(mut run)
+  let collected = collect_reader_exits(
+    mut query, mut run,
+    read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies symbolic_state {
+      if !read_statements(mut inner_query, context, environment, scope, mut symbolic_state, mut inner_run, block.statements)? {
+        return Ok(Option[logic.Term].None)
+      }
+      match block.value {
+        Some(value_expr) => read_expr(mut inner_query, context, environment, scope, mut symbolic_state, mut inner_run, value_expr)
+        None => Ok(Some(mut inner_query.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
+      }
+    },
+  )?
+  let block_locals = pop_lexical_scope(mut run, block_scope)
+  close_exits_with_locals(mut query, context, environment, scope, mut run, collected.exits, block_locals)?
+  if collected.reached is Some(term) {
+    close_scope_locals(mut query, context, environment, scope, mut symbolic_state, block_locals)?
+    Ok(Some(term))
+  } else {
+    Ok(None)
+  }
+}
+
+fn read_block_statements_only(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  block: tree.Block,
+) -> Result[Bool, UnsupportedError]
+  uses Panic, RunForever
+{
+  match read_block_value(mut query, context, environment, scope, mut symbolic_state, mut run, block)? {
+    Some(_) => Ok(true)
+    None => Ok(false)
+  }
 }
 
 fn read_bit_vector_assertion(
@@ -1400,392 +2002,107 @@ fn read_bit_vector_assertion(
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  statement: tree.Statement,
-  names: List[UInt64],
-  code: tree.Block,
-) -> Result[Bool, ProverAbort]
+  origin: core.Origin,
+  condition: tree.Expr,
+  names: List[tree.LocalBinding],
+) -> Result[Bool, UnsupportedError]
   uses Panic, RunForever
 {
   var named: List[NamedAssertionLocal] = []
-  for local in names {
-    let info = read_local_info(run.infos, local)
-    match info.kind {
-      Source(local: source_local, ..) =>
-        mut named.push(
-          NamedAssertionLocal(
-            local: source_local.copy(),
-            local_type: info.local_type.copy(),
-          ),
-        )
-      Temporary | Alias => Panic.crash("Prover: an assertion that names a temporary")
-    }
+  for binding in names {
+    mut named.push(NamedAssertionLocal(local: binding.local.copy(), local_type: binding.local_type.copy()))
   }
-  let evaluated_term = read_value_block(mut query, context, environment, scope, mut symbolic_state, mut run, code)?
+  let Some(evaluated_term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, condition)? else {
+    return Ok(false)
+  }
+  let lambdas = run.lambdas.copy()
   check_assertion(
-    mut query,
-    context.declaration_table,
-    context.interface_table,
-    environment,
-    scope,
-    symbolic_state.condition,
-    statement.origin,
-    evaluated_term,
-    Some(own named),
+    mut query, context.declaration_table, context.interface_table, environment, scope,
+    symbolic_state.condition, origin, evaluated_term, Some(own named),
     read_bit_vector: Some(
       fn(isolated_query: mut Query, isolated_scope: SymbolicScope, isolated: SymbolicState) {
         var isolated_state = isolated.copy()
-        var isolated_run = make_reader_run(run.infos, run.lambdas)
-        read_value_block(mut isolated_query, context, environment, isolated_scope, symbolic_state: mut isolated_state, run: mut isolated_run, block: code)
+        var isolated_run = make_reader_run(lambdas)
+        read_value_expr(mut isolated_query, context, environment, isolated_scope, mut isolated_state, mut isolated_run, condition)
       },
     ),
   )?
   Ok(true)
 }
 
-fn read_provide(
+fn read_evaluated_assert_statement(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
-  symbolic_state: mut SymbolicState,
-  run: mut ReaderRun,
+  symbolic_state: SymbolicState,
   origin: core.Origin,
-  target: mir.Place,
-  provided: List[mir.Provided],
-  body: tree.Block,
-) -> Result[Bool, ProverAbort]
+  code: tree.NestedTree,
+) -> Result[Bool, UnsupportedError]
   uses Panic, RunForever
 {
+  let condition_node = origin.node()
+  let symbol = mut query.arena.intern_symbol(
+    logic.SymbolNode.EvaluatedAssertion(definition: scope.source.definition_id, condition: condition_node),
+  )
+  query_declare(mut query.declarations, mut query.declared, mut query.definitions, logic.Declaration.Constant(symbol, sort: logic.bool_sort()))
+  note_run(mut query.runs, context.runs, Evaluation.Assertion(definition: scope.source.definition_id, condition: condition_node), symbol)
+  let entered_spec_scope = enter_specification_scope(scope.copy())
+  var eval_state = symbolic_state.copy()
+  let holds_term = run_nested_code(mut query, context, environment, entered_spec_scope, mut eval_state, code, value_type: types.bool_type())?
+  let symbol_term = mut query.arena.symbol_term(symbol)
+  let holds_eq = logic.equal(mut query.arena, symbol_term, right: holds_term)
+  assume_fact(mut query.arena, mut query.facts, scope.quantifiers.bound, symbolic_state.condition, holds_eq)
   let location = locate_source(scope.source, origin)
-  for implementation in provided {
-    let argument_origin = match find_operand_origin(implementation.value) {
-      Some(found_origin) => own found_origin
-      None => origin
+  let obligation = match origin {
+    Written(..) => diagnostics.Obligation.AssertionMayFail(clause: quote_origin(scope.source, origin))
+    Desugared(..) => {
+      var asserting_callee: Option[names.DefinitionId] = None
+      tree.iter_run_block_edges(
+        code.body.code,
+        fn(site) modifies asserting_callee {
+          if site is CallSite(callee: call_callee, ..) {
+            if callee.resolve_callee(
+              context.interface_table, context.declaration_table, context.member_table,
+              scope.substitution, call_callee.target,
+            ).target is Some(resolved_target) {
+              asserting_callee = Some(resolved_target)
+            }
+          }
+        },
+      )
+      diagnostics.Obligation.DesugaredAssertionMayFail(call: diagnostics.Call(at: location, callee: asserting_callee))
     }
-    let argument_location = locate_source(scope.source, argument_origin)
-    let value_term = read_operand(mut query, context, environment, scope, symbolic_state, run, implementation.value)?
-    check_valid(
-      mut query,
-      context,
-      environment,
-      scope,
-      symbolic_state.condition,
-      argument_location,
-      substitute_type(scope.substitution, context.interface_table, environment.bounds, implementation.provided_type),
-      value_term,
-      moment: diagnostics.InvariantMoment.WhenPassed(call: diagnostics.Call(at: location, callee: None)),
-    )?
   }
-  let mut_places = mir.list_mut_provided_places(provided)
-  let entered_scope = push_provided(scope.copy(), provided)
-  var body_state = symbolic_state.copy()
-  let collected = collect_reader_exits(
-    mut query,
-    mut run,
-    read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies body_state {
-      read_block(mut inner_query, context, environment, entered_scope, mut body_state, mut inner_run, body)
-    },
-  )?
-  let run_snapshot = make_reader_run(run.infos, run.lambdas)
-  let refresh: (fn(mut Query, mut SymbolicState) -> Result[Unit, ProverAbort] uses Panic, RunForever) =
-    fn(refresh_query: mut Query, current: mut SymbolicState) {
-      for place in mut_places {
-        let expanded = expand_place(mut refresh_query.arena, current.aliases, run_snapshot.infos, place)?
-        let root = mir.Place(root: own expanded.root, projections: [])
-        let root_type = compute_place_type(scope.substitution, context, environment.current, environment.bounds, run_snapshot.infos, root)
-        refresh_passed_place(
-          mut refresh_query,
-          context,
-          environment,
-          scope,
-          symbolic_state: mut current,
-          value_type: root_type,
-          place: PassedPlace(place: root.copy(), infos: run_snapshot.infos.copy()),
-        )?
-      }
-      Ok(Unit)
-    }
-  for exit in collected.exits {
-    let refreshed_exit = map_reader_exit_result(
-      exit,
-      update: fn(exit_state: SymbolicState) modifies query {
-        var updated_exit = exit_state.copy()
-        refresh(mut query, mut updated_exit)?
-        Ok(own updated_exit)
-      },
-    )?
-    leave_reader(mut run, own refreshed_exit)
-  }
-  match collected.reached {
-    Some(term) => {
-      refresh(mut query, mut body_state)?
-      symbolic_state = own body_state
-      write_assignment(mut query, context, environment, scope, mut symbolic_state, mut run, target, read: Some(term))
-    }
-    None => Ok(false)
-  }
+  oblige(
+    mut query, environment.gate, scope.quantifiers, scope.makes_obligations, scope.available,
+    scope.obligation_condition, symbolic_state.condition, location, obligation, holds_term,
+    is_proven_by_evaluation: true,
+  )
+  Ok(true)
 }
 
-fn read_jump(
+fn read_ghost_statement(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
-  run: mut ReaderRun,
   statement: tree.Statement,
-  jump: tree.Jump,
-) -> Result[Bool, ProverAbort]
+) -> Result[Bool, UnsupportedError]
   uses Panic, RunForever
 {
-  let location = locate_source(scope.source, statement.origin)
-  match jump {
-    Return(returned) => {
-      let returned_term = match returned {
-        Some(operand) => Some(read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, operand)?)
-        None => None
-      }
-      leave_reader(
-        mut run,
-        ReaderExit.Returns(
-          exit: FunctionExit(
-            symbolic_state: symbolic_state.copy(),
-            returned: returned_term,
-            return_origin: statement.origin,
-          ),
-        ),
-      )
-    }
-    Break => leave_reader(mut run, ReaderExit.Breaks(symbolic_state: symbolic_state.copy()))
-    Continue => leave_reader(mut run, ReaderExit.Continues(symbolic_state: symbolic_state.copy()))
-    Cancel(task, winner, number, returned) => {
-      let winner_term = mut query.arena.integer(math.BigInteger.from(number))
-      bind_local_in_place(
-        mut symbolic_state.store.types,
-        mut symbolic_state.store.locals,
-        make_local_key(run.infos, winner),
-        value_type: types.make_builtin(language.BuiltinType.UInt32),
-        term: winner_term,
-      )
-      if returned is Some(returned_value) {
-        let term = read_value_operand(
-          mut query,
-          context,
-          environment,
-          scope,
-          symbolic_state: mut symbolic_state,
-          run: mut run,
-          operand: returned_value.value,
-        )?
-        let value_type = compute_operand_type(scope.substitution, context.interface_table, environment.bounds, returned_value.value)
-        bind_local_in_place(
-          mut symbolic_state.store.types,
-          mut symbolic_state.store.locals,
-          make_local_key(run.infos, returned_value.local),
-          value_type,
-          term,
-        )
-      }
-      match task {
-        Branch(..) => {
-          var exit_locals: List[LocalKey] = [make_local_key(run.infos, winner)]
-          if returned is Some(returned_value) {
-            mut exit_locals.push(make_local_key(run.infos, returned_value.local))
-          }
-          leave_reader(
-            mut run,
-            ReaderExit.LeavesBranch(
-              task: task,
-              exit: ForkExit(exited: symbolic_state.copy(), exit_locals: own exit_locals),
-            ),
-          )
-        }
-        Iteration(loop_node) =>
-          leave_reader(
-            mut run,
-            ReaderExit.LeavesIteration(loop_node: loop_node, symbolic_state: symbolic_state.copy()),
-          )
-      }
-    }
-    Unreachable => {}
-    WrittenUnreachable => oblige_unreachable(
-      mut query,
-      environment.gate,
-      scope.quantifiers,
-      scope.makes_obligations,
-      scope.available,
-      scope.obligation_condition,
-      symbolic_state.condition,
-      location,
-    )
-    Todo => record_todo(mut query.holes, mut query.unfinished, scope.source.definition_id, scope.is_ghost, symbolic_state.condition, statement.origin)
-  }
-  Ok(false)
-}
-
-fn read_basic(
-  query: mut Query,
-  context: ProverContext,
-  environment: ProofEnvironment,
-  scope: SymbolicScope,
-  symbolic_state: mut SymbolicState,
-  run: mut ReaderRun,
-  statement: tree.Statement,
-  basic: tree.Basic,
-) -> Result[Bool, ProverAbort]
-  uses Panic, RunForever
-{
-  match basic {
-    Runtime(Assign(target, value)) => {
-      if target.projections.is_empty() && target.root is Local(local) {
-        if value is Operand(Borrow(place, mode: Mut, operand_type, ..)) && !types.is_mut(operand_type) {
-          let key = make_local_key(run.infos, local)
-          bind_alias(
-            mut symbolic_state.store.types,
-            mut symbolic_state.aliases,
-            own key,
-            substitute_type(
-              scope.substitution,
-              context.interface_table,
-              environment.bounds,
-              read_local_info(run.infos, local).local_type,
-            ),
-            place.copy(),
-          )
-          return Ok(true)
-        }
-      }
-      if value is Lambda(is_argument: true, ..) {
-        let target_type = compute_place_type(scope.substitution, context, environment.current, environment.bounds, run.infos, target)
-        let arrived = arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "lambda", value_type: target_type)
-        write_place(mut query, context, environment, scope, mut symbolic_state, mut run, target, new_value: arrived)?
-        return Ok(true)
-      }
-      let target_type = compute_target_type(scope.substitution, context, environment.current, environment.bounds, run.infos, target)
-      let site = InvocationSite(origin: statement.origin, site_type: own target_type)
-      let is_temp_callback_move = if target.projections.is_empty() && target.root is Local(held) {
-        let is_temp = match read_local_info(run.infos, held).kind {
-          Temporary | Alias => true
-          Source(..) => false
-        }
-        is_temp && (value is Operand(_) || value is Convert(conversion: Widen, ..))
-      } else {
-        false
-      }
-      let evaluated_term = read_rvalue(
-        mut query,
-        context,
-        environment,
-        scope,
-        mut symbolic_state,
-        mut run,
-        value,
-        site,
-        is_reading_callback: is_temp_callback_move,
-      )?
-      write_assignment(mut query, context, environment, scope, mut symbolic_state, mut run, target, Some(evaluated_term))
-    }
-    AssignSpecification(target, value) => {
-      let target_type = compute_target_type(scope.substitution, context, environment.current, environment.bounds, run.infos, target)
-      let site = InvocationSite(origin: statement.origin, site_type: own target_type)
-      let evaluated_term = read_specification_value(
-        mut query,
-        context,
-        environment,
-        scope,
-        mut symbolic_state,
-        mut run,
-        specification: value,
-        site: site,
-      )?
-      write_assignment(mut query, context, environment, scope, mut symbolic_state, mut run, target, Some(evaluated_term))
-    }
-    Runtime(Call(destination, call)) =>
-      read_call_statement(mut query, context, environment, scope, mut symbolic_state, mut run, destination, call)
-    Runtime(Live(_) | LoanStart(..) | LoanEnd(_) | Echo(_)) => Ok(true)
-    Runtime(Dead(locals)) => {
-      if scope.makes_obligations {
-        for local in locals {
-          let info = read_local_info(run.infos, local)
-          let moment = match info.kind {
-            Temporary => Some(diagnostics.InvariantMoment.BuiltHere)
-            Source(is_var: true, local: source_local, ..) =>
-              Some(
-                diagnostics.InvariantMoment.AtScopeEnd(
-                  value: match mir.find_local_name(source_local) {
-                    Some(name) => diagnostics.Value.Named(name: own name)
-                    None => diagnostics.Value.Temporary
-                  },
-                ),
-              )
-            Source(is_var: false, ..) | Alias => None
-          }
-          let local_key = make_local_key(run.infos, local)
-          if moment is Some(found_moment)
-            && !types.is_mut(info.local_type)
-            && symbolic_state.changed_in_place.contains(local)
-            && symbolic_state.store.locals.get(local_key) is Some(term)
-          {
-            check_valid(
-              mut query,
-              context,
-              environment,
-              scope,
-              symbolic_state.condition,
-              locate_source(scope.source, info.origin),
-              substitute_type(scope.substitution, context.interface_table, environment.bounds, info.local_type),
-              term,
-              moment: found_moment,
-            )?
-          }
-        }
-      }
-      var offset: UInt64 = 0
-      while offset < locals.length() {
-        let local = locals[locals.length() - 1 - offset]
-        resolve_dead_borrows(mut query, context, environment, scope, symbolic_state, run, local)?
-        offset += 1
-      }
-      var dropped_keys: List[LocalKey] = []
-      for local in locals {
-        mut dropped_keys.push(make_local_key(run.infos, local))
-      }
-      drop_locals_in_place(mut symbolic_state, dropped_keys)
-      Ok(true)
-    }
-    Runtime(Assert(condition)) => {
-      let term = read_operand(mut query, context, environment, scope, symbolic_state, run, condition)?
-      check_assertion(mut query, context.declaration_table, context.interface_table, environment, scope, symbolic_state.condition, statement.origin, term)?
-      Ok(true)
-    }
-    GhostAssert(condition, is_by_bit_vector: by_bit_vector, reason) => {
+  match statement.kind {
+    GhostAssert(condition, is_by_bit_vector, reason) => {
       let condition_term = read_specification(mut query, context, environment, scope, symbolic_state, formula: condition)?
-      if by_bit_vector {
+      if is_by_bit_vector {
         var named: List[NamedAssertionLocal] = []
         for parameter in condition.parameters {
-          let info = read_local_info(condition.locals, parameter)
-          match info.kind {
-            Source(local: source_local, ..) =>
-              mut named.push(
-                NamedAssertionLocal(
-                  local: source_local.copy(),
-                  local_type: info.local_type.copy(),
-                ),
-              )
-            Temporary | Alias =>
-              Panic.crash("Prover: a bit-vector assertion's formula that takes no source local")
-          }
+          mut named.push(NamedAssertionLocal(local: parameter.local.copy(), local_type: parameter.local_type.copy()))
         }
         check_assertion(
-          mut query,
-          context.declaration_table,
-          context.interface_table,
-          environment,
-          scope,
-          symbolic_state.condition,
-          condition.origin,
-          condition_term,
-          Some(own named),
+          mut query, context.declaration_table, context.interface_table, environment, scope,
+          symbolic_state.condition, condition.origin, condition_term, Some(own named),
           read_bit_vector: Some(
             fn(isolated_query: mut Query, isolated_scope: SymbolicScope, isolated: SymbolicState) {
               read_formula(mut isolated_query, context, environment, isolated_scope, symbolic_state: isolated, formula: condition, arguments: [])
@@ -1795,15 +2112,8 @@ fn read_basic(
         )?
       } else {
         check_assertion(
-          mut query,
-          context.declaration_table,
-          context.interface_table,
-          environment,
-          scope,
-          symbolic_state.condition,
-          condition.origin,
-          condition_term,
-          reason: reason,
+          mut query, context.declaration_table, context.interface_table, environment, scope,
+          symbolic_state.condition, condition.origin, condition_term, reason: reason,
         )?
       }
       Ok(true)
@@ -1817,192 +2127,288 @@ fn read_basic(
       let witnessed = read_specification(mut query, context, environment, scope, symbolic_state, formula: witness)?
       var witness_state = symbolic_state.copy()
       bind_ghost(mut witness_state.store.types, mut witness_state.store.locals, ghost, witnessed)
-      let holds_of_witness = read_specification(
-        mut query,
-        context,
-        environment,
-        scope,
-        witness_state,
-        formula: condition,
-      )?
+      let holds_of_witness = read_specification(mut query, context, environment, scope, witness_state, formula: condition)?
       oblige_ghost_check(
-        mut query,
-        environment.gate,
-        scope,
-        symbolic_state.condition,
-        reason,
+        mut query, environment.gate, scope, symbolic_state.condition, reason,
         written_check: LocatedObligation(
           origin: condition.origin,
-          obligation: diagnostics.Obligation.AssertionMayFail(
-            clause: quote_origin(scope.source, condition.origin),
-          ),
+          obligation: diagnostics.Obligation.AssertionMayFail(clause: quote_origin(scope.source, condition.origin)),
         ),
         goal: holds_of_witness,
       )
       let ghost_type = find_ghost_type(symbolic_state.store.types, ghost)
       let chosen_value = arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "chosen", value_type: ghost_type)
       bind_ghost(mut symbolic_state.store.types, mut symbolic_state.store.locals, ghost, chosen_value)
-      let holds = read_specification(
-        mut query,
-        context,
-        environment,
-        scope,
-        symbolic_state,
-        formula: condition,
-      )?
-      assume_fact(
-        mut query.arena,
-        mut query.facts,
-        scope.quantifiers.bound,
-        symbolic_state.condition,
-        holds,
-      )
+      let holds = read_specification(mut query, context, environment, scope, symbolic_state, formula: condition)?
+      assume_fact(mut query.arena, mut query.facts, scope.quantifiers.bound, symbolic_state.condition, holds)
       Ok(true)
     }
+    _ => Panic.crash("Prover: unexpected statement in read_ghost_statement")
+  }
+}
+
+fn read_statement(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  statement: tree.Statement,
+) -> Result[Bool, UnsupportedError]
+  uses Panic, RunForever
+{
+  match statement.kind {
+    Let(pattern, value, else_branch) => {
+      let Some(scrutinee) = read_scrutinee(mut query, context, environment, scope, mut symbolic_state, mut run, value)? else {
+        return Ok(false)
+      }
+      match else_branch {
+        None => {
+          let matched = match_pattern(mut query, context, environment, scope, mut symbolic_state, mut run, pattern, scrutinee)?
+          restrict_state_in_place(mut query.arena, mut symbolic_state.condition, matched.condition)
+          Ok(!is_state_unreachable(symbolic_state.condition))
+        }
+        Some(else_block) => {
+          let before_state = symbolic_state.copy()
+          let let_scope = push_lexical_scope(mut run)
+          var matched_state = symbolic_state.copy()
+          let matched = match_pattern(mut query, context, environment, scope, mut matched_state, mut run, pattern, scrutinee)?
+          let let_locals = pop_lexical_scope(mut run, let_scope)
+          var else_state = restrict_state(mut query.arena, own before_state, logic.not(mut query.arena, matched.condition))
+          else_state.spent = matched_state.spent.copy()
+          if !is_state_unreachable(else_state.condition) {
+            let _ = read_block_statements_only(mut query, context, environment, scope, mut else_state, mut run, else_block)?
+          }
+          restrict_state_in_place(mut query.arena, mut matched_state.condition, matched.condition)
+          append_scope_locals(mut run, let_locals, active_condition: matched_state.condition)
+          symbolic_state = own matched_state
+          Ok(!is_state_unreachable(symbolic_state.condition))
+        }
+      }
+    }
+    Evaluate(expression) => Ok(read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, expression)? is Some(_))
+    Assign(target, value) => {
+      let Some(new_value) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, value)? else {
+        return Ok(false)
+      }
+      let Some(resolved_target) = resolve_place(mut query, context, environment, scope, mut symbolic_state, mut run, target)? else {
+        return Ok(false)
+      }
+      write_place(mut query, context, environment, scope, mut symbolic_state, resolved_target, new_value)?
+      Ok(true)
+    }
+    CompoundAssign(target, operand, bound, value) => {
+      let Some(operand_term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, operand)? else {
+        return Ok(false)
+      }
+      let bound_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, operand.expr_type)
+      let bound_key = LocalKey.CoreLocal(local: bound.copy())
+      bind_local_in_place(mut symbolic_state.store.types, mut symbolic_state.store.locals, bound_key.copy(), bound_type, operand_term)
+      let Some(resolved_target) = resolve_place(mut query, context, environment, scope, mut symbolic_state, mut run, target)? else {
+        drop_locals(mut symbolic_state, [own bound_key])
+        return Ok(false)
+      }
+      let saved_target = own run.compound_target
+      run.compound_target = Some(resolved_target.copy())
+      let evaluated = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, value)
+      run.compound_target = own saved_target
+      let maybe_new_value = evaluated?
+      drop_locals(mut symbolic_state, [own bound_key])
+      let Some(new_value) = maybe_new_value else {
+        return Ok(false)
+      }
+      write_place(mut query, context, environment, scope, mut symbolic_state, resolved_target, new_value)?
+      Ok(true)
+    }
+    While(loop: loop_info, condition, body, has_implicit_measure) =>
+      read_while(mut query, context, environment, scope, mut symbolic_state, mut run, statement, loop_info, condition, body, has_implicit_measure)
+    For(loop: loop_info, pattern, iteration, body) =>
+      read_for(mut query, context, environment, scope, mut symbolic_state, mut run, statement, loop_info, pattern, iteration, body)
+    Fork(branches, ..) =>
+      read_fork(mut query, context, environment, scope, mut symbolic_state, mut run, statement.origin, branches)
     Proof(code) => {
       let ran = run_ghost_code(mut query, context, environment, scope, symbolic_state, code)?
-      let not_ran = logic.not(mut query.arena, ran)
-      restrict_state_in_place(mut query.arena, mut symbolic_state.condition, not_ran)
+      restrict_state_in_place(mut query.arena, mut symbolic_state.condition, logic.not(mut query.arena, ran))
       Ok(true)
     }
-    EvaluatedAssert(code) => {
-      let condition_node = statement.origin.node()
-      let symbol = mut query.arena.intern_symbol(
-        logic.SymbolNode.EvaluatedAssertion(
-          definition: scope.source.definition_id,
-          condition: condition_node,
-        ),
-      )
-      query_declare(mut query.declarations, mut query.declared, mut query.definitions, logic.Declaration.Constant(symbol: symbol, sort: logic.bool_sort()))
-      note_run(
-        mut query.runs,
-        context.runs,
-        Evaluation.Assertion(definition: scope.source.definition_id, condition: condition_node),
-        symbol,
-      )
-      let entered_spec_scope = enter_specification_scope(scope.copy(), is_ghost: Some(true))
-      var eval_state = symbolic_state.copy()
-      let holds_term = run_nested_code(mut query, context, environment, entered_spec_scope, mut eval_state, code: code, value_type: types.bool_type())?
-      let symbol_term = mut query.arena.symbol_term(symbol)
-      let holds_eq = logic.equal(mut query.arena, symbol_term, right: holds_term)
-      assume_fact(
-        mut query.arena,
-        mut query.facts,
-        scope.quantifiers.bound,
-        symbolic_state.condition,
-        holds_eq,
-      )
-      let location = locate_source(scope.source, statement.origin)
-      let obligation = match statement.origin {
-        Written(..) =>
-          diagnostics.Obligation.AssertionMayFail(clause: quote_origin(scope.source, statement.origin))
-        Desugared(..) => {
-          var asserting_callee: Option[names.DefinitionId] = None
-          var offset: UInt64 = 0
-          let statements = code.body.code.statements
-          while offset < statements.length() && asserting_callee is None {
-            let asserted = statements[statements.length() - 1 - offset]
-            if asserted.kind is Basic(Runtime(Call(call, ..))) {
-              asserting_callee = callee.resolve_callee(
-                context.interface_table,
-                context.declaration_table,
-                context.member_table,
-                context.intrinsic_table,
-                scope.substitution,
-                call.callee.target,
-              ).target
-            }
-            offset += 1
-          }
-          diagnostics.Obligation.DesugaredAssertionMayFail(
-            call: diagnostics.Call(at: location, callee: asserting_callee),
-          )
-        }
+    Assert(condition) => {
+      let Some(term) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, condition)? else {
+        return Ok(false)
       }
-      oblige(
-        mut query,
-        environment.gate,
-        scope.quantifiers,
-        scope.makes_obligations,
-        scope.available,
-        scope.obligation_condition,
-        symbolic_state.condition,
-        location,
-        obligation,
-        holds_term,
-        is_proven_by_evaluation: true,
-      )
+      check_assertion(mut query, context.declaration_table, context.interface_table, environment, scope, symbolic_state.condition, statement.origin, term)?
       Ok(true)
     }
+    AssertByBitVector(condition, names) =>
+      read_bit_vector_assertion(mut query, context, environment, scope, mut symbolic_state, mut run, statement.origin, condition, names)
+    EvaluatedAssert(code) =>
+      read_evaluated_assert_statement(mut query, context, environment, scope, symbolic_state, statement.origin, code)
+    GhostAssert(..) | GhostAssign(..) | GhostChoose(..) =>
+      read_ghost_statement(mut query, context, environment, scope, mut symbolic_state, statement)
   }
 }
 
-fn read_call_statement(
+fn read_final_expr(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  destination: Option[mir.Place],
-  call: mir.Call,
-) -> Result[Bool, ProverAbort]
+  expr: tree.Expr,
+) -> Result[Unit, UnsupportedError]
   uses Panic, RunForever
 {
-  let result_type = match destination {
-    Some(target) => compute_target_type(scope.substitution, context, environment.current, environment.bounds, run.infos, target)
-    None => types.unit_type()
-  }
-  match read_call(mut query, context, environment, scope, mut symbolic_state, run, call, result_type)? {
-    None => Ok(false)
-    Some(term) => {
-      if destination is Some(target) {
-        write_place(mut query, context, environment, scope, mut symbolic_state, mut run, target, term)?
+  match expr.kind {
+    Control(Block(block)) => read_final_block(mut query, context, environment, scope, mut symbolic_state, mut run, block, expr.origin)
+    Control(If(condition, then_branch, else_branch)) => {
+      let condition_scope = push_lexical_scope(mut run)
+      let cond_collected = collect_reader_exits(
+        mut query, mut run,
+        read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies symbolic_state {
+          read_expr(mut inner_query, context, environment, scope, mut symbolic_state, mut inner_run, condition)
+        },
+      )?
+      let condition_locals = pop_lexical_scope(mut run, condition_scope)
+      close_exits_with_locals(mut query, context, environment, scope, mut run, cond_collected.exits, condition_locals)?
+      let Some(tested_term) = cond_collected.reached else {
+        return Ok(Unit)
       }
-      Ok(true)
+      var then_state = restrict_state(mut query.arena, symbolic_state.copy(), tested_term)
+      if !is_state_unreachable(then_state.condition) {
+        bind_aliased_parts(mut query, context, environment, scope, mut then_state)?
+        let then_collected = collect_reader_exits(
+          mut query, mut run,
+          read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies then_state {
+            read_final_block(mut inner_query, context, environment, scope, mut then_state, mut inner_run, then_branch, expr.origin)
+          },
+        )?
+        close_exits_with_locals(mut query, context, environment, scope, mut run, then_collected.exits, condition_locals)?
+      }
+      var else_state = restrict_state(mut query.arena, symbolic_state.copy(), logic.not(mut query.arena, tested_term))
+      if !is_state_unreachable(else_state.condition) {
+        match else_branch {
+          Some(else_block) => {
+            let else_collected = collect_reader_exits(
+              mut query, mut run,
+              read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies else_state {
+                read_final_block(mut inner_query, context, environment, scope, mut else_state, mut inner_run, else_block, expr.origin)
+              },
+            )?
+            close_exits_with_locals(mut query, context, environment, scope, mut run, else_collected.exits, condition_locals)?
+          }
+          None => {
+            close_scope_locals(mut query, context, environment, scope, mut else_state, condition_locals)?
+            leave_reader(mut run, ReaderExit.Returns(exit: FunctionExit(symbolic_state: own else_state, returned: None, return_origin: expr.origin)))
+          }
+        }
+      }
+      Ok(Unit)
+    }
+    Control(Match(scrutinees, arms)) => {
+      var evaluated_scrutinees: List[MatchScrutinee] = []
+      for scrutinee in scrutinees {
+        let Some(evaluated) = read_scrutinee(mut query, context, environment, scope, mut symbolic_state, mut run, scrutinee)? else {
+          return Ok(Unit)
+        }
+        mut evaluated_scrutinees.push(own evaluated)
+      }
+      for arm in arms {
+        if is_state_unreachable(symbolic_state.condition) {
+          break
+        }
+        let arm_scope = push_lexical_scope(mut run)
+        var arm_state = symbolic_state.copy()
+        let guard_collected = collect_reader_exits(
+          mut query, mut run,
+          read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies arm_state {
+            read_match_arm_patterns(mut inner_query, context, environment, scope, mut arm_state, mut inner_run, evaluated_scrutinees, arm)
+          },
+        )?
+        let arm_locals = pop_lexical_scope(mut run, arm_scope)
+        close_exits_with_locals(mut query, context, environment, scope, mut run, guard_collected.exits, arm_locals)?
+        let Some(guarded_term) = guard_collected.reached else {
+          break
+        }
+        var entered = restrict_state(mut query.arena, own arm_state, guarded_term)
+        if !is_state_unreachable(entered.condition) {
+          bind_aliased_parts(mut query, context, environment, scope, mut entered)?
+          let body_collected = collect_reader_exits(
+            mut query, mut run,
+            read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies entered {
+              read_final_block(mut inner_query, context, environment, scope, mut entered, mut inner_run, arm.body, arm.origin)
+            },
+          )?
+          close_exits_with_locals(mut query, context, environment, scope, mut run, body_collected.exits, arm_locals)?
+        }
+        restrict_state_in_place(mut query.arena, mut symbolic_state.condition, logic.not(mut query.arena, guarded_term))
+      }
+      Ok(Unit)
+    }
+    Control(Provide(provided, body)) => {
+      let Some(mut_places) = prepare_provided(mut query, context, environment, scope, mut symbolic_state, mut run, expr.origin, provided)? else {
+        return Ok(Unit)
+      }
+      let entered_scope = push_provided(scope.copy(), provided)
+      var body_state = symbolic_state.copy()
+      let collected = collect_reader_exits(
+        mut query, mut run,
+        read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies body_state {
+          read_final_block(mut inner_query, context, environment, entered_scope, mut body_state, mut inner_run, body, expr.origin)
+        },
+      )?
+      for exit in collected.exits {
+        let refreshed_exit = map_reader_exit_result(
+          exit,
+          update: fn(exit_state: SymbolicState) modifies query {
+            var updated_exit = exit_state.copy()
+            refresh_provided_places(mut query, context, environment, scope, mut updated_exit, mut_places)?
+            Ok(own updated_exit)
+          },
+        )?
+        leave_reader(mut run, own refreshed_exit)
+      }
+      Ok(Unit)
+    }
+    _ => {
+      if read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, expr)? is Some(term) {
+        leave_reader(mut run, ReaderExit.Returns(exit: FunctionExit(symbolic_state: symbolic_state.copy(), returned: Some(term), return_origin: expr.origin)))
+      }
+      Ok(Unit)
     }
   }
 }
 
-fn write_assignment(
+fn read_final_block(
   query: mut Query,
   context: ProverContext,
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  target: mir.Place,
-  read: Option[logic.Term],
-) -> Result[Bool, ProverAbort]
+  block: tree.Block,
+  fallback_origin: core.Origin,
+) -> Result[Unit, UnsupportedError]
   uses Panic, RunForever
 {
-  match read {
-    None => Ok(false)
-    Some(term) => {
-      write_place(mut query, context, environment, scope, mut symbolic_state, mut run, target, term)?
-      Ok(true)
-    }
-  }
-}
-
-fn list_returned_locals(block: tree.Block) -> List[UInt64] {
-  var locals: List[UInt64] = []
-  tree.iter_run_block(
-    block,
-    fn(statement) modifies locals {
-      match statement.kind {
-        For(resumption: Some(resumed), ..) | Fork(resumption: Some(resumed), ..) => {
-          for exit in resumed.exits {
-            if exit.returned is Some(local) {
-              mut locals.push(local)
-            }
-          }
+  let block_scope = push_lexical_scope(mut run)
+  let collected = collect_reader_exits(
+    mut query, mut run,
+    read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies symbolic_state {
+      if !read_statements(mut inner_query, context, environment, scope, mut symbolic_state, mut inner_run, block.statements)? {
+        return Ok(Unit)
+      }
+      match block.value {
+        Some(value_expr) => read_final_expr(mut inner_query, context, environment, scope, mut symbolic_state, mut inner_run, value_expr)
+        None => {
+          leave_reader(mut inner_run, ReaderExit.Returns(exit: FunctionExit(symbolic_state: symbolic_state.copy(), returned: None, return_origin: fallback_origin)))
+          Ok(Unit)
         }
-        _ => {}
       }
     },
-  )
-  locals
+  )?
+  let block_locals = pop_lexical_scope(mut run, block_scope)
+  close_exits_with_locals(mut query, context, environment, scope, mut run, collected.exits, block_locals)
 }
 
 fn read_body(
@@ -2012,49 +2418,25 @@ fn read_body(
   scope: SymbolicScope,
   start: SymbolicState,
   lambdas: List[tree.Body],
-  locals: List[mir.LocalInfo],
-  code: tree.Block,
-) -> Result[BodyExits, ProverAbort]
+  body: tree.Body,
+) -> Result[BodyExits, UnsupportedError]
   uses Panic, RunForever
 {
-  var run = make_reader_run(locals, lambdas)
-  var current = enter_body_state(start.copy(), remove_temporaries: false)
-  for local in list_returned_locals(code) {
-    let value_type = substitute_type(
-      scope.substitution,
-      context.interface_table,
-      environment.bounds,
-      read_local_info(locals, local).local_type,
-    )
-    let arrived = arrive(mut query, scope.quantifiers, current.condition, prefix: "returned", value_type: value_type)
-    current = bind_local(own current, make_local_key(run.infos, local), value_type, term: arrived)
-  }
+  var run = make_reader_run(lambdas)
+  var current = enter_body_state(start.copy())
   let collected = collect_reader_exits(
-    mut query,
-    mut run,
+    mut query, mut run,
     read: fn(inner_query: mut Query, inner_run: mut ReaderRun) modifies current {
-      read_statements(
-        mut inner_query,
-        context,
-        environment,
-        scope,
-        symbolic_state: mut current,
-        run: mut inner_run,
-        statements: code.statements,
-      )
+      read_final_block(mut inner_query, context, environment, scope, mut current, mut inner_run, body.code, body.end_origin)
     },
   )?
-  if collected.reached {
-    Panic.crash("Prover: a body whose end control reaches")
-  }
-  var returns: List[FunctionExit] = []
-  for exit in collected.exits {
+  let returns = collected.exits.map(fn(exit) {
     match exit {
-      Returns(returned) => mut returns.push(returned.copy())
-      Breaks(_) | Continues(_) | LeavesIteration(..) | LeavesBranch(..) =>
-        Panic.crash("Prover: a jump that leaves a loop or a branch that is not around it")
+      Returns(returned) => returned.copy()
+      Breaks(_) | Continues(_) =>
+        Panic.crash("Prover: a jump that leaves a loop that does not enclose it")
     }
-  }
+  })
   Ok(BodyExits(returns: own returns))
 }
 
@@ -2063,24 +2445,20 @@ fn bind_lambda_parameters(
   symbolic_state: own SymbolicState,
   interface_table: interface.InterfaceTable,
   bounds: interface.Bounds,
-  parameters: List[UInt64],
-  locals: List[mir.LocalInfo],
+  parameters: List[tree.LocalBinding],
   terms: List[logic.Term],
 ) -> SymbolicState
   uses Panic, RunForever
 {
   var inside = own symbolic_state
-  let count = parameters.length().min(terms.length())
+  if parameters.length() != terms.length() {
+    Panic.crash("Prover: binding ${terms.length()} terms to ${parameters.length()} lambda parameters")
+  }
+  let count = parameters.length()
   for index in 0..count {
     let parameter = parameters[index]
-    let info = read_local_info(locals, parameter)
-    let value_type = substitute_type(substitution, interface_table, bounds, info.local_type)
-    inside = bind_local(
-      own inside,
-      make_local_key(locals, parameter),
-      value_type,
-      terms[index],
-    )
+    let value_type = substitute_type(substitution, interface_table, bounds, parameter.local_type)
+    inside = bind_local(own inside, LocalKey.CoreLocal(local: parameter.local.copy()), value_type, terms[index])
   }
   inside
 }
@@ -2096,33 +2474,21 @@ fn run_lambda_body(
   value_type: types.Type,
   is_ghost: Option[Bool] = None,
   parameter_terms: Option[List[logic.Term]] = None,
-) -> Result[Option[logic.Term], ProverAbort]
+) -> Result[Option[logic.Term], UnsupportedError]
   uses Panic, RunForever
 {
-  let body_scope = enter_body_scope(
-    scope.copy(),
-    is_ghost: is_ghost,
-    available: Some(types.no_capabilities()),
-  )
-  var inside = enter_body_state(symbolic_state.copy(), remove_temporaries: true)
+  let body_scope = enter_body_scope(scope.copy(), is_ghost: is_ghost, available: Some(types.no_capabilities()))
+  var inside = enter_body_state(symbolic_state.copy())
   if parameter_terms is Some(terms) {
-    inside = bind_lambda_parameters(body_scope.substitution, own inside, context.interface_table, environment.bounds, body.parameters, body.locals, terms)
+    inside = bind_lambda_parameters(body_scope.substitution, own inside, context.interface_table, environment.bounds, body.parameters, terms)
   }
   let exits = record_enclosing_definition(
     scope.source,
-    read_body(mut query, context, environment, body_scope, start: inside, lambdas: lambdas, locals: body.locals, code: body.code),
+    read_body(mut query, context, environment, body_scope, start: inside, lambdas: lambdas, body: body),
   )?
-  var reversed_returns: List[StateWithValue] = []
-  var index = exits.returns.length()
-  while index > 0
-    invariant index <= exits.returns.length()
-  {
-    index -= 1
-    let exit_entry = exits.returns[index]
-    mut reversed_returns.push(
-      StateWithValue(symbolic_state: exit_entry.symbolic_state.copy(), value: exit_entry.returned),
-    )
-  }
+  let reversed_returns = exits.returns.reversed().map(fn(exit_entry) {
+    StateWithValue(symbolic_state: exit_entry.symbolic_state.copy(), value: exit_entry.returned)
+  })
   match join_states_with_values(mut query, context, environment, body_scope, own reversed_returns, Some(value_type.copy()))? {
     Some(joined) => match joined.value {
       Some(term) => {
@@ -2144,8 +2510,7 @@ fn run_tree(
   tree: tree.Tree,
   value_type: types.Type,
   obliges_witnesses: Bool,
-  is_ghost: Option[Bool] = None,
-) -> Result[Option[logic.Term], ProverAbort]
+) -> Result[Option[logic.Term], UnsupportedError]
   uses Panic, RunForever
 {
   var entered = record_enclosing_definition(
@@ -2153,15 +2518,8 @@ fn run_tree(
     enter_ghost_state(mut query, context, environment, scope, symbolic_state, tree, obliges_witnesses: obliges_witnesses),
   )?
   match run_lambda_body(
-    mut query,
-    context,
-    environment,
-    entered.scope,
-    mut entered.symbolic_state,
-    tree.lambdas,
-    tree.body,
-    value_type,
-    is_ghost: is_ghost,
+    mut query, context, environment, entered.scope, mut entered.symbolic_state,
+    tree.lambdas, tree.body, value_type,
   )? {
     Some(term) => {
       symbolic_state = own entered.symbolic_state
@@ -2195,19 +2553,10 @@ fn run_code(
   code: tree.Tree,
   value_type: types.Type,
   obliges_witnesses: Bool,
-) -> Result[logic.Term, ProverAbort]
+) -> Result[logic.Term, UnsupportedError]
   uses Panic, RunForever
 {
-  let run = run_tree(
-    mut query,
-    context,
-    environment,
-    scope,
-    mut symbolic_state,
-    code,
-    value_type,
-    obliges_witnesses: obliges_witnesses,
-  )?
+  let run = run_tree(mut query, context, environment, scope, mut symbolic_state, code, value_type, obliges_witnesses: obliges_witnesses)?
   Ok(finish_run(mut query, scope.quantifiers, symbolic_state.condition, run, value_type))
 }
 
@@ -2219,7 +2568,7 @@ fn run_nested_code(
   symbolic_state: mut SymbolicState,
   code: tree.NestedTree,
   value_type: types.Type,
-) -> Result[logic.Term, ProverAbort]
+) -> Result[logic.Term, UnsupportedError]
   uses Panic, RunForever
 {
   let run = run_lambda_body(mut query, context, environment, scope, mut symbolic_state, code.lambdas, code.body, value_type)?
