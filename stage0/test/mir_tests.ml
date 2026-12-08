@@ -1476,8 +1476,8 @@ let () =
          ^ Fixtures.Mir.provide_of_a_tally_around_a_provide_of_a_relay_using_tasks)
       in
       let mut_provides = ref [] in
-      Mir.iter_code
-        (fun (statement : Mir.statement) ->
+      Prover_tree.iter_code
+        (fun (statement : Prover_tree.statement) ->
           match statement.kind with
           | Provide { can_use_tasks; provided; _ }
             when List.exists (fun (each : Mir.provided) -> each.mode = Mut) provided ->
