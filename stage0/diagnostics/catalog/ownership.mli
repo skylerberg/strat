@@ -9,7 +9,7 @@ type root =
 type step = Field of string | Tuple_element of int | Indexed
 type place = { root : root; steps : step list }
 type verb = Be_used | Be_passed_mut | Be_assigned | Be_moved
-type lender = Loop | Provide_block | Rest_of_statement | Earlier_operand | Alias of root
+type lender = Loop | Provide_block | Earlier_operand | Borrow_holder of root
 
 type loan = {
   at : Source.origin;
@@ -20,7 +20,7 @@ type loan = {
   verb : verb;
 }
 
-type dangling_act = Is | Returns | Stores_in of root | Lends
+type dangling_act = Is | Returns | Stores_in of root
 type dangling_view = Captured_variables | Temporary_view | View_of of root
 type scrutinee = { scrutinee : root; is_part : bool }
 type argument_access = Passed of Language.Mode.t | Listed_by_lambda | Modifying_function
@@ -29,7 +29,7 @@ type t =
   | Conflicting_loan of loan
   | Mutated_while_lent of loan
   | Mutated_while_viewed of { at : Source.origin; place : place; verb : verb; holder : root }
-  | Moved_out_of_lent of { at : Source.origin }
+  | Moved_out_of_borrow of { at : Source.origin }
   | Arguments_overlap of {
       at : Source.origin Description.range;
       exclusive : place;
@@ -46,7 +46,6 @@ type t =
   | Temporary_dropped_while_viewed of { at : Source.origin; holder : string option }
   | Dropped_while_viewed of { at : Source.origin; owner : root; holder : string option }
   | Captured_view_out_of_scope of { at : Source.origin; variable : root; holder : string option }
-  | Lent_part_bound of { at : Source.origin }
   | Capturing_lambda_stored of { at : Source.origin }
   | Unowned_function_stored of { at : Source.origin; viewed : place }
   | Dangling_view of {
@@ -64,8 +63,8 @@ type t =
       holder : root;
       view_type : Types.ty option;
     }
-  | Lent_owned_part of { at : Source.origin; part : root }
-  | Lent_other_parameter of { at : Source.origin; root : root }
+  | Borrow_escapes of { at : Source.origin; borrowed : root; stored_in : root option }
+  | Dropped_while_borrowed of { at : Source.origin; owner : root; holder : string option }
   | Branch_data_race of { at : Source.origin; place : place }
   | Branch_call_race of { at : Source.origin; function_ : place }
   | Concurrent_modifying_calls of { at : Source.origin; function_ : place; other : place }

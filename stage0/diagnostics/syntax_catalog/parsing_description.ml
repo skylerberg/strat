@@ -23,10 +23,9 @@ let show_expected = function
   | Trait_member -> "`fn`, `type`, `capability`, or `law` to start a member of the trait"
   | Impl_member -> "`fn`, `type`, `capability`, or `proof` to start a member of the `impl`"
   | Potential_word -> "`potential`; a type's only cost clause is `cost potential expression`"
-  | Function_type_clause keyword ->
+  | Function_type_clause clause ->
       Printf.sprintf
-        "`uses`, `cost`, `modifies`, `requires`, or `ensures`; a function type has no `%s`"
-        (Token.spell_keyword keyword)
+        "`uses`, `cost`, `modifies`, `requires`, or `ensures`; a function type has no `%s`" clause
   | Body_start -> "`{` to start the body"
   | Cost_bound -> "a bound: `O(...)`, `<=`, or `==`"
   | Resource ->
@@ -119,7 +118,7 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Misplaced_callback_requires | Misplaced_callback_ensures -> Misplaced_callback_contract
   | Misplaced_proof -> Misplaced_proof
   | Misplaced_assert -> Misplaced_assert
-  | Parameter_named_result | Lending_parameter_named_final | Function_named_old
+  | Parameter_named_result | Borrow_parameter_named_final | Function_named_old
   | Function_named_identical ->
       Reserved_specification_name
   | Associated_type_argument _ -> Misplaced_associated_type
@@ -149,13 +148,13 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Elif -> Elif
   | Misplaced_visibility _ -> Misplaced_visibility
   | Self_outside_method | Self_not_first | Self_in_capability -> Misplaced_self
-  | Lends_without_mut -> Lends_without_mut
   | Repeated_uses | Repeated_decreases | Repeated_modifies | Repeated_loop_decreases ->
       Repeated_clause
   | Missing_body -> Missing_body
   | One_field_tuple | Misplaced_tuple_word _ -> Misplaced_tuple
   | Interpolated_test_name | Interpolated_pattern -> Interpolation_not_allowed
   | Misplaced_opaque -> Misplaced_opaque
+  | Misplaced_transparent | Transparent_without_body -> Misplaced_transparent
   | Statement_at_top_level -> Statement_at_top_level
   | Empty_type_arguments | Parenthesized_type | Empty_generic_parameters | Update_label
   | Mixed_collection | Tuple_pattern_annotation | Rest_not_last ->
@@ -232,7 +231,8 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
         (match syntax with
         | Proof_mut_parameter -> "A `proof fn` parameter cannot be `mut`: a `proof fn` never runs."
         | Proof_own_parameter -> "A `proof fn` parameter cannot be `own`: a `proof fn` never runs."
-        | Proof_lends -> "A `proof fn` cannot use `lends mut`: a `proof fn` never runs."
+        | Proof_mut_result ->
+            "A `proof fn` cannot return a mutable borrow: a `proof fn` never runs."
         | Proof_uses -> "A `proof fn` cannot declare `uses`: a `proof fn` never runs."
         | Proof_cost -> "A `proof fn` cannot declare `cost`: a `proof fn` never runs."
         | Proof_modifies -> "A `proof fn` cannot declare `modifies`: a `proof fn` never runs.")
@@ -256,10 +256,10 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "A parameter cannot be named `result`, which names the return value in `ensures` and \
          `cost`."
-  | Lending_parameter_named_final ->
+  | Borrow_parameter_named_final ->
       say
-        "A parameter of a lending method cannot be named `final`: in the method's `ensures`, \
-         `final(result)` is the part as the caller left it."
+        "A parameter of a function returning a mutable borrow cannot be named `final`: in \
+         `ensures`, `final(...)` denotes a borrowed value when the borrow ends."
   | Associated_type_argument { argument } ->
       [
         Text "`";
@@ -386,11 +386,6 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "A capability's methods take no `self`; they are called as `Capability.method(...)`, and \
          only an implementation's methods take `self`."
-  | Lends_without_mut ->
-      say
-        "A lending method lends `mut` access to a part of its first parameter, written `lends mut \
-         T`. A method gives read access to a part by returning a view, as in `-> view T`, and \
-         hands over an owned value with `-> T`."
   | Repeated_uses ->
       say
         "A signature has at most one `uses` clause; list every capability in one, separated by \
@@ -414,6 +409,8 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
          already takes a bare pattern, and a sum type's fields belong to its variants."
   | Interpolated_test_name -> say "A test's name cannot have interpolations."
   | Misplaced_opaque -> say "Only a type can be `opaque`."
+  | Misplaced_transparent -> say "Only a `proof fn` can be `transparent`."
+  | Transparent_without_body -> say "A `transparent proof fn` requires a body."
   | Misplaced_tuple_word { written } ->
       say (Printf.sprintf "Only `tuple` can come before `type`, not `%s`." written)
   | Statement_at_top_level ->

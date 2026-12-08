@@ -52,7 +52,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
   let input ?(mode = Language.Mode.Read) name type_ =
     { Types.name; mode; type_; has_default = false }
   in
-  let make ?(generics = []) ?(output = Types.Returns Types.unit) parameters : Types.signature =
+  let make ?(generics = []) ?(output = Types.unit) parameters : Types.signature =
     {
       generics = List.map generic generics;
       capability_parameters = [];
@@ -69,11 +69,9 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
   let value = make_parameter_type "Value" and element = make_parameter_type "Element" in
   let uint64 = Types.make_builtin UInt64 and bool = Types.bool in
   let make_binary_signature output =
-    make ~generics:[ "Value" ] ~output:(Returns output) [ input "left" value; input "right" value ]
+    make ~generics:[ "Value" ] ~output [ input "left" value; input "right" value ]
   in
-  let make_unary_signature output =
-    make ~generics:[ "Value" ] ~output:(Returns output) [ input "value" value ]
-  in
+  let make_unary_signature output = make ~generics:[ "Value" ] ~output [ input "value" value ] in
   let make_array_signature ~make_output list_parameters =
     let count = make_parameter operation "count" in
     let array =
@@ -96,7 +94,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
         may_modify_captures = false;
       }
   in
-  let with_storage ?(mode = Language.Mode.Read) ?(output = Types.Returns Types.unit) rest =
+  let with_storage ?(mode = Language.Mode.Read) ?(output = Types.unit) rest =
     make ~generics:[ "Element" ] ~output (input ~mode "storage" (make_storage_type element) :: rest)
   in
   let with_plain_storage rest =
@@ -119,109 +117,94 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
   | Scalar (Leading_zeros | Trailing_zeros | Count_ones | Discriminant) ->
       make_unary_signature uint64
   | Scalar (Shift_left | Shift_right) ->
-      make ~generics:[ "Value"; "Amount" ] ~output:(Returns value)
+      make ~generics:[ "Value"; "Amount" ] ~output:value
         [ input "value" value; input "amount" (make_parameter_type "Amount") ]
   | Scalar (Rotate_left | Rotate_right) ->
-      make ~generics:[ "Value" ] ~output:(Returns value)
-        [ input "value" value; input "amount" uint64 ]
+      make ~generics:[ "Value" ] ~output:value [ input "value" value; input "amount" uint64 ]
   | Scalar Convert ->
-      make ~generics:[ "Source"; "Target" ]
-        ~output:(Returns (make_parameter_type "Target"))
+      make ~generics:[ "Source"; "Target" ] ~output:(make_parameter_type "Target")
         [ input "value" (make_parameter_type "Source") ]
   | Scalar Fits ->
-      make ~generics:[ "Source"; "Target" ] ~output:(Returns bool)
+      make ~generics:[ "Source"; "Target" ] ~output:bool
         [ input "value" (make_parameter_type "Source") ]
   | Scalar Fused_multiply_add ->
-      make ~generics:[ "Value" ] ~output:(Returns value)
+      make ~generics:[ "Value" ] ~output:value
         [ input "value" value; input "multiplier" value; input "addend" value ]
   | Scalar To_bits ->
-      make ~generics:[ "Value"; "Bits" ]
-        ~output:(Returns (make_parameter_type "Bits"))
+      make ~generics:[ "Value"; "Bits" ] ~output:(make_parameter_type "Bits")
         [ input "value" value ]
   | Scalar From_bits ->
-      make ~generics:[ "Bits"; "Value" ] ~output:(Returns value)
-        [ input "bits" (make_parameter_type "Bits") ]
+      make ~generics:[ "Bits"; "Value" ] ~output:value [ input "bits" (make_parameter_type "Bits") ]
   | Buffer Compare_bytes ->
-      make
-        ~output:(Returns (Types.make_builtin Int8))
+      make ~output:(Types.make_builtin Int8)
         [
           input "left" (make_storage_type (Types.make_builtin UInt8));
           input "right" (make_storage_type (Types.make_builtin UInt8));
         ]
   | Buffer Find_byte ->
-      make ~output:(Returns uint64)
+      make ~output:uint64
         [
           input "bytes" (make_storage_type (Types.make_builtin UInt8));
           input "byte" (Types.make_builtin UInt8);
         ]
-  | Buffer Storage_empty ->
-      make ~generics:[ "Element" ] ~output:(Returns (make_storage_type element)) []
+  | Buffer Storage_empty -> make ~generics:[ "Element" ] ~output:(make_storage_type element) []
   | Buffer Storage_with_capacity ->
-      make ~generics:[ "Element" ]
-        ~output:(Returns (make_storage_type element))
-        [ input "capacity" uint64 ]
-  | Buffer (Storage_length | Storage_capacity) -> with_storage ~output:(Returns uint64) []
+      make ~generics:[ "Element" ] ~output:(make_storage_type element) [ input "capacity" uint64 ]
+  | Buffer (Storage_length | Storage_capacity) -> with_storage ~output:uint64 []
   | Buffer Storage_set_capacity -> with_storage ~mode:Mut [ input "capacity" uint64 ]
   | Buffer Storage_lengthen -> with_plain_storage [ input "by" uint64 ]
   | Buffer Storage_shorten -> with_plain_storage [ input "length" uint64 ]
   | Buffer Storage_push -> with_storage ~mode:Mut [ input ~mode:Own "value" element ]
-  | Buffer Storage_pop -> with_storage ~mode:Mut ~output:(Returns element) []
+  | Buffer Storage_pop -> with_storage ~mode:Mut ~output:element []
   | Buffer Storage_insert ->
       with_storage ~mode:Mut [ input "index" uint64; input ~mode:Own "value" element ]
-  | Buffer Storage_remove ->
-      with_storage ~mode:Mut ~output:(Returns element) [ input "index" uint64 ]
+  | Buffer Storage_remove -> with_storage ~mode:Mut ~output:element [ input "index" uint64 ]
   | Buffer Storage_swap -> with_storage ~mode:Mut [ input "first" uint64; input "second" uint64 ]
   | Buffer Storage_from_array ->
       make_array_signature
-        ~make_output:(fun _ -> Returns (make_storage_type element))
+        ~make_output:(fun _ -> make_storage_type element)
         (fun array -> [ input ~mode:Own "array" array ])
   | Buffer Array_from_storage ->
       make_array_signature
-        ~make_output:(fun array -> Returns array)
+        ~make_output:(fun array -> array)
         (fun _ -> [ input ~mode:Own "storage" (make_storage_type element) ])
-  | Buffer Storage_at ->
-      with_storage ~output:(Returns (Types.make_view element)) [ input "index" uint64 ]
+  | Buffer Storage_at -> with_storage ~output:(Types.make_view element) [ input "index" uint64 ]
   | Buffer Storage_range ->
       with_storage
-        ~output:(Returns (Types.make_view (make_storage_type element)))
+        ~output:(Types.make_view (make_storage_type element))
         [ input "start" uint64; input "stop" uint64 ]
   | Buffer Storage_as ->
       make ~generics:[ "Element"; "Wrapper" ]
-        ~output:(Returns (Types.make_view (make_parameter_type "Wrapper")))
+        ~output:(Types.make_view (make_parameter_type "Wrapper"))
         [ input "storage" (make_storage_type element) ]
   | Buffer Storage_model ->
-      { (with_storage ~output:(Returns (make_sequence_type element)) []) with is_proof_only = true }
+      { (with_storage ~output:(make_sequence_type element) []) with is_proof_only = true }
   | Buffer Array_model ->
       {
         (make_array_signature
-           ~make_output:(fun _ -> Returns (make_sequence_type element))
+           ~make_output:(fun _ -> make_sequence_type element)
            (fun array -> [ input "array" array ]))
         with
         is_proof_only = true;
       }
-  | Buffer Storage_address -> with_storage ~output:(Returns uint64) []
-  | Runtime Crash -> make ~output:(Returns Types.Never) [ input "message" Types.string_type ]
+  | Buffer Storage_address -> with_storage ~output:uint64 []
+  | Runtime Crash -> make ~output:Types.Never [ input "message" Types.string_type ]
   | Runtime Handle_from ->
-      make
-        ~output:(Returns (Types.make_builtin Handle))
-        [ input "descriptor" (Types.make_builtin Int32) ]
+      make ~output:(Types.make_builtin Handle) [ input "descriptor" (Types.make_builtin Int32) ]
   | Runtime Handle_descriptor ->
-      make
-        ~output:(Returns (Types.make_builtin Int32))
-        [ input "handle" (Types.make_builtin Handle) ]
+      make ~output:(Types.make_builtin Int32) [ input "handle" (Types.make_builtin Handle) ]
   | Runtime Handle_release ->
-      make
-        ~output:(Returns (Types.make_builtin Int32))
+      make ~output:(Types.make_builtin Int32)
         [ input ~mode:Own "handle" (Types.make_builtin Handle) ]
   | Runtime Run_test -> make [ input "index" (Types.make_builtin UInt32) ]
   | Runtime Coroutine_start ->
       {
-        (make ~output:(Returns uint64) [ input ~mode:Own "work" work; input "item" work_item ]) with
+        (make ~output:uint64 [ input ~mode:Own "work" work; input "item" work_item ]) with
         capture_free_parameters = [ "work" ];
       }
   | Runtime Tasks_spawn ->
       {
-        (make ~output:(Returns bool)
+        (make ~output:bool
            [ input "group" work_item; input ~mode:Own "work" work; input "item" work_item ])
         with
         capture_free_parameters = [ "work" ];
@@ -231,7 +214,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
       match operation with
       | Runtime Shared_new ->
           {
-            (make ~output:(Returns shared) [ input ~mode:Own "value" value ]) with
+            (make ~output:shared [ input ~mode:Own "value" value ]) with
             generics = [ make_bounded_generic Storable "Value" ];
           }
       | Runtime Shared_update ->
@@ -246,8 +229,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
             }
           in
           {
-            (make
-               ~output:(Returns (make_parameter_type "Result"))
+            (make ~output:(make_parameter_type "Result")
                [
                  input "shared" shared;
                  input ~mode:Own "input" (make_parameter_type "Input");
@@ -263,29 +245,28 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
           }
       | _ ->
           {
-            (make ~output:(Returns (Types.make_builtin UInt64)) [ input "shared" shared ]) with
+            (make ~output:(Types.make_builtin UInt64) [ input "shared" shared ]) with
             generics = [ make_bounded_generic Storable "Value" ];
           })
-  | Runtime Coroutine_resume -> make ~output:(Returns bool) [ input "coroutine" uint64 ]
+  | Runtime Coroutine_resume -> make ~output:bool [ input "coroutine" uint64 ]
   | Runtime Coroutine_suspend -> make []
   | Runtime Report_tests_to -> make [ input "descriptor" (Types.make_builtin Int32) ]
-  | Runtime Live_blocks -> make ~output:(Returns uint64) []
-  | Runtime Seed_part -> make ~output:(Returns uint64) [ input "part" uint64 ]
+  | Runtime Live_blocks -> make ~output:uint64 []
+  | Runtime Seed_part -> make ~output:uint64 [ input "part" uint64 ]
   | Runtime Environment_entry ->
       make
-        ~output:(Returns (Types.make_view (make_storage_type (Types.make_builtin UInt8))))
+        ~output:(Types.make_view (make_storage_type (Types.make_builtin UInt8)))
         [ input "index" uint64; input ~mode:Mut "is_present" bool ]
-  | Runtime (System_is_os _ | System_is_architecture _) -> make ~output:(Returns bool) []
+  | Runtime (System_is_os _ | System_is_architecture _) -> make ~output:bool []
   | Runtime (Libc function_) ->
       let { Libc.parameters; result; _ } = Libc.make_signature function_ in
       let presence = match result with Text -> [ input ~mode:Mut "is_present" bool ] | _ -> [] in
       make
         ~output:
-          (Returns
-             (match result with
-             | Returns scalar | Points_at scalar -> make_libc_scalar_type scalar
-             | Text -> Types.make_view (make_storage_type (Types.make_builtin UInt8))
-             | Never -> Types.Never))
+          (match result with
+          | Returns scalar | Points_at scalar -> make_libc_scalar_type scalar
+          | Text -> Types.make_view (make_storage_type (Types.make_builtin UInt8))
+          | Never -> Types.Never)
         (List.concat_map
            (fun (name, (passes : Libc.passes)) ->
              match passes with
@@ -300,7 +281,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
            parameters
         @ presence)
   | Runtime (Libc_number number) ->
-      make ~output:(Returns (make_libc_scalar_type (Libc.classify_number number))) []
+      make ~output:(make_libc_scalar_type (Libc.classify_number number)) []
   | Runtime (Sqlite operation) -> (
       let bytes = make_storage_type (Types.make_builtin UInt8) in
       let int32 = Types.make_builtin Int32 in
@@ -308,33 +289,27 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
       let float64 = Types.make_builtin Float64 in
       match operation with
       | Open | Open_read_only ->
-          make ~output:(Returns int32) [ input "path" bytes; input ~mode:Mut "out_handle" uint64 ]
-      | Open_memory -> make ~output:(Returns int32) [ input ~mode:Mut "out_handle" uint64 ]
-      | Close -> make ~output:(Returns int32) [ input "database" uint64 ]
-      | Busy_timeout ->
-          make ~output:(Returns int32) [ input "database" uint64; input "milliseconds" int32 ]
-      | Exec -> make ~output:(Returns int32) [ input "database" uint64; input "sql" bytes ]
+          make ~output:int32 [ input "path" bytes; input ~mode:Mut "out_handle" uint64 ]
+      | Open_memory -> make ~output:int32 [ input ~mode:Mut "out_handle" uint64 ]
+      | Close -> make ~output:int32 [ input "database" uint64 ]
+      | Busy_timeout -> make ~output:int32 [ input "database" uint64; input "milliseconds" int32 ]
+      | Exec -> make ~output:int32 [ input "database" uint64; input "sql" bytes ]
       | Prepare ->
-          make ~output:(Returns int32)
+          make ~output:int32
             [ input "database" uint64; input "sql" bytes; input ~mode:Mut "out_statement" uint64 ]
-      | Finalize | Reset | Step | Column_count ->
-          make ~output:(Returns int32) [ input "statement" uint64 ]
+      | Finalize | Reset | Step | Column_count -> make ~output:int32 [ input "statement" uint64 ]
       | Bind_null | Column_type ->
-          make ~output:(Returns int32) [ input "statement" uint64; input "index" int32 ]
+          make ~output:int32 [ input "statement" uint64; input "index" int32 ]
       | Bind_int64 ->
-          make ~output:(Returns int32)
-            [ input "statement" uint64; input "index" int32; input "value" int64 ]
+          make ~output:int32 [ input "statement" uint64; input "index" int32; input "value" int64 ]
       | Bind_float64 ->
-          make ~output:(Returns int32)
+          make ~output:int32
             [ input "statement" uint64; input "index" int32; input "value" float64 ]
       | Bind_text | Bind_blob ->
-          make ~output:(Returns int32)
-            [ input "statement" uint64; input "index" int32; input "value" bytes ]
-      | Column_int64 ->
-          make ~output:(Returns int64) [ input "statement" uint64; input "index" int32 ]
-      | Column_float64 ->
-          make ~output:(Returns float64) [ input "statement" uint64; input "index" int32 ]
+          make ~output:int32 [ input "statement" uint64; input "index" int32; input "value" bytes ]
+      | Column_int64 -> make ~output:int64 [ input "statement" uint64; input "index" int32 ]
+      | Column_float64 -> make ~output:float64 [ input "statement" uint64; input "index" int32 ]
       | Column_text | Column_blob ->
-          make ~output:(Returns bytes) [ input "statement" uint64; input "index" int32 ]
-      | Changes | Last_insert_rowid -> make ~output:(Returns int64) [ input "database" uint64 ]
-      | Errmsg -> make ~output:(Returns bytes) [ input "database" uint64; input "code" int32 ])
+          make ~output:bytes [ input "statement" uint64; input "index" int32 ]
+      | Changes | Last_insert_rowid -> make ~output:int64 [ input "database" uint64 ]
+      | Errmsg -> make ~output:bytes [ input "database" uint64; input "code" int32 ])

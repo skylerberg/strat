@@ -38,7 +38,7 @@ type walk = {
   recorded : recorded Site_table.t;
   lambda_alternatives : bound list list Lambda_table.t;
   code_number : int;
-  lambdas : Mir.body array;
+  lambdas : Prover_tree.body array;
   scope : Mir.local_info array;
   count_codes : int ref;
 }
@@ -66,7 +66,8 @@ let relate_place state (place : Mir.place) =
       if
         List.exists
           (function
-            | Mir.Field _ | Tuple_element _ | Variant_field _ | Element _ -> true | Range _ -> false)
+            | Mir.Field _ | Tuple_element _ | Variant_field _ | Element _ -> true
+            | Range _ | Deref -> false)
           place.projections
       then strengthen bounds
       else bounds
@@ -81,7 +82,7 @@ let relate_rvalue state : Mir.rvalue -> bound list = function
       relate_operand state value
   | Convert { conversion = Widen | To_integer | From_integer; _ }
   | Operation _ | Compare _ | Not _ | Construct _ | Tuple _ | Array _ | Is_variant _
-  | Function_value _ | Lambda _ | Value_parameter _ | Specification _ ->
+  | Function_value _ | Lambda _ | Value_parameter _ ->
       []
 
 let assign state local bounds =
@@ -132,34 +133,37 @@ let list_mut_argument_places (call : Mir.call) =
       | _ -> None)
     call.arguments
 
-let list_written_places (statement : Mir.statement) : Mir.place list =
+let list_written_places (statement : Prover_tree.statement) : Mir.place list =
   let mut_borrow : Mir.operand -> Mir.place list = function
     | Borrow { place; mode = Mut; _ } -> [ place ]
     | Use _ | Borrow _ | Take _ | Immediate _ -> []
   in
   match statement.kind with
-  | Basic (Assign { target; value = Operand value | Copy value | Convert { value; _ } }) ->
+  | Basic (Runtime (Assign { target; value = Operand value | Copy value | Convert { value; _ } }))
+    ->
       target :: mut_borrow value
-  | Basic (Assign { target; _ }) | Choose { target; _ } | Provide { target; _ } -> [ target ]
-  | Basic (Call { destination; call }) -> Option.to_list destination @ list_mut_argument_places call
-  | Basic (Lend { part; call }) ->
-      { root = Local part; projections = [] } :: list_mut_argument_places call
-  | Basic (Loan_start { borrowed; mode = Mut; _ }) -> (
+  | Basic (Runtime (Assign { target; _ }) | Assign_specification { target; _ })
+  | Choose { target; _ }
+  | Provide { target; _ } ->
+      [ target ]
+  | Basic (Runtime (Call { destination; call })) ->
+      Option.to_list destination @ list_mut_argument_places call
+  | Basic (Runtime (Loan_start { borrowed; mode = Mut; _ })) -> (
       match borrowed with
       | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> [ place ]
       | Immediate _ -> [])
   | For { iteration = Pull { cursor; _ }; _ } -> [ cursor ]
   | Basic
-      ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
-      | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
-  | For _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Yield _ | Jump _ ->
+      ( Runtime (Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
+      | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
+  | For _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Jump _ ->
       []
 
-let rec list_written_locals (block : Mir.block) =
+let rec list_written_locals (block : Prover_tree.block) =
   List.concat_map
     (fun statement ->
       List.filter_map find_root (list_written_places statement)
-      @ List.concat_map list_written_locals (Mir.list_nested_blocks statement))
+      @ List.concat_map list_written_locals (Prover_tree.list_nested_blocks statement))
     block.statements
 
 let forget_locals state locals = List.fold_left forget { state with outcomes = Locals.empty } locals
@@ -413,13 +417,16 @@ let list_self_positions interface method_ =
 
 type resolved_operand = Result_value | Formula_parameter of int | Other
 
-let rec find_assignment local (statements : Mir.statement list) =
+let rec find_assignment local (statements : Prover_tree.statement list) =
   List.find_map
-    (fun (statement : Mir.statement) ->
+    (fun (statement : Prover_tree.statement) ->
       match statement.kind with
-      | Basic (Assign { target = { root = Local target; projections = [] }; value })
+      | Basic (Runtime (Assign { target = { root = Local target; projections = [] }; value }))
         when target = local ->
           Some (`Value value)
+      | Basic (Assign_specification { target = { root = Local target; projections = [] }; value })
+        when target = local ->
+          Some (`Specification value)
       | Choose { target = { root = Local target; projections = [] }; choice } when target = local ->
           Some (`Choice choice)
       | _ -> find_assignment_in_nested local statement)
@@ -427,17 +434,16 @@ let rec find_assignment local (statements : Mir.statement list) =
 
 and find_assignment_in_nested local statement =
   List.find_map
-    (fun (block : Mir.block) -> find_assignment local block.statements)
-    (Mir.list_nested_blocks statement)
+    (fun (block : Prover_tree.block) -> find_assignment local block.statements)
+    (Prover_tree.list_nested_blocks statement)
 
-let rec resolve_formula_local (formula : Mir.formula) statements local =
+let rec resolve_formula_local (formula : Prover_tree.formula) statements local =
   match List.find_index (Int.equal local) formula.parameters with
   | Some position -> Formula_parameter position
   | None -> (
       match find_assignment local statements with
-      | Some (`Value (Specification Result)) -> Result_value
-      | Some (`Value (Specification (Entry entry))) ->
-          resolve_formula_local formula statements entry
+      | Some (`Specification Result) -> Result_value
+      | Some (`Specification (Entry entry)) -> resolve_formula_local formula statements entry
       | Some (`Value (Operand value | Copy value)) ->
           resolve_formula_operand formula statements value
       | Some _ | None -> Other)
@@ -450,11 +456,12 @@ and resolve_formula_operand formula statements (operand : Mir.operand) =
       resolve_formula_local formula statements local
   | Use _ | Borrow _ | Take _ | Immediate _ -> Other
 
-let rec list_identical_parameters (formula : Mir.formula) statements (operand : Mir.operand) =
+let rec list_identical_parameters (formula : Prover_tree.formula) statements (operand : Mir.operand)
+    =
   match operand with
   | Use { place = { root = Local local; projections = [] }; _ } -> (
       match find_assignment local statements with
-      | Some (`Value (Specification (Identical (left, right)))) -> (
+      | Some (`Specification (Identical (left, right))) -> (
           match
             ( resolve_formula_operand formula statements left,
               resolve_formula_operand formula statements right )
@@ -465,7 +472,7 @@ let rec list_identical_parameters (formula : Mir.formula) statements (operand : 
       | Some (`Value (Operand value | Copy value)) ->
           list_identical_parameters formula statements value
       | Some (`Choice (Connective { connective = Or; left; right })) -> (
-          let read (block : Mir.block) =
+          let read (block : Prover_tree.block) =
             Option.bind block.value
               (list_identical_parameters formula (block.statements @ statements))
           in
@@ -476,10 +483,10 @@ let rec list_identical_parameters (formula : Mir.formula) statements (operand : 
   | Use _ | Borrow _ | Take _ | Immediate _ -> None
 
 let returns_one_of_its_arguments (lookups : Call_edges.lookups) declaration ~self_positions =
-  match Mir.read_contract lookups.mir declaration with
+  match Prover_tree.read_contract lookups.mir declaration with
   | Some { form = contract; _ } ->
       List.exists
-        (fun (formula : Mir.formula) ->
+        (fun (formula : Prover_tree.formula) ->
           formula.holds_when = []
           &&
           match
@@ -501,7 +508,7 @@ let find_value_maker_with ~allow_projections (lookups : Call_edges.lookups)
     match Interface.Impls.read_signature interface declaration with
     | None -> Some declaration
     | Some signature ->
-        let result = match signature.output with Returns ty | Lends ty -> ty in
+        let result = signature.output in
         let writes_self =
           List.exists
             (fun (parameter : Types.parameter_info) ->
@@ -837,7 +844,7 @@ let join_branch_results ends =
   in
   (joined_state, value)
 
-let rec walk_block walk state (block : Mir.block) =
+let rec walk_block walk state (block : Prover_tree.block) =
   let state =
     List.fold_left
       (fun state statement ->
@@ -852,7 +859,7 @@ let rec walk_block walk state (block : Mir.block) =
     match (state, block.value) with Some state, Some value -> relate_operand state value | _ -> []
   )
 
-and walk_condition walk state (block : Mir.block) =
+and walk_condition walk state (block : Prover_tree.block) =
   let state, _ = walk_block walk state block in
   match (state, block.value) with
   | None, _ -> (None, None)
@@ -899,7 +906,7 @@ and walk_lambda walk state body (captures : Mir.capture list) =
   in
   ignore (walk_block walk start lambda.code)
 
-and walk_nested_code walk state (code : Mir.nested_tree) =
+and walk_nested_code walk state (code : Prover_tree.nested_tree) =
   let nested =
     {
       walk with
@@ -933,7 +940,7 @@ and walk_nested_code walk state (code : Mir.nested_tree) =
   in
   ignore (walk_block nested start code.body.code)
 
-and walk_statement walk state (statement : Mir.statement) =
+and walk_statement walk state (statement : Prover_tree.statement) =
   let origin = Call_edges.locate_call statement in
   let forget_written state =
     match list_written_places statement with
@@ -960,15 +967,12 @@ and walk_statement walk state (statement : Mir.statement) =
       (Mir.list_parameter_arguments call)
   in
   match statement.kind with
-  | Basic (Assign { target; value }) -> (
+  | Basic (Runtime (Assign { target; value })) -> (
       match (target, find_assigned_outcome state value) with
       | { root = Local local; projections = [] }, Some outcome -> record_outcome local outcome
       | _ ->
           (match value with
           | Lambda { body; captures; _ } -> walk_lambda walk state body captures
-          | Specification (Quantified { matches; body; _ }) ->
-              let matched = Option.value (fst (walk_condition walk state matches)) ~default:state in
-              ignore (walk_block walk matched body)
           | _ -> ());
           let bounds = relate_rvalue state value in
           let state = forget_written state in
@@ -976,7 +980,18 @@ and walk_statement walk state (statement : Mir.statement) =
             (match (target.root, target.projections) with
             | Local local, [] -> assign state local bounds
             | _ -> state))
-  | Basic (Call { call; _ } | Lend { call; _ }) ->
+  | Basic (Assign_specification { target; value }) ->
+      (match value with
+      | Quantified { matches; body; _ } ->
+          let matched = Option.value (fst (walk_condition walk state matches)) ~default:state in
+          ignore (walk_block walk matched body)
+      | _ -> ());
+      let state = forget_written state in
+      Some
+        (match (target.root, target.projections) with
+        | Local local, [] -> assign state local []
+        | _ -> state)
+  | Basic (Runtime (Call { call; _ })) ->
       record_call walk ~origin call.callee (relate_arguments call) (Some call);
       Some (forget_written state)
   | For { iteration; bindings; body; elements; _ } ->
@@ -987,11 +1002,11 @@ and walk_statement walk state (statement : Mir.statement) =
         forget_locals (forget_written state)
           (list_written_locals bindings @ list_written_locals body
           @ Option.fold ~none:[]
-              ~some:(fun (elements : Mir.elements) -> list_written_locals elements.count)
+              ~some:(fun (elements : Prover_tree.elements) -> list_written_locals elements.count)
               elements)
       in
       Option.iter
-        (fun (elements : Mir.elements) -> ignore (walk_block walk looping elements.count))
+        (fun (elements : Prover_tree.elements) -> ignore (walk_block walk looping elements.count))
         elements;
       (match fst (walk_block walk looping bindings) with
       | Some bound -> ignore (walk_block walk bound body)
@@ -1017,7 +1032,7 @@ and walk_statement walk state (statement : Mir.statement) =
   | Choose { target; choice = Cases cases } ->
       assign_choice target
         (List.map
-           (fun (case : Mir.case) ->
+           (fun (case : Prover_tree.case) ->
              let tested, _ = walk_condition walk state case.tests in
              let guarded =
                match (tested, case.guard) with
@@ -1041,7 +1056,7 @@ and walk_statement walk state (statement : Mir.statement) =
   | Provide { body; _ } -> Option.map forget_written (fst (walk_block walk state body))
   | Resume { exits; _ } ->
       List.fold_left
-        (fun joined (exit : Mir.early_exit) ->
+        (fun joined (exit : Prover_tree.early_exit) ->
           join joined (fst (walk_block walk state exit.resumed)))
         None exits
   | Assert_by_bit_vector { code; _ } -> fst (walk_block walk state code)
@@ -1049,9 +1064,8 @@ and walk_statement walk state (statement : Mir.statement) =
       walk_nested_code walk state code;
       Some state
   | Basic (Ghost_assert _ | Ghost_assign _ | Ghost_choose _) -> Some state
-  | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_end _ | Loan_start _) ->
+  | Basic (Runtime (Live _ | Dead _ | Assert _ | Echo _ | Loan_end _ | Loan_start _)) ->
       Some (forget_written state)
-  | Yield _ -> Some state
   | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) -> None
 
 let rec expand_graph walk ~depth (raw : raw_arc list) : graph list =
@@ -1104,22 +1118,22 @@ let rec expand_graph walk ~depth (raw : raw_arc list) : graph list =
         (fun alternative -> expand_graph walk ~depth:(depth + 1) (substitute alternative))
         (match alternatives with [] -> [ None ] | _ -> List.map Option.some alternatives)
 
-let rec visit_called_statement visit (statement : Mir.statement) =
+let rec visit_called_statement visit (statement : Prover_tree.statement) =
   visit statement;
   match statement.kind with
   | Basic (Proof nested | Evaluated_assert nested) ->
-      Mir.iter_run_nested (visit_called_statement visit) nested
+      Prover_tree.iter_run_nested (visit_called_statement visit) nested
   | _ -> ()
 
-let iter_called_statements visit (code : Mir.t) =
-  Mir.iter_run_code (visit_called_statement visit) code
+let iter_called_statements visit (code : Prover_tree.t) =
+  Prover_tree.iter_run_code (visit_called_statement visit) code
 
 let states_decreases (lookups : Call_edges.lookups) path =
-  match Mir.read_contract lookups.mir path with
+  match Prover_tree.read_contract lookups.mir path with
   | Some { form; _ } -> form.decreases <> []
   | None -> false
 
-let list_sites (lookups : Call_edges.lookups) ~instance (code : Mir.t) =
+let list_sites (lookups : Call_edges.lookups) ~instance (code : Prover_tree.t) =
   let walk =
     {
       lookups;

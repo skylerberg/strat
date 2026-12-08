@@ -32,26 +32,22 @@ let check_block state (env : State.env) (written : Syntax.block) =
   let rec check_statements = function
     | [] -> (
         match env.output with
-        | Some (Returns output) ->
+        | Some output ->
             if not (State.unify state output Types.unit) then
               State.report state
                 (Body_ends_without_value
                    { body = Written written.id; output = State.normalize_known state output })
-        | _ -> ())
+        | None -> ())
     | [ (last : Syntax.statement) ] ->
         Solver.run_in_statement state env (Written last.id) (fun () ->
             match (last.kind, env.output) with
-            | Expression _, Some (Returns output) when State.resolve state output = Types.unit ->
+            | Expression _, Some output when State.resolve state output = Types.unit ->
                 Statements.check_statement ~check_expression:Expressions.check_expression state env
                   last ~last:false
-            | Expression value, Some (Returns output) ->
+            | Expression value, Some output ->
                 Conversions.check_against_type ~check_expression:Expressions.check_expression state
                   env value output
-            | Expression value, Some (Lends part) ->
-                State.mark_lent_tails state value;
-                Conversions.check_against_type ~check_expression:Expressions.check_expression state
-                  env value part
-            | _, Some (Returns output) ->
+            | _, Some output ->
                 Statements.check_statement ~check_expression:Expressions.check_expression state env
                   last ~last:true;
                 if
@@ -61,7 +57,7 @@ let check_block state (env : State.env) (written : Syntax.block) =
                   State.report state
                     (Last_statement_without_value
                        { statement = Written last.id; output = State.normalize_known state output })
-            | _ ->
+            | _, None ->
                 Statements.check_statement ~check_expression:Expressions.check_expression state env
                   last ~last:false)
     | (first : Syntax.statement) :: rest ->
@@ -152,7 +148,7 @@ let check_callback_contracts state env (written : Syntax.parameter list)
                   match clause.kind with
                   | Requires value -> check_clause env value
                   | Ensures value ->
-                      check_clause { env with output = Some (Returns elaborated.return_type) } value
+                      check_clause { env with output = Some elaborated.return_type } value
                   | _ -> ())
                 clauses
           | _ -> ())
@@ -194,8 +190,7 @@ let make_function_env (signature : Types.signature) : State.env =
     binds_view = false;
   }
 
-let proof_env : State.env =
-  { no_output with specification = true; output = Some (Returns Types.unit) }
+let proof_env : State.env = { no_output with specification = true; output = Some Types.unit }
 
 let read_effective_signature (state : State.state) =
   match Signatures.read state.signatures state.lookups.interface state.key.path with
@@ -237,7 +232,12 @@ let check_contract_parts (state : State.state)
     (elaborated : Interface.Environment.elaborated_interface)
     ~(has_syntax_error : Names.Parts.part -> bool) =
   match (state.definition.kind, elaborated.interface) with
-  | (Function { signature; _ } | Method_declaration signature), Function_interface _ ->
+  | Function { signature; body }, Function_interface _ ->
+      let effective = read_effective_signature state in
+      check_function_contract state signature effective;
+      if signature.is_transparent && not (has_syntax_error Body) then
+        check_block state (make_function_env effective) (Form.strip_proof_blocks body)
+  | Method_declaration signature, Function_interface _ ->
       check_function_contract state signature (read_effective_signature state)
   | Type_definition { body = type_body; clauses; _ }, Type_interface interface -> (
       let self =
@@ -320,7 +320,7 @@ let check_contract_parts (state : State.state)
                         state env requirement Types.bool))
                 law.requires;
               if not (has_syntax_error (Member_body index)) then
-                check_block state { env with output = Some (Returns Types.bool) } law.body
+                check_block state { env with output = Some Types.bool } law.body
           | Associated_type _ | Associated_capability _ | Trait_member_error -> ())
         members
   | Constant { value; _ }, Constant_interface constant -> begin
@@ -433,8 +433,6 @@ let start (lookups : Lookups.t) (key : Names.key) (definition : Syntax.definitio
       keyword_modes = [];
       places_without_keyword = [];
       mode_keywords = [];
-      lent_parts = Hashtbl.create 4;
-      lent_tails = Hashtbl.create 4;
       lambdas = [];
       unsolved = None;
       capability_constraints = [];
@@ -503,17 +501,23 @@ let complete (state : State.state) ~build ~check_built =
 let reject_pattern_errors (warnings : Catalog.diagnostic list) checked =
   if List.exists Catalog.is_error warnings then Error warnings else Ok (checked, warnings)
 
+let is_transparent_function (definition : Syntax.definition) =
+  match definition.kind with
+  | Syntax.Function { signature = { is_transparent = true; _ }; _ } -> true
+  | _ -> false
+
 let check_contract (lookups : Lookups.t) (key : Names.key) =
   let definition = lookups.names.read_definition key in
   let is_constant = Names.is_constant (lookups.names.read_declaration key).kind in
+  let reads_body = is_constant || is_transparent_function definition in
   let broken_parts = lookups.names.list_broken_parts key in
   let has_syntax_error part = List.mem part broken_parts in
-  if has_syntax_error Header || (is_constant && has_syntax_error Body) then
+  if has_syntax_error Header || (reads_body && has_syntax_error Body) then
     { result = Error []; used_imports = [] }
   else
     let state, elaborated, context =
       start lookups key definition
-        ~sections:(if is_constant then Resolve.sections else [ Interface; Contract ])
+        ~sections:(if reads_body then Resolve.sections else [ Interface; Contract ])
     in
     infer state context (fun () -> check_contract_parts state elaborated ~has_syntax_error);
     Exported_parts.check state;
@@ -570,7 +574,9 @@ let check_body (lookups : Lookups.t) (key : Names.key) (contract : contract) =
           (fun (body, tables, capability_uses) ->
             let form = Form.attach_body contract.checked.form body in
             reject_pattern_errors
-              (Patterns.check_body lookups key body)
+              (if is_transparent_function definition then
+                 Patterns.check_proof_blocks lookups key body
+               else Patterns.check_body lookups key body)
               {
                 form;
                 tables = Tables.union_published tables contract.checked.tables;

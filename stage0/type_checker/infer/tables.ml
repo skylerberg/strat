@@ -26,7 +26,6 @@ type call = {
   arguments : argument list;
   omitted_defaults : string list;
   callee_result : Types.ty;
-  is_lending : bool;
 }
 
 type resolution =
@@ -69,7 +68,12 @@ type pattern =
     }
   | Record_pattern of { type_ : Types.ty; fields : (string * Syntax.pattern) list }
   | Tuple_pattern of Syntax.pattern list
-  | Binding_pattern of { local : Syntax.id; is_var : bool; mode : Language.Mode.t }
+  | Binding_pattern of {
+      local : Syntax.id;
+      is_var : bool;
+      mode : Language.Mode.t;
+      is_mut_borrow : bool;
+    }
   | Constant_pattern of Path.t
   | Literal_pattern of Z.t
 
@@ -85,6 +89,7 @@ type conversion =
   | From_never
   | Array_as_list
   | To_view
+  | Deref_mut
   | Function_widening
   | To_integer
   | From_integer
@@ -146,8 +151,7 @@ let create size =
     elaborations = Array.make size None;
   }
 
-let make_method_call ?(is_lending = false) trait (method_ : Well_known.method_) ~self_type ~result
-    arguments : call =
+let make_method_call trait (method_ : Well_known.method_) ~self_type ~result arguments : call =
   let { Well_known.name; _ } = Well_known.locate_method method_ in
   {
     callee = Trait_method { trait; name; self_type; instantiation = Types.no_instantiation };
@@ -157,7 +161,6 @@ let make_method_call ?(is_lending = false) trait (method_ : Well_known.method_) 
         arguments;
     omitted_defaults = [];
     callee_result = result;
-    is_lending;
   }
 
 let find_call (tables : t) id =

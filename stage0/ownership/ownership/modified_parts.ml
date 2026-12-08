@@ -1,11 +1,3 @@
-let has_todo (tree : Mir.t) =
-  let has_todo = ref false in
-  Mir.iter_code
-    (fun (statement : Mir.statement) ->
-      match statement.kind with Jump Todo -> has_todo := true | _ -> ())
-    tree;
-  !has_todo
-
 let is_trait_method (interface : Interface.Lookups.t) key =
   match interface.find_container key with
   | Some container ->
@@ -13,7 +5,7 @@ let is_trait_method (interface : Interface.Lookups.t) key =
   | None -> false
 
 let check_body (context : Context.context) ~package ~function_ ~(modifies : Types.modified list)
-    ~parameter_type ~parameter_name ~modifies_entries (body : Mir.body) =
+    ~parameter_type ~parameter_name ~modifies_entries (body : Mir.Graph.body) =
   let interface = context.lookups.interface in
   let has_valid_parts position =
     List.for_all
@@ -69,12 +61,12 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
                     (changed.origin, { Types.position; field_path; is_elements }))
                   (List.find_index (Int.equal local) body.parameters)
             | Constant _ | Literal _ -> None)
-          (Mir.list_changed_places
+          (Mir.Graph.list_changed_places
              ~list_modified:
-               (Call_edges.list_callee_modified_parts
+               (Mir.Callee.list_callee_modified_parts
                   ~read_signature:(Interface.Impls.read_signature interface)
                   interface Types.no_substitution)
-             [ body.code ])
+             body)
       in
       let reported = ref [] in
       List.iter
@@ -128,7 +120,7 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
             modifies_entries
       | None -> ())
 
-let name_lambda_parameter (body : Mir.body) position =
+let name_lambda_parameter (body : Mir.Graph.body) position =
   match List.nth_opt body.parameters position with
   | Some local -> (
       match body.locals.(local).kind with
@@ -137,7 +129,7 @@ let name_lambda_parameter (body : Mir.body) position =
       | Temporary | Lent _ -> Printf.sprintf "input%d" position)
   | None -> Printf.sprintf "input%d" position
 
-let check (context : Context.context) (key : Path.key) (tree : Mir.t) =
+let check (context : Context.context) (key : Path.key) (graph : Mir.Graph.t) =
   let interface = context.lookups.interface in
   let package = Path.locate_package key.path in
   Option.iter
@@ -146,23 +138,23 @@ let check (context : Context.context) (key : Path.key) (tree : Mir.t) =
         ~parameter_type:(fun position -> (Types.read_parameter_at signature position).type_)
         ~parameter_name:(fun position -> (Types.read_parameter_at signature position).name)
         ~modifies_entries:
-          (if is_trait_method interface key || has_todo tree then []
+          (if is_trait_method interface key || Mir.Graph.has_todo graph then []
            else context.lookups.list_modifies_entries key)
-        tree.body)
+        graph.body)
     (Interface.Impls.read_signature interface key.path);
   Array.iter
-    (fun (lambda : Mir.body) ->
+    (fun (lambda : Mir.Graph.body) ->
       if lambda.modifies <> [] then
         check_body context ~package ~function_:None ~modifies:lambda.modifies
           ~parameter_type:(fun position ->
             lambda.locals.(List.nth lambda.parameters position).type_)
           ~parameter_name:(name_lambda_parameter lambda) ~modifies_entries:[] lambda)
-    tree.lambdas
+    graph.lambdas
 
-let check_ranges (context : Context.context) (tree : Mir.t) =
+let check_ranges (context : Context.context) (graph : Mir.Graph.t) =
   let interface = context.lookups.interface in
   let list_modified =
-    Call_edges.list_callee_modified_parts
+    Mir.Callee.list_callee_modified_parts
       ~read_signature:(Interface.Impls.read_signature interface)
       interface Types.no_substitution
   in
@@ -184,9 +176,16 @@ let check_ranges (context : Context.context) (tree : Mir.t) =
         | _ -> ())
       call.arguments
   in
-  Mir.iter_code
-    (fun (statement : Mir.statement) ->
-      match statement.kind with
-      | Basic (Call { call; _ } | Lend { call; _ }) -> check_call call
-      | _ -> ())
-    tree
+  let check_graph_body (body : Mir.Graph.body) =
+    Array.iter
+      (fun (basic : Mir.Graph.basic_block) ->
+        List.iter
+          (fun (statement : Mir.Graph.statement) ->
+            match statement.kind with
+            | Basic (Call { call; _ }) -> check_call call
+            | Basic _ | Provide_start _ | Provide_end -> ())
+          basic.statements)
+      body.blocks
+  in
+  check_graph_body graph.body;
+  Array.iter check_graph_body graph.lambdas

@@ -25,7 +25,7 @@ let () =
       match
         Interface.Definition.find_declared_signature (make_interface packages) (app "count")
       with
-      | Some { parameters = [ items; limit ]; output = Returns output; _ } ->
+      | Some { parameters = [ items; limit ]; output; _ } ->
           if Types.show items.type_ <> "List[Int64]" then
             Harness.fail "items: %s" (Types.show items.type_);
           if limit.mode <> Own || not limit.has_default then Harness.fail "limit";
@@ -114,7 +114,7 @@ let () =
       match
         Interface.Definition.find_declared_signature (make_interface packages) (app "first")
       with
-      | Some { output = Returns output; _ } ->
+      | Some { output; _ } ->
           if Types.show output <> "Option[Items.Element]" then
             Harness.fail "output %s" (Types.show output)
       | _ -> Harness.fail "no signature")
@@ -1011,10 +1011,8 @@ let () =
       let signature = read_method_signature packages both described "beside" in
       if show_generics signature <> "Value, Other" then
         Harness.fail "generics: %s" (show_generics signature);
-      match signature.output with
-      | Returns output when Types.show output = "Both[Value]" -> ()
-      | Returns output -> Harness.fail "output %s" (Types.show output)
-      | _ -> Harness.fail "no result");
+      if Types.show signature.output <> "Both[Value]" then
+        Harness.fail "output %s" (Types.show signature.output));
   Harness.test "a derived impl's method has a signature" (fun () ->
       let packages = Support.setup [] in
       let signature = read_method_signature packages (option int64) (trait "Equal" []) "equal" in
@@ -1552,4 +1550,23 @@ let () =
         "types.potential_requires_opaque" ~says:"must be `public opaque type`");
   Harness.test "cost amortized is rejected outside methods of a type with cost potential" (fun () ->
       expect_one_diagnostic Fixtures.Interface.amortized_free_function
-        "types.amortized_without_potential" ~says:"declares `cost potential`")
+        "types.amortized_without_potential" ~says:"declares `cost potential`");
+  Harness.test "nested mut and mut view types are rejected" (fun () ->
+      expect_one_diagnostic "fn f(x: mut Int64) -> mut mut Int64 { todo }\n" "types.misplaced_mut";
+      expect_one_diagnostic "fn f(x: mut Int64) -> mut view Int64 { todo }\n" "types.misplaced_mut");
+  Harness.test "mutable borrows cannot be placed in heap containers or indirect variants" (fun () ->
+      expect_one_diagnostic "fn f(x: mut Int64) -> List[mut Int64] { todo }\n" "types.misplaced_mut";
+      expect_one_diagnostic "fn f(x: mut Int64) -> Array[mut Int64, 2] { todo }\n"
+        "types.misplaced_mut";
+      expect_one_diagnostic "fn f(x: mut Int64) -> Map[Int64, mut Int64] { todo }\n"
+        "types.misplaced_mut";
+      expect_one_diagnostic "type Chain = End | indirect Link(next: mut Int64)\n"
+        "types.misplaced_mut");
+  Harness.test
+    "wrapped mutable borrows are rejected in parameters, capabilities, proofs, and constants"
+    (fun () ->
+      expect_one_diagnostic "fn f(x: Option[mut Int64]) {}\n" "types.misplaced_mut";
+      expect_one_diagnostic "capability Store { fn slot() -> mut Int64 }\n" "types.misplaced_mut";
+      expect_one_diagnostic "type Holder(r: mut Int64)\nproof fn p() -> Holder { todo }\n"
+        "types.misplaced_mut";
+      expect_one_diagnostic "let c: mut Int64 = todo\n" "types.misplaced_mut")

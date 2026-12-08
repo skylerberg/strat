@@ -24,7 +24,10 @@ and check_method_in_full ~(check_expression : State.check_expression) state env 
         | Mode (_, inner) when Option.is_none (Places.find_keyword_operation inner) -> inner
         | _ -> receiver.value
       in
-      let receiver_type = check_expression state env inner in
+      let checked = check_expression state env inner in
+      let receiver_type =
+        if mode = Language.Mode.Mut then Modes.read_mutated_type state inner checked else checked
+      in
       let receiver_head = Conversions.read_actual_head state inner receiver_type in
       if inner != receiver.value then begin
         State.record state receiver.value receiver_type;
@@ -46,12 +49,28 @@ and check_method_in_full ~(check_expression : State.check_expression) state env 
 
 and check_prepared_call ~(check_expression : State.check_expression) state env
     (value : Syntax.expression) (prepared : Callees.prepared) arguments =
+  let check_receiver_not_mut (receiver : Syntax.expression) type_ =
+    State.check_when_final state (fun () ->
+        let type_ = Types.strip_mut (State.finalize_type state type_) in
+        if
+          (not (Types.contains_unsolved type_))
+          && (not (Types.is_error type_))
+          && State.decide_property state Holds_mut type_ = Holds
+        then
+          State.report state
+            (Interface (Misplaced_mut { at = Written receiver.id; place = Mut_in_parameter })))
+  in
   let receiver_and_arguments =
     match (prepared.receiver, arguments) with
     | No_receiver, _ -> Ok (None, arguments)
-    | Checked_receiver receiver, _ -> Ok (Some receiver, arguments)
+    | Checked_receiver receiver, _ ->
+        Option.iter
+          (check_receiver_not_mut receiver.expression)
+          state.tables.types.(receiver.expression.id);
+        Ok (Some receiver, arguments)
     | Written_receiver parameter, ({ Syntax.label = None; _ } as receiver) :: rest ->
         let mode = Calls.check_argument ~check_expression state env receiver.value parameter in
+        check_receiver_not_mut receiver.value parameter.type_;
         Ok (Some { Tables.expression = receiver.value; core_argument_index = 0; mode }, rest)
     | Written_receiver _, ([] | { label = Some _; _ } :: _) ->
         Error (report_missing_receiver ~check_expression state env value arguments)
@@ -199,7 +218,7 @@ let check_method_call ~(check_expression : State.check_expression) state env ?ex
         (Conversions.read_actual_head state base head)
   in
   let receiver_type =
-    Conversions.read_expected_head state (Types.strip_view written_receiver_type)
+    Conversions.read_expected_head state (Types.strip_view (Types.strip_mut written_receiver_type))
   in
   match receiver_type with
   | Types.Error _ | Types.Hole ->
@@ -227,18 +246,36 @@ let check_named_method_call ~(check_expression : State.check_expression) state e
             (State.make_error_type state
                (Old_arity { at = Written value.id; given = List.length arguments })))
   | Final -> (
-      let names_result (argument : Syntax.expression) =
+      let find_borrowed_inner (argument : Syntax.expression) =
         match argument.kind with
-        | Name name -> State.find_target state name = Some Result_value
-        | _ -> false
+        | Name name -> (
+            match State.find_target state name with
+            | Some Result_value -> (
+                match env.output with
+                | Some output -> Types.find_mut_inner (State.normalize state output)
+                | None -> None)
+            | Some (Local id) -> (
+                match Hashtbl.find_opt state.locals id with
+                | Some local when local.is_mut_borrow -> Some (State.normalize state local.type_)
+                | _ -> None)
+            | _ -> None)
+        | _ -> None
       in
-      match (arguments, env.output) with
-      | [ argument ], Some (Lends part) when names_result argument.value ->
-          ignore (check_expression state env argument.value);
-          let part = State.normalize state part in
-          state.tables.resolutions.(value.id) <- Some Specification_value;
-          State.elaborate state value.id (Specification_call Final);
-          part
+      match arguments with
+      | [ argument ] -> (
+          let arg_type = check_expression state env argument.value in
+          let inner =
+            match find_borrowed_inner argument.value with
+            | Some inner -> Some inner
+            | None ->
+                Types.find_mut_inner (Conversions.read_actual_head state argument.value arg_type)
+          in
+          match inner with
+          | Some inner ->
+              state.tables.resolutions.(value.id) <- Some Specification_value;
+              State.elaborate state value.id (Specification_call Final);
+              inner
+          | None -> State.make_error_type state (Final_misused { at = Written value.id }))
       | _ ->
           Calls.check_arguments_alone ~check_expression state env arguments
             (State.make_error_type state (Final_misused { at = Written value.id })))
