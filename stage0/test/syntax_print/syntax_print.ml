@@ -46,14 +46,11 @@ let show_assignment = function
 
 let escape value =
   let buffer = Buffer.create (String.length value + 2) in
-  String.iteri
-    (fun index character ->
-      match character with
+  String.iter
+    (function
       | '"' -> Buffer.add_string buffer "\\\""
       | '\\' -> Buffer.add_string buffer "\\\\"
       | '\n' -> Buffer.add_string buffer "\\n"
-      | '$' when index + 1 < String.length value && value.[index + 1] = '{' ->
-          Buffer.add_string buffer "\\$"
       | character -> Buffer.add_char buffer character)
     value;
   Buffer.contents buffer

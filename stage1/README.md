@@ -1,19 +1,17 @@
 # Stage 1
 
 This directory holds stage1, the Truss toolchain written in Truss, and the
-programs that compare it with stage0. The comparison covers the front end:
-the lexer and the parser, with their diagnostics.
+programs that time its front end against stage0's.
 
 | Path | Contents |
 |---|---|
 | `toolchain/` | A Truss project: the toolchain, one package per directory |
-| `compare/` | The comparison program in two implementations: `compare.ml` prints stage0's results, and the Truss package `compare` prints stage1's, in the same formats |
-| `compare.sh` | Builds both implementations and compares their output on every `.truss` file in the repository |
+| `compare/` | The timing program in two implementations: `compare.ml` times stage0's lexer and parser, and the Truss package `compare` times stage1's, in one format |
 | `tools/benchmark.py` | The standard benchmark of the two implementations |
 | `tools/run_tests.sh` | Runs `truss test` on each package of `toolchain/` that has a test file |
 | `DIVERGENCES.md` | The stage0 tests whose claims stage1 does not meet, and whether each difference is a regression |
 | `tools/find_unused_definitions.py` | The definitions of `toolchain/` that the `main` functions of `toolchain/` and `compare/` cannot reach, and the variants of reachable types that no reachable definition constructs |
-| `tools/` | Generators of `lexer`'s table of forbidden characters and of mutated copies of the corpus |
+| `tools/generate_forbidden_characters.py` | The generator of `lexer`'s table of forbidden characters |
 
 The Truss package `compare` is a project of its own. Its `[paths]` gives the
 directories of the packages in `toolchain/` that it reaches:
@@ -22,7 +20,7 @@ directories of the packages in `toolchain/` that it reaches:
 |---|---|---|
 | `support` | Source text and spans in `support.source`, diagnostics and their codes in `support.diagnostic`, and the toolchain's other shared modules | None |
 | `token` | Tokens, and the tables of names, numbers, and string literals that they index | `support` |
-| `syntax` | The syntax tree, and `syntax.printer`, which prints it in the format of `stage0/test/syntax_print` | `support`, `token` |
+| `syntax` | The syntax tree, and `syntax.printer`, which prints it for tests and for the pipeline's fingerprints of definitions | `support`, `token` |
 | `lexer` | The lexer, with its insertion of line breaks and closing brackets | `support`, `token` |
 | `parser` | The parser, with its precedence and context checks | `support`, `syntax`, `token` |
 
@@ -31,26 +29,15 @@ directories of the packages in `toolchain/` that it reaches:
 The lexer and the parser are independent: `lexer.lex` returns a
 `token.Lexed`, and `parser.parse` takes one.
 
-Both executables take the same commands:
+Both executables take one command:
 
 | Command | Output |
 |---|---|
-| `print FILE...` | The syntax tree of each file that has no diagnostic. For any other file, the code and span of each diagnostic, and the span of each of its notes |
-| `tokens FILE...` | The tokens of each file, with their spans, then the code and span of each of the lexer's diagnostics, and the span of each of its notes |
 | `time ROUNDS FILE...` | For each file, the best time in nanoseconds of lexing it and of parsing its tokens over `ROUNDS` runs, then the sums |
 
-`./compare.sh print` and `./compare.sh tokens` report whether the two
-implementations agree on the whole corpus. To compare them on broken input,
-`tools/mutate_corpus.py` writes mutated copies of the corpus and a list of
-them to pass to both executables.
-
-The two compilers differ in three ways that the comparison leaves out:
-
-| Difference | In the comparison |
-|---|---|
-| stage0 words a diagnostic in its catalog, and stage1 in the pass that reports it | Both programs print a diagnostic's code and spans, and not its message |
-| stage1's parser returns no tree for a file with a syntax error | Both programs print a tree only for a file with no diagnostic |
-| stage0's tree holds the methods and law proofs of a trait or an `impl` apart from its other members | stage1's program prints them after the other members, as stage0's printer does |
+The programs time the two front ends and do not compare their results.
+stage1 no longer mirrors stage0: its parser returns no tree for a file with
+a syntax error, and it words its own diagnostics.
 
 ## Updating state
 
@@ -87,7 +74,6 @@ measuring takes about a minute:
 | The corpus, five rounds of both programs, each file at its best of three, split into files under 2 KB and the rest | Throughput, and the overhead of each call to `lex` and `parse` |
 | The worst-case inputs of `stage0/tools/benchmark`, at 20,000 repetitions, and 200,000 for the three about numbers | The error paths, and whether one of them became quadratic |
 | The deepest chain of `else if` stage1 parses before its stack overflows | The size of stage1's stack frames |
-| The syntax trees and diagnostics of the corpus, compared | Whether stage1 still agrees with stage0 |
 
 Each run is saved under `~/.cache/truss-frontend-benchmark/LABEL/`, and the
 report compares it with the label's previous run, or with the result that
