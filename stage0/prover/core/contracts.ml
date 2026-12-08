@@ -29,7 +29,7 @@ let is_hidden_from (lookups : Lookups.t) ~(current : Path.module_ option) path =
             current
       | Public | Public_opaque -> false)
 
-let names_hidden_definition (environment : State.environment) (clause : Mir.formula) =
+let names_hidden_definition (environment : State.environment) (clause : Prover_tree.formula) =
   let lookups = environment.lookups in
   let current =
     Option.map
@@ -37,7 +37,7 @@ let names_hidden_definition (environment : State.environment) (clause : Mir.form
       (lookups.interface.find_key environment.current)
   in
   let is_hidden = ref false in
-  Mir.iter_formula
+  Prover_tree.iter_formula
     (fun statement ->
       List.iter
         (fun (edge : Call_edges.edge) ->
@@ -49,7 +49,7 @@ let names_hidden_definition (environment : State.environment) (clause : Mir.form
 
 let find_clauses (lookups : Lookups.t) path callee =
   Option.map
-    (fun (contract : Mir.contract) ->
+    (fun (contract : Prover_tree.contract) ->
       {
         State.callee;
         parameters = contract.parameters;
@@ -57,22 +57,23 @@ let find_clauses (lookups : Lookups.t) path callee =
         requires = contract.requires;
         ensures = contract.ensures;
         decreases = contract.decreases;
-        costs = List.filter (fun (cost : Mir.cost) -> not cost.expected) contract.costs;
-        expected_costs = List.filter (fun (cost : Mir.cost) -> cost.expected) contract.costs;
+        costs = List.filter (fun (cost : Prover_tree.cost) -> not cost.expected) contract.costs;
+        expected_costs = List.filter (fun (cost : Prover_tree.cost) -> cost.expected) contract.costs;
         callbacks = contract.callbacks;
+        transparent_body = contract.transparent_body;
         inherited = false;
         bindings = Types.no_substitution;
       })
     (Option.map
-       (fun ({ form; _ } : Mir.contract Mir.sourced) -> form)
-       (Mir.read_contract lookups.mir path))
+       (fun ({ form; _ } : Prover_tree.contract Mir.sourced) -> form)
+       (Prover_tree.read_contract lookups.mir path))
 
 let list_todo_origins (lookups : Lookups.t) (key : Names.key) =
-  match Mir.find_code (lookups.mir.read_body_part key) with
+  match Prover_tree.find_code (lookups.mir.read_body_part key) with
   | Some code ->
       let origins = ref [] in
-      Mir.iter_code
-        (fun (statement : Mir.statement) ->
+      Prover_tree.iter_code
+        (fun (statement : Prover_tree.statement) ->
           match statement.kind with Jump Todo -> origins := statement.origin :: !origins | _ -> ())
         code;
       List.rev !origins
@@ -188,7 +189,7 @@ let make_contract ?trait_clauses (environment : State.environment) path callee_c
   let signature = read_signature environment path in
   let is_logic_function =
     match signature with
-    | Some (signature : Types.signature) -> (
+    | Some (signature : Types.signature) ->
         (not
            (Types.exists_capability
               (function
@@ -203,11 +204,13 @@ let make_contract ?trait_clauses (environment : State.environment) path callee_c
              (fun (info : Types.parameter_info) ->
                info.mode <> Language.Mode.Mut && not (Types.may_modify_captures info.type_))
              signature.parameters
-        && match signature.receiver with Some (Mut, _) -> false | _ -> true)
+        && (match signature.receiver with Some (Mut, _) -> false | _ -> true)
+        && not
+             (Interface.Impls.holds_mut environment.lookups.interface
+                ~list_bounds:environment.bounds signature.output)
     | None -> false
   in
-  let result_kind = match signature with Some { output = Lends _; _ } -> `Lends | _ -> `Returns in
-  { State.callee_clauses; trait_clauses; restated_clauses = []; is_logic_function; result_kind }
+  { State.callee_clauses; trait_clauses; restated_clauses = []; is_logic_function }
 
 let select_precondition_clauses (contract : State.contract) =
   match contract.trait_clauses with
@@ -266,12 +269,13 @@ let list_added_clauses (environment : State.environment) (path : Path.t) =
               inherited = true;
               ensures =
                 List.map
-                  (fun (clause : Mir.formula) ->
+                  (fun (clause : Prover_tree.formula) ->
                     { clause with holds_when = clause.holds_when @ holds_when })
                   clauses.ensures;
               costs =
                 List.map
-                  (fun (cost : Mir.cost) -> { cost with holds_when = cost.holds_when @ holds_when })
+                  (fun (cost : Prover_tree.cost) ->
+                    { cost with holds_when = cost.holds_when @ holds_when })
                   clauses.costs;
             },
             bind_method_parameters environment ~declared:restating_method ~written:path substitution
@@ -367,29 +371,26 @@ let find_method_contract (environment : State.environment) (trait : Types.trait_
       | Some (Inherited _, _) | None -> find_declared_contract path)
   | Derived_for_tuple _ | Bound -> find_declared_contract declaration
 
-let find_integer_literal (formula : Mir.formula) =
+let find_integer_literal (formula : Prover_tree.formula) =
   match formula.value with
   | { statements = []; value = Some (Immediate { value = Integer number; _ }) } -> Some number
   | _ -> None
 
-let mentions_specification (formula : Mir.formula) is_one =
+let mentions_specification (formula : Prover_tree.formula) is_one =
   let mentions = ref false in
-  let visit (statement : Mir.statement) =
+  let visit (statement : Prover_tree.statement) =
     match statement.kind with
-    | Basic (Assign { value = Specification value; _ }) when is_one value -> mentions := true
+    | Basic (Assign_specification { value; _ }) when is_one value -> mentions := true
     | _ -> ()
   in
-  Mir.iter_formula visit formula;
+  Prover_tree.iter_formula visit formula;
   !mentions
 
-let mentions_result (clause : Mir.formula) =
+let mentions_result (clause : Prover_tree.formula) =
   mentions_specification clause (function Result -> true | _ -> false)
 
-let mentions_visited (clause : Mir.formula) =
+let mentions_visited (clause : Prover_tree.formula) =
   mentions_specification clause (function Visited -> true | _ -> false)
-
-let mentions_final_result (clause : Mir.formula) =
-  mentions_specification clause (function Final_result -> true | _ -> false)
 
 let find_promiser (source : State.source) =
   match source.key.path with
@@ -398,7 +399,7 @@ let find_promiser (source : State.source) =
 
 let bind_clause_arguments (clauses : State.clauses) ~arguments =
   List.fold_left
-    (fun (locals, types) (position, (parameter : Mir.parameter)) ->
+    (fun (locals, types) (position, (parameter : Prover_tree.parameter)) ->
       match List.assoc_opt position arguments with
       | Some term ->
           let key = Locals.Core_local parameter.local in
@@ -411,7 +412,7 @@ let list_clause_callbacks (clauses : State.clauses) ~arguments ~substitution =
   List.filter_map
     (fun (position, callback) ->
       match (List.nth_opt clauses.parameters position, List.assoc_opt position arguments) with
-      | Some (parameter : Mir.parameter), Some term -> (
+      | Some (parameter : Prover_tree.parameter), Some term -> (
           match Types.substitute_erased substitution parameter.type_ with
           | Types.Function function_type ->
               Some

@@ -1,6 +1,6 @@
 type promise = {
   counter : Costs.counter;
-  clause : Mir.cost;
+  clause : Prover_tree.cost;
   written_in : State.source;
   inherited : bool;
 }
@@ -19,9 +19,9 @@ let is_bounded query counter =
   List.mem counter (Query.read_private_state query private_state).bounded_counters
 
 let list_promises (environment : State.environment) (query : Query.t) (source : State.source) locals
-    (costs : Mir.cost list) ~inherited =
+    (costs : Prover_tree.cost list) ~inherited =
   List.filter_map
-    (fun (cost : Mir.cost) ->
+    (fun (cost : Prover_tree.cost) ->
       match Costs.find_resource cost ~locals with
       | None ->
           Facts.raise_unsupported (Facts.locate_source environment source cost.origin) Calls_target
@@ -196,12 +196,13 @@ let total_of_average (symbolic_state : State.symbolic_state) bound =
     (Logic.Integer Z.zero) (expand_monomials bound)
 
 let check_expected_promise (symbolic_state : State.symbolic_state) ~(at : State.symbolic_state)
-    ~location ~(written_in : State.source) ~(costs : Mir.cost list) (expected : Mir.cost) =
+    ~location ~(written_in : State.source) ~(costs : Prover_tree.cost list)
+    (expected : Prover_tree.cost) =
   let clause = Facts.quote written_in expected.origin in
   let reading = State.without_obligations at in
   let plain_bounds =
     List.filter_map
-      (fun (cost : Mir.cost) ->
+      (fun (cost : Prover_tree.cost) ->
         match cost.bound with
         | Order_of amount
           when cost.resource = expected.resource && cost.amortized = expected.amortized ->

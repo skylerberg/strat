@@ -26,14 +26,13 @@ let find_result_type signatures (interface : Interface.Lookups.t)
     (target : Core.operand Core.target) : Types.ty option =
   match (target, Signatures.find_declaration signatures interface target) with
   | ( (Function _ | Trait_method _ | Capability_method _),
-      Some { signature = { output = Returns output | Lends output; _ }; substitution; _ } ) ->
+      Some { signature = { output; _ }; substitution; _ } ) ->
       Some (Types.substitute substitution output)
   | (Function _ | Trait_method _ | Capability_method _), None -> None
   | Intrinsic { operation; type_arguments }, _ ->
       let signature = Intrinsic_signatures.make_signature operation in
       let substitution = Types.make_substitution signature.generics type_arguments in
-      let (Returns output | Lends output) = signature.output in
-      Some (Types.substitute substitution output)
+      Some (Types.substitute substitution signature.output)
   | Indirect function_value, _ -> (
       match compute_operand_type function_value with
       | Types.Function { return_type; _ } -> Some return_type
@@ -48,35 +47,32 @@ let make_callee signatures interface ~list_bounds (target : Core.operand Core.ta
     =
   { target; uses = compute signatures interface ~list_bounds target }
 
-let compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments ~is_lending =
-  if is_lending then []
-  else
-    match find_result_type signatures interface callee with
-    | Some result_type
-      when Interface.Impls.decide_property View interface ~list_bounds result_type = Holds ->
-        List.filter_map Fun.id
-          (List.mapi
-             (fun position ({ mode; value } : Core.argument) ->
-               let argument_type = compute_operand_type value in
-               let is_view =
-                 Interface.Impls.decide_property View interface ~list_bounds argument_type = Holds
-               in
-               let lends_nothing =
-                 Interface.Impls.decide_property Plain interface ~list_bounds argument_type = Holds
-                 && not (Interface.Impls.holds_array interface argument_type)
-               in
-               if mode = Read && not lends_nothing then Some { Core.position; extends_value = true }
-               else if is_view then Some { Core.position; extends_value = false }
-               else None)
-             arguments)
-    | _ -> []
+let compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments =
+  match find_result_type signatures interface callee with
+  | Some result_type
+    when Interface.Impls.decide_property View interface ~list_bounds result_type = Holds ->
+      List.filter_map Fun.id
+        (List.mapi
+           (fun position ({ mode; value } : Core.argument) ->
+             let argument_type = compute_operand_type value in
+             let is_view =
+               Interface.Impls.decide_property View interface ~list_bounds argument_type = Holds
+             in
+             let lends_nothing =
+               Interface.Impls.decide_property Plain interface ~list_bounds argument_type = Holds
+               && not (Interface.Impls.holds_array interface argument_type)
+             in
+             if mode = Read && not lends_nothing then Some { Core.position; extends_value = true }
+             else if is_view then Some { Core.position; extends_value = false }
+             else None)
+           arguments)
+  | _ -> []
 
-let make_call signatures interface ~list_bounds ~callee ~arguments ~is_lending : Core.call =
+let make_call signatures interface ~list_bounds ~callee ~arguments : Core.call =
   {
     callee = make_callee signatures interface ~list_bounds callee;
     arguments;
     evaluation_order = List.init (List.length arguments) Fun.id;
-    is_lending;
     lending_arguments =
-      compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments ~is_lending;
+      compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments;
   }

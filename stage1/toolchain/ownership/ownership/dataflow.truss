@@ -5,7 +5,11 @@ use type_checker.core
 type LoanEntry(loan_id: UInt64, loans: List[ActiveLoan])
   derives Equal, Hash
 
-type DataflowState(views: Map[PlaceRoot, List[View]], loans: List[LoanEntry])
+type DataflowState(
+  views: Map[PlaceRoot, List[View]],
+  mut_borrows: Map[PlaceRoot, List[MutBorrow]],
+  loans: List[LoanEntry],
+)
 
 fn add_held_views(
   held_views: mut Map[PlaceRoot, List[View]],
@@ -18,6 +22,19 @@ fn add_held_views(
   }
   mut combined.append_items(views)
   mut held_views.insert(holder.copy(), combined.distinct())
+}
+
+fn add_held_mut_borrows(
+  held_mut_borrows: mut Map[PlaceRoot, List[MutBorrow]],
+  holder: PlaceRoot,
+  borrows: List[MutBorrow],
+) {
+  var combined = match held_mut_borrows.get(holder) {
+    Some(known) => known.copy()
+    None => []
+  }
+  mut combined.append_items(borrows)
+  mut held_mut_borrows.insert(holder.copy(), combined.distinct())
 }
 
 fn aliases_place(binding_modes: Map[core.Local, language.Mode], parameters: List[core.Local], root: PlaceRoot) -> Bool {
@@ -68,29 +85,133 @@ fn list_aliased_places(
   [place.copy()]
 }
 
+fn resolve_mut_borrows(
+  held_mut_borrows: Map[PlaceRoot, List[MutBorrow]],
+  sources: List[MutBorrowSource],
+) -> List[MutBorrow] {
+  var resolved: List[MutBorrow] = []
+  for source in sources {
+    match source {
+      Reborrow(direct) => {
+        if !resolved.contains(direct) {
+          mut resolved.push(direct.copy())
+        }
+        if held_mut_borrows.get(direct.borrowed.root) is Some(parent_borrows) {
+          for parent in parent_borrows {
+            let derived = if direct.is_exact && parent.is_exact {
+              MutBorrow(
+                borrowed: append_place_steps(parent.borrowed, direct.borrowed.steps),
+                is_exact: true,
+              )
+            } else {
+              MutBorrow(borrowed: parent.borrowed.copy(), is_exact: false)
+            }
+            if !resolved.contains(derived) {
+              mut resolved.push(own derived)
+            }
+          }
+        }
+      }
+      InheritOf(root) => {
+        if held_mut_borrows.get(root) is Some(parent_borrows) {
+          for parent in parent_borrows {
+            if !resolved.contains(parent) {
+              mut resolved.push(parent.copy())
+            }
+          }
+        }
+      }
+    }
+  }
+  resolved
+}
+
+fn list_ultimate_mut_roots(
+  held_mut_borrows: Map[PlaceRoot, List[MutBorrow]],
+  sources: List[MutBorrowSource],
+) -> List[PlaceRoot]
+  uses RunForever
+{
+  var seen: List[PlaceRoot] = []
+  var roots: List[PlaceRoot] = []
+  var pending = sources.copy()
+  while !pending.is_empty() {
+    match mut pending.pop() {
+      Some(Reborrow(direct)) => {
+        let root = direct.borrowed.root
+        match held_mut_borrows.get(root) {
+          Some(parent_borrows) => {
+            if !seen.contains(root) {
+              mut seen.push(root.copy())
+              for parent in parent_borrows {
+                mut pending.push(MutBorrowSource.Reborrow(borrow: parent.copy()))
+              }
+            }
+          }
+          None => {
+            if !roots.contains(root) {
+              mut roots.push(root.copy())
+            }
+          }
+        }
+      }
+      Some(InheritOf(root)) => {
+        if held_mut_borrows.get(root) is Some(parent_borrows) && !seen.contains(root) {
+          mut seen.push(root.copy())
+          for parent in parent_borrows {
+            mut pending.push(MutBorrowSource.Reborrow(borrow: parent.copy()))
+          }
+        }
+      }
+      None => break
+    }
+  }
+  roots
+}
+
 fn resolve_views(
   binding_modes: Map[core.Local, language.Mode],
   parameters: List[core.Local],
   held_views: Map[PlaceRoot, List[View]],
+  held_mut_borrows: Map[PlaceRoot, List[MutBorrow]],
   views: List[View],
 ) -> List[View] {
   var resolved: List[View] = []
   for view_value in views {
     let place = extract_viewed_place(view_value)
+    var from_mut: List[View] = []
+    if view_value is BorrowOf(_) {
+      if held_mut_borrows.get(place.root) is Some(borrows) {
+        for borrow in borrows {
+          let target = if borrow.is_exact {
+            append_place_steps(borrow.borrowed, place.steps)
+          } else {
+            borrow.borrowed.copy()
+          }
+          mut from_mut.push(View.BorrowOf(place: own target))
+        }
+      }
+    }
     match held_views.get(place.root), view_value {
       Some(known), CopyOfViewIn(_) => {
         mut resolved.append_items(known)
+        mut resolved.append(own from_mut)
       }
       Some(known), BorrowOf(_) if aliases_place(binding_modes, parameters, place.root) => {
         for known_view in known {
           mut resolved.push(extend_view_steps(known_view, place.steps))
         }
+        mut resolved.append(own from_mut)
       }
       Some(known), BorrowOf(_) | CaptureOf(_) => {
         mut resolved.append_items(known)
         mut resolved.push(view_value.copy())
+        mut resolved.append(own from_mut)
       }
-      None, _ => mut resolved.push(view_value.copy())
+      None, _ => {
+        mut resolved.push(view_value.copy())
+        mut resolved.append(own from_mut)
+      }
     }
   }
   resolved
@@ -108,16 +229,22 @@ fn transfer_step(
 ) {
   match step.action {
     Bind(local) => {
-      mut state.views.remove(PlaceRoot.Local(local: local.copy()))
+      let root = PlaceRoot.Local(local: local.copy())
+      mut state.views.remove(root)
+      mut state.mut_borrows.remove(root)
     }
     BindViews(locals, views) => {
-      let viewed = resolve_views(binding_modes, parameters, state.views, views)
+      let viewed = resolve_views(binding_modes, parameters, state.views, state.mut_borrows, views)
       for holder in locals {
         mut state.views.insert(PlaceRoot.Local(local: holder.copy()), viewed.copy())
       }
     }
+    BindMutBorrows(holder, sources) => {
+      let borrows = resolve_mut_borrows(state.mut_borrows, sources)
+      mut state.mut_borrows.insert(holder.copy(), own borrows)
+    }
     Store(place, views, replaces_root) => {
-      let viewed = resolve_views(binding_modes, parameters, state.views, views)
+      let viewed = resolve_views(binding_modes, parameters, state.views, state.mut_borrows, views)
       if replaces_root {
         mut state.views.insert(place.root.copy(), own viewed)
       } else if !viewed.is_empty() {
@@ -130,17 +257,38 @@ fn transfer_step(
       }
     }
     EndLoans(ended) => mut state.loans.retain(fn(entry) { !ended.contains(entry.loan_id) })
+    EndScopes(ended) => {
+      var ended_roots: List[PlaceRoot] = []
+      for scope_end in ended {
+        mut ended_roots.push(scope_end.root.copy())
+      }
+      var ended_borrow_holders: List[PlaceRoot] = []
+      for holder, _ in state.mut_borrows {
+        if ended_roots.contains(holder) {
+          mut ended_borrow_holders.push(holder.copy())
+        }
+      }
+      if !ended_borrow_holders.is_empty() {
+        for holder in ended_borrow_holders {
+          mut state.mut_borrows.remove(holder)
+        }
+        mut state.mut_borrows.update_values(
+          change: fn(borrows: mut List[MutBorrow]) {
+            mut borrows.retain(fn(borrow) { !ended_borrow_holders.contains(borrow.borrowed.root) })
+          },
+        )
+      }
+    }
     Read(_)
     | Move(..)
-    | MoveOutOfLent
+    | MoveOutOfBorrow
     | Mutate(..)
     | CallModifyingFunction(_)
     | Assign(_)
-    | YieldPoint(..)
     | ReturnView(_)
-    | EndScopes(_)
-    | BindLentPart
+    | ReturnMutBorrow(_)
     | PassOwnedFunction(_)
+    | MutOperands(_)
     | Arguments(..) => {}
   }
 }
@@ -154,6 +302,16 @@ fn join_state(after: DataflowState, into: mut DataflowState) -> Bool {
     }
     if has_new {
       add_held_views(mut into.views, holder, after_views)
+      has_changed = true
+    }
+  }
+  for holder, after_borrows in after.mut_borrows {
+    let has_new = match into.mut_borrows.get(holder) {
+      Some(known) => after_borrows.any(fn(borrow) { !known.contains(borrow) })
+      None => true
+    }
+    if has_new {
+      add_held_mut_borrows(mut into.mut_borrows, holder, after_borrows)
       has_changed = true
     }
   }
@@ -188,7 +346,7 @@ fn run_forward_dataflow(
   let successors = mir.make_block_successors(body)
   var pending: List[UInt64] = []
   if block_count > 0 {
-    entries[0] = Some(DataflowState(views: [:], loans: []))
+    entries[0] = Some(DataflowState(views: [:], mut_borrows: [:], loans: []))
     mut pending.push(0)
   }
   var head: UInt64 = 0

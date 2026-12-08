@@ -17,6 +17,7 @@ type t =
   | Array
   | Storage
   | View
+  | Mut
   | Handle
   | Shared
 

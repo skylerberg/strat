@@ -8,9 +8,9 @@ type counter = { resource : resource; counting : counting; amortized : bool }
 val least_amount : resource -> Logic.term
 val make_conditional_amount : Logic.term -> Logic.term -> Logic.term
 val make_operand_counter : Language.Metric.t -> counter
-val classify_counting : Mir.cost -> counting
-val find_resource : Mir.cost -> locals:Logic.term Locals.t -> resource option
-val is_same_resource : Mir.cost -> locals:Logic.term Locals.t -> counter -> bool
+val classify_counting : Prover_tree.cost -> counting
+val find_resource : Prover_tree.cost -> locals:Logic.term Locals.t -> resource option
+val is_same_resource : Prover_tree.cost -> locals:Logic.term Locals.t -> counter -> bool
 val list_stated_bounds : Types.cost list -> Language.Metric.t -> Types.cost_bound list
 val find_stated_operand : Types.cost list -> Language.Metric.t -> Logic.term option
 val bound : Logic.term -> Logic.term

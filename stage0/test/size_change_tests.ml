@@ -9,7 +9,7 @@ let make_lookups text : Call_edges.lookups =
   | codes -> Harness.fail "the program has diagnostics: %s" (String.concat ", " codes));
   {
     interface = Database.make_interface_lookups database;
-    mir = Database.For_testing.make_mir_lookups database;
+    mir = Database.For_testing.make_tree_lookups database;
   }
 
 let top_path name = Support.make_top_path "app.main" name

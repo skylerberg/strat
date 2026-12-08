@@ -607,7 +607,7 @@ let list_uses (form : Core.t) =
       place =
         (function
         | Constant { path; _ } -> use path
-        | Local _ | Field _ | Element _ | Range _ | Lent _ | Temporary _ -> ());
+        | Local _ | Field _ | Element _ | Range _ | Deref _ | Temporary _ -> ());
       pattern =
         (fun (node : Core.pattern) ->
           match node.kind with

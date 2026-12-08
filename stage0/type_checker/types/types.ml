@@ -35,8 +35,6 @@ and function_type = {
   may_modify_captures : bool;
 }
 
-and result = Returns of ty | Lends of ty
-
 and capability =
   | Built_in of Language.Builtin_capability.t
   | Capability of Path.t
@@ -242,7 +240,7 @@ let find_builtin = function
   | Named { path; arguments = [] } -> Well_known.find_builtin_type path
   | Named { path; _ } -> (
       match Well_known.find_builtin_type path with
-      | Some (Array | Storage | View | Shared) as builtin -> builtin
+      | Some (Array | Storage | View | Mut | Shared) as builtin -> builtin
       | _ -> None)
   | _ -> None
 
@@ -257,16 +255,26 @@ let find_viewed = function
 
 let strip_view type_ = Option.value ~default:type_ (find_viewed type_)
 
+let find_mut_inner = function
+  | Named { path; arguments = [ Type inner ] } when Well_known.find_builtin_type path = Some Mut ->
+      Some inner
+  | _ -> None
+
+let strip_mut type_ = Option.value ~default:type_ (find_mut_inner type_)
+
 let may_modify_captures type_ =
   match strip_view type_ with
   | Function function_type -> function_type.may_modify_captures
   | _ -> false
 
 let is_view type_ = Option.is_some (find_viewed type_)
+let is_mut type_ = Option.is_some (find_mut_inner type_)
 
 let make_view viewed =
+  let viewed = strip_mut viewed in
   if is_view viewed then viewed else make_builtin View ~arguments:[ Type viewed ]
 
+let make_mut inner = make_builtin Mut ~arguments:[ Type inner ]
 let signed_integer_types : Language.Builtin_type.t list = [ Int8; Int16; Int32; Int64 ]
 let unsigned_integer_types : Language.Builtin_type.t list = [ UInt8; UInt16; UInt32; UInt64 ]
 let integer_types = signed_integer_types @ unsigned_integer_types
@@ -340,7 +348,7 @@ let list_fitting_integer_types number =
 let is_float_type type_ =
   match find_builtin type_ with Some builtin -> List.mem builtin float_types | None -> false
 
-type property = Copyable | Plain | View | Holds_function
+type property = Copyable | Plain | View | Holds_mut | Holds_function
 
 type substitution = {
   arguments : (parameter * argument) list;
@@ -486,9 +494,6 @@ let rec substitute_evidence outer = function
           element_evidences = List.map (substitute_evidence outer) element_evidences;
         }
   | Bound -> Bound
-
-let extract_result_type = function Returns type_ | Lends type_ -> type_
-let is_lending = function Lends _ -> true | Returns _ -> false
 
 let map_argument map argument =
   match argument with
@@ -727,6 +732,8 @@ and show = function
   | Named { path; arguments = [ Type viewed ] } when Well_known.find_builtin_type path = Some View
     ->
       "view " ^ show viewed
+  | Named { path; arguments = [ Type inner ] } when Well_known.find_builtin_type path = Some Mut ->
+      "mut " ^ show inner
   | Named { path; arguments = [] } -> Path.show_name path
   | Named { path; arguments } ->
       Printf.sprintf "%s[%s]" (Path.show_name path)
@@ -761,10 +768,7 @@ and show_trait trait =
   | [] -> Path.show_name trait.trait
   | all -> Printf.sprintf "%s[%s]" (Path.show_name trait.trait) (String.concat ", " all)
 
-and show_output = function
-  | Returns type_ when type_ = unit -> ""
-  | Returns type_ -> " -> " ^ show type_
-  | Lends type_ -> " lends mut " ^ show type_
+and show_output = function type_ when type_ = unit -> "" | type_ -> " -> " ^ show type_
 
 and show_function (function_type : function_type) =
   let has_modifies = function_type.modifies <> [] in
@@ -776,9 +780,7 @@ and show_function (function_type : function_type) =
            prefix ^ Language.Mode.show_prefix written ^ show type_)
          function_type.parameters)
   in
-  let base =
-    Printf.sprintf "fn(%s)%s" parameters (show_output (Returns function_type.return_type))
-  in
+  let base = Printf.sprintf "fn(%s)%s" parameters (show_output function_type.return_type) in
   let uses = List.map show_capability function_type.uses in
   let modifies =
     List.map
@@ -872,7 +874,7 @@ type signature = {
   capability_parameters : parameter list;
   receiver : (Language.Mode.t * ty) option;
   parameters : parameter_info list;
-  output : result;
+  output : ty;
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
@@ -973,10 +975,7 @@ let map_signature transform (signature : signature) =
       List.map
         (fun (parameter : parameter_info) -> { parameter with type_ = transform parameter.type_ })
         signature.parameters;
-    output =
-      (match signature.output with
-      | Returns type_ -> Returns (transform type_)
-      | Lends type_ -> Lends (transform type_));
+    output = transform signature.output;
   }
 
 let substitute_signature substitution (signature : signature) =
@@ -994,23 +993,19 @@ let add_impl_generics_and_uses ~impl_generics ~impl_uses (signature : signature)
   }
 
 let make_function_type (signature : signature) =
-  match signature.output with
-  | Lends _ -> None
-  | Returns return_type ->
-      Some
-        {
-          parameters =
-            Option.to_list signature.receiver
-            @ List.map (fun parameter -> (parameter.mode, parameter.type_)) signature.parameters;
-          return_type;
-          uses =
-            replace_capabilities
-              (function Capability_unless_values capability -> Some [ capability ] | _ -> None)
-              signature.uses;
-          costs = signature.costs;
-          modifies = List.sort_uniq compare signature.modifies;
-          may_modify_captures = false;
-        }
+  {
+    parameters =
+      Option.to_list signature.receiver
+      @ List.map (fun parameter -> (parameter.mode, parameter.type_)) signature.parameters;
+    return_type = signature.output;
+    uses =
+      replace_capabilities
+        (function Capability_unless_values capability -> Some [ capability ] | _ -> None)
+        signature.uses;
+    costs = signature.costs;
+    modifies = List.sort_uniq compare signature.modifies;
+    may_modify_captures = false;
+  }
 
 type field = { field_name : string; field_type : ty; field_has_default : bool }
 type variant = { variant_name : string; fields : field list option; indirect : bool }

@@ -1,0 +1,305 @@
+let list_choice_blocks = function
+  | Tree.Cases cases ->
+      List.concat_map
+        (fun (case : Tree.case) -> (case.tests :: Option.to_list case.guard) @ [ case.value ])
+        cases
+  | Conditional { condition; then_; else_; _ } -> [ condition; then_; else_ ]
+  | Connective { left; right; _ } -> [ left; right ]
+
+let list_nested_blocks (statement : Tree.statement) : Tree.block list =
+  match statement.kind with
+  | Basic (Assign_specification { value = Quantified { matches; body; _ }; _ }) -> [ matches; body ]
+  | Assert_by_bit_vector { code; _ } -> [ code ]
+  | Choose { choice; _ } -> list_choice_blocks choice
+  | While { condition; body; failed; _ } ->
+      [ condition; body; { statements = failed; value = None } ]
+  | For { elements; bindings; body; _ } ->
+      Option.to_list (Option.map (fun (elements : Tree.elements) -> elements.count) elements)
+      @ [ bindings; body ]
+  | Fork { branches; _ } -> branches
+  | Provide { body; _ } -> [ body ]
+  | Resume { exits; _ } -> List.map (fun (exit : Tree.early_exit) -> exit.resumed) exits
+  | Basic
+      ( Runtime _
+      | Assign_specification
+          {
+            value =
+              ( Result | Entry _ | Visited | Final _ | Identical _ | Applied _ | Method_cost _
+              | Map _ | Ghost_call _ | Ghost _ );
+            _;
+          }
+      | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
+  | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) ->
+      []
+
+let rec visit_place visit origin (place : Mir.place) =
+  visit origin place;
+  List.iter
+    (fun (projection : Mir.projection) ->
+      match projection with
+      | Element { index; _ } -> visit_operand visit index
+      | Range { start; stop; _ } ->
+          visit_operand visit start;
+          Option.iter (visit_operand visit) stop
+      | Field _ | Tuple_element _ | Variant_field _ | Deref -> ())
+    place.projections
+
+and visit_operand visit : Mir.operand -> unit = function
+  | Use { place; origin; _ } | Borrow { place; origin; _ } | Take { place; origin; _ } ->
+      visit_place visit origin place
+  | Immediate _ -> ()
+
+let visit_target visit : Mir.operand Mir.target -> unit = function
+  | Indirect function_value -> visit_operand visit function_value
+  | Function _ | Trait_method _ | Capability_method _ | Intrinsic _ -> ()
+
+let visit_call visit (call : Mir.call) =
+  visit_target visit call.callee.target;
+  List.iter (fun (argument : Mir.argument) -> visit_operand visit argument.value) call.arguments
+
+let visit_rvalue visit origin (rvalue : Mir.rvalue) =
+  let visit_operand = visit_operand visit in
+  match rvalue with
+  | Operand value | Not value | Convert { value; _ } | Copy value -> visit_operand value
+  | Operation { operands; _ } | Tuple operands | Array operands -> List.iter visit_operand operands
+  | Compare { left; right; _ } ->
+      visit_operand left;
+      visit_operand right
+  | Construct { fields; _ } -> List.iter (fun (_, field) -> visit_operand field) fields
+  | Is_variant { place; _ } -> visit_place visit origin place
+  | Lambda { captures; _ } ->
+      List.iter (fun (capture : Mir.capture) -> visit_place visit origin capture.place) captures
+  | Function_value _ | Value_parameter _ -> ()
+
+let visit_specification visit (specification : Tree.specification) =
+  let visit_operand = visit_operand visit in
+  match specification with
+  | Identical (left, right) ->
+      visit_operand left;
+      visit_operand right
+  | Applied { arguments; _ } | Ghost_call { arguments; _ } -> List.iter visit_operand arguments
+  | Method_cost { method_; _ } -> visit_target visit method_
+  | Map entries ->
+      List.iter
+        (fun (key, value) ->
+          visit_operand key;
+          visit_operand value)
+        entries
+  | Quantified { range = Over_range { start; stop; _ }; _ } ->
+      visit_operand start;
+      visit_operand stop
+  | Final operand -> visit_operand operand
+  | Result | Entry _ | Visited | Ghost _ | Quantified { range = Over_type _; _ } -> ()
+
+let visit_statement_places visit (statement : Tree.statement) =
+  let visit_operand = visit_operand visit and visit_place = visit_place visit statement.origin in
+  match statement.kind with
+  | Basic (Runtime (Assign { target; value })) ->
+      visit_place target;
+      visit_rvalue visit statement.origin value
+  | Basic (Assign_specification { target; value }) ->
+      visit_place target;
+      visit_specification visit value
+  | Basic (Runtime (Call { destination; call })) ->
+      Option.iter visit_place destination;
+      visit_call visit call
+  | Basic (Runtime (Assert value | Echo value | Loan_start { borrowed = value; _ }))
+  | Assert_by_bit_vector { condition = value; _ } ->
+      visit_operand value
+  | Choose { target; _ } -> visit_place target
+  | Provide { target; provided; _ } ->
+      visit_place target;
+      List.iter (fun (provided : Mir.provided) -> visit_operand provided.value) provided
+  | For { iteration; elements; _ } ->
+      (match iteration with
+      | Range { start; stop; _ } ->
+          visit_operand start;
+          visit_operand stop
+      | Pull { cursor; next; _ } ->
+          visit_place cursor;
+          visit_target visit next.target);
+      Option.iter
+        (fun (elements : Tree.elements) ->
+          visit_place elements.collection;
+          match elements.element with
+          | Sequence_element { place; _ } -> visit_place place
+          | From_call _ -> ())
+        elements
+  | Jump (Return returned) -> Option.iter visit_operand returned
+  | Jump (Cancel { returned; _ }) -> Option.iter (fun (value, _) -> visit_operand value) returned
+  | Jump (Break | Continue | Unreachable | Written_unreachable | Todo)
+  | Basic
+      ( Runtime (Live _ | Dead _ | Loan_end _)
+      | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
+  | While _ | Fork _ | Resume _ ->
+      ()
+
+let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
+  List.iter
+    (fun (statement : Tree.statement) ->
+      visit statement;
+      (match statement.kind with
+      | Basic (Ghost_assert { condition = formula; _ } | Ghost_assign { value = formula; _ }) ->
+          visit_formula ~on_locals ~on_value visit formula
+      | Basic (Ghost_choose { condition; witness; _ }) ->
+          visit_formula ~on_locals ~on_value visit condition;
+          visit_formula ~on_locals ~on_value visit witness
+      | Basic (Proof nested | Evaluated_assert nested) ->
+          visit_nested ~on_locals ~on_value visit nested
+      | While { loop; _ } | For { loop; _ } -> visit_loop ~on_locals ~on_value visit loop
+      | Basic (Runtime _ | Assign_specification _)
+      | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Jump _ ->
+          ());
+      List.iter (visit_block ~on_locals ~on_value visit) (list_nested_blocks statement))
+    block.statements;
+  Option.iter on_value block.value
+
+and visit_formula ~on_locals ~on_value visit (formula : Tree.formula) =
+  on_locals formula.locals;
+  visit_block ~on_locals ~on_value visit formula.value;
+  Array.iter (visit_body ~on_locals ~on_value visit) formula.lambdas
+
+and visit_loop ~on_locals ~on_value visit (loop : Tree.loop) =
+  List.iter
+    (function
+      | Tree.Invariant { clause; _ } -> visit_formula ~on_locals ~on_value visit clause
+      | Decreases measures -> List.iter (visit_formula ~on_locals ~on_value visit) measures
+      | Cost { bound = Order_of amount | At_most amount | Exactly amount; _ } ->
+          visit_formula ~on_locals ~on_value visit amount)
+    loop.clauses
+
+and visit_body ~on_locals ~on_value visit (body : Tree.body) =
+  on_locals body.locals;
+  visit_block ~on_locals ~on_value visit body.code
+
+and visit_ghost_function ~on_locals ~on_value visit (ghost_function : Tree.ghost_function) =
+  match ghost_function.definition with
+  | Defined body -> visit_formula ~on_locals ~on_value visit body
+  | Abstract { ensures; witness; _ } ->
+      List.iter (visit_formula ~on_locals ~on_value visit) ensures;
+      visit_formula ~on_locals ~on_value visit witness
+
+and visit_nested ~on_locals ~on_value visit (nested : Tree.nested_tree) =
+  visit_body ~on_locals ~on_value visit nested.body;
+  Array.iter (visit_body ~on_locals ~on_value visit) nested.lambdas
+
+and visit_code ~on_locals ~on_value visit (code : Tree.t) =
+  visit_body ~on_locals ~on_value visit code.body;
+  Array.iter (visit_body ~on_locals ~on_value visit) code.lambdas;
+  Array.iter
+    (fun (declaration : Tree.ghost_declaration) ->
+      visit_formula ~on_locals ~on_value visit declaration.initial)
+    code.ghosts;
+  Array.iter (visit_ghost_function ~on_locals ~on_value visit) code.ghost_functions
+
+let iter_code visit code = visit_code ~on_locals:ignore ~on_value:ignore visit code
+
+let list_ghost_calls ghost_function =
+  let callees = ref [] in
+  visit_ghost_function ~on_locals:ignore ~on_value:ignore
+    (fun (statement : Tree.statement) ->
+      match statement.kind with
+      | Basic (Assign_specification { value = Ghost_call { function_; _ }; _ }) ->
+          callees := function_ :: !callees
+      | _ -> ())
+    ghost_function;
+  List.rev !callees
+
+let rec iter_run_block visit (block : Tree.block) =
+  List.iter
+    (fun (statement : Tree.statement) ->
+      visit statement;
+      List.iter (iter_run_block visit) (list_nested_blocks statement))
+    block.statements
+
+let iter_run_bodies visit (body : Tree.body) lambdas =
+  iter_run_block visit body.code;
+  Array.iter (fun (lambda : Tree.body) -> iter_run_block visit lambda.code) lambdas
+
+let iter_run_code visit (code : Tree.t) = iter_run_bodies visit code.body code.lambdas
+
+let list_assigned_ghosts (blocks : Tree.block list) =
+  let assigned = ref [] in
+  List.iter
+    (iter_run_block (fun (statement : Tree.statement) ->
+         match statement.kind with
+         | Basic (Ghost_assign { ghost; _ } | Ghost_choose { ghost; _ }) ->
+             assigned := ghost :: !assigned
+         | _ -> ()))
+    blocks;
+  List.sort_uniq compare !assigned
+
+let iter_run_nested visit (nested : Tree.nested_tree) =
+  iter_run_bodies visit nested.body nested.lambdas
+
+let iter_formula visit formula = visit_formula ~on_locals:ignore ~on_value:ignore visit formula
+
+let iter_places visit code =
+  visit_code ~on_locals:ignore ~on_value:(visit_operand visit) (visit_statement_places visit) code
+
+let iter_formula_places visit formula =
+  visit_formula ~on_locals:ignore ~on_value:(visit_operand visit) (visit_statement_places visit)
+    formula
+
+let iter_locals visit code = visit_code ~on_locals:(Array.iter visit) ~on_value:ignore ignore code
+
+let iter_formula_locals visit formula =
+  visit_formula ~on_locals:(Array.iter visit) ~on_value:ignore ignore formula
+
+let list_changed_places ~list_modified (blocks : Tree.block list) =
+  let changed = ref [] in
+  let note_all items = List.iter (fun item -> changed := item :: !changed) items in
+  let note origin place = changed := { Mir.origin; place; is_elements = false } :: !changed in
+  let note_local origin local = note origin { Mir.root = Local local; projections = [] } in
+  let note_mut_borrow origin = function
+    | Mir.Borrow { place; mode = Language.Mode.Mut; _ } -> note origin place
+    | Borrow { mode = Read | Own; _ } | Use _ | Take _ | Immediate _ -> ()
+  in
+  let rec visit (block : Tree.block) =
+    List.iter
+      (fun (statement : Tree.statement) ->
+        let origin = statement.origin in
+        (match statement.kind with
+        | Basic (Runtime basic) ->
+            note_all (Mir.list_basic_changed_places ~list_modified origin basic)
+        | Basic (Assign_specification { target; _ }) | Choose { target; _ } -> note origin target
+        | Provide { target; provided; _ } ->
+            note origin target;
+            List.iter (note origin) (Mir.list_mut_provided_places provided)
+        | For { iteration = Pull { cursor; next; _ }; _ } ->
+            note_all (Mir.list_passed_changed_places ~list_modified origin next 0 cursor)
+        | Jump (Return (Some operand)) -> note_mut_borrow origin operand
+        | Jump (Cancel { winner; returned; _ }) ->
+            note_local origin winner;
+            Option.iter
+              (fun (operand, local) ->
+                note_mut_borrow origin operand;
+                note_local origin local)
+              returned
+        | Basic (Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _)
+        | Assert_by_bit_vector _ | While _ | Fork _ | Resume _
+        | For { iteration = Range _; _ }
+        | Jump (Return None | Break | Continue | Unreachable | Written_unreachable | Todo) ->
+            ());
+        List.iter visit (list_nested_blocks statement))
+      block.statements;
+    Option.iter
+      (function
+        | Mir.Borrow { place; mode = Language.Mode.Mut; origin; _ } -> note origin place
+        | Borrow { mode = Read | Own; _ } | Use _ | Take _ | Immediate _ -> ())
+      block.value
+  in
+  List.iter visit blocks;
+  List.rev !changed
+
+let find_callee (statement : Tree.statement) : Mir.callee option =
+  match statement.kind with
+  | Basic (Runtime (Call { call; _ })) -> Some call.callee
+  | For { iteration = Pull { next; _ }; _ } -> Some next
+  | Basic
+      ( Runtime (Assign _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
+      | Assign_specification _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _
+      | Evaluated_assert _ )
+  | For { iteration = Range _; _ }
+  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Provide _ | Resume _ | Jump _ ->
+      None

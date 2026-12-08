@@ -80,13 +80,17 @@ let checked_elaborated =
 let type_facts : Interface.Environment.type_facts Tracker.fact =
   Tracker.make_fact ~stage:Compute_type_facts ~table:"type_facts" ~id_column:"path" ~fixed:[]
     ~groups:
-      [ (Type_facts, [ "generics"; "copyable"; "plain"; "view"; "holds_function"; "contains" ]) ]
+      [
+        ( Type_facts,
+          [ "generics"; "copyable"; "plain"; "view"; "holds_mut"; "holds_function"; "contains" ] );
+      ]
     ~encode:(fun (facts : Interface.Environment.type_facts) ->
       [
         Tracker.marshal facts.generics;
         Tracker.marshal facts.copyable;
         Tracker.marshal facts.plain;
         Tracker.marshal facts.view;
+        Tracker.marshal facts.holds_mut;
         Tracker.marshal facts.holds_function;
         Tracker.marshal facts.contains;
       ])
@@ -96,8 +100,9 @@ let type_facts : Interface.Environment.type_facts Tracker.fact =
         copyable = Tracker.unmarshal cells.(1);
         plain = Tracker.unmarshal cells.(2);
         view = Tracker.unmarshal cells.(3);
-        holds_function = Tracker.unmarshal cells.(4);
-        contains = Tracker.unmarshal cells.(5);
+        holds_mut = Tracker.unmarshal cells.(4);
+        holds_function = Tracker.unmarshal cells.(5);
+        contains = Tracker.unmarshal cells.(6);
       })
 
 let signature_check : unit Tracker.fact =
@@ -107,20 +112,35 @@ let signature_check : unit Tracker.fact =
     ~encode:(fun () -> [])
     ~decode:(fun _ -> ())
 
-type contract = { checked : Infer.contract; mir : Mir.contract_part }
+type contract = {
+  checked : Infer.contract;
+  mir : Prover_tree.contract_part;
+  default_graphs : Mir.code Mir.default list;
+}
 
 let contract : contract Tracker.fact =
   Tracker.make_fact ~stage:Check_contract ~table:"contract" ~id_column:"definition" ~fixed:[]
-    ~groups:[ (Contract_mir, [ "mir" ]); (Contract, [ "checked" ]) ]
-    ~encode:(fun { checked; mir } -> [ Tracker.marshal mir; Tracker.marshal checked ])
+    ~groups:
+      [ (Default_graphs, [ "defaults" ]); (Contract_mir, [ "mir" ]); (Contract, [ "checked" ]) ]
+    ~encode:(fun { checked; mir; default_graphs } ->
+      [ Tracker.marshal default_graphs; Tracker.marshal mir; Tracker.marshal checked ])
     ~decode:(fun cells ->
-      { mir = Tracker.unmarshal cells.(0); checked = Tracker.unmarshal cells.(1) })
+      {
+        default_graphs = Tracker.unmarshal cells.(0);
+        mir = Tracker.unmarshal cells.(1);
+        checked = Tracker.unmarshal cells.(2);
+      })
 
 let checked_contract : Infer.contract Tracker.view =
   Tracker.make_view ~stage:Check_contract ~table:"contract" ~id_column:"definition" ~fixed:[]
     ~target:Contract ~columns:[ "checked" ] ~decode:(fun cells -> Tracker.unmarshal cells.(0))
 
-let contract_mir : Mir.contract_part Tracker.view =
+let default_graphs : Mir.code Mir.default list Tracker.view =
+  Tracker.make_view ~stage:Check_contract ~table:"contract" ~id_column:"definition" ~fixed:[]
+    ~target:Default_graphs ~columns:[ "defaults" ] ~decode:(fun cells ->
+      Tracker.unmarshal cells.(0))
+
+let contract_mir : Prover_tree.contract_part Tracker.view =
   Tracker.make_view ~stage:Check_contract ~table:"contract" ~id_column:"definition" ~fixed:[]
     ~target:Contract_mir ~columns:[ "mir" ] ~decode:(fun cells -> Tracker.unmarshal cells.(0))
 
@@ -129,7 +149,7 @@ let decode_boolean : Store.cell -> bool = function
   | Blob _ | Text _ | Null ->
       Compiler_bug.raise_bug ~stage:"Database" "a column that holds a boolean holds none"
 
-type checked_body = { checked : Infer.checked; mir : Mir.body_part }
+type checked_body = { checked : Infer.checked; graph : Mir.body_part; tree : Prover_tree.body_part }
 
 let decode_checked_body offset cells : Infer.checked =
   {
@@ -145,20 +165,27 @@ let body : checked_body Tracker.fact =
   Tracker.make_fact ~stage:Check_body ~table:"body" ~id_column:"definition" ~fixed:[]
     ~groups:
       [
-        (Body_mir, [ "mir" ]);
+        (Body_graph, [ "graph" ]);
+        (Body_tree, [ "tree" ]);
         (Body_form, [ "form"; "tables" ]);
         (Ownership_modes, [ "places_without_keyword"; "mode_keywords" ]);
       ]
-    ~encode:(fun ({ checked; mir } : checked_body) ->
+    ~encode:(fun ({ checked; graph; tree } : checked_body) ->
       [
-        Tracker.marshal mir;
+        Tracker.marshal graph;
+        Tracker.marshal tree;
         Tracker.marshal checked.form;
         Tracker.marshal checked.tables;
         Tracker.marshal checked.places_without_keyword;
         Tracker.marshal checked.mode_keywords;
       ])
     ~decode:(fun cells ->
-      ({ mir = Tracker.unmarshal cells.(0); checked = decode_checked_body 1 cells } : checked_body))
+      ({
+         graph = Tracker.unmarshal cells.(0);
+         tree = Tracker.unmarshal cells.(1);
+         checked = decode_checked_body 2 cells;
+       }
+        : checked_body))
 
 let make_body_view target columns decode =
   Tracker.make_view ~stage:Check_body ~table:"body" ~id_column:"definition" ~fixed:[] ~target
@@ -172,8 +199,11 @@ let checked_body : Infer.checked Tracker.view =
 let body_form : Core.t Tracker.view =
   make_body_view Body_form [ "form" ] (fun cells -> Tracker.unmarshal cells.(0))
 
-let body_mir : Mir.body_part Tracker.view =
-  make_body_view Body_mir [ "mir" ] (fun cells -> Tracker.unmarshal cells.(0))
+let body_graph : Mir.body_part Tracker.view =
+  make_body_view Body_graph [ "graph" ] (fun cells -> Tracker.unmarshal cells.(0))
+
+let body_tree : Prover_tree.body_part Tracker.view =
+  make_body_view Body_tree [ "tree" ] (fun cells -> Tracker.unmarshal cells.(0))
 
 let ownership_modes :
     ((Syntax.id * Language.Mode.t) list * (Source.node_id * Source.node_id) list) Tracker.view =

@@ -174,7 +174,10 @@ let () =
       | [ "types.unknown_label"; "types.unknown_label" ] -> ()
       | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
   Harness.test "an anonymous tuple pattern with rest is rejected" (fun () ->
-      expect_one_diagnostic Fixtures.Patterns.anonymous_tuple_rest "types.arity")
+      expect_one_diagnostic Fixtures.Patterns.anonymous_tuple_rest "types.arity");
+  Harness.test "an unreachable arm in a transparent proof fn is reported once" (fun () ->
+      expect_one_diagnostic Fixtures.Patterns.transparent_proof_fn_unreachable_arm
+        "patterns.unreachable_arm")
 
 let () =
   Harness.test
