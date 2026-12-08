@@ -5847,3 +5847,13 @@ let () =
       | actual -> Harness.fail "app.main found [%s]" (String.concat "; " actual));
   Harness.test "mutable borrow prophecies prove Option[mut T], tuples, branches, and loops"
     (fun () -> expect_proven Fixtures.Prover.mut_borrow_prophecies)
+
+let () =
+  Harness.test
+    "a write through a borrow of a second `mut` argument does not prove a false value of it"
+    (fun () ->
+      expect_not_proven Fixtures.Prover.write_through_a_borrow_of_a_second_mut_argument
+        "prover.ensures");
+  Harness.test
+    "a method returning a mutable borrow with a cost clause reading result proves without crashing"
+    (fun () -> expect_proven Fixtures.Prover.borrowing_method_cost_reading_result_proves)
