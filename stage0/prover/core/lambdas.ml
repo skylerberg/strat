@@ -190,7 +190,7 @@ let list_captured_locals (written : State.lambda_code) =
     (fun capture ->
       match written.code.locals.(capture).kind with
       | Source { local; _ } -> Some local
-      | Temporary | Lent _ -> None)
+      | Temporary | Alias -> None)
     written.code.captures
 
 let canonicalize_definition parameter_renaming term =
@@ -376,7 +376,7 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
                 Some
                   ( local,
                     Encoding.substitute_type symbolic_state written.code.locals.(capture).type_ )
-            | Source _ | Temporary | Lent _ -> None)
+            | Source _ | Temporary | Alias -> None)
           written.code.captures
       in
       let inside =
@@ -434,9 +434,9 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
             (fun term -> Validity.check_valid exit_ location output_type term ~moment:Lambda_result)
             returned;
           List.iter
-            (fun (local, lent_type, moment) ->
+            (fun (local, borrowed_type, moment) ->
               Option.iter
-                (fun term -> Validity.check_valid exit_ location lent_type term ~moment)
+                (fun term -> Validity.check_valid exit_ location borrowed_type term ~moment)
                 (Locals.find_opt (Core_local local) exit_.locals))
             (List.map
                (fun (_, local, input_type) ->
@@ -547,6 +547,6 @@ let make_passed_values (symbolic_state : State.symbolic_state) ~at (callee : Cal
                  passed_place = None;
                  type_ = Encoding.substitute_type symbolic_state site.type_;
                  term;
-                 is_lent_capture = false;
+                 is_borrowed_capture = false;
                } ))
        values arguments)

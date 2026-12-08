@@ -2,6 +2,7 @@ type t =
   | Shape of Memory_layout.shape
   | Storage of Ground.ty
   | View of Ground.ty
+  | Mut of Ground.ty
   | Handle
   | Shared of Ground.ty
 

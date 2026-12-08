@@ -94,7 +94,7 @@ let check definition (body : Mir.Graph.body) =
       match body.locals.(local).kind with
       | Source { local; _ } -> "source " ^ Option.value (Mir.find_local_name local) ~default:"?"
       | Temporary -> "temporary"
-      | Lent _ -> "lent"
+      | Alias -> "alias"
     in
     let origin =
       Array.fold_left
@@ -173,7 +173,7 @@ let check definition (body : Mir.Graph.body) =
                  }) -> (
               bindings.(bound) <- bindings.(bound) + 1;
               match body.locals.(bound).kind with
-              | Lent _ | Source { mode = Read | Mut; _ } -> ()
+              | Alias | Source { mode = Read | Mut; _ } -> ()
               | Temporary | Source { mode = Own; _ } ->
                   raise_problem "_%d (%s) is bound to a place, and is declared to own its value"
                     bound (describe bound))

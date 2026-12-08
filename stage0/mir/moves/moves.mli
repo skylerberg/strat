@@ -13,7 +13,7 @@ val analyse :
   t
 
 val owns : t -> Mir.local -> bool
-val is_lent_mut : t -> Mir.local -> bool
+val is_borrowed_mut : t -> Mir.local -> bool
 
 type use = {
   place : Mir.place;

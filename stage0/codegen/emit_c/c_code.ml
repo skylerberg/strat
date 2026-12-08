@@ -288,21 +288,16 @@ let render_failure_operand (emission : Emission.t) fc operand =
   | None -> C_runtime.raise_bug "an operand of zero size"
 
 let render_failure_arguments ?(development_only = false) (emission : Emission.t) fc ~message ~length
-    ~site ~reported =
+    ~site =
   [
     render_failure_operand emission fc message;
     render_failure_operand emission fc length;
-    (match reported with
-    | Some (Lowered.Constant (Site reported_site)) ->
-        C_values.render_cast (Text "void *")
-          (Emission.render_site ~development_only emission reported_site)
-    | Some reported -> render_failure_operand emission fc reported
-    | None -> Emission.render_site ~development_only emission site);
+    Emission.render_site ~development_only emission site;
   ]
 
 let render_panic_arguments ?(development_only = false) (emission : Emission.t) fc ~message ~length
-    ~site ~reported ~trace =
-  render_failure_arguments ~development_only emission fc ~message ~length ~site ~reported
+    ~site ~trace =
+  render_failure_arguments ~development_only emission fc ~message ~length ~site
   @ [ render_failure_operand emission fc (Option.value trace ~default:(Lowered.Constant Null)) ]
 
 let render_statement (emission : Emission.t) fc (statement : Lowered.statement) : C_text.t =
@@ -347,7 +342,7 @@ let render_statement (emission : Emission.t) fc (statement : Lowered.statement) 
           | Some (place, _) -> render_assignment place call
           | None -> render_call_statement call)
       | Discarded | Written _ -> render_call_statement call)
-  | Check_obligation { violation; message; site; reported; trace } ->
+  | Check_obligation { violation; message; site; trace } ->
       Development_only
         (render_call_statement
            (render_runtime_call "TRUSS_CHECK_OBLIGATION"
@@ -355,7 +350,7 @@ let render_statement (emission : Emission.t) fc (statement : Lowered.statement) 
               :: render_panic_arguments ~development_only:true emission fc
                    ~message:(Constant (Bytes message))
                    ~length:(Lowered.make_uint64_constant (String.length message))
-                   ~site ~reported ~trace)))
+                   ~site ~trace)))
   | Drop place -> (
       match C_values.render_place emission fc place with
       | None -> C_text.empty
@@ -454,7 +449,7 @@ let render_terminator (emission : Emission.t) fc (terminator : Lowered.terminato
       | None -> render_text_line "return;"
       | Some (text, _) -> render_line (Text "return " ++ text ++ Text ";"))
   | Unreachable -> render_text_line unreachable
-  | Fail { failure; message; length; site; reported; trace } ->
+  | Fail { failure; message; length; site; trace } ->
       if failure = Lowered.Todo then Emission.record_failure emission Todo site;
       let runtime =
         match failure with
@@ -464,9 +459,8 @@ let render_terminator (emission : Emission.t) fc (terminator : Lowered.terminato
       in
       let arguments =
         match (failure, trace) with
-        | Panic, _ -> render_panic_arguments emission fc ~message ~length ~site ~reported ~trace
-        | (Assertion | Todo), None ->
-            render_failure_arguments emission fc ~message ~length ~site ~reported
+        | Panic, _ -> render_panic_arguments emission fc ~message ~length ~site ~trace
+        | (Assertion | Todo), None -> render_failure_arguments emission fc ~message ~length ~site
         | (Assertion | Todo), Some _ ->
             C_runtime.raise_bug "a call chain on a failure that is not a panic"
       in

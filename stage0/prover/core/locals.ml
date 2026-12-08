@@ -9,4 +9,4 @@ end)
 let make_key (infos : Mir.local_info array) local =
   match infos.(local).kind with
   | Source { local = core; _ } -> Core_local core
-  | Temporary | Lent _ -> Mir_local local
+  | Temporary | Alias -> Mir_local local

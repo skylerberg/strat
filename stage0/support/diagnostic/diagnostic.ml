@@ -240,7 +240,6 @@ module Code = struct
     | Needs_owned
     | Data_race
     | Borrow_escapes
-    | Needs_lent_mut
     | Task_outlives_view
     | Undeclared_change
     | Resized_range
@@ -551,7 +550,6 @@ module Code = struct
     | Needs_owned -> "needs_owned"
     | Data_race -> "data_race"
     | Borrow_escapes -> "borrow_escapes"
-    | Needs_lent_mut -> "needs_lent_mut"
     | Task_outlives_view -> "task_outlives_view"
     | Undeclared_change -> "undeclared_change"
     | Resized_range -> "resized_range"
