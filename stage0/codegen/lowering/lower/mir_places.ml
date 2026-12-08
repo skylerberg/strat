@@ -205,6 +205,7 @@ let make_body_frame (state : Lowering.state) ?owner ?returns_into
             match
               (Memory_layout.compute_shape state.context.env ty, (projection : Mir.projection))
             with
+            | Mut_pointer inner, Deref -> Some (Memory_layout.Typed inner)
             | Record fields, Field name -> List.assoc_opt name fields
             | Record fields, Tuple_element index -> List.assoc_opt (string_of_int index) fields
             | Sum variants, Variant_field { variant; field } ->
