@@ -2694,3 +2694,40 @@ let () =
       expect_fine Fixtures.Ownership.range_of_a_field_of_a_temporary_bound_by_let);
   Harness.test "a fieldless variant of a header is a view where a view is expected" (fun () ->
       expect_fine Fixtures.Ownership.fieldless_variant_of_a_header_returned_as_a_view)
+
+let () =
+  Harness.test
+    "a view through a temporary mutable borrow keeps the borrowed place from being assigned"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.view_through_a_temporary_mutable_borrow_kept_while_its_place_is_assigned
+        "ownership.mutated_while_viewed");
+  Harness.test "a lambda that captures a mutable borrow keeps the borrowed place from being moved"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.lambda_capturing_a_mutable_borrow_kept_while_its_owner_is_moved
+        "ownership.conflicting_loan");
+  Harness.test "the scrutinee of a `match mut` cannot be read before its binding is assigned"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.match_mut_scrutinee_viewed_before_its_binding_is_assigned
+        "ownership.conflicting_loan");
+  Harness.test "a generic function cannot read a place while a result that may borrow it is live"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.generic_result_that_may_borrow_mut_kept_while_its_place_is_read
+        "ownership.conflicting_loan");
+  Harness.test "a `provide` body cannot read a place that its temporary implementation borrows"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.place_read_while_a_temporary_implementation_borrows_it_mut
+        "ownership.conflicting_loan");
+  Harness.test "a `concurrent for` cannot pull mutable borrows from a cursor" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.concurrent_for_over_a_cursor_of_mutable_borrows
+        "ownership.data_race");
+  Harness.test
+    "a value of a type parameter that a callee made from a mut borrow of a Plain local cannot be \
+     returned" (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.type_parameter_value_from_a_mut_borrow_of_a_plain_local
+        "ownership.view_escapes")
