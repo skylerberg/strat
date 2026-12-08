@@ -12,7 +12,7 @@ designed to make each of those cheap ([GOALS.md](GOALS.md)).
 - [Lexical elements](#lexical-elements): [Comments](#comments), [Names](#names), [Keywords](#keywords), [Number literals](#number-literals), [String literals](#string-literals), [Rejected sequences](#rejected-sequences), [Line breaks](#line-breaks)
 - [Files and definitions](#files-and-definitions): [Scope](#scope)
 - [Types](#types): [Built-in types](#built-in-types), [Type definitions](#type-definitions), [Tuple types](#tuple-types), [Recursive types](#recursive-types), [Generic parameters](#generic-parameters), [Invariants](#invariants)
-- [Values and ownership](#values-and-ownership): [Parameter modes](#parameter-modes), [Copying](#copying), [Views](#views), [Lending methods](#lending-methods), [Loops](#loops), [Cursors](#cursors), [Lambdas](#lambdas), [Handles](#handles)
+- [Values and ownership](#values-and-ownership): [Parameter modes](#parameter-modes), [Copying](#copying), [Views](#views), [Mutable borrows](#mutable-borrows), [Loops](#loops), [Cursors](#cursors), [Lambdas](#lambdas), [Handles](#handles)
 - [Constants](#constants)
 - [Functions](#functions): [Calls and arguments](#calls-and-arguments), [Explicit type arguments](#explicit-type-arguments), [Conditions](#conditions), [Termination](#termination), [Cost clauses](#cost-clauses), [Function types](#function-types), [Callback contracts](#callback-contracts)
 - [Methods](#methods): [No overloading](#no-overloading)
@@ -62,7 +62,7 @@ obligation or a declared `Panic`. See [Proofs](#proofs).
 semantics. A call can then mutate only its `mut` arguments and state owned
 by the capabilities it `uses`, concurrent code has no data races, and a value
 is freed when its owner's scope ends. The cost is that references cannot be
-stored. Views, lending methods, and cursors fill the roles of stored
+stored in collections or `var` bindings. Views, mutable borrows, and cursors fill the roles of stored
 references. See [Values and ownership](#values-and-ownership).
 
 **Effects are capabilities.** Any impure function must list the capabilities
@@ -337,7 +337,7 @@ signatures it calls (*local reasoning*).
 |---|---|
 | Pass an argument by reference | [Parameter modes](#parameter-modes) and [views](#views) |
 | Return a read-only reference to a part of a value | A returned [view](#views) |
-| Return a mutable reference to a part of a value | [Lending methods](#lending-methods) |
+| Return a mutable reference to a part of a value | [Mutable borrows](#mutable-borrows) |
 | Iterate with an iterator that borrows its collection | [Loops](#loops) by position, and [cursors](#cursors) |
 | Capture a variable in a closure | Capture by view, or lent `mut` for one call through the lambda's `modifies` ([Lambdas](#lambdas)) |
 | Share mutable state between threads | A capability implementation ([Concurrency](#concurrency)) |
@@ -452,57 +452,51 @@ and `clamp`), so views work in `sort`.
 |---|---|
 | Whether a type is a view is inferred from its fields and type arguments. | A view cannot escape inside a record or collection, and only the viewed part needs annotation. |
 | Generic code that stores a value requires `Storable`. | A type parameter may stand for a view; the bound prevents generic code from letting a view escape. |
-| `mut` access is never stored. | It lasts for one call, loop iteration, or `provide mut` block, so ownership checks never track mutable references across statements. |
+| Mutable borrows are never stored in `var`, collections, or `mut` parameters. | Local `let` bindings and finite wrappers (`Option[mut T]`, `(mut A, mut B)`) track exclusive provenance by liveness without lifetime annotations. |
 | A range passes `mut` only to a parameter declared `modifies items[..]`. | A range has no capacity of its own, so `push` would overwrite adjacent elements. `modifies items[..]` guarantees unchanged length so one function serves both lists and ranges. |
 | Read-only arguments ignore `view` when matching parameter types: at the top level for every type, and inside a type argument only for a header. | A view of a header shares the header's layout and read-only parameters cannot mutate, drop, or store it, letting `view String` look up `Map[String, Int64]` without allocating. A view of another type inside a type argument is a pointer, so `List[view Declaration]` is laid out unlike `List[Declaration]`. |
 | A place of a header type at an undecided type parameter infers a view (e.g., `Some(names[0])`). | Moving the place is illegal; inferring a zero-cost tracked view avoids requiring `copy()` unless ownership is declared. A place of another type is not inferred as a view, because its view inside a type argument is a pointer, so an inferred `Option[view Cell]` would not pass where a read-only `Option[Cell]` is expected. |
 | A parameter declared `T` is borrowed for the call; `view T` may be stored in the result. | Most functions only read arguments, so `T` promises nothing stays borrowed while `view T` alerts the caller's ownership check. |
 
-### Lending methods
+### Mutable borrows
 
-Rules: [Lending methods](SPECIFICATION.md#lending-methods),
+Rules: [Mutable borrows](SPECIFICATION.md#mutable-borrows),
 [Indexing](SPECIFICATION.md#indexing).
 
-A method cannot return `mut` access to a part of `self`, because `mut`
-access is never stored, and `scores[i] += 1` needs that access. A lending
-method lends the part to the caller instead, for the rest of the caller's
-statement. Mutating an element of a type other than a `List` or an `Array`
-calls a lending method of the trait `core.IndexMut`, so a user's collection
-gets the syntax of a `List`.
+A function or method returns exclusive mutable access to a part of its `mut`
+parameters using the type `mut T` (or a finite wrapper such as `Option[mut T]`
+or `(mut A, mut B)`) with ordinary `->` return syntax. Mutating an element of a
+type other than a `List` or an `Array` calls `core.IndexMut.at_mut`, which
+returns `mut Self.Output`, so user collections get the same indexing syntax as
+`List`.
 
-**Only `mut` access is lent.** Read access is a returned view, which lasts
-as long as the caller uses it rather than one statement, and which a `let`,
-a record field, or a loop can hold. Two mechanisms for read access would
-make every API choose between them, and the statement-scoped one forced
-callers to copy whatever they wanted to keep.
+**No lifetime annotations are required.** Because mutable borrows cannot be
+stored in `var`, collections, `Shared`, `indirect` variants, or parameters, a
+returned mutable borrow always originates from the callee's `mut` parameters.
+The caller's ownership check tracks exclusive provenance by liveness (non-lexical
+lifetimes) and locks every `mut` argument of the call (narrowed by `modifies`)
+until the returned borrow's last use.
 
-**A lent part is a place of the first parameter.** Lending a constructed
-value, such as `Some(mut self.items[0])`, would need code after the lend to
-write the caller's changes back into the places it was built from. Since a
-lent part is a place, a lending call compiles to a call that returns a
-pointer to it.
+**No code of the callee runs after return.** Swift's `_read` and `_modify`
+accessors suspend as coroutines and resume after the caller's access ends.
+Truss avoids coroutines because a reader would have to follow code running after
+the call, and both ownership checking and proof obligations would need rules for
+early exits while suspended. Types that must update derived state on assignment
+take the new value directly, as `IndexAssign.assign` does for `bits[i] = true`.
 
-**No code of a lending method runs after the lend.** Swift's `_read` and
-`_modify` accessors also lend a part for one access, but they are
-coroutines: the accessor suspends at the lend and resumes when the access
-ends, so it can, for example, update a cached total. Truss gives up the
-resumption for two reasons:
-
-1. A reader of a call would have to follow code that runs after the
-   caller's statement.
-2. The ownership check and the prover would need rules for a statement that
-   exits early while the accessor is suspended.
-
-The cost falls on a type that must update other state when a part is
-mutated. Such a type takes the new value in an ordinary method, as
-`IndexAssign.assign` does for `bits[i] = true`.
+**Prophecy encoding in proofs.** The prover encodes `mut T` as a pair
+`(current: T, final: T)`. Creating a mutable borrow allocates a fresh prophecy
+for `final` and writes it to the borrowed place immediately; ending the borrow
+checks type invariants on `current` and assumes `final == current`. This
+handles local `let` borrows, reborrows, `Option[mut T]`, tuples, branches, and
+loops in one unified model.
 
 | Rule | Reason |
 |---|---|
-| Reading an element and mutating it in place are separate traits, `Index` and `IndexMut`. | A packed collection such as `BitSet` has no place to lend `mut`; it implements `Index` and `IndexAssign`. |
-| A method lends a place of its first parameter, never a value it built or a part of an owned local. | The method's stack frame need not outlive the call, so it compiles as an ordinary function that returns a pointer and supports recursion. |
-| A lending call lends its whole receiver. | The method was proven assuming nothing else accesses `self` while the part is lent. |
-| An element or range of a `List` or `Array` is a place, not a lending call. | A lending call locks its whole receiver; treating elements as places lets disjoint elements such as `mut items[0]` and `items[1]` pass side by side. |
+| Reading an element and mutating it in place are separate traits, `Index` and `IndexMut`. | A packed collection such as `BitSet` has no place to borrow `mut`; it implements `Index` and `IndexAssign`. |
+| A function returning `mut T` borrows only from its `mut` parameters, never from locals or temporaries. | The callee's stack frame need not outlive the call, so it compiles to an ordinary function returning a pointer (`T *`, with null-pointer niche optimization for `Option[mut T]`). |
+| A call returning `Holds_mut` exclusively locks all of its `mut` arguments (or their `modifies` parts) until the borrow's last use. | Without lifetime annotations, the caller conservatively assumes the borrow may point into any `mut` argument. |
+| An element or range of a `List` or `Array` is a place, not an `IndexMut` call. | Treating elements as places lets disjoint elements such as `mut items[0]` and `items[1]` be borrowed simultaneously when proven distinct. |
 
 ### Loops
 
@@ -514,7 +508,7 @@ returns. The
 alternative is a generator: a method that is suspended between
 iterations. A generator keeps its locals alive across the loop's body, and
 it needs rules for the code that runs when the loop exits early. That is
-the coroutine that lending methods avoid.
+the coroutine that mutable borrows avoid.
 
 In a loop by position, the collection's code runs only inside `count` and
 `element`. A loop over a `List` or an `Array` calls no
@@ -534,7 +528,7 @@ positions. [Cursors](#cursors) cover both cases.
 | Rule | Reason |
 |---|---|
 | `for` loops dispatch through `Iterable`, `IterableMut`, and `IntoCursor`, never by method name. | Trait bounds let generic code loop over type parameters, inherit `map`/`filter`/`fold`, and rely on the trait contracts. |
-| Viewing elements and lending them `mut` are separate traits, `Iterable` and `IterableMut`. | A packed collection such as `BitSet` has no place to lend `mut`. |
+| Viewing elements and borrowing them `mut` are separate traits, `Iterable` and `IterableMut`. | A packed collection such as `BitSet` has no place to borrow `mut`. |
 | Consuming a collection is a separate trait, `IntoCursor`, with `type Cursor: Cursor`. | Views such as `view List` or `Keys` are iterable without owning elements to yield, while `Heap` yields owned elements without positions. |
 
 ### Cursors
@@ -1574,7 +1568,7 @@ heap or temporal models and are intentionally omitted:
 |---|---|
 | Capability state across calls (e.g., a monotonic counter or channel message order) | Modeling cross-call state requires ghost state or tracked permissions, as in Verus or Iris. Truss proves only each shared type's invariant across individual updates ([Shared state](#shared-state)). |
 | Stored `mut` access (mutable cursors, returned mutable views, or records holding them) | [Views](#views): `mut` access is never stored. |
-| Code that runs after a lend | [Lending methods](#lending-methods) |
+| Code that runs after a borrow ends | [Mutable borrows](#mutable-borrows) |
 
 ## Unfinished code
 
@@ -1703,7 +1697,7 @@ hashes are equal.
 | `encoding` and its laws belong to `Encode`, a trait of their own. | A recursive type's `encoding` calls `encoding` on its parts, which assumes the laws of their impl. If those laws were `Hash`'s, they would depend on the contract of `hash`, and the contract of `hash` reads `encoding`: a circular proof. `Ordered` and `Equal` are separate traits for the same reason. |
 | Each home slot has its own overflow tree. | A search walks only the tree of its key's home, whose keys all collide with that key, so its cost depends on how many keys share the home and not on every key that overflowed. Under a seeded hash the expected number of keys that share a home is constant, which an expected cost needs. Growth splits each tree by the one hash bit that separates its two new homes and rebuilds balanced trees from the sorted halves, in time linear in the tree and with no call of `hash` or `tiebreak`, so insertion keeps its amortized cost. |
 | `tiebreak` is not `Ordered.compare`. | `Ordered` gives a type `<` and `sort`, an order that callers observe. A key needs only some order, so a type does not gain `<` to be a key. |
-| `Map` stores keys and values in separate lists. | Lending a value `mut` (such as from `get_or_insert`) leaves the key list untouched, preserving the hash index invariant automatically. |
+| `Map` stores keys and values in separate lists. | Returning a mutable borrow of a value (such as from `get_mut` or `get_or_insert`) leaves the key list untouched, preserving the hash index invariant automatically. |
 | `retain` on `Map` and `SortedMap` passes key and value as two parameters. | `Map` has no `Entry` struct to lend, avoiding copies and sharing one callback shape across both map types. |
 
 ### Conventions
@@ -1792,7 +1786,7 @@ ARM64 program targets ARMv8.0 on Linux and Apple silicon on macOS.
 | Type aliases | A type name always means one type. |
 | A garbage collector, lifetimes, stored references, and mutable global state | [Values and ownership](#values-and-ownership) |
 | Destructors | [Handles](#handles) |
-| Generators and coroutines | [Lending methods](#lending-methods) and [Loops](#loops) |
+| Generators and coroutines | [Mutable borrows](#mutable-borrows) and [Loops](#loops) |
 | Stored closures that mutate captured variables, trailing lambdas, short lambda forms, and implicit lambda parameters | [Lambdas](#lambdas) |
 | Overloading (by parameter type or receiver mode) | [No overloading](#no-overloading) |
 | `into()` | Rust infers the target of `into()` from context, which is a common source of inference failures. A conversion names its target, as in `Int64.from_integer(count)`. |

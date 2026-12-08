@@ -124,6 +124,9 @@ let rec parse_type_expression cursor : Syntax.type_expression =
   | Keyword View, _, _ ->
       Cursor.advance cursor;
       Atoms.make_type_node cursor start (View_type (parse_type_expression cursor))
+  | Keyword Mut, _, _ ->
+      Cursor.advance cursor;
+      Atoms.make_type_node cursor start (Mut_type (parse_type_expression cursor))
   | Punctuation (Open Paren), _, _ -> parse_parenthesized_type cursor
   | Upper _, Punctuation Dot, Upper _ ->
       let parameter = Atoms.make_name cursor (Cursor.take cursor) in

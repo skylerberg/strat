@@ -200,6 +200,8 @@ type view_by_value = Wrapper of Types.parameter list | Header
 val list_held_parameters : Types.type_interface -> Types.parameter list
 val classify_view_by_value : Lookups.t -> Path.t -> view_by_value option
 val is_view : Lookups.t -> list_bounds:bounds -> Types.ty -> bool
+val holds_mut : Lookups.t -> list_bounds:bounds -> Types.ty -> bool
+val find_invalid_mut_container : Lookups.t -> list_bounds:bounds -> Types.ty -> Types.ty option
 val holds_function : Lookups.t -> list_bounds:bounds -> Types.ty -> bool
 val holds_array : Lookups.t -> Types.ty -> bool
 val holds_function_accepting : Lookups.t -> Types.function_type -> Types.ty -> bool

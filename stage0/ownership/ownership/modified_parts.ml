@@ -186,7 +186,5 @@ let check_ranges (context : Context.context) (tree : Mir.t) =
   in
   Mir.iter_code
     (fun (statement : Mir.statement) ->
-      match statement.kind with
-      | Basic (Call { call; _ } | Lend { call; _ }) -> check_call call
-      | _ -> ())
+      match statement.kind with Basic (Call { call; _ }) -> check_call call | _ -> ())
     tree

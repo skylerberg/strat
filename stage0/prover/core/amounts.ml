@@ -373,7 +373,7 @@ let is_static ~has_own_generics (amount : Mir.formula) =
     (not !reads_a_parameter)
     && not
          (Contracts.mentions_specification amount (function
-           | Result | Entry _ | Visited | Final_result | Ghost _ -> true
+           | Result | Entry _ | Visited | Final _ | Ghost _ -> true
            | Identical _ | Applied _ | Method_cost _ | Map _ | Quantified _ | Ghost_call _ -> false))
 
 let find_static_bound (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)
@@ -442,7 +442,7 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
       Contracts.find_source symbolic_state.environment.lookups path,
       Mir.read_code symbolic_state.environment.lookups.mir path )
   with
-  | false, Types.Returns declared_output, Some (source, _, _), Some { form = code; _ } -> (
+  | false, declared_output, Some (source, _, _), Some { form = code; _ } -> (
       let counter = Costs.make_operand_counter metric in
       let base = make_static_state symbolic_state source ~substitution in
       let result_type = Types.substitute_erased substitution declared_output in

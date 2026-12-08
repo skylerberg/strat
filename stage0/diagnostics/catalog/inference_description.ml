@@ -663,8 +663,8 @@ let describe : Inference.t -> Nodes.description = function
   | Final_misused { at = origin } ->
       make Not_callable (Build.at origin)
         (say
-           "`final` takes the part that a lending method lends: `final(result)` is that part as \
-            the caller left it.")
+           "`final` takes a mutable borrow: `final(value)` is the borrowed value when the borrow \
+            ends.")
   | Identical_arity { at = origin; given } ->
       make
         (if given < 2 then Missing_argument else Too_many_arguments)
@@ -969,25 +969,25 @@ let describe : Inference.t -> Nodes.description = function
   | Method_as_field { at = origin; name } ->
       make Not_a_value (Build.at origin)
         (say (Printf.sprintf "`%s` is a method, so it is called: `%s()`." name name))
-  | Lending_function_value { at = origin } ->
-      make Not_a_value (Build.at origin)
-        [
-          Text "`";
-          Build.quote origin;
-          Text
-            "` lends a part, and a function value cannot lend. Call it where the part is used, or \
-             write a lambda that returns a copy of the part.";
-        ]
   | View_passed_mut { at = origin } ->
       make Wrong_mode (Build.at origin)
         (say
            "This is a view, and a view is read-only, so it cannot be passed `mut`. Pass the place \
             that it views.")
-  | Lent_value { at = origin } ->
-      make Lent_value (Build.at origin)
+  | Mut_var { at = origin; type_ } ->
+      make Misplaced_mut (Build.at origin)
         (say
-           "A lending method lends `mut` access to a place of its first parameter, and this is a \
-            value. Lend each place from a method of its own, or return the value with `->`.")
+           (Printf.sprintf
+              "A `var` cannot have type `%s`, which holds a mutable borrow. Bind it with `let` \
+               instead; you can still mutate through the borrow."
+              (Types.show type_)))
+  | Mut_in_container { at = origin; type_ } ->
+      make Misplaced_mut (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` cannot hold a mutable borrow. A mutable borrow may live only in locals, \
+               tuples, and finite wrappers such as `Option` or `Result`."
+              (Types.show type_)))
   | View_receiver { at = origin; name; receiver } ->
       make Wrong_receiver (Build.at origin)
         (say

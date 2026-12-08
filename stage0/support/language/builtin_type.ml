@@ -17,6 +17,7 @@ type t =
   | Array
   | Storage
   | View
+  | Mut
   | Handle
   | Shared
 
@@ -40,6 +41,7 @@ let all =
     Array;
     Storage;
     View;
+    Mut;
     Handle;
     Shared;
   ]
@@ -63,6 +65,7 @@ let show = function
   | Array -> "Array"
   | Storage -> "Storage"
   | View -> "View"
+  | Mut -> "Mut"
   | Handle -> "Handle"
   | Shared -> "Shared"
 

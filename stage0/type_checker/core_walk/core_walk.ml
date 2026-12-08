@@ -14,9 +14,9 @@ let compute_place_type : Core.place -> Types.ty = function
   | Constant { type_; _ }
   | Field { type_; _ }
   | Element { type_; _ }
-  | Range { type_; _ } ->
+  | Range { type_; _ }
+  | Deref { type_; _ } ->
       type_
-  | Lent value -> Types.strip_view value.type_
   | Temporary value -> value.type_
 
 let compute_place_origin : Core.place -> Core.origin = function
@@ -24,9 +24,10 @@ let compute_place_origin : Core.place -> Core.origin = function
   | Constant { origin; _ }
   | Field { origin; _ }
   | Element { origin; _ }
-  | Range { origin; _ } ->
+  | Range { origin; _ }
+  | Deref { origin; _ } ->
       origin
-  | Lent value | Temporary value -> value.origin
+  | Temporary value -> value.origin
 
 let rec walk_place visit core_place =
   visit.place core_place;
@@ -40,7 +41,7 @@ let rec walk_place visit core_place =
       walk_place visit base;
       visit.expression start;
       Option.iter visit.expression stop
-  | Lent call -> visit.expression call
+  | Deref { base; _ } -> walk_place visit base
   | Temporary value -> visit.expression value
 
 let walk_operand_children visit = function
@@ -63,10 +64,10 @@ let walk_loop_clause_children visit (written : Core.loop_clause Core.conditional
 let walk_expression_children visit (node : Core.expression) =
   match node.kind with
   | Integer _ | Float _ | Boolean _ | Literal _ | Function_value _ | Value_parameter _ | Break
-  | Continue | Todo | Unreachable | Result | Current_target | Visited | Final_result | Method_cost _
-    ->
+  | Continue | Todo | Unreachable | Result | Current_target | Visited | Method_cost _ ->
       ()
-  | Use core_place -> walk_place visit core_place
+  | Use core_place | Borrow_mut core_place -> walk_place visit core_place
+  | Final value -> visit.expression value
   | Copy value -> walk_operand_children visit value
   | Lambda { parameters; body; _ } ->
       List.iter visit.pattern parameters;
@@ -172,7 +173,6 @@ let walk_statement_children visit (node : Core.statement) =
   | Concurrent branches -> List.iter visit.statement branches
   | Proof body -> walk_block_children visit body
   | Assert { condition = { value; _ }; _ } -> visit.expression value
-  | Yield part -> walk_place visit part
 
 let walk_pattern_children visit (node : Core.pattern) =
   match node.kind with
@@ -329,8 +329,7 @@ let compute_tasks_use ?(read_solved = fun (_ : int) : Types.capability_set -> Ty
           match node.kind with
           | Concurrent _ | For { mode = Concurrent; _ } -> usage := Uses_tasks
           | For { mode = Sequential; _ }
-          | Let _ | Evaluate _ | Assign _ | Compound_assign _ | While _ | Proof _ | Assert _
-          | Yield _ ->
+          | Let _ | Evaluate _ | Assign _ | Compound_assign _ | While _ | Proof _ | Assert _ ->
               ());
     }
     body;

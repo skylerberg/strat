@@ -9,7 +9,6 @@ val resolve_trait_method :
   Path.t * Ground.instantiation
 
 val pass : Lowering.state -> Language.Mode.t -> Ground.ty -> Lowered.place -> Lowered.operand option
-val raise_lending_capability_method : Path.t -> string -> 'a
 val lookup_capability_method : Definitions.context -> Path.t -> string -> int * Types.signature
 
 val make_entry_signature :
@@ -30,7 +29,7 @@ type capture = { place : Lowered.place; type_ : Ground.ty; is_writable : bool }
 val lower_nested_function :
   Lowering.state ->
   function_type:Ground.function_type ->
-  output:Types.result option ->
+  output:Types.ty option ->
   captures:capture list ->
   body:
     (Lowering.state ->
@@ -65,7 +64,6 @@ val lower_item_call :
   signature:Types.signature ->
   substitution:Types.substitution ->
   arguments:(Language.Mode.t * Ground.ty * Lowered.place) list ->
-  ?lending:Lowered.operand list ->
   destination:Lowered.place ->
   site:Lowered.site option ->
   unit ->

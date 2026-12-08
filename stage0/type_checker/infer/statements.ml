@@ -70,7 +70,13 @@ and check_statement ~(check_expression : State.check_expression) state env
       in
       if is_var then begin
         State.reject_in_formula state env (Written written.id) Var_binding;
-        Modes.note_owned_value state env value
+        Modes.note_owned_value state env value;
+        State.check_when_final state (fun () ->
+            let final_type = State.finalize_type state type_ in
+            if
+              State.decide_property state Interface.Properties.Holds_mut final_type
+              = Interface.Properties.Holds
+            then State.report state (Mut_var { at = Written written.id; type_ = final_type }))
       end;
       (match else_ with
       | Some block -> (
@@ -79,8 +85,17 @@ and check_statement ~(check_expression : State.check_expression) state env
           | Types.Never -> ()
           | _ -> State.report state (Let_else_falls_through { at = Written block.id }))
       | None -> ());
+      let destructures_mut_borrow =
+        (not is_var)
+        && Places.is_mut_typed state.State.tables value
+        &&
+        match written_pattern.kind with
+        | Variant _ | Record _ | Tuple _ | Literal _ -> true
+        | _ -> false
+      in
       let mode =
         if is_var then Language.Mode.Own
+        else if destructures_mut_borrow then Language.Mode.Read
         else if Places.is_borrowed state.State.resolved state.State.tables value then
           Language.Mode.Read
         else Language.Mode.Own
@@ -344,11 +359,15 @@ and find_elements_loop state ~cause ~at type_ (mode : Language.Mode.t) =
   let required = match element_method with Some (trait, _) -> trait | None -> iterable in
   if require_if_implemented state ~cause type_ required then
     let element = Solver.resolve_associated_type state type_ iterable Iterable_element_type ~at in
-    let is_lending = mode = Mut in
+    let call_result =
+      match mode with
+      | Mut -> Types.make_mut element
+      | Read | Own -> State.normalize state (Types.make_view element)
+    in
     let bound_element =
-      match element_method with
-      | Some _ when not is_lending -> State.normalize state (Types.make_view element)
-      | Some _ | None -> element
+      match (element_method, mode) with
+      | Some _, (Read | Own) -> call_result
+      | Some _, Mut | None, _ -> element
     in
     Some
       ( Tables.Elements
@@ -361,8 +380,7 @@ and find_elements_loop state ~cause ~at type_ (mode : Language.Mode.t) =
               | None -> Sequence_element
               | Some (trait, method_) ->
                   From_call
-                    (Tables.make_method_call ~is_lending trait method_ ~self_type:type_
-                       ~result:bound_element []));
+                    (Tables.make_method_call trait method_ ~self_type:type_ ~result:call_result []));
             mode;
           },
         bound_element,

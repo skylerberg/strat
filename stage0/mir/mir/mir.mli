@@ -3,7 +3,6 @@ include module type of struct
 end
 
 module Graph = Graph
-module Lent_roots = Lent_roots
 
 include module type of struct
   include Walk

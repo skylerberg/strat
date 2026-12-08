@@ -54,10 +54,11 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
           {
             root = Local local;
             steps =
-              List.map
+              List.filter_map
                 (function
-                  | Mir.Field field | Variant_field { field; _ } -> Place.Field field
-                  | Mir.Tuple_element index -> Place.Tuple_element index
+                  | Mir.Field field | Variant_field { field; _ } -> Some (Place.Field field)
+                  | Mir.Tuple_element index -> Some (Place.Tuple_element index)
+                  | Mir.Deref -> None
                   | Element _ | Range _ ->
                       Compiler_bug.raise_bug ~stage:"Ownership"
                         "a moved path through an element or a range")
@@ -165,8 +166,7 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
                     Moves.find_possibly_empty moves branch_entry moved = None)
                   (fun ~moved place -> Not_reinitialized_in_branch { moved; place }))
             concurrent_branches
-      | Goto _ | Branch _ | For _ | Fork _ | Yield _ | Cancel _ | Unreachable | Written_unreachable
-      | Todo ->
+      | Goto _ | Branch _ | For _ | Fork _ | Cancel _ | Unreachable | Written_unreachable | Todo ->
           ())
     body.blocks
 

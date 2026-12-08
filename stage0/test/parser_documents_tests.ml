@@ -111,7 +111,6 @@ let rejected_by_both =
     ("`self` in a function that is not a method", "fn f(self) {}\n", "parser.misplaced_self");
     ("`self` after another parameter", "fn T.f(a: A, self) {}\n", "parser.misplaced_self");
     ("`self` in a capability's method", "capability C {\n  fn f(self)\n}\n", "parser.misplaced_self");
-    ("`lends` without `mut`", "fn T.f(self) lends T { todo }\n", "parser.lends_without_mut");
     ("a misspelled resource in a `cost` clause", "fn f() cost tme O(1) {}\n", "parser.cost_word");
     ( "`potential` in a function's `cost`",
       "fn f() cost potential 1 {}\n",

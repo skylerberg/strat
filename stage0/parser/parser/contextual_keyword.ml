@@ -27,7 +27,6 @@ type t =
   | Derives
   | Ensures
   | Invariant
-  | Lends
   | Modifies
   | Requires
   | Unless
@@ -63,7 +62,6 @@ let spellings =
       ("derives", Derives);
       ("ensures", Ensures);
       ("invariant", Invariant);
-      ("lends", Lends);
       ("modifies", Modifies);
       ("requires", Requires);
       ("unless", Unless);

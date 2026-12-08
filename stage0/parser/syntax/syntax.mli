@@ -26,6 +26,7 @@ and type_kind =
   | Function_type of function_type
   | Tuple_type of type_expression list
   | View_type of type_expression
+  | Mut_type of type_expression
   | Type_error
 
 and path_type = { path : path; arguments : type_argument list; id : id }
@@ -238,15 +239,13 @@ and parameter_kind =
     }
   | Parameter_error
 
-type result = Returns of type_expression | Lends of type_expression
-
 type signature = {
   is_proof_fn : bool;
   is_transparent : bool;
   name : definition_name;
   generics : generic_parameter list;
   parameters : parameter list;
-  result : result option;
+  result : type_expression option;
   clauses : clause list;
 }
 

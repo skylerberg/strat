@@ -1800,7 +1800,7 @@ let () =
               Harness.expect_strings
                 ~expected:[ "app.main.First"; "app.main.Second" ]
                 (List.map Path.show types)
-          | Ok _ | Error (Unsupported _) -> Harness.fail "the key names no type defined as todo"));
+          | Ok _ -> Harness.fail "the key names no type defined as todo"));
   Harness.test
     "an edit to a function and to one that it reaches through an unchanged function lowers both"
     (fun () ->

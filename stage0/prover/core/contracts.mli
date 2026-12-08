@@ -45,7 +45,6 @@ val find_integer_literal : Mir.formula -> Z.t option
 val mentions_specification : Mir.formula -> (Mir.specification -> bool) -> bool
 val mentions_result : Mir.formula -> bool
 val mentions_visited : Mir.formula -> bool
-val mentions_final_result : Mir.formula -> bool
 val find_promiser : State.source -> Path.t
 
 val make_entry_state :

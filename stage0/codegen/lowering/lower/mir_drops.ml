@@ -100,7 +100,8 @@ let rec drop_path state (path : Moves.path) =
                       | Tuple_element index -> Printf.sprintf ".%d" index
                       | Variant_field { variant; field } -> Printf.sprintf ".(%s).%s" variant field
                       | Element _ -> "[_]"
-                      | Range _ -> "[_.._]")
+                      | Range _ -> "[_.._]"
+                      | Deref -> ".*")
                     path.projections))
       in
       Emit_c.Ir_builder.emit_when state.builder (Holds (Copy flag)) (fun () -> drop_held state path)

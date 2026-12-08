@@ -27,13 +27,12 @@ let list_nested_blocks (statement : Tree.statement) : Tree.block list =
               ( Operand _ | Operation _ | Compare _ | Not _ | Construct _ | Tuple _ | Array _
               | Is_variant _ | Convert _ | Copy _ | Function_value _ | Lambda _ | Value_parameter _
               | Specification
-                  ( Result | Entry _ | Visited | Final_result | Identical _ | Applied _
-                  | Method_cost _ | Map _ | Ghost_call _ | Ghost _ ) );
+                  ( Result | Entry _ | Visited | Final _ | Identical _ | Applied _ | Method_cost _
+                  | Map _ | Ghost_call _ | Ghost _ ) );
             _;
           }
-      | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _
-      | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
-  | Yield _
+      | Call _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
+      | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
   | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) ->
       []
 
@@ -46,7 +45,7 @@ let rec visit_place visit origin (place : Tree.place) =
       | Range { start; stop; _ } ->
           visit_operand visit start;
           Option.iter (visit_operand visit) stop
-      | Field _ | Tuple_element _ | Variant_field _ -> ())
+      | Field _ | Tuple_element _ | Variant_field _ | Deref -> ())
     place.projections
 
 and visit_operand visit : Tree.operand -> unit = function
@@ -86,10 +85,9 @@ let visit_rvalue visit origin (rvalue : Tree.rvalue) =
   | Specification (Quantified { range = Over_range { start; stop; _ }; _ }) ->
       visit_operand start;
       visit_operand stop
+  | Specification (Final operand) -> visit_operand operand
   | Function_value _ | Value_parameter _
-  | Specification
-      (Result | Entry _ | Visited | Final_result | Ghost _ | Quantified { range = Over_type _; _ })
-    ->
+  | Specification (Result | Entry _ | Visited | Ghost _ | Quantified { range = Over_type _; _ }) ->
       ()
 
 let visit_statement_places visit (statement : Tree.statement) =
@@ -101,7 +99,6 @@ let visit_statement_places visit (statement : Tree.statement) =
   | Basic (Call { destination; call }) ->
       Option.iter visit_place destination;
       visit_call visit call
-  | Basic (Lend { call; _ }) -> visit_call visit call
   | Basic (Assert value | Echo value | Loan_start { borrowed = value; _ })
   | Assert_by_bit_vector { condition = value; _ } ->
       visit_operand value
@@ -124,7 +121,6 @@ let visit_statement_places visit (statement : Tree.statement) =
           | Sequence_element { place; _ } -> visit_place place
           | From_call _ -> ())
         elements
-  | Yield part -> visit_operand part
   | Jump (Return returned) -> Option.iter visit_operand returned
   | Jump (Cancel { returned; _ }) -> Option.iter (fun (value, _) -> visit_operand value) returned
   | Jump (Break | Continue | Unreachable | Written_unreachable | Todo)
@@ -147,10 +143,8 @@ let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
       | Basic (Proof nested | Evaluated_assert nested) ->
           visit_nested ~on_locals ~on_value visit nested
       | While { loop; _ } | For { loop; _ } -> visit_loop ~on_locals ~on_value visit loop
-      | Basic
-          ( Assign _ | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _
-          | Loan_end _ )
-      | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _ ->
+      | Basic (Assign _ | Call _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
+      | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Jump _ ->
           ());
       List.iter (visit_block ~on_locals ~on_value visit) (list_nested_blocks statement))
     block.statements;
@@ -250,7 +244,7 @@ let iter_formula_locals visit formula =
 
 let rec list_leading_fields : Tree.projection list -> string list = function
   | Field field :: projections -> field :: list_leading_fields projections
-  | (Tuple_element _ | Variant_field _ | Element _ | Range _) :: _ | [] -> []
+  | (Tuple_element _ | Variant_field _ | Deref | Element _ | Range _) :: _ | [] -> []
 
 let append_fields (place : Tree.place) fields =
   { place with projections = place.projections @ List.map (fun field -> Tree.Field field) fields }
@@ -271,7 +265,7 @@ let classify_changed_part (changed : changed) =
     match List.drop (List.length fields) changed.place.projections with
     | [] -> changed.is_elements
     | (Element _ | Range _) :: _ -> true
-    | (Field _ | Tuple_element _ | Variant_field _) :: _ -> false )
+    | (Field _ | Tuple_element _ | Variant_field _ | Deref) :: _ -> false )
 
 let list_parameter_arguments (call : Tree.call) =
   List.filter (fun (argument : Tree.argument) -> not argument.is_lent_capture) call.arguments
@@ -310,52 +304,65 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
       call.arguments
   in
   let note_local origin local = note origin { Tree.root = Local local; projections = [] } in
+  let note_mut_borrow origin = function
+    | Tree.Borrow { place; mode = Language.Mode.Mut; _ } -> note origin place
+    | Borrow { mode = Read | Own; _ } | Use _ | Take _ | Immediate _ -> ()
+  in
   let rec visit (block : Tree.block) =
     List.iter
       (fun (statement : Tree.statement) ->
         let origin = statement.origin in
         (match statement.kind with
-        | Basic (Assign { target; value = Operand (Borrow { place; mode = Language.Mode.Mut; _ }) })
-          ->
+        | Basic (Assign { target; value }) -> (
             note origin target;
-            note origin place
-        | Basic (Assign { target; _ }) | Choose { target; _ } -> note origin target
+            match value with
+            | Operand operand -> note_mut_borrow origin operand
+            | Tuple operands | Array operands -> List.iter (note_mut_borrow origin) operands
+            | Construct { fields; _ } -> List.iter (fun (_, op) -> note_mut_borrow origin op) fields
+            | _ -> ())
+        | Choose { target; _ } -> note origin target
         | Basic (Call { destination; call }) ->
             Option.iter (note origin) destination;
             note_arguments origin call
-        | Basic (Lend { call; _ }) -> note_arguments origin call
         | Provide { target; provided; _ } ->
             note origin target;
             List.iter (note origin) (list_mut_provided_places provided)
         | For { iteration = Pull { cursor; next; _ }; _ } -> note_passed origin next 0 cursor
-        | Yield (Borrow { place; _ }) -> note origin place
+        | Jump (Return (Some operand)) -> note_mut_borrow origin operand
         | Jump (Cancel { winner; returned; _ }) ->
             note_local origin winner;
-            Option.iter (fun (_, local) -> note_local origin local) returned
+            Option.iter
+              (fun (operand, local) ->
+                note_mut_borrow origin operand;
+                note_local origin local)
+              returned
         | Basic
             ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
             | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
         | Assert_by_bit_vector _ | While _ | Fork _ | Resume _
         | For { iteration = Range _; _ }
-        | Yield (Use _ | Take _ | Immediate _)
-        | Jump (Return _ | Break | Continue | Unreachable | Written_unreachable | Todo) ->
+        | Jump (Return None | Break | Continue | Unreachable | Written_unreachable | Todo) ->
             ());
         List.iter visit (list_nested_blocks statement))
-      block.statements
+      block.statements;
+    Option.iter
+      (function
+        | Tree.Borrow { place; mode = Language.Mode.Mut; origin; _ } -> note origin place
+        | Borrow { mode = Read | Own; _ } | Use _ | Take _ | Immediate _ -> ())
+      block.value
   in
   List.iter visit blocks;
   List.rev !changed
 
 let find_callee (statement : Tree.statement) : Tree.callee option =
   match statement.kind with
-  | Basic (Call { call; _ } | Lend { call; _ }) -> Some call.callee
+  | Basic (Call { call; _ }) -> Some call.callee
   | For { iteration = Pull { next; _ }; _ } -> Some next
   | Basic
       ( Assign _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
       | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
   | For { iteration = Range _; _ }
-  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _
-    ->
+  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Provide _ | Resume _ | Jump _ ->
       None
 
 let is_in_sequence (place : Tree.place) =
@@ -363,7 +370,7 @@ let is_in_sequence (place : Tree.place) =
     (fun (projection : Tree.projection) ->
       match projection with
       | Element _ | Range _ -> true
-      | Field _ | Tuple_element _ | Variant_field _ -> false)
+      | Field _ | Tuple_element _ | Variant_field _ | Deref -> false)
     place.projections
 
 let extract_operand_type : Tree.operand -> Types.ty = function

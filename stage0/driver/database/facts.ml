@@ -80,13 +80,17 @@ let checked_elaborated =
 let type_facts : Interface.Environment.type_facts Tracker.fact =
   Tracker.make_fact ~stage:Compute_type_facts ~table:"type_facts" ~id_column:"path" ~fixed:[]
     ~groups:
-      [ (Type_facts, [ "generics"; "copyable"; "plain"; "view"; "holds_function"; "contains" ]) ]
+      [
+        ( Type_facts,
+          [ "generics"; "copyable"; "plain"; "view"; "holds_mut"; "holds_function"; "contains" ] );
+      ]
     ~encode:(fun (facts : Interface.Environment.type_facts) ->
       [
         Tracker.marshal facts.generics;
         Tracker.marshal facts.copyable;
         Tracker.marshal facts.plain;
         Tracker.marshal facts.view;
+        Tracker.marshal facts.holds_mut;
         Tracker.marshal facts.holds_function;
         Tracker.marshal facts.contains;
       ])
@@ -96,8 +100,9 @@ let type_facts : Interface.Environment.type_facts Tracker.fact =
         copyable = Tracker.unmarshal cells.(1);
         plain = Tracker.unmarshal cells.(2);
         view = Tracker.unmarshal cells.(3);
-        holds_function = Tracker.unmarshal cells.(4);
-        contains = Tracker.unmarshal cells.(5);
+        holds_mut = Tracker.unmarshal cells.(4);
+        holds_function = Tracker.unmarshal cells.(5);
+        contains = Tracker.unmarshal cells.(6);
       })
 
 let signature_check : unit Tracker.fact =

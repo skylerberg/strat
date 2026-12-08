@@ -21,12 +21,7 @@ type target =
   | Function_value
   | Intrinsic of { operation : Intrinsic.operation; type_arguments : Types.argument list }
 
-type t = {
-  target : target;
-  group_member : Path.t option;
-  is_lending : bool;
-  uses : Types.capability_set;
-}
+type t = { target : target; group_member : Path.t option; uses : Types.capability_set }
 
 let substitute_arguments (symbolic_state : State.symbolic_state) arguments =
   List.map
@@ -184,14 +179,13 @@ let keep_holding_clauses (symbolic_state : State.symbolic_state) (definition : d
         definition.contract;
   }
 
-let resolve (symbolic_state : State.symbolic_state) written ~is_lending ~uses =
+let resolve (symbolic_state : State.symbolic_state) written ~uses =
   {
     target =
       (match resolve_target symbolic_state written with
       | Definition definition -> Definition (keep_holding_clauses symbolic_state definition)
       | (Function_value | Intrinsic _) as target -> target);
     group_member = Cycles.find_group_member symbolic_state written;
-    is_lending;
     uses;
   }
 

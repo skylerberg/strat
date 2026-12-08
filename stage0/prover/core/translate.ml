@@ -81,14 +81,11 @@ let list_parameter_values (parameters : Mir.parameter list) (at : State.symbolic
 let bind_parameter_values (entry : State.symbolic_state) (clauses : State.clauses) ~substitution
     ~list_values ?result (at : State.symbolic_state) =
   let number terms = List.mapi (fun position term -> (position, term)) terms in
-  let inside =
-    Contracts.make_exit_state at clauses
-      ~entries:(number (list_values entry))
-      ~exits:(number (list_values at))
-      ~result:(Option.value result ~default:at.result)
-      ~substitution
-  in
-  Option.fold ~none:inside ~some:(State.with_final_result inside) at.final_result
+  Contracts.make_exit_state at clauses
+    ~entries:(number (list_values entry))
+    ~exits:(number (list_values at))
+    ~result:(Option.value result ~default:at.result)
+    ~substitution
 
 let assume_precondition (start : State.symbolic_state) (source : State.source)
     ~(own : State.clauses) ~(inherited : (State.clauses * State.symbolic_state) option)
@@ -347,7 +344,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
     (contract : Mir.contract) =
   let { environment; signature; is_proof_only; available } = run in
   let lookups = environment.lookups and parameters = contract.parameters in
-  let output = match signature with Some { output = Returns ty; _ } -> Some ty | _ -> None in
+  let output = Option.map (fun (signature : Types.signature) -> signature.output) signature in
   let start =
     bind_parameters
       (State.make_empty_state ~substitution ~is_ghost:is_proof_only ~available environment query
@@ -381,12 +378,6 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
       Obligations.reject start Whole_definition (May_not_return_under_no_allocation This_method)
   | Some _ | None -> ());
   let output = Option.map (Encoding.substitute_type start) output in
-  let start =
-    match signature with
-    | Some { output = Lends part; _ } ->
-        State.with_lent_part_type start (Encoding.substitute_type start part)
-    | Some { output = Returns _; _ } | None -> start
-  in
   (start, output)
 
 let enter_function ~substitution ~condition ?ruled_out (lookups : Lookups.t) (source : State.source)
@@ -515,14 +506,8 @@ let check_ensures entered (symbolic_state : State.symbolic_state) location ~is_c
         case.clauses.ensures)
     entered.cases
 
-let check_lent_part entered ({ lent_state; lent_origin } : State.lent_part) =
-  check_ensures entered lent_state
-    (Facts.locate lent_state lent_origin)
-    ~is_checked:Lending.holds_where_lent ~moment:Where_lent
-
-let bind_returned entered (exit_ : State.function_exit) : State.function_exit =
-  if Option.is_some entered.start.lent_part_type then exit_
-  else { exit_ with symbolic_state = State.with_result exit_.symbolic_state exit_.returned }
+let bind_returned (exit_ : State.function_exit) : State.function_exit =
+  { exit_ with symbolic_state = State.with_result exit_.symbolic_state exit_.returned }
 
 let check_returned_values entered
     ({ symbolic_state; returned; return_origin } : State.function_exit) =
@@ -546,11 +531,8 @@ let check_returned_values entered
     entered.parameters
 
 let check_return entered ({ symbolic_state; returned; return_origin } : State.function_exit) =
-  let lends = Option.is_some entered.start.lent_part_type in
   let exit_location = Facts.locate symbolic_state return_origin in
-  check_ensures entered symbolic_state exit_location
-    ~is_checked:(fun clause -> not (lends && Lending.holds_where_lent clause))
-    ~moment:(if lends then At_lend_end else At_return);
+  check_ensures entered symbolic_state exit_location ~is_checked:(fun _ -> true) ~moment:At_return;
   List.iter
     (fun case ->
       let inside = case.bind_values ~result:returned symbolic_state in
@@ -577,10 +559,9 @@ let translate_run ~substitution ~condition ?ruled_out (lookups : Lookups.t) (sou
       ~lambdas:entered.code.lambdas entered.code.body
   in
   Termination.reject_unreached_calls_without_decrease entered.start;
-  List.iter (check_lent_part entered) (List.rev exits.lends);
   List.iter
     (fun returned ->
-      let returned = bind_returned entered returned in
+      let returned = bind_returned returned in
       check_returned_values entered returned;
       check_return entered returned)
     (List.rev exits.returns);

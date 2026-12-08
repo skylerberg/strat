@@ -68,6 +68,17 @@ let rec check_function_value_call ~(check_expression : State.check_expression) s
               argument.label)
           arguments
       in
+      let check_no_mut_in_parameter (value : Syntax.expression) type_ =
+        State.check_when_final state (fun () ->
+            let type_ = State.normalize state type_ in
+            if
+              (not (Types.contains_unsolved type_))
+              && (not (Types.is_error type_))
+              && State.decide_property state Holds_mut type_ = Holds
+            then
+              State.report state
+                (Interface (Misplaced_mut { at = Written value.id; place = Mut_in_parameter })))
+      in
       let checked =
         List.mapi
           (fun index (argument : Syntax.argument) ->
@@ -76,6 +87,7 @@ let rec check_function_value_call ~(check_expression : State.check_expression) s
               check_passed ~check_expression state env argument.value
                 ~recipient:Catalog.Inference.Function_value ~mode parameter
             in
+            check_no_mut_in_parameter argument.value parameter;
             { Tables.expression = argument.value; core_argument_index = index; mode })
           arguments
       in
@@ -90,7 +102,6 @@ let rec check_function_value_call ~(check_expression : State.check_expression) s
                  arguments = checked;
                  omitted_defaults = [];
                  callee_result = result;
-                 is_lending = false;
                });
           result)
   | Types.Error _ | Types.Hole ->
@@ -108,8 +119,16 @@ and check_argument ~(check_expression : State.check_expression) state env value
 
 and check_passed ~(check_expression : State.check_expression) state env (value : Syntax.expression)
     ~recipient ~(mode : Language.Mode.t) type_ =
+  let accepts_mut_value =
+    mode = Language.Mode.Own
+    &&
+    match Conversions.read_expected_head state type_ with
+    | Types.Variable _ -> true
+    | head -> Types.is_mut head
+  in
   let inner =
     match value.kind with
+    | Mode (Mut, _) when accepts_mut_value -> value
     | Mode (_, inner) when Option.is_none (Places.find_keyword_operation inner) -> inner
     | _ -> value
   in
@@ -311,6 +330,19 @@ and check_arguments ~(check_expression : State.check_expression) state env site
       let parameter = List.nth parameters index in
       let parameter = { parameter with type_ = flatten parameter.type_ } in
       let mode = check_argument ~check_expression state env argument.value parameter in
+      (match site with
+      | Argument_matching.Construction _ -> ()
+      | _ ->
+          State.check_when_final state (fun () ->
+              let type_ = State.finalize_type state parameter.type_ in
+              if
+                (not (Types.contains_unsolved type_))
+                && (not (Types.is_error type_))
+                && State.decide_property state Holds_mut type_ = Holds
+              then
+                State.report state
+                  (Interface
+                     (Misplaced_mut { at = Written argument.value.id; place = Mut_in_parameter }))));
       {
         Tables.expression = argument.value;
         core_argument_index = (if has_receiver then index + 1 else index);

@@ -35,7 +35,6 @@ type terminator =
     }
   | Join of { fork : Tree.node }
   | Iteration_end of { loop : block }
-  | Yield of { part : Tree.operand; resume : block }
   | Return of Tree.operand option
   | Cancel of {
       task : Tree.task;
@@ -116,7 +115,6 @@ let make_successors ~is_chained (read : block -> terminator option) count =
             match read loop with
             | Some (For head) -> list_loop_successors head
             | _ -> raise_bug "the end of an iteration names block %d, which is no loop" loop)
-        | _, Yield { resume; _ } -> [ resume ]
         | _, Cancel { task; _ } -> list_group_exits (find_group task)
         | _, (Return _ | Unreachable | Written_unreachable | Todo) -> [])
 
@@ -227,7 +225,6 @@ let canonicalize (closed : basic_block option array) =
               (if is_joined fork.branches fork.fork then Option.map read_target fork.join else None);
             resumption = renumber_resumption fork.resumption;
           }
-    | Yield yielded -> Yield { yielded with resume = read_target yielded.resume }
     | Iteration_end _ -> Iteration_end { loop = renumber_loop at }
     | (Join _ | Cancel _ | Return _ | Unreachable | Written_unreachable | Todo) as other -> other
   in

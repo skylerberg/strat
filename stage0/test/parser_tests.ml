@@ -929,7 +929,6 @@ let () =
           "derives";
           "ensures";
           "invariant";
-          "lends";
           "modifies";
           "requires";
           "unless";
@@ -954,8 +953,7 @@ let () =
         Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)));
   Harness.test "contextual clause keywords work across line breaks in headers" (fun () ->
       Parse_support.expect_definition
-        "fn Box.at(mut self)\n\
-        \  lends mut Int64\n\
+        "fn Box.at(mut self) -> mut Int64\n\
         \  requires true\n\
         \    when Self: Equal\n\
         \  uses Panic\n\
@@ -963,8 +961,8 @@ let () =
          {\n\
         \  todo\n\
          }"
-        "(fn Box.at (mut self) lends mut Int64 (when (requires true) Self: Equal) (uses (unless \
-         Panic Self: Equal)) (block todo))";
+        "(fn Box.at (mut self) -> mut Int64 (when (requires true) Self: Equal) (uses (unless Panic \
+         Self: Equal)) (block todo))";
       Parse_support.expect_statement
         "while invariant\n\
         \  invariant invariant\n\

@@ -55,7 +55,6 @@ module Code = struct
     | Misplaced_tuple
     | Misplaced_visibility
     | Misplaced_self
-    | Lends_without_mut
     | Repeated_clause
     | Cost_word
     | Loop_cost_bound
@@ -131,7 +130,7 @@ module Code = struct
     | Missing_mode
     | Redundant_mode
     | Wrong_mode
-    | Lent_value
+    | Misplaced_mut
     | Unknown_member
     | Ambiguous_method
     | Ambiguous_associated
@@ -240,8 +239,7 @@ module Code = struct
     | View_crosses_capability
     | Needs_owned
     | Data_race
-    | Lent_part_escapes
-    | Lends_other_parameter
+    | Borrow_escapes
     | Needs_lent_mut
     | Task_outlives_view
     | Undeclared_change
@@ -359,7 +357,6 @@ module Code = struct
     | Misplaced_tuple -> "misplaced_tuple"
     | Misplaced_visibility -> "misplaced_visibility"
     | Misplaced_self -> "misplaced_self"
-    | Lends_without_mut -> "lends_without_mut"
     | Repeated_clause -> "repeated_clause"
     | Cost_word -> "cost_word"
     | Loop_cost_bound -> "loop_cost_bound"
@@ -437,7 +434,7 @@ module Code = struct
     | Missing_mode -> "missing_mode"
     | Redundant_mode -> "redundant_mode"
     | Wrong_mode -> "wrong_mode"
-    | Lent_value -> "lent_value"
+    | Misplaced_mut -> "misplaced_mut"
     | Unknown_member -> "unknown_member"
     | Ambiguous_method -> "ambiguous_method"
     | Ambiguous_associated -> "ambiguous_associated"
@@ -553,8 +550,7 @@ module Code = struct
     | View_crosses_capability -> "view_crosses_capability"
     | Needs_owned -> "needs_owned"
     | Data_race -> "data_race"
-    | Lent_part_escapes -> "lent_part_escapes"
-    | Lends_other_parameter -> "lends_other_parameter"
+    | Borrow_escapes -> "borrow_escapes"
     | Needs_lent_mut -> "needs_lent_mut"
     | Task_outlives_view -> "task_outlives_view"
     | Undeclared_change -> "undeclared_change"

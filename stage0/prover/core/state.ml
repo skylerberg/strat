@@ -20,7 +20,6 @@ type contract = {
   trait_clauses : clauses option;
   restated_clauses : clauses list;
   is_logic_function : bool;
-  result_kind : [ `Returns | `Lends ];
 }
 
 type ruled_out = { capability : Types.capability; condition : Catalog.Prover.quoted list }
@@ -75,11 +74,10 @@ and symbolic_state = {
   binders : (Logic.symbol * Logic.sort * Logic.term) list;
   substitution : Types.substitution;
   visited : Logic.term option;
-  final_result : Logic.term option;
   spent : (Costs.counter * Logic.term) list;
   conditional_counters : Costs.counter list;
   aliases : (Logic.term * Mir.place) list Locals.t;
-  lends : (Logic.term * (symbolic_state -> Logic.term -> symbolic_state)) list Locals.t;
+  moved_mut_paths : (Logic.term * string list) list Locals.t;
   callbacks : (Logic.term * (Types.function_type * known_function)) list;
   available : Types.capability_set;
   provided : Mir.provided list list;
@@ -89,7 +87,6 @@ and symbolic_state = {
   obligation_condition : Types.condition;
   is_reading_callback : bool;
   terminates : bool;
-  lent_part_type : Types.ty option;
   definition_entry : definition_entry option;
   ghost_functions : Logic.symbol array;
 }
@@ -108,8 +105,7 @@ and function_exit = {
   return_origin : Source.origin;
 }
 
-and lent_part = { lent_state : symbolic_state; lent_origin : Source.origin }
-and body_exits = { returns : function_exit list; lends : lent_part list }
+and body_exits = { returns : function_exit list }
 
 type changed_part = {
   root : Locals.local;
@@ -165,7 +161,7 @@ let make_empty_state ?(substitution = Types.no_substitution) ?(is_ghost = false)
     binders = [];
     substitution;
     aliases = Locals.empty;
-    lends = Locals.empty;
+    moved_mut_paths = Locals.empty;
     callbacks = [];
     spent = [];
     conditional_counters = [];
@@ -177,11 +173,9 @@ let make_empty_state ?(substitution = Types.no_substitution) ?(is_ghost = false)
     obligation_condition = [];
     is_reading_callback = false;
     terminates = environment.terminates;
-    lent_part_type = None;
     definition_entry = None;
     ghost_functions = [||];
     visited = None;
-    final_result = None;
   }
 
 let enter_top_level ?(bound = []) (symbolic_state : symbolic_state) =
@@ -192,7 +186,7 @@ let enter_top_level ?(bound = []) (symbolic_state : symbolic_state) =
     binders = [];
     makes_obligations = false;
     aliases = Locals.empty;
-    lends = Locals.empty;
+    moved_mut_paths = Locals.empty;
     spent = [];
     conditional_counters = [];
     available = Types.no_capabilities;
@@ -244,7 +238,7 @@ let enter_body ?(remove_temporaries = false) ?is_ghost ?available ?terminates
       (if remove_temporaries then remove_temporary_locals symbolic_state.locals
        else symbolic_state.locals);
     aliases = Locals.empty;
-    lends = Locals.empty;
+    moved_mut_paths = Locals.empty;
     is_ghost = Option.value is_ghost ~default:symbolic_state.is_ghost;
     available = Option.value available ~default:symbolic_state.available;
     terminates = Option.value terminates ~default:symbolic_state.terminates;
@@ -318,10 +312,6 @@ let at_entry (symbolic_state : symbolic_state) =
   { symbolic_state with locals = symbolic_state.old_locals }
 
 let with_result (symbolic_state : symbolic_state) result = { symbolic_state with result }
-
-let with_final_result (symbolic_state : symbolic_state) final =
-  { symbolic_state with final_result = Some final }
-
 let with_visited (symbolic_state : symbolic_state) visited = { symbolic_state with visited }
 
 let bind_alias (symbolic_state : symbolic_state) key ty place =
@@ -331,11 +321,16 @@ let bind_alias (symbolic_state : symbolic_state) key ty place =
     types = Locals.add key ty symbolic_state.types;
   }
 
-let bind_lend (symbolic_state : symbolic_state) key end_lend =
+let mark_mut_moved (symbolic_state : symbolic_state) key path =
+  let existing = Option.value ~default:[] (Locals.find_opt key symbolic_state.moved_mut_paths) in
   {
     symbolic_state with
-    lends = Locals.add key [ (Logic.Boolean true, end_lend) ] symbolic_state.lends;
+    moved_mut_paths =
+      Locals.add key ((Logic.Boolean true, path) :: existing) symbolic_state.moved_mut_paths;
   }
+
+let clear_mut_moved (symbolic_state : symbolic_state) key =
+  { symbolic_state with moved_mut_paths = Locals.remove key symbolic_state.moved_mut_paths }
 
 let drop_locals (symbolic_state : symbolic_state) keys =
   let remove map = List.fold_left (fun map key -> Locals.remove key map) map keys in
@@ -343,7 +338,7 @@ let drop_locals (symbolic_state : symbolic_state) keys =
     symbolic_state with
     locals = remove symbolic_state.locals;
     aliases = remove symbolic_state.aliases;
-    lends = remove symbolic_state.lends;
+    moved_mut_paths = remove symbolic_state.moved_mut_paths;
   }
 
 let bind_callback (symbolic_state : symbolic_state) term function_type known =
@@ -414,12 +409,8 @@ let guard_requires (symbolic_state : symbolic_state) path =
 let with_definition_entry (symbolic_state : symbolic_state) entry =
   { symbolic_state with definition_entry = Some entry }
 
-let with_lent_part_type (symbolic_state : symbolic_state) ty =
-  { symbolic_state with lent_part_type = Some ty }
-
 let with_ghost_functions (symbolic_state : symbolic_state) ghost_functions =
   { symbolic_state with ghost_functions }
 
-let join_state (first : symbolic_state) ~condition ~locals ~types ~aliases ~lends ~spent ~result
-    ~final_result =
-  { first with condition; locals; types; aliases; lends; spent; result; final_result }
+let join_state (first : symbolic_state) ~condition ~locals ~types ~aliases ~moved_mut_paths ~spent =
+  { first with condition; locals; types; aliases; moved_mut_paths; spent }

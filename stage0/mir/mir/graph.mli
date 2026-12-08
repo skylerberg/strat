@@ -33,7 +33,6 @@ type terminator =
     }
   | Join of { fork : Tree.node }
   | Iteration_end of { loop : block }
-  | Yield of { part : Tree.operand; resume : block }
   | Return of Tree.operand option
   | Cancel of {
       task : Tree.task;

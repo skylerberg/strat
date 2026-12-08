@@ -130,6 +130,9 @@ let find_constructors (environment : State.environment) ty =
   match Types.erase_views ty with
   | Types.Tuple elements ->
       Some [ (None, List.mapi (fun index element -> (string_of_int index, element)) elements) ]
+  | erased when Types.is_mut erased ->
+      let inner = Types.strip_mut erased in
+      Some [ (None, [ ("current", inner); ("final", inner) ]) ]
   | _ ->
       Option.bind (find_visible_type_entry environment ty) (fun visible ->
           Lazy.force visible.constructors)

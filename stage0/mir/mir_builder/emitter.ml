@@ -35,7 +35,6 @@ type t = {
   groups : (Core.id, group) Hashtbl.t;
   held_places : (Mir.local, Mir.place) Hashtbl.t;
   bound_to_places : (Mir.local, unit) Hashtbl.t;
-  lent_parts : (Mir.local, unit) Hashtbl.t;
   aliasing_names : (Mir.local, unit) Hashtbl.t;
   loan_starts : (int, Mir.operand * Language.Mode.t) Hashtbl.t;
   is_specification : bool;
@@ -69,7 +68,6 @@ let create ?(is_specification = false) ~entry_locals ?(takes_free_locals = false
     groups = Hashtbl.create 1;
     held_places = Hashtbl.create 8;
     bound_to_places = Hashtbl.create 8;
-    lent_parts = Hashtbl.create 8;
     aliasing_names = Hashtbl.create 8;
     loan_starts = Hashtbl.create 8;
   }
@@ -85,10 +83,6 @@ let add_temporary builder local =
   match builder.scopes with
   | scope :: _ -> scope.temporaries <- local :: scope.temporaries
   | [] -> ()
-
-let add_lent_part builder local =
-  Hashtbl.replace builder.lent_parts local ();
-  add_temporary builder local
 
 let note_may_alias builder local = Hashtbl.replace builder.aliasing_names local ()
 
@@ -259,6 +253,10 @@ let hold_past_scopes builder origin (value : Mir.operand) =
       let local = allocate_local builder Temporary type_ origin in
       assign builder (make_local_place local) (Operand value) origin;
       Mir.Use { place = make_local_place local; type_; origin }
+  | Borrow { mode = Mut; type_; _ } when Types.is_mut type_ ->
+      let local = allocate_local builder Temporary type_ origin in
+      assign builder (make_local_place local) (Operand value) origin;
+      Mir.Use { place = make_local_place local; type_; origin }
   | Immediate _ | Borrow _ | Take _ -> value
 
 let return_from_scopes builder value origin =
@@ -274,11 +272,12 @@ let group_key : Mir.task -> Core.id = function
 
 let hold_operand builder (value : Mir.operand) type_ origin =
   match value with
-  | Immediate _ | Borrow { mode = Mut; _ } | Take _ -> value
+  | Immediate _ | Take _ -> value
+  | Borrow { mode = Mut; type_; _ } when not (Types.is_mut type_) -> value
   | Use { place = { root = Local local; projections = [] }; _ }
     when (Hashtbl.find builder.infos local).kind = Temporary ->
       value
-  | Use _ ->
+  | Use _ | Borrow { mode = Mut; _ } ->
       let local = allocate_temporary builder type_ origin in
       assign builder (make_local_place local) (Operand value) origin;
       Use { place = make_local_place local; type_; origin }
@@ -299,9 +298,6 @@ let rec borrow_place builder (place : Mir.place) =
       | None -> place)
   | Constant _ | Literal _ -> place
 
-let partition_lent_parts builder temporaries =
-  List.partition (Hashtbl.mem builder.lent_parts) temporaries
-
 let run_in_condition builder scope evaluate =
   let statement_scope = find_statement_scope builder in
   let bound_before = statement_scope.bound in
@@ -315,9 +311,8 @@ let run_in_condition builder scope evaluate =
 let run_in_scrutinee_frame builder evaluate =
   let scope = make_block_scope () in
   let value = run_in_condition builder scope evaluate in
-  let lent_parts, others = partition_lent_parts builder scope.temporaries in
-  List.iter (add_temporary builder) (List.rev others);
-  scope.temporaries <- lent_parts;
+  List.iter (add_temporary builder) (List.rev scope.temporaries);
+  scope.temporaries <- [];
   (value, scope)
 
 let make_arm_scope ~scrutinee =
@@ -332,26 +327,8 @@ let remove_binding scope local =
   scope.bound <- List.filter (fun bound -> bound <> local) scope.bound
 
 let run_in_guarded_block builder scope origin build =
-  let lent_parts, others = partition_lent_parts builder scope.temporaries in
-  match (lent_parts, List.find_opt (Hashtbl.mem builder.aliasing_names) (List.rev scope.bound)) with
-  | _ :: _, Some alias ->
-      let name =
-        match (Hashtbl.find builder.infos alias).kind with
-        | Source { local; _ } -> local
-        | Temporary | Lent _ -> raise_bug "a name that may alias a lent part and is no source local"
-      in
-      run_in_block_scope builder { scope with loans = []; temporaries = lent_parts } origin
-        (fun () ->
-          List.iter
-            (fun loan ->
-              let borrowed, mode = Hashtbl.find builder.loan_starts loan in
-              ignore (start_loan builder borrowed mode (Alias_scope name) origin))
-            (List.rev scope.loans);
-          end_scope builder { scope with bound = []; temporaries = others } origin;
-          build ())
-  | _ ->
-      end_scope builder { scope with bound = [] } origin;
-      run_in_block_scope builder { scope with loans = []; temporaries = [] } origin build
+  end_scope builder { scope with bound = [] } origin;
+  run_in_block_scope builder { scope with loans = []; temporaries = [] } origin build
 
 let place_mentions_scope_local scope origin place =
   let has_scope_local = ref false in
@@ -369,12 +346,17 @@ let run_in_value_scope builder origin (build : unit -> Mir.operand option) =
       let value = build () in
       match (value, builder.scopes) with
       | Some (Use { place = { root = Local local; projections = [] }; _ }), scope :: enclosing :: _
-        when List.mem local scope.temporaries && not (Hashtbl.mem builder.lent_parts local) ->
+        when List.mem local scope.temporaries ->
           scope.temporaries <- List.filter (fun temporary -> temporary <> local) scope.temporaries;
           enclosing.temporaries <- local :: enclosing.temporaries;
           value
-      | Some (Use { place; type_; _ } as read), scope :: enclosing :: _
-        when place_mentions_scope_local scope origin place ->
+      | ( Some ((Use { place; type_; _ } | Borrow { place; mode = Mut; type_; _ }) as read),
+          scope :: enclosing :: _ )
+        when (match read with
+               | Use _ -> true
+               | Borrow { type_; _ } -> Types.is_mut type_
+               | _ -> false)
+             && place_mentions_scope_local scope origin place ->
           let held = allocate_local builder Temporary type_ origin in
           enclosing.temporaries <- held :: enclosing.temporaries;
           assign builder (make_local_place held) (Operand read) origin;

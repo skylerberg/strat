@@ -372,11 +372,11 @@ let list_statement_edges interface instance (statement : Mir.statement) =
               | Is_variant _ | Convert _ | Copy _ | Lambda _ | Value_parameter _ | Specification _ );
             _;
           }
-      | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _
-      | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
+      | Call _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
+      | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
   | For _
   | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo)
-  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Yield _ ->
+  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ ->
       []
 
 type dependency_kind = Read | Direct_call | Passed of higher_order_argument
@@ -605,7 +605,7 @@ let rec body_may_abort (lookups : lookups) instance ~lambdas (body : Mir.body) ~
         ||
         match statement.kind with
         | Basic (Assign { value = Lambda { body = nested; _ }; _ }) -> nested_may_abort nested
-        | Basic (Call { call; _ } | Lend { call; _ }) ->
+        | Basic (Call { call; _ }) ->
             List.exists
               (fun (argument : Mir.argument) ->
                 match argument.function_ with
@@ -707,7 +707,7 @@ let list_signature_types (lookups : lookups) path =
   | Some (Function_interface signature | Test_interface signature | Theorem_interface signature) ->
       List.map snd (Option.to_list signature.receiver)
       @ List.map (fun (parameter : Types.parameter_info) -> parameter.type_) signature.parameters
-      @ [ (match signature.output with Returns type_ | Lends type_ -> type_) ]
+      @ [ signature.output ]
   | Some (Constant_interface _) ->
       [ Interface.Definition.read_constant_type lookups.interface path ]
   | Some (Type_interface type_interface) -> Types.list_field_types type_interface

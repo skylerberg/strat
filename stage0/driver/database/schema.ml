@@ -89,7 +89,8 @@ let tables =
     fact_of_definition "signature_check" state;
     keyed_by_id "type_facts"
       ("path INTEGER PRIMARY KEY, " ^ state
-     ^ ", generics BLOB, copyable BLOB, plain BLOB, view BLOB, holds_function BLOB, contains BLOB")
+     ^ ", generics BLOB, copyable BLOB, plain BLOB, view BLOB, holds_mut BLOB, holds_function \
+        BLOB, contains BLOB")
       [];
     keyed_by_id "constant_value" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value BLOB") [];
     fact_of_definition "contract" (state ^ ", mir BLOB, checked BLOB");

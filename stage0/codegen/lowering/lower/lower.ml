@@ -1,10 +1,3 @@
-type unsupported = Lowering.unsupported = {
-  construct : Catalog.Codegen.construct;
-  at : Lowered.site option;
-}
-
-exception Unsupported = Lowering.Unsupported
-
 type context = Definitions.context
 
 let env (context : context) = context.env
@@ -174,15 +167,5 @@ let lower_source_code context ~path ~instantiation ~assumed : Emit_c.fragment =
       let convention, returns = Definitions.classify_result context code.substitution code.result in
       Lowering.set_result_slot state convention;
       let parameter_locals, places = begin_body state ~body in
-      let lending_locals =
-        List.map
-          (fun ty -> Emit_c.Ir_builder.allocate_local state.builder ty)
-          (Definitions.list_lending_parameters code.result)
-      in
-      let lending : Lowering.lending option =
-        match (code.result, lending_locals) with
-        | Lends _, [ site ] -> Some { site = Copy (Lowered.make_local_place site) }
-        | _ -> None
-      in
-      Mir_form.lower_code state path ~parameters:places ?lending ();
-      Lowering.finish_item state ~returns ~rest:(parameter_locals @ lending_locals) ()
+      Mir_form.lower_code state path ~parameters:places ();
+      Lowering.finish_item state ~returns ~rest:parameter_locals ()

@@ -519,7 +519,7 @@ let check_with walk (lookups : Lookups.t) (key : Names.key) =
           | Let { pattern; else_ = None; _ } | For { pattern; _ } -> report_refutable pattern
           | Let { else_ = Some _; _ }
           | Evaluate _ | Assign _ | Compound_assign _ | While _ | Concurrent _ | Proof _ | Assert _
-          | Yield _ ->
+            ->
               ());
     };
   List.rev_map (fun diagnostic -> Catalog.Inference diagnostic) !diagnostics

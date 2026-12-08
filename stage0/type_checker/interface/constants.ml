@@ -57,7 +57,7 @@ let rec fits (resolved : Resolve.resolved) (written : Syntax.type_expression) va
       | Some (Definition (Type, type_)), Constructed constructed ->
           Path.equal type_ constructed.type_
       | _ -> false)
-  | Self_type _ | Associated _ | Function_type _ | View_type _ | Type_error -> false
+  | Self_type _ | Associated _ | Function_type _ | View_type _ | Mut_type _ | Type_error -> false
 
 let complement integer value =
   if integer.is_signed then Z.lognot value

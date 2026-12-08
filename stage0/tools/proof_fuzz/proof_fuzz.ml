@@ -64,7 +64,7 @@ let list_runnable database =
         ( Interface.Definition.find_declared_signature interface key.path,
           Mir.read_contract mir key.path )
       with
-      | ( Some ({ generics = []; receiver = None; uses; output = Returns output; _ } as signature),
+      | ( Some ({ generics = []; receiver = None; uses; output; _ } as signature),
           Some { form = { requires; _ }; _ } )
         when uses = Types.no_capabilities
              && find_integer output <> None
