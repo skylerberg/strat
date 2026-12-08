@@ -97,7 +97,6 @@ module For_testing : sig
 
     val lower :
       ?value_arguments:Z.t list ->
-      ?reported:Lowered.operand ->
       Memory_layout.env ->
       Emit_c.Ir_builder.t ->
       types ->

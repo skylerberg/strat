@@ -126,7 +126,7 @@ let name_lambda_parameter (body : Mir.Graph.body) position =
       match body.locals.(local).kind with
       | Source { local; _ } ->
           Option.value (Mir.find_local_name local) ~default:(Printf.sprintf "input%d" position)
-      | Temporary | Lent _ -> Printf.sprintf "input%d" position)
+      | Temporary | Alias -> Printf.sprintf "input%d" position)
   | None -> Printf.sprintf "input%d" position
 
 let check (context : Context.context) (key : Path.key) (graph : Mir.Graph.t) =

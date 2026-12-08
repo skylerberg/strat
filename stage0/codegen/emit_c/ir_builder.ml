@@ -371,8 +371,7 @@ let list_target_operands : Lowered.target -> Lowered.operand list = function
   | Indirect { code; environment; _ } -> [ code; environment ]
   | Evidence_call { evidence; _ } -> [ evidence ]
 
-let list_failure_operands ~message ~length ~reported ~trace =
-  message :: length :: (Option.to_list reported @ Option.to_list trace)
+let list_failure_operands ~message ~length ~trace = message :: length :: Option.to_list trace
 
 let list_destination_written_or_addressed : Lowered.destination -> Lowered.local list = function
   | Discarded -> []
@@ -383,8 +382,8 @@ let list_statement_written_or_addressed : Lowered.statement -> Lowered.local lis
   | Call { target; arguments; result } ->
       list_operands_addressed (list_target_operands target @ arguments)
       @ list_destination_written_or_addressed result
-  | Check_obligation { violation = _, left, right; reported; trace; _ } ->
-      list_operands_addressed (left :: right :: (Option.to_list reported @ Option.to_list trace))
+  | Check_obligation { violation = _, left, right; trace; _ } ->
+      list_operands_addressed (left :: right :: Option.to_list trace)
   | Drop place | Free_block { place; _ } -> list_place_written_or_addressed place
   | Echo { text; length; _ } -> list_operands_addressed [ text; length ]
 
@@ -394,8 +393,8 @@ let list_terminator_addressed : Lowered.terminator -> Lowered.local list = funct
   | Switch { value; _ } -> list_operand_addressed value
   | Switch_variant { place; _ } -> list_index_addressed place
   | Return operand -> list_operands_addressed (Option.to_list operand)
-  | Fail { message; length; reported; trace; _ } ->
-      list_operands_addressed (list_failure_operands ~message ~length ~reported ~trace)
+  | Fail { message; length; trace; _ } ->
+      list_operands_addressed (list_failure_operands ~message ~length ~trace)
 
 let compute_written_or_addressed builder functions =
   let own = Array.map (fun _ -> Locals.empty) functions in

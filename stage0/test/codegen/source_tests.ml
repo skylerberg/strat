@@ -65,7 +65,7 @@ let () =
 
 let () =
   Codegen_support.test
-    "an index of a list, a range, or an array, and a loop over one, call no lending method"
+    "an index of a list, a range, or an array, and a loop over one, call no IndexMut method"
     (fun () ->
       let names =
         [

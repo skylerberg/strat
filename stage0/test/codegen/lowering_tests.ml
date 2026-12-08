@@ -22,8 +22,8 @@ let () =
 
 let () =
   Codegen_support.test
-    "a call of a lending method that never lends compiles, and the code after it is unreachable"
-    (fun () ->
+    "a call of a mut-returning method that never returns compiles, and the code after it is \
+     unreachable" (fun () ->
       Codegen_support.expect_output Fixtures.Lowering.call_of_a_lending_method_that_never_lends
         "test 0 panicked\n\
          message 108\n\
@@ -107,8 +107,8 @@ let () =
 
 let () =
   Codegen_support.test
-    "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration"
-    (fun () ->
+    "a caller of a mut-returning method receives a pointer, with no extra wrapper or zeroed \
+     declaration" (fun () ->
       let read : Lowered.Item.t =
         Code
           {

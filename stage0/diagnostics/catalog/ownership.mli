@@ -27,7 +27,7 @@ type argument_access = Passed of Language.Mode.t | Listed_by_lambda | Modifying_
 
 type t =
   | Conflicting_loan of loan
-  | Mutated_while_lent of loan
+  | Mutated_while_borrowed of loan
   | Mutated_while_viewed of { at : Source.origin; place : place; verb : verb; holder : root }
   | Moved_out_of_borrow of { at : Source.origin }
   | Arguments_overlap of {
@@ -70,9 +70,8 @@ type t =
   | Concurrent_modifying_calls of { at : Source.origin; function_ : place; other : place }
   | Iteration_data_race of { at : Source.origin }
   | Iteration_call_race of { at : Source.origin; function_ : place }
-  | Lent_element_race of { at : Source.origin; collection : Types.ty option }
+  | Borrowed_element_race of { at : Source.origin; collection : Types.ty option }
   | Pulled_view of { at : Source.origin; element : Types.ty }
-  | Needs_lent_mut of { at : Source.origin; place : place }
   | Returned_view_of_scrutinee of { at : Source.origin; place : place; scrutinee : scrutinee }
   | Returned_unowned of { at : Source.origin; place : place; views_literal : bool }
   | Moved_element of { at : Source.origin; place : place }
