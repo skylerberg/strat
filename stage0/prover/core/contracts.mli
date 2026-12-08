@@ -1,5 +1,5 @@
 val read_source_at_key : Lookups.t -> Names.key -> State.source
-val names_hidden_definition : State.environment -> Mir.formula -> bool
+val names_hidden_definition : State.environment -> Prover_tree.formula -> bool
 
 val find_source :
   Lookups.t -> Path.t -> (State.source * Types.substitution * Interface.form_origin) option
@@ -41,11 +41,11 @@ val list_restated_clauses :
 val find_method_contract :
   State.environment -> Types.trait_reference -> string -> Types.evidence -> State.contract option
 
-val find_integer_literal : Mir.formula -> Z.t option
-val mentions_specification : Mir.formula -> (Mir.specification -> bool) -> bool
-val mentions_result : Mir.formula -> bool
-val mentions_visited : Mir.formula -> bool
-val mentions_final_result : Mir.formula -> bool
+val find_integer_literal : Prover_tree.formula -> Z.t option
+val mentions_specification : Prover_tree.formula -> (Prover_tree.specification -> bool) -> bool
+val mentions_result : Prover_tree.formula -> bool
+val mentions_visited : Prover_tree.formula -> bool
+val mentions_final_result : Prover_tree.formula -> bool
 val find_promiser : State.source -> Path.t
 
 val make_entry_state :

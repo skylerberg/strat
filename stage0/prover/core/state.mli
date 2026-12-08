@@ -2,14 +2,14 @@ type source = { key : Names.key; definition : Path.t }
 
 type clauses = {
   callee : source;
-  parameters : Mir.parameter list;
-  conditional_uses : Mir.conditional_use list;
-  requires : Mir.requirement list;
-  ensures : Mir.formula list;
-  decreases : Mir.formula list;
-  costs : Mir.cost list;
-  expected_costs : Mir.cost list;
-  callbacks : (int * Mir.callback) list;
+  parameters : Prover_tree.parameter list;
+  conditional_uses : Prover_tree.conditional_use list;
+  requires : Prover_tree.requirement list;
+  ensures : Prover_tree.formula list;
+  decreases : Prover_tree.formula list;
+  costs : Prover_tree.cost list;
+  expected_costs : Prover_tree.cost list;
+  callbacks : (int * Prover_tree.callback) list;
   transparent_body : Source.origin option;
   inherited : bool;
   bindings : Types.substitution;
@@ -38,15 +38,18 @@ type environment = {
   inherits_precondition : bool;
   ranking : bool;
   terminates : bool;
-  measures : Mir.formula list;
+  measures : Prover_tree.formula list;
   termination : Size_change.verdict Lazy.t;
   proven_laws : (Types.trait_reference * Types.ty) option;
   inductive_heads : Path.t list;
   policy : obligation_policy;
   memos : Private_state.t;
   read_formula :
-    symbolic_state -> Mir.formula -> arguments:Logic.term list -> symbolic_state * Logic.term;
-  run_body : symbolic_state -> lambdas:Mir.body array -> Mir.body -> body_exits;
+    symbolic_state ->
+    Prover_tree.formula ->
+    arguments:Logic.term list ->
+    symbolic_state * Logic.term;
+  run_body : symbolic_state -> lambdas:Prover_tree.body array -> Prover_tree.body -> body_exits;
 }
 
 and known_function =
@@ -58,7 +61,7 @@ and known_function =
       group_member : Path.t option;
       may_abort : bool;
     }
-  | Own of { name : string; callback : Mir.callback; inherited : symbolic_state option }
+  | Own of { name : string; callback : Prover_tree.callback; inherited : symbolic_state option }
 
 and symbolic_state = private {
   environment : environment;
@@ -132,7 +135,7 @@ type passed = {
   is_lent_capture : bool;
 }
 
-type lambda_code = { code : Mir.body; lambdas : Mir.body array }
+type lambda_code = { code : Prover_tree.body; lambdas : Prover_tree.body array }
 
 type call_argument =
   | Value_argument of passed

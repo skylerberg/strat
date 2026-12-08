@@ -58,7 +58,7 @@ let havoc_mut (symbolic_state : State.symbolic_state) (values : State.passed lis
     values
 
 let find_lacked_capability (symbolic_state : State.symbolic_state) (callee : Callee.t) substitution
-    (conditional : Mir.conditional_use) =
+    (conditional : Prover_tree.conditional_use) =
   List.find_opt
     (fun capability ->
       not
@@ -80,7 +80,7 @@ let oblige_preconditions (symbolic_state : State.symbolic_state) (callee : Calle
   let oblige_each (clauses : State.clauses) (entry : State.symbolic_state) requirements
       ~make_obligation =
     List.map
-      (fun (requirement : Mir.requirement) ->
+      (fun (requirement : Prover_tree.requirement) ->
         let clause = requirement.clause in
         let _, term = Validity.read_specification entry clause in
         make_obligation clause
@@ -100,7 +100,7 @@ let oblige_preconditions (symbolic_state : State.symbolic_state) (callee : Calle
         (oblige_each precondition_clauses
            (State.guard_requires (read_entry_state symbolic_state precondition_clauses) path)
            precondition_clauses.requires
-           ~make_obligation:(fun (clause : Mir.formula) ~cited ~quoted term ->
+           ~make_obligation:(fun (clause : Prover_tree.formula) ~cited ~quoted term ->
              Obligations.oblige ~cited ~holds_when:clause.holds_when symbolic_state location
                (Precondition_may_fail { clause = quoted; call })
                term))
@@ -272,7 +272,7 @@ let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~appli
              conditional))
       call.contract.callee_clauses.conditional_uses
   in
-  let is_in_axiom (clauses : State.clauses) (clause : Mir.formula) =
+  let is_in_axiom (clauses : State.clauses) (clause : Prover_tree.formula) =
     match applied with
     | Some { application; _ } ->
         application.is_limited
@@ -296,7 +296,7 @@ let assume_ensures (call : call) ~(after : State.symbolic_state) ~changed ~appli
         Option.fold ~none:ensures_state ~some:(State.with_final_result ensures_state) final
       in
       List.fold_left
-        (fun defining_term (clause : Mir.formula) ->
+        (fun defining_term (clause : Prover_tree.formula) ->
           if is_kept clause && not (is_in_axiom clauses clause) then
             match Validity.read_specification ensures_state clause with
             | _, term when Query.mentions_hidden_field after.query term -> defining_term

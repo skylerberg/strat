@@ -1,4 +1,4 @@
-val holds_where_lent : Mir.formula -> bool
+val holds_where_lent : Prover_tree.formula -> bool
 
 val lend_part :
   State.symbolic_state ->

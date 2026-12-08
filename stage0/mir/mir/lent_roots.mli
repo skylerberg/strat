@@ -1,6 +1,13 @@
-type root = Outside_call | Part_of_parameter of Tree.local | Ends_at_return of Tree.local
+type root =
+  | Outside_call
+  | Part_of_parameter of Instructions.local
+  | Ends_at_return of Instructions.local
 
 val outlives_call : root list -> bool
 
 val list_roots :
-  owns:(Tree.local -> bool) -> is_view:(Types.ty -> bool) -> Graph.body -> Tree.place -> root list
+  owns:(Instructions.local -> bool) ->
+  is_view:(Types.ty -> bool) ->
+  Graph.body ->
+  Instructions.place ->
+  root list

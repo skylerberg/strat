@@ -75,13 +75,13 @@ let read_condition (symbolic_state : State.symbolic_state) counter =
   if List.mem counter symbolic_state.conditional_counters then symbolic_state.environment.condition
   else []
 
-let list_loop_counters (environment : State.environment) (query : Query.t) locals (body : Mir.body)
-    =
+let list_loop_counters (environment : State.environment) (query : Query.t) locals
+    (body : Prover_tree.body) =
   let counters = ref [] in
-  let note (loop : Mir.loop) =
+  let note (loop : Prover_tree.loop) =
     List.iter
       (function
-        | Mir.Cost cost -> (
+        | Prover_tree.Cost cost -> (
             match
               Conditions.find_obligation_condition
                 (Conditions.decide environment query ~substitution:Types.no_substitution
@@ -103,15 +103,15 @@ let list_loop_counters (environment : State.environment) (query : Query.t) local
         | Invariant _ | Decreases _ -> ())
       loop.clauses
   in
-  let rec visit (block : Mir.block) =
+  let rec visit (block : Prover_tree.block) =
     List.iter
-      (fun (statement : Mir.statement) ->
+      (fun (statement : Prover_tree.statement) ->
         (match statement.kind with
         | While { loop; _ } | For { loop; _ } -> note loop
         | Basic _ | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Yield _
         | Jump _ ->
             ());
-        List.iter visit (Mir.list_nested_blocks statement))
+        List.iter visit (Prover_tree.list_nested_blocks statement))
       block.statements
   in
   visit body.code;
@@ -183,7 +183,7 @@ type lambda_counters = {
 }
 
 let enter_lambda (inside : State.symbolic_state) (function_type : Types.function_type)
-    (body : Mir.body) =
+    (body : Prover_tree.body) =
   let promised =
     List.filter_map
       (fun (cost : Types.cost) ->
