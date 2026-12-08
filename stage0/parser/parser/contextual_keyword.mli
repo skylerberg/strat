@@ -28,9 +28,11 @@ type t =
   | Ensures
   | Invariant
   | Modifies
+  | Nothing
   | Requires
   | Unless
   | Uses
+  | Views
   | When
 
 val spellings : (string * t) list

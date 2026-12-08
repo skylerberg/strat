@@ -183,14 +183,7 @@ let () =
       let make_length value = Lowered.Constant (Integer (UInt64, Z.of_int (String.length value))) in
       let make_ending failure message =
         Lowered.Fail
-          {
-            failure;
-            message = make_text message;
-            length = make_length message;
-            site;
-            reported = None;
-            trace = None;
-          }
+          { failure; message = make_text message; length = make_length message; site; trace = None }
       in
       let make_suite name blocks =
         Codegen_support.define_function name (Codegen_support.function_ [] blocks)

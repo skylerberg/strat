@@ -395,14 +395,18 @@ data structure holds a view after the function returns. Code that keeps a
 value takes it as `own` or copies it.
 
 **A returned view is assumed to view every read-only and view argument, and
-every argument passed `mut`.** A signature therefore never says which
-argument the result views. Rust says which with a lifetime parameter.
-Truss's rule over-approximates: an argument that the result does not view
-stays immutable while the result is live. The rule excludes `Plain`
-arguments, such as indexes, so that case is rare. A `mut` argument is
-included so that a method such as `Peekable.peek(mut self)`, which advances
-its cursor before it returns a view of the buffered element, needs no
-second kind of signature.
+every argument passed `mut`, unless the signature narrows it with `views`.**
+A signature therefore carries no lifetime parameters. The default rule
+over-approximates and excludes `Plain` arguments such as indexes, so
+single-argument getters need no annotation. When a function takes extra
+parameters that the result does not view (such as `Map.get(self, key)` or
+`Regex.split(self, text)`), returns a view of a constant (`views nothing`), or
+returns only views already held inside a parameter (`views in self`, as on
+`core.Cursor.next` and `List.pop`), a `views` clause names the viewed sources
+just as `modifies` names the changed parts. A `mut` argument is included in
+the default so that a method such as `Peekable.peek(mut self)`, which advances
+its cursor before returning a view of the buffered element, needs no extra
+annotation.
 
 **A view is a mode of a type, written `view T`, not a separate type.** A
 second type would duplicate every method and force copies across APIs. With
@@ -456,7 +460,7 @@ and `clamp`), so views work in `sort`.
 | A range passes `mut` only to a parameter declared `modifies items[..]`. | A range has no capacity of its own, so `push` would overwrite adjacent elements. `modifies items[..]` guarantees unchanged length so one function serves both lists and ranges. |
 | Read-only arguments ignore `view` when matching parameter types: at the top level for every type, and inside a type argument only for a header. | A view of a header shares the header's layout and read-only parameters cannot mutate, drop, or store it, letting `view String` look up `Map[String, Int64]` without allocating. A view of another type inside a type argument is a pointer, so `List[view Declaration]` is laid out unlike `List[Declaration]`. |
 | A place of a header type at an undecided type parameter infers a view (e.g., `Some(names[0])`). | Moving the place is illegal; inferring a zero-cost tracked view avoids requiring `copy()` unless ownership is declared. A place of another type is not inferred as a view, because its view inside a type argument is a pointer, so an inferred `Option[view Cell]` would not pass where a read-only `Option[Cell]` is expected. |
-| A parameter declared `T` is borrowed for the call; `view T` may be stored in the result. | Most functions only read arguments, so `T` promises nothing stays borrowed while `view T` alerts the caller's ownership check. |
+| A parameter declared `T` is borrowed for the call; `view T` may be stored in a `mut` parameter. | Most functions only read arguments, so `T` promises nothing stays borrowed while `view T` alerts the caller's ownership check. |
 
 ### Mutable borrows
 
@@ -1695,6 +1699,8 @@ hashes are equal.
 | `Hash` requires `Encode`, whose `encoding` gives the words that `hash` writes, and whose laws require that the encoding of one key is never a prefix of the encoding of an unequal key. | A hash function, seeded or not, can separate two keys only if they write different words. Before this law, `String` wrote its length after its bytes and `List` before its elements, so the records `("\0", [])` and `("", [0])` of a `String` and a `List[UInt64]` wrote the same words, and a hand-written `hash` could skip a field: such keys collide under every hash function. Distinct encodings alone do not survive concatenation, but prefix-free ones do, so a derived record's encoding is prefix-free when its fields' encodings are. |
 | The laws of `Encode` state that `encoding` agrees with `==` and is injective, and that two encodings that are not identical diverge. They do not state that unequal values diverge. | The prover instantiates a law on each term that matches its trigger. A law whose premise is `!(first == second)` triggers on every `==` between keys, and a proof about a `Map` holds many: each instance unfolds `encodings_diverge` and `starts_with` over two encodings, and simple proofs about the map's index reached the solver's step limit. A law on identical encodings triggers only where a proof compares encodings. The two laws together still give the divergence of unequal values. Each states its condition in its body, not in a `requires`, because a proof of a law assumes its `requires` in every assertion: a disequality of two encodings there made the solver compare the encodings of every pair of variants of a large sum. |
 | `encoding` and its laws belong to `Encode`, a trait of their own. | A recursive type's `encoding` calls `encoding` on its parts, which assumes the laws of their impl. If those laws were `Hash`'s, they would depend on the contract of `hash`, and the contract of `hash` reads `encoding`: a circular proof. `Ordered` and `Equal` are separate traits for the same reason. |
+| `Hasher.write_bytes` writes the length, then the bytes packed eight to a little-endian word, the last word padded with zeros. `String` encodes its bytes the same way. | The hash spends one multiplication modulo 2^61 - 1 on each 32-bit half of a word. A byte in a word of its own cost two multiplications, one of them on a high half that is always zero. The length keeps the encoding prefix-free: two encodings of different lengths differ in their first word, and two of the same length have the same number of words. |
+| The hasher evaluates one word, or four words, in one step, with powers of the seed's point. | Horner evaluation is one chain of dependent multiplications, each waiting for the reduction before it. A step multiplies the state by a power of the point and each half word by its own power. The products of the half words do not depend on the state: the step sums them in 128 bits and folds the sum below 2^64, then adds the state's product and reduces modulo 2^61 - 1 once, so one multiplication and one reduction wait for the state. A call computes the square of the point, and the powers up to the eighth only for 32 bytes or more, which four-word steps repay. The step computes the same polynomial as Horner evaluation, so `pair_collision_bound`, on which the map's expected costs rest, still holds. |
 | Each home slot has its own overflow tree. | A search walks only the tree of its key's home, whose keys all collide with that key, so its cost depends on how many keys share the home and not on every key that overflowed. Under a seeded hash the expected number of keys that share a home is constant, which an expected cost needs. Growth splits each tree by the one hash bit that separates its two new homes and rebuilds balanced trees from the sorted halves, in time linear in the tree and with no call of `hash` or `tiebreak`, so insertion keeps its amortized cost. |
 | `tiebreak` is not `Ordered.compare`. | `Ordered` gives a type `<` and `sort`, an order that callers observe. A key needs only some order, so a type does not gain `<` to be a key. |
 | `Map` stores keys and values in separate lists. | Returning a mutable borrow of a value (such as from `get_mut` or `get_or_insert`) leaves the key list untouched, preserving the hash index invariant automatically. |

@@ -193,6 +193,7 @@ let measure_type element : Types.function_type =
     uses = Types.no_capabilities;
     costs = [];
     modifies = [];
+    views = None;
     may_modify_captures = false;
   }
 

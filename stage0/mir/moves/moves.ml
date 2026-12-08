@@ -150,7 +150,7 @@ type t = {
   inside : int list array;
   held_at_entry : Mir.local list;
   is_owner : Mir.local -> bool;
-  is_lent : Mir.local -> bool;
+  is_borrowed : Mir.local -> bool;
   is_moving : Types.ty -> bool;
   given_on_entry : (Mir.Graph.block, Mir.local) Hashtbl.t;
   entries : state array;
@@ -212,7 +212,7 @@ let apply_moves analysis state statement =
     ~inits:[] ~ends:[]
 
 let owns analysis local = analysis.is_owner local
-let is_lent_mut analysis local = analysis.is_lent local
+let is_borrowed_mut analysis local = analysis.is_borrowed local
 let list_statement_uses analysis statement = list_uses ~is_moving:analysis.is_moving statement
 let move_out analysis state place ~origin = set_empty ~origin state (list_affected analysis place)
 
@@ -351,21 +351,21 @@ let make_owner_test ?(find_passed = fun _ -> None) (body : Mir.Graph.body) =
     match (find_passed local, body.locals.(local).kind) with
     | Some mode, _ -> mode = Language.Mode.Own
     | None, (Temporary | Source { mode = Own; _ }) -> true
-    | None, (Source { mode = Read | Mut; _ } | Lent _) -> false
+    | None, (Source { mode = Read | Mut; _ } | Alias) -> false
   in
-  let is_lent_mut local =
+  let is_borrowed_mut local =
     (not (owns local))
     && (not (List.mem local parts))
     &&
     if Types.is_mut body.locals.(local).type_ then
-      match body.locals.(local).kind with Source _ -> true | Temporary | Lent _ -> false
+      match body.locals.(local).kind with Source _ -> true | Temporary | Alias -> false
     else
       match (find_passed local, body.locals.(local).kind) with
       | Some mode, _ -> mode = Language.Mode.Mut
-      | None, (Source { mode = Mut; _ } | Lent Mut) -> true
-      | None, (Source { mode = Read | Own; _ } | Lent (Read | Own) | Temporary) -> false
+      | None, Source { mode = Mut; _ } -> true
+      | None, (Source { mode = Read | Own; _ } | Alias | Temporary) -> false
   in
-  (owns, is_lent_mut)
+  (owns, is_borrowed_mut)
 
 module Type_table = Hashtbl.Make (Structural_key.Make (struct
   type t = Types.ty
@@ -385,8 +385,8 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
   let is_moving =
     match is_moving with Some is_moving -> decide_each_type_once is_moving | None -> fun _ -> true
   in
-  let owns, is_lent_mut = make_owner_test ?find_passed body in
-  let tracks local = owns local || is_lent_mut local in
+  let owns, is_borrowed_mut = make_owner_test ?find_passed body in
+  let tracks local = owns local || is_borrowed_mut local in
   let list_statement_moves = list_moves ~is_moving
   and list_basic_moves = list_terminator_moves ~is_moving in
   let candidates = Place_table.create 64 in
@@ -454,7 +454,7 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
       inside;
       held_at_entry;
       is_owner = owns;
-      is_lent = is_lent_mut;
+      is_borrowed = is_borrowed_mut;
       is_moving;
       given_on_entry;
       entries = Array.init (Array.length body.blocks) (fun _ -> make_empty ());

@@ -24,7 +24,7 @@ let lookup_local_info state local = (require_mir_frame state).body.locals.(local
 let find_core_local state local =
   match (lookup_local_info state local).kind with
   | Source { local; _ } -> Some local
-  | Temporary | Lent _ -> None
+  | Temporary | Alias -> None
 
 let find_local_name state local = Option.bind (find_core_local state local) Mir.find_local_name
 
@@ -78,7 +78,6 @@ let check_bounds state ~origin ~violation message =
          violation = Emit_c.Ir_builder.evaluate_test state.builder violation;
          message;
          site = locate_site state origin;
-         reported = None;
          trace = None;
        })
 
@@ -188,7 +187,7 @@ let list_variants (state : Lowering.state) (ty : Ground.ty) :
         (fun (variant_shape : Memory_layout.variant_shape) ->
           (Some variant_shape.name, ground_fields variant_shape.fields))
         variants
-  | Scalar _ | Array _ | View_pointer _ | Mut_pointer _ ->
+  | Scalar _ | Array _ | View_pointer _ ->
       Definitions.raise_bug "the fields of %s, which has none" (Ground.to_string ty)
 
 let make_body_frame (state : Lowering.state) ?owner ?returns_into
@@ -201,22 +200,25 @@ let make_body_frame (state : Lowering.state) ?owner ?returns_into
     let rec find_path_type ty = function
       | [] -> Some ty
       | projection :: rest -> (
-          let member =
-            match
-              (Memory_layout.compute_shape state.context.env ty, (projection : Mir.projection))
-            with
-            | Mut_pointer inner, Deref -> Some (Memory_layout.Typed inner)
-            | Record fields, Field name -> List.assoc_opt name fields
-            | Record fields, Tuple_element index -> List.assoc_opt (string_of_int index) fields
-            | Sum variants, Variant_field { variant; field } ->
-                Option.bind
-                  (List.find_opt
-                     (fun (shape : Memory_layout.variant_shape) -> shape.name = variant)
-                     variants)
-                  (fun (shape : Memory_layout.variant_shape) -> List.assoc_opt field shape.fields)
-            | _ -> None
-          in
-          match member with Some (Typed field_ty) -> find_path_type field_ty rest | _ -> None)
+          match (Ground.find_mut ty, (projection : Mir.projection)) with
+          | Some inner, Deref -> find_path_type inner rest
+          | _ -> (
+              let member =
+                match
+                  (Memory_layout.compute_shape state.context.env ty, (projection : Mir.projection))
+                with
+                | Record fields, Field name -> List.assoc_opt name fields
+                | Record fields, Tuple_element index -> List.assoc_opt (string_of_int index) fields
+                | Sum variants, Variant_field { variant; field } ->
+                    Option.bind
+                      (List.find_opt
+                         (fun (shape : Memory_layout.variant_shape) -> shape.name = variant)
+                         variants)
+                      (fun (shape : Memory_layout.variant_shape) ->
+                        List.assoc_opt field shape.fields)
+                | _ -> None
+              in
+              match member with Some (Typed field_ty) -> find_path_type field_ty rest | _ -> None))
     in
     match
       find_path_type (Lowering.ground state body.locals.(path.local).type_) path.projections

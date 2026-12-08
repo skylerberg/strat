@@ -1215,7 +1215,9 @@ let () =
       expect_not_proven Fixtures.Prover.spin_on_a_knot_whose_model_holds_it "prover.termination");
   Harness.test "a match with guards ends in an unreachable that is proven" (fun () ->
       expect_proven Fixtures.Prover.match_with_exhaustive_guards;
-      expect_not_proven Fixtures.Prover.match_with_guards_missing_zero "prover.unreachable")
+      expect_not_proven Fixtures.Prover.match_with_guards_missing_zero "prover.unreachable");
+  Harness.test "a match with no arms on a Never scrutinee is proven" (fun () ->
+      expect_proven Fixtures.Prover.match_without_arms_on_never)
 
 let () =
   Harness.test "a theorem the solver proves alone" (fun () ->
@@ -1333,7 +1335,7 @@ let () =
 let couple = Fixtures.Prover.couple
 
 let () =
-  Harness.test "a lending method keeps its contract on each path that lends" (fun () ->
+  Harness.test "a method returning a mutable borrow keeps its contract on each path" (fun () ->
       expect_proven couple);
   Harness.test "a caller's mutation of a part lent `mut` is its `final(result)`" (fun () ->
       expect_proven Fixtures.Prover.cell_part_lent_mut);
@@ -1407,7 +1409,7 @@ let () =
            ("ensures self.count() == final(result)", "ensures self.count() > final(result)"))
         "prover.ensures"
         ~says:"`self.count() > final(result)` may not hold when the method returns here");
-  Harness.test "a lending method that lends a part it does not promise" (fun () ->
+  Harness.test "a method returning a mutable borrow that violates its postcondition" (fun () ->
       expect_not_proven Fixtures.Prover.couple_larger_lending_first "prover.ensures");
   Harness.test "a loop over a user's collection gets the facts of its `count` and its `element`"
     (fun () -> expect_proven (couple ^ Fixtures.Prover.couple_loop_counted));
@@ -2190,11 +2192,13 @@ let () =
     (fun () -> expect_proven Fixtures.Prover.to_string_of_a_string_keeps_its_length);
   Harness.test "a postcondition of a view's `mut` method holds of the `List` it was called on"
     (fun () -> expect_proven Fixtures.Prover.sort_of_a_list_sorts_it);
-  Harness.test "a postcondition of a view's lending method holds of the `List` it was called on"
+  Harness.test
+    "a postcondition of a view's mut-returning method holds of the `List` it was called on"
     (fun () -> expect_proven Fixtures.Prover.first_of_a_list_is_some_when_it_has_elements);
   Harness.test "a postcondition of a view's `mut` method holds of the `Array` it was called on"
     (fun () -> expect_proven Fixtures.Prover.sort_of_an_array_sorts_it);
-  Harness.test "a postcondition of a view's lending method holds of the `Array` it was called on"
+  Harness.test
+    "a postcondition of a view's mut-returning method holds of the `Array` it was called on"
     (fun () -> expect_proven Fixtures.Prover.first_of_an_array_is_some)
 
 let swap = Fixtures.Prover.exchange
@@ -2236,8 +2240,8 @@ let () =
 let () =
   Harness.test "self mutated on one path is joined with the other" (fun () ->
       expect_not_proven Fixtures.Prover.box_set_on_one_path "prover.ensures");
-  Harness.test "a lending method's `ensures` holds for the part lent on each path" (fun () ->
-      expect_not_proven Fixtures.Prover.maybe_part_lent_on_each_path "prover.ensures")
+  Harness.test "a mut-returning method's `ensures` holds for the value borrowed on each path"
+    (fun () -> expect_not_proven Fixtures.Prover.maybe_part_lent_on_each_path "prover.ensures")
 
 let () =
   Harness.test "a loop forgets a list it mutates through a method" (fun () ->
@@ -5610,7 +5614,8 @@ let () =
       expect_not_proven Fixtures.Prover.axiom_ground_facts_scoped_to_callee "prover.ensures");
   Harness.test "a bit-vector assertion in an unreachable branch proves" (fun () ->
       expect_proven Fixtures.Prover.bit_vector_assertion_in_dead_branch);
-  Harness.test "a lending call inside a concurrent block havocs its mutable receiver" (fun () ->
+  Harness.test "a mut-returning call inside a concurrent block havocs its mutable receiver"
+    (fun () ->
       expect_not_proven Fixtures.Prover.concurrent_lending_call_havocs_receiver "prover.ensures");
   Harness.test "a concurrent block checks its Tasks capability condition" (fun () ->
       expect_not_proven Fixtures.Prover.concurrent_block_with_ruled_out_tasks
@@ -5634,7 +5639,8 @@ let () =
       expect_proven Fixtures.Prover.or_pattern_binding_mutable_variable);
   Harness.test "a provide block checks the type invariant of its provided value" (fun () ->
       expect_not_proven Fixtures.Prover.provide_checks_invariant_of_mutated_value "prover.invariant");
-  Harness.test "a provide block refreshes a value modified through a lending method" (fun () ->
+  Harness.test "a provide block refreshes a value modified through a mut-returning method"
+    (fun () ->
       expect_not_proven Fixtures.Prover.provide_with_lending_method_refreshes_receiver
         "prover.ensures");
   Harness.test "a recursive type invariant is checked on nested fields" (fun () ->
@@ -5734,13 +5740,14 @@ let () =
       expect_not_proven Fixtures.Prover.identical_lambdas_each_check_overflow "prover.overflow");
   Harness.test "a law proof calling a theorem checks the theorem's preconditions" (fun () ->
       expect_not_proven Fixtures.Prover.law_proof_calling_theorem_checks_requires "prover.law");
-  Harness.test "a lending call havocs its second mutable parameter when the lend ends" (fun () ->
+  Harness.test "a mut-returning call havocs its second mutable parameter when the borrow ends"
+    (fun () ->
       expect_not_proven Fixtures.Prover.lending_call_havocs_second_mutable_parameter
         "prover.ensures");
-  Harness.test "a lending method call checks its capability condition" (fun () ->
+  Harness.test "a mut-returning method call checks its capability condition" (fun () ->
       expect_not_proven Fixtures.Prover.lending_method_checks_ruled_out_capability
         "prover.capability_condition");
-  Harness.test "a lending method call checks its capability unless condition" (fun () ->
+  Harness.test "a mut-returning method call checks its capability unless condition" (fun () ->
       expect_not_proven Fixtures.Prover.lending_method_checks_capability_unless_clause
         "prover.capability_condition");
   Harness.test "a loop that breaks does not make its cost obligation vacuous" (fun () ->
@@ -5847,3 +5854,13 @@ let () =
       | actual -> Harness.fail "app.main found [%s]" (String.concat "; " actual));
   Harness.test "mutable borrow prophecies prove Option[mut T], tuples, branches, and loops"
     (fun () -> expect_proven Fixtures.Prover.mut_borrow_prophecies)
+
+let () =
+  Harness.test
+    "a write through a borrow of a second `mut` argument does not prove a false value of it"
+    (fun () ->
+      expect_not_proven Fixtures.Prover.write_through_a_borrow_of_a_second_mut_argument
+        "prover.ensures");
+  Harness.test
+    "a method returning a mutable borrow with a cost clause reading result proves without crashing"
+    (fun () -> expect_proven Fixtures.Prover.borrowing_method_cost_reading_result_proves)

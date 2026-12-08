@@ -1,11 +1,57 @@
 use mir.mir
 use mir.moves
 use ownership.diagnostics
+use support.diagnostic
 use support.language
+use support.source
 use type_checker.core
 use type_checker.interface
+use type_checker.interface_diagnostics
 use type_checker.names
 use type_checker.types
+
+fn modifies_through_captures(argument: BorrowedArgument) -> Bool {
+  match argument.access {
+    ListedByLambda | ModifyingFunction => true
+    Passed(_) => false
+  }
+}
+
+fn find_view_type(
+  list_bounds: interface.Bounds,
+  recursion_error: mut Option[interface_diagnostics.InterfaceDiagnostic],
+  interface_table: interface.InterfaceTable,
+  type_value: types.Type,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  match interface.normalize_view(
+    interface_table,
+    list_bounds,
+    viewed: type_value,
+  ) {
+    Ok(view_type) => if view_type == type_value {
+      None
+    } else {
+      Some(own view_type)
+    }
+    Err(diagnostic_item) => {
+      note_recursion_error(mut recursion_error, diagnostic_item)
+      None
+    }
+  }
+}
+
+fn cover_with_mode_keyword(
+  mode_keywords: Map[source.NodeId, source.NodeId],
+  origin: core.Origin,
+) -> diagnostic.NodeRange[source.NodeId] {
+  let node_id = origin.node()
+  match mode_keywords.get(node_id) {
+    Some(written) => diagnostic.make_node_range(written, rest: [node_id])
+    None => diagnostic.make_node_range(node_id)
+  }
+}
 
 type CoveringLoan(loan: ActiveLoan, is_through_view: Bool)
 
@@ -154,13 +200,9 @@ fn check_disjoint_overlap(
 }
 
 fn flatten_loans(entries: List[LoanEntry]) -> List[ActiveLoan] {
-  var result: List[ActiveLoan] = []
-  for entry in entries {
-    for loan in entry.loans.reversed() {
-      mut result.push(loan.copy())
-    }
-  }
-  result
+  entries.flat_map(fn(entry) {
+    entry.loans.reversed().map(fn(loan) { loan.copy() })
+  })
 }
 
 fn list_viewed_places(
@@ -170,11 +212,9 @@ fn list_viewed_places(
   held_mut_borrows: Map[PlaceRoot, List[MutBorrow]],
   views: List[View],
 ) -> List[TrackedPlace] {
-  var places: List[TrackedPlace] = []
-  for view_value in resolve_views(binding_modes, parameters, held_views, held_mut_borrows, views) {
-    mut places.push(extract_viewed_place(view_value))
-  }
-  places
+  resolve_views(binding_modes, parameters, held_views, held_mut_borrows, views).map(fn(view_value) {
+    extract_viewed_place(view_value)
+  })
 }
 
 fn list_covering_loans(
@@ -425,7 +465,7 @@ fn check_mutations_against_state(
       mut context.diagnostics,
       mut context.reported_descriptions,
       declaration_table,
-      diagnostics.OwnershipDiagnostic.MutatedWhileLent(
+      diagnostics.OwnershipDiagnostic.MutatedWhileBorrowed(
         loan: build_catalog_loan(
           interface_table,
           context.types,
@@ -454,13 +494,12 @@ fn check_mutations_against_state(
     }
     if in_use {
       for place in places {
-        var overlaps_view = false
-        for view_value in views {
-          if classify_overlap(extract_viewed_place(view_value), right: place) != Overlap.Disjoint {
-            overlaps_view = true
-            break
+        let overlaps_view = views.any(fn(view_value) {
+          match view_value {
+            CopyOfViewIn(_) => false
+            BorrowOf(_) | CaptureOf(_) => classify_overlap(extract_viewed_place(view_value), right: place) != Overlap.Disjoint
           }
-        }
+        })
         if overlaps_view {
           report(
             mut context.diagnostics,
@@ -559,6 +598,10 @@ fn check_single_step(
   declaration_table: names.DeclarationTable,
   liveness: moves.Liveness,
   mir_local: Map[core.Local, UInt64],
+  parameter_positions: Map[core.Local, UInt64],
+  returns_to_caller: Bool,
+  callee: Option[names.DefinitionId],
+  allowed_views: Option[List[types.Viewed]],
   reported_owners: mut Set[core.Origin],
   reported_use_origins: mut Set[core.Origin],
   position: Position,
@@ -810,13 +853,22 @@ fn check_single_step(
         }
       }
       for argument in view_arguments {
-        let viewed = list_viewed_places(
+        if reported_use_origins.contains(argument.origin) {
+          continue
+        }
+        let resolved_argument_views = resolve_views(
           context.binding_modes,
           context.parameters,
           state.views,
           state.mut_borrows,
           argument.views,
         )
+        let viewed = resolved_argument_views.filter_map(fn(view_value) {
+          match view_value {
+            CopyOfViewIn(_) => None
+            BorrowOf(_) | CaptureOf(_) => Some(extract_viewed_place(view_value))
+          }
+        })
         for passed in borrowed_arguments {
           if passed.position != argument.position && !passed.modified.is_empty() {
             var reported_argument = false
@@ -990,16 +1042,17 @@ fn check_single_step(
       } else {
         diagnostics.DanglingAct.Returns
       }
-      if !report_dangling_view(
-        declaration_table,
-        mut context,
-        state.mut_borrows,
-        origin,
-        resolved,
-        act,
-      )
-        && context.implements_capability
-      {
+      let is_dangling = returns_to_caller
+        && report_dangling_view(
+          declaration_table,
+          mut context,
+          state.mut_borrows,
+          origin,
+          resolved,
+          act,
+        )
+      var reported_impl = false
+      if !is_dangling && returns_to_caller && context.implements_capability {
         for view_value in resolved {
           if is_borrow_of_root(PlaceRoot.Local(local: core.Local.SelfLocal), view_value) {
             report(
@@ -1008,6 +1061,31 @@ fn check_single_step(
               declaration_table,
               diagnostics.OwnershipDiagnostic.ReturnedViewOfImplementation(
                 origin: located,
+              ),
+            )
+            reported_impl = true
+            break
+          }
+        }
+      }
+      if !is_dangling && !reported_impl && allowed_views is Some(allowed) {
+        for view_value in resolved {
+          if !is_view_permitted(state.mut_borrows, parameter_positions, allowed, view_value) {
+            report(
+              mut context.diagnostics,
+              mut context.reported_descriptions,
+              declaration_table,
+              diagnostics.OwnershipDiagnostic.UndeclaredView(
+                origin: located,
+                callee: callee,
+                viewed: find_place(
+                  interface_table,
+                  context.types,
+                  context.names,
+                  context.origins,
+                  extract_viewed_place(view_value),
+                ),
+                carried_only: view_value is CopyOfViewIn(_),
               ),
             )
             break
@@ -1074,23 +1152,26 @@ fn check_single_step(
               is_self_referential = true
             }
             if borrowed_parameter_view is None {
-              match viewed_root {
-                Local(local) if local == core.Local.SelfLocal || context.parameters.contains(local) => {
-                  let copied_type_option: Option[types.Type] = context.types.get(local).copy()
-                  match copied_type_option {
-                    Some(copied_type) => {
-                      if !is_view(
-                        mut context,
-                        interface_table,
-                        copied_type,
-                      ) {
-                        borrowed_parameter_view = Some(view_value.copy())
+              match view_value {
+                CopyOfViewIn(_) | CaptureOf(_) => {}
+                BorrowOf(borrowed_place) => match borrowed_place.root {
+                  Local(local) if local == core.Local.SelfLocal || context.parameters.contains(local) => {
+                    let copied_type_option: Option[types.Type] = context.types.get(local).copy()
+                    match copied_type_option {
+                      Some(copied_type) => {
+                        if !is_view(
+                          mut context,
+                          interface_table,
+                          copied_type,
+                        ) {
+                          borrowed_parameter_view = Some(view_value.copy())
+                        }
                       }
+                      None => {}
                     }
-                    None => {}
                   }
+                  _ => {}
                 }
-                _ => {}
               }
             }
           }
@@ -1124,8 +1205,7 @@ fn check_single_step(
                         context.binding_modes,
                         root: parameter,
                       ) == language.Mode.Read => {
-                        let parameter_type: Option[types.Type] = context.types.get(local).copy()
-                        match parameter_type {
+                        match context.types.get(local) {
                           Some(type_value) => find_view_type(
                             context.list_bounds,
                             mut context.recursion_error,
@@ -1184,18 +1264,15 @@ fn list_borrowed_places(
       }
     }
   }
-  var expanded: List[TrackedPlace] = []
-  for borrow in borrows {
-    if !pattern_borrows.contains(borrow) {
-      let target = if borrow.is_exact {
-        append_place_steps(borrow.borrowed, place.steps)
-      } else {
-        borrow.borrowed.copy()
-      }
-      mut expanded.push(own target)
+  borrows.filter_map(fn(borrow) {
+    if pattern_borrows.contains(borrow) {
+      None
+    } else if borrow.is_exact {
+      Some(append_place_steps(borrow.borrowed, place.steps))
+    } else {
+      Some(borrow.borrowed.copy())
     }
-  }
-  expanded
+  })
 }
 
 fn collect_effects(
@@ -1236,28 +1313,24 @@ fn collect_effects(
             Read(place) => {
               mut reads.push(place.copy())
               mut reads.append(list_borrowed_places(current.mut_borrows, iteration_pattern_locals, place))
-              for viewed in list_viewed_places(
+              mut reads.append(list_viewed_places(
                 context.binding_modes,
                 context.parameters,
                 current.views,
                 current.mut_borrows,
                 [View.CopyOfViewIn(place: place.copy())],
-              ) {
-                mut reads.push(viewed.copy())
-              }
+              ))
             }
             Mutate(place, modified) => {
               mut reads.push(place.copy())
               mut reads.append(list_borrowed_places(current.mut_borrows, iteration_pattern_locals, place))
-              for viewed in list_viewed_places(
+              mut reads.append(list_viewed_places(
                 context.binding_modes,
                 context.parameters,
                 current.views,
                 current.mut_borrows,
                 [View.CopyOfViewIn(place: place.copy())],
-              ) {
-                mut reads.push(viewed.copy())
-              }
+              ))
               for part in modified {
                 mut reads.push(part.copy())
                 let borrowed_parts = list_borrowed_places(current.mut_borrows, iteration_pattern_locals, part)
@@ -1335,6 +1408,50 @@ fn collect_effects(
   BranchEffects(mutations: own mutations, own calls, reads: own reads)
 }
 
+fn extract_field_path(steps: List[PlaceStep]) -> List[types.FieldIndex] {
+  var fields: List[types.FieldIndex] = []
+  for step in steps {
+    match step {
+      Field(field) => mut fields.push(field)
+      VariantField(..) | TupleElement(_) | Element(_) | Range(_) => break
+    }
+  }
+  fields
+}
+
+fn is_view_permitted(
+  held_mut_borrows: Map[PlaceRoot, List[MutBorrow]],
+  parameter_positions: Map[core.Local, UInt64],
+  allowed: List[types.Viewed],
+  view_value: View,
+) -> Bool {
+  let place = extract_viewed_place(view_value)
+  if view_value is BorrowOf(_) {
+    if held_mut_borrows.get(place.root) is Some(borrows) && !borrows.is_empty() {
+      return true
+    }
+  }
+  match place.root {
+    Constant(_) => true
+    Temporary(_) | Environment => false
+    Local(local) => match view_value {
+      CaptureOf(_) => false
+      BorrowOf(_) | CopyOfViewIn(_) => match parameter_positions.get(local) {
+        None => false
+        Some(position) => {
+          let is_copy = view_value is CopyOfViewIn(_)
+          let field_path = extract_field_path(place.steps)
+          allowed.any(fn(part) {
+            part.position == position
+              && field_path.starts_with(part.field_path)
+              && (!part.carried_only || is_copy)
+          })
+        }
+      }
+    }
+  }
+}
+
 fn check_borrows_body(
   context: mut CheckContext,
   interface_table: interface.InterfaceTable,
@@ -1342,12 +1459,25 @@ fn check_borrows_body(
   body: mir.GraphBody,
   actions: BodyActions,
   moves_analysis: moves.Analysis,
+  returns_to_caller: Bool,
+  callee: Option[names.DefinitionId],
+  allowed_views: Option[List[types.Viewed]],
 )
   uses Panic, RunForever
 {
   var entries = run_forward_dataflow(context.binding_modes, context.parameters, body, actions)
   let liveness = moves.compute_live_after(moves_analysis, body)
-  var mir_local: Map[core.Local, UInt64] = Map.with_capacity(16)
+  var parameter_positions: Map[core.Local, UInt64] = Map.with_capacity(body.parameters.length())
+  for position, local in body.parameters.enumerate() {
+    let Some(body_local) = body.locals.get(local) else {
+      Panic.crash("Ownership: parameter local ${local} is out of bounds for ${body.locals.length()} locals")
+    }
+    match body_local.kind {
+      Source(local: core_local, ..) => mut parameter_positions.insert(core_local.copy(), position)
+      Temporary | Alias => {}
+    }
+  }
+  var mir_local: Map[core.Local, UInt64] = Map.with_capacity(body.locals.length())
   for local, body_local in body.locals.enumerate() {
     match body_local.kind {
       Source(local: core_local, ..) => mut mir_local.insert(core_local.copy(), local)
@@ -1376,6 +1506,10 @@ fn check_borrows_body(
                 declaration_table,
                 liveness,
                 mir_local,
+                parameter_positions,
+                returns_to_caller,
+                callee,
+                allowed_views,
                 mut reported_owners,
                 mut reported_use_origins,
                 position,
@@ -1525,6 +1659,8 @@ fn check_borrows(
   body_moves: moves.Analysis,
   lambda_moves: List[moves.Analysis],
   returns_to_caller: Bool,
+  callee: Option[names.DefinitionId],
+  allowed_views: Option[List[types.Viewed]],
 )
   requires lambda_moves.length() == graph.lambdas.length()
   uses Panic, RunForever
@@ -1538,6 +1674,7 @@ fn check_borrows(
     body_moves,
     graph.body,
     returns_to_caller,
+    has_views_clause: allowed_views is Some(_),
   )
   check_borrows_body(
     mut context,
@@ -1546,6 +1683,9 @@ fn check_borrows(
     graph.body,
     body_actions,
     body_moves,
+    returns_to_caller,
+    callee,
+    allowed_views,
   )
   for lambda, lambda_move in graph.lambdas.zip(lambda_moves) {
     let lambda_actions = build_body_actions(
@@ -1557,6 +1697,7 @@ fn check_borrows(
       lambda_move,
       lambda,
       returns_to_caller: false,
+      has_views_clause: lambda.views is Some(_),
     )
     check_borrows_body(
       mut context,
@@ -1565,6 +1706,9 @@ fn check_borrows(
       lambda,
       lambda_actions,
       lambda_move,
+      returns_to_caller: false,
+      callee: None,
+      allowed_views: lambda.views,
     )
   }
 }

@@ -11,14 +11,9 @@ use standard_library.well_known
 use support.language
 use support.source
 use type_checker.core
+use type_checker.interface
 use type_checker.names
 use type_checker.types
-
-public type ExtractedParameter(
-  mode: language.Mode,
-  name: Option[String],
-  parameter_type: types.Type,
-)
 
 public type SplitArguments(
   type_arguments: List[ground.Type],
@@ -45,23 +40,20 @@ public fn require_mir_frame_id(frame: Frame, mir_frames: List[MirFrame]) -> UInt
   }
 }
 
-public fn extract_parameter(body: mir.GraphBody, local: UInt64) -> ExtractedParameter
-  uses Panic
-{
-  if local >= body.locals.length() {
-    Panic.crash("Lower: parameter local ${local} out of bounds")
-  }
-  let info = body.locals[local]
-  match info.kind {
-    Source(local: core_local, mode, ..) => ExtractedParameter(
-      mode: mode,
-      name: mir.find_local_name(core_local),
-      parameter_type: info.local_type.copy(),
-    )
-    Temporary | Alias => Panic.crash("Lower: a parameter that is no source local")
-  }
+public fn make_site(frame: Frame, span: source.Span) -> lowered.Site {
+  lowered.Site(definition: frame.code.definition, offset: span.start)
 }
 
+public fn require_source_definition(frame: Frame) -> names.DefinitionId
+  uses Panic
+{
+  match frame.code.source_definition {
+    Some(definition_id) => definition_id
+    None => Panic.crash(
+      "Lower: ${frame.code.definition} is generated code, which has no source",
+    )
+  }
+}
 
 public fn locate_span(file_table: names.FileTable, frame: Frame, origin: core.Origin) -> source.Span
   uses Panic
@@ -77,6 +69,7 @@ public fn locate_site(file_table: names.FileTable, frame: Frame, origin: core.Or
 
 public fn lookup_local_info(frame: Frame, mir_frames: List[MirFrame], local: UInt64) -> view mir.LocalInfo
   uses Panic
+  views mir_frames
 {
   let frame_id = require_mir_frame_id(frame, mir_frames)
   if local >= mir_frames[frame_id].body.locals.length() {
@@ -87,6 +80,7 @@ public fn lookup_local_info(frame: Frame, mir_frames: List[MirFrame], local: UIn
 
 public fn find_core_local(frame: Frame, mir_frames: List[MirFrame], local: UInt64) -> Option[view core.Local]
   uses Panic
+  views mir_frames
 {
   match lookup_local_info(frame, mir_frames, local).kind {
     Source(local: core_local, ..) => Some(core_local)
@@ -94,8 +88,9 @@ public fn find_core_local(frame: Frame, mir_frames: List[MirFrame], local: UInt6
   }
 }
 
-public fn find_local_name(frame: Frame, mir_frames: List[MirFrame], local: UInt64) -> Option[String]
+public fn find_local_name(frame: Frame, mir_frames: List[MirFrame], local: UInt64) -> Option[view String]
   uses Panic
+  views mir_frames
 {
   match find_core_local(frame, mir_frames, local) {
     Some(core_local) => mir.find_local_name(core_local)
@@ -164,15 +159,185 @@ public fn lookup_local_place(
   }
 }
 
-public fn convert_comparison(comparison: language.Comparison) -> lowered.Comparison {
-  match comparison {
-    Equal => lowered.Comparison.Equal
-    NotEqual => lowered.Comparison.NotEqual
-    Less => lowered.Comparison.Less
-    LessEqual => lowered.Comparison.LessEqual
-    Greater => lowered.Comparison.Greater
-    GreaterEqual => lowered.Comparison.GreaterEqual
+public fn take_value(
+  moved: mut Set[lowered.Place],
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  place: lowered.Place,
+  type_value: ground.Type,
+  destination: lowered.Place,
+)
+  uses Panic, RunForever
+{
+  match place.root {
+    Static(..) if !is_trivial_type(mut cache, layout_env, type_value) =>
+      copy_into(
+        mut cache,
+        mut layout_env,
+        mut builder,
+        destination,
+        source: place,
+        type_value: type_value,
+      )
+    Static(..) | Local(_) => {
+      let operand = make_owned_operand(mut moved, mut cache, layout_env, place, type_value)
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: destination.copy(),
+          rvalue: lowered.Rvalue.Use(operand: own operand),
+        ),
+      )
+    }
   }
+}
+
+public fn snapshot_place(
+  scopes: mut List[Scope],
+  cache: mut DropAndCopyCache,
+  layout_env: memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  place: lowered.Place,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  var updated: List[lowered.Projection] = List.with_capacity(place.projections.length())
+  for projection in place.projections {
+    match projection {
+      Index(Copy(index_place)) => {
+        let uint64_type = ground.make_builtin(language.BuiltinType.UInt64)
+        let fixed = allocate_binding(mut scopes, mut cache, layout_env, mut builder, uint64_type)
+        mut builder.emit(
+          lowered.Statement.Assign(
+            place: fixed.copy(),
+            rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: index_place.copy())),
+          ),
+        )
+        mut updated.push(lowered.Projection.Index(operand: lowered.Operand.Copy(place: own fixed)))
+      }
+      _ => mut updated.push(projection.copy())
+    }
+  }
+  lowered.Place(root: place.root.copy(), projections: own updated)
+}
+
+public fn find_place_type(
+  builder: emit_c.IrBuilder,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  place: lowered.Place,
+) -> Option[lowered.Type]
+  uses Panic, RunForever
+{
+  let root_type = match place.root {
+    Local(local) => builder.lookup_local_type(local).copy()
+    Static(type: type_value, ..) => lowered.Type.Value(type: type_value.copy())
+  }
+  let root_erased = lowered.is_erased(mut layout_env, root_type)
+  if root_erased {
+    return None
+  }
+  var current = own root_type
+  for projection in place.projections {
+    match current {
+      Environment(_) | Evidence(_) => return None
+      _ => {}
+    }
+    let projected = lowered.find_projection_type(
+      mut layout_env,
+      list_environment: fn(_) {
+        Panic.crash("Lower: a place in an environment, whose type lowering does not track")
+      },
+      lowered_type: current,
+      projection: projection,
+    )
+    match own projected {
+      Some(next) => current = own next
+      None => return None
+    }
+  }
+  Some(own current)
+}
+
+public fn lower_literal_place(
+  context: LoweringContext,
+  builder: mut emit_c.IrBuilder,
+  type_value: ground.Type,
+  literal: language.Literal,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let built = allocate_local_place(mut builder, lowered.Type.Value(type: type_value.copy()))
+  let static_val = make_static_literal(context, type_value, literal)
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: built.copy(),
+      rvalue: lowered.Rvalue.Data(type: type_value.copy(), value: own static_val),
+    ),
+  )
+  built
+}
+
+public fn lower_borrowed_sequence(
+  context: LoweringContext,
+  builder: mut emit_c.IrBuilder,
+  sequence_type: ground.Type,
+  buffer: own lowered.Operand,
+  length: own lowered.Operand,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let parts = read_list_parts(context, sequence_type)
+  let borrowed_storage = allocate_local_place(
+    mut builder,
+    lowered.Type.Value(type: parts.storage_type.copy()),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: borrowed_storage.copy(),
+      rvalue: storage.build_borrowed(parts.storage_type, own buffer, own length),
+    ),
+  )
+  let borrowed = allocate_local_place(
+    mut builder,
+    lowered.Type.Value(type: sequence_type.copy()),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: borrowed.copy(),
+      rvalue: lowered.Rvalue.Build(
+        type: sequence_type.copy(),
+        variant: None,
+        fields: [
+          lowered.FieldOperand(
+            field: parts.field,
+            operand: lowered.Operand.Copy(place: own borrowed_storage),
+          ),
+        ],
+      ),
+    ),
+  )
+  borrowed
+}
+
+public fn lower_static_constant(
+  context: LoweringContext,
+  frame: Frame,
+  constant: names.DefinitionId,
+  substitution: types.Substitution,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let item = make_constant_item(context, frame, constant, substitution)
+  let combined = types.substitute_substitution(frame.code.substitution, inner: substitution)
+  let constant_type = ground_type_in(
+    context,
+    substitution: combined,
+    type_value: interface.read_constant_type(context.interface_table, context.default_table, constant),
+  )
+  lowered.Place(
+    root: lowered.Root.Static(item: own item, type: own constant_type),
+    projections: [],
+  )
 }
 
 public fn ground_mir_argument(
@@ -220,7 +385,6 @@ fn check_bounds(
       violation: own violation_test,
       message: message.copy(),
       site: site,
-      reported: None,
       trace: None,
     ),
   )
@@ -693,18 +857,14 @@ fn lower_typed_mir_place(
 fn ground_field_shapes(fields: List[memory_layout.FieldShape]) -> List[IndexedGroundField]
   uses Panic
 {
-  var result: List[IndexedGroundField] = List.with_capacity(fields.length())
-  for field in fields {
+  fields.map(fn(field) {
     match field.member {
-      Typed(field_type) => mut result.push(
-        IndexedGroundField(field: field.field, field_type: field_type.copy()),
-      )
+      Typed(field_type) => IndexedGroundField(field: field.field, field_type: field_type.copy())
       Raw(_) => Panic.crash(
         "Lower: ${field.field} has a raw member, which no Truss type names",
       )
     }
-  }
-  result
+  })
 }
 
 public fn list_type_variants(
@@ -720,18 +880,9 @@ public fn list_type_variants(
         fields: ground_field_shapes(fields),
       ),
     ]
-    Sum(variants) => {
-      var result: List[VariantFields] = List.with_capacity(variants.length())
-      for variant in variants {
-        mut result.push(
-          VariantFields(
-            variant: Some(variant.variant),
-            fields: ground_field_shapes(variant.fields),
-          ),
-        )
-      }
-      result
-    }
+    Sum(variants) => variants.map(fn(variant) {
+      VariantFields(variant: Some(variant.variant), fields: ground_field_shapes(variant.fields))
+    })
     ViewOf(viewed) => list_type_variants(layout_env, viewed)
     Scalar(_) | Array(..) =>
       Panic.crash("Lower: the fields of ${ground.show_unnamed(type_value)}, which has none")
@@ -741,23 +892,28 @@ public fn list_type_variants(
 public fn find_variant_fields(
   variants: List[VariantFields],
   variant: Option[types.VariantIndex],
-) -> List[IndexedGroundField]
+) -> view List[IndexedGroundField]
   uses Panic
+  views variants
 {
   for entry in variants {
     if entry.variant == variant {
-      return entry.fields.copy()
+      return entry.fields
     }
   }
   Panic.crash("Lower: missing variant fields")
 }
 
-public fn find_indexed_field_type(fields: List[IndexedGroundField], target: types.FieldIndex) -> ground.Type
+public fn find_indexed_field_type(
+  fields: List[IndexedGroundField],
+  target: types.FieldIndex,
+) -> view ground.Type
   uses Panic
+  views fields
 {
   for entry in fields {
     if entry.field == target {
-      return entry.field_type.copy()
+      return entry.field_type
     }
   }
   Panic.crash("Lower: missing ${target}")
@@ -783,26 +939,10 @@ fn find_move_path_type(
     }
     let shape = layout_env.compute_shape(current)
     let member: Option[memory_layout.Member] = match shape, projection {
-      Record(fields), Field(target) => {
-        var matched: Option[memory_layout.Member] = None
-        for field in fields {
-          if field.field == target {
-            matched = Some(field.member.copy())
-            break
-          }
-        }
-        own matched
-      }
+      Record(fields), Field(target) => fields.find(fn(field) { field.field == target }).map(fn(field) { field.member.copy() })
       Record(fields), TupleElement(index) => {
         let target = types.FieldIndex(index: index)
-        var matched: Option[memory_layout.Member] = None
-        for field in fields {
-          if field.field == target {
-            matched = Some(field.member.copy())
-            break
-          }
-        }
-        own matched
+        fields.find(fn(field) { field.field == target }).map(fn(field) { field.member.copy() })
       }
       Sum(variants), VariantField(variant, field) => {
         var matched: Option[memory_layout.Member] = None
@@ -830,14 +970,12 @@ fn find_move_path_type(
 }
 
 fn list_typed_field_indices(fields: List[memory_layout.FieldShape]) -> List[types.FieldIndex] {
-  var indices: List[types.FieldIndex] = []
-  for field in fields {
+  fields.filter_map(fn(field) {
     match field.member {
-      Typed(_) => mut indices.push(field.field)
-      Raw(_) => {}
+      Typed(_) => Some(field.field.copy())
+      Raw(_) => None
     }
-  }
-  indices
+  })
 }
 
 fn classify_drop(
@@ -865,15 +1003,11 @@ fn classify_drop(
     Tuple(elements) => drops.Droppable.Tuple(arity: elements.length())
     _ => match layout_env.compute_shape(path_type) {
       Record(fields) => drops.Droppable.Record(fields: list_typed_field_indices(fields))
-      Sum(variants) => {
-        var sum_variants: List[drops.SumVariant] = List.with_capacity(variants.length())
-        for variant in variants {
-          mut sum_variants.push(
-            drops.SumVariant(variant: variant.variant, fields: list_typed_field_indices(variant.fields)),
-          )
-        }
-        drops.Droppable.Sum(variants: own sum_variants)
-      }
+      Sum(variants) => drops.Droppable.Sum(
+        variants: variants.map(fn(variant) {
+          drops.SumVariant(variant: variant.variant, fields: list_typed_field_indices(variant.fields))
+        }),
+      )
       Scalar(_) | Array(..) | ViewOf(_) => drops.Droppable.Whole
     }
   }

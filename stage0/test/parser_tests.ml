@@ -933,6 +933,7 @@ let () =
           "requires";
           "unless";
           "uses";
+          "views";
           "when";
         ]
       in
@@ -975,4 +976,30 @@ let () =
         "(while invariant (when (invariant invariant) T: Equal) (decreases cost) (cost time (<= \
          cost)) (block (-= cost 1)))";
       Parse_support.expect_statement "let f = fn(x)\n  modifies total\n{\n  total += x\n}"
-        "(let f (fn (x) (modifies total) (block (+= total x))))")
+        "(let f (fn (x) (modifies total) (block (+= total x))))");
+  Harness.test "views clauses parse parameters, field paths, carried views, and nothing" (fun () ->
+      Parse_support.expect_definition
+        "fn before(text: String, delimiter: String) -> view String\n  views text\n{\n  text\n}"
+        "(fn before ((text: String) (delimiter: String)) -> view String (views text) (block text))";
+      Parse_support.expect_definition
+        "fn Parser.rest(mut self) -> view String\n  views in self, self.source\n{\n  todo\n}"
+        "(fn Parser.rest (mut self) -> view String (views (in self) (. self source)) (block todo))";
+      Parse_support.expect_definition
+        "fn Token.category(self) -> view String\n  views nothing\n{\n  \"\"\n}"
+        "(fn Token.category (self) -> view String (views nothing) (block \"\"))";
+      Parse_support.expect_definition
+        "fn apply(f: (fn(a: String, b: String) -> view String views a), g: (fn(String) -> view \
+         String views nothing)) {\n\
+        \  todo\n\
+         }"
+        "(fn apply ((f: (fn (a: String b: String) -> view String (views a))) (g: (fn (String) -> \
+         view String (views nothing)))) (block todo))");
+  Harness.test "repeated views, conditioned views, and proof fn views are rejected" (fun () ->
+      Parse_support.expect_error
+        "fn f(a: String, b: String) -> view String\n  views a\n  views b\n{\n  a\n}"
+        ~code:Repeated_clause ~at:"views b";
+      Parse_support.expect_error
+        "fn f[T](a: String) -> view String\n  views a when T: Equal\n{\n  a\n}"
+        ~code:Unexpected_token ~at:"when";
+      Parse_support.expect_error "proof fn f(a: String) -> view String\n  views a\n{\n  a\n}"
+        ~code:Not_in_proof_function ~at:"views a")
