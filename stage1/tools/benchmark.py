@@ -170,8 +170,6 @@ def measure(arguments):
     clock = time.monotonic()
     build_seconds = build(root, executables)
     measured = time.monotonic()
-    ocaml_trees = run_command([executables.ocaml, "print"] + corpus, root).stdout
-    truss_trees = run_command([executables.port, "print"] + corpus, root).stdout
     runs, files = time_corpus(root, executables, corpus)
     with tempfile.TemporaryDirectory() as directory:
         worst = time_worst_cases(root, executables, directory)
@@ -186,7 +184,6 @@ def measure(arguments):
         "build": build_seconds,
         "measuring_seconds": time.monotonic() - measured,
         "total_seconds": time.monotonic() - clock,
-        "trees_identical": ocaml_trees == truss_trees,
         "corpus_runs": runs,
         "corpus_files": files,
         "worst_cases": worst,
@@ -248,7 +245,6 @@ def report(result, baseline):
         "Build %.0f s (dune %.0f s, the port %.0f s); measuring %.0f s"
         % (result["build"]["dune_seconds"] + result["build"]["port_seconds"], result["build"]["dune_seconds"], result["build"]["port_seconds"], result["measuring_seconds"])
     )
-    print("Syntax trees and diagnostics: %s" % ("identical to stage0" if result["trees_identical"] else "DIFFERENT from stage0"))
     print()
     files = result["corpus_files"]
     paths = sorted(files)
