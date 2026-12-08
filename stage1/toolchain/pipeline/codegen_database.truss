@@ -14,7 +14,6 @@ use standard.sqlite
 use standard_library.libc
 use support.language
 use support.x86_64_level
-use syntax.printer
 use type_checker.interface
 use type_checker.names
 use type_checker.resolve
@@ -150,73 +149,18 @@ fn compare_bytes(left: List[UInt8], right: List[UInt8]) -> Ordering {
   left.length().compare(right.length())
 }
 
-fn compute_definition_source_stamp(
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
-  definition_id: names.DefinitionId,
-  database_id: UInt64,
-  stamps: mut Map[names.DefinitionId, Option[DefinitionSourceStamp]],
-) -> Option[DefinitionSourceStamp]
-  uses Panic
-{
-  if stamps.get(definition_id) is Some(existing) {
-    return existing.copy()
-  }
-  if !declaration_table.is_declared(definition_id) {
-    mut stamps.insert(definition_id, value: None)
-    return None
-  }
-  let declaration = declaration_table.read_declaration(definition_id)
-  let program_file = file_table.read_file_of(declaration_table, definition_id)
-  let source_bytes = program_file.file_source.text.bytes()
-  let span = file_table.locate_definition(definition_id)
-  let computed = if declaration.is_derived {
-    let printed = printer.show_definition(file_table.read_definition(definition_id))
-    Some(
-      DefinitionSourceStamp(
-        declaration_id: database_id,
-        span_start: span.start,
-        text_hash: sha256_bytes(printed.bytes().copy()),
-      ),
-    )
-  } else if span.stop <= source_bytes.length() {
-    Some(
-      DefinitionSourceStamp(
-        declaration_id: database_id,
-        span_start: span.start,
-        text_hash: sha256_bytes(source_bytes[span.start..span.stop].copy()),
-      ),
-    )
-  } else {
-    None
-  }
-  mut stamps.insert(definition_id, value: computed.copy())
-  computed
-}
-
 fn validate_site_source_stamps(
   session: DatabaseSession,
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
   stored_stamps: List[DefinitionSourceStamp],
-  computed_stamps: mut Map[names.DefinitionId, Option[DefinitionSourceStamp]],
-) -> Bool
-  uses Panic
-{
+) -> Bool {
   for stored in stored_stamps {
     let Some(local_id) = session.db_to_local_def.get(stored.declaration_id) else {
       return false
     }
-    let Some(current) = compute_definition_source_stamp(
-      file_table,
-      declaration_table,
-      definition_id: local_id,
-      database_id: stored.declaration_id,
-      stamps: mut computed_stamps,
-    ) else {
+    let Some(current) = session.source_stamps.get(local_id) else {
       return false
     }
-    if current != stored {
+    if current.span_start != stored.span_start || current.text_hash != stored.text_hash {
       return false
     }
   }
@@ -368,7 +312,7 @@ fn collect_owner_direct_type_definitions(
 
 fn expand_transitive_type_definitions(
   interface_table: interface.InterfaceTable,
-  seeds: List[names.DefinitionId],
+  seeds: Set[names.DefinitionId],
   direct_type_fields: mut Map[names.DefinitionId, List[names.DefinitionId]],
 ) -> List[names.DefinitionId]
   uses RunForever
@@ -486,13 +430,11 @@ public fn lower_run_closure_in_database(
 public fn prepare_backend_in_database(
   store: mut database.Store,
   session: DatabaseSession,
-  file_table: names.FileTable,
-  declaration_table: names.DeclarationTable,
   code_backend: mut backend.Backend,
   build_profile: profile.Profile,
   compiler: c_compiler.Compiler,
 ) -> Result[LoadedLoweredState, sqlite.Error]
-  uses Panic, RunForever
+  uses RunForever
 {
   let database_profile = to_database_profile(build_profile)
   let target_fingerprint = make_target_fingerprint(compiler)
@@ -507,7 +449,6 @@ public fn prepare_backend_in_database(
 
   var loaded_items: Set[lowered.Item] = Set.with_capacity(256)
   var existing_entries_by_owner: Map[UInt64, List[StoredLoweredEntryBlob]] = Map.with_capacity(64)
-  var computed_stamps: Map[names.DefinitionId, Option[DefinitionSourceStamp]] = Map.with_capacity(64)
 
   for package_id in session.active_package_ids {
     let artifact_rows = mut store.list_clean_profile_artifacts(package_id, profile: database_profile)?
@@ -522,13 +463,7 @@ public fn prepare_backend_in_database(
         }
         var retained_entries: List[StoredLoweredEntryBlob] = List.with_capacity(stored_lowered.entries.length())
         for entry in own stored_lowered.entries {
-          let stamps_valid = validate_site_source_stamps(
-            session,
-            file_table,
-            declaration_table,
-            stored_stamps: entry.site_source_stamps,
-            computed_stamps: mut computed_stamps,
-          )
+          let stamps_valid = validate_site_source_stamps(session, stored_stamps: entry.site_source_stamps)
           let interfaces_valid = if stamps_valid {
             match compute_dependencies_interface_hash(entry.dependency_definitions, interface_hashes) {
               Some(current_hash) => current_hash == entry.dependencies_interface_hash
@@ -571,7 +506,6 @@ public fn persist_backend_lowered_in_database(
   store: mut database.Store,
   session: DatabaseSession,
   interface_table: interface.InterfaceTable,
-  file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
   default_table: names.DefaultTable,
   mir_table: mir.MirTable,
@@ -582,7 +516,6 @@ public fn persist_backend_lowered_in_database(
 {
   let lowered_loaded = loaded_state.loaded_items.length()
   var lowered_computed: UInt64 = 0
-  var computed_stamps: Map[names.DefinitionId, Option[DefinitionSourceStamp]] = Map.with_capacity(64)
   var direct_type_fields: Map[names.DefinitionId, List[names.DefinitionId]] = Map.with_capacity(64)
   var new_entries_by_owner: Map[UInt64, List[StoredLoweredEntryBlob]] = Map.with_capacity(64)
   var bodyless_owner_ids: List[names.DefinitionId] = []
@@ -640,17 +573,17 @@ public fn persist_backend_lowered_in_database(
         all_stamps_available = false
         break
       }
-      let Some(stamp) = compute_definition_source_stamp(
-        file_table,
-        declaration_table,
-        definition_id: site_def,
-        database_id: site_db_id,
-        stamps: mut computed_stamps,
-      ) else {
+      let Some(stamp) = session.source_stamps.get(site_def) else {
         all_stamps_available = false
         break
       }
-      mut site_source_stamps.push(own stamp)
+      mut site_source_stamps.push(
+        DefinitionSourceStamp(
+          declaration_id: site_db_id,
+          span_start: stamp.span_start,
+          text_hash: stamp.text_hash.copy(),
+        ),
+      )
     }
     if !all_stamps_available {
       continue
@@ -669,13 +602,9 @@ public fn persist_backend_lowered_in_database(
       }
     }
     collect_owner_direct_type_definitions(interface_table, mir_table, owner_id, mut seed_definitions)
-    var seed_list: List[names.DefinitionId] = List.with_capacity(seed_definitions.length())
-    for seed in seed_definitions {
-      mut seed_list.push(seed)
-    }
     let expanded_locals = expand_transitive_type_definitions(
       interface_table,
-      seeds: seed_list,
+      seeds: seed_definitions,
       direct_type_fields: mut direct_type_fields,
     )
     var dependency_definitions: List[UInt64] = List.with_capacity(expanded_locals.length())
@@ -878,8 +807,6 @@ public fn run_tests_in_database(
   let loaded_state = match prepare_backend_in_database(
     mut store,
     session,
-    file_table,
-    declaration_table,
     mut code_backend,
     build_profile: profile.Profile.Development,
     compiler: compiler,
@@ -1016,7 +943,6 @@ public fn run_tests_in_database(
     mut store,
     session,
     interface_table,
-    file_table,
     declaration_table,
     default_table,
     mir_table,
