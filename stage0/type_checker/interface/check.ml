@@ -605,35 +605,7 @@ let check_amortized_clauses (state : Checking.state) ~(owner : Path.t option)
       clauses
 
 let holds_mut_wrapper (state : Checking.state) (type_ : Types.ty) =
-  let rec has_mut_type ~seen = function
-    | Types.Named { path; arguments } as named ->
-        Types.is_mut named
-        || (match Well_known.find_builtin_type path with
-          | Some _ -> false
-          | None -> (
-              if List.mem path seen then false
-              else
-                let facts = state.lookups.read_type_facts path in
-                match facts.holds_mut with
-                | Always -> true
-                | If_any conditions -> List.exists (has_mut_type ~seen:(path :: seen)) conditions))
-        || List.exists
-             (function
-               | Types.Type argument -> has_mut_type ~seen argument | Types.Value _ -> false)
-             arguments
-    | Types.Tuple elements -> List.exists (has_mut_type ~seen) elements
-    | Types.Projection _ -> true
-    | Types.Function _ | Types.Parameter _ | Types.Never | Types.Integer | Types.Variable _
-    | Types.Hole | Types.Error _ ->
-        false
-  in
-  (not (Types.exists Types.is_mut type_))
-  && has_mut_type ~seen:[] type_
-  &&
-    try
-      Impls.decide_property Holds_mut state.lookups ~list_bounds:(Checking.list_bounds state) type_
-      = Holds
-    with Properties.Recursion_limit _ -> false
+  Impls.holds_mut_wrapper state.lookups ~list_bounds:(Checking.list_bounds state) type_
 
 let check_signature_mut_placement (state : Checking.state) ~(is_capability : bool)
     (signature : Syntax.signature) (elaborated : Types.signature) =
