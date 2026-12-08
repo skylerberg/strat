@@ -1089,10 +1089,20 @@ and lower_scrutinee_place builder (value : Mir.operand) type_ origin : Mir.place
       Emitter.assign builder (Emitter.make_local_place local) (Operand value) origin;
       Emitter.make_local_place local
 
+and dereference_borrowed_scrutinee (pattern : Core.pattern) (scrutinee : Mir.place) =
+  match pattern.kind with
+  | (Variant _ | Record _ | Tuple_pattern _ | Literal _ | Range _ | Equal_to _)
+    when Types.is_mut pattern.type_ ->
+      (project scrutinee Deref, Types.strip_mut pattern.type_)
+  | Wildcard | Bind _ | Variant _ | Record _ | Tuple_pattern _ | Literal _ | Range _ | Equal_to _
+  | Alternatives _ ->
+      (scrutinee, pattern.type_)
+
 and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
+  let scrutinee, matched_type = dereference_borrowed_scrutinee pattern scrutinee in
   let origin = pattern.origin in
   let branch value = branch_on value origin in
-  let read = Mir.Use { place = scrutinee; type_ = pattern.type_; origin = pattern.origin } in
+  let read = Mir.Use { place = scrutinee; type_ = matched_type; origin = pattern.origin } in
   match pattern.kind with
   | Wildcard | Bind _ -> ()
   | Variant { variant; fields } ->
@@ -1146,7 +1156,7 @@ and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
                              Borrow
                                {
                                  place = scrutinee;
-                                 type_ = pattern.type_;
+                                 type_ = matched_type;
                                  mode = Read;
                                  origin = pattern.origin;
                                };
@@ -1179,6 +1189,7 @@ and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
 and bind ?(owned = false) ?(defer_owned = false) ?(only_owned = false) ?(is_local_scrutinee = false)
     builder (pattern : Core.pattern) (scrutinee : Mir.place) ~scrutinee_origin =
   let bind = bind ~owned ~defer_owned ~only_owned ~is_local_scrutinee ~scrutinee_origin in
+  let scrutinee, _ = dereference_borrowed_scrutinee pattern scrutinee in
   match pattern.kind with
   | Wildcard when (not only_owned) && Mir.is_in_sequence scrutinee ->
       ignore
