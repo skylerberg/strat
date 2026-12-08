@@ -186,16 +186,18 @@ library.
   Where the stage0 suite gives the `standard` package a few small files,
   the probe does too. Loading the whole library from disk costs far more,
   most of it in declaring, resolving, and elaborating the library.
-- **A probe runs the pipeline once for each source.** Every run parses,
-  resolves, and elaborates the whole standard library again. A test that
+- **A probe runs the pipeline once for each source.** Every run parses
+  and declares the standard library again (reusing its resolutions,
+  interfaces, and MIR from the shared probe database). A test that
   asserts several facts about one source checks the source once with
   `check_probe_text` and reads each fact from that frontend, as
   `expect_checked_type` does. It does not bind a copy of the source for
   each helper call.
-- **A probe that compares two runs tests no stored result.** The probes
-  keep no database between runs, so a stage0 test of a result that is
-  computed again after an edit is ported to the database tests of
-  `pipeline`, such as `codegen_database.tests.truss`.
+- **A probe that compares two runs tests no stored result.** Each probe
+  clears its worker's local workspace in the shared database before
+  checking, so a stage0 test of a result that is computed again after an
+  edit is ported to the database tests of `pipeline`, such as
+  `codegen_database.tests.truss`.
 - **A probe selects passes as its stage0 suite selected checkers.** stage0
   reports unused definitions and unused parameters under its
   `Package_usage` checker, which `fragment_checkers` leaves out, so stage1

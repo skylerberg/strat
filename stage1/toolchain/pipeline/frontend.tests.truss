@@ -4,9 +4,11 @@ use codegen.lowered
 use codegen.lowering
 use codegen.memory_layout
 use codegen.profile
+use database
 use packages.manifest
 use packages.project
 use prover.core
+use prover.tree
 use standard_library.libc
 use support.diagnostic
 use support.path
@@ -48,10 +50,104 @@ fn make_source_package(
   )
 }
 
+fn make_test_database_context() -> DatabaseContext {
+  DatabaseContext(workspace_root: "/test", compiler_version: "test")
+}
+
+type CheckedMemoryTarget(
+  frontend: FrontendOutput,
+  lowered: Lowered,
+  tree_table: tree.TreeTable,
+)
+
+fn check_target_in_memory(all_packages: List[project.Package], target: String) -> Result[FrontendOutput, FrontendErrors]
+  uses Panic, RunForever
+{
+  var store = database.Store.open_memory().expect("open memory store")
+  let outcome = check_frontend(
+    all_packages,
+    [path.Package(parts: [target.copy()])],
+    mut store,
+    make_test_database_context(),
+    report_progress: fn(_) {},
+  )
+  let _ = own store.close()
+  match own outcome {
+    Checked(output, ..) => Ok(own output)
+    Failed(errors) => Err(own errors)
+    StoreError(error) => Panic.crash("unexpected store error: ${error}")
+    EncodeError(error) => Panic.crash("unexpected encode error: ${error}")
+  }
+}
+
+fn check_and_lower_target(all_packages: List[project.Package], target: String) -> CheckedMemoryTarget
+  uses Panic, RunForever
+{
+  var store = database.Store.open_memory().expect("open memory store")
+  let frontend, session, preloaded_mir = match check_frontend(
+    all_packages,
+    [path.Package(parts: [target.copy()])],
+    mut store,
+    make_test_database_context(),
+    report_progress: fn(_) {},
+  ) {
+    Checked(output, session, preloaded_mir, ..) => (own output, own session, own preloaded_mir)
+    Failed(frontend_errors) => {
+      let _ = own store.close()
+      Panic.crash("the packages stopped before package checks: ${frontend_errors.diagnostics.length()} diagnostics")
+    }
+    StoreError(error) => {
+      let _ = own store.close()
+      Panic.crash("unexpected store error: ${error}")
+    }
+    EncodeError(error) => {
+      let _ = own store.close()
+      Panic.crash("unexpected encode error: ${error}")
+    }
+  }
+  let lowered_outcome = lower_and_check_ownership(
+    frontend,
+    own preloaded_mir,
+    mut store,
+    session,
+    report_progress: fn(_) {},
+  )
+  let _ = own store.close()
+  match own lowered_outcome {
+    LoweredInDatabase(lowered, tree_table, ..) => CheckedMemoryTarget(own frontend, own lowered, own tree_table)
+    MirStoreError(error) => Panic.crash("unexpected store error: ${error}")
+    MirEncodeError(error) => Panic.crash("unexpected encode error: ${error}")
+  }
+}
+
+fn build_memory_proof_closure(target: own CheckedMemoryTarget) -> (FrontendOutput, ProofClosure)
+  uses Panic, RunForever
+{
+  let frontend = own target.frontend
+  var mir_table = own target.lowered.mir_table
+  let closure = prepare_proof_closure_for(
+    frontend.interface_table,
+    frontend.symbol_table,
+    frontend.package_graph,
+    frontend.file_table,
+    frontend.declaration_table,
+    frontend.member_table,
+    frontend.default_table,
+    frontend.impl_table,
+    frontend.resolutions,
+    mut mir_table,
+    own target.tree_table,
+    own target.lowered.disjoint_pairs,
+    root_ids: frontend.checked_ids,
+    report_progress: fn(_) {},
+  )
+  (own frontend, own closure)
+}
+
 fn check_target(all_packages: List[project.Package], target: String) -> FrontendOutput
   uses Panic, RunForever
 {
-  match check_frontend(all_packages, [path.Package(parts: [target.copy()])], report_progress: fn(_) {}) {
+  match check_target_in_memory(all_packages, target) {
     Ok(frontend) => own frontend
     Err(frontend_errors) =>
       Panic.crash("the packages stopped before package checks: ${frontend_errors.diagnostics.length()} diagnostics")
@@ -61,7 +157,7 @@ fn check_target(all_packages: List[project.Package], target: String) -> Frontend
 fn expect_frontend_errors(all_packages: List[project.Package], target: String) -> FrontendErrors
   uses Panic, RunForever
 {
-  match check_frontend(all_packages, [path.Package(parts: [target.copy()])], report_progress: fn(_) {}) {
+  match check_target_in_memory(all_packages, target) {
     Ok(_) => Panic.crash("expected the frontend to stop with errors before package checks")
     Err(frontend_errors) => own frontend_errors
   }
@@ -441,67 +537,6 @@ test "a package that no target depends on reports no diagnostics" uses Panic, Ru
   testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "unused"))
 }
 
-test "prepare_proof_closure stops when the frontend reports an error" uses Panic, RunForever {
-  let frontend = check_target(
-    [
-      make_source_package("standard", text: clean_source),
-      make_source_package("app", text: "type Cycle(next: Cycle)\n"),
-    ],
-    target: "app",
-  )
-  let lowered = lower_and_check_ownership(frontend, report_progress: fn(_) {})
-  var mir_table = own lowered.mir_table
-  let closure = prepare_proof_closure(
-    frontend,
-    mut mir_table,
-    own lowered.disjoint_pairs,
-    lowered.diagnostics,
-    report_progress: fn(_) {},
-  )
-  if closure is Some(_) {
-    Panic.crash("expected no proof closure when the frontend reported an error")
-  }
-}
-
-test "prepare_proof_closure stops when ownership reports an error" uses Panic, RunForever {
-  let ownership_error_source = """
-    fn both(first: mut Bool, second: mut Bool) {
-      first = true
-      second = false
-    }
-
-    public fn aliased_mut(value: mut Bool) {
-      both(mut value, second: mut value)
-    }
-
-    """
-  let frontend = check_target(
-    [
-      make_source_package("standard", text: clean_source),
-      make_source_package("app", text: ownership_error_source),
-    ],
-    target: "app",
-  )
-  if has_errors(frontend.diagnostics) {
-    Panic.crash("expected no frontend errors")
-  }
-  let lowered = lower_and_check_ownership(frontend, report_progress: fn(_) {})
-  var mir_table = own lowered.mir_table
-  let closure = prepare_proof_closure(
-    frontend,
-    mut mir_table,
-    own lowered.disjoint_pairs,
-    lowered.diagnostics,
-    report_progress: fn(_) {},
-  )
-  if !has_errors(lowered.diagnostics) {
-    Panic.crash("expected an ownership error")
-  }
-  if closure is Some(_) {
-    Panic.crash("expected no proof closure when ownership reported an error")
-  }
-}
-
 test "an ambiguous associated type in a cost operand is reported once" uses Panic, RunForever {
   let source = """
     public trait Measure {
@@ -662,26 +697,16 @@ test "a law proof that assumes the law it proves reports circular_proof" uses Pa
     }
 
     """
-  let frontend = check_target(
+  let checked = check_and_lower_target(
     [
       make_source_package("standard", text: clean_source),
       make_source_package("app", text: source),
     ],
     target: "app",
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "app"))
-  let lowered = lower_and_check_ownership(frontend, report_progress: fn(_) {})
-  testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "app"))
-  var mir_table = own lowered.mir_table
-  let Some(closure) = prepare_proof_closure(
-    frontend,
-    mut mir_table,
-    own lowered.disjoint_pairs,
-    lowered.diagnostics,
-    report_progress: fn(_) {},
-  ) else {
-    Panic.crash("expected a proof closure")
-  }
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.lowered.diagnostics, package: "app"))
+  let frontend, closure = build_memory_proof_closure(own checked)
   let prover_context = core.build_context(
     frontend.interface_table,
     frontend.declaration_table,
@@ -724,26 +749,16 @@ test "prepare_proof_closure records abort sites inside standard library callees"
     }
 
     """
-  let frontend = check_target(
+  let checked = check_and_lower_target(
     [
       make_source_package("standard", text: standard_source),
       make_source_package("app", text: app_source),
     ],
     target: "app",
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "standard"))
-  testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "app"))
-  let lowered = lower_and_check_ownership(frontend, report_progress: fn(_) {})
-  var mir_table = own lowered.mir_table
-  let Some(closure) = prepare_proof_closure(
-    frontend,
-    mut mir_table,
-    own lowered.disjoint_pairs,
-    lowered.diagnostics,
-    report_progress: fn(_) {},
-  ) else {
-    Panic.crash("expected a proof closure")
-  }
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.frontend.diagnostics, package: "standard"))
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.frontend.diagnostics, package: "app"))
+  let _, closure = build_memory_proof_closure(own checked)
   if !closure.graph.has_abort_site.contains(true) {
     Panic.crash("expected proof closure to detect the abort site in standard.invoke")
   }
@@ -765,25 +780,15 @@ test "a var changed through a field passed mut generates an AtScopeEnd invariant
     }
 
     """
-  let frontend = check_target(
+  let checked = check_and_lower_target(
     [
       make_source_package("standard", text: clean_source),
       make_source_package("app", text: source),
     ],
     target: "app",
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "app"))
-  let lowered = lower_and_check_ownership(frontend, report_progress: fn(_) {})
-  var mir_table = own lowered.mir_table
-  let Some(closure) = prepare_proof_closure(
-    frontend,
-    mut mir_table,
-    own lowered.disjoint_pairs,
-    lowered.diagnostics,
-    report_progress: fn(_) {},
-  ) else {
-    Panic.crash("expected a proof closure")
-  }
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.frontend.diagnostics, package: "app"))
+  let frontend, closure = build_memory_proof_closure(own checked)
   let prover_context = core.build_context(
     frontend.interface_table,
     frontend.declaration_table,
@@ -869,15 +874,16 @@ test "a let bound inside a concurrent branch shares its local with the code afte
     }
 
     """
-  let frontend = check_target(
+  let checked = check_and_lower_target(
     [
       own standard_tasks,
       make_source_package("app", text: app_source),
     ],
     target: "app",
   )
+  let frontend = own checked.frontend
   testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "app"))
-  let lowered_mir = lower_and_check_ownership(frontend, report_progress: fn(_) {})
+  let lowered_mir = own checked.lowered
   var run_id: Option[names.DefinitionId] = None
   for definition_id in frontend.checked_ids {
     if frontend.declaration_table.show(definition_id) == "app.run" {
@@ -1069,9 +1075,9 @@ test "matching a mut method call that returns a view binds in Read mode" uses Pa
     }
 
     """
-  let frontend = check_target([own standard_pkg, make_source_package("app", text: app_source)], target: "app")
-  testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "app"))
-  let lowered = lower_and_check_ownership(frontend, report_progress: fn(_) {})
+  let checked = check_and_lower_target([own standard_pkg, make_source_package("app", text: app_source)], target: "app")
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.frontend.diagnostics, package: "app"))
+  let lowered = own checked.lowered
   if !lowered.diagnostics.is_empty() {
     var messages: List[String] = []
     for item in lowered.diagnostics {
@@ -1120,9 +1126,9 @@ test "a concurrent call race with a later branch is not suppressed by a sibling 
     }
 
     """
-  let frontend = check_target([own standard_tasks, make_source_package("app", text: app_source)], target: "app")
-  testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "app"))
-  let lowered = lower_and_check_ownership(frontend, report_progress: fn(_) {})
+  let checked = check_and_lower_target([own standard_tasks, make_source_package("app", text: app_source)], target: "app")
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.frontend.diagnostics, package: "app"))
+  let lowered = own checked.lowered
   var branch_call_race_count: UInt64 = 0
   for item in lowered.diagnostics {
     if item.diagnostic.code is Ownership(DataRace)
@@ -1257,7 +1263,7 @@ fn check_scoped(files: List[ModuleFileSource]) -> List[Reported]
       mod_file("core", text: core_source),
     ],
   )
-  match check_frontend([own standard, make_multi_file_package("app", files)], [path.Package(parts: ["app"])], report_progress: fn(_) {}) {
+  match check_target_in_memory([own standard, make_multi_file_package("app", files)], target: "app") {
     Ok(frontend) => own frontend.diagnostics
     Err(errors) => own errors.diagnostics
   }
@@ -1525,25 +1531,15 @@ test "tuple equality uses structural equality in the prover" uses Panic, RunFore
   mut standard.files.push(
     project.PackageFile(file: core_file.copy(), path: path.show_file(core_file), bytes: core_source.bytes().copy()),
   )
-  let frontend = check_target(
+  let checked = check_and_lower_target(
     [
       own standard,
       make_source_package("app", text: source),
     ],
     target: "app",
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "app"))
-  let lowered = lower_and_check_ownership(frontend, report_progress: fn(_) {})
-  var mir_table = own lowered.mir_table
-  let Some(closure) = prepare_proof_closure(
-    frontend,
-    mut mir_table,
-    own lowered.disjoint_pairs,
-    lowered.diagnostics,
-    report_progress: fn(_) {},
-  ) else {
-    Panic.crash("expected a proof closure")
-  }
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.frontend.diagnostics, package: "app"))
+  let frontend, closure = build_memory_proof_closure(own checked)
   let prover_context = core.build_context(
     frontend.interface_table,
     frontend.declaration_table,
@@ -1581,16 +1577,15 @@ test "field access and assignment on a mutable borrow return value" uses Panic, 
     }
 
     """
-  let frontend = check_target(
+  let checked = check_and_lower_target(
     [
       make_source_package("standard", text: clean_source),
       make_source_package("app", text: source),
     ],
     target: "app",
   )
-  testing.expect_no_diagnostics(list_package_diagnostics(frontend.diagnostics, package: "app"))
-  let lowered = lower_and_check_ownership(frontend, report_progress: fn(_) {})
-  testing.expect_no_diagnostics(list_package_diagnostics(lowered.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.frontend.diagnostics, package: "app"))
+  testing.expect_no_diagnostics(list_package_diagnostics(checked.lowered.diagnostics, package: "app"))
 }
 
 test "impl method signatures preserve view on non-Plain types defined in the same package" uses Panic, RunForever {
