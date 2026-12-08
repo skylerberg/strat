@@ -3,9 +3,8 @@ use standard.cryptography
 use standard.sqlite
 use support.language
 
-public let schema_version: UInt64 = 3
-
-let meta_schema_version_key: String = "schema_version"
+let payload_format_version: UInt64 = 1
+let meta_schema_digest_key: String = "schema_digest"
 let meta_last_gc_at_key: String = "last_gc_at"
 
 public type Stage =
@@ -311,12 +310,6 @@ fn compute_content_key(
   digest[..].copy()
 }
 
-fn schema_version_bytes() -> List[UInt8] {
-  var encoder = binary.Encoder.new()
-  mut encoder.uint64(schema_version, order: binary.ByteOrder.LittleEndian)
-  own encoder.finish()
-}
-
 fn encode_int64_bytes(value: Int64) -> List[UInt8] {
   var encoder = binary.Encoder.new()
   mut encoder.uint64(value.to_unsigned_bits(), order: binary.ByteOrder.LittleEndian)
@@ -333,17 +326,6 @@ fn decode_int64_bytes(bytes: List[UInt8]) -> Option[Int64] {
     _ => None
   }
 }
-
-let drop_schema_sql: String =
-  """
-  DROP TABLE IF EXISTS declaration_dependency;
-  DROP TABLE IF EXISTS profile_artifact;
-  DROP TABLE IF EXISTS declaration;
-  DROP TABLE IF EXISTS file;
-  DROP TABLE IF EXISTS package_dependency;
-  DROP TABLE IF EXISTS package;
-  DROP TABLE IF EXISTS meta;
-  """
 
 let create_schema_sql: String =
   """
@@ -406,8 +388,8 @@ let create_schema_sql: String =
     proof BLOB,
     UNIQUE (package_id, module, kind, name, ordinal)
   );
-  CREATE INDEX index_declaration_package_module ON declaration (package_id, module);
   CREATE INDEX index_declaration_file ON declaration (file_id);
+  CREATE INDEX index_declaration_container ON declaration (container_id);
 
   CREATE TABLE profile_artifact (
     declaration_id INTEGER NOT NULL REFERENCES declaration(id),
@@ -428,6 +410,55 @@ let create_schema_sql: String =
     ON declaration_dependency (target_id, dependent_id);
   """
 
+fn schema_digest_for(format_version: UInt64, schema_sql: String) -> List[UInt8] {
+  var encoder = binary.Encoder.new()
+  mut encoder.uint64(format_version, order: binary.ByteOrder.LittleEndian)
+  write_length_prefixed_text(mut encoder, schema_sql)
+  let digest = cryptography.sha256(own encoder.finish())
+  digest[..].copy()
+}
+
+fn schema_digest() -> List[UInt8] {
+  schema_digest_for(format_version: payload_format_version, schema_sql: create_schema_sql)
+}
+
+fn quoted_identifier(name: String) -> String {
+  let escaped = name.replace("\"", replacement: "\"\"")
+  "\"${escaped}\""
+}
+
+fn stored_schema_digest(transaction: mut sqlite.Database) -> Result[Option[List[UInt8]], sqlite.Error]
+  uses RunForever
+{
+  let Some(_) = query_one_checked(
+    mut transaction,
+    sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+    read: fn(row) { row_text(row, column: 0) },
+  )? else {
+    return Ok(None)
+  }
+  query_one_checked(
+    mut transaction,
+    sql: "SELECT value FROM meta WHERE key = ?1",
+    arguments: [sqlite.Value.Text(value: meta_schema_digest_key.copy())],
+    read: fn(row) { row_blob(row, column: 0) },
+  )
+}
+
+fn drop_every_table_in_transaction(transaction: mut sqlite.Database) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let tables = query_all_checked(
+    mut transaction,
+    sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    read: fn(row) { row_text(row, column: 0) },
+  )?
+  for table in tables {
+    mut transaction.execute_script("DROP TABLE ${quoted_identifier(table)}")?
+  }
+  Ok(Unit)
+}
+
 fn create_schema_in_transaction(transaction: mut sqlite.Database) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
@@ -435,8 +466,8 @@ fn create_schema_in_transaction(transaction: mut sqlite.Database) -> Result[Unit
   let _ = mut transaction.execute(
     "INSERT INTO meta (key, value) VALUES (?1, ?2)",
     arguments: [
-      sqlite.Value.Text(value: meta_schema_version_key.copy()),
-      sqlite.Value.Blob(value: schema_version_bytes()),
+      sqlite.Value.Text(value: meta_schema_digest_key.copy()),
+      sqlite.Value.Blob(value: schema_digest()),
     ],
   )?
   Ok(Unit)
@@ -445,31 +476,18 @@ fn create_schema_in_transaction(transaction: mut sqlite.Database) -> Result[Unit
 fn initialize_schema(database: mut sqlite.Database) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  mut database.execute_script("PRAGMA foreign_keys = ON; PRAGMA auto_vacuum = INCREMENTAL;")?
-  let expected_version = schema_version_bytes()
-  mut database.write_transaction(fn(transaction) {
-    let has_meta = query_one_checked(
-      mut transaction,
-      sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
-      read: fn(row) { row_text(row, column: 0) },
-    )?
-    match has_meta {
-      None => create_schema_in_transaction(mut transaction)
-      Some(_) => {
-        let stored_version = query_one_checked(
-          mut transaction,
-          sql: "SELECT value FROM meta WHERE key = ?1",
-          arguments: [sqlite.Value.Text(value: meta_schema_version_key.copy())],
-          read: fn(row) { row_blob(row, column: 0) },
-        )?
-        match stored_version {
-          Some(bytes) if bytes == expected_version => Ok(Unit)
-          _ => {
-            mut transaction.execute_script(drop_schema_sql)?
-            create_schema_in_transaction(mut transaction)
-          }
-        }
+  mut database.execute_script("PRAGMA foreign_keys = OFF; PRAGMA auto_vacuum = INCREMENTAL;")?
+  let expected_digest = schema_digest()
+  let schema_check = mut database.write_transaction(fn(transaction) {
+    match stored_schema_digest(mut transaction)? {
+      Some(digest) if digest == expected_digest => Ok(Unit)
+      _ => {
+        drop_every_table_in_transaction(mut transaction)?
+        create_schema_in_transaction(mut transaction)
       }
     }
   })
+  let enable_foreign_keys = mut database.execute_script("PRAGMA foreign_keys = ON;")
+  schema_check?
+  enable_foreign_keys
 }
