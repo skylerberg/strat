@@ -624,12 +624,12 @@ and lower_function_expression builder (node : Core.expression) ~is_argument :
       let* value = hold (Function_value { path; instantiation; is_argument }) in
       Some (value, Mir.Function_reference { path; origin })
   | Lambda { parameters; captures; body; _ } ->
-      let modifies =
+      let modifies, views =
         match Types.strip_view node.type_ with
-        | Types.Function function_type -> function_type.modifies
-        | _ -> []
+        | Types.Function function_type -> (function_type.modifies, function_type.views)
+        | _ -> ([], None)
       in
-      let index = lower_lambda builder ~origin ~modifies parameters captures body in
+      let index = lower_lambda builder ~origin ~modifies ~views parameters captures body in
       let captures =
         List.map
           (fun (capture : Core.capture) ->
@@ -1748,7 +1748,7 @@ and lower_quantified builder (node : Core.expression) (quantifier : Language.Qua
   Emitter.hold_specification builder node.type_ origin
     (Quantified { quantifier; range; parameter; matches; body })
 
-and lower_lambda builder ~origin ~modifies (parameters : Core.pattern list)
+and lower_lambda builder ~origin ~modifies ~views (parameters : Core.pattern list)
     (captures : Core.capture list) (body : Core.block) =
   let inner = Emitter.make_lambda_builder builder in
   let capture_locals =
@@ -1801,7 +1801,7 @@ and lower_lambda builder ~origin ~modifies (parameters : Core.pattern list)
     Emitter.finish inner ~parameters:parameter_locals ~captures:capture_locals
       ~is_functional:(Core_walk.is_functional body)
       ?value_type:(Option.map compute_unconverted_type body.value)
-      ~modifies
+      ~modifies ?views
   in
   Emitter.add_lambda builder body
 

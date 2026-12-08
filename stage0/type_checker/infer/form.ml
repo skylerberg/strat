@@ -1959,7 +1959,7 @@ let build_contract_clauses form env (clauses : Syntax.clause list) : Core.contra
                                (Interface.Elaborator.elaborate_capability form.context
                                   use.capability)))))
               uses
-        | Requires _ | Ensures _ | Decreases _ | Modifies _ | Cost _ | Clause_error -> [])
+        | Requires _ | Ensures _ | Decreases _ | Modifies _ | Views _ | Cost _ | Clause_error -> [])
       clauses
   in
   { conditional_uses; requires; ensures; decreases; costs; transparent_body = None }

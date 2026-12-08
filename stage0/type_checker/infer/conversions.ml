@@ -52,10 +52,17 @@ let convert_scalar_or_function (state : State.state) (env : State.env)
         Types.has_unsolved_capabilities actual_function.uses
         || Types.has_unsolved_capabilities wanted_function.uses
       in
+      let views_satisfied =
+        Types.views_imply ~provided:actual_function.views ~required:wanted_function.views
+        || not
+             (Interface.Impls.may_be_view state.lookups.interface
+                ~list_bounds:(State.lookup_bounds state) actual_function.return_type)
+      in
       let proven =
         Types.costs_imply ~provided:actual_function.costs ~required:wanted_function.costs
         && Types.modifies_imply ~provided:actual_function.modifies
              ~required:wanted_function.modifies
+        && views_satisfied
         && ((not actual_function.may_modify_captures) || wanted_function.may_modify_captures)
       in
       if
@@ -66,6 +73,7 @@ let convert_scalar_or_function (state : State.state) (env : State.env)
                uses = wanted_function.uses;
                costs = wanted_function.costs;
                modifies = wanted_function.modifies;
+               views = wanted_function.views;
                may_modify_captures = wanted_function.may_modify_captures;
              })
         && (unlisted = Types.no_capabilities || unknown)

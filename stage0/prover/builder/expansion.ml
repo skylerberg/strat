@@ -346,6 +346,7 @@ let expand_body (body : Prover_tree.body) : Mir.Graph.body =
     locals = body.locals;
     blocks = Mir.Graph.canonicalize (Dynarray.to_array blocks);
     modifies = body.modifies;
+    views = body.views;
   }
 
 let expand_parts body lambdas : Mir.Graph.t =

@@ -82,8 +82,46 @@ let check_disjoint (context : Context.context) first second ~on_overlap =
       context.must_be_disjoint <- (min first second, max first second) :: context.must_be_disjoint
   | Disjoint -> ()
 
-let check_body context (actions : Actions.t) moves =
+let check_body context (actions : Actions.t) moves ~returns_to_caller ~function_ ~allowed_views =
   let states = Dataflow.forward context actions in
+  let parameter_positions =
+    List.mapi
+      (fun position local ->
+        match actions.body.locals.(local).kind with
+        | Source { local = source; _ } -> Some (source, position)
+        | Temporary | Alias -> None)
+      actions.body.parameters
+    |> List.filter_map Fun.id
+  in
+  let rec extract_field_path = function
+    | Place.Field field :: rest -> field :: extract_field_path rest
+    | (Place.Tuple_element _ | Place.Element _ | Place.Range _) :: _ | [] -> []
+  in
+  let is_view_permitted (mut_borrows : Dataflow.held_mut_borrows) (allowed : Types.viewed list)
+      (view : Actions.view) =
+    let place = Actions.extract_viewed_place view in
+    match (view, place.root) with
+    | _, Constant _ -> true
+    | Borrow_of _, _
+      when match List.assoc_opt place.root mut_borrows with Some (_ :: _) -> true | _ -> false ->
+        true
+    | Capture_of _, _ -> false
+    | (Borrow_of _ | Copy_of_view_in _), Local local -> (
+        match List.assoc_opt local parameter_positions with
+        | None -> false
+        | Some position ->
+            let is_copy =
+              match view with Copy_of_view_in _ -> true | Borrow_of _ | Capture_of _ -> false
+            in
+            let field_path = extract_field_path place.steps in
+            List.exists
+              (fun (part : Types.viewed) ->
+                part.position = position
+                && Types.is_field_path_prefix part.field_path field_path
+                && ((not part.carried_only) || is_copy))
+              allowed)
+    | _, (Temporary _ | Environment) -> false
+  in
   let is_live_after = Moves.compute_live_after moves actions.body in
   let mir_local = Context.Local_table.create 16 in
   Array.iteri
@@ -247,8 +285,11 @@ let check_body context (actions : Actions.t) moves =
                    (fun place ->
                      List.exists
                        (fun view ->
-                         Place.classify_overlap (Actions.extract_viewed_place view) place
-                         <> Disjoint)
+                         match view with
+                         | Actions.Copy_of_view_in _ -> false
+                         | Borrow_of _ | Capture_of _ ->
+                             Place.classify_overlap (Actions.extract_viewed_place view) place
+                             <> Disjoint)
                        viewed)
                    places))
           here.views
@@ -394,7 +435,14 @@ let check_body context (actions : Actions.t) moves =
           List.iter
             (fun (argument : Actions.view_argument) ->
               if not (Hashtbl.mem reported_use_origins argument.origin) then
-                let viewed = list_viewed_places here argument.views in
+                let viewed =
+                  List.filter_map
+                    (function
+                      | Actions.Copy_of_view_in _ -> None
+                      | (Borrow_of _ | Capture_of _) as view ->
+                          Some (Actions.extract_viewed_place view))
+                    (resolve here.views here.mut_borrows argument.views)
+                in
                 List.iter
                   (fun (passed : Actions.borrowed_argument) ->
                     if passed.position <> argument.position && passed.modified <> [] then begin
@@ -497,13 +545,37 @@ let check_body context (actions : Actions.t) moves =
           | None -> ())
       | Return_view views ->
           let views = resolve here.views here.mut_borrows views in
+          let is_dangling =
+            returns_to_caller
+            && report_dangling_view context here.mut_borrows at ~views
+                 ~act:(if context.is_constant then Is else Returns)
+          in
           if
-            (not
-               (report_dangling_view context here.mut_borrows at ~views
-                  ~act:(if context.is_constant then Is else Returns)))
-            && context.implements_capability
+            (not is_dangling) && returns_to_caller && context.implements_capability
             && List.exists (is_borrow_of_root (Local Self)) views
           then Context.report context (Returned_view_of_implementation { at })
+          else if not is_dangling then
+            Option.iter
+              (fun allowed ->
+                match
+                  List.find_opt
+                    (fun view -> not (is_view_permitted here.mut_borrows allowed view))
+                    views
+                with
+                | Some view ->
+                    Context.report context
+                      (Undeclared_view
+                         {
+                           at;
+                           function_;
+                           viewed = Context.find_place context (Actions.extract_viewed_place view);
+                           carried_only =
+                             (match view with
+                             | Copy_of_view_in _ -> true
+                             | Borrow_of _ | Capture_of _ -> false);
+                         })
+                | None -> ())
+              allowed_views
       | Return_mut_borrow sources -> (
           match
             List.find_opt
@@ -519,12 +591,15 @@ let check_body context (actions : Actions.t) moves =
           if outlives_function context place then
             let resolved = resolve here.views here.mut_borrows views in
             let views_borrowed_parameter (view : Actions.view) =
-              match (Actions.extract_viewed_place view).root with
-              | Local local when local = Self || List.mem local context.parameters -> (
-                  match Context.Local_table.find_opt context.types local with
-                  | Some type_ -> not (Context.is_view context type_)
-                  | None -> false)
-              | Local _ | Temporary _ | Constant _ | Environment -> false
+              match view with
+              | Copy_of_view_in _ | Capture_of _ -> false
+              | Borrow_of place -> (
+                  match place.root with
+                  | Local local when local = Self || List.mem local context.parameters -> (
+                      match Context.Local_table.find_opt context.types local with
+                      | Some type_ -> not (Context.is_view context type_)
+                      | None -> false)
+                  | Local _ | Temporary _ | Constant _ | Environment -> false)
             in
             let stores_argument_view (view : Actions.view) =
               context.implements_capability && place.root = Local Self
@@ -721,10 +796,16 @@ let check_body context (actions : Actions.t) moves =
         effects.calls)
     actions.fork_join_loops
 
-let check context ~read_moves ~returns_to_caller (mir : Mir.Graph.t) =
-  let check_one body ~returns_to_caller =
+let check context ~read_moves ~returns_to_caller ~function_ ~allowed_views (mir : Mir.Graph.t) =
+  let check_one body ~returns_to_caller ~function_ ~allowed_views =
     let moves = read_moves body in
-    check_body context (Actions.of_body context moves body ~returns_to_caller) moves
+    check_body context
+      (Actions.of_body context moves body ~returns_to_caller
+         ~has_views_clause:(Option.is_some allowed_views))
+      moves ~returns_to_caller ~function_ ~allowed_views
   in
-  check_one mir.body ~returns_to_caller;
-  Array.iter (check_one ~returns_to_caller:false) mir.lambdas
+  check_one mir.body ~returns_to_caller ~function_ ~allowed_views;
+  Array.iter
+    (fun (lambda : Mir.Graph.body) ->
+      check_one lambda ~returns_to_caller:false ~function_:None ~allowed_views:lambda.views)
+    mir.lambdas

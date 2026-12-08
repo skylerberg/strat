@@ -85,7 +85,8 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
                 Catalog.Interface.Ambiguous_associated { at; base; name; associated = kind; traits };
               ]
           | [] | [ _ ] -> [])
-      | Modified_part_application { parameter; root_type; fields = named_fields; is_elements } -> (
+      | Modified_part_application
+          { parameter; root_type; fields = named_fields; is_elements; is_views } -> (
           let fields = List.map snd named_fields in
           match Definition.find_field_path_type lookups ~package root_type fields with
           | Ok type_
@@ -99,12 +100,12 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
           | Error (No_fields { type_; prefix }) ->
               [
                 Catalog.Interface.Fieldless_part
-                  { at; parameter; prefix; fields; type_; has_variants = false };
+                  { at; parameter; prefix; fields; type_; has_variants = false; is_views };
               ]
           | Error (Variant_fields { type_; prefix }) ->
               [
                 Catalog.Interface.Fieldless_part
-                  { at; parameter; prefix; fields; type_; has_variants = true };
+                  { at; parameter; prefix; fields; type_; has_variants = true; is_views };
               ]
           | Error (Hidden_fields type_) -> [ Catalog.Interface.Opaque_part { at; type_ } ]
           | Error (Unknown_field { type_; field }) ->
@@ -523,6 +524,9 @@ let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_
           | Modifies _ ->
               Checking.report state
                 (Restated_modifies { at = Written clause.id; name = name.text; declared_by })
+          | Views _ ->
+              Checking.report state
+                (Restated_views { at = Written clause.id; name = name.text; declared_by })
           | Ensures _ | Cost _ | Uses _ | Clause_error -> ())
         signature.clauses;
       if Impl_checks.has_default original then
