@@ -1,6 +1,9 @@
 use codegen.profile
+use standard.binary
+use standard.cryptography
 use standard.files
 use standard.processes
+use standard.tasks
 use standard_library.libc
 use support.x86_64_level
 
@@ -15,6 +18,7 @@ public type Compiler(
   added_flags: List[String],
   debug_prefix_maps: List[DebugPrefixMap],
   objects_directory: files.Path,
+  touch_time: Option[Instant] = None,
 )
   derives Equal
 
@@ -24,6 +28,22 @@ internal type Contents =
   derives Equal
 
 internal type Source(name: String, contents: Contents, text: String)
+  derives Equal
+
+internal type CompileJob(
+  name: String,
+  contents: Contents,
+  text: String,
+  uses_header: Bool = false,
+  header_digest: Option[Array[UInt8, 32]] = None,
+)
+  derives Equal
+
+internal type CompileProgress(
+  compiled: UInt64,
+  total: UInt64,
+  stored: UInt64,
+)
   derives Equal
 
 let command_variable: String = "TRUSS_CC"
@@ -150,6 +170,7 @@ public fn find(
   x86_64_level: x86_64_level.Level,
   objects_directory: files.Path,
   debug_prefix_maps: List[DebugPrefixMap] = [],
+  touch_time: Option[Instant] = None,
 ) -> Result[Compiler, String]
   uses Environment, Processes
 {
@@ -171,6 +192,7 @@ public fn find(
           added_flags: own added_flags,
           debug_prefix_maps: debug_prefix_maps.copy(),
           objects_directory: objects_directory.copy(),
+          touch_time: touch_time,
         ))
       }
       Err(error) => mut errors.push(own error)
@@ -283,6 +305,123 @@ fn should_retain_source() -> Bool
   environment_variable(retained_source_variable) is Some(_)
 }
 
+fn write_length_prefixed_bytes(encoder: mut binary.Encoder, bytes: List[UInt8]) {
+  mut encoder.uint64(bytes.length(), order: binary.ByteOrder.LittleEndian)
+  mut encoder.bytes(bytes)
+}
+
+fn write_length_prefixed_text(encoder: mut binary.Encoder, text: String) {
+  write_length_prefixed_bytes(mut encoder, text.bytes())
+}
+
+fn hex_nibble(nibble: UInt8) -> UInt8
+  requires nibble < 16
+{
+  if nibble < 10 {
+    UInt8"0" + nibble
+  } else {
+    UInt8"a" + (nibble - 10)
+  }
+}
+
+fn hex_digest(digest: Array[UInt8, 32]) -> String {
+  var bytes: List[UInt8] = List.with_capacity(64)
+  for index in 0..32 {
+    let byte = digest[index]
+    mut bytes.push(hex_nibble(byte >> 4))
+    mut bytes.push(hex_nibble(byte & 0x0f))
+  }
+  String.from_utf8_lossy(bytes)
+}
+
+internal fn hash_text(text: String) -> Array[UInt8, 32] {
+  cryptography.blake3(text.bytes())
+}
+
+internal fn combine_digests(first: Array[UInt8, 32], second: Array[UInt8, 32]) -> Array[UInt8, 32] {
+  var encoder = binary.Encoder.new()
+  for index in 0..32 {
+    mut encoder.uint8(first[index])
+  }
+  for index in 0..32 {
+    mut encoder.uint8(second[index])
+  }
+  cryptography.blake3(own encoder.finish())
+}
+
+fn flags_fingerprint(
+  compiler: Compiler,
+  build_profile: profile.Profile,
+  contents: Contents,
+) -> Array[UInt8, 32] {
+  let flags = compile_flags(compiler, build_profile, contents: contents)
+  var encoder = binary.Encoder.new()
+  write_length_prefixed_text(mut encoder, "truss-c-compiler-flags-v1")
+  write_length_prefixed_text(mut encoder, compiler.identity)
+  mut encoder.uint64(flags.length(), order: binary.ByteOrder.LittleEndian)
+  for flag in flags {
+    write_length_prefixed_text(mut encoder, flag)
+  }
+  cryptography.blake3(own encoder.finish())
+}
+
+fn object_key_for_fingerprint(
+  fingerprint: Array[UInt8, 32],
+  text: String,
+  header_digest: Option[Array[UInt8, 32]],
+) -> String {
+  var encoder = binary.Encoder.new()
+  write_length_prefixed_text(mut encoder, "truss-object-v1")
+  for index in 0..32 {
+    mut encoder.uint8(fingerprint[index])
+  }
+  match header_digest {
+    None => mut encoder.uint8(0)
+    Some(digest) => {
+      mut encoder.uint8(1)
+      for index in 0..32 {
+        mut encoder.uint8(digest[index])
+      }
+    }
+  }
+  write_length_prefixed_text(mut encoder, text)
+  hex_digest(cryptography.blake3(own encoder.finish()))
+}
+
+internal fn object_key(
+  compiler: Compiler,
+  build_profile: profile.Profile,
+  contents: Contents,
+  text: String,
+  header_digest: Option[Array[UInt8, 32]] = None,
+) -> String {
+  let fingerprint = flags_fingerprint(compiler, build_profile, contents: contents)
+  object_key_for_fingerprint(fingerprint, text, header_digest)
+}
+
+fn object_path_for_key(compiler: Compiler, key: String) -> files.Path {
+  compiler.objects_directory.join("${key}.o")
+}
+
+fn next_unique_suffix(process_identifier: UInt32, sequence: tasks.Cell[UInt64]) -> String
+  uses Panic, Tasks
+{
+  let index = match sequence.update(fn(cursor: mut UInt64) {
+    match cursor.checked_add(1) {
+      Some(next) => {
+        let current = cursor
+        cursor = next
+        Some(current)
+      }
+      None => None
+    }
+  }) {
+    Some(value) => value
+    None => Panic.crash("C compiler: temporary object sequence overflowed")
+  }
+  "${process_identifier}.${index}"
+}
+
 public opaque type CompiledHeader(header_path: files.Path, compiled_path: files.Path)
   derives Copyable, Equal
 
@@ -357,6 +496,37 @@ fn compile_header_arguments(identity: String, header: Option[CompiledHeader]) ->
   }
 }
 
+fn compile_c_input(
+  compiler: Compiler,
+  build_profile: profile.Profile,
+  contents: Contents,
+  text: String,
+  output_path: files.Path,
+  header: Option[CompiledHeader],
+) -> Result[Unit, String]
+  uses Environment, Handles, Processes, RunForever, Tasks
+{
+  var arguments = compile_flags(compiler, build_profile, contents: contents)
+  mut arguments.append(compilation_directory_flags(build_profile))
+  mut arguments.append(compile_header_arguments(compiler.identity, header))
+  mut arguments.push("-x")
+  mut arguments.push("c")
+  mut arguments.push("-c")
+  mut arguments.push("-")
+  mut arguments.push("-o")
+  mut arguments.push(path_string(output_path))
+  match run_with_input(compiler.command, arguments, input_text: text) {
+    Ok(output) => {
+      if output.status.is_success() {
+        Ok(Unit)
+      } else {
+        Err(combine_process_output(output))
+      }
+    }
+    Err(error) => Err("cannot run ${compiler.command}: ${error}")
+  }
+}
+
 internal fn compile_source(
   compiler: Compiler,
   build_profile: profile.Profile,
@@ -366,32 +536,263 @@ internal fn compile_source(
 ) -> Result[Unit, String]
   uses Environment, FileWrite, Handles, Processes, RunForever, Tasks
 {
-  var arguments = compile_flags(compiler, build_profile, contents: source.contents)
-  mut arguments.append(compilation_directory_flags(build_profile))
-  mut arguments.append(compile_header_arguments(compiler.identity, header))
-  mut arguments.push("-x")
-  mut arguments.push("c")
-  mut arguments.push("-c")
-  mut arguments.push("-")
-  mut arguments.push("-o")
-  mut arguments.push(path_string(object_path))
   let source_path = object_path.with_extension("c")
-  match run_with_input(compiler.command, arguments, input_text: source.text) {
-    Ok(output) => {
-      if output.status.is_success() {
-        if should_retain_source() {
-          let _ = FileWrite.write_text(source_path, contents: source.text)
-        }
-        Ok(Unit)
-      } else {
+  match compile_c_input(compiler, build_profile, source.contents, source.text, object_path, header) {
+    Ok(_) => {
+      if should_retain_source() {
         let _ = FileWrite.write_text(source_path, contents: source.text)
-        Err("${source.name} does not compile (kept as ${path_string(source_path)}):\n${combine_process_output(output)}")
+      }
+      Ok(Unit)
+    }
+    Err(message) => {
+      let _ = FileWrite.write_text(source_path, contents: source.text)
+      Err("${source.name} does not compile (kept as ${path_string(source_path)}):\n${message}")
+    }
+  }
+}
+
+type MissingObjectJob(
+  index: UInt64,
+  key: String,
+  object_path: files.Path,
+  job: CompileJob,
+)
+
+type CompiledObjectOutcome(
+  index: UInt64,
+  outcome: Result[files.Path, String],
+)
+
+fn compile_cached_job(
+  compiler: Compiler,
+  build_profile: profile.Profile,
+  missing: MissingObjectJob,
+  process_identifier: UInt32,
+  sequence: tasks.Cell[UInt64],
+  header: Option[CompiledHeader],
+) -> Result[files.Path, String]
+  uses Environment, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let suffix = next_unique_suffix(process_identifier, sequence)
+  let partial_path = compiler.objects_directory.join("${missing.key}.${suffix}.o")
+  let applied_header = if missing.job.uses_header { header.copy() } else { None }
+  match compile_c_input(
+    compiler,
+    build_profile,
+    missing.job.contents,
+    missing.job.text,
+    partial_path,
+    applied_header,
+  ) {
+    Ok(_) => {
+      match FileWrite.rename(partial_path, to: missing.object_path) {
+        Ok(_) => {}
+        Err(error) => {
+          let _ = FileWrite.remove(partial_path)
+          return Err("cannot place compiled object ${path_string(missing.object_path)}: ${error}")
+        }
+      }
+      if should_retain_source() {
+        let source_path = compiler.objects_directory.join("${missing.key}.c")
+        let _ = FileWrite.write_text(source_path, contents: missing.job.text)
+      }
+      Ok(missing.object_path.copy())
+    }
+    Err(message) => {
+      let _ = FileWrite.remove(partial_path)
+      let source_path = compiler.objects_directory.join("${missing.key}.${suffix}.c")
+      let _ = FileWrite.write_text(source_path, contents: missing.job.text)
+      Err("${missing.job.name} does not compile (kept as ${path_string(source_path)}):\n${message}")
+    }
+  }
+}
+
+fn compile_missing_objects(
+  compiler: Compiler,
+  build_profile: profile.Profile,
+  missing_jobs: List[MissingObjectJob],
+  cached_paths: List[Option[files.Path]],
+  stored_count: UInt64,
+  process_identifier: UInt32,
+  sequence: tasks.Cell[UInt64],
+  compiled_header: Option[CompiledHeader],
+  report_progress: (fn(CompileProgress) uses generic Granted),
+) -> Result[List[files.Path], String]
+  uses Environment, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  let missing_count = missing_jobs.length()
+  var ordered_paths = cached_paths.copy()
+  let total_jobs = ordered_paths.length()
+  let worker_count = Environment.platform().processor_count.max(1).min(missing_count)
+  let next_job: tasks.Cell[UInt64] = tasks.Cell.new(0)
+  let channel_depth_per_worker: UInt64 = 2
+  let outcomes = tasks.Channel[CompiledObjectOutcome].new(capacity: worker_count * channel_depth_per_worker)
+  var worker_slots: List[UInt64] = List.with_capacity(worker_count)
+  for worker in 0..worker_count {
+    mut worker_slots.push(worker)
+  }
+  var first_error: Option[String] = None
+  concurrent {
+    {
+      concurrent for _ in worker_slots {
+        while true {
+          let claimed = next_job.update(fn(cursor: mut UInt64) {
+            let current = cursor
+            if cursor < missing_count {
+              cursor = cursor + 1
+            }
+            current
+          })
+          if claimed >= missing_count {
+            break
+          }
+          let missing = missing_jobs[claimed]
+          let outcome = compile_cached_job(
+            compiler,
+            build_profile,
+            missing,
+            process_identifier,
+            sequence,
+            header: compiled_header,
+          )
+          if outcomes.send(CompiledObjectOutcome(index: missing.index, outcome: own outcome)) is Err(_) {
+            Panic.crash("C compiler: the channel of compiled objects closed while job ${claimed} was compiling")
+          }
+        }
+      }
+      outcomes.close()
+    }
+    {
+      var completed: UInt64 = 0
+      while outcomes.receive() is Some(entry) {
+        match own entry.outcome {
+          Ok(path) => {
+            if entry.index >= ordered_paths.length() {
+              Panic.crash("C compiler: an outcome for object ${entry.index} of ${ordered_paths.length()}")
+            }
+            ordered_paths[entry.index] = Some(own path)
+          }
+          Err(message) => {
+            if first_error is None {
+              first_error = Some(own message)
+            }
+          }
+        }
+        completed += 1
+        report_progress(CompileProgress(compiled: completed, total: missing_count, stored: stored_count))
       }
     }
-    Err(error) => {
-      let _ = FileWrite.write_text(source_path, contents: source.text)
-      Err("${source.name} does not compile (kept as ${path_string(source_path)}):\ncannot run ${compiler.command}: ${error}")
+  }
+  if own first_error is Some(message) {
+    return Err(own message)
+  }
+  var compiled_paths: List[files.Path] = List.with_capacity(total_jobs)
+  for slot in ordered_paths {
+    match slot {
+      Some(path) => mut compiled_paths.push(path.copy())
+      None => return Err("object compilation ended without producing an object")
     }
+  }
+  Ok(own compiled_paths)
+}
+
+internal fn compile_objects(
+  compiler: Compiler,
+  build_profile: profile.Profile,
+  jobs: List[CompileJob],
+  render_shared_header: (fn() -> String uses generic HeaderGranted),
+  report_progress: (fn(CompileProgress) uses generic ProgressGranted),
+) -> Result[List[files.Path], String]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic HeaderGranted, generic ProgressGranted
+{
+  match files.create_directories(compiler.objects_directory) {
+    Ok(_) => {}
+    Err(error) => return Err("cannot create objects directory: ${error}")
+  }
+  let code_fingerprint = flags_fingerprint(compiler, build_profile, contents: Contents.Code)
+  let data_fingerprint = flags_fingerprint(compiler, build_profile, contents: Contents.Data)
+  let total_jobs = jobs.length()
+  var ordered_paths: List[Option[files.Path]] = List.filled(None, count: total_jobs)
+  var missing_jobs: List[MissingObjectJob] = []
+  var stored_count: UInt64 = 0
+  var needs_header = false
+  var queued_keys: Map[String, files.Path] = Map.with_capacity(total_jobs)
+  for index, job in jobs.enumerate()
+    invariant ordered_paths.length() == jobs.length()
+  {
+    let fingerprint = match job.contents {
+      Code => code_fingerprint
+      Data => data_fingerprint
+    }
+    let key = object_key_for_fingerprint(fingerprint, job.text, job.header_digest)
+    let path = object_path_for_key(compiler, key)
+    if files.is_present(path) {
+      if compiler.touch_time is Some(time) {
+        let _ = FileWrite.set_modified(path, time: time)
+      }
+      ordered_paths[index] = Some(own path)
+      stored_count += 1
+    } else if queued_keys.get(key) is Some(queued_path) {
+      ordered_paths[index] = Some(queued_path.copy())
+      stored_count += 1
+    } else {
+      if job.uses_header {
+        needs_header = true
+      }
+      mut queued_keys.insert(key.copy(), value: path.copy())
+      mut missing_jobs.push(
+        MissingObjectJob(index: index, key: own key, object_path: own path, job: job.copy()),
+      )
+    }
+  }
+  let missing_count = missing_jobs.length()
+  report_progress(CompileProgress(compiled: 0, total: missing_count, stored: stored_count))
+  if missing_count == 0 {
+    var ready_paths: List[files.Path] = List.with_capacity(total_jobs)
+    for slot in own ordered_paths {
+      match own slot {
+        Some(path) => mut ready_paths.push(own path)
+        None => return Err("object compilation ended without producing an object")
+      }
+    }
+    return Ok(own ready_paths)
+  }
+  let process_identifier = Environment.platform().process_identifier
+  let sequence: tasks.Cell[UInt64] = tasks.Cell.new(0)
+  if needs_header {
+    let header_suffix = next_unique_suffix(process_identifier, sequence)
+    let header_path = compiler.objects_directory.join("types.${header_suffix}.h")
+    with_precompiled_header(
+      compiler,
+      build_profile,
+      text: render_shared_header(),
+      header_path: header_path,
+      body: fn(compiled_header) {
+        compile_missing_objects(
+          compiler,
+          build_profile,
+          missing_jobs,
+          ordered_paths,
+          stored_count,
+          process_identifier,
+          sequence,
+          compiled_header: Some(compiled_header.copy()),
+          report_progress: report_progress,
+        )
+      },
+    )
+  } else {
+    compile_missing_objects(
+      compiler,
+      build_profile,
+      missing_jobs,
+      ordered_paths,
+      stored_count,
+      process_identifier,
+      sequence,
+      compiled_header: None,
+      report_progress: report_progress,
+    )
   }
 }
 
@@ -474,7 +875,8 @@ internal fn link_with_dsym_bundle(
   uses Environment, FileRead, FileWrite, Processes, RunForever
 {
   let process_identifier = Environment.platform().process_identifier
-  let lto_objects = compiler.objects_directory.join("lto.${process_identifier}")
+  let output_digest = hex_digest(hash_text(path_string(output)))
+  let lto_objects = compiler.objects_directory.join("lto.${process_identifier}.${output_digest}")
   var flags: List[String] = ["-Wl,-object_path_lto,${path_string(lto_objects)}"]
   mut flags.append(link_flags(compiler.added_flags, compiler.identity, build_profile: build_profile))
   let link_result = link_with_flags(
