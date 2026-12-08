@@ -92,6 +92,12 @@ type t =
       parameter : string;
       part : Types.modified;
     }
+  | Undeclared_view of {
+      at : Source.origin;
+      function_ : Path.t option;
+      viewed : place;
+      carried_only : bool;
+    }
   | Unmodified_part of {
       entry : Source.origin;
       function_ : Path.t;

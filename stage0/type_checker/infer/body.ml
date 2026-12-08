@@ -108,7 +108,7 @@ let check_clauses state env ~uses (clauses : Syntax.clause list) =
                        env)
                     use.unless_values)
                 uses
-          | Modifies _ | Clause_error -> ()))
+          | Modifies _ | Views _ | Clause_error -> ()))
     clauses
 
 let check_callback_contracts state env (written : Syntax.parameter list)

@@ -62,6 +62,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
       uses = Types.make_capability_set (list_uses operation);
       costs = [];
       modifies = [];
+      views = None;
       is_proof_only = false;
       capture_free_parameters = [];
     }
@@ -91,6 +92,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
         uses = Types.make_capability_set [ Built_in Run_forever ];
         costs = [];
         modifies = [];
+        views = None;
         may_modify_captures = false;
       }
   in
@@ -155,19 +157,31 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
   | Buffer Storage_lengthen -> with_plain_storage [ input "by" uint64 ]
   | Buffer Storage_shorten -> with_plain_storage [ input "length" uint64 ]
   | Buffer Storage_push -> with_storage ~mode:Mut [ input ~mode:Own "value" element ]
-  | Buffer Storage_pop -> with_storage ~mode:Mut ~output:element []
+  | Buffer Storage_pop ->
+      {
+        (with_storage ~mode:Mut ~output:element []) with
+        views = Some [ { position = 0; field_path = []; carried_only = true } ];
+      }
   | Buffer Storage_insert ->
       with_storage ~mode:Mut [ input "index" uint64; input ~mode:Own "value" element ]
-  | Buffer Storage_remove -> with_storage ~mode:Mut ~output:element [ input "index" uint64 ]
+  | Buffer Storage_remove ->
+      {
+        (with_storage ~mode:Mut ~output:element [ input "index" uint64 ]) with
+        views = Some [ { position = 0; field_path = []; carried_only = true } ];
+      }
   | Buffer Storage_swap -> with_storage ~mode:Mut [ input "first" uint64; input "second" uint64 ]
   | Buffer Storage_from_array ->
       make_array_signature
         ~make_output:(fun _ -> make_storage_type element)
         (fun array -> [ input ~mode:Own "array" array ])
   | Buffer Array_from_storage ->
-      make_array_signature
-        ~make_output:(fun array -> array)
-        (fun _ -> [ input ~mode:Own "storage" (make_storage_type element) ])
+      {
+        (make_array_signature
+           ~make_output:(fun array -> array)
+           (fun _ -> [ input ~mode:Own "storage" (make_storage_type element) ]))
+        with
+        views = Some [ { position = 0; field_path = []; carried_only = true } ];
+      }
   | Buffer Storage_at -> with_storage ~output:(Types.make_view element) [ input "index" uint64 ]
   | Buffer Storage_range ->
       with_storage
@@ -225,6 +239,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
               uses = Types.make_capability_set [ Built_in Run_forever ];
               costs = [];
               modifies = [];
+              views = None;
               may_modify_captures = false;
             }
           in

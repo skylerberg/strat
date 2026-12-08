@@ -78,6 +78,7 @@ let rec convert_ty : Ground.ty -> Types.ty = function
           uses = Types.make_capability_set (List.map Types.make_capability function_type.uses);
           costs = [];
           modifies = [];
+          views = None;
           may_modify_captures = false;
         }
 

@@ -58,6 +58,9 @@ val decide_property :
   Types.ty ->
   decision
 
+val decide_view_free :
+  Lookups.t -> list_bounds:Bounds.t -> normalize:(Types.ty -> Types.ty) -> Types.ty -> decision
+
 val decide_storable :
   Lookups.t -> list_bounds:Bounds.t -> normalize:(Types.ty -> Types.ty) -> Types.ty -> decision
 

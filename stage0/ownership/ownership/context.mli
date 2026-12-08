@@ -29,14 +29,19 @@ type context = {
 
 val is_plain : context -> Types.ty -> bool
 val is_view : context -> Types.ty -> bool
+val may_be_view : context -> Types.ty -> bool
 val holds_mut : context -> Types.ty -> bool
 val holds_function_accepting : context -> Types.function_type -> Types.ty -> bool
 val borrows_nothing : context -> Types.ty -> bool
 val stores_function : context -> Mir.callee -> int -> bool
+val can_callee_store_argument : context -> Mir.callee -> int -> bool
+val is_read_only_self_parameter : context -> Mir.callee -> int -> bool
 
 val list_modified_parts :
   context -> Mir.callee -> int -> Types.ty -> Place.t -> (Place.t * Types.ty) list option
 
+val find_callee_views : context -> Mir.callee -> Types.viewed list option
+val resolve_viewed_field : context -> Types.ty -> string list -> Types.ty option
 val find_place_without_keyword : context -> Source.origin -> Language.Mode.t option
 val report : context -> Catalog.Ownership.t -> unit
 val classify_binding_mode : context -> Place.root -> Language.Mode.t

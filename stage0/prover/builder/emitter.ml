@@ -660,7 +660,7 @@ let continue_ builder origin =
   | _ :: _, tasks -> leave_tasks builder tasks Exit_continue origin
   | [], _ -> raise_bug "a `continue` outside a loop"
 
-let finish ?(captures = []) ?(is_functional = false) ?value_type ?(modifies = []) builder
+let finish ?(captures = []) ?(is_functional = false) ?value_type ?(modifies = []) ?views builder
     ~parameters : Prover_tree.body =
   if builder.reaches then raise_bug "a body whose end control reaches";
   {
@@ -671,6 +671,7 @@ let finish ?(captures = []) ?(is_functional = false) ?value_type ?(modifies = []
     is_functional;
     value_type;
     modifies;
+    views;
   }
 
 let build_formula builder ~origin ~type_ (build : unit -> Mir.local list * Mir.operand option) :
