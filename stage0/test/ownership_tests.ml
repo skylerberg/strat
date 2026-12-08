@@ -2308,6 +2308,8 @@ let () =
         "ownership.conflicting_loan");
   Harness.test "a variable that a lambda modifies is usable after the call" (fun () ->
       expect_fine Fixtures.Ownership.lambda_modifying_a_variable_read_after_the_call);
+  Harness.test "a lambda in an invariant may name a field directly" (fun () ->
+      expect_fine Fixtures.Ownership.invariant_with_a_lambda_naming_a_field);
   Harness.test "a branch cannot read a variable that another branch modifies through a lambda"
     (fun () ->
       expect_one_diagnostic
