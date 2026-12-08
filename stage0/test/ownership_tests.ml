@@ -2460,3 +2460,22 @@ let () =
       Support.expect_codes ~check
         Fixtures.Ownership.mut_borrow_of_an_element_of_an_owned_local_returned
         [ "ownership.borrow_escapes"; "ownership.borrow_escapes" ])
+
+let () =
+  Harness.test "a generic function cannot return its callback's result on a temporary" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.generic_result_of_a_callback_on_a_temporary_returned
+        "ownership.view_escapes");
+  Harness.test "a generic function cannot return a list of its callback's results on a temporary"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.generic_list_of_callback_results_on_a_temporary_returned
+        "ownership.view_escapes");
+  Harness.test "a generic function cannot return its callback's result on its local" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.generic_result_of_a_callback_on_a_local_returned
+        "ownership.view_escapes");
+  Harness.test "a generic function cannot return an associated type of its local" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.associated_type_of_a_generic_local_returned
+        "ownership.view_escapes");
+  Harness.test "a generic function cannot store a value that captures its local" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.generic_value_capturing_a_local_stored
+        "ownership.view_escapes")
