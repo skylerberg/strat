@@ -2378,3 +2378,35 @@ let () =
   Harness.test "moving out of a local mutable borrow requires reinitialization" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.move_out_of_local_mut_borrow_without_reinit
         "ownership.not_reinitialized")
+
+let () =
+  Harness.test "a `mut` loop variable cannot be assigned while a view of it is live" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.mut_loop_variable_assigned_while_a_view_of_it_is_live
+        "ownership.mutated_while_viewed");
+  Harness.test "a `match mut` binding cannot be assigned while a view of it is live" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.match_mut_binding_assigned_while_a_view_of_it_is_live
+        "ownership.mutated_while_viewed");
+  Harness.test "a `mut` loop variable cannot be passed `mut` beside a view of itself" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.view_of_a_mut_loop_variable_passed_beside_it
+        "ownership.conflicting_loan");
+  Harness.test "the scrutinee of an `is mut` cannot be read while its binding is live" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.scrutinee_read_while_its_is_mut_binding_is_live
+        "ownership.conflicting_loan");
+  Harness.test "a `concurrent` branch cannot read a place that another branch binds `is mut`"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.concurrent_branch_reading_a_scrutinee_that_another_branch_binds_mut
+        "ownership.data_race");
+  Harness.test "the iterations of a `concurrent for` cannot iterate a shared list `mut`" (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.concurrent_for_iterations_looping_mut_over_a_shared_list
+        "ownership.data_race");
+  Harness.test "two `concurrent` branches cannot both write through `match mut` bindings of a place"
+    (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.concurrent_branches_writing_through_match_mut_bindings_of_one_place
+        [ "ownership.data_race"; "ownership.data_race" ]);
+  Harness.test "a method cannot return a mutable borrow of an element of its owned local" (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.mut_borrow_of_an_element_of_an_owned_local_returned
+        [ "ownership.borrow_escapes"; "ownership.borrow_escapes" ])
