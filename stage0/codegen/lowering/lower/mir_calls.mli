@@ -26,7 +26,6 @@ val evaluate_arguments :
 
 val lower_intrinsic :
   Lowering.state ->
-  ?reported:Lowered.operand ->
   Intrinsic.operation ->
   type_arguments:Types.argument list ->
   Mir.argument list ->

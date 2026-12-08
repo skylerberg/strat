@@ -205,7 +205,6 @@ and lower_basic state (basic : Mir.basic) ~origin =
              message = Constant (Bytes message);
              length = Lowered.make_uint64_constant (String.length message);
              site = Mir_places.locate_site state origin;
-             reported = None;
              trace = None;
            });
       Emit_c.Ir_builder.start state.builder after
@@ -496,7 +495,6 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
              message = Constant (Bytes message);
              length = Lowered.make_uint64_constant (String.length message);
              site = Mir_places.locate_site state origin;
-             reported = None;
              trace = None;
            });
       Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)

@@ -30,7 +30,7 @@ let havoc_mut (symbolic_state : State.symbolic_state) (values : State.passed lis
       | Language.Mode.Mut, Some place ->
           let changed =
             Option.bind
-              (if passed.is_lent_capture then None else list_modified passed.position)
+              (if passed.is_borrowed_capture then None else list_modified passed.position)
               (Intrinsics.havoc_modified_parts symbolic_state passed.type_ passed.term)
           in
           let term =
@@ -464,7 +464,7 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
     | Some _ | None -> Facts.raise_bug "a call through a value that is not a function"
   in
   let location = Facts.locate symbolic_state site.origin in
-  let inputs = List.filter (fun (passed : State.passed) -> not passed.is_lent_capture) values in
+  let inputs = List.filter (fun (passed : State.passed) -> not passed.is_borrowed_capture) values in
   let entries = List.map (fun (passed : State.passed) -> passed.term) inputs in
   let is_defined = Callbacks.oblige_requires symbolic_state site called entries in
   let havoc =

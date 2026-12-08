@@ -47,7 +47,7 @@ let make_callee signatures interface ~list_bounds (target : Core.operand Core.ta
     =
   { target; uses = compute signatures interface ~list_bounds target }
 
-let compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments =
+let compute_viewed_arguments signatures interface ~list_bounds ~callee ~arguments =
   match find_result_type signatures interface callee with
   | Some result_type
     when Interface.Impls.decide_property View interface ~list_bounds result_type = Holds ->
@@ -58,11 +58,11 @@ let compute_lending_arguments signatures interface ~list_bounds ~callee ~argumen
              let is_view =
                Interface.Impls.decide_property View interface ~list_bounds argument_type = Holds
              in
-             let lends_nothing =
+             let borrows_nothing =
                Interface.Impls.decide_property Plain interface ~list_bounds argument_type = Holds
                && not (Interface.Impls.holds_array interface argument_type)
              in
-             if mode = Read && not lends_nothing then Some { Core.position; extends_value = true }
+             if mode = Read && not borrows_nothing then Some { Core.position; extends_value = true }
              else if is_view then Some { Core.position; extends_value = false }
              else None)
            arguments)
@@ -73,6 +73,5 @@ let make_call signatures interface ~list_bounds ~callee ~arguments : Core.call =
     callee = make_callee signatures interface ~list_bounds callee;
     arguments;
     evaluation_order = List.init (List.length arguments) Fun.id;
-    lending_arguments =
-      compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments;
+    viewed_arguments = compute_viewed_arguments signatures interface ~list_bounds ~callee ~arguments;
   }

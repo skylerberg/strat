@@ -7,7 +7,7 @@ type local = int
 type local_kind =
   | Source of { local : source_local; mode : Language.Mode.t; is_var : bool; is_binding : bool }
   | Temporary
-  | Lent of Language.Mode.t
+  | Alias
 
 type local_info = {
   kind : local_kind;
@@ -56,7 +56,7 @@ type argument = {
   mode : Language.Mode.t;
   value : operand;
   function_ : function_argument option;
-  is_lent_capture : bool;
+  is_borrowed_capture : bool;
 }
 
 type call = { callee : callee; arguments : argument list; node : node; origin : Source.origin }
@@ -157,7 +157,7 @@ let list_mut_provided_places (provided : provided list) =
     provided
 
 let list_parameter_arguments (call : call) =
-  List.filter (fun (argument : argument) -> not argument.is_lent_capture) call.arguments
+  List.filter (fun (argument : argument) -> not argument.is_borrowed_capture) call.arguments
 
 let classify_changed_part (changed : changed) =
   let fields = list_leading_fields changed.place.projections in
@@ -184,10 +184,10 @@ let list_call_changed_places ~list_modified origin (call : call) =
          | {
           mode = Language.Mode.Mut;
           value = Borrow { place; _ } | Use { place; _ };
-          is_lent_capture;
+          is_borrowed_capture;
           _;
          } ->
-             if is_lent_capture then [ { origin; place; is_elements = false } ]
+             if is_borrowed_capture then [ { origin; place; is_elements = false } ]
              else list_passed_changed_places ~list_modified origin call.callee position place
          | { mode = Mut; value = Take _ | Immediate _; _ } | { mode = Read | Own; _ } -> [])
        call.arguments)

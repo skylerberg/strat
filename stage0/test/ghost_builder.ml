@@ -59,7 +59,7 @@ let find_source_local (body : Prover_tree.body) name =
       (fun (info : Mir.local_info) ->
         match info.kind with
         | Source { local; _ } -> Mir.find_local_name local = Some name
-        | Temporary | Lent _ -> false)
+        | Temporary | Alias -> false)
       (Array.to_list body.locals)
   with
   | Some local -> local
@@ -219,7 +219,7 @@ let lift_formula (formula : Prover_tree.formula) ~parameters =
         (fun local ->
           match formula.locals.(local).kind with
           | Source { local = source; _ } -> Mir.find_local_name source = Some name
-          | Temporary | Lent _ -> false)
+          | Temporary | Alias -> false)
         formula.parameters
     with
     | Some local -> local
