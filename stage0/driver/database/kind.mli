@@ -81,6 +81,7 @@ type lookup =
   | Module_declarations
   | File_declarations
   | Module_traits
+  | Traits_declaring
   | Impls_of_type
   | Impls_of_trait
   | Impls_of_trait_for_type

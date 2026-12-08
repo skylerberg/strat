@@ -3351,6 +3351,28 @@ let () =
       let codes = Support.list_codes (check packages (Support.parse_file "app.main")) in
       if not (List.mem "types.unknown_member" codes) then
         Harness.fail "expected types.unknown_member, got [%s]" (String.concat "; " codes));
+  Harness.test
+    "a trait of a package that the caller does not depend on is not in scope through its impl in \
+     the type's module" (fun () ->
+      let files =
+        [
+          ("lower.traits", Fixtures.Infer.scoped_trait_of_a_lower_package);
+          ("middle.shapes", Fixtures.Infer.scoped_shape_implementing_a_lower_trait);
+          ( "app.main",
+            make_caller ~imports:"use middle.shapes\n\n"
+              ~signature:"fn f(shape: shapes.Shape) -> Int64" "shape.measure()" );
+        ]
+      in
+      let list_codes dependencies =
+        Support.list_codes
+          (check (Support.setup ~dependencies files) (Support.parse_file "app.main"))
+      in
+      (match list_codes [ ("app", "middle"); ("middle", "lower") ] with
+      | [ "types.unknown_member" ] -> ()
+      | codes -> Harness.fail "without a dependency on lower: [%s]" (String.concat "; " codes));
+      match list_codes [ ("app", "middle"); ("app", "lower"); ("middle", "lower") ] with
+      | [] -> ()
+      | codes -> Harness.fail "with a dependency on lower: [%s]" (String.concat "; " codes));
   Harness.test "a private inherent method takes precedence over an imported extension trait"
     (fun () ->
       let packages =

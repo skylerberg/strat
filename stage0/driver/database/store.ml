@@ -1898,6 +1898,16 @@ let find_placement store schema ~id : placement option =
     [ Integer id ]
     (fun row -> { file = read row 0; container = read row 1 })
 
+let list_containers_of_member store schema ~package ~member ~container_kind =
+  let schema = name_schema schema in
+  Sql.list_rows store.sql
+    (Printf.sprintf
+       "SELECT DISTINCT container.key FROM %s.definition method CROSS JOIN %s.definition container \
+        ON container.id = method.container WHERE method.package = ?1 AND method.member = ?2 AND \
+        container.kind = ?3 AND container.ordinal = 0"
+       schema schema) [ Text package; Text member; Integer container_kind ] (fun row ->
+      Sql.read_blob row 0)
+
 let replace_module store ~id ~package ~name ~key =
   Sql.run store.sql
     "INSERT OR REPLACE INTO main.module (id, package, name, key) VALUES (?1, ?2, ?3, ?4)"

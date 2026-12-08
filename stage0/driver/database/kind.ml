@@ -167,6 +167,7 @@ type lookup =
   | Module_declarations
   | File_declarations
   | Module_traits
+  | Traits_declaring
   | Impls_of_type
   | Impls_of_trait
   | Impls_of_trait_for_type
@@ -190,6 +191,7 @@ let lookups =
     Module_declarations;
     File_declarations;
     Module_traits;
+    Traits_declaring;
     Impls_of_type;
     Impls_of_trait;
     Impls_of_trait_for_type;
@@ -339,6 +341,7 @@ let show_lookup = function
   | Module_declarations -> "declarations of a module"
   | File_declarations -> "declarations of a file"
   | Module_traits -> "traits of a module"
+  | Traits_declaring -> "traits that declare a member"
   | Impls_of_type | Impls_of_trait | Impls_of_trait_for_type -> "impls"
   | Tests -> "tests of a name"
 

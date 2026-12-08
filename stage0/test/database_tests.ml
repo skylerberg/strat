@@ -1049,6 +1049,24 @@ let () =
            ~before:[ ("app.main", boxes_compared) ]
            ~after:[ ("app.main", boxes_compared ^ "impl Marker for Box {}\n") ])
         ~is_excluded:(fun computed -> computed = locate (Checked_body (make_main_key "same"))));
+  Harness.test
+    "an edit to a trait of an imported module leaves the bodies that call a prelude trait's method"
+    (fun () ->
+      let with_extension methods =
+        [
+          ("app.ext", "public trait Extended {\n" ^ methods ^ "}\n");
+          ( "app.main",
+            "use app.ext\n\n\
+             type Box(value: Int64) derives Equal\n\n\
+             fn same(left: Box, right: Box) -> Bool { left.equal(right) }\n\n\
+             fn doubled[Value: ext.Extended](value: Value) -> Int64 { value.doubled() }\n" );
+        ]
+      in
+      expect_untouched
+        (list_propagated
+           ~before:(with_extension "  fn doubled(self) -> Int64\n")
+           ~after:(with_extension "  fn doubled(self) -> Int64\n  fn tripled(self) -> Int64\n"))
+        ~is_excluded:(fun computed -> computed = locate (Checked_body (make_main_key "same"))));
   Harness.test "a checked body reads its contract and not the interfaces that its contract calls"
     (fun () ->
       expect_reads

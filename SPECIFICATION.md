@@ -3122,6 +3122,8 @@ type Priority =
      module (for `view T`, `T`'s own module).
   5. `Tr` is a supertrait of another visible trait implemented for `T` that
      is in scope by rules 1–4.
+- Lookup on a concrete type considers only traits declared in the standard
+  library, the calling package, or one of its direct dependencies.
 - Syntax-directed trait uses — operators, indexing (`[]`), `for` loops,
   collection literals, and tagged templates — resolve their traits without
   requiring `use`. Qualified trait calls (`mod.Trait.method(x)`) resolve by

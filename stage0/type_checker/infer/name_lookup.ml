@@ -6,7 +6,6 @@ type resolved_method =
 type trait_visibility = Visible_trait | Hidden_trait of Names.visibility
 type trait_provenance = Always_in_scope | Imported of string list
 type scoped_trait = { visibility : trait_visibility; provenance : trait_provenance }
-type declaring_trait = { scoped : scoped_trait; method_ : Types.trait_method; is_direct : bool }
 
 let merge_provenance first second =
   match (first, second) with
@@ -14,17 +13,7 @@ let merge_provenance first second =
   | Imported left, Imported right ->
       Imported (left @ List.filter (fun alias -> not (List.mem alias left)) right)
 
-let add_direct_trait entries trait visibility provenance =
-  Path.Map.update trait
-    (function
-      | None -> Some { visibility; provenance }
-      | Some existing ->
-          Some
-            {
-              visibility = existing.visibility;
-              provenance = merge_provenance existing.provenance provenance;
-            })
-    entries
+let list_used_imports = function Always_in_scope -> [] | Imported aliases -> aliases
 
 let lookup_trait_visibility (state : State.state) (trait : Path.t) =
   match trait with
@@ -38,50 +27,114 @@ let lookup_trait_visibility (state : State.state) (trait : Path.t) =
       | Absent -> None)
   | _ -> None
 
-let collect_direct_traits (state : State.state) ~visible_packages self_type =
-  let entries =
-    List.fold_left
-      (fun entries trait -> add_direct_trait entries trait Visible_trait Always_in_scope)
-      Path.Map.empty Resolve.Prelude.trait_paths
+let find_visible_home (state : State.state) ~visible_packages self_type =
+  match Types.strip_view (State.normalize state self_type) with
+  | Types.Named { path = type_path; _ } ->
+      let home = Well_known.locate_home_module type_path in
+      if List.mem home.package visible_packages then Some (home, type_path) else None
+  | _ -> None
+
+let list_visible_imports (state : State.state) ~visible_packages =
+  List.filter
+    (fun ((_, imported_module) : string * Path.module_) ->
+      List.mem imported_module.package visible_packages)
+    (Lazy.force state.imports)
+
+let find_direct_scope (state : State.state) ~visible_packages ~home trait =
+  let module_ = Path.locate_module trait in
+  if List.exists (Path.equal trait) Resolve.Prelude.trait_paths || module_ = state.key.module_ then
+    Some { visibility = Visible_trait; provenance = Always_in_scope }
+  else
+    let aliases =
+      List.filter_map
+        (fun (alias, imported_module) -> if imported_module = module_ then Some alias else None)
+        (list_visible_imports state ~visible_packages)
+    in
+    let is_implemented_in_home =
+      match home with
+      | Some ((home_module : Path.module_), type_path) ->
+          List.exists
+            (fun impl -> Path.locate_module impl = home_module)
+            (state.lookups.names.list_impls_of_trait_for_type home_module.package ~trait
+               ~type_:type_path)
+      | None -> false
+    in
+    if aliases = [] && not is_implemented_in_home then None
+    else
+      Option.map
+        (fun visibility ->
+          {
+            visibility;
+            provenance = (if is_implemented_in_home then Always_in_scope else Imported aliases);
+          })
+        (lookup_trait_visibility state trait)
+
+let list_traits_in_scope (state : State.state) ~visible_packages ~home =
+  let home_traits =
+    match home with
+    | Some ((home_module : Path.module_), type_path) ->
+        List.filter_map
+          (fun (trait, impl) -> if Path.locate_module impl = home_module then Some trait else None)
+          (state.lookups.names.list_impls_of_type home_module.package type_path)
+    | None -> []
   in
-  let entries =
-    List.fold_left
-      (fun entries (trait, _) -> add_direct_trait entries trait Visible_trait Always_in_scope)
-      entries
-      (state.lookups.names.list_module_traits state.key.module_)
+  let imported_modules =
+    List.sort_uniq compare (List.map snd (list_visible_imports state ~visible_packages))
   in
-  let entries =
-    match Types.strip_view (State.normalize state self_type) with
-    | Types.Named { path = type_path; _ } ->
-        let home = Well_known.locate_home_module type_path in
-        if not (List.mem home.package visible_packages) then entries
-        else
-          List.fold_left
-            (fun entries (trait, impl_path) ->
-              if Path.locate_module impl_path <> home || Path.Map.mem trait entries then entries
-              else
-                match lookup_trait_visibility state trait with
-                | Some visibility -> add_direct_trait entries trait visibility Always_in_scope
-                | None -> entries)
-            entries
-            (state.lookups.names.list_impls_of_type home.package type_path)
-    | _ -> entries
-  in
-  List.fold_left
-    (fun entries (alias, imported_module) ->
-      if not (List.mem imported_module.Path.package visible_packages) then entries
-      else
-        List.fold_left
-          (fun entries (trait, raw_visibility) ->
-            let visibility =
-              if Names.is_visible ~from:state.key.module_ imported_module raw_visibility then
-                Visible_trait
-              else Hidden_trait raw_visibility
-            in
-            add_direct_trait entries trait visibility (Imported [ alias ]))
-          entries
-          (state.lookups.names.list_module_traits imported_module))
-    entries (Lazy.force state.imports)
+  List.filter_map
+    (fun trait ->
+      Option.map
+        (fun scoped -> (trait, scoped))
+        (find_direct_scope state ~visible_packages ~home trait))
+    (List.sort_uniq Path.compare
+       (Resolve.Prelude.trait_paths
+       @ state.lookups.names.list_module_traits state.key.module_
+       @ home_traits
+       @ List.concat_map state.lookups.names.list_module_traits imported_modules))
+
+let has_supertrait (state : State.state) ~subtrait ~supertrait =
+  match Interface.Definition.find_trait_interface state.lookups.interface subtrait with
+  | Some interface ->
+      List.exists
+        (fun (required : Types.trait_reference) -> Path.equal required.trait supertrait)
+        interface.supertraits
+  | None -> false
+
+let list_reaching_provenances (state : State.state) ~visible_packages ~home self_type trait
+    ~includes_imported =
+  List.filter_map
+    (fun (subtrait, ({ visibility; provenance } : scoped_trait)) ->
+      let is_admitted =
+        match provenance with Always_in_scope -> true | Imported _ -> includes_imported
+      in
+      match visibility with
+      | Visible_trait
+        when is_admitted
+             && (not (Path.equal subtrait trait))
+             && has_supertrait state ~subtrait ~supertrait:trait
+             && Option.is_some
+                  (State.find_evidence ~checks_conditions:true ~visible_packages state self_type
+                     (Instantiation.make_fresh_trait_reference state subtrait)) ->
+          Some provenance
+      | Visible_trait | Hidden_trait _ -> None)
+    (list_traits_in_scope state ~visible_packages ~home)
+
+let find_trait_scope (state : State.state) ~visible_packages ~home self_type trait =
+  let list_reaching = list_reaching_provenances state ~visible_packages ~home self_type trait in
+  match find_direct_scope state ~visible_packages ~home trait with
+  | Some { provenance = Always_in_scope; _ } as direct -> direct
+  | Some { visibility; provenance = Imported _ } as direct -> (
+      match list_reaching ~includes_imported:false with
+      | _ :: _ -> Some { visibility; provenance = Always_in_scope }
+      | [] -> direct)
+  | None -> (
+      match list_reaching ~includes_imported:true with
+      | [] -> None
+      | first :: rest ->
+          Option.map
+            (fun visibility ->
+              { visibility; provenance = List.fold_left merge_provenance first rest })
+            (lookup_trait_visibility state trait))
 
 let make_method_owner state type_ : Catalog.Inference.method_owner =
   Type_owner
@@ -399,98 +452,28 @@ and check_explicit_type_arguments ?(head = 0) state (value : Syntax.expression) 
 
 and list_implemented_trait_lookups ?checks_conditions (state : State.state) self_type name =
   let visible_packages = Lazy.force state.visible_packages in
-  let direct_traits = collect_direct_traits state ~visible_packages self_type in
-  let direct_interfaces =
-    Path.Map.fold
-      (fun trait entry collected ->
-        match Interface.Definition.find_trait_interface state.lookups.interface trait with
-        | Some interface -> (trait, entry, interface) :: collected
-        | None -> collected)
-      direct_traits []
-  in
-  let declaring =
-    List.fold_left
-      (fun declaring (trait, (entry : scoped_trait), (interface : Types.trait_interface)) ->
-        match Interface.Definition.find_method_of_trait interface ~name with
-        | Some method_ -> Path.Map.add trait { scoped = entry; method_; is_direct = true } declaring
-        | None -> declaring)
-      Path.Map.empty direct_interfaces
-  in
-  let needs_supertrait_update declaring (sub_provenance : trait_provenance) super =
-    match Path.Map.find_opt super declaring with
-    | None -> true
-    | Some { scoped = { provenance = Always_in_scope; _ }; _ } -> false
-    | Some { scoped = { provenance = Imported _; _ }; is_direct; _ } -> (
-        match sub_provenance with Always_in_scope -> true | Imported _ -> not is_direct)
-  in
-  let declaring =
-    List.fold_left
-      (fun declaring (subtrait, (entry : scoped_trait), (interface : Types.trait_interface)) ->
-        if entry.visibility <> Visible_trait then declaring
-        else
-          let matching_supertraits =
-            List.filter_map
-              (fun (required : Types.trait_reference) ->
-                if
-                  Path.equal required.trait subtrait
-                  || not (needs_supertrait_update declaring entry.provenance required.trait)
-                then None
-                else
-                  Option.map
-                    (fun method_ -> (required.trait, method_))
-                    (Interface.Definition.find_trait_method state.lookups.interface required.trait
-                       ~name))
-              interface.supertraits
-          in
-          if matching_supertraits = [] then declaring
-          else
-            let subtrait_reference = Instantiation.make_fresh_trait_reference state subtrait in
-            if
-              Option.is_none
-                (State.find_evidence ~checks_conditions:true ~visible_packages state self_type
-                   subtrait_reference)
-            then declaring
-            else
-              List.fold_left
-                (fun declaring (super, method_) ->
-                  match Path.Map.find_opt super declaring with
-                  | Some existing ->
-                      let scoped =
-                        {
-                          existing.scoped with
-                          provenance = merge_provenance existing.scoped.provenance entry.provenance;
-                        }
-                      in
-                      Path.Map.add super { existing with scoped } declaring
-                  | None -> (
-                      match lookup_trait_visibility state super with
-                      | Some visibility ->
-                          Path.Map.add super
-                            {
-                              scoped = { visibility; provenance = entry.provenance };
-                              method_;
-                              is_direct = false;
-                            }
-                            declaring
-                      | None -> declaring))
-                declaring matching_supertraits)
-      declaring direct_interfaces
-  in
+  let home = find_visible_home state ~visible_packages self_type in
   List.filter_map
-    (fun (trait, ({ scoped = { visibility; provenance }; method_; _ } : declaring_trait)) ->
-      let reference = Instantiation.make_fresh_trait_reference state trait in
-      match State.find_evidence ?checks_conditions ~visible_packages state self_type reference with
-      | Some _ -> (
-          match visibility with
-          | Visible_trait ->
-              let used_imports =
-                match provenance with Always_in_scope -> [] | Imported aliases -> aliases
-              in
-              Some (Names.Visible (reference, method_, used_imports))
-          | Hidden_trait raw_visibility ->
-              Some (Names.Hidden (Path.Method { owner = trait; name }, raw_visibility)))
-      | None -> None)
-    (Path.Map.bindings declaring)
+    (fun trait ->
+      Option.bind (Interface.Definition.find_trait_method state.lookups.interface trait ~name)
+        (fun (method_ : Types.trait_method) ->
+          let reference = Instantiation.make_fresh_trait_reference state trait in
+          match
+            State.find_evidence ?checks_conditions ~visible_packages state self_type reference
+          with
+          | None -> None
+          | Some _ ->
+              Option.map
+                (fun ({ visibility; provenance } : scoped_trait) ->
+                  match visibility with
+                  | Visible_trait -> Names.Visible (reference, method_, list_used_imports provenance)
+                  | Hidden_trait raw_visibility ->
+                      Names.Hidden (Path.Method { owner = trait; name }, raw_visibility))
+                (find_trait_scope state ~visible_packages ~home self_type trait)))
+    (List.sort_uniq Path.compare
+       (List.concat_map
+          (fun package -> state.lookups.names.list_traits_declaring package name)
+          visible_packages))
 
 and find_method_of_an_unmet_impl state receiver_type name =
   match

@@ -335,6 +335,10 @@ val find_declared : t -> schema -> id:int -> declared option
 type placement = { file : int option; container : int option }
 
 val find_placement : t -> schema -> id:int -> placement option
+
+val list_containers_of_member :
+  t -> schema -> package:string -> member:string -> container_kind:int -> string list
+
 val replace_module : t -> id:int -> package:string -> name:string -> key:string -> unit
 val remove_module : t -> id:int -> unit
 val find_module_key : t -> schema -> id:int -> string option
