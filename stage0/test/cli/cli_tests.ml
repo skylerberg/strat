@@ -1319,14 +1319,30 @@ let () =
             ~expected:[ "┌"; "│"; "├"; "│"; "└"; "┌"; "│"; "├"; "│"; "└" ]
             (List.map (fun line -> List.hd (list_characters line)) table)
       | [] -> fail "showed nothing");
-  test "a stage's duration is yellow past a second and red past ten seconds" (fun () ->
+  test "every cell of a stage's row is yellow past a second and red past ten seconds" (fun () ->
+      let name_color cell =
+        let is_painted start =
+          String.starts_with ~prefix:start cell && String.ends_with ~suffix:"\027[0m" cell
+        in
+        if is_painted "\027[0;33m" then "yellow"
+        else if is_painted "\027[0;31m" then "red"
+        else "plain"
+      in
+      let describe_colors ~is_colored elapsed =
+        String.concat " "
+          (List.map name_color
+             (list_cells
+                (Cli.Output.For_testing.make_timed_row ~is_colored ~step:"parsing" ~items:"2"
+                   elapsed)))
+      in
       expect_strings
-        ~expected:[ "500ms"; "\027[0;33m2.00s\027[0m"; "\027[0;31m20.00s\027[0m"; "20.00s" ]
+        ~expected:
+          [ "plain plain plain"; "yellow yellow yellow"; "red red red"; "plain plain plain" ]
         [
-          Cli.Output.For_testing.paint_duration ~is_colored:true 500_000;
-          Cli.Output.For_testing.paint_duration ~is_colored:true 2_000_000;
-          Cli.Output.For_testing.paint_duration ~is_colored:true 20_000_000;
-          Cli.Output.For_testing.paint_duration ~is_colored:false 20_000_000;
+          describe_colors ~is_colored:true 500_000;
+          describe_colors ~is_colored:true 2_000_000;
+          describe_colors ~is_colored:true 20_000_000;
+          describe_colors ~is_colored:false 20_000_000;
         ]);
   test "every stage of the code database fits the step column" (fun () ->
       List.iter

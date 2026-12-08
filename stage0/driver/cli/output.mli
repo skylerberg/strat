@@ -33,5 +33,5 @@ val show_list : string list -> string
 module For_testing : sig
   val cut : string -> int -> string
   val step_width : int
-  val paint_duration : is_colored:bool -> int -> string
+  val make_timed_row : is_colored:bool -> step:string -> items:string -> int -> string
 end
