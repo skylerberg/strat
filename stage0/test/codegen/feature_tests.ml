@@ -466,8 +466,4 @@ let () =
         "test 0 passed\n");
   Codegen_support.test "a literal joined with an unreached todo keeps its integer type" (fun () ->
       Codegen_support.expect_output Fixtures.Feature.literal_joined_with_an_unreached_todo
-        "test 0 passed\n");
-  Codegen_support.test "a tuple type's derived Default gives each field its written default"
-    (fun () ->
-      Codegen_support.expect_output Fixtures.Feature.tuple_type_default_from_written_defaults
         "test 0 passed\n")

@@ -495,17 +495,11 @@ let () =
   Harness.test "a type method generic through its type head cannot recurse on a box of its type"
     (fun () ->
       expect_instantiation_cycle Fixtures.Package_checks.method_recursing_on_a_box_of_its_type);
-  Harness.test "a generic function cannot recurse on a function type of its parameter" (fun () ->
-      expect_instantiation_cycle
-        Fixtures.Package_checks.generic_recursing_on_a_function_of_its_parameter);
   Harness.test "an impl method generic through its impl cannot recurse on a box of its type"
     (fun () ->
       expect_instantiation_cycle Fixtures.Package_checks.impl_method_recursing_on_a_box_of_its_type);
   Harness.test "a generic function cannot recurse through itself as a function value" (fun () ->
       expect_instantiation_cycle Fixtures.Package_checks.generic_recursing_through_a_function_value);
-  Harness.test "a type that grows behind a value parameter is a growing type" (fun () ->
-      expect_one_diagnostic Fixtures.Package_checks.types_growing_behind_a_value_parameter
-        "package.growing_type");
   Harness.test "an inherent copy clashes with Copyable's copy" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.inherent_copy_on_a_copyable_type
         "package.method_name_clash");

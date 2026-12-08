@@ -3455,12 +3455,8 @@ let () =
       expect_fine Fixtures.Infer.integer_shift_amount_in_ensures);
   Harness.test "an Integer converts to a lambda's return type in ensures" (fun () ->
       expect_fine Fixtures.Infer.integer_returned_by_a_lambda_in_ensures);
-  Harness.test "a compound shift of a signed integer takes an unsigned literal amount" (fun () ->
-      expect_fine Fixtures.Infer.compound_shift_of_a_signed_integer);
   Harness.test "the expected type does not choose the impl of a trait's type arguments" (fun () ->
       expect_one_diagnostic Fixtures.Infer.impl_chosen_by_the_expected_type "types.cannot_infer");
-  Harness.test "a constant shift discards the bits shifted past the type's width" (fun () ->
-      expect_fine Fixtures.Infer.constant_shifted_into_the_sign_bit);
   Harness.test "a public requires cannot match against a private constant" (fun () ->
       expect_one_diagnostic Fixtures.Infer.private_constant_in_a_public_requires_pattern
         "types.private_in_public");

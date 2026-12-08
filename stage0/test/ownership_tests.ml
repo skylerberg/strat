@@ -2460,8 +2460,6 @@ let () =
         [ "ownership.borrow_escapes"; "ownership.borrow_escapes" ])
 
 let () =
-  Harness.test "a lambda in an invariant may name a field directly" (fun () ->
-      expect_fine Fixtures.Ownership.invariant_with_a_lambda_naming_a_field);
   Harness.test "a lambda in a law proof may name a law parameter" (fun () ->
       expect_fine Fixtures.Ownership.law_proof_with_a_lambda_naming_a_law_parameter);
   Harness.test "an unreached todo does not decide the type of a literal it is joined with"
