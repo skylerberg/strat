@@ -280,6 +280,8 @@ let () =
         ~says:"A shift amount is an unsigned integer, not `Value`.";
       expect_one_diagnostic Fixtures.Infer.shift_by_a_signed_integer_parameter "types.mismatch"
         ~says:"A shift amount is an unsigned integer, not `Value`.");
+  Harness.test "a compound shift of a signed integer takes an unsigned literal amount" (fun () ->
+      expect_fine Fixtures.Infer.compound_shift_of_a_signed_integer);
   Harness.test "a negated parameter that may be unsigned is an error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.negation_of_a_fixed_width_integer_parameter
         "types.negated_unsigned" ~says:"may be unsigned");
@@ -2105,6 +2107,8 @@ let () =
         "types.count_calls_function" ~says:"The value of `size` calls a function.");
   Harness.test "a constant of shifts and bitwise operators is a type argument" (fun () ->
       expect_fine Fixtures.Infer.width_given_a_shifted_constant);
+  Harness.test "a constant shift discards the bits shifted past the type's width" (fun () ->
+      expect_fine Fixtures.Infer.constant_shifted_into_the_sign_bit);
   Harness.test "explicit type arguments give exactly the function's own" (fun () ->
       expect_one_diagnostic Fixtures.Infer.pick_with_one_type_argument "types.arity");
   Harness.test
