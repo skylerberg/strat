@@ -53,7 +53,13 @@ let make_may_be_target (symbolic_state : State.symbolic_state) term ty target =
         | Types.Function _, Some target_type when Encoding.sort_of ty = Encoding.sort_of target_type
           ->
             Logic.equal term target
-        | _ -> Logic.Boolean false)
+        | Types.Function _, Some _ -> Logic.Boolean false
+        | _, Some (Types.Function target_function) ->
+            Logic.Boolean
+              (Interface.Impls.holds_function_accepting symbolic_state.environment.lookups.interface
+                 target_function ty)
+        | _, Some _ -> Logic.Boolean false
+        | _, None -> Facts.raise_bug "the counted function parameter has no type")
     | None -> Logic.Boolean false
 
 let lambda_captures_target (query : Query.t) lambda target =
@@ -161,7 +167,10 @@ let compute_callee_amount ?(method_cost : (Language.Metric.t -> Logic.term) opti
           | _ when not (Path.equal counted capability) -> unknown ()
           | Calls (Capability_method (_, method_)) when method_ <> name -> Costs.zero
           | Calls _ | Metric _ -> Logic.int 1)
-  | Some _, Calls (Through _) -> Costs.zero
+  | Some _, Calls (Through term) -> (
+      match make_reach_formula after values term with
+      | Logic.Boolean false -> Costs.zero
+      | reaches -> Costs.make_conditional_amount reaches (unknown ()))
   | _ -> (
       if is_recursive && counter.counting = Units then Counters.note_recursive_cost_assumed query;
       let is_recursive_call =
@@ -268,7 +277,24 @@ let compute_intrinsic_amount (symbolic_state : State.symbolic_state) operation
       | (Linear_in _ | Unbounded_time), _ -> unknown ())
   | Metric (Allocations | Allocated_bytes) -> (
       match cost.allocations with No_allocations -> Costs.zero | Unknown_allocations -> unknown ())
-  | Calls _ -> Costs.zero
+  | Calls (Through term) -> (
+      match make_reach_formula symbolic_state values term with
+      | Logic.Boolean false -> Costs.zero
+      | reaches -> Costs.make_conditional_amount reaches (unknown ()))
+  | Calls (Capability capability | Capability_method (capability, _)) ->
+      if
+        List.exists
+          (fun (passed : State.passed) ->
+            match passed.type_ with
+            | Types.Function function_type ->
+                find_capability_reach symbolic_state ~uses:function_type.uses capability
+                <> Not_reached
+            | held ->
+                Interface.Impls.holds_function symbolic_state.environment.lookups.interface
+                  ~list_bounds:symbolic_state.environment.bounds held)
+          values
+      then unknown ()
+      else Costs.zero
 
 let make_callback_cost (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)
     (ty : Types.ty) term =
@@ -329,13 +355,21 @@ let compute_function_value_amount (symbolic_state : State.symbolic_state) ~locat
          && passes_lambda_assuming_recursive_costs symbolic_state.query values ->
       Counters.declare_unknown_amount symbolic_state counter
   | Metric metric -> compute_call_amount metric
-  | Calls (Through term) ->
+  | Calls (Through term) -> (
       if lambda_captures_target symbolic_state.query callee_term term then
         Counters.declare_unknown_amount symbolic_state counter
       else
-        Costs.make_conditional_amount
-          (make_may_be_target symbolic_state callee_term (Types.Function function_type) term)
-          (Logic.int 1)
+        let as_callee =
+          Costs.make_conditional_amount
+            (make_may_be_target symbolic_state callee_term (Types.Function function_type) term)
+            (Logic.int 1)
+        in
+        match make_reach_formula symbolic_state values term with
+        | Logic.Boolean false -> as_callee
+        | reaches ->
+            Logic.add as_callee
+              (Costs.make_conditional_amount reaches
+                 (Counters.declare_unknown_amount symbolic_state counter)))
   | Calls (Capability capability | Capability_method (capability, _)) ->
       compute_capability_amount symbolic_state ~uses:function_type.uses capability counter
         ~direct:(fun () -> Counters.declare_unknown_amount symbolic_state counter)

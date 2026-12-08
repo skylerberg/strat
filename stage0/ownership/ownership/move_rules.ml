@@ -76,13 +76,15 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
     | Some path -> (
         match Moves.find_possibly_empty moves state path with
         | Some moved when not (Place_table.mem reported_use_after_move moved) -> (
-            match (find_place moved, find_first_move state moved) with
-            | Some shown, Some moved_origin ->
+            match (find_first_move state moved, find_place moved) with
+            | None, _ -> ()
+            | Some moved_origin, Some shown ->
                 Place_table.replace reported_use_after_move moved ();
                 Context.report context
                   (Use_after_move
                      { at = origin; place = Context.find_place context shown; moved = moved_origin })
-            | _ -> ())
+            | Some _, None ->
+                Compiler_bug.raise_bug ~stage:"Ownership" "a temporary used after it moved")
         | _ -> ())
   in
   let reported_not_reinitialized = Place_table.create 8 in

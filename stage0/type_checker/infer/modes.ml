@@ -25,7 +25,13 @@ let find_immutable_name state (name : Syntax.name) =
           if local.binding = Var || local.mode = Mut then None else Some (Read_only name.text)
       | None, None -> None)
   | Some (Definition _ | Law_parameter _) -> Some (Read_only name.text)
-  | _ -> None
+  | Some (Value_parameter _ | Variant _ | Type_parameter _ | Capability_parameter _ | Module _) ->
+      Some Not_a_place
+  | Some
+      ( Binding | Field _ | Result_value | Old | Identical | Visited | Final
+      | Specification_function _ )
+  | None ->
+      None
 
 let find_immutable_self (state : State.state) (env : State.env) : immutable option =
   match state.lambdas with

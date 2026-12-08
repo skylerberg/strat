@@ -105,6 +105,8 @@ let impls_overlap (first : Types.impl_interface) (second : Types.impl_interface)
         Path.equal left.path right.path
         && List.length left.arguments = List.length right.arguments
         && List.for_all2 occurs_in_argument left.arguments right.arguments
+    | Types.Tuple left, Types.Tuple right ->
+        List.length left = List.length right && List.for_all2 unify left right
     | left, right -> Types.equal left right
   and occurs_in_argument left right =
     match (left, right) with

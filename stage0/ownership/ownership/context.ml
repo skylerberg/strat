@@ -91,7 +91,9 @@ let stores_function context (callee : Mir.callee) position =
   in
   match callee.target with
   | Indirect _ -> true
-  | _ -> Option.fold ~none:false ~some:is_declared (find_callee_signature context callee)
+  | Intrinsic { operation; _ } -> is_declared (Intrinsic_signatures.make_signature operation)
+  | Function _ | Trait_method _ | Capability_method _ ->
+      Option.fold ~none:false ~some:is_declared (find_callee_signature context callee)
 
 let can_callee_store_argument context (callee : Mir.callee) position =
   match find_callee_signature context callee with

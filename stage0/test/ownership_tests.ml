@@ -2479,3 +2479,24 @@ let () =
   Harness.test "a generic function cannot store a value that captures its local" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.generic_value_capturing_a_local_stored
         "ownership.view_escapes")
+
+let () =
+  let make_standard_packages files : Project.package list =
+    [
+      {
+        name = Path.standard_package;
+        dependencies = [];
+        files = List.map (fun (name, text) -> (Support.parse_file name, text)) files;
+      };
+    ]
+  in
+  let check_in_standard packages =
+    Database.For_testing.list_diagnostics
+      [ Resolve; Interface; Infer; Ownership ]
+      (Support.extend_standard_library packages)
+  in
+  Harness.test "a lambda that captures a view cannot be passed to an intrinsic that stores it"
+    (fun () ->
+      Support.expect_one_diagnostic ~setup:make_standard_packages ~file:"standard.probe"
+        ~check:check_in_standard Fixtures.Ownership.capturing_lambda_passed_to_coroutine_start
+        "ownership.view_escapes")

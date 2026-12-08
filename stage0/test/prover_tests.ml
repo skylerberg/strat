@@ -2369,6 +2369,15 @@ let () =
       expect_proven Fixtures.Prover.each_visiting_once_per_element);
   Harness.test "calling a function value twice per element is not once" (fun () ->
       expect_not_proven Fixtures.Prover.each_visiting_twice_per_element "prover.cost");
+  Harness.test "a function value given the counted function may call it" (fun () ->
+      expect_not_proven Fixtures.Prover.calls_through_a_function_value_given_the_counted_function
+        "prover.cost");
+  Harness.test "a capability method given the counted function may call it" (fun () ->
+      expect_not_proven Fixtures.Prover.calls_through_a_capability_method_given_the_counted_function
+        "prover.cost");
+  Harness.test "a callee given a record that holds the counted function may call it" (fun () ->
+      expect_not_proven Fixtures.Prover.calls_through_a_record_that_holds_the_counted_function
+        "prover.cost");
   Harness.test "a caller counts the calls its callee promises" (fun () ->
       expect_proven Fixtures.Prover.calls_of_visit_counted);
   Harness.test "a loop's cost clause bounds its cost so far" (fun () ->
