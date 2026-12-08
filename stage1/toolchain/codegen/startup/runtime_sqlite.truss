@@ -16,6 +16,7 @@ internal fn render_sqlite_runtime() -> String {
     void *pointer;
     uint32_t generation;
     uint32_t next_free;
+    int32_t busy_timeout_ms;
   };
 
   struct truss_sqlite_table {
@@ -56,6 +57,7 @@ internal fn render_sqlite_runtime() -> String {
     }
     table->slots[index].pointer = pointer;
     table->slots[index].next_free = 0;
+    table->slots[index].busy_timeout_ms = 0;
     uint64_t handle = ((uint64_t)table->slots[index].generation << 32) | (uint64_t)(index + 1);
     pthread_mutex_unlock(&truss_sqlite_lock);
     return handle;
@@ -97,6 +99,41 @@ internal fn render_sqlite_runtime() -> String {
 
   static sqlite3 *truss_sqlite_lookup_database(uint64_t handle) {
     return (sqlite3 *)truss_sqlite_table_lookup(&truss_sqlite_databases, handle);
+  }
+
+  static sqlite3 *truss_sqlite_lookup_database_with_timeout(uint64_t handle, int32_t *out_timeout_ms) {
+    uint32_t slot_id = (uint32_t)handle;
+    uint32_t generation = (uint32_t)(handle >> 32);
+    *out_timeout_ms = 0;
+    if (slot_id == 0 || generation == 0) return NULL;
+    pthread_mutex_lock(&truss_sqlite_lock);
+    uint32_t index = slot_id - 1;
+    sqlite3 *database = NULL;
+    if (index < truss_sqlite_databases.count &&
+        truss_sqlite_databases.slots[index].generation == generation) {
+      database = (sqlite3 *)truss_sqlite_databases.slots[index].pointer;
+      *out_timeout_ms = truss_sqlite_databases.slots[index].busy_timeout_ms;
+    }
+    pthread_mutex_unlock(&truss_sqlite_lock);
+    return database;
+  }
+
+  static sqlite3 *truss_sqlite_set_database_timeout(uint64_t handle, int32_t timeout_ms) {
+    uint32_t slot_id = (uint32_t)handle;
+    uint32_t generation = (uint32_t)(handle >> 32);
+    if (slot_id == 0 || generation == 0) return NULL;
+    pthread_mutex_lock(&truss_sqlite_lock);
+    uint32_t index = slot_id - 1;
+    sqlite3 *database = NULL;
+    if (index < truss_sqlite_databases.count &&
+        truss_sqlite_databases.slots[index].generation == generation) {
+      database = (sqlite3 *)truss_sqlite_databases.slots[index].pointer;
+      if (database != NULL) {
+        truss_sqlite_databases.slots[index].busy_timeout_ms = timeout_ms > 0 ? timeout_ms : 0;
+      }
+    }
+    pthread_mutex_unlock(&truss_sqlite_lock);
+    return database;
   }
 
   static sqlite3_stmt *truss_sqlite_lookup_statement(uint64_t handle) {
@@ -245,19 +282,34 @@ internal fn render_sqlite_runtime() -> String {
   }
 
   int32_t truss_runtime_sqlite_busy_timeout(uint64_t database_handle, int32_t milliseconds) {
-    sqlite3 *database = truss_sqlite_lookup_database(database_handle);
+    sqlite3 *database = truss_sqlite_set_database_timeout(database_handle, milliseconds);
     if (database == NULL) return SQLITE_MISUSE;
     return (int32_t)sqlite3_busy_timeout(database, (int)milliseconds);
   }
 
   int32_t truss_runtime_sqlite_exec(uint64_t database_handle, const uint8_t *sql, uint64_t length) {
-    sqlite3 *database = truss_sqlite_lookup_database(database_handle);
+    int32_t busy_timeout_ms = 0;
+    sqlite3 *database = truss_sqlite_lookup_database_with_timeout(database_handle, &busy_timeout_ms);
     if (database == NULL) return SQLITE_MISUSE;
     if (length == 0) return SQLITE_OK;
     char *c_sql = truss_sqlite_copy_c_string(sql, length);
     if (c_sql == NULL) return SQLITE_MISUSE;
     truss_runtime_blocking_begin();
     int rc = sqlite3_exec(database, c_sql, NULL, NULL, NULL);
+    int32_t waited_ms = 0;
+    int32_t delay_ms = 5;
+    while ((rc & 0xff) == SQLITE_BUSY && busy_timeout_ms > 0 && waited_ms < busy_timeout_ms &&
+           sqlite3_get_autocommit(database) != 0) {
+      int32_t remaining_ms = busy_timeout_ms - waited_ms;
+      int32_t step_ms = delay_ms < remaining_ms ? delay_ms : remaining_ms;
+      sqlite3_sleep((int)step_ms);
+      waited_ms += step_ms;
+      if (delay_ms < 50) {
+        delay_ms *= 2;
+        if (delay_ms > 50) delay_ms = 50;
+      }
+      rc = sqlite3_exec(database, c_sql, NULL, NULL, NULL);
+    }
     truss_runtime_blocking_end();
     free(c_sql);
     return (int32_t)rc;
