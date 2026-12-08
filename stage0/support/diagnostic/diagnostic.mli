@@ -240,7 +240,6 @@ module Code : sig
     | Needs_owned
     | Data_race
     | Borrow_escapes
-    | Needs_lent_mut
     | Task_outlives_view
     | Undeclared_change
     | Resized_range

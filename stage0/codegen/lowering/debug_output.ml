@@ -97,6 +97,7 @@ let build_debug env ty =
   in
   (match (classify_form ty, Representation.classify env ty) with
   | _, View viewed -> emit_output_call viewed value
+  | _, Mut inner -> emit_output_call inner (Lowered.project value Deref)
   | (Text | Sequence), Shape (Record [ (field, Typed field_ty) ]) ->
       write_storage field_ty (Lowered.project value (Field field)) ~as_text:(classify_form ty = Text)
   | _, Handle -> write_output_text "Handle"
@@ -107,8 +108,7 @@ let build_debug env ty =
   | _, Shape shape -> (
       match (ty, shape) with
       | Never, _ -> ()
-      | _, (View_pointer viewed | Mut_pointer viewed) ->
-          emit_output_call viewed (Lowered.project value Deref)
+      | _, View_pointer viewed -> emit_output_call viewed (Lowered.project value Deref)
       | Function _, _ -> write_output_text "fn"
       | _, Scalar scalar -> write_scalar_debug env builder ~output scalar value
       | Named { path; _ }, Record [] ->

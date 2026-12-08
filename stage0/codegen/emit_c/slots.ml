@@ -42,8 +42,7 @@ let list_target_operands : Lowered.target -> Lowered.operand list = function
   | Indirect { code; environment; _ } -> [ code; environment ]
   | Evidence_call { evidence; _ } -> [ evidence ]
 
-let list_failure_operands ~message ~length ~reported ~trace =
-  message :: length :: (Option.to_list reported @ Option.to_list trace)
+let list_failure_operands ~message ~length ~trace = message :: length :: Option.to_list trace
 
 let list_roots (place : Lowered.place) =
   match place.root with Local local -> [ local ] | Static _ -> []
@@ -156,10 +155,8 @@ let describe_statement env ~local_type (statement : Lowered.statement) =
         match result with
         | Discarded -> (None, stores)
         | Returned place | Written place -> (collect_destination place ~reads ~addresses, stores))
-    | Check_obligation { violation = _, left, right; reported; trace; _ } ->
-        collect_operands
-          (left :: right :: (Option.to_list reported @ Option.to_list trace))
-          ~reads ~addresses;
+    | Check_obligation { violation = _, left, right; trace; _ } ->
+        collect_operands (left :: right :: Option.to_list trace) ~reads ~addresses;
         (None, ([], []))
     | Drop place | Free_block { place; _ } ->
         collect_place ~is_addressed:false place ~reads ~addresses;
@@ -180,8 +177,8 @@ let describe_terminator (terminator : Lowered.terminator) =
   | Switch { value; _ } -> collect_operand value ~reads ~addresses
   | Switch_variant { place; _ } -> collect_place ~is_addressed:false place ~reads ~addresses
   | Return operand -> collect_operands (Option.to_list operand) ~reads ~addresses
-  | Fail { message; length; reported; trace; _ } ->
-      collect_operands (list_failure_operands ~message ~length ~reported ~trace) ~reads ~addresses);
+  | Fail { message; length; trace; _ } ->
+      collect_operands (list_failure_operands ~message ~length ~trace) ~reads ~addresses);
   { mentioned = !reads @ !addresses; written = None }
 
 type propagation = {

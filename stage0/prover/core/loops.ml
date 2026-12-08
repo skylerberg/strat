@@ -26,7 +26,7 @@ type for_loop = {
   for_clauses : Prover_tree.loop_clause list;
   iterable : iterable;
   element_type : Types.ty;
-  lent_element : Types.ty option;
+  borrowed_element : Types.ty option;
   invariant_count : (State.symbolic_state -> Logic.term) option;
   collection : (State.symbolic_state -> Types.ty * Logic.term) option;
   element_call : (State.symbolic_state -> Logic.term) option;
@@ -314,7 +314,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (symbolic_state : State.symbolic_st
             passed_place = Some cursor_access;
             type_ = cursor_type;
             term = cursor;
-            is_lent_capture = false;
+            is_borrowed_capture = false;
           };
         ]
     with
@@ -363,9 +363,9 @@ let prove_range_loop (symbolic_state : State.symbolic_state) (for_loop : for_loo
   let clauses = for_loop.for_clauses in
   let element =
     Encoding.substitute_type symbolic_state
-      (Option.value for_loop.lent_element ~default:for_loop.element_type)
+      (Option.value for_loop.borrowed_element ~default:for_loop.element_type)
   in
-  let over_positions = Option.is_some for_loop.lent_element in
+  let over_positions = Option.is_some for_loop.borrowed_element in
   let ranged = if over_positions then Types.Integer else element in
   let find_element_at (at : State.symbolic_state) position =
     Option.map
@@ -419,7 +419,7 @@ let prove_range_loop (symbolic_state : State.symbolic_state) (for_loop : for_loo
     Intrinsics.append_element inside element before
       (if over_positions then
          match find_element_at (State.without_obligations inside) index with
-         | Some lent -> lent
+         | Some borrowed -> borrowed
          | None -> Encoding.arrive inside "element" element
        else index)
   in

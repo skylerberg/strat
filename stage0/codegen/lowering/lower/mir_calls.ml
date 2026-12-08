@@ -97,7 +97,7 @@ let lower_shared_update state ~shared ~input ~change ~destination ~site =
   Emit_c.Ir_builder.emit state.builder
     (Call { target = Intrinsic Shared_unlock; arguments = [ pointer ]; result = Discarded })
 
-let lower_intrinsic state ?reported (operation : Intrinsic.operation) ~type_arguments
+let lower_intrinsic state (operation : Intrinsic.operation) ~type_arguments
     (arguments : Mir.argument list) ~destination ~site =
   match (operation, arguments) with
   | Runtime Shared_update, [ shared; input; change ] ->
@@ -123,6 +123,6 @@ let lower_intrinsic state ?reported (operation : Intrinsic.operation) ~type_argu
           | Intrinsics.Place place -> ignore (Lowering.move_place state place)
           | Value _ -> ())
         (Intrinsics.list_consumed_places operation);
-      Intrinsics.lower ~value_arguments ?reported state.context.env state.builder
-        state.context.types operation ~type_arguments arguments ~destination ~site
+      Intrinsics.lower ~value_arguments state.context.env state.builder state.context.types
+        operation ~type_arguments arguments ~destination ~site
         ~trace:(Lowering.find_panic_trace state)

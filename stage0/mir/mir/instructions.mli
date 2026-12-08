@@ -7,7 +7,7 @@ type local = int
 type local_kind =
   | Source of { local : source_local; mode : Language.Mode.t; is_var : bool; is_binding : bool }
   | Temporary
-  | Lent of Language.Mode.t
+  | Alias
 
 type local_info = {
   kind : local_kind;
@@ -56,7 +56,7 @@ type argument = {
   mode : Language.Mode.t;
   value : operand;
   function_ : function_argument option;
-  is_lent_capture : bool;
+  is_borrowed_capture : bool;
 }
 
 type call = { callee : callee; arguments : argument list; node : node; origin : Source.origin }

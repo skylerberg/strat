@@ -292,7 +292,7 @@ let hold_operand builder (value : Mir.operand) type_ origin =
       assign builder (make_local_place local) (Operand value) origin;
       Use { place = make_local_place local; type_; origin }
   | Borrow { place; mode; _ } ->
-      let local = allocate_local builder (Lent Read) type_ origin in
+      let local = allocate_local builder Alias type_ origin in
       add_temporary builder local;
       Hashtbl.replace builder.held_places local place;
       assign builder (make_local_place local) (Operand value) origin;
