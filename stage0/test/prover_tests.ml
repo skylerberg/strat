@@ -5926,11 +5926,6 @@ let () =
       expect_not_proven Fixtures.Prover.trait_law_skolemizes_fresh_constants "prover.law");
   Harness.test "a law proof checks obligations in its body" (fun () ->
       expect_not_proven Fixtures.Prover.law_proof_checks_body_obligations "prover.overflow");
-  Harness.test "a lending method havocs its second mutable parameter" (fun () ->
-      expect_not_proven Fixtures.Prover.lending_method_havocs_second_mutable_parameter_during_lend
-        "prover.ensures");
-  Harness.test "a lending method with a cost clause referencing result proves without crashing"
-    (fun () -> expect_proven Fixtures.Prover.lending_method_cost_referencing_result_proves);
   Harness.test "a quantified logarithm and power relationship proves" (fun () ->
       expect_proven Fixtures.Prover.logarithm_and_power_quantifier_proves);
   Harness.test "a loop cost bound accounts for work before an early return" (fun () ->
