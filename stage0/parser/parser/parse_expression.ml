@@ -1,6 +1,6 @@
 let is_clause_keyword kind =
   match Contextual_keyword.of_token kind with
-  | Some (Uses | Requires | Ensures | Decreases | Modifies | Cost) -> true
+  | Some (Uses | Requires | Ensures | Decreases | Modifies | Views | Cost) -> true
   | _ -> false
 
 type operator = Binary_operator of Syntax.binary | Is_operator | Range_operator of bool
@@ -233,7 +233,8 @@ and parse_function_type cursor ~clauses:with_clauses =
             List.exists
               (fun (use : Syntax.capability_use) -> use.unless <> [] || use.unless_values <> [])
               uses
-        | Requires _ | Ensures _ | Decreases _ | Modifies _ | Cost _ | Clause_error -> false
+        | Requires _ | Ensures _ | Decreases _ | Modifies _ | Views _ | Cost _ | Clause_error ->
+            false
       in
       if clause.condition <> [] || has_unless then
         Cursor.report cursor
@@ -252,12 +253,15 @@ and parse_function_type cursor ~clauses:with_clauses =
           | _ ->
               Cursor.report cursor (Cursor.read_file_span cursor amount.id) Function_type_cost_bound
           )
-      | Requires _ | Ensures _ | Decreases _ | Modifies _ | Uses _ | Clause_error -> ())
+      | Requires _ | Ensures _ | Decreases _ | Modifies _ | Views _ | Uses _ | Clause_error -> ())
     clauses;
   let is_named (parameter : Syntax.function_parameter) = Option.is_some parameter.name in
   let needs_named_parameters =
     List.exists (fun (clause : Syntax.clause) ->
-        match clause.kind with Requires _ | Ensures _ | Modifies _ -> true | _ -> false)
+        match clause.kind with
+        | Requires _ | Ensures _ | Modifies _ -> true
+        | Views targets -> targets <> []
+        | Uses _ | Decreases _ | Cost _ | Clause_error -> false)
   in
   let span = (Cursor.lookup_token cursor start).span in
   if needs_named_parameters clauses then
@@ -449,6 +453,28 @@ and parse_condition_atoms cursor =
 and parse_expression_list cursor =
   Cursor.parse_separated cursor ~separator:Comma (fun cursor -> parse_expression cursor)
 
+and parse_viewed_targets cursor : Syntax.viewed_target list =
+  let next_after = Cursor.peek_ahead cursor 1 in
+  if
+    Contextual_keyword.is cursor Nothing
+    && next_after <> Punctuation Comma && next_after <> Punctuation Dot
+  then begin
+    Cursor.advance cursor;
+    []
+  end
+  else
+    Cursor.parse_separated cursor ~separator:Comma (fun cursor ->
+        let start = Cursor.index cursor in
+        let carried_only =
+          if Cursor.is cursor (Keyword In) then begin
+            Cursor.advance cursor;
+            true
+          end
+          else false
+        in
+        let path = parse_expression cursor in
+        { Syntax.carried_only; path; id = Cursor.allocate_id_from cursor start })
+
 and reject_repeated_clause cursor ~start clauses (clause : Syntax.clause) =
   let reject_repeated is_same problem =
     if List.exists (fun (earlier : Syntax.clause) -> is_same earlier.kind) clauses then
@@ -458,6 +484,7 @@ and reject_repeated_clause cursor ~start clauses (clause : Syntax.clause) =
   | Uses _ -> reject_repeated (function Uses _ -> true | _ -> false) Repeated_uses
   | Decreases _ -> reject_repeated (function Decreases _ -> true | _ -> false) Repeated_decreases
   | Modifies _ -> reject_repeated (function Modifies _ -> true | _ -> false) Repeated_modifies
+  | Views _ -> reject_repeated (function Views _ -> true | _ -> false) Repeated_views
   | Requires _ | Ensures _ | Cost _ | Clause_error -> ()
 
 and parse_clauses cursor ~in_function_type =
@@ -469,7 +496,7 @@ and parse_clauses cursor ~in_function_type =
     | Some Decreases when in_function_type ->
         if Cursor.is cursor Newline then Cursor.advance cursor;
         Cursor.fail cursor (Function_type_clause "decreases")
-    | Some (Uses | Requires | Ensures | Decreases | Modifies | Cost) ->
+    | Some (Uses | Requires | Ensures | Decreases | Modifies | Views | Cost) ->
         if Cursor.is cursor Newline then Cursor.advance cursor;
         let start = Cursor.index cursor in
         let clause =
@@ -511,6 +538,7 @@ and parse_clause cursor : Syntax.clause =
     | Some Ensures -> Ensures (parse_expression cursor)
     | Some Decreases -> Decreases (parse_expression_list cursor)
     | Some Modifies -> Modifies (parse_expression_list cursor)
+    | Some Views -> Views (parse_viewed_targets cursor)
     | Some Cost -> Cost (parse_cost cursor)
     | _ -> Cursor.fail cursor Clause
   in
@@ -526,6 +554,12 @@ and parse_clause cursor : Syntax.clause =
         if Contextual_keyword.is_after_optional_newline cursor When then begin
           if Cursor.is cursor Newline then Cursor.advance cursor;
           Cursor.fail cursor Modifies_separator
+        end
+        else []
+    | Views _ ->
+        if Contextual_keyword.is_after_optional_newline cursor When then begin
+          if Cursor.is cursor Newline then Cursor.advance cursor;
+          Cursor.fail cursor Views_separator
         end
         else []
     | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error ->

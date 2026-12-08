@@ -13,7 +13,6 @@ type t = {
   arguments : argument list;
   destination : Lowered.place option;
   site : Lowered.site;
-  reported : Lowered.operand option;
   trace : Lowered.operand option;
 }
 

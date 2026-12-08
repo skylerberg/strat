@@ -69,8 +69,6 @@ type unbounded =
   | Changing_cost of { call : quoted; values : changed_part list }
   | Unbounded_iteration
 
-type postcondition_moment = At_return
-
 type promise =
   | Own_promise of { counting : counting; clause : quoted }
   | Inherited_promise of { counting : counting; promiser : Path.t; clause : quoted }
@@ -135,7 +133,7 @@ type obligation =
   | Impl_callback_ensures of { parameter : string; clause : quoted }
   | Trait_callback_ensures of { parameter : string; clause : quoted }
   | Impl_capability_condition of { capability : Types.capability; clause : quoted }
-  | Postcondition of { clause : quoted; promiser : Path.t option; moment : postcondition_moment }
+  | Postcondition of { clause : quoted; promiser : Path.t option }
   | Law_may_fail of {
       trait : Types.trait_reference;
       law : string;

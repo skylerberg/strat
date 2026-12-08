@@ -21,6 +21,15 @@ let find_unallowed_part ~(expected : Types.signature) ~(written : Types.signatur
       | Some _ | None -> None)
     written.modifies
 
+let find_unallowed_view ~(expected : Types.signature) ~(written : Types.signature) =
+  match (expected.views, written.views) with
+  | Some allowed, Some written_views ->
+      List.find_opt
+        (fun (part : Types.viewed) ->
+          not (List.exists (fun container -> Types.is_viewed_within ~container part) allowed))
+        written_views
+  | None, _ | Some _, None -> None
+
 let signatures_agree ~normalize (expected : Types.signature) (written : Types.signature) =
   let sort_bounds (signature : Types.signature) =
     { signature with generics = Types.map_bounds (List.sort compare) signature.generics }
@@ -32,6 +41,7 @@ let signatures_agree ~normalize (expected : Types.signature) (written : Types.si
       uses = Types.no_capabilities;
       costs = [];
       modifies = [];
+      views = None;
     }
   in
   let holds_error = Types.exists Types.is_error in
@@ -349,4 +359,16 @@ let check_impl_method (state : Checking.state) (name : Syntax.name) (written : T
                                part;
                                trait = impl.implements.trait;
                              })
-                    | None -> ())))
+                    | None -> (
+                        match find_unallowed_view ~expected ~written with
+                        | Some part ->
+                            Checking.report state
+                              (Impl_views
+                                 {
+                                   at = Written name.id;
+                                   name = name.text;
+                                   parameter = (Types.read_parameter_at written part.position).name;
+                                   part;
+                                   trait = impl.implements.trait;
+                                 })
+                        | None -> ()))))

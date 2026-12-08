@@ -24,7 +24,7 @@ type for_loop = {
   for_clauses : Prover_tree.loop_clause list;
   iterable : iterable;
   element_type : Types.ty;
-  lent_element : Types.ty option;
+  borrowed_element : Types.ty option;
   invariant_count : (State.symbolic_state -> Logic.term) option;
   collection : (State.symbolic_state -> Types.ty * Logic.term) option;
   element_call : (State.symbolic_state -> Logic.term) option;

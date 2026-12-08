@@ -13,7 +13,6 @@ type t = {
   arguments : argument list;
   destination : Lowered.place option;
   site : Lowered.site;
-  reported : Lowered.operand option;
   trace : Lowered.operand option;
 }
 
@@ -70,15 +69,7 @@ let copy_length sequence = Lowered.Copy (Storage.project_length sequence)
 
 let panic_with_message context ~message ~length =
   Emit_c.Ir_builder.finish context.builder
-    (Fail
-       {
-         failure = Panic;
-         message;
-         length;
-         site = context.site;
-         reported = context.reported;
-         trace = context.trace;
-       })
+    (Fail { failure = Panic; message; length; site = context.site; trace = context.trace })
 
 let panic context message =
   panic_with_message context ~message:(Constant (Bytes message))
@@ -99,7 +90,6 @@ let check_obligation context ~violation message =
          violation = Emit_c.Ir_builder.evaluate_test context.builder violation;
          message;
          site = context.site;
-         reported = context.reported;
          trace = context.trace;
        })
 

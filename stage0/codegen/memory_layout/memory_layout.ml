@@ -25,7 +25,6 @@ type shape =
   | Sum of variant_shape list
   | Array of Ground.ty * int
   | View_pointer of Ground.ty
-  | Mut_pointer of Ground.ty
 
 and variant_shape = { name : string; indirect : bool; fields : (string * member) list }
 
@@ -192,7 +191,6 @@ and lay_out env ty (shape : shape) =
         }
   | Sum variants -> of_sum env ty variants
   | View_pointer viewed -> of_scalar (Pointer (Data viewed))
-  | Mut_pointer inner -> of_scalar (Pointer (Data inner))
 
 and lay_out_payload env ty (variant : variant_shape) =
   if variant.indirect then of_scalar (Pointer (Block (ty, variant.name)))
@@ -398,7 +396,7 @@ let list_shape_types : shape -> Ground.ty list = function
   | Record fields -> list_field_types fields
   | Sum variants ->
       List.concat_map (fun (variant : variant_shape) -> list_field_types variant.fields) variants
-  | Array (element, _) | View_pointer element | Mut_pointer element -> [ element ]
+  | Array (element, _) | View_pointer element -> [ element ]
 
 let list_contained_types env (ty : Ground.ty) =
   match ty with
@@ -462,9 +460,6 @@ let rec holds_elements (layout : t) =
 
 let find_view_target env ty =
   match compute_shape env ty with View_pointer viewed -> Some viewed | _ -> None
-
-let find_mut_target env ty =
-  match compute_shape env ty with Mut_pointer inner -> Some inner | _ -> None
 
 let rec erase_copied_views env (ty : Ground.ty) : Ground.ty =
   match Ground.find_viewed ty with

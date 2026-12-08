@@ -2,6 +2,7 @@ type t =
   | Shape of Memory_layout.shape
   | Storage of Ground.ty
   | View of Ground.ty
+  | Mut of Ground.ty
   | Handle
   | Shared of Ground.ty
 
@@ -14,6 +15,7 @@ let classify env (ty : Ground.ty) =
           match Memory_layout.find_view_target env ty with
           | Some _ -> Shape (View_pointer viewed)
           | None -> View viewed)
+      | Some Mut, [ Type inner ] -> Mut inner
       | Some Handle, [] -> Handle
       | Some Shared, [ Type value ] -> Shared value
       | _ -> Shape (Memory_layout.compute_shape env ty))

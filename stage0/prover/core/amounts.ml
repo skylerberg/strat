@@ -461,7 +461,7 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
                   | _ -> parameter_symbols
                 in
                 (inside, parameter_symbols)
-            | { kind = Temporary | Lent _; _ } -> (inside, parameter_symbols))
+            | { kind = Temporary | Alias; _ } -> (inside, parameter_symbols))
           (base, []) code.body.parameters
       in
       let start =

@@ -56,6 +56,7 @@ type body = {
   locals : Instructions.local_info array;
   blocks : basic_block array;
   modifies : Types.modified list;
+  views : Types.viewed list option;
 }
 
 type t = { body : body; lambdas : body array }
