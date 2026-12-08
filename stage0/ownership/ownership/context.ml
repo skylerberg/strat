@@ -90,11 +90,9 @@ let stores_function context (callee : Mir.callee) position =
   | Indirect _ -> true
   | _ -> Option.fold ~none:false ~some:is_declared (find_callee_signature context callee)
 
-type stored_parameter = Cannot_store | Stores_carried_views | Stores_full_view
-
-let classify_stored_parameter context (callee : Mir.callee) position =
+let can_callee_store_argument context (callee : Mir.callee) position =
   match find_callee_signature context callee with
-  | None -> Stores_full_view
+  | None -> true
   | Some signature -> (
       let parameter =
         match signature.receiver with
@@ -109,23 +107,29 @@ let classify_stored_parameter context (callee : Mir.callee) position =
               (List.nth_opt signature.parameters (position - 1))
       in
       match parameter with
-      | Some (mode, parameter_type) -> (
+      | None -> true
+      | Some (mode, parameter_type) ->
           let interface = context.lookups.interface in
           let list_bounds =
             Interface.Properties.Bounds.close interface (Types.list_bounds signature.generics)
           in
-          if not (Interface.Impls.may_be_view interface ~list_bounds parameter_type) then
-            Cannot_store
-          else if mode = Own then Stores_carried_views
-          else if Interface.Impls.is_view interface ~list_bounds parameter_type then
-            Stores_full_view
-          else
-            match Interface.Impls.normalize interface ~list_bounds parameter_type with
-            | (Types.Parameter _ | Types.Projection _)
-              when not (Interface.Impls.is_copyable interface ~list_bounds parameter_type) ->
-                Cannot_store
-            | _ -> Stores_carried_views)
-      | None -> Stores_full_view)
+          Interface.Impls.may_be_view interface ~list_bounds parameter_type
+          && not
+               (match callee.target with
+               | Function _ when mode <> Own -> (
+                   match Interface.Impls.normalize interface ~list_bounds parameter_type with
+                   | Types.Parameter _ ->
+                       not (Interface.Impls.is_copyable interface ~list_bounds parameter_type)
+                   | _ -> false)
+               | _ -> false))
+
+let is_read_only_self_parameter context (callee : Mir.callee) position =
+  position = 0
+  &&
+  match find_callee_signature context callee with
+  | Some { receiver = Some (Read, Types.Parameter parameter); _ } ->
+      Types.is_self_parameter parameter
+  | _ -> false
 
 let list_modified_parts context (callee : Mir.callee) position (argument_type : Types.ty)
     (place : Place.t) =

@@ -175,40 +175,42 @@ let split_part (value : Syntax.expression) =
       Option.map (fun (root, fields) -> (root, fields, true)) (split_field_path base)
   | _ -> Option.map (fun (root, fields) -> (root, fields, false)) (split_field_path value)
 
+let rec has_index_expression (value : Syntax.expression) =
+  match value.kind with
+  | Bracket _ -> true
+  | Member (base, _) | Call (base, _) | Parenthesized base -> has_index_expression base
+  | _ -> false
+
+let rec is_part_root_resolved context (value : Syntax.expression) =
+  match value.kind with
+  | Name name -> Option.is_some (find_target context name)
+  | Member (base, _) -> is_part_root_resolved context base
+  | _ -> true
+
+let find_clause_parameter (parameters : clause_parameter list) name =
+  List.find_mapi
+    (fun position (parameter : clause_parameter) ->
+      if parameter.name = Some name then Some (position, parameter) else None)
+    parameters
+
 let elaborate_modifies context ~(parameters : clause_parameter list) (clauses : Syntax.clause list)
     =
   let report diagnostic = ignore (record_diagnostic context.diagnostics diagnostic) in
-  let rec has_index (value : Syntax.expression) =
-    match value.kind with
-    | Bracket _ -> true
-    | Member (base, _) | Call (base, _) | Parenthesized base -> has_index base
-    | _ -> false
-  in
-  let rec is_resolved (value : Syntax.expression) =
-    match value.kind with
-    | Name name -> Option.is_some (find_target context name)
-    | Member (base, _) -> is_resolved base
-    | _ -> true
-  in
-  let find_parameter name =
-    List.find_mapi
-      (fun position (parameter : clause_parameter) ->
-        if parameter.name = Some name then Some (position, parameter) else None)
-      parameters
-  in
   let elaborate_entry (value : Syntax.expression) =
     let at : Source.origin = Written value.id in
     match split_part value with
     | None ->
         report
-          (if has_index value then Indexed_modified_part { at } else Not_a_modified_part { at });
+          (if has_index_expression value then Indexed_modified_part { at }
+           else Not_a_modified_part { at });
         None
     | Some (parameter, names, is_elements) -> (
         let fields = List.map (fun (name : Syntax.name) -> name.text) names in
         let part position : Types.modified = { position; field_path = fields; is_elements } in
-        match find_parameter parameter with
+        match find_clause_parameter parameters parameter with
         | None ->
-            if is_resolved value then report (Modified_non_parameter { at; name = parameter });
+            if is_part_root_resolved context value then
+              report (Modified_non_parameter { at; name = parameter });
             None
         | Some (position, info) when info.mode <> Mut ->
             report (Read_only_part { at; parameter; part = part position });
@@ -257,6 +259,7 @@ let elaborate_modifies context ~(parameters : clause_parameter list) (clauses : 
                              fields =
                                List.map (fun (name : Syntax.name) -> (name.id, name.text)) names;
                              is_elements = part.is_elements;
+                             is_views = false;
                            });
                       Some { Environment.origin = Written value.id; part })
                 numbered_parts)
@@ -269,36 +272,20 @@ let list_modified_parts entries =
 let elaborate_views context ~(parameters : clause_parameter list) (clauses : Syntax.clause list) :
     Types.viewed list option =
   let report diagnostic = ignore (record_diagnostic context.diagnostics diagnostic) in
-  let rec has_index (value : Syntax.expression) =
-    match value.kind with
-    | Bracket _ -> true
-    | Member (base, _) | Call (base, _) | Parenthesized base -> has_index base
-    | _ -> false
-  in
-  let rec is_resolved (value : Syntax.expression) =
-    match value.kind with
-    | Name name -> Option.is_some (find_target context name)
-    | Member (base, _) -> is_resolved base
-    | _ -> true
-  in
-  let find_parameter name =
-    List.find_mapi
-      (fun position (parameter : clause_parameter) ->
-        if parameter.name = Some name then Some (position, parameter) else None)
-      parameters
-  in
   let elaborate_target (target : Syntax.viewed_target) =
     let at : Source.origin = Written target.id in
     match split_field_path target.path with
     | None ->
         report
-          (if has_index target.path then Indexed_viewed_part { at } else Not_a_viewed_part { at });
+          (if has_index_expression target.path then Indexed_viewed_part { at }
+           else Not_a_viewed_part { at });
         None
     | Some (parameter, names) -> (
         let fields = List.map (fun (name : Syntax.name) -> name.text) names in
-        match find_parameter parameter with
+        match find_clause_parameter parameters parameter with
         | None ->
-            if is_resolved target.path then report (Viewed_non_parameter { at; name = parameter });
+            if is_part_root_resolved context target.path then
+              report (Viewed_non_parameter { at; name = parameter });
             None
         | Some (_, info) when info.mode = Own && not target.carried_only ->
             report (Viewed_own_parameter { at; parameter });
@@ -354,6 +341,7 @@ let elaborate_views context ~(parameters : clause_parameter list) (clauses : Syn
                                       (fun (name : Syntax.name) -> (name.id, name.text))
                                       names;
                                   is_elements = false;
+                                  is_views = true;
                                 });
                          Some part)
                    numbered_parts))

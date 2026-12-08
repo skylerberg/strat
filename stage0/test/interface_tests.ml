@@ -1564,4 +1564,8 @@ let () =
         ~says:"`fallback`");
   Harness.test "a restated trait method cannot add a views clause" (fun () ->
       expect_one_diagnostic Fixtures.Interface.restated_views_clause "types.restated_method_clause"
-        ~says:"The sources that its implementations view")
+        ~says:"The sources that its implementations view");
+  Harness.test "a field path on a fieldless parameter in views names views in its diagnostic"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Interface.views_fieldless_parameter "types.not_a_field_path"
+        ~says:"so a `views` clause names no field of it")

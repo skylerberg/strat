@@ -610,14 +610,20 @@ let describe : Interface.t -> Nodes.description = function
               Printf.sprintf "`%s` is a part of `%s`, which the clause names already."
                 (Types.show_modified_part ~root:parameter part)
                 (Types.show_modified_part ~root:parameter container)))
-  | Fieldless_part { at = origin; parameter; prefix; fields; type_; has_variants } ->
+  | Fieldless_part { at = origin; parameter; prefix; fields; type_; has_variants; is_views } ->
       let reason =
         if has_variants then "whose fields belong to its variants and so are not fixed parts"
         else "which has no fields to name"
       in
+      let clause = if is_views then "views" else "modifies" in
       make Not_a_field_path (Build.at origin)
         (say
            (match prefix with
+           | [] when is_views ->
+               Printf.sprintf
+                 "`%s` is of type `%s`, %s, so a `views` clause names no field of it. Name `%s` \
+                  whole in `views`."
+                 parameter (Types.show type_) reason parameter
            | [] ->
                Printf.sprintf
                  "`%s` is of type `%s`, %s, so a `modifies` clause names no part of it. Remove \
@@ -625,10 +631,11 @@ let describe : Interface.t -> Nodes.description = function
                  parameter (Types.show type_) reason
                  (Build.show_field_path parameter fields)
            | _ :: _ ->
-               Printf.sprintf "`%s` is of type `%s`, %s. Name `%s` whole in `modifies`."
+               Printf.sprintf "`%s` is of type `%s`, %s. Name `%s` whole in `%s`."
                  (Build.show_field_path parameter prefix)
                  (Types.show type_) reason
-                 (Build.show_field_path parameter prefix)))
+                 (Build.show_field_path parameter prefix)
+                 clause))
   | Opaque_part { at = origin; type_ } ->
       make Private_field (Build.at origin)
         (say

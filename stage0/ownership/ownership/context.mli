@@ -31,12 +31,10 @@ val is_plain : context -> Types.ty -> bool
 val is_view : context -> Types.ty -> bool
 val may_be_view : context -> Types.ty -> bool
 val holds_function_accepting : context -> Types.function_type -> Types.ty -> bool
-
-type stored_parameter = Cannot_store | Stores_carried_views | Stores_full_view
-
 val lends_nothing : context -> Types.ty -> bool
 val stores_function : context -> Mir.callee -> int -> bool
-val classify_stored_parameter : context -> Mir.callee -> int -> stored_parameter
+val can_callee_store_argument : context -> Mir.callee -> int -> bool
+val is_read_only_self_parameter : context -> Mir.callee -> int -> bool
 
 val list_modified_parts :
   context -> Mir.callee -> int -> Types.ty -> Place.t -> (Place.t * Types.ty) list option

@@ -229,6 +229,7 @@ type t =
       fields : string list;
       type_ : Types.ty;
       has_variants : bool;
+      is_views : bool;
     }
   | Opaque_part of { at : Source.origin; type_ : Types.ty }
   | Unknown_part_field of { at : Source.origin; type_ : Types.ty; field : string }

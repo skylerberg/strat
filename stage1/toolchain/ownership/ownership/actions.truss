@@ -130,6 +130,7 @@ type ActionsBuilder(
   captured: List[core.Local],
   modifying_functions: List[core.Local],
   held: Map[UInt64, Held],
+  carried_sources: Map[UInt64, List[View]],
   returned_temporaries: Set[UInt64],
   loop_elements: List[UInt64],
   loop_body_starts: Map[UInt64, UInt64],
@@ -591,6 +592,33 @@ fn list_copy_views(
     place,
     borrowed_as: None,
   ))
+}
+
+fn list_operand_carried_views(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: Map[UInt64, Held],
+  carried_sources: Map[UInt64, List[View]],
+  body: mir.GraphBody,
+  operand: mir.Operand,
+) -> List[View]
+  uses Panic, RunForever
+{
+  match operand {
+    Borrow(place, ..) | Use(place, ..) | Take(place, ..) => {
+      let resolved = resolve_alias(held, place)
+      if resolved.root is Local(local) {
+        if carried_sources.get(local) is Some(sources) {
+          return sources.copy()
+        }
+      }
+      match track_place(held, body, resolved) {
+        Some(tracked) => [View.CopyOfViewIn(place: own tracked)]
+        None => list_copy_views(mut context, interface_table, held, body, place: resolved)
+      }
+    }
+    Immediate(..) => []
+  }
 }
 
 fn access_operand(
@@ -1443,16 +1471,28 @@ fn emit_call(
                         )
                     _ => true
                   }
-                  if can_store {
-                    match classify_stored_parameter(
+                  if can_store
+                    && can_callee_store_argument(
                       interface_table,
                       declaration_table,
                       member_table,
                       call.callee,
                       other.position,
-                    ) {
-                      CannotStore => {}
-                      StoresFullView => mut stored_views.append(
+                    )
+                  {
+                    let is_definite_view = match find_operand_type(other.value) {
+                      Some(other_type) => is_view(mut context, interface_table, other_type)
+                        && !is_read_only_self_parameter(
+                          interface_table,
+                          declaration_table,
+                          member_table,
+                          call.callee,
+                          other.position,
+                        )
+                      None => false
+                    }
+                    if is_definite_view {
+                      mut stored_views.append(
                         list_argument_views(
                           mut context,
                           interface_table,
@@ -1462,20 +1502,17 @@ fn emit_call(
                           operand: other.value,
                         ),
                       )
-                      StoresCarriedViews => match other.value {
-                        Borrow(place: other_place, ..)
-                        | Use(place: other_place, ..)
-                        | Take(place: other_place, ..) => mut stored_views.append(
-                          list_copy_views(
-                            mut context,
-                            interface_table,
-                            builder.held,
-                            builder.body,
-                            place: other_place,
-                          ),
-                        )
-                        Immediate(..) => {}
-                      }
+                    } else {
+                      mut stored_views.append(
+                        list_operand_carried_views(
+                          mut context,
+                          interface_table,
+                          builder.held,
+                          builder.carried_sources,
+                          builder.body,
+                          operand: other.value,
+                        ),
+                      )
                     }
                   }
                 }
@@ -1715,6 +1752,7 @@ fn compute_rvalue_held(
   context: mut CheckContext,
   interface_table: interface.InterfaceTable,
   held: Map[UInt64, Held],
+  carried_sources: Map[UInt64, List[View]],
   body: mir.GraphBody,
   value: mir.Rvalue,
 ) -> Held
@@ -1773,16 +1811,19 @@ fn compute_rvalue_held(
         operand,
       ))
     Copy(value: operand) => {
-      if !is_view_operand(mut context, interface_table, operand) {
-        make_value_held([])
+      if is_view_operand(mut context, interface_table, operand) {
+        make_value_held(
+          list_operand_carried_views(
+            mut context,
+            interface_table,
+            held,
+            carried_sources,
+            body,
+            operand,
+          ),
+        )
       } else {
-        match operand {
-          Borrow(place, ..) | Use(place, ..) | Take(place, ..) => match track_place(held, body, place) {
-            Some(tracked) => make_value_held([View.CopyOfViewIn(place: own tracked)])
-            None => make_value_held(list_copy_views(mut context, interface_table, held, body, place))
-          }
-          Immediate(..) => make_value_held([])
-        }
+        make_value_held([])
       }
     }
     Construct(fields, ..) => {
@@ -1916,6 +1957,7 @@ fn emit_bound_value(
         mut context,
         interface_table,
         builder.held,
+        builder.carried_sources,
         builder.body,
         value,
       ))
@@ -1925,20 +1967,44 @@ fn emit_bound_value(
       mut context,
       interface_table,
       builder.held,
+      builder.carried_sources,
       builder.body,
       value,
     ))
     _ => []
   }
+  let is_loop_part_binding = match value {
+    Operand(Use(place, ..) | Borrow(place, ..)) => is_loop_part_place(builder.held, place)
+      || match resolve_alias(builder.held, place).root {
+        Local(root) => builder.loop_elements.contains(root)
+        Constant(..) | Literal(..) => false
+      }
+    _ => false
+  }
+  let is_read_alias_binding = is_loop_part_binding
+    || match lookup_local_info(builder.body, local).kind, value {
+      Source(mode: Read, is_binding: true, ..), Operand(Borrow(..)) => !is_view(
+        mut context,
+        interface_table,
+        lookup_local_info(builder.body, local).local_type,
+      )
+      _, _ => false
+    }
+  if is_read_alias_binding {
+    var carried: List[View] = []
+    for view_value in views {
+      match view_value {
+        BorrowOf(place) => mut carried.push(View.CopyOfViewIn(place: place.copy()))
+        other => mut carried.push(other.copy())
+      }
+    }
+    mut builder.carried_sources.insert(local, own carried)
+  }
   let is_copy_of_loop_part = is_plain(
     mut context,
     interface_table,
     lookup_local_info(builder.body, local).local_type,
-  )
-    && match value {
-      Operand(Use(place, ..) | Borrow(place, ..)) => is_loop_part_place(builder.held, place)
-      _ => false
-    }
+  ) && is_loop_part_binding
   if is_copy_of_loop_part {
     var copied: List[View] = []
     for view_value in views {
@@ -2241,6 +2307,7 @@ fn emit_statement(
                   mut context,
                   interface_table,
                   builder.held,
+                  builder.carried_sources,
                   builder.body,
                   value,
                 )
@@ -2303,6 +2370,7 @@ fn emit_statement(
             mut context,
             interface_table,
             builder.held,
+            builder.carried_sources,
             builder.body,
             value,
           )
@@ -2889,6 +2957,7 @@ fn build_body_actions(
     captured: own captured,
     modifying_functions: own modifying_functions,
     held: Map.with_capacity(32),
+    carried_sources: Map.with_capacity(16),
     returned_temporaries: list_returned_temporaries(body),
     loop_elements: own loop_elements,
     loop_body_starts: Map.with_capacity(4),

@@ -86,6 +86,7 @@ type builder = {
   captured : Mir.source_local list;
   modifying_functions : Mir.source_local list;
   held : (Mir.local, held) Hashtbl.t;
+  carried_sources : (Mir.local, view list) Hashtbl.t;
   returned_temporaries : Mir.local list;
   loop_elements : Mir.local list;
   loop_body_starts : (Mir.Graph.block, int) Hashtbl.t;
@@ -289,6 +290,19 @@ let access_place builder (place : Mir.place) ~(borrowed_as : Types.ty option) =
           | Some (Alias _) -> raise_bug "an untracked local that names a place"))
 
 let list_copy_views builder place = list_reach_views (access_place builder place ~borrowed_as:None)
+
+let list_operand_carried_views builder (operand : Mir.operand) =
+  match operand with
+  | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> (
+      let resolved = resolve_alias builder place in
+      match resolved.root with
+      | Local local when Hashtbl.mem builder.carried_sources local ->
+          Hashtbl.find builder.carried_sources local
+      | _ -> (
+          match track_place builder resolved with
+          | Some tracked -> [ Copy_of_view_in tracked ]
+          | None -> list_copy_views builder resolved))
+  | Immediate _ -> []
 
 let access_operand builder ~is_use_by_reference (operand : Mir.operand) =
   match operand with
@@ -567,18 +581,17 @@ let emit_call builder (call : Mir.call) origin =
                              match find_viewable_argument builder argument with
                              | Some (other_mode, other)
                                when other != target && is_view_operand builder other
-                                    && can_store_in target_type other -> (
-                                 match
-                                   Context.classify_stored_parameter builder.context call.callee
-                                     other_position
-                                 with
-                                 | Cannot_store -> []
-                                 | Stores_full_view -> list_argument_views builder other_mode other
-                                 | Stores_carried_views -> (
-                                     match other with
-                                     | Borrow { place; _ } | Use { place; _ } | Take { place; _ } ->
-                                         list_copy_views builder place
-                                     | Immediate _ -> []))
+                                    && can_store_in target_type other
+                                    && Context.can_callee_store_argument builder.context call.callee
+                                         other_position -> (
+                                 match find_operand_type other with
+                                 | Some other_type
+                                   when Context.is_view builder.context other_type
+                                        && not
+                                             (Context.is_read_only_self_parameter builder.context
+                                                call.callee other_position) ->
+                                     list_argument_views builder other_mode other
+                                 | Some _ | None -> list_operand_carried_views builder other)
                              | _ -> [])
                            (Mir.list_parameter_arguments call))
                     in
@@ -674,15 +687,9 @@ let compute_rvalue_held builder (value : Mir.rvalue) : held =
     ->
       make_value []
   | Not operand | Convert { value = operand; _ } -> make_value (list_operand_views builder operand)
-  | Copy operand -> (
-      if not (is_view_operand builder operand) then make_value []
-      else
-        match operand with
-        | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> (
-            match track_place builder place with
-            | Some tracked -> make_value [ Copy_of_view_in tracked ]
-            | None -> make_value (list_copy_views builder place))
-        | Immediate _ -> make_value [])
+  | Copy operand ->
+      make_value
+        (if is_view_operand builder operand then list_operand_carried_views builder operand else [])
   | Construct { fields; _ } ->
       let supplied = List.map snd fields in
       Value
@@ -731,13 +738,28 @@ let emit_bound_value builder (local : Mir.local) (source_local : Mir.source_loca
     | _ when holds_views -> list_held_views (compute_rvalue_held builder value)
     | _ -> []
   in
-  let is_copy_of_loop_part =
-    Context.is_plain builder.context type_
-    &&
+  let is_loop_part_binding =
     match value with
-    | Operand (Use { place; _ } | Borrow { place; _ }) -> is_loop_part builder place
+    | Operand (Use { place; _ } | Borrow { place; _ }) -> (
+        is_loop_part builder place
+        ||
+        match (resolve_alias builder place).root with
+        | Local root -> List.mem root builder.loop_elements
+        | Constant _ | Literal _ -> false)
     | _ -> false
   in
+  let is_read_alias_binding =
+    is_loop_part_binding
+    ||
+    match ((lookup_local_info builder local).kind, value) with
+    | Source { mode = Read; is_binding = true; _ }, Operand (Borrow _) ->
+        not (Context.is_view builder.context type_)
+    | _ -> false
+  in
+  if is_read_alias_binding then
+    Hashtbl.replace builder.carried_sources local
+      (List.map (function Borrow_of place -> Copy_of_view_in place | other -> other) views);
+  let is_copy_of_loop_part = Context.is_plain builder.context type_ && is_loop_part_binding in
   let views =
     if is_copy_of_loop_part then
       List.map (fun view -> Copy_of_view_in (extract_viewed_place view)) views
@@ -1055,6 +1077,7 @@ let of_body context moves (body : Mir.Graph.body) ~returns_to_caller ~has_views_
             | Source _ | Temporary | Lent _ -> None)
           (Array.to_list body.locals);
       held = Hashtbl.create 32;
+      carried_sources = Hashtbl.create 16;
       returned_temporaries = list_returned_temporaries body;
       loop_elements =
         Array.to_list body.blocks

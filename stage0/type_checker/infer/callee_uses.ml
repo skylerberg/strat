@@ -91,7 +91,8 @@ let compute_lending_arguments signatures interface ~list_bounds ~callee ~argumen
                        in
                        if borrows_value && mode = Read && not lends_nothing then
                          Some { Core.position; extends_value = true }
-                       else Some { Core.position; extends_value = false }))
+                       else if may_be_view then Some { Core.position; extends_value = false }
+                       else None))
              arguments)
     | _ -> []
 

@@ -312,9 +312,7 @@ let list_callee_viewed_parts ~read_signature interface instance (callee : Mir.ca
       Option.bind (resolve_callee interface instance callee.target).callee find_views_of
   | Capability_method { capability; name } ->
       find_views_of (Path.Method { owner = capability; name })
-  | Intrinsic { operation = Buffer (Storage_pop | Storage_remove | Array_from_storage); _ } ->
-      Some [ { position = 0; field_path = []; carried_only = true } ]
-  | Intrinsic _ -> None
+  | Intrinsic { operation; _ } -> (Intrinsic_signatures.make_signature operation).views
   | Indirect function_value -> (
       match Types.strip_view (Mir.extract_operand_type function_value) with
       | Types.Function function_type -> function_type.views

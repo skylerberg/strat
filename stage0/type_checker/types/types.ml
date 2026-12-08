@@ -77,6 +77,7 @@ type application =
       root_type : ty;
       fields : (int * string) list;
       is_elements : bool;
+      is_views : bool;
     }
 
 let make_condition (condition : condition) : condition = List.sort_uniq compare condition

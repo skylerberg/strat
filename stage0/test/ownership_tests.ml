@@ -2398,4 +2398,10 @@ let () =
         "ownership.task_outlives_view");
   Harness.test "a lambda body is checked against its function type's views clause" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.function_type_views_clause_checked_on_lambda
-        "ownership.undeclared_view")
+        "ownership.undeclared_view");
+  Harness.test "a trait method whose associated type instantiates to a view rejects storing a local"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.trait_associated_view_stores_local_rejected
+        "ownership.view_escapes");
+  Harness.test "copying a borrowed element in a generic loop into a mut list is allowed" (fun () ->
+      expect_fine Fixtures.Ownership.generic_loop_copy_into_mut_list)
