@@ -11,14 +11,9 @@ use standard_library.well_known
 use support.language
 use support.source
 use type_checker.core
+use type_checker.interface
 use type_checker.names
 use type_checker.types
-
-public type ExtractedParameter(
-  mode: language.Mode,
-  name: Option[String],
-  parameter_type: types.Type,
-)
 
 public type SplitArguments(
   type_arguments: List[ground.Type],
@@ -45,23 +40,20 @@ public fn require_mir_frame_id(frame: Frame, mir_frames: List[MirFrame]) -> UInt
   }
 }
 
-public fn extract_parameter(body: mir.GraphBody, local: UInt64) -> ExtractedParameter
-  uses Panic
-{
-  if local >= body.locals.length() {
-    Panic.crash("Lower: parameter local ${local} out of bounds")
-  }
-  let info = body.locals[local]
-  match info.kind {
-    Source(local: core_local, mode, ..) => ExtractedParameter(
-      mode: mode,
-      name: mir.find_local_name(core_local),
-      parameter_type: info.local_type.copy(),
-    )
-    Temporary | Alias => Panic.crash("Lower: a parameter that is no source local")
-  }
+public fn make_site(frame: Frame, span: source.Span) -> lowered.Site {
+  lowered.Site(definition: frame.code.definition, offset: span.start)
 }
 
+public fn require_source_definition(frame: Frame) -> names.DefinitionId
+  uses Panic
+{
+  match frame.code.source_definition {
+    Some(definition_id) => definition_id
+    None => Panic.crash(
+      "Lower: ${frame.code.definition} is generated code, which has no source",
+    )
+  }
+}
 
 public fn locate_span(file_table: names.FileTable, frame: Frame, origin: core.Origin) -> source.Span
   uses Panic
@@ -77,6 +69,7 @@ public fn locate_site(file_table: names.FileTable, frame: Frame, origin: core.Or
 
 public fn lookup_local_info(frame: Frame, mir_frames: List[MirFrame], local: UInt64) -> view mir.LocalInfo
   uses Panic
+  views mir_frames
 {
   let frame_id = require_mir_frame_id(frame, mir_frames)
   if local >= mir_frames[frame_id].body.locals.length() {
@@ -87,6 +80,7 @@ public fn lookup_local_info(frame: Frame, mir_frames: List[MirFrame], local: UIn
 
 public fn find_core_local(frame: Frame, mir_frames: List[MirFrame], local: UInt64) -> Option[view core.Local]
   uses Panic
+  views mir_frames
 {
   match lookup_local_info(frame, mir_frames, local).kind {
     Source(local: core_local, ..) => Some(core_local)
@@ -94,8 +88,9 @@ public fn find_core_local(frame: Frame, mir_frames: List[MirFrame], local: UInt6
   }
 }
 
-public fn find_local_name(frame: Frame, mir_frames: List[MirFrame], local: UInt64) -> Option[String]
+public fn find_local_name(frame: Frame, mir_frames: List[MirFrame], local: UInt64) -> Option[view String]
   uses Panic
+  views mir_frames
 {
   match find_core_local(frame, mir_frames, local) {
     Some(core_local) => mir.find_local_name(core_local)
@@ -164,15 +159,185 @@ public fn lookup_local_place(
   }
 }
 
-public fn convert_comparison(comparison: language.Comparison) -> lowered.Comparison {
-  match comparison {
-    Equal => lowered.Comparison.Equal
-    NotEqual => lowered.Comparison.NotEqual
-    Less => lowered.Comparison.Less
-    LessEqual => lowered.Comparison.LessEqual
-    Greater => lowered.Comparison.Greater
-    GreaterEqual => lowered.Comparison.GreaterEqual
+public fn take_value(
+  moved: mut Set[lowered.Place],
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  place: lowered.Place,
+  type_value: ground.Type,
+  destination: lowered.Place,
+)
+  uses Panic, RunForever
+{
+  match place.root {
+    Static(..) if !is_trivial_type(mut cache, layout_env, type_value) =>
+      copy_into(
+        mut cache,
+        mut layout_env,
+        mut builder,
+        destination,
+        source: place,
+        type_value: type_value,
+      )
+    Static(..) | Local(_) => {
+      let operand = make_owned_operand(mut moved, mut cache, layout_env, place, type_value)
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: destination.copy(),
+          rvalue: lowered.Rvalue.Use(operand: own operand),
+        ),
+      )
+    }
   }
+}
+
+public fn snapshot_place(
+  scopes: mut List[Scope],
+  cache: mut DropAndCopyCache,
+  layout_env: memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  place: lowered.Place,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  var updated: List[lowered.Projection] = List.with_capacity(place.projections.length())
+  for projection in place.projections {
+    match projection {
+      Index(Copy(index_place)) => {
+        let uint64_type = ground.make_primitive(language.Primitive.UInt64)
+        let fixed = allocate_binding(mut scopes, mut cache, layout_env, mut builder, uint64_type)
+        mut builder.emit(
+          lowered.Statement.Assign(
+            place: fixed.copy(),
+            rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: index_place.copy())),
+          ),
+        )
+        mut updated.push(lowered.Projection.Index(operand: lowered.Operand.Copy(place: own fixed)))
+      }
+      _ => mut updated.push(projection.copy())
+    }
+  }
+  lowered.Place(root: place.root.copy(), projections: own updated)
+}
+
+public fn find_place_type(
+  builder: emit_c.IrBuilder,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  place: lowered.Place,
+) -> Option[lowered.Type]
+  uses Panic, RunForever
+{
+  let root_type = match place.root {
+    Local(local) => builder.lookup_local_type(local).copy()
+    Static(type: type_value, ..) => lowered.Type.Value(type: type_value.copy())
+  }
+  let root_erased = lowered.is_erased(mut layout_env, root_type)
+  if root_erased {
+    return None
+  }
+  var current = own root_type
+  for projection in place.projections {
+    match current {
+      Environment(_) | Evidence(_) => return None
+      _ => {}
+    }
+    let projected = lowered.find_projection_type(
+      mut layout_env,
+      list_environment: fn(_) {
+        Panic.crash("Lower: a place in an environment, whose type lowering does not track")
+      },
+      lowered_type: current,
+      projection: projection,
+    )
+    match own projected {
+      Some(next) => current = own next
+      None => return None
+    }
+  }
+  Some(own current)
+}
+
+public fn lower_literal_place(
+  context: LoweringContext,
+  builder: mut emit_c.IrBuilder,
+  type_value: ground.Type,
+  literal: language.Literal,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let built = allocate_local_place(mut builder, lowered.Type.Value(type: type_value.copy()))
+  let static_val = make_static_literal(context, type_value, literal)
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: built.copy(),
+      rvalue: lowered.Rvalue.Data(type: type_value.copy(), value: own static_val),
+    ),
+  )
+  built
+}
+
+public fn lower_borrowed_sequence(
+  context: LoweringContext,
+  builder: mut emit_c.IrBuilder,
+  sequence_type: ground.Type,
+  buffer: own lowered.Operand,
+  length: own lowered.Operand,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let parts = read_list_parts(context, sequence_type)
+  let borrowed_storage = allocate_local_place(
+    mut builder,
+    lowered.Type.Value(type: parts.storage_type.copy()),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: borrowed_storage.copy(),
+      rvalue: storage.build_borrowed(parts.storage_type, own buffer, own length),
+    ),
+  )
+  let borrowed = allocate_local_place(
+    mut builder,
+    lowered.Type.Value(type: sequence_type.copy()),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: borrowed.copy(),
+      rvalue: lowered.Rvalue.Build(
+        type: sequence_type.copy(),
+        variant: None,
+        fields: [
+          lowered.FieldOperand(
+            field: parts.field,
+            operand: lowered.Operand.Copy(place: own borrowed_storage),
+          ),
+        ],
+      ),
+    ),
+  )
+  borrowed
+}
+
+public fn lower_static_constant(
+  context: LoweringContext,
+  frame: Frame,
+  constant: names.DefinitionId,
+  substitution: types.Substitution,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let item = make_constant_item(context, frame, constant, substitution)
+  let combined = types.substitute_substitution(frame.code.substitution, inner: substitution)
+  let constant_type = ground_type_in(
+    context,
+    substitution: combined,
+    type_value: interface.read_constant_type(context.interface_table, context.default_table, constant),
+  )
+  lowered.Place(
+    root: lowered.Root.Static(item: own item, type: own constant_type),
+    projections: [],
+  )
 }
 
 public fn ground_mir_argument(
@@ -249,23 +414,11 @@ fn find_sequence_kind(
 {
   let grounded = ground_sequence_type(context, frame, sequence)
   match grounded {
-    Named(definition, arguments) if names.find_builtin_type(definition) == Some(language.BuiltinType.Array) && arguments.length() == 2 =>
-    {
-      match arguments[0], arguments[1] {
-        Type(element), Value(count) => SequenceKind.InlineArray(
-          array: place.copy(),
-          element: element.copy(),
-          count: count.copy(),
-        )
-        _, _ => {
-          let parts = read_list_parts(context, type_value: grounded)
-          SequenceKind.Buffer(
-            buffer: lowered.project(place, lowered.Projection.Field(field: parts.field)),
-            element: own parts.element_type,
-          )
-        }
-      }
-    }
+    Array(element, count) => SequenceKind.InlineArray(
+      array: place.copy(),
+      element: element.copy(),
+      count: count.copy(),
+    )
     _ => {
       let parts = read_list_parts(context, type_value: grounded)
       SequenceKind.Buffer(
@@ -403,7 +556,7 @@ fn lower_range_projection(
     mut cache,
     layout_env,
     mut builder,
-    type_value: ground.make_builtin(language.BuiltinType.UInt64),
+    type_value: ground.make_primitive(language.Primitive.UInt64),
   )
   mut builder.emit(
     lowered.Statement.Assign(
@@ -417,9 +570,9 @@ fn lower_range_projection(
   )
   let seq_type = ground_sequence_type(context, state.frame, sequence)
   let range_type = match seq_type {
-    Named(definition, ..) if names.is_well_known(well_known.Item.String, definition) =>
+    Declared(definition, ..) if names.is_well_known(well_known.Item.String, definition) =>
       own seq_type
-    _ => ground.Type.Named(
+    _ => ground.Type.Declared(
       definition: names.make_well_known_id(well_known.Item.List),
       arguments: [ground.Argument.Type(value: own element)],
     )
@@ -518,24 +671,17 @@ fn find_element_type(context: LoweringContext, sequence: ground.Type) -> ground.
   uses Panic, RunForever
 {
   match sequence {
-    Named(definition, arguments) if names.find_builtin_type(definition) == Some(language.BuiltinType.Array) =>
-      match arguments.get(0) {
-        Some(Type(element)) => element.copy()
-        _ => Panic.crash("Lower: an array of no element type")
-      }
+    Array(element, ..) => element.copy()
     _ => read_list_parts(context, type_value: sequence).element_type
   }
 }
 
-fn find_range_type(context: LoweringContext, sequence: ground.Type) -> ground.Type
-  uses Panic, RunForever
-{
+fn find_range_type(sequence: ground.Type) -> ground.Type {
   match sequence {
-    Named(definition, ..) if names.find_builtin_type(definition) == Some(language.BuiltinType.Array) =>
-      ground.Type.Named(
-        definition: names.make_well_known_id(well_known.Item.List),
-        arguments: [ground.Argument.Type(value: find_element_type(context, sequence))],
-      )
+    Array(element, ..) => ground.Type.Declared(
+      definition: names.make_well_known_id(well_known.Item.List),
+      arguments: [ground.Argument.Type(value: element.copy())],
+    )
     _ => sequence.copy()
   }
 }
@@ -681,7 +827,7 @@ fn lower_typed_mir_place(
           sequence,
           origin,
         )
-        find_range_type(context, typed.place_type)
+        find_range_type(typed.place_type)
       }
     }
     typed = TypedPlace(place: own place, place_type: own place_type)
@@ -692,18 +838,14 @@ fn lower_typed_mir_place(
 fn ground_field_shapes(fields: List[memory_layout.FieldShape]) -> List[IndexedGroundField]
   uses Panic
 {
-  var result: List[IndexedGroundField] = List.with_capacity(fields.length())
-  for field in fields {
+  fields.map(fn(field) {
     match field.member {
-      Typed(field_type) => mut result.push(
-        IndexedGroundField(field: field.field, field_type: field_type.copy()),
-      )
+      Typed(field_type) => IndexedGroundField(field: field.field, field_type: field_type.copy())
       Raw(_) => Panic.crash(
         "Lower: ${field.field} has a raw member, which no Truss type names",
       )
     }
-  }
-  result
+  })
 }
 
 public fn list_type_variants(
@@ -719,18 +861,9 @@ public fn list_type_variants(
         fields: ground_field_shapes(fields),
       ),
     ]
-    Sum(variants) => {
-      var result: List[VariantFields] = List.with_capacity(variants.length())
-      for variant in variants {
-        mut result.push(
-          VariantFields(
-            variant: Some(variant.variant),
-            fields: ground_field_shapes(variant.fields),
-          ),
-        )
-      }
-      result
-    }
+    Sum(variants) => variants.map(fn(variant) {
+      VariantFields(variant: Some(variant.variant), fields: ground_field_shapes(variant.fields))
+    })
     ViewOf(viewed) => list_type_variants(layout_env, viewed)
     Scalar(_) | Array(..) =>
       Panic.crash("Lower: the fields of ${ground.show_unnamed(type_value)}, which has none")
@@ -740,23 +873,28 @@ public fn list_type_variants(
 public fn find_variant_fields(
   variants: List[VariantFields],
   variant: Option[types.VariantIndex],
-) -> List[IndexedGroundField]
+) -> view List[IndexedGroundField]
   uses Panic
+  views variants
 {
   for entry in variants {
     if entry.variant == variant {
-      return entry.fields.copy()
+      return entry.fields
     }
   }
   Panic.crash("Lower: missing variant fields")
 }
 
-public fn find_indexed_field_type(fields: List[IndexedGroundField], target: types.FieldIndex) -> ground.Type
+public fn find_indexed_field_type(
+  fields: List[IndexedGroundField],
+  target: types.FieldIndex,
+) -> view ground.Type
   uses Panic
+  views fields
 {
   for entry in fields {
     if entry.field == target {
-      return entry.field_type.copy()
+      return entry.field_type
     }
   }
   Panic.crash("Lower: missing ${target}")
@@ -782,26 +920,10 @@ fn find_move_path_type(
     }
     let shape = layout_env.compute_shape(current)
     let member: Option[memory_layout.Member] = match shape, projection {
-      Record(fields), Field(target) => {
-        var matched: Option[memory_layout.Member] = None
-        for field in fields {
-          if field.field == target {
-            matched = Some(field.member.copy())
-            break
-          }
-        }
-        own matched
-      }
+      Record(fields), Field(target) => fields.find(fn(field) { field.field == target }).map(fn(field) { field.member.copy() })
       Record(fields), TupleElement(index) => {
         let target = types.FieldIndex(index: index)
-        var matched: Option[memory_layout.Member] = None
-        for field in fields {
-          if field.field == target {
-            matched = Some(field.member.copy())
-            break
-          }
-        }
-        own matched
+        fields.find(fn(field) { field.field == target }).map(fn(field) { field.member.copy() })
       }
       Sum(variants), VariantField(variant, field) => {
         var matched: Option[memory_layout.Member] = None
@@ -829,14 +951,12 @@ fn find_move_path_type(
 }
 
 fn list_typed_field_indices(fields: List[memory_layout.FieldShape]) -> List[types.FieldIndex] {
-  var indices: List[types.FieldIndex] = []
-  for field in fields {
+  fields.filter_map(fn(field) {
     match field.member {
-      Typed(_) => mut indices.push(field.field)
-      Raw(_) => {}
+      Typed(_) => Some(field.field.copy())
+      Raw(_) => None
     }
-  }
-  indices
+  })
 }
 
 fn classify_drop(
@@ -850,7 +970,7 @@ fn classify_drop(
   uses Panic, RunForever
 {
   if place_path.local >= body.locals.length() {
-    return drops.Droppable.NoDrop
+    Panic.crash("Lower: a drop of local ${place_path.local}, past the ${body.locals.length()} locals")
   }
   let root_type = ground_type_in(context, substitution, body.locals[place_path.local].local_type)
   let path_type = match find_move_path_type(layout_env, root_type, place_path.projections) {
@@ -861,18 +981,14 @@ fn classify_drop(
     return drops.Droppable.NoDrop
   }
   match path_type {
-    Tuple(elements) => drops.Droppable.Tuple(arity: elements.length())
+    AnonymousTuple(elements) => drops.Droppable.Tuple(arity: elements.length())
     _ => match layout_env.compute_shape(path_type) {
       Record(fields) => drops.Droppable.Record(fields: list_typed_field_indices(fields))
-      Sum(variants) => {
-        var sum_variants: List[drops.SumVariant] = List.with_capacity(variants.length())
-        for variant in variants {
-          mut sum_variants.push(
-            drops.SumVariant(variant: variant.variant, fields: list_typed_field_indices(variant.fields)),
-          )
-        }
-        drops.Droppable.Sum(variants: own sum_variants)
-      }
+      Sum(variants) => drops.Droppable.Sum(
+        variants: variants.map(fn(variant) {
+          drops.SumVariant(variant: variant.variant, fields: list_typed_field_indices(variant.fields))
+        }),
+      )
       Scalar(_) | Array(..) | ViewOf(_) => drops.Droppable.Whole
     }
   }
@@ -885,7 +1001,6 @@ public fn make_body_frame(
   cache: DropAndCopyCache,
   layout_env: memory_layout.LayoutEnvironment,
   builder: mut emit_c.IrBuilder,
-  owner_scope: Option[UInt64] = None,
   returns_into: Option[lowered.Place] = None,
   passed_modes: Option[List[language.Mode]] = None,
   drops_parameters: Bool,
@@ -928,7 +1043,7 @@ public fn make_body_frame(
   var places: Map[UInt64, lowered.Place] = Map.with_capacity(32)
   for flag in elaborated.drop_flags {
     let flag_local = mut builder.allocate_local(
-      lowered.Type.Value(type: ground.make_builtin(language.BuiltinType.Bool)),
+      lowered.Type.Value(type: ground.make_primitive(language.Primitive.Bool)),
       is_zeroed: true,
     )
     mut places.insert(flag, lowered.make_local_place(flag_local))
@@ -939,11 +1054,9 @@ public fn make_body_frame(
       body: own elaborated.body,
       lambdas: lambdas.copy(),
       places: own places,
-      owner_scope: owner_scope,
       returns_into: returns_into.copy(),
       provides: [],
       returned: own returned,
-      current_block: 0,
     ),
   )
   BuiltBodyFrame(frame_id: frame_id, owned_locals: own elaborated.owned_locals)
@@ -1255,7 +1368,7 @@ public fn make_discard_place(
     mut cache,
     layout_env,
     mut builder,
-    type_value: ground.make_builtin(language.BuiltinType.Unit),
+    type_value: ground.make_primitive(language.Primitive.Unit),
   )
 }
 
@@ -1324,72 +1437,34 @@ public fn alias_local(
   if lookup_local_info(state.frame, state.mir_frames, local).has_several_bindings {
     let frame_id = require_mir_frame_id(state.frame, state.mir_frames)
     let existing: Option[lowered.Place] = state.mir_frames[frame_id].places.get(local).copy()
-    let pointer: lowered.Place = match existing {
+    let bound_pointer: Option[lowered.Place] = match existing {
       Some(existing_place) if existing_place.projections.length() == 1 && existing_place.projections[0] is Deref =>
         match existing_place.root {
-          Local(ptr) => lowered.make_local_place(ptr)
-          _ => {
-            let local_type = ground_in_frame(
-              context,
-              state.frame,
-              lookup_local_info(state.frame, state.mir_frames, local).local_type,
-            )
-            let name = find_local_name(state.frame, state.mir_frames, local)
-            let ptr_place = allocate_local_place(
-              mut builder,
-              lowered.Type.Pointer(
-                target: lowered.Type.Value(type: own local_type),
-                is_writable: is_writable,
-              ),
-              name,
-            )
-            bind_local(
-              mut state.frame,
-              mut state.mir_frames,
-              local,
-              lowered.project(ptr_place, projection: lowered.Projection.Deref),
-            )
-            ptr_place
-          }
+          Local(pointer_local) => Some(lowered.make_local_place(pointer_local))
+          Static(..) => None
         }
       Some(existing_place) if existing_place.projections.length() == 3 && existing_place.projections[0] is Deref && existing_place.projections[1] is Field(_) && existing_place.projections[2] is Deref =>
         match existing_place.root {
-          Local(ptr) => lowered.Place(
-            root: lowered.Root.Local(local: ptr),
-            projections: [lowered.Projection.Deref, existing_place.projections[1].copy()],
+          Local(pointer_local) => Some(
+            lowered.Place(
+              root: lowered.Root.Local(local: pointer_local),
+              projections: [lowered.Projection.Deref, existing_place.projections[1].copy()],
+            ),
           )
-          _ => {
-            let local_type = ground_in_frame(
-              context,
-              state.frame,
-              lookup_local_info(state.frame, state.mir_frames, local).local_type,
-            )
-            let name = find_local_name(state.frame, state.mir_frames, local)
-            let ptr_place = allocate_local_place(
-              mut builder,
-              lowered.Type.Pointer(
-                target: lowered.Type.Value(type: own local_type),
-                is_writable: is_writable,
-              ),
-              name,
-            )
-            bind_local(
-              mut state.frame,
-              mut state.mir_frames,
-              local,
-              lowered.project(ptr_place, projection: lowered.Projection.Deref),
-            )
-            ptr_place
-          }
+          Static(..) => None
         }
-      _ => {
+      _ => None
+    }
+    let pointer = match own bound_pointer {
+      Some(place) => place
+      None => {
         let local_type = ground_in_frame(
           context,
           state.frame,
           lookup_local_info(state.frame, state.mir_frames, local).local_type,
         )
         let name = find_local_name(state.frame, state.mir_frames, local)
-        let ptr_place = allocate_local_place(
+        let pointer_place = allocate_local_place(
           mut builder,
           lowered.Type.Pointer(
             target: lowered.Type.Value(type: own local_type),
@@ -1401,9 +1476,9 @@ public fn alias_local(
           mut state.frame,
           mut state.mir_frames,
           local,
-          lowered.project(ptr_place, projection: lowered.Projection.Deref),
+          lowered.project(pointer_place, projection: lowered.Projection.Deref),
         )
-        ptr_place
+        pointer_place
       }
     }
     mut builder.emit(

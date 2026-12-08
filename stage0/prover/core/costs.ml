@@ -74,7 +74,18 @@ let bound bound_function =
 
 let units amount = Logic.add (Logic.at_least_zero amount) (Logic.int 1)
 
-let reduce_constants amount =
+let substitute_integer_constants ~find_definition term =
+  Logic.map_bottom_up
+    (function
+      | Logic.Symbol (Constant _) as constant -> (
+          match Logic.evaluate_integer ~find_definition constant with
+          | Some value -> Logic.Integer value
+          | None -> constant)
+      | other -> other)
+    term
+
+let reduce_constants ~find_definition amount =
+  let amount = substitute_integer_constants ~find_definition amount in
   let sums, constant = Logic.linearize amount in
   let factor =
     List.fold_left (fun factor (_, coefficient) -> Z.gcd factor coefficient) Z.zero sums

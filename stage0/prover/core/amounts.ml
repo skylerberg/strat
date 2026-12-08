@@ -32,7 +32,11 @@ let compute_promised_amount (symbolic_state : State.symbolic_state) (counter : C
       if is_recursive_call then
         let hypothesis = Logic.at_least_zero (Costs.bound amount) in
         if counter.resource = Metric Time then Logic.add hypothesis (Logic.int 1) else hypothesis
-      else Costs.units (Costs.reduce_constants amount)
+      else
+        Costs.units
+          (Costs.reduce_constants
+             ~find_definition:(Query.find_definition symbolic_state.query)
+             amount)
   | (At_most amount | Exactly amount), Units -> Logic.at_least_zero (evaluate amount)
   | At_most amount, (At_most | Exactly) -> declare_bounded_amount symbolic_state (evaluate amount)
   | Exactly amount, (At_most | Exactly) ->
@@ -405,7 +409,10 @@ let find_static_bound (symbolic_state : State.symbolic_state) (metric : Language
             else
               Some
                 (match counter.counting with
-                | Units -> Costs.reduce_constants bound
+                | Units ->
+                    Costs.reduce_constants
+                      ~find_definition:(Query.find_definition symbolic_state.query)
+                      bound
                 | At_most | Exactly -> bound)
         | (Units | At_most | Exactly), (Order_of _ | At_most _ | Exactly _) -> None)
     all_costs
@@ -479,7 +486,10 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
                 Option.map
                   (fun bound ->
                     match counter.counting with
-                    | Units -> Costs.reduce_constants bound
+                    | Units ->
+                        Costs.reduce_constants
+                          ~find_definition:(Query.find_definition symbolic_state.query)
+                          bound
                     | At_most | Exactly -> bound)
                   (drop_parameter_branches parameter_symbols spent))
         | None -> None

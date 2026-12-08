@@ -84,7 +84,14 @@ let generalize_lambda (symbolic_state : State.symbolic_state) ~capture_free
     | Relation _ -> inputs @ List.map snd changed @ returned
   in
   let lift = make_lifting symbolic_state execution parameters in
-  let premise = lift (Logic.conjunction execution.premises) in
+  let lift_dependent_facts facts =
+    List.filter_map
+      (fun fact ->
+        let lifted = lift fact in
+        if lifted = fact then None else Some lifted)
+      facts
+  in
+  let premise = Logic.conjunction (lift_dependent_facts execution.premises) in
   let trigger, wrap, exited =
     match generalization with
     | Application ->
@@ -136,7 +143,7 @@ let generalize_lambda (symbolic_state : State.symbolic_state) ~capture_free
     (fun statement ->
       add_quantified_theorem symbolic_state ~capture_free ~because:Generalizes_an_execution
         (Logic.forall ?trigger (parameters, wrap statement)))
-    (List.map lift execution.shown @ exited)
+    (lift_dependent_facts execution.shown @ exited)
 
 let bind_parameters (symbolic_state : State.symbolic_state) (code : Prover_tree.body) terms =
   List.fold_left2

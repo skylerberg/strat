@@ -112,6 +112,11 @@ let add_theorem query ~because theorem =
 let define query defined value =
   add_theorem query ~because:(Defines defined) (Logic.equal defined value)
 
+let find_definition query defined =
+  match Tables.Term_table.find_opt query.defined_terms defined with
+  | Some (Logic.Operation (Equal, [ subject; value ])) when subject = defined -> Some value
+  | Some _ | None -> None
+
 type mark = { declaration_count : int; fact_count : int; fresh_count : int }
 
 let count_declarations query =
