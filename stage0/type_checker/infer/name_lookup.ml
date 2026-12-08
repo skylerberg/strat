@@ -147,6 +147,7 @@ let rec check_name (state : State.state) (env : State.env) (value : Syntax.expre
       check_variant_value state value type_path variant
         ~arguments:(Instantiation.instantiate_type state ~written:value.id type_path)
   | Field field -> (
+      state.locals_read <- state.definition.id :: state.locals_read;
       match env.self with
       | Some (Types.Named { path = self_path; arguments }) -> (
           match Members.find_fields state.lookups self_path arguments with
