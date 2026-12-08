@@ -1,72 +1,38 @@
 type keyword =
   | Assert
   | Break
-  | Capability
   | Concurrent
   | Continue
-  | Cost
-  | Decreases
-  | Derives
   | Echo
   | Else
-  | Ensures
   | Exists
   | False
   | Fn
   | For
   | Forall
   | If
-  | Impl
   | In
-  | Indirect
-  | Internal
-  | Invariant
   | Is
-  | Law
-  | Lends
   | Let
   | Match
-  | Modifies
   | Mut
-  | Opaque
   | Own
   | Proof
   | Provide
   | Public
-  | Requires
   | Return
   | Self_value
   | Self_type
-  | Test
-  | Theorem
   | Todo
-  | Trait
   | True
-  | Type
-  | Unless
   | Unreachable
   | Use
-  | Uses
   | Var
   | View
-  | When
   | While
   | With
 
-type reserved =
-  | As
-  | Async
-  | Await
-  | Const
-  | Defer
-  | Extern
-  | Loop
-  | Macro
-  | Parallel
-  | Static
-  | Unsafe
-  | Where
-
+type reserved = Async | Await | Defer | Unsafe
 type bracket = Paren | Square | Curly
 
 type punctuation =

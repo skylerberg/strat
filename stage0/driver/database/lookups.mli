@@ -8,6 +8,7 @@ val make_elaboration :
 val make_source : Tracker.t -> Tracker.recorder -> Names.source
 val make_infer : Tracker.t -> Tracker.recorder -> Infer.Lookups.t
 val make_mir : Tracker.t -> Tracker.recorder -> Mir.lookups
+val make_tree : Tracker.t -> Tracker.recorder -> Prover_tree.lookups
 val make_call_edges : Tracker.t -> Tracker.recorder -> Call_edges.lookups
 val may_abort : Tracker.t -> Tracker.recorder -> Path.t -> bool
 val make_package_checks : Tracker.t -> Tracker.recorder -> Package_checks.Lookups.t

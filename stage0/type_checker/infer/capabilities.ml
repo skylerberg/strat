@@ -357,9 +357,7 @@ and check_statement checking scope (statement : Core.statement) =
   | Proof body -> check_block checking (make_no_capabilities_scope Proof) body
   | Assert { condition; by = Some Evaluation } ->
       check_expression checking make_constant_expression_scope condition.value
-  | Let _ | Evaluate _ | Assign _ | Compound_assign _
-  | Assert { by = Some Bit_vector | None; _ }
-  | Yield _ ->
+  | Let _ | Evaluate _ | Assign _ | Compound_assign _ | Assert { by = Some Bit_vector | None; _ } ->
       check_children checking scope (`Statement statement)
 
 and check_loop_clauses checking (clauses : Core.loop_clause Core.conditional list) =

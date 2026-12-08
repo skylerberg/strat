@@ -145,7 +145,7 @@ let reject ?cited ?holds_when symbolic_state location obligation =
     (Logic.Boolean false)
 
 let oblige_ghost_check ?holds_when (symbolic_state : State.symbolic_state)
-    (reason : Mir.ghost_reason) ~moment ~written goal =
+    (reason : Prover_tree.ghost_reason) ~moment ~written goal =
   let origin, obligation =
     match reason with
     | Written -> written

@@ -29,6 +29,11 @@ let find_viewed = function
       Some viewed
   | Named _ | Function _ | Tuple _ | Never -> None
 
+let find_mut = function
+  | Named { path; arguments = [ Type inner ] } when Well_known.find_builtin_type path = Some Mut ->
+      Some inner
+  | Named _ | Function _ | Tuple _ | Never -> None
+
 let rec erase_views ty =
   match find_viewed ty with
   | Some viewed -> erase_views viewed
@@ -51,6 +56,8 @@ let rec to_string = function
   | Named { path; arguments = [ Type viewed ] } when Well_known.find_builtin_type path = Some View
     ->
       "view " ^ to_string viewed
+  | Named { path; arguments = [ Type inner ] } when Well_known.find_builtin_type path = Some Mut ->
+      "mut " ^ to_string inner
   | Named { path; arguments = [] } -> Path.show_name path
   | Named { path; arguments } -> Path.show_name path ^ show_arguments arguments
   | Function function_type ->

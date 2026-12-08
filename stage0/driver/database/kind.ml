@@ -97,7 +97,9 @@ type fact =
   | Contract
   | Body_form
   | Ownership_modes
-  | Body_mir
+  | Body_graph
+  | Body_tree
+  | Default_graphs
   | Contract_mir
   | Callees
   | Needs_termination_verdict
@@ -131,7 +133,9 @@ let facts =
     Contract;
     Body_form;
     Ownership_modes;
-    Body_mir;
+    Body_graph;
+    Body_tree;
+    Default_graphs;
     Contract_mir;
     Callees;
     Needs_termination_verdict;
@@ -305,8 +309,10 @@ let show_fact = function
   | Signature_check -> "signature check"
   | Contract -> "contract"
   | Body_form | Ownership_modes -> "checked body"
-  | Body_mir -> "MIR of the body"
-  | Contract_mir -> "MIR of the contract"
+  | Body_graph -> "MIR graph of the body"
+  | Body_tree -> "prover tree of the body"
+  | Default_graphs -> "MIR graphs of the defaults"
+  | Contract_mir -> "prover tree of the contract"
   | Callees -> "call edges"
   | Needs_termination_verdict -> "need for a termination verdict"
   | Recursion_group -> "recursion group"
@@ -344,9 +350,9 @@ let show_lookup = function
 
 let is_signature = function
   | Header | Trait_header | Constant_value | Interface | Elaboration | Type_facts | Signature_check
-  | Checked_interface | Contract | Contract_mir ->
+  | Checked_interface | Contract | Default_graphs | Contract_mir ->
       true
-  | Resolved _ | Grant | Body_form | Ownership_modes | Body_mir | Callees
+  | Resolved _ | Grant | Body_form | Ownership_modes | Body_graph | Body_tree | Callees
   | Needs_termination_verdict | Recursion_group | Proof_group | Termination | Aborts_outside_group
   | May_abort | Ownership | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ->
       false
@@ -355,10 +361,10 @@ let list_read_targets = function
   | Interface -> [ Interface; Checked_interface ]
   | Signature_check -> [ Checked_interface ]
   | ( Resolved _ | Grant | Trait_header | Constant_value | Header | Elaboration | Type_facts
-    | Checked_interface | Contract | Body_form | Ownership_modes | Body_mir | Contract_mir | Callees
-    | Needs_termination_verdict | Recursion_group | Proof_group | Termination | Aborts_outside_group
-    | May_abort | Ownership | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ) as fact
-    ->
+    | Checked_interface | Contract | Body_form | Ownership_modes | Body_graph | Body_tree
+    | Default_graphs | Contract_mir | Callees | Needs_termination_verdict | Recursion_group
+    | Proof_group | Termination | Aborts_outside_group | May_abort | Ownership | Proof | Lowered
+    | Test_key | Evaluation | Test_run | Unit _ ) as fact ->
       [ fact ]
 
 let lookups_of_definition = [ Imports; Declaration; Tree; Text; Place; Container; Contained ]

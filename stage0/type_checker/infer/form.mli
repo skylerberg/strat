@@ -27,6 +27,7 @@ val build_body :
   Syntax.block ->
   Core.block
 
+val strip_proof_blocks : Syntax.block -> Syntax.block
 val attach_body : Core.t -> Core.block -> Core.t
 val find_measure_condition : Core.loop_clause Core.conditional list -> Types.condition option
 

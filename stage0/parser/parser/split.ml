@@ -1,5 +1,13 @@
 type piece = { first : int; stop : int }
 
+let continues_after_newline : Token.kind -> bool = function
+  | Punctuation (Open Curly) -> true
+  | Lower
+      ( "cost" | "decreases" | "derives" | "ensures" | "invariant" | "modifies" | "requires"
+      | "unless" | "uses" | "when" ) ->
+      true
+  | _ -> false
+
 let stop (tokens : Token.t array) ~first =
   let rec scan index depth =
     if index >= Array.length tokens then index
@@ -7,8 +15,8 @@ let stop (tokens : Token.t array) ~first =
       match tokens.(index).kind with
       | End_of_file -> index
       | Newline when depth = 0 ->
-          if index + 1 < Array.length tokens && tokens.(index + 1).kind = Punctuation (Open Curly)
-          then scan (index + 1) depth
+          if index + 1 < Array.length tokens && continues_after_newline tokens.(index + 1).kind then
+            scan (index + 1) depth
           else index
       | Punctuation (Open _) -> scan (index + 1) (depth + 1)
       | Punctuation (Close _) -> if depth = 0 then index else scan (index + 1) (depth - 1)

@@ -1,6 +1,6 @@
 val note_unfinished : State.symbolic_state -> unit
-val run_ghost_code : State.symbolic_state -> Mir.nested_tree -> Logic.term
-val run_proof_definition : State.symbolic_state -> Mir.t -> Logic.term
+val run_ghost_code : State.symbolic_state -> Prover_tree.nested_tree -> Logic.term
+val run_proof_definition : State.symbolic_state -> Prover_tree.t -> Logic.term
 val assume_extensional : State.symbolic_state -> Types.ty -> Logic.term -> Logic.term -> unit
 
 val apply_list_literal :
@@ -46,7 +46,7 @@ val make_text_match :
 val apply_specification_function :
   State.symbolic_state ->
   location:Obligation.location ->
-  Mir.specification_function ->
+  Prover_tree.specification_function ->
   Logic.term list ->
   unconverted:Types.ty list ->
   types:Types.ty list ->

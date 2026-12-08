@@ -1462,26 +1462,34 @@ let () =
     (fun () -> expect_one_diagnostic Fixtures.Infer.rectangle_as_a_function "types.not_a_value");
   List.iter
     (fun (subject, signature, body) ->
-      Harness.test (Printf.sprintf "a lending method cannot lend %s, which is not a place" subject)
+      Harness.test
+        (Printf.sprintf "returning %s where a mutable borrow is expected is a type mismatch" subject)
         (fun () ->
           expect_one_diagnostic
             ("type Shelf(books: List[String], count: Int64)\n\
-              type Numbered(index: UInt64, title: String)\n\
               fn Shelf.counted(self) -> Int64 { self.count }\n\
-              fn Shelf.part(mut self) lends mut " ^ signature ^ " {\n  " ^ body ^ "\n}\n")
-            "types.lent_value" ~says:"return the value with `->`"))
+              fn Shelf.part(mut self) -> mut " ^ signature ^ " {\n  " ^ body ^ "\n}\n")
+            "types.mismatch"))
     [
-      ("a record it builds from a place", "Numbered", "Numbered(index: 0, title: mut self.books[0])");
-      ("a variant it builds from a place", "Option[String]", "Some(mut self.books[0])");
-      ("a dataless variant", "Option[String]", "None");
       ("a literal", "Int64", "5");
       ("the value a call returns", "Int64", "self.counted()");
+      ("a bare field without mut", "Int64", "self.count");
     ];
-  Harness.test "a lending method lends a place in each branch, and a diverging branch lends nothing"
+  Harness.test "a function can return Option[mut T] and a tuple of mutable borrows" (fun () ->
+      expect_fine
+        "type Shelf(books: List[String], count: Int64)\n\
+         fn Shelf.maybe_first(mut self) -> Option[mut String] {\n\
+        \  if self.books.length() > 0 { Some(mut self.books[0]) } else { None }\n\
+         }\n\
+         fn Shelf.both(mut self) -> (mut List[String], mut Int64) {\n\
+        \  (mut self.books, mut self.count)\n\
+         }\n");
+  Harness.test
+    "a function returning mut borrows a place in each branch, and a diverging branch returns Never"
     (fun () ->
       expect_fine
         "type Shelf(books: List[String])\n\
-         fn Shelf.first(mut self) lends mut String uses Panic {\n\
+         fn Shelf.first(mut self) -> mut String uses Panic {\n\
         \  if self.books.length() > 0 { mut self.books[0] } else { Panic.crash(\"empty\") }\n\
          }\n");
   Harness.test "a literal is compared with a view of an element type that is not yet known"
@@ -1508,10 +1516,8 @@ let () =
          fn Rope.first_two(self) -> view Rope {\n\
         \  Rope(pieces: self.pieces[..2], length: 2)\n\
          }\n");
-  Harness.test "a lending method is not a function value, because a function type cannot lend"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Infer.lending_method_as_a_value "types.not_a_value"
-        ~says:"a function value cannot lend");
+  Harness.test "a method returning mut is a first-class function value" (fun () ->
+      expect_fine Fixtures.Infer.lending_method_as_a_value);
   Harness.test "a private mut self method is a function value" (fun () ->
       expect_fine Fixtures.Infer.private_mut_method_as_a_value);
   Harness.test "a variant is looked up under its type" (fun () ->
@@ -1650,10 +1656,10 @@ let () =
   Harness.test "an assignment through an index of a map takes the key as an owned value" (fun () ->
       expect_fine Fixtures.Infer.map_assignments_with_owned_keys;
       expect_one_diagnostic Fixtures.Infer.map_assignment_to_a_read_only_map "types.not_assignable");
-  Harness.test "`final(result)` is a lending method's part as the caller left it" (fun () ->
+  Harness.test "`final` takes a mutable borrow expression in a specification" (fun () ->
       expect_fine Fixtures.Infer.lending_part_ensuring_final_of_result;
-      expect_one_diagnostic ~says:"`final(result)`"
-        Fixtures.Infer.lending_part_ensuring_final_of_a_field "types.not_callable");
+      expect_one_diagnostic Fixtures.Infer.lending_part_ensuring_final_of_a_field
+        "types.not_callable");
   Harness.test "`final` and `visited` are names only where they have a meaning" (fun () ->
       expect_one_diagnostic Fixtures.Infer.ensures_naming_final_outside_a_lend
         "resolve.unknown_name";
@@ -3224,7 +3230,7 @@ let () =
   Harness.test "a field destructured from a view field of a mut match is not assignable" (fun () ->
       expect_one_diagnostic Fixtures.Infer.view_field_destructured_by_a_mut_match
         "types.not_assignable");
-  Harness.test "a field of a view cannot be lent without a mut keyword" (fun () ->
+  Harness.test "a field of a view cannot be mutably borrowed" (fun () ->
       expect_one_diagnostic Fixtures.Infer.view_field_lent_without_mut_keyword "types.wrong_mode");
   Harness.test "a mut match on a mutable map entry binds mutable fields" (fun () ->
       expect_fine Fixtures.Infer.mut_match_on_a_mutable_map_entry)
@@ -3381,4 +3387,15 @@ let () =
        Function { path = Method { name = "measure"; _ }; _ }; Trait_method { name = "measure"; _ };
       ] ->
           ()
-      | _ -> Harness.fail "unexpected callees for inherent vs imported extension trait")
+      | _ -> Harness.fail "unexpected callees for inherent vs imported extension trait");
+  Harness.test "a var binding cannot hold a mutable borrow" (fun () ->
+      expect_one_diagnostic "fn f(x: mut Int64) {\n  var r = mut x\n}\n" "types.misplaced_mut";
+      expect_one_diagnostic "fn f(x: mut Int64) {\n  var r = Some(mut x)\n}\n" "types.misplaced_mut");
+  Harness.test "a generic parameter cannot be instantiated with a mutable borrow in a call"
+    (fun () ->
+      expect_one_diagnostic
+        "fn id[Value](value: own Value) -> Value { own value }\n\
+         fn f(x: mut Int64) {\n\
+        \  let _ = id(mut x)\n\
+         }\n"
+        "types.misplaced_mut")

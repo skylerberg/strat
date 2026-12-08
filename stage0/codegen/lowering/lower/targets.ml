@@ -56,22 +56,17 @@ let pass (state : Lowering.state) (mode : Language.Mode.t) ty place =
   in
   convert_operand state mode ty place (Convention.classify_parameter state.context.env mode ty)
 
-let raise_lending_capability_method capability name =
-  Lowering.raise_unsupported (Lending_capability_method { capability; method_ = name })
-
 let lookup_capability_method (context : Definitions.context) capability name =
   let methods = (Definitions.read_trait_interface context capability).methods in
   match
     List.find_index (fun (declared : Types.trait_method) -> declared.method_name = name) methods
   with
   | None -> Definitions.raise_bug "%s has no method %s" (Path.show capability) name
-  | Some slot -> (
+  | Some slot ->
       let signature =
         Interface.Definition.read_method_signature context.lookups.interface ~owner:capability ~name
       in
-      match signature.output with
-      | Returns _ -> (slot, signature)
-      | Lends _ -> raise_lending_capability_method capability name)
+      (slot, signature)
 
 let make_entry_signature context (signature : Types.signature) =
   let entry, result =
@@ -185,7 +180,7 @@ let pass_capabilities (state : Lowering.state) ~site capabilities =
 type capture = { place : Lowered.place; type_ : Ground.ty; is_writable : bool }
 
 let lower_nested_function (state : Lowering.state) ~(function_type : Ground.function_type)
-    ~(output : Types.result option) ~(captures : capture list)
+    ~(output : Types.ty option) ~(captures : capture list)
     ~(body :
        Lowering.state ->
        captures:Lowered.place list ->
@@ -346,8 +341,7 @@ let lower_provided_evidence (state : Lowering.state) ~(implementation : Lowered.
     provides
 
 let lower_item_call (state : Lowering.state) item ~(signature : Types.signature) ~substitution
-    ~(arguments : (Language.Mode.t * Ground.ty * Lowered.place) list) ?(lending = []) ~destination
-    ~site () =
+    ~(arguments : (Language.Mode.t * Ground.ty * Lowered.place) list) ~destination ~site () =
   let item : Lowered.Item.t =
     match item with
     | Lowered.Item.Code { path; instantiation; assumed = [] } ->
@@ -387,7 +381,7 @@ let lower_item_call (state : Lowering.state) item ~(signature : Types.signature)
       (Call
          {
            target;
-           arguments = passed @ evidence @ lending;
+           arguments = passed @ evidence;
            result = Convention.make_destination result destination;
          });
     if not c_signature.returns then Lowering.emit_unreachable_block state

@@ -138,7 +138,7 @@ let generalize_lambda (symbolic_state : State.symbolic_state) ~capture_free
         (Logic.forall ?trigger (parameters, wrap statement)))
     (List.map lift execution.shown @ exited)
 
-let bind_parameters (symbolic_state : State.symbolic_state) (code : Mir.body) terms =
+let bind_parameters (symbolic_state : State.symbolic_state) (code : Prover_tree.body) terms =
   List.fold_left2
     (fun inside parameter term ->
       let info = code.locals.(parameter) in
@@ -149,7 +149,7 @@ let bind_parameters (symbolic_state : State.symbolic_state) (code : Mir.body) te
     symbolic_state code.parameters terms
 
 let run_lambda_body ?(enter = Fun.id) ?is_ghost (symbolic_state : State.symbolic_state)
-    ~(lambdas : Mir.body array) (body : Mir.body) ~type_ =
+    ~(lambdas : Prover_tree.body array) (body : Prover_tree.body) ~type_ =
   let inside =
     enter
       (State.enter_body ~remove_temporaries:true ?is_ghost ~available:Types.no_capabilities
@@ -173,10 +173,11 @@ let run_tree_body (symbolic_state : State.symbolic_state) ~lambdas body ~type_ =
   | Some returned -> returned
   | None -> (symbolic_state, Encoding.arrive symbolic_state "unfinished" type_)
 
-let run_nested_tree symbolic_state (nested : Mir.nested_tree) ~type_ =
+let run_nested_tree symbolic_state (nested : Prover_tree.nested_tree) ~type_ =
   run_tree_body symbolic_state ~lambdas:nested.lambdas nested.body ~type_
 
-let run_code ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir.t) ~type_ =
+let run_code ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Prover_tree.t)
+    ~type_ =
   let returned, term =
     run_tree_body
       (Ghost_state.enter ~obliges_witnesses symbolic_state code)
