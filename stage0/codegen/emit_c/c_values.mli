@@ -4,6 +4,7 @@ val render_cast : C_text.t -> C_text.t -> C_text.t
 val render_local_name : Lowered.local -> string option -> string
 val render_string_literal : string -> string
 val render_block_pointer : Emission.t -> C_text.t -> Ground.ty -> string -> C_text.t
+val render_static_type : Emission.t -> Ground.ty -> is_read_only:bool -> C_text.t
 val render_place : Emission.t -> function_context -> Lowered.place -> (C_text.t * Lowered.ty) option
 
 val render_operand :

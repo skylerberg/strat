@@ -80,9 +80,9 @@ module Ir_builder = Ir_builder
 
 let make_symbol item = Mangling.render_reference (Item item)
 
-let make_data_fragment env (data : Lowered.data) =
+let make_data_fragment env ~is_read_only (data : Lowered.data) =
   let emission = Emission.create env ~item:data.data_item in
-  let definition = C_data.render_data emission data in
+  let definition = C_data.render_data emission ~is_read_only data in
   Fragment.make emission ~kind:Static_data
     ~references:(Emission.list_references emission)
     ~functions:[] ~definition
@@ -91,7 +91,7 @@ let make_global_fragment env ~item ~ty ~computed_by =
   let emission = Emission.create env ~item in
   let ( ++ ) = C_text.( ++ ) in
   let definition =
-    C_types.render_value_type emission.types ty
+    C_values.render_static_type emission ty ~is_read_only:false
     ++ C_text.Text " "
     ++ Emission.render_item emission item
     ++ C_text.Text ";\n"

@@ -105,18 +105,19 @@ let () =
             (Codegen_support.describe_failure failure)
       | Ok _ -> Codegen_support.fail "the tests ran")
 
+let make_example_code name : Lowered.Item.t =
+  Code
+    {
+      path = Top { module_ = Codegen_support.example; name };
+      instantiation = Ground.no_instantiation;
+      assumed = [];
+    }
+
 let () =
   Codegen_support.test
     "a caller of a mut-returning method receives a pointer, with no extra wrapper or zeroed \
      declaration" (fun () ->
-      let read : Lowered.Item.t =
-        Code
-          {
-            path = Top { module_ = Codegen_support.example; name = "read" };
-            instantiation = Ground.no_instantiation;
-            assumed = [];
-          }
-      in
+      let read = make_example_code "read" in
       let _, backend =
         Codegen_support.load ~roots:[ read ]
           Fixtures.Lowering.call_of_a_lending_method_that_never_lends
@@ -125,3 +126,109 @@ let () =
       if String.includes ~affix:"truss_lend" c then Codegen_support.fail "a lend record in:\n%s" c;
       if String.includes ~affix:"= {0};" c then
         Codegen_support.fail "a zeroed declaration in:\n%s" c)
+
+let make_example_constant name =
+  Lowered.Item.make_constant (Top { module_ = Codegen_support.example; name })
+
+let make_example_default ~owner name =
+  Lowered.Item.make_constant
+    (Default
+       { owner = Top { module_ = Codegen_support.example; name = owner }; variant = None; name })
+
+let load_reader source ~reader ~constant =
+  let reader = make_example_code reader in
+  let _, backend = Codegen_support.load ~roots:[ reader; constant ] source in
+  (backend, Backend.For_testing.render_unit backend reader)
+
+let expect_no_read unit_text constant =
+  let symbol = Emit_c.make_symbol constant in
+  if String.includes ~affix:symbol unit_text then
+    Codegen_support.fail "a read of %s in:\n%s" symbol unit_text
+
+let expect_value unit_text value =
+  if not (String.includes ~affix:value unit_text) then
+    Codegen_support.fail "no %s in:\n%s" value unit_text
+
+let () =
+  Codegen_support.test "a left-out argument passes its default's value, not a read of its global"
+    (fun () ->
+      let default = make_example_default ~owner:"letter" "uppercase" in
+      let _, unit_text =
+        load_reader Fixtures.Lowering.call_leaving_out_an_argument ~reader:"lowercase_letter"
+          ~constant:default
+      in
+      expect_no_read unit_text default;
+      expect_value unit_text "((uint8_t)0)");
+  Codegen_support.test
+    "a read of a constant whose interface records its value is that value, not a load of its global"
+    (fun () ->
+      let half_base = make_example_constant "half_base" in
+      let _, unit_text =
+        load_reader Fixtures.Lowering.read_of_an_integer_constant ~reader:"high_half"
+          ~constant:half_base
+      in
+      expect_no_read unit_text half_base;
+      expect_value unit_text "4294967296ULL")
+
+let find_declaration unit_text constant =
+  let suffix = " " ^ Emit_c.make_symbol constant ^ ";" in
+  match
+    List.find_opt
+      (fun line -> String.starts_with ~prefix:"extern " line && String.ends_with ~suffix line)
+      (String.split_on_char '\n' unit_text)
+  with
+  | Some declaration -> declaration
+  | None ->
+      Codegen_support.fail "no declaration of %s in:\n%s" (Emit_c.make_symbol constant) unit_text
+
+let expect_qualified name source ~reader ~constant ~is_read_only =
+  Codegen_support.test name (fun () ->
+      let backend, unit_text = load_reader source ~reader ~constant in
+      let definition =
+        Emit_c.For_testing.render_c (Backend.For_testing.compile_fragment backend constant)
+      in
+      let declaration = find_declaration unit_text constant in
+      if String.starts_with ~prefix:"const " definition <> is_read_only then
+        Codegen_support.fail "the definition is %s" definition;
+      if String.starts_with ~prefix:"extern const " declaration <> is_read_only then
+        Codegen_support.fail "the declaration is %s" declaration)
+
+let () =
+  expect_qualified "a folded list is const where it is defined and where it is read"
+    Fixtures.Lowering.read_of_a_folded_list ~reader:"prime_count"
+    ~constant:(make_example_constant "primes") ~is_read_only:true;
+  expect_qualified
+    "a constant computed at the start is writable where it is defined and where it is read"
+    Fixtures.Lowering.read_of_a_constant_computed_at_the_start ~reader:"prime_count"
+    ~constant:(make_example_constant "primes") ~is_read_only:false;
+  expect_qualified
+    "a constant that is run is writable where it is read, as where it is defined, since its reader \
+     is lowered before it is run"
+    Fixtures.Lowering.read_of_a_constant_that_is_run ~reader:"square_count"
+    ~constant:(make_example_constant "squares") ~is_read_only:false;
+  expect_qualified
+    "a constant folded through a call is read through its const global, not copied, so an edit to \
+     the callee leaves no stale copy"
+    Fixtures.Lowering.read_of_a_constant_folded_through_a_call ~reader:"read_limit"
+    ~constant:(make_example_constant "limit") ~is_read_only:true;
+  expect_qualified
+    "a default that reads a constant is read through its const global, not copied, so an edit to \
+     the constant leaves no stale copy"
+    Fixtures.Lowering.call_leaving_out_a_default_that_reads_a_constant ~reader:"first_letter"
+    ~constant:(make_example_default ~owner:"letter" "code")
+    ~is_read_only:true
+
+let () =
+  Codegen_support.test
+    "a constant whose value a reader copies is still reached, so a proof hole in it is reported"
+    (fun () ->
+      let database, _ = Codegen_support.load Fixtures.Lowering.main_copying_a_constant in
+      match Database.find_lowered_lookups database [ Codegen_support.example.package ] with
+      | Error message -> Codegen_support.fail "%s" message
+      | Ok lookups ->
+          let limit : Path.t = Top { module_ = Codegen_support.example; name = "limit" } in
+          if
+            not
+              (List.exists (Path.equal limit)
+                 (Backend.list_reached_definitions lookups Codegen_support.example_main))
+          then Codegen_support.fail "%s is not reached from main" (Path.show limit))

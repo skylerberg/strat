@@ -50,16 +50,20 @@ let render_block_pointer (emission : Emission.t) text sum variant =
   | Niche_encoded _ -> text
   | _ -> C_runtime.raise_bug "a block of %s, which is not a sum type" (Ground.to_string sum)
 
+let render_static_type (emission : Emission.t) ty ~is_read_only =
+  let value_type = C_types.render_value_type emission.types ty in
+  if is_read_only then Text "const " ++ value_type else value_type
+
 let rec render_place (emission : Emission.t) fc (place : Lowered.place) :
     (C_text.t * Lowered.ty) option =
   let root =
     match place.root with
     | Local local -> fc local
-    | Static { item; ty } ->
+    | Static { item; ty; is_read_only } ->
         let symbol = Emission.render_item emission item in
         Emission.declare_prototype emission symbol
           (Text "extern "
-          ++ C_types.render_value_type emission.types ty
+          ++ render_static_type emission ty ~is_read_only
           ++ Text " " ++ symbol ++ Text ";\n");
         (symbol, Lowered.Value ty)
   in

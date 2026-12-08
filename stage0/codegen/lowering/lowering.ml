@@ -57,7 +57,7 @@ let make (context : Lower.context) (item : Lowered.Item.t) : lowered =
   | Table table -> Compiled (Emit_c.make_table_fragment env (Lower.lower_table context table))
   | (Constant _ | Assertion _) as evaluated -> (
       match Lower.lower_evaluated context evaluated with
-      | Folded data -> Folded (data, Emit_c.make_data_fragment env data)
+      | Folded data -> Folded (data, Emit_c.make_data_fragment env ~is_read_only:true data)
       | Run ty -> Evaluate (Evaluator evaluated, ty))
   | Drop ty -> Compiled (Drop_and_copy.drop drop_and_copy ty)
   | Copy ty -> Compiled (Drop_and_copy.copy drop_and_copy ty)
@@ -102,7 +102,8 @@ let list_sites = function
 let is_evaluated = function Evaluate _ -> true | Compiled _ | Folded _ -> false
 
 let make_data env item ty encoded =
-  Emit_c.make_data_fragment env { data_item = item; ty; value = Encoding.decode env ty encoded }
+  Emit_c.make_data_fragment env ~is_read_only:false
+    { data_item = item; ty; value = Encoding.decode env ty encoded }
 
 let make_computed_at_start env item ty =
   Emit_c.make_global_fragment env ~item ~ty ~computed_by:(Initializer item)

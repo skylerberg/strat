@@ -141,7 +141,7 @@ let rec lower_place state (written : Mir.place) : Lowered.place =
   let root =
     match written.root with
     | Local local -> lookup_local_place state local
-    | Constant { path; substitution } -> Targets.lower_static_constant state path substitution
+    | Constant { path; substitution } -> Constants.lower_read state path substitution
     | Literal { value; type_ } ->
         Targets.lower_literal_place state (Lowering.ground state type_) value
   in

@@ -16,6 +16,7 @@ type t = {
 }
 
 val create : Memory_layout.env -> item:Lowered.Item.t -> t
+val add_reference : t -> Lowered.Item.t -> unit
 val render_item : t -> Lowered.Item.t -> C_text.t
 val render_called_item : t -> Lowered.Item.t -> C_text.t
 val render_site : ?development_only:bool -> t -> Lowered.site -> C_text.t

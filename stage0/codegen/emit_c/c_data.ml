@@ -16,11 +16,11 @@ let render_table (emission : Emission.t) (table : Lowered.table) =
   ++ (match entries with [] -> Text "{ 0 }" | _ -> C_text.render_braces entries)
   ++ Text ";\n"
 
-let render_data (emission : Emission.t) (data : Lowered.data) =
+let render_data (emission : Emission.t) ~is_read_only (data : Lowered.data) =
   match C_values.render_initializer emission data.ty data.value with
   | None -> C_text.empty
   | Some value ->
-      C_types.render_value_type emission.types data.ty
+      C_values.render_static_type emission data.ty ~is_read_only
       ++ Text " "
       ++ Emission.render_item emission data.data_item
       ++ Text " = " ++ value ++ Text ";\n"

@@ -86,25 +86,24 @@ let make_interface_with (database : Tracker.t) (recorder : Tracker.recorder) ~is
 let make_interface database recorder ~is_checked =
   make_interface_with database recorder ~is_checked (make_names database recorder)
 
+let find_constant_value (database : Tracker.t) (recorder : Tracker.recorder) path =
+  Option.value
+    (Tracker.find_value database recorder Facts.constant_value.whole (Path.locate_package path)
+       ~id:(Ids.of_path path))
+    ~default:Interface.Constants.Unevaluated
+
 let make_elaboration (database : Tracker.t) (recorder : Tracker.recorder) ~is_checked :
     Interface.Lookups.elaboration =
   let names = make_names database recorder in
   let of_key view (key : Names.key) read =
     read database recorder view key.module_.package ~id:(Ids.of_key key)
   in
-  let of_path view path read =
-    read database recorder view (Path.locate_package path) ~id:(Ids.of_path path)
-  in
   {
     interface = make_interface_with database recorder ~is_checked names;
     names;
     read_resolved =
       (fun section key -> of_key (Facts.resolved section).whole key Tracker.read_value);
-    find_constant_value =
-      (fun path ->
-        Option.value
-          (of_path Facts.constant_value.whole path Tracker.find_value)
-          ~default:Interface.Constants.Unevaluated);
+    find_constant_value = find_constant_value database recorder;
     find_header = (fun key -> of_key Facts.header.whole key Tracker.find_value);
     find_trait_header =
       (fun path ->
@@ -392,6 +391,7 @@ let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
 let make_lowering database recorder : Lowering.Lookups.t =
   {
     interface = make_interface database recorder ~is_checked:true;
+    find_constant_value = find_constant_value database recorder;
     mir = make_mir database recorder;
     source = make_source database recorder;
   }

@@ -36,9 +36,12 @@ let create env ~item =
 let add_once ~equal value values =
   if List.exists (equal value) values then values else value :: values
 
-let render_item emission item : C_text.t =
+let add_reference emission item =
   if not (Lowered.Item.equal item emission.item) then
-    emission.references <- add_once ~equal:Lowered.Item.equal item emission.references;
+    emission.references <- add_once ~equal:Lowered.Item.equal item emission.references
+
+let render_item emission item : C_text.t =
+  add_reference emission item;
   Name (Item item)
 
 let render_called_item emission item =

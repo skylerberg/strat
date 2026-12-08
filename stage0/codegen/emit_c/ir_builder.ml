@@ -129,6 +129,9 @@ let find_folded_statement (statement : Lowered.statement) : Lowered.statement op
   | Check_obligation { violation; _ } when find_constant_truth violation = Some false -> None
   | _ -> Some statement
 
+let add_reference builder item =
+  Emission.add_reference (lookup_current_function builder).code.emission item
+
 let emit builder statement =
   match find_folded_statement statement with
   | None -> ()

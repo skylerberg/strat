@@ -8,8 +8,48 @@ let make_context = Definitions.make_context
 type evaluated = Constants.evaluated = Folded of Lowered.data | Run of Ground.ty
 
 let lower_evaluated = Constants.compile
-let lower_evaluator = Constants.build_evaluator
-let lower_initializer = Constants.build_initializer
+let write_fully = Well_known.make_path Write_fully
+
+let write_output (state : Lowering.state) output =
+  let builder = state.builder in
+  let int32 = Ground.make_builtin Int32 in
+  let bytes_ty = Storage.make_storage_type (Ground.make_builtin UInt8) in
+  let descriptor = Lowering.allocate_temporary state int32 in
+  Emit_c.Ir_builder.emit builder (Assign (descriptor, Use (Constant (Integer (Int32, Z.one)))));
+  let signature = Definitions.read_signature state.context write_fully in
+  let result =
+    Monomorphic.ground state.context.monomorphic Types.no_substitution signature.output
+  in
+  Targets.lower_item_call state
+    (Lowered.Item.make_code write_fully Ground.no_instantiation)
+    ~signature ~substitution:Types.no_substitution
+    ~arguments:[ (Read, int32, descriptor); (Read, bytes_ty, output) ]
+    ~destination:(Lowering.allocate_temporary state result)
+    ~site:None ()
+
+let lower_initializer (context : Definitions.context) evaluated : Emit_c.fragment =
+  let (state : Lowering.state), mir, ty =
+    Constants.make_evaluated_state ~item:(fun evaluated -> Initializer evaluated) context evaluated
+  in
+  Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder);
+  Lowering.run_in_scope state (fun () ->
+      Mir_form.lower_mir_into state mir
+        { root = Static { item = evaluated; ty; is_read_only = false }; projections = [] });
+  Lowering.finish_item state ~rest:[] ()
+
+let lower_evaluator (context : Definitions.context) evaluated : Emit_c.fragment =
+  let (state : Lowering.state), mir, ty = Constants.make_evaluated_state context evaluated in
+  Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder);
+  Lowering.run_in_scope state (fun () ->
+      let place = Lowering.allocate_temporary state ty in
+      Mir_form.lower_mir_into state mir place;
+      let output = Targets.begin_output state in
+      Encoding.encode_call context.env state.builder
+        ~output:(Address { place = output; writable = true })
+        ty place;
+      write_output state output);
+  Lowering.finish_item state ~rest:[] ()
+
 let lower_generated = Generated.lower
 let lower_table = Generated.lower_table
 
