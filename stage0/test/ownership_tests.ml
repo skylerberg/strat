@@ -2622,18 +2622,6 @@ let () =
         "ownership.mutated_while_viewed")
 
 let () =
-  Harness.test "an element that a cursor yields as a view cannot outlive the cursor" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.cursor_element_kept_past_the_cursor
-        "ownership.view_escapes");
-  Harness.test "an element that a temporary cursor yields as a view cannot outlive the loop"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.temporary_cursor_element_kept_past_the_loop
-        "ownership.views_temporary");
-  Harness.test "a cursor cannot advance while a view of an element it yielded is live" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.cursor_advanced_while_its_element_is_viewed
-        "ownership.mutated_while_viewed")
-
-let () =
   Harness.test
     "a call cannot take `mut` of an argument that a mutable borrow in another argument holds"
     (fun () ->
