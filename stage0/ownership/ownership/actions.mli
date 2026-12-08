@@ -63,4 +63,10 @@ type t = {
   fork_join_loops : fork_join_loop list;
 }
 
-val of_body : Context.context -> Moves.t -> Mir.Graph.body -> returns_to_caller:bool -> t
+val of_body :
+  Context.context ->
+  Moves.t ->
+  Mir.Graph.body ->
+  returns_to_caller:bool ->
+  has_views_clause:bool ->
+  t

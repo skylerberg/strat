@@ -29,9 +29,11 @@ type t =
   | Invariant
   | Lends
   | Modifies
+  | Nothing
   | Requires
   | Unless
   | Uses
+  | Views
   | When
 
 let spellings =
@@ -65,9 +67,11 @@ let spellings =
       ("invariant", Invariant);
       ("lends", Lends);
       ("modifies", Modifies);
+      ("nothing", Nothing);
       ("requires", Requires);
       ("unless", Unless);
       ("uses", Uses);
+      ("views", Views);
       ("when", When);
     ]
 

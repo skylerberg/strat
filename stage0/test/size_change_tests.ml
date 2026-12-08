@@ -31,6 +31,7 @@ let function_type parameters return_type : Types.ty =
       uses = Types.no_capabilities;
       costs = [];
       modifies = [];
+      views = None;
       may_modify_captures = false;
     }
 

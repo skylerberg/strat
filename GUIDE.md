@@ -1531,7 +1531,7 @@ proven solely from the `impl`'s method contracts, never from their bodies**
 `proof Trait.law_name for Type { ... }`.
 
 ```truss
-trait Combine: Equal {
+trait Combine: Equal + Storable {
   fn empty() -> Self
   fn combine(self, other: Self) -> Self
 

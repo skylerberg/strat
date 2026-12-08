@@ -35,6 +35,13 @@ val list_callee_modified_parts :
   int ->
   Types.modified list option
 
+val list_callee_viewed_parts :
+  read_signature:(Path.t -> Types.signature option) ->
+  Interface.Lookups.t ->
+  Types.substitution ->
+  Mir.callee ->
+  Types.viewed list option
+
 val find_instance : lookups -> Path.t -> Types.substitution
 val find_code : lookups -> Path.t -> Mir.t option
 

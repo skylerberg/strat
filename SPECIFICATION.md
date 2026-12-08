@@ -138,7 +138,8 @@ says, and is an ordinary name elsewhere:
 | `test` | A top-level test definition |
 | `theorem` | A top-level theorem definition |
 | `lends` | In a function or method signature: a lent return type (`lends mut T`) |
-| `uses`, `requires`, `ensures`, `decreases`, `modifies`, `cost` | Clauses on a function, method, theorem, lambda (`modifies`), loop (`decreases`, `cost`), type (`cost potential`), `test` (`uses`), `impl capability` (`uses`), `law` (`requires`), or parenthesized function type |
+| `uses`, `requires`, `ensures`, `decreases`, `modifies`, `views`, `cost` | Clauses on a function, method, theorem, lambda (`modifies`), loop (`decreases`, `cost`), type (`cost potential`), `test` (`uses`), `impl capability` (`uses`), `law` (`requires`), or parenthesized function type |
+| `nothing` | In a `views` clause: the returned view borrows no parameter (`views nothing`) |
 | `invariant`, `derives` | Clauses on a type definition (`invariant`, `derives`) or a loop (`invariant`) |
 | `when`, `unless` | Conditions on a clause (`when`) or on a capability in `uses` (`unless`) |
 | `amortized`, `expected`, `time`, `allocations`, `allocated_bytes`, `calls`, `O`, `potential` | The fixed words of a `cost` clause |
@@ -760,9 +761,9 @@ var longest: view String = words[0]
   an `if`, `match`, or block yielding constructions, the expected type
   propagates `view` into header type arguments whose bounds accept `view`
   (and wraps an `if`, `match`, or block of a header type in `view`).
-- **A parameter declared `view T` may be stored in the result or a `mut`
-  parameter.** A plain `T` parameter is borrowed only for the duration of
-  the call; storing a view of it is an error.
+- **A parameter declared `view T` may be stored in a `mut` parameter.** A
+  read-only `T` parameter is borrowed only for the duration of the call;
+  storing a view of it in a `mut` parameter is an error.
 - **Nothing is written through a view.** A view cannot be passed `mut`, have
   its elements assigned, or be iterated with `mut`. A `var` of type `view T`
   may be reassigned to view different elements.
@@ -780,13 +781,18 @@ var longest: view String = words[0]
 - **A view never outlives the place it views.** It may be bound, passed, and
   held in local records or collections, but cannot be used where `Storable`
   is required.
-- **A returned view may view only parameters or places they view.** Callers
-  treat a returned view as borrowing every read-only and view argument
-  except `Plain` arguments that contain no `Array` (an `Array` is stored in
-  place, so viewing its elements borrows the argument), and every argument
-  passed `mut`. While the returned view is live, an argument passed `mut`
-  may be read but not mutated or moved, which prevents a dangling view. A
-  value cannot hold a view of a part of itself.
+- **A returned view may view only parameters or places they view.** Without a
+  `views` clause, callers treat a returned view as borrowing every read-only
+  and view argument except `Plain` arguments that contain no `Array` (an
+  `Array` is stored in place, so viewing its elements borrows the argument),
+  and every argument passed `mut`. A `views` clause narrows which parameters
+  or parts the result may view ([Viewed sources](#viewed-sources)). While the
+  returned view is live, an argument it borrows may be read but not mutated or
+  moved, which prevents a dangling view. A value cannot hold a view of a part
+  of itself.
+- **Generic code treats an unbounded type parameter as potentially holding a
+  view.** Inside a generic body, any type parameter without a `Storable` bound
+  is checked for view escape, loans, and `concurrent for` pulls as a view.
 - **A view implements a trait via a derived `impl` from its viewed type.**
   `view T` implements `Trait` whenever a derived `impl` that forwards each
   method written in `T`'s `impl` (as `T.method(self, ...)`) and inherits all
@@ -1023,10 +1029,12 @@ clause               = "uses" capability_use { "," capability_use }
                      | "ensures" expression [ "when" condition ]
                      | "decreases" expression { "," expression } [ "when" condition ]
                      | "modifies" modifies_target { "," modifies_target }
+                     | "views" ( "nothing" | views_target { "," views_target } )
                      | "cost" cost [ "when" condition ] ;
 modifies_target      = ( LOWER_NAME | "self" )
                        ( "." LOWER_NAME { "." LOWER_NAME } [ "[" ".." "]" ]
                        | "[" ".." "]" ) ;
+views_target         = [ "in" ] ( LOWER_NAME | "self" ) { "." LOWER_NAME } ;
 capability_use       = capability_reference [ "unless" unless_condition ] ;
 capability_list      = capability_reference { "," capability_reference } ;
 capability_reference = path_type
@@ -1056,6 +1064,7 @@ public fn binary_search[Element: Ordered](sorted: List[Element], target: Element
 | `ensures` | Postcondition proven for the body | Any |
 | `decreases` | Termination measure for recursion | At most one |
 | `modifies` | Parts of `mut` parameters the function may change (omitted means any part may change) | At most one |
+| `views` | Sources the returned value may view (omitted means any non-`Plain` read-only, view, or `mut` parameter) | At most one |
 | `cost` | Proven resource bound | Any |
 
 - Repeated clauses all hold. Each `requires` may rely on preceding
@@ -1067,9 +1076,9 @@ public fn binary_search[Element: Ordered](sorted: List[Element], target: Element
 - No contract clause is evaluated at run time.
 - `Self.Uses` and `Source.Uses` name associated capability sets (see
   [Associated capability sets](#associated-capability-sets)).
-- Every clause except `uses` and `modifies` may end with `when` and a bound
-  condition; each capability in `uses` may end with `unless` and a condition
-  (see [Conditions](#conditions)).
+- Every clause except `uses`, `modifies`, and `views` may end with `when` and
+  a bound condition; each capability in `uses` may end with `unless` and a
+  condition (see [Conditions](#conditions)).
 
 ### Conditions
 
@@ -1235,6 +1244,60 @@ fn Reader.start_word(mut self) -> UInt64
   target's (or when the target omits `modifies` for that parameter); a
   lambda checked against a function type with `modifies` may mutate only
   the listed parts.
+
+### Viewed sources
+
+```truss
+fn before(text: String, delimiter: String) -> view String
+  views text
+{
+  match text.find(delimiter) {
+    Some(offset) => text.substring(0, to: offset)
+    None => text
+  }
+}
+
+type Parser(input: view String, position: UInt64, errors: List[String])
+  invariant position <= input.length() && input.is_boundary(position)
+
+fn Parser.rest(self) -> view String
+  views in self
+{
+  self.input.substring(self.position, to: self.input.length())
+}
+```
+
+- **`views` lists the sources that a function's return value may view.** Each
+  entry is a parameter or `self`, optionally followed by record field names,
+  and optionally preceded by `in`. `views nothing` permits only views of
+  constants and literals.
+- **Without `in`, an entry borrows the named parameter or field path** (and
+  any views carried inside it). Callers keep only that parameter or field path
+  borrowed while the return value is live, so unlisted parameters and disjoint
+  fields stay free to mutate or move. An `own` parameter cannot be named
+  without `in`, since it is dropped when the function returns.
+- **With `in`, an entry permits only views already carried by the named
+  parameter or field path,** never a borrow of the parameter itself. Callers
+  may mutate or drop the argument while the return value is live; only the
+  sources that the argument already views stay borrowed.
+- **When `views` is omitted, the return value may view every non-`Plain`
+  read-only, view, or `mut` parameter** (and every `Array`-holding parameter),
+  plus views carried by `Plain` or `own` view parameters.
+- **The body may return only views permitted by the clause.** Returning a view
+  of an unlisted source, or a borrow of a parameter listed only with `in`, is
+  an error.
+- Callers that cannot see a foreign opaque type's fields treat a field path on
+  that parameter as viewing the whole parameter.
+- **An `impl` method may view only a subset of its trait method's `views`
+  sources** (inheriting the trait's clause if omitted). `views nothing` is a
+  subset of every `views` clause, `in x.f` is a subset of `in x` and `x.f`,
+  and both are subsets of `x`.
+- **Function types may declare `views`**, naming their inputs when any entry
+  names a parameter (`views nothing` needs no input names). A function widens
+  to a function type when its `views` sources are a subset of the target's,
+  when the target omits `views`, or when the function's return type is
+  `Storable`. A lambda checked against a function type with `views` may return
+  only views permitted by that clause.
 
 ### Termination
 
@@ -1570,6 +1633,7 @@ fn probe(count: UInt64) -> UInt64
 function_type        = "fn" "(" list([ LOWER_NAME ":" ] [ mode ] type) ")" [ "->" type ] ;
 function_type_clause = "uses" capability_list | "cost" cost
                      | "modifies" function_modified { "," function_modified }
+                     | "views" ( "nothing" | views_target { "," views_target } )
                      | "requires" expression | "ensures" expression ;
 function_modified    = modifies_target | "captures" ;
 ```
@@ -1891,8 +1955,7 @@ impl core.IterableMut for List[Element] {
 
 ### Cursors
 
-A *cursor* yields owned values one at a time by implementing
-`core.Cursor`:
+A *cursor* yields values one at a time by implementing `core.Cursor`:
 
 ```truss
 trait Cursor {
@@ -1900,6 +1963,7 @@ trait Cursor {
   capability Uses
   fn next(mut self) -> Option[Self.Element]
     uses Self.Uses
+    views in self
 }
 ```
 
@@ -1923,7 +1987,9 @@ impl core.Cursor for Countdown {
 }
 ```
 
-- `next()` returns `Some` of the next owned value, or `None` when exhausted.
+- `next()` returns `Some` of the next value, or `None` when exhausted. Because
+  `next` declares `views in self`, a cursor yields owned values or views it
+  already holds, never views of its own owned fields.
 - `Uses` declares the capabilities used by `next()`, resolved from the
   providers in scope at each call site.
 

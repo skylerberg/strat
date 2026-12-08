@@ -489,6 +489,20 @@ let describe : Ownership.t -> Nodes.description = function
                     does not name to keep its value."
                    subject parameter);
         ]
+  | Undeclared_view { at = origin; function_; viewed; carried_only } ->
+      make Undeclared_view (Build.at origin)
+        (Description.Text
+           (if carried_only then "The returned value holds a view carried by "
+            else "The returned value views ")
+         :: show_place viewed
+        @ [
+            Text
+              (match function_ with
+              | Some function_ ->
+                  Printf.sprintf ", which the `views` clause of `%s` does not permit."
+                    (Build.show_callee function_)
+              | None -> ", which the function type's `views` clause does not permit.");
+          ])
   | Unmodified_part { entry; function_; parameter; part; is_parameter_changed } ->
       let shown = Types.show_modified_part ~root:parameter part in
       let function_name = Build.show_callee function_ in

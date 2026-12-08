@@ -339,6 +339,7 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
     captures = body.captures;
     locals = body.locals;
     blocks = Mir.Graph.canonicalize (Dynarray.to_array blocks);
+    views = body.views;
   }
 
 let expand_parts body lambdas : Mir.Graph.t =

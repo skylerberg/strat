@@ -293,6 +293,8 @@ let rec unify ?(modulo_views = false) ?(is_header = fun _ -> false) ?(is_nested 
   | Function left, Function right ->
       List.sort_uniq compare left.costs = List.sort_uniq compare right.costs
       && List.sort_uniq compare left.modifies = List.sort_uniq compare right.modifies
+      && Option.map (List.sort_uniq compare) left.views
+         = Option.map (List.sort_uniq compare) right.views
       && left.may_modify_captures = right.may_modify_captures
       && List.length left.parameters = List.length right.parameters
       && List.for_all2

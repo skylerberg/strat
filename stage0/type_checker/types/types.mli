@@ -32,6 +32,7 @@ and function_type = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
+  views : viewed list option;
   may_modify_captures : bool;
 }
 
@@ -52,6 +53,7 @@ and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = private capability list
 and cost = { resource : resource; bound : cost_bound }
 and modified = { position : int; field_path : string list; is_elements : bool }
+and viewed = { position : int; field_path : string list; carried_only : bool }
 
 and resource =
   | Metric of Language.Metric.t
@@ -193,6 +195,7 @@ val contains_unsolved : ty -> bool
 val has_same_clauses : function_type -> function_type -> bool
 val costs_imply : provided:cost list -> required:cost list -> bool
 val modifies_imply : provided:modified list -> required:modified list -> bool
+val views_imply : provided:viewed list option -> required:viewed list option -> bool
 val list_function_modified_parts : function_type -> int -> modified list option
 val show : ty -> string
 val show_capability : capability -> string
@@ -225,6 +228,7 @@ type signature = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
+  views : viewed list option;
   is_proof_only : bool;
   capture_free_parameters : string list;
 }
@@ -236,6 +240,8 @@ val add_receiver : signature -> (Language.Mode.t * ty) option -> signature
 val list_modified_parts : signature -> int -> modified list option
 val is_part_within : container:modified -> modified -> bool
 val show_modified_part : root:string -> modified -> string
+val is_viewed_within : container:viewed -> viewed -> bool
+val show_viewed_part : root:string -> viewed -> string
 
 type instantiation = {
   type_arguments : argument list;

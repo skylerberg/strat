@@ -201,6 +201,7 @@ module Code = struct
     | Implements_built_in_capability
     | Impl_uses
     | Impl_modifies
+    | Impl_views
     | Unknown_associated_type
     | Unknown_associated_capability
     | Not_a_field_path
@@ -245,6 +246,7 @@ module Code = struct
     | Needs_lent_mut
     | Task_outlives_view
     | Undeclared_change
+    | Undeclared_view
     | Resized_range
 
   type capabilities =
@@ -507,6 +509,7 @@ module Code = struct
     | Implements_built_in_capability -> "implements_built_in_capability"
     | Impl_uses -> "impl_uses"
     | Impl_modifies -> "impl_modifies"
+    | Impl_views -> "impl_views"
     | Unknown_associated_type -> "unknown_associated_type"
     | Unknown_associated_capability -> "unknown_associated_capability"
     | Not_a_field_path -> "not_a_field_path"
@@ -558,6 +561,7 @@ module Code = struct
     | Needs_lent_mut -> "needs_lent_mut"
     | Task_outlives_view -> "task_outlives_view"
     | Undeclared_change -> "undeclared_change"
+    | Undeclared_view -> "undeclared_view"
     | Resized_range -> "resized_range"
 
   let name_capabilities_code code =

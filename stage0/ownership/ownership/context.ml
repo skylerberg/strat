@@ -11,6 +11,7 @@ type owned_scrutinee = { scrutinee : Mir.source_local; is_part : bool }
 type decided_type = {
   plain : bool Lazy.t;
   view : bool Lazy.t;
+  may_be_view : bool Lazy.t;
   holds_function : bool Lazy.t;
   holds_array : bool Lazy.t;
 }
@@ -45,6 +46,7 @@ let decide context (type_ : Types.ty) =
         {
           plain = lazy (Interface.Impls.is_plain interface ~list_bounds type_);
           view = lazy (Interface.Impls.is_view interface ~list_bounds type_);
+          may_be_view = lazy (Interface.Impls.may_be_view interface ~list_bounds type_);
           holds_function = lazy (Interface.Impls.holds_function interface ~list_bounds type_);
           holds_array = lazy (Interface.Impls.holds_array interface type_);
         }
@@ -55,6 +57,7 @@ let decide context (type_ : Types.ty) =
 let holds_array context type_ = Lazy.force (decide context type_).holds_array
 let is_plain context type_ = Lazy.force (decide context type_).plain
 let is_view context type_ = Lazy.force (decide context type_).view
+let may_be_view context type_ = Lazy.force (decide context type_).may_be_view
 let holds_function context type_ = Lazy.force (decide context type_).holds_function
 
 let holds_function_accepting context stored type_ =
@@ -86,6 +89,43 @@ let stores_function context (callee : Mir.callee) position =
   match callee.target with
   | Indirect _ -> true
   | _ -> Option.fold ~none:false ~some:is_declared (find_callee_signature context callee)
+
+type stored_parameter = Cannot_store | Stores_carried_views | Stores_full_view
+
+let classify_stored_parameter context (callee : Mir.callee) position =
+  match find_callee_signature context callee with
+  | None -> Stores_full_view
+  | Some signature -> (
+      let parameter =
+        match signature.receiver with
+        | None ->
+            Option.map
+              (fun (parameter : Types.parameter_info) -> (parameter.mode, parameter.type_))
+              (List.nth_opt signature.parameters position)
+        | Some (mode, receiver_type) when position = 0 -> Some (mode, receiver_type)
+        | Some _ ->
+            Option.map
+              (fun (parameter : Types.parameter_info) -> (parameter.mode, parameter.type_))
+              (List.nth_opt signature.parameters (position - 1))
+      in
+      match parameter with
+      | Some (mode, parameter_type) -> (
+          let interface = context.lookups.interface in
+          let list_bounds =
+            Interface.Properties.Bounds.close interface (Types.list_bounds signature.generics)
+          in
+          if not (Interface.Impls.may_be_view interface ~list_bounds parameter_type) then
+            Cannot_store
+          else if mode = Own then Stores_carried_views
+          else if Interface.Impls.is_view interface ~list_bounds parameter_type then
+            Stores_full_view
+          else
+            match Interface.Impls.normalize interface ~list_bounds parameter_type with
+            | (Types.Parameter _ | Types.Projection _)
+              when not (Interface.Impls.is_copyable interface ~list_bounds parameter_type) ->
+                Cannot_store
+            | _ -> Stores_carried_views)
+      | None -> Stores_full_view)
 
 let list_modified_parts context (callee : Mir.callee) position (argument_type : Types.ty)
     (place : Place.t) =
@@ -121,6 +161,24 @@ let list_modified_parts context (callee : Mir.callee) position (argument_type : 
               | Error _ -> None)
         in
         resolve_parts [] parts
+
+let find_callee_views context (callee : Mir.callee) =
+  let interface = context.lookups.interface in
+  Call_edges.list_callee_viewed_parts
+    ~read_signature:(Interface.Impls.read_signature interface)
+    interface Types.no_substitution callee
+
+let resolve_viewed_field context (argument_type : Types.ty) (field_path : string list) =
+  let interface = context.lookups.interface in
+  let argument_type =
+    Interface.Impls.normalize interface ~list_bounds:context.list_bounds argument_type
+  in
+  match
+    Interface.Definition.find_field_path_type interface ~package:context.package argument_type
+      field_path
+  with
+  | Ok field_type -> Some field_type
+  | Error _ -> None
 
 let find_mode_keyword context (place : Source.origin) =
   Hashtbl.find_opt context.mode_keywords (Source.locate_origin place)

@@ -516,6 +516,9 @@ let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_
           | Modifies _ ->
               Checking.report state
                 (Restated_modifies { at = Written clause.id; name = name.text; declared_by })
+          | Views _ ->
+              Checking.report state
+                (Restated_views { at = Written clause.id; name = name.text; declared_by })
           | Ensures _ | Cost _ | Uses _ | Clause_error -> ())
         signature.clauses;
       if Impl_checks.has_default original then

@@ -4,7 +4,7 @@ let continues_after_newline : Token.kind -> bool = function
   | Punctuation (Open Curly) -> true
   | Lower
       ( "cost" | "decreases" | "derives" | "ensures" | "invariant" | "lends" | "modifies"
-      | "requires" | "unless" | "uses" | "when" ) ->
+      | "requires" | "unless" | "uses" | "views" | "when" ) ->
       true
   | _ -> false
 

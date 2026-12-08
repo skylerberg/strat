@@ -58,6 +58,7 @@ type body = {
   captures : Tree.local list;
   locals : Tree.local_info array;
   blocks : basic_block array;
+  views : Types.viewed list option;
 }
 
 type t = { body : body; lambdas : body array }

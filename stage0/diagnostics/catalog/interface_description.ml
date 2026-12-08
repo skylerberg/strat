@@ -555,6 +555,13 @@ let describe : Interface.t -> Nodes.description = function
               "`%s` restates `%s.%s`, so it adds only `ensures` and `cost` clauses. The parts that \
                its implementations change are those that `%s.%s` names."
               name (Path.show declared_by) name (Path.show declared_by) name))
+  | Restated_views { at = origin; name; declared_by } ->
+      make Restated_method_clause (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` restates `%s.%s`, so it adds only `ensures` and `cost` clauses. The sources \
+               that its implementations view are those that `%s.%s` names."
+              name (Path.show declared_by) name (Path.show declared_by) name))
   | Misplaced_captures_clause { at = origin } ->
       make Misplaced_captures_clause (Build.at origin)
         (say
@@ -647,6 +654,47 @@ let describe : Interface.t -> Nodes.description = function
                names."
               name
               (Types.show_modified_part ~root:parameter part)
+              (Path.show_name trait) name))
+  | Indexed_viewed_part { at = origin } ->
+      make Not_a_field_path (Build.at origin)
+        (say
+           "An index or range is not a fixed part. A `views` clause names a parameter or a field \
+            path, as in `views self.source` or `views in self`.")
+  | Not_a_viewed_part { at = origin } ->
+      make Not_a_field_path (Build.at origin)
+        (say
+           "A `views` clause names parameters or field paths, as in `views text`, `views \
+            self.source`, `views in self`, or `views nothing`.")
+  | Viewed_non_parameter { at = origin; name } ->
+      make Not_a_field_path (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` is not a parameter, and a `views` clause names parameters or their fields." name))
+  | Viewed_own_parameter { at = origin; parameter } ->
+      make Not_a_field_path (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` is `own`, so the returned view cannot borrow `%s` itself. Write `in %s` to \
+               allow returning views that `%s` already carries."
+              parameter parameter parameter parameter))
+  | Repeated_viewed_part { at = origin; parameter; part; container } ->
+      make Repeated_part (Build.at origin)
+        (say
+           (if container = part then
+              Printf.sprintf "The clause names `%s` twice."
+                (Types.show_viewed_part ~root:parameter part)
+            else
+              Printf.sprintf "`%s` is already covered by `%s` in the clause."
+                (Types.show_viewed_part ~root:parameter part)
+                (Types.show_viewed_part ~root:parameter container)))
+  | Impl_views { at = origin; name; parameter; part; trait } ->
+      make Impl_views (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` names `%s` in `views`, and the `views` clause of `%s.%s` does not permit it. \
+               An implementation may view only sources that its trait's method permits."
+              name
+              (Types.show_viewed_part ~root:parameter part)
               (Path.show_name trait) name))
   | Restated_default { at = origin; name; declared_by } ->
       make Restated_method_default (Build.at origin)

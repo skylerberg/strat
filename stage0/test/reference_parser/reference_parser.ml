@@ -24,6 +24,7 @@ let contextual_keywords : (string * Truss.token) list =
     ("requires", REQUIRES);
     ("unless", UNLESS);
     ("uses", USES);
+    ("views", VIEWS);
     ("when", WHEN);
     ("amortized", AMORTIZED);
     ("expected", EXPECTED);

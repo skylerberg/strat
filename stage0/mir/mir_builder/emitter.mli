@@ -85,6 +85,7 @@ val finish :
   ?is_functional:bool ->
   ?value_type:Types.ty ->
   ?modifies:Types.modified list ->
+  ?views:Types.viewed list ->
   t ->
   parameters:Mir.local list ->
   Mir.body

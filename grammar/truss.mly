@@ -8,7 +8,7 @@
 %token VAR VIEW WHILE WITH
 
 %token CAPABILITY IMPL INDIRECT INTERNAL LAW OPAQUE TEST THEOREM TRAIT TYPE
-%token COST DECREASES DERIVES ENSURES INVARIANT LENDS MODIFIES REQUIRES UNLESS USES WHEN
+%token COST DECREASES DERIVES ENSURES INVARIANT LENDS MODIFIES REQUIRES UNLESS USES VIEWS WHEN
 %token AMORTIZED EXPECTED TIME ALLOCATIONS ALLOCATED_BYTES CALLS BIG_O POTENTIAL
 %token BY BIT_VECTOR EVALUATION TUPLE TRANSPARENT GENERIC
 
@@ -21,7 +21,7 @@
 %nonassoc if_without_else
 %nonassoc ELSE
 %nonassoc return_without_value
-%nonassoc LBRACE BY COST DECREASES DERIVES ENSURES INVARIANT MODIFIES REQUIRES USES WHEN
+%nonassoc LBRACE BY COST DECREASES DERIVES ENSURES INVARIANT MODIFIES REQUIRES USES VIEWS WHEN
 
 %start <unit> file
 
@@ -69,6 +69,7 @@ lower_name:
   | INVARIANT { () }
   | LENDS { () }
   | MODIFIES { () }
+  | VIEWS { () }
   | REQUIRES { () }
   | UNLESS { () }
   | USES { () }
@@ -217,7 +218,12 @@ after_clause_newline(END_SAME, END_AFTER_NL):
 clause_body(END_SAME, END_AFTER_NL):
   | USES capability_uses_cont(clauses_same_line(END_SAME, END_AFTER_NL), after_clause_newline(END_SAME, END_AFTER_NL)) { () }
   | MODIFIES separated_nonempty_list(COMMA, expression) clauses_tail(END_SAME, END_AFTER_NL) { () }
+  | VIEWS separated_nonempty_list(COMMA, viewed_target) clauses_tail(END_SAME, END_AFTER_NL) { () }
   | clause_with_when clauses_after_whenable(END_SAME, END_AFTER_NL) { () }
+
+viewed_target:
+  | expression { () }
+  | IN expression { () }
 
 clause_with_when:
   | REQUIRES expression { () }
@@ -389,6 +395,7 @@ function_type_clause:
   | USES capability_list { () }
   | COST cost(INTEGER) { () }
   | MODIFIES separated_nonempty_list(COMMA, expression) { () }
+  | VIEWS separated_nonempty_list(COMMA, viewed_target) { () }
 
 callback_clause:
   | function_type_clause { () }

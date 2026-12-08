@@ -260,11 +260,105 @@ let elaborate_modifies context ~(parameters : clause_parameter list) (clauses : 
                            });
                       Some { Environment.origin = Written value.id; part })
                 numbered_parts)
-      | Uses _ | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error -> [])
+      | Uses _ | Requires _ | Ensures _ | Decreases _ | Views _ | Cost _ | Clause_error -> [])
     clauses
 
 let list_modified_parts entries =
   List.map (fun (entry : Environment.modifies_entry) -> entry.part) entries
+
+let elaborate_views context ~(parameters : clause_parameter list) (clauses : Syntax.clause list) :
+    Types.viewed list option =
+  let report diagnostic = ignore (record_diagnostic context.diagnostics diagnostic) in
+  let rec has_index (value : Syntax.expression) =
+    match value.kind with
+    | Bracket _ -> true
+    | Member (base, _) | Call (base, _) | Parenthesized base -> has_index base
+    | _ -> false
+  in
+  let rec is_resolved (value : Syntax.expression) =
+    match value.kind with
+    | Name name -> Option.is_some (find_target context name)
+    | Member (base, _) -> is_resolved base
+    | _ -> true
+  in
+  let find_parameter name =
+    List.find_mapi
+      (fun position (parameter : clause_parameter) ->
+        if parameter.name = Some name then Some (position, parameter) else None)
+      parameters
+  in
+  let elaborate_target (target : Syntax.viewed_target) =
+    let at : Source.origin = Written target.id in
+    match split_field_path target.path with
+    | None ->
+        report
+          (if has_index target.path then Indexed_viewed_part { at } else Not_a_viewed_part { at });
+        None
+    | Some (parameter, names) -> (
+        let fields = List.map (fun (name : Syntax.name) -> name.text) names in
+        match find_parameter parameter with
+        | None ->
+            if is_resolved target.path then report (Viewed_non_parameter { at; name = parameter });
+            None
+        | Some (_, info) when info.mode = Own && not target.carried_only ->
+            report (Viewed_own_parameter { at; parameter });
+            None
+        | Some (position, info) ->
+            let part : Types.viewed =
+              { position; field_path = fields; carried_only = target.carried_only }
+            in
+            Some (target, parameter, info.type_, names, part))
+  in
+  let is_contained ~index (part : Types.viewed) ~other_index (other : Types.viewed) =
+    other_index <> index
+    && Types.is_viewed_within ~container:other part
+    && (other <> part || other_index < index)
+  in
+  List.find_map
+    (fun (clause : Syntax.clause) ->
+      match clause.kind with
+      | Views targets -> (
+          let target_parts = List.map elaborate_target targets in
+          match List.filter_map Fun.id target_parts with
+          | parts when List.length parts < List.length target_parts -> Some []
+          | parts ->
+              let numbered_parts = List.mapi (fun index part -> (index, part)) parts in
+              Some
+                (List.filter_map
+                   (fun ( index,
+                          ( (target : Syntax.viewed_target),
+                            parameter,
+                            root_type,
+                            names,
+                            (part : Types.viewed) ) ) ->
+                     match
+                       List.find_map
+                         (fun (other_index, (_, _, _, _, other)) ->
+                           if is_contained ~index part ~other_index other then Some other else None)
+                         numbered_parts
+                     with
+                     | Some (container : Types.viewed) ->
+                         report
+                           (Repeated_viewed_part
+                              { at = Written target.id; parameter; part; container });
+                         None
+                     | None ->
+                         if names <> [] then
+                           record_application context target.id
+                             (Modified_part_application
+                                {
+                                  parameter;
+                                  root_type;
+                                  fields =
+                                    List.map
+                                      (fun (name : Syntax.name) -> (name.id, name.text))
+                                      names;
+                                  is_elements = false;
+                                });
+                         Some part)
+                   numbered_parts))
+      | Uses _ | Requires _ | Ensures _ | Decreases _ | Modifies _ | Cost _ | Clause_error -> None)
+    clauses
 
 let rec elaborate_type context (written : Syntax.type_expression) : Types.ty =
   match written.kind with
@@ -628,7 +722,8 @@ and elaborate_common_clauses context ~parameters clauses =
   let uses = elaborate_uses context clauses in
   report_time_of_run_forever context ~uses clauses;
   let modifies_entries = elaborate_modifies context ~parameters clauses in
-  (uses, modifies_entries)
+  let views = elaborate_views context ~parameters clauses in
+  (uses, modifies_entries, views)
 
 and elaborate_parameter_type context (written : Syntax.type_expression) : Types.ty =
   match written.kind with
@@ -658,7 +753,7 @@ and elaborate_function_type context (written : Syntax.function_type) :
         { name = Option.map (fun (name : Syntax.name) -> name.text) parameter.name; mode; type_ })
       written.parameters parameters
   in
-  let uses, modifies_entries =
+  let uses, modifies_entries, views =
     elaborate_common_clauses context ~parameters:named_parameters written.clauses
   in
   match elaborate_costs context written.clauses with
@@ -670,6 +765,7 @@ and elaborate_function_type context (written : Syntax.function_type) :
           uses;
           costs = List.sort_uniq compare costs;
           modifies = List.sort_uniq compare (list_modified_parts modifies_entries);
+          views = Option.map (List.sort_uniq compare) views;
           may_modify_captures = false;
         }
   | Error report -> Error report
@@ -1049,7 +1145,7 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
           { name = Some parameter.name; mode = parameter.mode; type_ = parameter.type_ })
         parameters
   in
-  let uses, modifies_entries =
+  let uses, modifies_entries, views =
     elaborate_common_clauses context ~parameters:clause_parameters written.clauses
   in
   report_time_of_parameters_that_run_forever context ~parameters written.clauses;
@@ -1069,6 +1165,7 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
       uses;
       costs = list_constant_costs written.clauses;
       modifies = list_modified_parts modifies_entries;
+      views;
       is_proof_only = written.is_proof_fn;
       capture_free_parameters = Types.list_capture_free_parameters parameters;
     },
@@ -1651,6 +1748,7 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                      uses = elaborate_capabilities context uses;
                      costs = [];
                      modifies = [];
+                     views = None;
                      is_proof_only = false;
                      capture_free_parameters = [];
                    })

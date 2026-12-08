@@ -40,7 +40,7 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
       must_be_disjoint = [];
     }
   in
-  let check_graph (mir : Mir.Graph.t) ~returns_to_caller =
+  let check_graph (mir : Mir.Graph.t) ~returns_to_caller ~function_ ~allowed_views =
     Context.collect context mir ~mode_keywords:(lookups.list_mode_keywords key);
     let move_analyses =
       List.map
@@ -49,8 +49,12 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
     in
     let read_moves body = List.assq body move_analyses in
     Move_rules.check context mir ~read_moves ~returns_to_caller;
-    Borrows.check context ~read_moves ~returns_to_caller mir;
+    Borrows.check context ~read_moves ~returns_to_caller ~function_ ~allowed_views mir;
     Task_loops.check context mir
+  in
+  let allowed_views =
+    Option.bind (Interface.Impls.read_signature lookups.interface key.path)
+      (fun (signature : Types.signature) -> signature.views)
   in
   Option.iter
     (fun (code : Mir.code) ->
@@ -62,12 +66,15 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
           ~returns_to_caller:
             (match interface with
             | Function_interface _ | Constant_interface _ -> true
-            | _ -> false);
+            | _ -> false)
+          ~function_:(match interface with Function_interface _ -> Some key.path | _ -> None)
+          ~allowed_views;
         Modified_parts.check context key code.tree;
         Modified_parts.check_ranges context code.tree
       end;
       List.iter
-        (fun (_, asserted) -> check_graph asserted ~returns_to_caller:false)
+        (fun (_, asserted) ->
+          check_graph asserted ~returns_to_caller:false ~function_:None ~allowed_views:None)
         code.evaluated_asserts)
     (lookups.find_code key);
   {

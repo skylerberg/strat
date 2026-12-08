@@ -32,6 +32,7 @@ and function_type = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
+  views : viewed list option;
   may_modify_captures : bool;
 }
 
@@ -52,6 +53,7 @@ and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = capability list
 and cost = { resource : resource; bound : cost_bound }
 and modified = { position : int; field_path : string list; is_elements : bool }
+and viewed = { position : int; field_path : string list; carried_only : bool }
 
 and resource =
   | Metric of Language.Metric.t
@@ -645,7 +647,7 @@ let rec is_field_path_prefix prefix fields =
   | _ :: _, [] -> false
 
 let list_modified_parts_in (parts : modified list) position =
-  match List.filter (fun modified -> modified.position = position) parts with
+  match List.filter (fun (modified : modified) -> modified.position = position) parts with
   | [] -> None
   | entries -> Some entries
 
@@ -660,10 +662,21 @@ let is_part_within ~(container : modified) (part : modified) =
 let show_modified_part ~root (part : modified) =
   String.concat "." (root :: part.field_path) ^ if part.is_elements then "[..]" else ""
 
+let is_viewed_within ~(container : viewed) (part : viewed) =
+  container.position = part.position
+  && is_field_path_prefix container.field_path part.field_path
+  && ((not container.carried_only) || part.carried_only)
+
+let show_viewed_part ~root (part : viewed) =
+  (if part.carried_only then "in " else "") ^ String.concat "." (root :: part.field_path)
+
+let normalize_views views = Option.map (List.sort_uniq compare) views
+
 let has_same_clauses (left : function_type) (right : function_type) =
   left.uses = right.uses
   && List.sort_uniq compare left.costs = List.sort_uniq compare right.costs
   && List.sort_uniq compare left.modifies = List.sort_uniq compare right.modifies
+  && normalize_views left.views = normalize_views right.views
   && left.may_modify_captures = right.may_modify_captures
 
 let bound_implies (provided : cost_bound) (required : cost_bound) =
@@ -699,6 +712,15 @@ let modifies_imply ~(provided : modified list) ~(required : modified list) =
       | None, Some _ -> false
       | _, None -> true)
     positions
+
+let views_imply ~(provided : viewed list option) ~(required : viewed list option) =
+  match (provided, required) with
+  | _, None -> true
+  | None, Some _ -> false
+  | Some actual_views, Some allowed ->
+      List.for_all
+        (fun part -> List.exists (fun container -> is_viewed_within ~container part) allowed)
+        actual_views
 
 let show_resource = function
   | Metric metric -> Language.Metric.show metric
@@ -767,12 +789,15 @@ and show_output = function
   | Lends type_ -> " lends mut " ^ show type_
 
 and show_function (function_type : function_type) =
-  let has_modifies = function_type.modifies <> [] in
+  let has_named_clause =
+    function_type.modifies <> []
+    || match function_type.views with Some (_ :: _) -> true | Some [] | None -> false
+  in
   let parameters =
     String.concat ", "
       (List.mapi
          (fun index (written, type_) ->
-           let prefix = if has_modifies then Printf.sprintf "input%d: " index else "" in
+           let prefix = if has_named_clause then Printf.sprintf "input%d: " index else "" in
            prefix ^ Language.Mode.show_prefix written ^ show type_)
          function_type.parameters)
   in
@@ -787,6 +812,18 @@ and show_function (function_type : function_type) =
       function_type.modifies
     @ if function_type.may_modify_captures then [ "captures" ] else []
   in
+  let views =
+    match function_type.views with
+    | None -> ""
+    | Some [] -> " views nothing"
+    | Some parts ->
+        " views "
+        ^ String.concat ", "
+            (List.map
+               (fun (part : viewed) ->
+                 show_viewed_part ~root:(Printf.sprintf "input%d" part.position) part)
+               parts)
+  in
   let costs =
     List.map
       (fun (cost : cost) ->
@@ -799,12 +836,13 @@ and show_function (function_type : function_type) =
         Printf.sprintf "cost %s %s" (show_resource cost.resource) bound)
       function_type.costs
   in
-  match (uses, modifies, costs) with
-  | [], [], [] -> base
+  match (uses, modifies, views, costs) with
+  | [], [], "", [] -> base
   | _ ->
-      Printf.sprintf "(%s%s%s%s)" base
+      Printf.sprintf "(%s%s%s%s%s)" base
         (if uses = [] then "" else " uses " ^ String.concat ", " uses)
         (if modifies = [] then "" else " modifies " ^ String.concat ", " modifies)
+        views
         (String.concat "" (List.map (fun cost -> " " ^ cost) costs))
 
 type generic_kind = Type_generic of trait_reference list | Value_generic
@@ -876,6 +914,7 @@ type signature = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
+  views : viewed list option;
   is_proof_only : bool;
   capture_free_parameters : string list;
 }
@@ -910,7 +949,13 @@ let add_receiver (signature : signature) receiver =
         signature with
         receiver;
         modifies =
-          List.map (fun part -> { part with position = part.position + 1 }) signature.modifies;
+          List.map
+            (fun (part : modified) -> { part with position = part.position + 1 })
+            signature.modifies;
+        views =
+          Option.map
+            (List.map (fun (part : viewed) -> { part with position = part.position + 1 }))
+            signature.views;
       }
   | _ -> { signature with receiver }
 
@@ -1009,6 +1054,7 @@ let make_function_type (signature : signature) =
               signature.uses;
           costs = signature.costs;
           modifies = List.sort_uniq compare signature.modifies;
+          views = normalize_views signature.views;
           may_modify_captures = false;
         }
 

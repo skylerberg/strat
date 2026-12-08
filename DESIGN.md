@@ -395,14 +395,18 @@ data structure holds a view after the function returns. Code that keeps a
 value takes it as `own` or copies it.
 
 **A returned view is assumed to view every read-only and view argument, and
-every argument passed `mut`.** A signature therefore never says which
-argument the result views. Rust says which with a lifetime parameter.
-Truss's rule over-approximates: an argument that the result does not view
-stays immutable while the result is live. The rule excludes `Plain`
-arguments, such as indexes, so that case is rare. A `mut` argument is
-included so that a method such as `Peekable.peek(mut self)`, which advances
-its cursor before it returns a view of the buffered element, needs no
-second kind of signature.
+every argument passed `mut`, unless the signature narrows it with `views`.**
+A signature therefore carries no lifetime parameters. The default rule
+over-approximates and excludes `Plain` arguments such as indexes, so
+single-argument getters need no annotation. When a function takes extra
+parameters that the result does not view (such as `Map.get(self, key)` or
+`Regex.split(self, text)`), returns a view of a constant (`views nothing`), or
+returns only views already held inside a parameter (`views in self`, as on
+`core.Cursor.next` and `List.pop`), a `views` clause names the viewed sources
+just as `modifies` names the changed parts. A `mut` argument is included in
+the default so that a method such as `Peekable.peek(mut self)`, which advances
+its cursor before returning a view of the buffered element, needs no extra
+annotation.
 
 **A view is a mode of a type, written `view T`, not a separate type.** A
 second type would duplicate every method and force copies across APIs. With
@@ -456,7 +460,7 @@ and `clamp`), so views work in `sort`.
 | A range passes `mut` only to a parameter declared `modifies items[..]`. | A range has no capacity of its own, so `push` would overwrite adjacent elements. `modifies items[..]` guarantees unchanged length so one function serves both lists and ranges. |
 | Read-only arguments ignore `view` when matching parameter types: at the top level for every type, and inside a type argument only for a header. | A view of a header shares the header's layout and read-only parameters cannot mutate, drop, or store it, letting `view String` look up `Map[String, Int64]` without allocating. A view of another type inside a type argument is a pointer, so `List[view Declaration]` is laid out unlike `List[Declaration]`. |
 | A place of a header type at an undecided type parameter infers a view (e.g., `Some(names[0])`). | Moving the place is illegal; inferring a zero-cost tracked view avoids requiring `copy()` unless ownership is declared. A place of another type is not inferred as a view, because its view inside a type argument is a pointer, so an inferred `Option[view Cell]` would not pass where a read-only `Option[Cell]` is expected. |
-| A parameter declared `T` is borrowed for the call; `view T` may be stored in the result. | Most functions only read arguments, so `T` promises nothing stays borrowed while `view T` alerts the caller's ownership check. |
+| A parameter declared `T` is borrowed for the call; `view T` may be stored in a `mut` parameter. | Most functions only read arguments, so `T` promises nothing stays borrowed while `view T` alerts the caller's ownership check. |
 
 ### Lending methods
 

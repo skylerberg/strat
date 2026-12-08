@@ -209,6 +209,7 @@ type t =
   | Restated_requires of { at : Source.origin; name : string; declared_by : Path.t }
   | Restated_decreases of { at : Source.origin; name : string; declared_by : Path.t }
   | Restated_modifies of { at : Source.origin; name : string; declared_by : Path.t }
+  | Restated_views of { at : Source.origin; name : string; declared_by : Path.t }
   | Misplaced_captures_clause of { at : Source.origin }
   | Indexed_modified_part of { at : Source.origin }
   | Not_a_modified_part of { at : Source.origin }
@@ -242,6 +243,23 @@ type t =
       name : string;
       parameter : string;
       part : Types.modified;
+      trait : Path.t;
+    }
+  | Indexed_viewed_part of { at : Source.origin }
+  | Not_a_viewed_part of { at : Source.origin }
+  | Viewed_non_parameter of { at : Source.origin; name : string }
+  | Viewed_own_parameter of { at : Source.origin; parameter : string }
+  | Repeated_viewed_part of {
+      at : Source.origin;
+      parameter : string;
+      part : Types.viewed;
+      container : Types.viewed;
+    }
+  | Impl_views of {
+      at : Source.origin;
+      name : string;
+      parameter : string;
+      part : Types.viewed;
       trait : Path.t;
     }
   | Restated_default of { at : Source.origin; name : string; declared_by : Path.t }

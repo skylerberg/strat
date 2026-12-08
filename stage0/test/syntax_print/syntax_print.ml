@@ -149,6 +149,14 @@ and show_clause (clause : Syntax.clause) =
     | Ensures value -> make_form "ensures" [ show_expression value ]
     | Decreases measures -> make_form "decreases" (list show_expression measures)
     | Modifies parts -> make_form "modifies" (list show_expression parts)
+    | Views [] -> make_form "views" [ "nothing" ]
+    | Views targets ->
+        make_form "views"
+          (list
+             (fun (target : Syntax.viewed_target) ->
+               if target.carried_only then make_form "in" [ show_expression target.path ]
+               else show_expression target.path)
+             targets)
     | Cost cost_ -> show_cost cost_
     | Clause_error -> "error")
     clause.condition

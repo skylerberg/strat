@@ -1552,4 +1552,16 @@ let () =
         "types.potential_requires_opaque" ~says:"must be `public opaque type`");
   Harness.test "cost amortized is rejected outside methods of a type with cost potential" (fun () ->
       expect_one_diagnostic Fixtures.Interface.amortized_free_function
-        "types.amortized_without_potential" ~says:"declares `cost potential`")
+        "types.amortized_without_potential" ~says:"declares `cost potential`");
+  Harness.test "views rejects non-parameters, own parameters without in, and repeated targets"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Interface.views_non_parameter "resolve.unknown_name";
+      expect_one_diagnostic Fixtures.Interface.views_own_parameter "types.not_a_field_path"
+        ~says:"Write `in text`";
+      expect_one_diagnostic Fixtures.Interface.views_repeated_part "types.repeated_part");
+  Harness.test "an impl method cannot widen its trait's views clause" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.impl_views_wider_than_trait "types.impl_views"
+        ~says:"`fallback`");
+  Harness.test "a restated trait method cannot add a views clause" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.restated_views_clause "types.restated_method_clause"
+        ~says:"The sources that its implementations view")

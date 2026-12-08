@@ -491,6 +491,7 @@ and check_lambda ~(check_expression : State.check_expression) (state : State.sta
             uses = Unify.make_fresh_capability_variable state.unifier;
             costs = [];
             modifies = [];
+            views = None;
             may_modify_captures = false;
           }
   in
