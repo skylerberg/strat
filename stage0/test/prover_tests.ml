@@ -3965,6 +3965,10 @@ let () =
       (fun (run : Solver.run) -> if run.input_hash = input_hash then Some run.output else None)
       solved.runs
   in
+  test "a query's input names its tactic, so Z3 selects none with a timeout" (fun () ->
+      let input = Solver.show_input (Solver.make_request (make_self_comparison Logic.Less_equal)) in
+      if not (String.includes ~affix:"(set-option :tactic.default_tactic \"(then simplify " input)
+      then Harness.fail "the input names no tactic:\n%s" input);
   test "a stored run is read by its input hash, and Z3 is not run" (fun () ->
       let request = Solver.make_request (make_self_comparison Logic.Greater_equal) in
       let solver = find_solver () in

@@ -1455,13 +1455,14 @@ Rules: [Proofs](SPECIFICATION.md#proofs).
 **Verification is modular.** The prover checks each definition against only
 the signatures it calls, keeping proofs small, stable, and *O(change)*.
 
-**Proof checking is deterministic.** The solver version is pinned and limits
-are measured in deterministic steps rather than wall-clock time, so proofs
-give the same result on every machine regardless of load.
+**Proof checking is deterministic.** The solver's version and tactic are
+pinned and limits are measured in deterministic steps rather than wall-clock
+time, so proofs give the same result on every machine regardless of load.
 
 | Rule | Reason |
 |---|---|
 | Each obligation goes to an automated solver, as in Dafny. | Programmers write manual proof steps only where automation falls short. |
+| Every query names the tactic that the solver runs. | Z3 otherwise selects a tactic from the theories of the query, and its tactics for queries of arithmetic alone abandon an attempt after a timeout, so a proof would pass or fail with the machine's load. |
 | Proofs use ordinary Truss syntax (`match`, `if`, calls, and `assert`). | Programmers and LLMs already know the syntax. |
 | Universal introduction is a theorem call inside a quantifier's body. | The quantifier states the conclusion directly, avoiding a second statement form (*one spelling*). |
 | Proofs are verified independently of code generation and tests. | Editing a proof re-checks proofs without rebuilding or rerunning tests, and reviewers trust checked signatures without reading proof bodies. |
