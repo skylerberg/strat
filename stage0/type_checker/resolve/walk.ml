@@ -43,8 +43,21 @@ type scope = {
   cost_bound_functions : specification_function String_map.t;
   types : target String_map.t;
   capability_parameters : capability_parameter String_map.t;
-  is_lending_method : bool;
+  returns_mut_borrow : bool;
 }
+
+let rec has_mut_type (type_ : Syntax.type_expression) =
+  match type_.kind with
+  | Mut_type _ -> true
+  | View_type inner -> has_mut_type inner
+  | Tuple_type elements -> List.exists has_mut_type elements
+  | Path_type path ->
+      List.exists
+        (function
+          | Syntax.Type_argument argument | Constraint (_, argument) -> has_mut_type argument
+          | Count _ | Count_name _ -> false)
+        path.arguments
+  | Function_type _ | Self_type _ | Associated _ | Type_error -> false
 
 let cost_bound_functions =
   String_map.of_list
@@ -330,9 +343,15 @@ let rec resolve_type_expression state scope (type_ : Syntax.type_expression) =
                   String_map.add name.text Catalog.Resolve.Parameter own_parameters ))
           (scope, String_map.empty) parameters
       in
+      let named =
+        if Option.fold ~none:false ~some:has_mut_type return_type then
+          { named with returns_mut_borrow = true }
+        else named
+      in
       List.iter (resolve_clause state named) clauses
   | Tuple_type elements -> List.iter (resolve_type_expression state scope) elements
   | View_type viewed -> resolve_type_expression state scope viewed
+  | Mut_type borrowed -> resolve_type_expression state scope borrowed
   | Type_error -> ()
 
 and resolve_associated_base state scope (base : Syntax.name) (member : Syntax.name) associated =
@@ -405,7 +424,7 @@ and resolve_clause state scope (clause : Syntax.clause) =
       resolve_expression state
         (bind_words (enter_specification scope)
            (("result", Meaning Result_value)
-           :: (if scope.is_lending_method then [ ("final", Meaning Final) ] else [])))
+           :: (if scope.returns_mut_borrow then [ ("final", Meaning Final) ] else [])))
         value
   | Decreases measures -> List.iter (resolve_expression state (enter_specification scope)) measures
   | Modifies parts -> List.iter (resolve_expression state scope) parts
@@ -875,6 +894,7 @@ let rec list_generic_capabilities (type_ : Syntax.type_expression) : Syntax.name
       @ list_used_generic_capabilities clauses
   | Tuple_type elements -> List.concat_map list_generic_capabilities elements
   | View_type viewed -> list_generic_capabilities viewed
+  | Mut_type borrowed -> list_generic_capabilities borrowed
   | Self_type _ | Associated _ | Type_error -> []
 
 and list_used_generic_capabilities (clauses : Syntax.clause list) =
@@ -967,7 +987,7 @@ let resolve_parameters state scope (parameters_ : Syntax.parameter list) =
     scope parameters_
 
 let resolve_result state scope = function
-  | Some (Syntax.Returns type_ | Lends type_) -> resolve_type_expression state scope type_
+  | Some type_ -> resolve_type_expression state scope type_
   | None -> ()
 
 let empty_scope =
@@ -977,7 +997,7 @@ let empty_scope =
     cost_bound_functions = String_map.empty;
     types = String_map.empty;
     capability_parameters = String_map.empty;
-    is_lending_method = false;
+    returns_mut_borrow = false;
   }
 
 let resolve_head state scope ~owner = function
@@ -1001,20 +1021,15 @@ let resolve_signature state scope ~owner ~(broken : bool) (signature_ : Syntax.s
     let scope = resolve_generics state scope ~owner signature_.generics in
     let scope =
       declare_capability_parameters state scope ~owner
-        ~types:
-          (list_parameter_types signature_.parameters
-          @
-          match signature_.result with
-          | Some (Returns type_ | Lends type_) -> [ type_ ]
-          | None -> [])
+        ~types:(list_parameter_types signature_.parameters @ Option.to_list signature_.result)
         signature_.clauses
     in
     let scope = resolve_parameters state scope signature_.parameters in
     resolve_result state scope signature_.result;
     let scope =
-      match signature_.result with
-      | Some (Lends _) -> { scope with is_lending_method = true }
-      | _ -> scope
+      if Option.fold ~none:false ~some:has_mut_type signature_.result then
+        { scope with returns_mut_borrow = true }
+      else scope
     in
     resolve_clauses state scope signature_.clauses;
     Some scope

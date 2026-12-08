@@ -56,7 +56,8 @@ let encode env ty =
   | Handle | Shared _ ->
       Emit_c.Ir_builder.finish builder Unreachable;
       Emit_c.Ir_builder.start builder (Emit_c.Ir_builder.allocate_block builder)
-  | Shape (View_pointer viewed) -> encode_call viewed (Lowered.project value Deref)
+  | Shape (View_pointer viewed | Mut_pointer viewed) ->
+      encode_call viewed (Lowered.project value Deref)
   | Shape (Scalar _) -> append_bytes value (Memory_layout.of_type env ty).size
   | Shape (Record members) -> encode_fields value None members
   | Shape (Array (element, count)) ->
@@ -140,6 +141,7 @@ let decode env ty encoded : Lowered.static_value =
       | Shared _ -> raise_bug "a shared value computed while compiling"
       | Shape (View_pointer viewed) ->
           Static_pointer { target = viewed; value = decode_value viewed }
+      | Shape (Mut_pointer _) -> raise_bug "a mutable borrow computed while compiling"
       | Shape (Scalar kind) -> Static_scalar (decode_scalar reader kind)
       | Shape (Record members) -> Static_record (decode_fields members)
       | Shape (Array (element, count)) ->

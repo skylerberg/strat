@@ -404,7 +404,7 @@ test "parameter modes" {
 }
 ```
 
-### Views and lending
+### Views and mutable borrows
 
 Read-only parameters, `let` bindings of places, `for` bindings, and slices are
 *views* of their owner. A view returned from a function or stored in a field or
@@ -436,7 +436,7 @@ fn first_name(names: List[String]) -> Option[String] {
   }
 }
 
-test "views and lending" {
+test "views and mutable borrows" {
   let items = [1, 2, 3, 4]
   assert items[1..3] == [2, 3]
   assert tail(items) == [2, 3, 4]
@@ -446,14 +446,16 @@ test "views and lending" {
 
 A method that gives read access to a part returns a view (for example,
 `List.get(self, index: UInt64) -> Option[view Element]`). The caller keeps the
-receiver borrowed while the view is live. A *lending* method writes
-`lends mut` in place of `->` to give `mut` access to a place of its first
-parameter (for example, `Map.get_or_insert`). The lent part is usable **only within
-the current statement** (`error[ownership.lent_part_escapes]` if bound to a
-non-`Plain` `let`). Indexing a place (`names[0]`) yields a place, so
-`let first = names[0]` binds a view. A `let` viewing a temporary
-(`let middle = make_list()[1..4]`) extends the temporary's lifetime to the end
-of the block; `var` does not.
+receiver borrowed while the view is live. A method that gives mutable access
+returns a *mutable borrow* `mut T` or a wrapper such as `Option[mut T]` (for
+example, `Map.get_mut` or `Map.get_or_insert`). A mutable borrow can be bound
+with `let` (such as `let Some(entry) = mut map.get_mut(key) else { return }`)
+and keeps its borrowed arguments exclusively locked until its last use. It
+cannot be stored in `var`, in a collection, or in a `mut` parameter, and it
+cannot escape its owner (`error[ownership.borrow_escapes]`). Indexing a place
+(`names[0]`) yields a place, so `let first = names[0]` binds a view. A `let`
+viewing a temporary (`let middle = make_list()[1..4]`) extends the temporary's
+lifetime to the end of the block; `var` does not.
 
 ### Moving out of places and `match own`
 
@@ -1326,8 +1328,8 @@ elements require `Hash` (`derives Equal, Hash`).
 
 - Empty map literal is `[:]`; non-empty is `["http": 80]`. `ports[key] = v`
   inserts/replaces; `ports[key]` requires proof of membership; `get` returns
-  `Option`. `update` mutates in place via a callback; `get_or_insert` lends
-  `mut` for the statement. `for k, v in map` unpacks `map.Entry` tuple types;
+  `Option`. `get_mut` returns `Option[mut Value]`; `update` mutates in place
+  via a callback; `get_or_insert` returns `mut Value`. `for k, v in map` unpacks `map.Entry` tuple types;
   `keys()` and `values()` iterate one side.
 - Set literals use `[1, 2]` when a `Set` type is expected.
 - `standard.collections` also provides `deque.Deque`, `heap.Heap`,
@@ -2077,9 +2079,9 @@ test "cursors" {
 | Syntax | Trait | Key methods |
 |---|---|---|
 | `for x in xs` | `core.Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) -> view Element` |
-| `for x in mut xs` | `core.IterableMut` | `element_mut(mut self, position: UInt64) lends mut Element` |
+| `for x in mut xs` | `core.IterableMut` | `element_mut(mut self, position: UInt64) -> mut Element` |
 | `for x in own xs` | `core.IntoCursor` | `cursor(own self)` |
-| `xs[k]` | `core.Index` / `core.IndexMut` | `contains_key(self, key)`, `at(self, key) -> view Output`, `at_mut(mut self, key) lends mut Output` |
+| `xs[k]` | `core.Index` / `core.IndexMut` | `contains_key(self, key)`, `at(self, key) -> view Output`, `at_mut(mut self, key) -> mut Output` |
 | `xs[k] = v` | `core.IndexAssign` | Insert/update entry (as on `Map`) |
 
 `core.Iterable` automatically provides `map`, `filter`, and `fold`. Both
@@ -2137,30 +2139,31 @@ test "custom Index and Iterable" {
 }
 ```
 
-### Custom lending methods
+### Returning mutable borrows
 
-Write `lends mut T` in place of `-> T`, and lend a place of the first
-parameter, which is `mut`. A lent part is a place, never a constructed value.
-For read access, return a view instead. No code runs after the lend
-expression. In `ensures`, clauses mentioning `result` (without
-`final(result)`) hold when lending begins; `final(result)` refers to the lent
-part when the caller finishes with it, and all other clauses hold when the lend
-ends. Lending methods cannot be passed as function values.
+Write `-> mut T` (or a finite wrapper such as `-> Option[mut T]` or
+`-> (mut A, mut B)`) to return exclusive mutable access to a place inside one
+or more `mut` parameters. Callers can mutate the result directly or bind it
+with `let`. In `ensures`, `result` denotes the initial value of the borrowed
+place, `final(result)` (or `final(v)` for a destructured binding `v: mut T`)
+denotes its value when the borrow ends, and `self` denotes the post-borrow-end
+state.
 
 ```truss
 type Item(name: String, count: UInt64)
 type Shelf(items: List[Item])
 
-fn Shelf.first_item(mut self) lends mut Item
+fn Shelf.first_item(mut self) -> mut Item
   requires self.items.length() > 0
   ensures self.items.length() == old(self.items.length())
 {
   mut self.items[0]
 }
 
-test "custom lending method" {
+test "returning a mutable borrow" {
   var shelf = Shelf(items: [Item(name: "pen", count: 1)])
-  mut shelf.first_item().count = 5
+  let item = mut shelf.first_item()
+  item.count = 5
   assert shelf.items[0].count == 5
 }
 ```
@@ -2195,17 +2198,15 @@ test "tagged templates" {
 Reserved everywhere:
 
 ```text
-assert break capability concurrent continue cost decreases derives echo else
-ensures exists false fn for forall if impl in indirect internal invariant is law
-lends let match modifies mut opaque own proof provide public requires return
-self Self test theorem todo trait true type unless unreachable use uses var
-view when while with
+assert break concurrent continue echo else exists false fn for forall if in is
+let match mut own proof provide public return self Self todo true unreachable
+use var view while with
 ```
 
 Reserved for future use (compile error if written):
 
 ```text
-as async await const defer extern loop macro parallel static unsafe where
+async await defer unsafe
 ```
 
 Contextual keywords (ordinary identifiers elsewhere):

@@ -163,7 +163,7 @@ let rec check_name (state : State.state) (env : State.env) (value : Syntax.expre
   | Result_value -> (
       state.tables.resolutions.(value.id) <- Some Specification_value;
       match env.output with
-      | Some output -> Types.extract_result_type output
+      | Some output -> Types.strip_mut (State.normalize state output)
       | None -> State.raise_bug "`result` is named where nothing is returned")
   | Old | Identical | Final | Specification_function _ ->
       state.tables.resolutions.(value.id) <- Some Specification_value;
@@ -221,7 +221,7 @@ and check_field state (value : Syntax.expression) base_type (member : Syntax.nam
       (Unknown_field
          { at = Written member.id; base = State.make_shown state base_type; name = member.text })
   in
-  let base_type = Types.strip_view base_type in
+  let base_type = Types.strip_view (Types.strip_mut base_type) in
   match base_type with
   | Types.Named { path; arguments } -> (
       match Members.find_fields state.lookups path arguments with
@@ -260,10 +260,7 @@ and check_function_value state (env : State.env) (value : Syntax.expression) ~ca
   if instance.signature.is_proof_only && not env.specification then
     Types.Error
       (State.report_proof_only state (Proof_function_as_value { at = Written value.id; callee }))
-  else
-    match Types.make_function_type instance.signature with
-    | Some function_type -> instance.flatten (Types.Function function_type)
-    | None -> State.make_error_type state (Lending_function_value { at = Written value.id })
+  else instance.flatten (Types.Function (Types.make_function_type instance.signature))
 
 and check_static_member state env (value : Syntax.expression) type_ (member : Syntax.name) =
   let report_no_member list =

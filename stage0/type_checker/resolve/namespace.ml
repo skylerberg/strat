@@ -148,7 +148,8 @@ and resolve_argument scope ~spell ~parameters ~self (type_ : Syntax.type_express
           arguments = List.map (fun name -> Path.Parameter name) parameters;
           associated = [];
         }
-  | Self_type (Some _) | Associated _ | Function_type _ | Tuple_type _ | View_type _ | Type_error ->
+  | Self_type (Some _)
+  | Associated _ | Function_type _ | Tuple_type _ | View_type _ | Mut_type _ | Type_error ->
       Named
         {
           path = make_unresolved_path scope.file [ spell type_.id ];

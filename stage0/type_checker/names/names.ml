@@ -148,7 +148,7 @@ let list_generic_kinds (generics : Syntax.generic_parameter list) =
 
 let list_builtin_generics : Language.Builtin_type.t -> (string * generic_kind) list = function
   | Array -> [ ("Element", Type_kind); ("count", Value_kind) ]
-  | Storage | View -> [ ("Element", Type_kind) ]
+  | Storage | View | Mut -> [ ("Element", Type_kind) ]
   | Shared -> [ ("Value", Type_kind) ]
   | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64 | Bool
   | Character | Unit | Never | Integer | Handle ->

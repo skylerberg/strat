@@ -22,10 +22,8 @@ let resolve_call_signature state (callee : Mir.callee) =
   (path, Lowered.Item.make_code path instantiation, signature, substitution)
 
 let compute_result_type state (callee : Mir.callee) =
-  let path, _, signature, substitution = resolve_call_signature state callee in
-  match signature.output with
-  | Returns ty -> Monomorphic.ground state.context.monomorphic substitution ty
-  | Lends _ -> Definitions.raise_bug "%s does not return a value" (Path.show path)
+  let _, _, signature, substitution = resolve_call_signature state callee in
+  Monomorphic.ground state.context.monomorphic substitution signature.output
 
 let lower_call_with_places state (callee : Mir.callee) (places : Lowered.place list) ~destination
     ~site =

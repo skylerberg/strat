@@ -1,6 +1,6 @@
 type while_loop = {
   while_at : Source.origin;
-  while_clauses : Mir.loop_clause list;
+  while_clauses : Prover_tree.loop_clause list;
   changed : State.changed_part list;
   bind_parts : State.symbolic_state -> State.symbolic_state;
   test : State.symbolic_state -> (State.symbolic_state * Logic.term) option;
@@ -21,7 +21,7 @@ type iterable =
 
 type for_loop = {
   for_at : Source.origin;
-  for_clauses : Mir.loop_clause list;
+  for_clauses : Prover_tree.loop_clause list;
   iterable : iterable;
   element_type : Types.ty;
   lent_element : Types.ty option;
@@ -36,7 +36,7 @@ type for_loop = {
 }
 
 val keep_holding_clauses :
-  State.environment -> Query.t -> Mir.loop_clause list -> Mir.loop_clause list
+  State.environment -> Query.t -> Prover_tree.loop_clause list -> Prover_tree.loop_clause list
 
 val run_while_loop : State.symbolic_state -> while_loop -> State.symbolic_state option
 val run_for_loop : State.symbolic_state -> for_loop -> State.symbolic_state option

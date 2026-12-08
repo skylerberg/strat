@@ -36,6 +36,7 @@ let show_property : Types.property -> string = function
   | Copyable -> "is `Copyable`"
   | Plain -> "is `Plain`"
   | View -> "is a view"
+  | Holds_mut -> "holds a mutable borrow"
   | Holds_function -> "holds a function"
 
 let describe_recursion ~limit = function
@@ -709,6 +710,31 @@ let describe : Interface.t -> Nodes.description = function
                  "`%s` exists only in proofs and has no representation in code that runs, so it is \
                   not the type of a constant. Use a `proof fn` instead."
                  (Types.show type_)))
+  | Misplaced_mut { at = origin; place } ->
+      make Misplaced_mut (Build.at origin)
+        (say
+           (match place with
+           | Nested_mut -> "A mutable borrow cannot borrow another mutable borrow."
+           | Mut_view -> "A mutable borrow cannot borrow a view, which is read-only."
+           | Mut_in_container type_ ->
+               Printf.sprintf
+                 "`%s` cannot hold a mutable borrow. A mutable borrow may live only in locals, \
+                  tuples, and finite wrappers such as `Option` or `Result`."
+                 (Types.show type_)
+           | Mut_in_indirect_variant variant ->
+               Printf.sprintf
+                 "Indirect variant `%s` cannot hold a mutable borrow, which would allow an \
+                  unbounded chain of borrows."
+                 variant
+           | Mut_in_parameter ->
+               "A wrapped mutable borrow cannot be a parameter type. Take a `mut` parameter \
+                directly instead."
+           | Mut_in_capability_method ->
+               "A capability method cannot return a mutable borrow: the caller cannot see the \
+                implementation's state."
+           | Mut_in_proof_function ->
+               "A `proof fn` cannot return a mutable borrow: a `proof fn` never runs."
+           | Mut_in_constant -> "A constant cannot have a mutable borrow type."))
   | Not_granted { at = origin; granted; package; capability } ->
       {
         code = Capabilities Not_granted;

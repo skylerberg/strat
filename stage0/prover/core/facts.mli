@@ -13,8 +13,8 @@ val raise_bug : ('a, unit, string, 'b) format4 -> 'a
 val list_method_type_arguments :
   Types.trait_reference -> self_type:Types.ty -> Types.argument list -> Types.argument list
 
-val read_parameter_name : Mir.parameter -> string
-val list_clauses : Mir.requirement list -> Mir.formula list
+val read_parameter_name : Prover_tree.parameter -> string
+val list_clauses : Prover_tree.requirement list -> Prover_tree.formula list
 val declare_value_symbol : State.symbolic_state -> Logic.symbol -> Logic.sort -> Logic.term
 val declare_fresh : State.symbolic_state -> string -> Logic.sort -> Logic.term
 val close_over_binders : State.symbolic_state -> Logic.term -> Logic.term option

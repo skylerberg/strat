@@ -37,7 +37,7 @@ type code = {
   definition : Path.t;
   written : written option;
   enclosing_impl : Path.t option;
-  result : Types.result;
+  result : Types.ty;
   substitution : Types.substitution;
   uses : Types.capability_set;
   assumed : Path.t list;
@@ -153,25 +153,16 @@ let remove_assumed context substitution ~assumed (uses : Types.capability_set) =
          | _ -> true)
        (Types.list_capabilities uses))
 
-let classify_result context substitution (result : Types.result) =
+let classify_result context substitution (result : Types.ty) =
   match result with
-  | Returns Never -> (Convention.Nothing, false)
-  | Returns ty ->
+  | Never -> (Convention.Nothing, false)
+  | ty ->
       ( Convention.classify_result context.env
           (Monomorphic.ground context.monomorphic substitution ty),
         true )
-  | Lends ty ->
-      let part = Monomorphic.ground context.monomorphic substitution ty in
-      ( (if Memory_layout.has_zero_size context.env part then Convention.Nothing
-         else Convention.Returned (Pointer { target = Value part; writable = true })),
-        true )
-
-let list_lending_parameters (result : Types.result) : Lowered.ty list =
-  match result with Lends _ -> [ Raw (Pointer Opaque) ] | Returns _ -> []
 
 let make_c_signature context substitution ~(parameters : (Language.Mode.t * Types.ty) list)
-    ?(uses = Types.no_capabilities) (result : Types.result) : Lowered.signature * Convention.result
-    =
+    ?(uses = Types.no_capabilities) (result : Types.ty) : Lowered.signature * Convention.result =
   let ground ty = Monomorphic.ground context.monomorphic substitution ty in
   let result_ty, returns = classify_result context substitution result in
   let written =
@@ -182,8 +173,7 @@ let make_c_signature context substitution ~(parameters : (Language.Mode.t * Type
   let evidence =
     List.map (fun _ -> Convention.evidence) (list_evidence context substitution uses)
   in
-  let lending = list_lending_parameters result in
-  (Convention.make_signature ~returns (written @ evidence @ lending) result_ty, result_ty)
+  (Convention.make_signature ~returns (written @ evidence) result_ty, result_ty)
 
 let list_interface_parameters (signature : Types.signature) =
   Option.to_list signature.receiver

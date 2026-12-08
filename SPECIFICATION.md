@@ -14,7 +14,7 @@ gives the reasons for these rules.
 - [Values and ownership](#values-and-ownership): [Parameter modes](#parameter-modes), [Copying](#copying), [Views](#views)
 - [Constants](#constants)
 - [Functions](#functions): [Calls and arguments](#calls-and-arguments), [Explicit type arguments](#explicit-type-arguments), [Clauses](#clauses), [Conditions](#conditions), [Changed parts](#changed-parts), [Termination](#termination), [Cost clauses](#cost-clauses), [Function types](#function-types), [Capability parameters](#capability-parameters), [Callback contracts](#callback-contracts)
-- [Methods](#methods): [Lending methods](#lending-methods), [Cursors](#cursors)
+- [Methods](#methods): [Mutable borrows](#mutable-borrows), [Cursors](#cursors)
 - [Statements and blocks](#statements-and-blocks): [Patterns](#patterns), [`match`](#match), [`is`](#is), [`let ... else`](#let--else), [Updating records](#updating-records), [Lambdas](#lambdas), [Errors](#errors), [Loops](#loops), [Ranges](#ranges), [Collection literals](#collection-literals), [Indexing](#indexing)
 - [Expressions](#expressions): [Operators](#operators), [Integers](#integers), [Floats](#floats)
 - [Failure](#failure)
@@ -111,17 +111,15 @@ pattern, `Circle` is therefore a constructor and `radius` a binding.
 Reserved everywhere:
 
 ```text
-assert break capability concurrent continue cost decreases derives echo else
-ensures exists false fn for forall if impl in indirect internal invariant is law
-lends let match modifies mut opaque own proof provide public requires return
-self Self test theorem todo trait true type unless unreachable use uses var
-view when while with
+assert break concurrent continue echo else exists false fn for forall if in is
+let match mut own proof provide public return self Self todo true unreachable
+use var view while with
 ```
 
 Reserved for later use, and an error if written:
 
 ```text
-as async await const defer extern loop macro parallel static unsafe where
+async await defer unsafe
 ```
 
 These words are not reserved. Each has its meaning only where this table
@@ -129,6 +127,19 @@ says, and is an ordinary name elsewhere:
 
 | Words | Meaning |
 |---|---|
+| `internal` | Before a definition: package-wide visibility (see [Visibility](#visibility)) |
+| `opaque` | After `public`: an opaque type definition (see [Visibility](#visibility)) |
+| `type`, `tuple` | A type definition, an associated type in a `trait`, or an associated type definition in an `impl` (`tuple` before `type` declares a tuple type) |
+| `indirect` | Before a variant constructor: an indirect variant (see [Recursive types](#recursive-types)) |
+| `trait` | A trait definition |
+| `law` | Inside a `trait`: a law declaration |
+| `impl` | A trait or capability implementation |
+| `capability` | A capability definition, an associated capability set in a `trait` or `impl`, or after `impl` before a capability path |
+| `test` | A top-level test definition |
+| `theorem` | A top-level theorem definition |
+| `uses`, `requires`, `ensures`, `decreases`, `modifies`, `cost` | Clauses on a function, method, theorem, lambda (`modifies`), loop (`decreases`, `cost`), type (`cost potential`), `test` (`uses`), `impl capability` (`uses`), `law` (`requires`), or parenthesized function type |
+| `invariant`, `derives` | Clauses on a type definition (`invariant`, `derives`) or a loop (`invariant`) |
+| `when`, `unless` | Conditions on a clause (`when`) or on a capability in `uses` (`unless`) |
 | `amortized`, `expected`, `time`, `allocations`, `allocated_bytes`, `calls`, `O`, `potential` | The fixed words of a `cost` clause |
 | `time(...)`, `allocations(...)`, `allocated_bytes(...)`, `calls(...)` | The cost functions, inside a `cost` bound |
 | `log(...)`, `power(...)` | Functions on exact integers, inside a specification |
@@ -137,17 +148,15 @@ says, and is an ordinary name elsewhere:
 | `identical(a, b)` | Whether two values of the same type are identical, inside a specification |
 | `visited` | In a `for` loop's clauses, the `Sequence` of values from prior iterations |
 | `captures` | In the `modifies` of a parameter's function type, the variables that the argument captures |
-| `final(result)` | In a lending method's `ensures`, the lent part as the caller left it |
+| `final(e)` | In a specification, the final value of a mutable borrow `e` (of type `mut T`) when the borrow ends |
 | `by`, `bit_vector`, `evaluation` | After an `assert` condition: `assert condition by bit_vector`, `assert condition by evaluation` |
 | `generic` | In a `uses` list, before a capability parameter name |
-| `tuple` | Before `type`: a tuple type (see [Tuple types](#tuple-types)) |
+| `transparent` | Before `proof fn`: a `proof fn` whose body is exposed as an `ensures` clause (see [Writing specifications](#writing-specifications)) |
 
-A parameter cannot be named `result`, a lending method's parameter cannot be
-named `final`, and no function can be named `old` or `identical`. The
-keyword `ensures` may also follow `.`, where `visit.ensures(...)` names a
-callback's postcondition (see [Callback contracts](#callback-contracts)). In
-`fn wait(time: Duration) cost time O(time.seconds())`, the second `time` is
-the resource and the third is the parameter.
+A parameter cannot be named `result`, a function returning a mutable borrow
+cannot name a parameter `final`, and no function can be named `old` or
+`identical`. In `fn wait(time: Duration) cost time O(time.seconds())`, the
+second `time` is the resource and the third is the parameter.
 
 Inside a `cost` bound, `log`, `power`, and the cost functions always refer
 to the table entries above. In any other specification, a local or module
@@ -295,19 +304,20 @@ end a statement and the token after it can begin one, outside `(` and `[`:
      `todo`, `unreachable`, `break`, `continue`, `return`;
    - the first token after it **can begin a statement**: a name, `_`, a
      number or string literal, `(`, `[`, `{`, `-`, `!`, `~`, a reserved word,
-     or one of the keywords `assert`, `break`, `capability`, `concurrent`,
-     `continue`, `echo`, `exists`, `false`, `fn`, `for`, `forall`, `if`,
-     `impl`, `internal`, `law`, `let`, `match`, `mut`, `own`, `proof`,
-     `provide`, `public`, `return`, `self`, `Self`, `test`, `theorem`,
-     `todo`, `trait`, `true`, `type`, `unreachable`, `use`, `var`, `while`.
+     or one of the keywords `assert`, `break`, `concurrent`, `continue`,
+     `echo`, `exists`, `false`, `fn`, `for`, `forall`, `if`, `let`, `match`,
+     `mut`, `own`, `proof`, `provide`, `public`, `return`, `self`, `Self`,
+     `todo`, `true`, `unreachable`, `use`, `var`, `while`.
 3. Several line feeds in a row produce at most one `NEWLINE`.
 4. At the end of the file, a `NEWLINE` follows the last token if it can end a
    statement.
 
 So no `NEWLINE` comes before a closing `}`, and statements, arms, and members
-are separated by `NEWLINE`s. A `NEWLINE` before a `{` that must open a body
-is ignored. A line that starts with `.`, `else`, a clause keyword, `when`,
-`unless`, or a binary operator other than `-` continues the line before:
+are separated by `NEWLINE`s. A `NEWLINE` before a `{` that must open a body,
+or before a clause (`uses`, `requires`, `ensures`, `decreases`,
+`modifies`, `cost`, `invariant`, `derives`, `when`, `unless`) in a header, is
+ignored. A line that starts with `.`, `else`, `is`, `with`, or a binary
+operator other than `-` continues the line before:
 
 ```truss
 let active_names = users
@@ -496,6 +506,7 @@ type Expression =
 ```ebnf
 type           = path_type
                | "view" type
+               | "mut" type
                | "Self" [ "." UPPER_NAME ]
                | UPPER_NAME "." UPPER_NAME
                | function_type
@@ -912,7 +923,7 @@ public let word: Regex = Regex"[a-z]+"
 ## Functions
 
 ```ebnf
-function      = [ "proof" ] "fn" function_name [ generics ] parameters [ result ]
+function      = [ [ "transparent" ] "proof" ] "fn" function_name [ generics ] parameters [ result ]
                 { clause } body ;
 function_name = LOWER_NAME | member_head "." LOWER_NAME ;
 member_head   = UPPER_NAME [ generics ] ;
@@ -923,7 +934,7 @@ parameter     = [ mode ] "self"
               | LOWER_NAME ":" [ mode ] type [ "=" expression ] ;
 mode          = "mut" | "own" ;
 
-result        = "->" type | "lends" "mut" type ;
+result        = "->" type ;
 body          = block ;
 ```
 
@@ -1206,7 +1217,7 @@ fn Reader.start_word(mut self) -> UInt64
 - **Any `mut` parameter omitted from `modifies` (or when `modifies` is
   absent) may change completely.**
 - **The body may mutate only the listed parts.** Assignments, `mut`
-  arguments, `mut` bindings, `mut` loop variables, and `mut` lends mutate
+  arguments, `mut` bindings, `mut` loop variables, and mutable borrows mutate
   their target places (or the parts listed in a callee's `modifies`).
   A call that is passed a lambda mutates the whole of each variable that the
   lambda's `modifies` lists, so a method whose lambda lists `self` changes
@@ -1501,9 +1512,7 @@ fn List[Element].push(mut self, item: own Element)
 #### Expected costs
 
 ```truss
-proof fn parity(value: UInt64) -> Integer
-  ensures result == value % 2
-{
+transparent proof fn parity(value: UInt64) -> Integer {
   value % 2
 }
 
@@ -1806,58 +1815,56 @@ fn List[Element].zip[Other](self, other: List[Other]) -> Zipped[Element, Other]
 - **Truss has no overloading.** Every method on a type or trait has a unique
   name.
 
-### Lending methods
+### Mutable borrows
 
-A *lending* method declares `lends mut` instead of `->` to lend its caller
-`mut` access to a place of its first parameter for the rest of the caller's
-statement.
+A *mutable borrow* type `mut T` gives exclusive mutable access to a place of
+type `T`, without lifetime annotations. A function or method returns `mut T`,
+or a finite wrapper containing `mut T` such as `Option[mut T]`,
+`Result[mut T, E]`, or `(mut A, mut B)`, using ordinary `->` return syntax.
 
 ```truss
-fn Grid.cell(mut self, position: Position) lends mut Cell {
+fn Grid.cell(mut self, position: Position) -> mut Cell {
   mut self.cells[position.row * self.width + position.column]
 }
 
 mut grid.cell(position).visit()
 ```
 
-- **A lending method takes its first parameter `mut` and lends a place of
-  it,** written `mut part`, or a place that a lending call on it lends. It
-  never lends a part of an owned local or of another parameter, which would
-  dangle once the method returns.
-- **A lent part is a place, never a value.** A lending method cannot lend a
-  constructed record or variant, a literal, or the value a call returns:
-  the caller's changes to such a value would be written nowhere. Lend each
-  place from a method of its own, or return the value with `->`.
-- **`lends` without `mut` is an error.** A method gives read access to a
-  part by returning a view, as in `-> view Cell` or `-> Option[view Cell]`
-  ([Views](#views)).
-- **No code in the method runs after it lends.** Owned locals of the method
-  are dropped when it lends, before the caller uses the lent part.
-- **The lend lasts for the rest of the caller's statement,** even if the
-  statement exits early.
-- **In an `if` or `while` condition, the lend ends after the condition** if
-  every variable bound by the condition is a copy (a non-view `Plain`
-  binding without `mut`), allowing the guarded block to use the receiver.
-  Otherwise the lend lasts through the then-block or loop body. A lend
-  never extends into an `else` block.
-- **In `match`, each arm decides independently** using the scrutinees,
-  patterns, and guard as the condition and the arm body as the guarded
-  block. A scrutinee's lend stays active while testing arms; a failing guard
-  ends its lends before testing the next arm.
-- **While lent, the entire receiver is borrowed:** the statement cannot use
-  the receiver elsewhere, which prevents a data race on the lent part.
-  Disjoint elements or ranges of the same `List` or `Array` may be lent
-  simultaneously when the prover verifies non-overlap.
-- The lent part is mutated without repeating `mut`.
-- **A lent part cannot be kept:** it cannot be moved, returned, stored, or
-  bound with `let` except by copying it.
-- **A lending method cannot be named as a function value.**
+- **A mutable borrow is created from a mutable place** with `mut place`, or
+  returned by a call whose return type holds `mut T`.
+- **A mutable borrow can be bound with `let`**, directly (`let cell = mut grid.cell(pos)`)
+  or by destructuring a wrapper (`let Some(entry) = mut map.get_mut(key) else { return }`).
+  A `let` binding of type `mut T` behaves like a `mut` parameter: fields and
+  the value itself are read and mutated through it (`entry.count = 5`,
+  `entry = replacement`), and it can be reborrowed with `mut entry`.
+- **A mutable borrow cannot be stored in `var`, in a collection or array, in
+  `Shared`, in an `indirect` variant, in a constant, or in a parameter type**
+  (use top-level `x: mut T` for a `mut` parameter). Nested `mut mut T` and
+  `mut view T` are errors.
+- **A mutable borrow cannot escape its referent's scope.** A function returning
+  a type holding `mut T` may borrow only from its `mut` parameters (in any
+  position), never from owned locals, owned parameters, or temporaries, which
+  would dangle on return.
+- **While a mutable borrow is live (until its last use), its borrowed place is
+  exclusively locked:** no other access may read or mutate an overlapping
+  place, preventing aliasing and data races. Disjoint fields of a record or
+  tuple, and disjoint elements of a `List` or `Array` (when proven distinct),
+  may be borrowed simultaneously.
+- **A call returning a type holding `mut T` borrows all of its `mut` arguments**
+  (narrowed by any `modifies` clause on the callee) for as long as the returned
+  borrow remains live.
+- **No code in the callee runs after it returns.** Owned locals of the callee
+  are dropped before the caller uses the returned borrow.
+- **Functions returning `mut T` are ordinary functions** and may be passed as
+  function values (such as `fn(mut Shelf) -> mut Item`), except capability
+  methods and `proof fn` definitions, which cannot return a type holding
+  `mut T`.
 
-#### Contracts of lending methods
+#### Contracts of mutable borrows
 
 ```truss
 impl core.IterableMut for List[Element] {
-  fn element_mut(mut self, position: UInt64) lends mut Element
+  fn element_mut(mut self, position: UInt64) -> mut Element
     requires position < self.count()
     ensures identical(result, old(self.model())[position])
     ensures identical(self.model(), old(self.model()).update(position, value: final(result)))
@@ -1867,18 +1874,14 @@ impl core.IterableMut for List[Element] {
 }
 ```
 
-- **An `ensures` mentioning `result` without `final(result)` holds at the
-  point of the lend:** `result` is the lent part, and parameter names refer
-  to their values at that point (callers know other `mut` parameters only
-  via `old`).
-- **Every other `ensures` holds when the lend ends,** describing the
-  receiver after the caller finishes mutating the lent part. Other `mut`
-  parameters in such clauses still refer to their values at the point of
-  the lend (not later writes by the caller).
-- **`final(result)` denotes the lent part when the lend ends** (while
-  `result` still denotes the part as initially lent).
-- **Callers must restore the invariant of any `mut`-lent part before the
-  lend ends.**
+- **In `ensures`, `result` (or any binding of type `mut T`) denotes the value
+  at borrow creation, and `final(e)` denotes its value when the borrow ends**
+  (prophecy encoding).
+- **`self` and other `mut` parameters in `ensures` denote their state after
+  the returned borrow ends** (incorporating `final(...)` writes made by the
+  caller). All `ensures` clauses hold together in one post-state.
+- **Callers must restore the type invariant of a mutably borrowed value before
+  the borrow ends.**
 
 ### Cursors
 
@@ -2529,8 +2532,8 @@ if         = "if" expression block [ "else" ( if | block ) ] ;
   operators combine only with themselves, `&&` and `||` do not mix,
   comparisons, `is`, ranges, and `==>` do not chain, and `!` cannot be the
   left operand of `is`. Each of those needs parentheses.
-- `return` and `echo` take everything after them. A `{` right after
-  `return`, on the same line, starts the returned value.
+- `return` and `echo` take everything after them. A `{` or contextual
+  keyword right after `return`, on the same line, starts the returned value.
 - The brackets after a name in an expression hold expressions, which cover
   type names and their arguments but not function types.
 
@@ -2893,7 +2896,8 @@ ASCII byte, checked at compile time with no interpolation.
 ```ebnf
 trait        = "trait" UPPER_NAME [ generics ] [ ":" bound ]
                "{" lines(trait_member) "}" ;
-trait_member = signature [ body ]
+trait_member = [ "proof" ] signature [ body ]
+             | "transparent" "proof" signature body
              | "type" UPPER_NAME [ ":" bound ]
              | "capability" UPPER_NAME
              | "law" LOWER_NAME parameters { "requires" expression } block ;
@@ -2904,7 +2908,7 @@ impl_member     = function_member
                 | "type" UPPER_NAME "=" type
                 | "capability" UPPER_NAME "=" capability_use { "," capability_use }
                 | "proof" LOWER_NAME block ;
-function_member = signature body ;
+function_member = [ [ "transparent" ] "proof" ] signature body ;
 ```
 
 ```truss
@@ -3244,7 +3248,7 @@ theorem sorted_up_to(items: List[Int64], last: UInt64)
 
 - Callers always reason about callees through their contracts alone, never
   their bodies (for functions, type methods, trait methods, and `impl`
-  methods).
+  methods); a `transparent proof fn` exposes its body as an `ensures` clause.
 - An `impl`'s laws and restated subtrait clauses are proven from the
   contracts of its type's methods.
 - A derived `Ordered` exposes its comparison definition in its `ensures`.
@@ -3357,9 +3361,15 @@ A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
 - A `proof fn` (including a `proof fn` method in a trait or `impl`) is never
   compiled, is callable and usable as a value only in specifications and
   proofs, and has a specification as its body. A `proof fn` cannot declare
-  `uses`, `cost`, `modifies`, `lends mut`, or `mut`/`own` parameters. A trait
+  `uses`, `cost`, `modifies`, a return type holding `mut`, or `mut`/`own` parameters. A trait
   method and its `impl` method must agree on `proof fn`, except in an `impl`
   for a proof-only type such as `Sequence`, where every method is `proof fn`.
+- A `transparent proof fn` requires a body and exposes its body, with `proof`
+  blocks removed, as an implicit `ensures identical(result, body)` clause. The
+  implicit clause obeys the same visibility and opacity rules as a written
+  `ensures`. A trait method and its `impl` method need not agree on
+  `transparent`; an `impl` overriding a provided `transparent proof fn` must
+  prove its result matches the trait's body.
 - Runtime declarations (`fn`, `let` constants, and `type` fields) and runtime
   bodies cannot mention proof-only types (`Integer`, `Sequence`, `FiniteSet`,
   `FiniteMap`, or types containing them such as `List[Integer]`).

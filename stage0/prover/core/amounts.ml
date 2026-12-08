@@ -25,7 +25,7 @@ let compute_amount_within (symbolic_state : State.symbolic_state) (counter : Cos
   | At_most | Exactly -> declare_bounded_amount symbolic_state bound
 
 let compute_promised_amount (symbolic_state : State.symbolic_state) (counter : Costs.counter)
-    (bound : Mir.bound) ~evaluate ~is_recursive_call ~exact_target =
+    (bound : Prover_tree.bound) ~evaluate ~is_recursive_call ~exact_target =
   match (bound, counter.counting) with
   | Order_of amount, Units ->
       let amount = evaluate amount in
@@ -170,13 +170,13 @@ let compute_callee_amount ?(method_cost : (Language.Metric.t -> Logic.term) opti
           if counter.counting = Units then clauses.costs @ clauses.expected_costs else clauses.costs
         in
         List.filter_map
-          (fun (cost : Mir.cost) ->
+          (fun (cost : Prover_tree.cost) ->
             if Costs.is_same_resource cost ~locals:symbolic_state.locals counter then
               Some (symbolic_state, cost)
             else None)
           all_costs
       in
-      let compute_amount ((symbolic_state : State.symbolic_state), (cost : Mir.cost)) =
+      let compute_amount ((symbolic_state : State.symbolic_state), (cost : Prover_tree.cost)) =
         let exact_target =
           match (cost.resource, counter.resource) with
           | Calls (Capability _), Calls (Capability_method _) -> false
@@ -360,11 +360,11 @@ let compute_construction_amount (environment : State.environment) (ty : Types.ty
 let make_static_state (symbolic_state : State.symbolic_state) source ~substitution =
   State.make_clause_state (State.enter_top_level symbolic_state) source ~substitution
 
-let is_static ~has_own_generics (amount : Mir.formula) =
+let is_static ~has_own_generics (amount : Prover_tree.formula) =
   if has_own_generics then Option.is_some (Contracts.find_integer_literal amount)
   else
     let reads_a_parameter = ref false in
-    Mir.iter_formula_places
+    Prover_tree.iter_formula_places
       (fun _ (place : Mir.place) ->
         match place.root with
         | Local local when List.mem local amount.parameters -> reads_a_parameter := true
@@ -373,7 +373,7 @@ let is_static ~has_own_generics (amount : Mir.formula) =
     (not !reads_a_parameter)
     && not
          (Contracts.mentions_specification amount (function
-           | Result | Entry _ | Visited | Final_result | Ghost _ -> true
+           | Result | Entry _ | Visited | Final _ | Ghost _ -> true
            | Identical _ | Applied _ | Method_cost _ | Map _ | Quantified _ | Ghost_call _ -> false))
 
 let find_static_bound (symbolic_state : State.symbolic_state) (metric : Language.Metric.t)
@@ -384,7 +384,7 @@ let find_static_bound (symbolic_state : State.symbolic_state) (metric : Language
     if counter.counting = Units then clauses.costs @ clauses.expected_costs else clauses.costs
   in
   List.find_map
-    (fun (cost : Mir.cost) ->
+    (fun (cost : Prover_tree.cost) ->
       if
         (not (Costs.is_same_resource cost ~locals:Locals.empty counter))
         || not
@@ -440,9 +440,9 @@ let find_body_cost (symbolic_state : State.symbolic_state) (metric : Language.Me
     ( has_mut_parameter || symbolic_state.environment.lookups.list_recursion_group path <> [],
       signature.output,
       Contracts.find_source symbolic_state.environment.lookups path,
-      Mir.read_code symbolic_state.environment.lookups.mir path )
+      Prover_tree.read_code symbolic_state.environment.lookups.mir path )
   with
-  | false, Types.Returns declared_output, Some (source, _, _), Some { form = code; _ } -> (
+  | false, declared_output, Some (source, _, _), Some { form = code; _ } -> (
       let counter = Costs.make_operand_counter metric in
       let base = make_static_state symbolic_state source ~substitution in
       let result_type = Types.substitute_erased substitution declared_output in
@@ -683,7 +683,7 @@ let spend_contract_call (after : State.symbolic_state) (site : Invocation.site) 
     List.concat_map
       (fun (clauses : State.clauses) ->
         List.filter
-          (fun (cost : Mir.cost) -> cost.resource = Metric metric)
+          (fun (cost : Prover_tree.cost) -> cost.resource = Metric metric)
           (clauses.costs @ clauses.expected_costs))
       declared_clauses
   in

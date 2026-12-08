@@ -457,7 +457,7 @@ and check_lambda ~(check_expression : State.check_expression) (state : State.sta
       (List.combine parameters annotations)
       function_type.parameters;
     let return_type = function_type.return_type in
-    let lambda_env = { env with output = Some (Returns return_type) } in
+    let lambda_env = { env with output = Some return_type } in
     let body_type =
       Statements.check_block_value ~check_expression state lambda_env ~expected:return_type body
     in
@@ -613,12 +613,24 @@ and join state env ~expected branches =
           first)
 
 and match_ ~(check_expression : State.check_expression) state env ?expected scrutinees arms =
+  let check_scrutinee (scrutinee : Syntax.expression) =
+    match scrutinee.kind with
+    | Mode (Mut, inner) when Option.is_none (Places.find_keyword_operation inner) ->
+        let checked = check_expression state env inner in
+        let actual = Modes.read_mutated_type state inner checked in
+        State.record state scrutinee actual;
+        Modes.check_keyword_operand state env ~keyword:scrutinee ~mutates:true inner;
+        actual
+    | _ ->
+        let checked = check_expression state env scrutinee in
+        Types.strip_mut (State.normalize state checked)
+  in
   let types =
     List.map
       (fun (scrutinee : Syntax.expression) ->
         ( scrutinee,
           Solver.run_in_statement state env (Written scrutinee.id) (fun () ->
-              check_expression state env scrutinee) ))
+              check_scrutinee scrutinee) ))
       scrutinees
   in
   let branch_types =

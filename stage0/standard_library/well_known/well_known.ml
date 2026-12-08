@@ -452,7 +452,7 @@ let locate_builtin_module : Language.Builtin_type.t -> Path.module_ = function
   | Float32 | Float64 -> Path.make_standard_module [ "numbers"; "floats" ]
   | Array -> Path.make_standard_module [ "list"; "array" ]
   | Character -> Path.make_standard_module [ "text"; "character" ]
-  | Bool | Unit | Never | Integer | Storage | View | Handle | Shared ->
+  | Bool | Unit | Never | Integer | Storage | View | Mut | Handle | Shared ->
       Path.make_standard_module [ "core" ]
 
 let locate_home_module path =

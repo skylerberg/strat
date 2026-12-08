@@ -10,18 +10,24 @@ val checked_elaborated : Interface.Environment.elaborated_interface Tracker.view
 val type_facts : Interface.Environment.type_facts Tracker.fact
 val signature_check : unit Tracker.fact
 
-type contract = { checked : Infer.contract; mir : Mir.contract_part }
+type contract = {
+  checked : Infer.contract;
+  mir : Prover_tree.contract_part;
+  default_graphs : Mir.code Mir.default list;
+}
 
 val contract : contract Tracker.fact
 val checked_contract : Infer.contract Tracker.view
-val contract_mir : Mir.contract_part Tracker.view
+val default_graphs : Mir.code Mir.default list Tracker.view
+val contract_mir : Prover_tree.contract_part Tracker.view
 
-type checked_body = { checked : Infer.checked; mir : Mir.body_part }
+type checked_body = { checked : Infer.checked; graph : Mir.body_part; tree : Prover_tree.body_part }
 
 val body : checked_body Tracker.fact
 val checked_body : Infer.checked Tracker.view
 val body_form : Core.t Tracker.view
-val body_mir : Mir.body_part Tracker.view
+val body_graph : Mir.body_part Tracker.view
+val body_tree : Prover_tree.body_part Tracker.view
 
 val ownership_modes :
   ((Syntax.id * Language.Mode.t) list * (Source.node_id * Source.node_id) list) Tracker.view

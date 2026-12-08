@@ -31,8 +31,8 @@ let rec try_ ~(check_expression : State.check_expression) state env (value : Syn
   let inner_type = Conversions.read_checked_head ~check_expression state env inner in
   let output =
     match env.output with
-    | Some (Returns output) -> Some (Conversions.read_expected_head state output)
-    | _ -> None
+    | Some output -> Some (Conversions.read_expected_head state output)
+    | None -> None
   in
   match (inner_type, output) with
   | ( Types.Named { path; arguments = [ Types.Type ok; Types.Type error ] },
@@ -121,10 +121,20 @@ and check_literal_operands state ~left ~right =
 
 and is_hole state type_ = State.resolve state type_ = Types.Hole
 
+and deref_operand (state : State.state) (operand : Syntax.expression) type_ =
+  match Types.find_mut_inner (Conversions.read_actual_head state operand type_) with
+  | Some inner ->
+      state.tables.conversions.(operand.id) <-
+        state.tables.conversions.(operand.id) @ [ (Tables.Deref_mut, inner) ];
+      inner
+  | None -> type_
+
 and check_operands ~(check_expression : State.check_expression) state env (left : Syntax.expression)
     (right : Syntax.expression) =
-  let left_type = check_expression state env left in
-  let right_type = check_expression state env ~expected:left_type right in
+  let left_type = deref_operand state left (check_expression state env left) in
+  let right_type =
+    deref_operand state right (check_expression state env ~expected:left_type right)
+  in
   if is_hole state left_type || is_hole state right_type then None else Some (left_type, right_type)
 
 and is_string state (operand : Syntax.expression) type_ =
@@ -139,15 +149,17 @@ and check_binary ~(check_expression : State.check_expression) state (env : State
       Conversions.check_against_type ~check_expression state env right Types.bool;
       Types.bool
   | Operation (Bitwise _) ->
-      let left_type = check_expression state env ?expected left in
-      let right_type = check_expression state env ~expected:left_type right in
+      let left_type = deref_operand state left (check_expression state env ?expected left) in
+      let right_type =
+        deref_operand state right (check_expression state env ~expected:left_type right)
+      in
       check_literal_operands state ~left:left_type ~right:right_type;
       if not (State.unify state left_type right_type) then
         Failures.report_mismatch state (Written right.id) ~expected:left_type ~actual:right_type;
       infer_bitwise_result state (Written value.id) left_type
   | Operation (Shift _) ->
-      let left_type = check_expression state env ?expected left in
-      let right_type = check_expression state env right in
+      let left_type = deref_operand state left (check_expression state env ?expected left) in
+      let right_type = deref_operand state right (check_expression state env right) in
       infer_shift_result state ~left:(Core.Written left.id, left_type)
         ~right:(Core.Written right.id, right_type)
   | Comparison comparison -> (

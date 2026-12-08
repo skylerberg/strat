@@ -6,9 +6,10 @@ let check_calls_earlier (symbolic_state : State.symbolic_state) index ghost_func
           "`%s`: ghost function %d calls ghost function %d, which is not declared before it"
           (Names.show_key symbolic_state.source.key)
           index callee)
-    (Mir.list_ghost_calls ghost_function)
+    (Prover_tree.list_ghost_calls ghost_function)
 
-let read_with_arguments (symbolic_state : State.symbolic_state) (formula : Mir.formula) arguments =
+let read_with_arguments (symbolic_state : State.symbolic_state) (formula : Prover_tree.formula)
+    arguments =
   if List.length formula.parameters <> List.length arguments then
     Facts.raise_bug "`%s`: a ghost function's formula takes %d parameters, and the call gives %d"
       (Names.show_key symbolic_state.source.key)
@@ -23,14 +24,16 @@ let read_each_ensured (symbolic_state : State.symbolic_state) ensures arguments 
 let read_ensures symbolic_state ensures arguments ~result =
   Logic.conjunction (List.map snd (read_each_ensured symbolic_state ensures arguments ~result))
 
-let reject_fresh_values (symbolic_state : State.symbolic_state) mark (formula : Mir.formula) term =
+let reject_fresh_values (symbolic_state : State.symbolic_state) mark (formula : Prover_tree.formula)
+    term =
   if Query.mentions_fresh_since symbolic_state.query mark term then
     Facts.raise_unsupported (Facts.locate symbolic_state formula.origin) Ghost_function_definition
 
 let make_parameters (symbolic_state : State.symbolic_state) sorts =
   List.map (fun sort -> (Query.make_fresh_name symbolic_state.query "ghost_parameter", sort)) sorts
 
-let define (symbolic_state : State.symbolic_state) symbol ~sorts ~result_sort (body : Mir.formula) =
+let define (symbolic_state : State.symbolic_state) symbol ~sorts ~result_sort
+    (body : Prover_tree.formula) =
   let parameters = make_parameters symbolic_state sorts in
   let inputs = List.map (fun (parameter, _) -> Logic.Symbol parameter) parameters in
   let mark = Query.mark symbolic_state.query in
@@ -50,8 +53,8 @@ let define (symbolic_state : State.symbolic_state) symbol ~sorts ~result_sort (b
         (Logic.forall ~trigger:[ applied ]
            (parameters, Logic.( ==> ) (Logic.conjunction facts) (Logic.equal applied defined)))
 
-let oblige_witness (symbolic_state : State.symbolic_state) ~types ~ensures ~(witness : Mir.formula)
-    ~reason =
+let oblige_witness (symbolic_state : State.symbolic_state) ~types ~ensures
+    ~(witness : Prover_tree.formula) ~reason =
   let arguments =
     List.map
       (fun ty ->
@@ -91,10 +94,10 @@ let assume_ensures (symbolic_state : State.symbolic_state) symbol ~types ~sorts 
            (Logic.conjunction (are_valid :: facts))
            (Logic.conjunction (List.map snd ensured)) ))
 
-let bind_ghosts (symbolic_state : State.symbolic_state) (code : Mir.t) =
+let bind_ghosts (symbolic_state : State.symbolic_state) (code : Prover_tree.t) =
   let bound = ref symbolic_state in
   Array.iteri
-    (fun ghost (declaration : Mir.ghost_declaration) ->
+    (fun ghost (declaration : Prover_tree.ghost_declaration) ->
       let after, initial = Validity.read_specification !bound declaration.initial in
       bound :=
         State.bind after (Ghost ghost)
@@ -103,7 +106,7 @@ let bind_ghosts (symbolic_state : State.symbolic_state) (code : Mir.t) =
     code.ghosts;
   !bound
 
-let enter ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir.t) =
+let enter ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Prover_tree.t) =
   let symbols =
     Array.map
       (fun _ -> Query.make_fresh_name symbolic_state.query "ghost_function")
@@ -111,7 +114,7 @@ let enter ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir
   in
   let inside = State.with_ghost_functions symbolic_state symbols in
   Array.iteri
-    (fun index (ghost_function : Mir.ghost_function) ->
+    (fun index (ghost_function : Prover_tree.ghost_function) ->
       check_calls_earlier inside index ghost_function;
       let symbol = symbols.(index) in
       let types = List.map (Encoding.substitute_type inside) ghost_function.parameter_types in

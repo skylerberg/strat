@@ -1,9 +1,17 @@
 type binding = Parameter | Var | Let
-type local = { name : string; type_ : Types.ty; binding : binding; mode : Language.Mode.t }
+
+type local = {
+  name : string;
+  type_ : Types.ty;
+  binding : binding;
+  mode : Language.Mode.t;
+  is_mut_borrow : bool;
+}
+
 type lambda = { id : Syntax.id; modified : Syntax.id list }
 
 type env = {
-  output : Types.result option;
+  output : Types.ty option;
   specification : bool;
   self : Types.ty option;
   self_mode : Language.Mode.t;
@@ -103,8 +111,6 @@ type state = {
   mutable keyword_modes : (Syntax.id * Language.Mode.t) list;
   mutable places_without_keyword : (Syntax.id * Language.Mode.t) list;
   mutable mode_keywords : (Source.node_id * Source.node_id) list;
-  lent_parts : (Syntax.id, unit) Hashtbl.t;
-  lent_tails : (Syntax.id, unit) Hashtbl.t;
   mutable lambdas : lambda list;
   mutable unsolved : Catalog.reported option;
   mutable capability_constraints : subset_constraint list;
@@ -140,26 +146,6 @@ let contains state ~outer ~inner = Source.Node_order.contains state.order ~outer
 let compare_in_source_order state left right = Source.Node_order.compare state.order left right
 let raise_bug format = Compiler_bug.raise_bug ~stage:"Infer" format
 let make_error_type state diagnostic = Types.Error (add_diagnostic state diagnostic)
-
-let rec mark_lent_tails state (value : Syntax.expression) =
-  match value.kind with
-  | Parenthesized inner -> mark_lent_tails state inner
-  | If { then_; else_ = Some else_; _ } ->
-      mark_lent_block state then_;
-      mark_lent_block state else_
-  | Match { arms; _ } ->
-      List.iter
-        (fun (arm : Syntax.arm) ->
-          match arm.body.kind with Expression body -> mark_lent_tails state body | _ -> ())
-        arms
-  | Block body -> mark_lent_block state body
-  | Return _ | Todo | Unreachable -> ()
-  | _ -> Hashtbl.replace state.lent_tails value.id ()
-
-and mark_lent_block state (body : Syntax.block) =
-  match List.rev body.statements with
-  | { kind = Expression value; _ } :: _ -> mark_lent_tails state value
-  | _ -> ()
 
 let read_current_frame state =
   match state.frames with frame :: _ -> frame | [] -> raise_bug "a check runs outside every frame"
@@ -461,14 +447,14 @@ let rec diverges ~is_never (written : Syntax.statement) =
   | Concurrent body -> List.exists (diverges ~is_never) body.statements
   | _ -> false
 
-let declare state (name : Syntax.name) type_ ~binding ~mode =
-  Hashtbl.replace state.locals name.id { name = name.text; type_; binding; mode };
+let declare ?(is_mut_borrow = false) state (name : Syntax.name) type_ ~binding ~mode =
+  Hashtbl.replace state.locals name.id { name = name.text; type_; binding; mode; is_mut_borrow };
   if binding <> Parameter then
     check_when_final state (fun () ->
         if Types.may_modify_captures (zonk state type_) then
           report state
             (Copied_modifying_function { at = Written name.id; copy = Bound_copy name.text }));
-  state.tables.local_types.(name.id) <- Some type_;
+  state.tables.local_types.(name.id) <- Some (if is_mut_borrow then Types.make_mut type_ else type_);
   let frame = read_current_frame state in
   frame.bindings <- name.id :: frame.bindings;
   match resolve state type_ with
@@ -476,8 +462,8 @@ let declare state (name : Syntax.name) type_ ~binding ~mode =
       record_in_log state index (Local name.id)
   | _ -> ()
 
-let declare_compiled state env (name : Syntax.name) type_ ~binding ~mode =
-  declare state name type_ ~binding ~mode;
+let declare_compiled ?(is_mut_borrow = false) state env (name : Syntax.name) type_ ~binding ~mode =
+  declare ~is_mut_borrow state name type_ ~binding ~mode;
   if is_compiled env then begin
     let frame = read_current_frame state in
     frame.compiled_bindings <- name.id :: frame.compiled_bindings;

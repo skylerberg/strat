@@ -109,7 +109,7 @@ let list_targets : read -> (Database.Kind.target * int * string) list = function
       | Signature_check _ -> of_facts [ Checked_interface ]
       | Contract _ -> of_facts [ Contract ]
       | Checked_body _ -> of_facts [ Body_form; Ownership_modes ]
-      | Body_mir _ -> of_facts [ Body_mir ]
+      | Body_mir _ -> of_facts [ Body_graph; Body_tree ]
       | Call_edges _ -> of_facts [ Callees ]
       | Recursion_group _ -> of_facts [ Recursion_group ]
       | Abort_sites _ -> of_facts [ May_abort ]
@@ -1800,7 +1800,7 @@ let () =
               Harness.expect_strings
                 ~expected:[ "app.main.First"; "app.main.Second" ]
                 (List.map Path.show types)
-          | Ok _ | Error (Unsupported _) -> Harness.fail "the key names no type defined as todo"));
+          | Ok _ -> Harness.fail "the key names no type defined as todo"));
   Harness.test
     "an edit to a function and to one that it reaches through an unchanged function lowers both"
     (fun () ->

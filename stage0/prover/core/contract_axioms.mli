@@ -39,7 +39,7 @@ val state_contract :
   is_on_bound_values:bool ->
   unit
 
-val states : Query.t -> application -> State.clauses -> Mir.formula -> bool
+val states : Query.t -> application -> State.clauses -> Prover_tree.formula -> bool
 val assume_can_call : State.symbolic_state -> application -> arguments:Logic.term list -> unit
 val find_definition : application -> Logic.term -> Logic.term option
 

@@ -1,6 +1,6 @@
 val bind_own :
   State.symbolic_state ->
-  (Mir.source_local * string * Mir.callback * State.symbolic_state option) list ->
+  (Mir.source_local * string * Prover_tree.callback * State.symbolic_state option) list ->
   State.symbolic_state
 
 val apply_function : Types.function_type -> Logic.term -> Logic.term list -> Logic.term
@@ -34,7 +34,7 @@ val make_callback_ensures :
 val apply_callback_ensures : Types.function_type -> Logic.term list -> Logic.term
 val find_logic_link : Types.function_type -> Logic.term -> Logic.term option
 
-type parameter_contract = (State.source * State.symbolic_state * Mir.callback) option
+type parameter_contract = (State.source * State.symbolic_state * Prover_tree.callback) option
 
 val read_requires :
   parameter_contract -> Logic.term list -> (Catalog.Prover.quoted * Logic.term) list
@@ -72,7 +72,7 @@ val check_impl_contract :
     (State.symbolic_state -> Types.ty -> Logic.term -> Types.modified list -> Logic.term option) ->
   parameter:string ->
   function_type:Types.function_type ->
-  own:Mir.callback ->
+  own:Prover_tree.callback ->
   trait:parameter_contract ->
   unit
 

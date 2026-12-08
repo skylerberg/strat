@@ -116,6 +116,7 @@ module For_testing : sig
   val fragment_checkers : checker list
   val make_unchecked_interface_lookups : t -> Interface.Lookups.t
   val make_mir_lookups : t -> Mir.lookups
+  val make_tree_lookups : t -> Prover_tree.lookups
   val read_core : t -> Path.t -> (Core.t * Types.substitution) option
   val read_ownership : t -> Names.key -> (Mir.node list * Mir.node list) list outcome
   val list_unread : t -> string list
@@ -123,9 +124,13 @@ module For_testing : sig
   val find_proof : proofs -> Names.key -> Prover.proof outcome option
 
   val prove_rewritten :
-    t -> Names.key -> rewrite:(Mir.t -> Mir.t) -> Solver.t Lazy.t -> Diagnostic.t list
+    t ->
+    Names.key ->
+    rewrite:(Prover_tree.t -> Prover_tree.t) ->
+    Solver.t Lazy.t ->
+    Diagnostic.t list
 
-  val render_rewritten : t -> Names.key -> rewrite:(Mir.t -> Mir.t) -> string
+  val render_rewritten : t -> Names.key -> rewrite:(Prover_tree.t -> Prover_tree.t) -> string
   val list_evaluation_roots : t -> proof_scope -> Lowered.Item.t list
   val block_proof : t -> Names.key -> unit
   val list_queries : t -> proof_scope -> (proof_site * string) list

@@ -4,6 +4,26 @@ exception No_terminal of Source.span
 
 let contextual_keywords : (string * Truss.token) list =
   [
+    ("capability", CAPABILITY);
+    ("impl", IMPL);
+    ("indirect", INDIRECT);
+    ("internal", INTERNAL);
+    ("law", LAW);
+    ("opaque", OPAQUE);
+    ("test", TEST);
+    ("theorem", THEOREM);
+    ("trait", TRAIT);
+    ("type", TYPE);
+    ("cost", COST);
+    ("decreases", DECREASES);
+    ("derives", DERIVES);
+    ("ensures", ENSURES);
+    ("invariant", INVARIANT);
+    ("modifies", MODIFIES);
+    ("requires", REQUIRES);
+    ("unless", UNLESS);
+    ("uses", USES);
+    ("when", WHEN);
     ("amortized", AMORTIZED);
     ("expected", EXPECTED);
     ("time", TIME);
@@ -16,6 +36,7 @@ let contextual_keywords : (string * Truss.token) list =
     ("bit_vector", BIT_VECTOR);
     ("evaluation", EVALUATION);
     ("tuple", TUPLE);
+    ("transparent", TRANSPARENT);
     ("generic", GENERIC);
   ]
 
@@ -25,55 +46,34 @@ let convert_name text ~(otherwise : Truss.token) =
 let convert_keyword : Token.keyword -> Truss.token = function
   | Assert -> ASSERT
   | Break -> BREAK
-  | Capability -> CAPABILITY
   | Concurrent -> CONCURRENT
   | Continue -> CONTINUE
-  | Cost -> COST
-  | Decreases -> DECREASES
-  | Derives -> DERIVES
   | Echo -> ECHO
   | Else -> ELSE
-  | Ensures -> ENSURES
   | Exists -> EXISTS
   | False -> FALSE
   | Fn -> FN
   | For -> FOR
   | Forall -> FORALL
   | If -> IF
-  | Impl -> IMPL
   | In -> IN
-  | Indirect -> INDIRECT
-  | Internal -> INTERNAL
-  | Invariant -> INVARIANT
   | Is -> IS
-  | Law -> LAW
-  | Lends -> LENDS
   | Let -> LET
   | Match -> MATCH
-  | Modifies -> MODIFIES
   | Mut -> MUT
-  | Opaque -> OPAQUE
   | Own -> OWN
   | Proof -> PROOF
   | Provide -> PROVIDE
   | Public -> PUBLIC
-  | Requires -> REQUIRES
   | Return -> RETURN
   | Self_value -> SELF
   | Self_type -> SELF_TYPE
-  | Test -> TEST
-  | Theorem -> THEOREM
   | Todo -> TODO
-  | Trait -> TRAIT
   | True -> TRUE
-  | Type -> TYPE
-  | Unless -> UNLESS
   | Unreachable -> UNREACHABLE
   | Use -> USE
-  | Uses -> USES
   | Var -> VAR
   | View -> VIEW
-  | When -> WHEN
   | While -> WHILE
   | With -> WITH
 
@@ -199,9 +199,20 @@ module Snippet = struct
       if piece.first + offset < piece.stop then tokens.(piece.first + offset).kind else End_of_file
     in
     match (read_kind 0, read_kind 1) with
-    | Keyword (Public | Internal | Type | Trait | Impl | Capability | Test | Theorem), _ -> true
+    | Keyword Public, _ -> true
+    | ( Lower "internal",
+        ( Keyword (Fn | Let | Proof)
+        | Lower
+            ("type" | "tuple" | "transparent" | "trait" | "impl" | "capability" | "test" | "theorem")
+          ) ) ->
+        true
+    | Lower ("type" | "trait" | "capability"), Upper _ -> true
+    | Lower "impl", (Upper _ | Lower _) -> true
+    | Lower "test", String _ -> true
+    | Lower "theorem", Lower _ -> true
     | Keyword Fn, (Lower _ | Upper _) -> true
-    | Lower "tuple", Keyword Type -> true
+    | Lower "tuple", Lower "type" -> true
+    | Lower "transparent", Keyword Proof -> read_kind 2 = Keyword Fn
     | Keyword Proof, (Upper _ | Keyword Fn) -> true
     | Keyword Let, Upper _ -> (
         match read_kind 2 with Punctuation (Dot | Open Square) -> true | _ -> false)

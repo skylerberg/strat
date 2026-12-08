@@ -35,13 +35,13 @@ let raise_bug format = Compiler_bug.raise_bug ~stage:"Prover" format
 let list_method_type_arguments (trait : Types.trait_reference) ~self_type arguments =
   trait.trait_arguments @ (Types.Type self_type :: arguments)
 
-let read_parameter_name (parameter : Mir.parameter) =
+let read_parameter_name (parameter : Prover_tree.parameter) =
   match Mir.find_local_name parameter.local with
   | Some name -> name
   | None -> raise_bug "a parameter that no definition names"
 
-let list_clauses (requires : Mir.requirement list) =
-  List.map (fun (requirement : Mir.requirement) -> requirement.clause) requires
+let list_clauses (requires : Prover_tree.requirement list) =
+  List.map (fun (requirement : Prover_tree.requirement) -> requirement.clause) requires
 
 let declare_value_symbol (symbolic_state : State.symbolic_state) name sort =
   match List.rev symbolic_state.binders with

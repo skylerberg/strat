@@ -1940,8 +1940,8 @@ let () =
       in
       expect_read lines ~reader:"demo.main.four" ~parts:[ "checked body" ] ~reads:"interface"
         ~of_:"demo.main.double";
-      expect_read lines ~reader:"demo.main.four" ~parts:[ "proof" ] ~reads:"MIR of the contract"
-        ~of_:"demo.main.double");
+      expect_read lines ~reader:"demo.main.four" ~parts:[ "proof" ]
+        ~reads:"prover tree of the contract" ~of_:"demo.main.double");
   test "dependencies list the parts of other definitions that a definition reads" (fun () ->
       let lines =
         list_reads "dependencies" (make_package [ ("main.truss", Fixtures.Cli.doubling) ]) "four"

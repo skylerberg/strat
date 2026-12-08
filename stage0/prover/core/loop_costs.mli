@@ -3,7 +3,7 @@ type t
 val enter :
   State.symbolic_state ->
   entry:State.symbolic_state ->
-  Mir.loop_clause list ->
+  Prover_tree.loop_clause list ->
   changed:State.changed_part list ->
   t
 
