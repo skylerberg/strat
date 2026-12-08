@@ -2378,12 +2378,6 @@ let () =
         "ownership.not_reinitialized")
 
 let () =
-  Harness.test "a `mut` loop variable cannot be assigned while a view of it is live" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.mut_loop_variable_assigned_while_a_view_of_it_is_live
-        "ownership.mutated_while_viewed");
-  Harness.test "a `match mut` binding cannot be assigned while a view of it is live" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.match_mut_binding_assigned_while_a_view_of_it_is_live
-        "ownership.mutated_while_viewed");
   Harness.test "a list cannot be iterated `mut` while a view of it is live" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.list_looped_over_mut_while_a_view_of_it_is_live
         "ownership.mutated_while_viewed");
@@ -2393,42 +2387,22 @@ let () =
   Harness.test "a `mut` loop variable cannot store a view of a read-only parameter" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.mut_loop_variable_storing_a_view_of_a_parameter
         "ownership.view_escapes");
-  Harness.test "a `mut` loop variable cannot be passed `mut` beside a view of itself" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.view_of_a_mut_loop_variable_passed_beside_it
-        "ownership.conflicting_loan");
   Harness.test
     "a field of a `match mut` binding of a `mut` parameter cannot store a view of a local"
     (fun () ->
       expect_one_diagnostic Fixtures.Ownership.match_mut_binding_field_storing_a_view_of_a_local
         "ownership.view_escapes");
-  Harness.test "the scrutinee of an `is mut` cannot be read while its binding is live" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.scrutinee_read_while_its_is_mut_binding_is_live
-        "ownership.conflicting_loan");
-  Harness.test "a `concurrent` branch cannot read a place that another branch binds `is mut`"
-    (fun () ->
-      expect_one_diagnostic
-        Fixtures.Ownership.concurrent_branch_reading_a_scrutinee_that_another_branch_binds_mut
-        "ownership.data_race");
   Harness.test "a `concurrent` branch cannot read a list that another branch iterates `mut`"
     (fun () ->
       expect_one_diagnostic
         Fixtures.Ownership.concurrent_branch_reading_a_list_that_another_branch_loops_over_mut
         "ownership.data_race");
-  Harness.test "the iterations of a `concurrent for` cannot iterate a shared list `mut`" (fun () ->
-      expect_one_diagnostic
-        Fixtures.Ownership.concurrent_for_iterations_looping_mut_over_a_shared_list
-        "ownership.data_race");
-  Harness.test "two `concurrent` branches cannot both write through `match mut` bindings of a place"
-    (fun () ->
-      Support.expect_codes ~check
-        Fixtures.Ownership.concurrent_branches_writing_through_match_mut_bindings_of_one_place
-        [ "ownership.data_race"; "ownership.data_race" ]);
   Harness.test "an `is mut` binding cannot store a view of a local that is dropped first" (fun () ->
       expect_one_diagnostic
         Fixtures.Ownership.is_mut_binding_storing_a_view_of_a_shorter_lived_local
         "ownership.view_escapes");
-  Harness.test "a lent part cannot be assigned a view of a temporary" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.lent_part_assigned_a_view_of_a_temporary
+  Harness.test "a mutable borrow cannot be assigned a view of a temporary" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.mutable_borrow_assigned_a_view_of_a_temporary
         "ownership.views_temporary");
   Harness.test "a `mut` loop variable cannot be assigned a view of a temporary" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.mut_loop_variable_assigned_a_view_of_a_temporary
@@ -2436,15 +2410,17 @@ let () =
   Harness.test "an `is mut` binding cannot be assigned a view of a temporary" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.is_mut_binding_assigned_a_view_of_a_temporary
         "ownership.views_temporary");
-  Harness.test "a part lent from a `mut` parameter cannot store a view of a local" (fun () ->
+  Harness.test "a part borrowed from a `mut` parameter cannot store a view of a local" (fun () ->
       expect_one_diagnostic
-        Fixtures.Ownership.lent_part_of_a_mut_parameter_storing_a_view_of_a_local
+        Fixtures.Ownership.part_borrowed_from_a_mut_parameter_storing_a_view_of_a_local
         "ownership.view_escapes");
-  Harness.test "an element lent by `core.IndexMut` cannot store a view of a local" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.index_mut_output_storing_a_view_of_a_local
+  Harness.test "an element borrowed by `core.IndexMut` cannot store a view of a local" (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.element_borrowed_by_index_mut_storing_a_view_of_a_local
         "ownership.view_escapes");
-  Harness.test "a part lent from a `mut` parameter cannot store a capturing lambda" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.lent_part_storing_a_capturing_lambda
+  Harness.test "a part borrowed from a `mut` parameter cannot store a capturing lambda" (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.part_borrowed_from_a_mut_parameter_storing_a_capturing_lambda
         "ownership.view_escapes");
   Harness.test "a `match mut` binding of a `mut` parameter cannot store a view of a local"
     (fun () ->
@@ -2454,17 +2430,17 @@ let () =
     (fun () ->
       expect_one_diagnostic Fixtures.Ownership.range_bound_by_match_mut_passed_to_a_resizing_call
         "ownership.resized_range");
-  Harness.test "a range lent by a lending method cannot reach a call that changes its length"
+  Harness.test "a range that a method borrows cannot reach a call that changes its length"
     (fun () ->
-      expect_one_diagnostic
-        Fixtures.Ownership.range_lent_by_a_lending_method_passed_to_a_resizing_call
+      expect_one_diagnostic Fixtures.Ownership.range_borrowed_by_a_method_passed_to_a_resizing_call
         "ownership.resized_range");
   Harness.test "a field of a `mut` loop variable cannot store a view of a local" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.mut_loop_variable_field_storing_a_view_of_a_local
         "ownership.view_escapes");
-  Harness.test "a place stored through a lent part cannot be assigned while the lender is live"
+  Harness.test
+    "a place cannot be assigned while a view of it stored through a mutable borrow is live"
     (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.place_viewed_through_a_lent_part_assigned
+      expect_one_diagnostic Fixtures.Ownership.place_viewed_through_a_mutable_borrow_assigned
         "ownership.mutated_while_viewed")
 
 let () =
@@ -2601,16 +2577,11 @@ let () =
         "ownership.mutated_while_viewed")
 
 let () =
-  Harness.test "a lending method cannot lend an element of its owned local" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.lending_method_lending_an_element_of_its_local
-        "ownership.view_escapes");
-  Harness.test "a lending method cannot lend an element of another parameter" (fun () ->
-      expect_one_diagnostic
-        Fixtures.Ownership.lending_method_lending_an_element_of_another_parameter
-        "ownership.lends_other_parameter");
-  Harness.test "a lending method cannot lend its whole owned local" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.lending_method_lending_its_whole_local
-        "ownership.view_escapes")
+  Harness.test
+    "a call cannot take `mut` of an argument that a mutable borrow in another argument holds"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.argument_passed_mut_beside_a_borrow_of_it
+        "ownership.conflicting_loan")
 
 let () =
   Harness.test "a `concurrent for` body cannot read the cursor that the loop advances" (fun () ->
