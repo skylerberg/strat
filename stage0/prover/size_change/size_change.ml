@@ -924,7 +924,7 @@ and walk_nested_code walk state (code : Prover_tree.nested_tree) =
            (fun local ->
              match walk.scope.(local).kind with
              | Source { local = candidate; _ } -> candidate = source
-             | Temporary | Lent _ -> false)
+             | Temporary | Alias -> false)
            (List.init (Array.length walk.scope) Fun.id))
     with
     | first :: rest -> List.fold_left join_bounds first rest
@@ -935,7 +935,7 @@ and walk_nested_code walk state (code : Prover_tree.nested_tree) =
       (fun start local ->
         match code.body.locals.(local).kind with
         | Source { local = source; _ } -> assign start local (relate_source source)
-        | Temporary | Lent _ -> start)
+        | Temporary | Alias -> start)
       empty_state code.body.parameters
   in
   ignore (walk_block nested start code.body.code)

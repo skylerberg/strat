@@ -564,7 +564,7 @@ let () =
           match List.rev call.arguments with
           | {
               mode = Mut;
-              is_lent_capture = true;
+              is_borrowed_capture = true;
               value = Borrow { place = { root = Local local; projections = [] }; mode = Mut; _ };
               _;
             }
@@ -701,7 +701,7 @@ let () =
           (fun parameter ->
             match clause.locals.(parameter).kind with
             | Source { local; _ } -> Mir.find_local_name local
-            | Temporary | Lent _ -> None)
+            | Temporary | Alias -> None)
           clause.parameters
       in
       let list_specifications (clause : Prover_tree.formula) =

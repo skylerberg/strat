@@ -43,12 +43,12 @@ let describe_loan loan =
   in
   if loan.is_mut then
     code_of (show_place loan.place)
-    @ (Description.Text " is lent `mut` to " :: show_lender loan.lender)
+    @ (Description.Text " is mutably borrowed by " :: show_lender loan.lender)
     @ through
     @ [ Text ", so it cannot be used here." ]
   else
     code_of (show_place loan.place)
-    @ Description.Text (Printf.sprintf " cannot %s while it is lent to " (show_verb loan.verb))
+    @ Description.Text (Printf.sprintf " cannot %s while it is borrowed by " (show_verb loan.verb))
       :: show_lender loan.lender
     @ through @ [ Text "." ]
 
@@ -78,7 +78,7 @@ let describe_argument_access (access : Ownership.argument_access) call =
 
 let describe : Ownership.t -> Nodes.description = function
   | Conflicting_loan loan -> make Conflicting_loan (Build.at loan.at) (describe_loan loan)
-  | Mutated_while_lent loan -> make Mutated_while_viewed (Build.at loan.at) (describe_loan loan)
+  | Mutated_while_borrowed loan -> make Mutated_while_viewed (Build.at loan.at) (describe_loan loan)
   | Mutated_while_viewed { at = origin; place; verb; holder } ->
       make Mutated_while_viewed (Build.at origin)
         (code_of (show_place place)
@@ -309,16 +309,15 @@ let describe : Ownership.t -> Nodes.description = function
             "Data race: the iterations of a `concurrent for` run at the same time, so the body can \
              mutate only its own element and its own locals.";
         ]
-  | Lent_element_race { at = origin; collection } ->
+  | Borrowed_element_race { at = origin; collection } ->
       make Data_race (Build.at origin)
         [
           Text
             (Printf.sprintf
-               "Data race: the iterations of a `concurrent for` run at the same time, and each is \
-                lent an element of %s to mutate. Only a `List` or an `Array` lends its elements to \
-                iterations that run at the same time: its elements at different positions are \
-                different places. Loop over a `mut` range of the collection's list, or use a `for` \
-                loop."
+               "Data race: the iterations of a `concurrent for` run at the same time, and each \
+                mutably borrows an element of %s. Only a `List` or an `Array` supports concurrent \
+                mutable iteration: its elements at different positions are disjoint places. Loop \
+                over a `mut` range of the collection's list, or use a `for` loop."
                (match collection with
                | Some collection -> Printf.sprintf "`%s`" (Types.show collection)
                | None -> "the collection"));
@@ -334,14 +333,6 @@ let describe : Ownership.t -> Nodes.description = function
                 a `for` loop, or pull owned values."
                (Types.show element));
         ]
-  | Needs_lent_mut { at = origin; place } ->
-      make Needs_lent_mut (Build.at origin)
-        (code_of (show_place place)
-        @ [
-            Text
-              " is a place in a value that is lent `mut`, so the place is lent `mut` too. Pass it \
-               `mut`, or pass a copy.";
-          ])
   | Returned_view_of_scrutinee { at = origin; place; scrutinee } ->
       make Needs_owned (Build.at origin)
         ((Description.Text "A returned value must be owned, and " :: code_of (show_place place))
@@ -438,8 +429,8 @@ let describe : Ownership.t -> Nodes.description = function
           :: code_of (show_root place.root)
         @ [
             Text
-              " is lent `mut`, so every part of it must be initialized when its loop iteration, \
-               its `match` arm, or its lambda ends.";
+              " is borrowed `mut`, so every part of it must be initialized when its loop \
+               iteration, its `match` arm, or its lambda ends.";
           ])
   | Not_reinitialized_in_branch { moved; place } ->
       make Not_reinitialized (Build.at moved)
@@ -448,7 +439,7 @@ let describe : Ownership.t -> Nodes.description = function
             Text
               " is moved out in this branch and not reinitialized in it. If another branch exits \
                the `concurrent` block early, the code after the block does not run, so each branch \
-               must reinitialize each place lent `mut` that it moves out of.";
+               must reinitialize each place borrowed `mut` that it moves out of.";
           ])
   | Resized_range { at = origin; call } ->
       make Resized_range (Build.at origin)
@@ -482,6 +473,20 @@ let describe : Ownership.t -> Nodes.description = function
                     does not name to keep its value."
                    subject parameter);
         ]
+  | Undeclared_view { at = origin; function_; viewed; carried_only } ->
+      make Undeclared_view (Build.at origin)
+        (Description.Text
+           (if carried_only then "The returned value holds a view carried by "
+            else "The returned value views ")
+         :: show_place viewed
+        @ [
+            Text
+              (match function_ with
+              | Some function_ ->
+                  Printf.sprintf ", which the `views` clause of `%s` does not permit."
+                    (Build.show_callee function_)
+              | None -> ", which the function type's `views` clause does not permit.");
+          ])
   | Unmodified_part { entry; function_; parameter; part; is_parameter_changed } ->
       let shown = Types.show_modified_part ~root:parameter part in
       let function_name = Build.show_callee function_ in

@@ -410,7 +410,6 @@ let () =
                        message = Constant (Bytes "boom");
                        length = Constant (Integer (UInt64, Z.of_int 4));
                        site = { definition = Codegen_support.definition "entry"; offset = 4 };
-                       reported = None;
                        trace = None;
                      });
               ];
@@ -436,7 +435,6 @@ let () =
                         violation = (Equal, Codegen_support.copy 0, Codegen_support.constant_int32 3);
                         message;
                         site = { definition = Codegen_support.definition "entry"; offset = 4 };
-                        reported = None;
                         trace = None;
                       };
                   ]

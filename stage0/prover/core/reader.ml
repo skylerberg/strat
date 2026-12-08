@@ -131,7 +131,7 @@ let describe_local : Mir.local_kind -> string = function
       | Some name -> Printf.sprintf "`%s`" name
       | None -> "a local that the compiler introduces")
   | Temporary -> "a temporary"
-  | Lent _ -> "a lent part"
+  | Alias -> "an alias temporary"
 
 let read_root (symbolic_state : State.symbolic_state) run (root : Mir.root) =
   match root with
@@ -332,7 +332,7 @@ let describe_root (symbolic_state : State.symbolic_state) (info : Mir.local_info
   | Source { local = Self; _ } -> Self_value
   | Source { local = Declared { name; _ } | Trait_parameter { name; _ }; _ } -> Named name
   | Source { local = Synthetic _; _ } -> Quoted (Facts.quote symbolic_state.source info.origin)
-  | Temporary | Lent _ -> Temporary
+  | Temporary | Alias -> Temporary
 
 let find_ghost_type (symbolic_state : State.symbolic_state) ghost =
   match Locals.find_opt (Ghost ghost) symbolic_state.types with
@@ -562,7 +562,7 @@ let evaluate_call_values (symbolic_state : State.symbolic_state) run ~at (callee
     (arguments : Mir.argument list) =
   Lambdas.make_passed_values symbolic_state ~at callee
     (List.mapi
-       (fun position ({ mode; value; function_; is_lent_capture } : Mir.argument) ->
+       (fun position ({ mode; value; function_; is_borrowed_capture } : Mir.argument) ->
          match function_ with
          | Some (Lambda_expression { body; origin; type_ }) ->
              State.Lambda_argument
@@ -583,7 +583,7 @@ let evaluate_call_values (symbolic_state : State.symbolic_state) run ~at (callee
                  term =
                    State.reading_callback symbolic_state (fun reading ->
                        read_operand reading run value);
-                 is_lent_capture;
+                 is_borrowed_capture;
                })
        arguments)
 
@@ -938,7 +938,7 @@ and read_bit_vector_assertion (symbolic_state : State.symbolic_state) run
       (fun local ->
         match run.infos.(local) with
         | { kind = Source { local; _ }; type_; _ } -> (local, type_)
-        | { kind = Temporary | Lent _; _ } -> Facts.raise_bug "an assertion that names a temporary")
+        | { kind = Temporary | Alias; _ } -> Facts.raise_bug "an assertion that names a temporary")
       names
   in
   let symbolic_state, term = read_value symbolic_state run code in
@@ -1152,20 +1152,19 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loo
     | Some elements -> fst (read_value symbolic_state run elements.count)
     | None -> symbolic_state
   in
-  let find_lent_mode (elements : Prover_tree.elements) =
+  let find_element_mode (elements : Prover_tree.elements) =
     match elements.element with
     | Sequence_element { mode; _ } -> mode
     | From_call part -> (
         if Types.is_mut run.infos.(part).type_ then Language.Mode.Mut
         else
           match run.infos.(part).kind with
-          | Lent mode -> mode
           | Temporary -> Read
-          | Source _ -> Facts.raise_bug "a loop's element that no call gives")
+          | Source _ | Alias -> Facts.raise_bug "a loop's element that no call gives")
   in
   let count_kept_by_iterations =
     Option.bind elements (fun (elements : Prover_tree.elements) ->
-        match find_lent_mode elements with
+        match find_element_mode elements with
         | Mut -> Some (fun at -> snd (read_value (State.stop_counting at) run elements.count))
         | Read | Own -> None)
   in
@@ -1227,7 +1226,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loo
         Loops.keep_holding_clauses symbolic_state.environment symbolic_state.query loop.clauses;
       iterable;
       element_type = run.infos.(part).type_;
-      lent_element =
+      borrowed_element =
         Option.map
           (fun (elements : Prover_tree.elements) ->
             match elements.element with
@@ -1243,13 +1242,13 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loo
           elements;
       element_call =
         Option.bind elements (fun (elements : Prover_tree.elements) ->
-            match (find_lent_mode elements, elements.element) with
+            match (find_element_mode elements, elements.element) with
             | Mut, _ -> None
             | (Read | Own), Sequence_element { place; _ } ->
                 Some
                   (fun at ->
                     read_place (State.without_obligations (State.stop_counting at)) run place)
-            | (Read | Own), From_call lent ->
+            | (Read | Own), From_call borrowed ->
                 Some
                   (fun at ->
                     let rec call symbolic_state = function
@@ -1268,14 +1267,14 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Prover_tree.loo
                                       destination = Some { root = Local part; projections = [] };
                                       _;
                                     }))
-                            when part = lent ->
+                            when part = borrowed ->
                               symbolic_state
                           | _ -> call symbolic_state rest)
                     in
                     read_place
                       (call (State.stop_counting at) after_bindings)
                       run
-                      { root = Local lent; projections = [] }));
+                      { root = Local borrowed; projections = [] }));
       bind_element;
       compute_changed_in =
         (fun symbolic_state ->
@@ -1315,7 +1314,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Prover_t
       in
       match (target, value) with
       | { root = Local held; projections = [] }, (Operand _ | Convert { conversion = Widen; _ })
-        when match run.infos.(held).kind with Temporary | Lent _ -> true | Source _ -> false ->
+        when match run.infos.(held).kind with Temporary | Alias -> true | Source _ -> false ->
           write_assignment run target (Some (State.run_reading_callback symbolic_state read))
       | _ -> write_assignment run target (Some (read symbolic_state)))
   | Assign_specification { target; value } ->
@@ -1340,7 +1339,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Prover_t
                        (match Mir.find_local_name local with
                        | Some name -> Named name
                        | None -> Compiler_local))
-              | Source { is_var = false; _ } | Lent _ -> None
+              | Source { is_var = false; _ } | Alias -> None
             in
             match
               (moment, Locals.find_opt (Locals.make_key run.infos local) symbolic_state.locals)
@@ -1365,7 +1364,7 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Prover_t
           (fun parameter ->
             match condition.locals.(parameter) with
             | { kind = Source { local; _ }; type_; _ } -> (local, type_)
-            | { kind = Temporary | Lent _; _ } ->
+            | { kind = Temporary | Alias; _ } ->
                 Facts.raise_bug "a bit-vector assertion's formula that takes no source local")
           condition.parameters
       in

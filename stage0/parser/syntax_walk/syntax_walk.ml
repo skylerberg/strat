@@ -81,6 +81,8 @@ and walk_clause visit (clause : Syntax.clause) =
   | Requires value | Ensures value -> visit.expression value
   | Decreases measures -> List.iter visit.expression measures
   | Modifies parts -> List.iter visit.expression parts
+  | Views targets ->
+      List.iter (fun (target : Syntax.viewed_target) -> visit.expression target.path) targets
   | Cost cost -> walk_cost visit cost
   | Clause_error -> ());
   walk_condition visit clause.condition
