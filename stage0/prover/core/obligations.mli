@@ -4,7 +4,7 @@ val find_ruled_out : State.symbolic_state -> State.ruled_out option
 val oblige_ghost_check :
   ?holds_when:Types.condition ->
   State.symbolic_state ->
-  Mir.ghost_reason ->
+  Prover_tree.ghost_reason ->
   moment:Catalog.Prover.moment option ->
   written:Source.origin * Catalog.Prover.obligation ->
   Logic.term ->

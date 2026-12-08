@@ -72,7 +72,7 @@ module Properties : sig
   val list_rigid_members :
     Lookups.t -> list_bounds:Bounds.t -> Types.ty -> Language.Builtin_type.t list
 
-  type property = Properties.property = Copyable | Plain | View | Holds_function
+  type property = Properties.property = Copyable | Plain | View | Holds_mut | Holds_function
   type decision = Properties.decision = Holds | Fails | Depends_on of Types.ty
   type occurrence = Environment.occurrence = In_place | Indirect | Function_parameter
 

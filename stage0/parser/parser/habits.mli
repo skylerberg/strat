@@ -22,4 +22,4 @@ val report_trailing_lambda : Cursor.t -> callee:Syntax.expression -> opening:Tok
 val report_as_conversion : Cursor.t -> as_token:Token.t -> target:Syntax.type_expression -> unit
 val report_elif : Cursor.t -> elif_token:Token.t -> unit
 val report_loop : Cursor.t -> loop_token:Token.t -> unit
-val report_constant_keyword : Cursor.t -> token:Token.t -> reserved:Token.reserved -> unit
+val report_constant_keyword : Cursor.t -> token:Token.t -> word:string -> unit

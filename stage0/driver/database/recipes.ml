@@ -450,8 +450,15 @@ let run_check_contract database (row : Store.definition) =
                   key.path
             | Function _ | Trait _ | Constant _ | Test _ | Law_proof _ | Empty -> None
           in
-          let mir = Mir_builder.make_contract_part ?type_interface key.path form in
-          (Value ({ Facts.checked = contract; mir } : Facts.contract), diagnostics)
+          let parts = Mir_builder.make_contract_part ?type_interface key.path form in
+          ( Value
+              ({
+                 Facts.checked = contract;
+                 mir = parts.contract;
+                 default_graphs = parts.default_graphs;
+               }
+                : Facts.contract),
+            diagnostics )
       | Failed, diagnostics -> (Failed, diagnostics)
       | Blocked, diagnostics -> (Blocked, diagnostics))
 
@@ -734,7 +741,7 @@ let list_owned_roots (database : Tracker.t) recorder (interface : Interface.Look
     List.map Lookups.make_evaluation_item
       (Prover.list_owned_evaluations interface key.path ~body
          ~defaults:
-           (match Mir.read_defaults (Lookups.make_mir database recorder) key.path with
+           (match Prover_tree.read_defaults (Lookups.make_tree database recorder) key.path with
            | Some { form = defaults; _ } -> defaults
            | None -> []))
 
@@ -768,7 +775,7 @@ let check_body database recorder (row : Store.definition) key =
             if grows then note Grows)
           (Package_checks.list_instantiations key checked.form);
       let interface = elaboration.interface.read_interface key in
-      let mir = Mir_builder.make_body_part ~interface checked.form in
+      let parts = Mir_builder.make_body_part ~interface checked.form in
       let usage_diagnostics =
         try
           let resolved =
@@ -779,8 +786,8 @@ let check_body database recorder (row : Store.definition) key =
             ~resolved ~tables:checked.tables ~capability_uses:checked.capability_uses
         with Tracker.Reads_failed_fact -> []
       in
-      ( Tracker.Value ({ checked; mir } : Facts.checked_body),
-        list_owned_roots database recorder elaboration.interface row key mir,
+      ( Tracker.Value ({ checked; graph = parts.graph; tree = parts.tree } : Facts.checked_body),
+        list_owned_roots database recorder elaboration.interface row key parts.tree,
         diagnostics @ usage_diagnostics )
   | Failed -> (Failed, [], diagnostics)
   | Blocked -> (Blocked, [], diagnostics)

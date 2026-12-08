@@ -35,12 +35,12 @@ let merge_known_on_paths (paths : (Logic.term * State.symbolic_state) list) =
       (fun symbolic_state -> symbolic_state.aliases)
       ~is_same:( = ) ~on_differing:guard_each
   in
-  let lends =
+  let moved_mut_paths =
     merge_known
-      (fun symbolic_state -> symbolic_state.lends)
-      ~is_same:( == ) ~on_differing:guard_each
+      (fun symbolic_state -> symbolic_state.moved_mut_paths)
+      ~is_same:( = ) ~on_differing:guard_each
   in
-  (aliases, lends)
+  (aliases, moved_mut_paths)
 
 let name_path_condition (symbolic_state : State.symbolic_state) ~parent condition =
   match condition with
@@ -71,7 +71,7 @@ let merge ?value_type ~condition
     match paths with (_, first, _) :: _ -> first | [] -> Facts.raise_bug "no paths meet"
   in
   let is_expression = not first.makes_obligations in
-  let aliases, lends =
+  let aliases, moved_mut_paths =
     merge_known_on_paths (List.map (fun (on, symbolic_state, _) -> (on, symbolic_state)) paths)
   in
   let choose values =
@@ -200,16 +200,7 @@ let merge ?value_type ~condition
       | Some ty -> Some (define "value" (Encoding.sort_of ty) values, Some (ty, values))
       | None -> Some (choose values, None)
   in
-  let merge_part pick =
-    match (Option.map Encoding.sort_of first.lent_part_type, find_held pick) with
-    | Some sort, Some values -> Some (define "part" sort values)
-    | _ -> pick first
-  in
-  let joined =
-    State.join_state first ~condition ~locals ~types ~aliases ~lends ~spent
-      ~result:(merge_part (fun symbolic_state -> symbolic_state.result))
-      ~final_result:(merge_part (fun symbolic_state -> symbolic_state.final_result))
-  in
+  let joined = State.join_state first ~condition ~locals ~types ~aliases ~moved_mut_paths ~spent in
   let assume_joined_valid (merged, typed_values) =
     Option.iter
       (fun (ty, values) -> assume_valid_on_every_path joined ty values merged)
@@ -338,6 +329,13 @@ let check_preserved_validity (end_ : State.symbolic_state) location (preserved :
 
 let havoc (symbolic_state : State.symbolic_state) (changed : State.changed_part list) =
   let preserved = list_preserved_validity symbolic_state changed in
+  let havoc_value current part_type existing =
+    if Types.is_mut part_type then
+      let inner = Types.strip_mut part_type in
+      Encoding.replace_field current.State.environment part_type None "current" existing
+        (Encoding.arrive current "havoc" inner)
+    else Encoding.arrive current "havoc" part_type
+  in
   let after =
     List.fold_left
       (fun (current : State.symbolic_state) (part : State.changed_part) ->
@@ -345,8 +343,7 @@ let havoc (symbolic_state : State.symbolic_state) (changed : State.changed_part 
         | None -> current
         | Some (ty, whole) -> (
             match
-              Encoding.replace_part current.environment ty whole part.fields (fun part_type _ ->
-                  Encoding.arrive current "havoc" part_type)
+              Encoding.replace_part current.environment ty whole part.fields (havoc_value current)
             with
             | None ->
                 Facts.raise_bug "code changes a field of `%s`, whose fields the prover cannot see"

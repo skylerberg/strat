@@ -49,7 +49,7 @@ let compute_enclosing_change ~(before : State.symbolic_state) ~(after : State.sy
            | Field _ | Tuple_element _ | Variant_field _ ->
                Logic.add total
                  (Logic.subtract (measure_declared after base) (measure_declared before base))
-           | Element _ | Range _ -> total ))
+           | Element _ | Range _ | Deref -> total ))
        ([], Costs.zero) place.Mir.projections)
 
 let spend_enclosing_change ~before ~(after : State.symbolic_state) alternatives ~place_type ~read =

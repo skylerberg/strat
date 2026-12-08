@@ -64,6 +64,7 @@ let rec show_type_expression (type_ : Syntax.type_expression) =
   | Function_type function_type_ -> show_function_type function_type_
   | Tuple_type elements -> "(" ^ String.concat ", " (list show_type_expression elements) ^ ")"
   | View_type viewed -> "view " ^ show_type_expression viewed
+  | Mut_type borrowed -> "mut " ^ show_type_expression borrowed
   | Type_error -> "error"
 
 and show_path_type (path_type : Syntax.path_type) =
@@ -409,10 +410,7 @@ let show_signature (signature : Syntax.signature) =
   [
     show_definition_name signature.name ^ show_generics signature.generics;
     make_form "" (list show_parameter signature.parameters);
-    (match signature.result with
-    | Some (Returns type_) -> "-> " ^ show_type_expression type_
-    | Some (Lends type_) -> "lends mut " ^ show_type_expression type_
-    | None -> "");
+    (match signature.result with Some type_ -> "-> " ^ show_type_expression type_ | None -> "");
   ]
   @ list show_clause signature.clauses
 
@@ -422,9 +420,14 @@ let show_law ({ name; parameters; requires; body } : Syntax.law) =
     @ list (fun value -> make_form "requires" [ show_expression value ]) requires
     @ [ show_block body ])
 
+let show_function_head (signature : Syntax.signature) =
+  if signature.is_transparent then "transparent proof fn"
+  else if signature.is_proof_fn then "proof fn"
+  else "fn"
+
 let show_function_definition (definition : Syntax.function_definition) =
   make_form
-    (if definition.signature.is_proof_fn then "proof fn" else "fn")
+    (show_function_head definition.signature)
     (show_signature definition.signature @ [ show_block definition.body ])
 
 let show_field (field : Syntax.field) =
@@ -447,7 +450,7 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
     match definition.kind with
     | Function function_ -> show_function_definition function_
     | Method_declaration declared ->
-        make_form (if declared.is_proof_fn then "proof fn" else "fn") (show_signature declared)
+        make_form (show_function_head declared) (show_signature declared)
     | Type_definition { is_tuple; name; generics = parameters; body; clauses } ->
         let body =
           match body with

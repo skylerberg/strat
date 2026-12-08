@@ -300,9 +300,9 @@ type t =
   | Unknown_field of { at : Source.origin; base : shown; name : string }
   | Opaque_field_read of { at : Source.origin; type_ : Types.ty }
   | Method_as_field of { at : Source.origin; name : string }
-  | Lending_function_value of { at : Source.origin }
   | View_passed_mut of { at : Source.origin }
-  | Lent_value of { at : Source.origin }
+  | Mut_var of { at : Source.origin; type_ : Types.ty }
+  | Mut_in_container of { at : Source.origin; type_ : Types.ty }
   | View_receiver of { at : Source.origin; name : string; receiver : Language.Mode.t }
   | No_member of { at : Source.origin; type_ : Types.ty; name : string; list : string option }
   | Type_argument_count of { at : Source.origin; expected : int; given : int }

@@ -3,8 +3,12 @@ let find_collection_type (body : Mir.Graph.body) ~(inside : Mir.Graph.block) par
     (fun (statement : Mir.Graph.statement) ->
       match statement.kind with
       | Basic
-          (Lend { part = lent; call = { arguments = { value = Borrow { type_; _ }; _ } :: _; _ } })
-        when lent = part ->
+          (Call
+             {
+               destination = Some { root = Local destination; projections = [] };
+               call = { arguments = { value = Borrow { type_; _ }; _ } :: _; _ };
+             })
+        when destination = part ->
           Some type_
       | Basic _ | Provide_start _ | Provide_end -> None)
     body.blocks.(inside).statements
@@ -25,10 +29,10 @@ let check context (mir : Mir.Graph.t) =
                 _;
               } -> (
               (match elements with
-              | Some { element = From_call lent; _ } when body.locals.(lent).kind = Lent Mut ->
+              | Some { element = From_call part; _ } when Types.is_mut body.locals.(part).type_ ->
                   Context.report context
                     (Lent_element_race
-                       { at = origin; collection = find_collection_type body ~inside lent })
+                       { at = origin; collection = find_collection_type body ~inside part })
               | Some { element = From_call _ | Sequence_element _; _ } | None -> ());
               match iteration with
               | Pull _ when Context.is_view context body.locals.(part).type_ ->

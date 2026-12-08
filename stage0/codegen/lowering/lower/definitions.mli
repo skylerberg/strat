@@ -18,14 +18,14 @@ type code = {
   definition : Path.t;
   written : written option;
   enclosing_impl : Path.t option;
-  result : Types.result;
+  result : Types.ty;
   substitution : Types.substitution;
   uses : Types.capability_set;
   assumed : Path.t list;
 }
 
 val make_unwritten_code :
-  definition:Path.t -> substitution:Types.substitution -> result:Types.result -> code
+  definition:Path.t -> substitution:Types.substitution -> result:Types.ty -> code
 
 val read_written : context -> Names.key -> written
 val bind : Types.generic list -> Ground.argument list -> Types.substitution
@@ -44,15 +44,14 @@ val remove_assumed :
   Types.capability_set ->
   Types.capability_set
 
-val classify_result : context -> Types.substitution -> Types.result -> Convention.result * bool
-val list_lending_parameters : Types.result -> Lowered.ty list
+val classify_result : context -> Types.substitution -> Types.ty -> Convention.result * bool
 
 val make_c_signature :
   context ->
   Types.substitution ->
   parameters:(Language.Mode.t * Types.ty) list ->
   ?uses:Types.capability_set ->
-  Types.result ->
+  Types.ty ->
   Lowered.signature * Convention.result
 
 val list_interface_parameters : Types.signature -> (Language.Mode.t * Types.ty) list

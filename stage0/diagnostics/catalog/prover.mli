@@ -8,7 +8,7 @@ type value = Named of string | Quoted of quoted | Temporary | Self_value | Compi
 type changed_part = { root : value; fields : string list }
 
 type invariant_moment =
-  | When_lend_ends
+  | When_borrow_ends
   | When_passed of call
   | Lambda_result
   | Lambda_mut_parameter
@@ -19,7 +19,7 @@ type invariant_moment =
   | Built_here
   | At_scope_end of value
   | Element_changed
-  | Part_lent
+  | Part_borrowed
 
 type requirement =
   | Room_written
@@ -69,7 +69,7 @@ type unbounded =
   | Changing_cost of { call : quoted; values : changed_part list }
   | Unbounded_iteration
 
-type postcondition_moment = At_return | Where_lent | At_lend_end
+type postcondition_moment = At_return
 
 type promise =
   | Own_promise of { counting : counting; clause : quoted }

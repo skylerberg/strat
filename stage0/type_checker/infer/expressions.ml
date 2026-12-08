@@ -5,10 +5,7 @@ let rec check_expression (state : State.state) (env : State.env) ?expected
     | If _ | Match _ | Block _ | Parenthesized _ -> env
     | _ -> if env.binds_view then { env with binds_view = false } else env
   in
-  let type_ =
-    if Hashtbl.mem state.lent_tails value.id then check_lent_part state env value
-    else check_expression_kind state env ?expected value
-  in
+  let type_ = check_expression_kind state env ?expected value in
   State.record state value type_;
   State.note_compiled_expression state env value;
   match State.resolve state type_ with
@@ -19,30 +16,6 @@ let rec check_expression (state : State.state) (env : State.env) ?expected
       Conversions.coerce state env value ~actual:type_ ~expected:Types.Integer;
       Types.Integer
   | _ -> type_
-
-and check_lent_part state env (value : Syntax.expression) : Types.ty =
-  Hashtbl.remove state.lent_tails value.id;
-  match env.output with
-  | Some (Lends part) ->
-      let inner =
-        match value.kind with
-        | Mode (_, inner) when Option.is_none (Places.find_keyword_operation inner) -> inner
-        | _ -> value
-      in
-      Hashtbl.replace state.lent_parts inner.id ();
-      let actual =
-        Modes.read_mutated_type state inner (check_expression state env ~expected:part inner)
-      in
-      if inner != value then
-        Modes.check_keyword_operand state env ~keyword:value ~mutates:true inner
-      else if Modes.is_temporary state inner then
-        match State.resolve state actual with
-        | Types.Never | Types.Error _ -> ()
-        | _ -> State.report state (Lent_value { at = Written inner.id })
-      else Modes.mutate state env ~by:Passed_mut inner;
-      Conversions.coerce state env ~argument:Mut inner ~actual ~expected:part;
-      actual
-  | _ -> check_expression_kind state env value
 
 and check_expression_kind state env ?expected (value : Syntax.expression) : Types.ty =
   match value.kind with
@@ -107,23 +80,47 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
   | With (base, updates) -> Calls.check_record_update ~check_expression state env value base updates
   | Prefix (operator, inner) ->
       Operators.check_prefix ~check_expression state env ?expected value operator inner
-  | Mode (mode, inner) ->
-      (match Places.find_keyword_operation inner with
+  | Mode (mode, inner) -> (
+      match Places.find_keyword_operation inner with
       | Some (call_id, _) ->
           state.keyword_modes <-
             (call_id, match mode with Mut -> Language.Mode.Mut | Own -> Language.Mode.Own)
-            :: state.keyword_modes
-      | None -> ());
-      let checked = check_expression state env ?expected inner in
-      let type_ = if mode = Mut then Modes.read_mutated_type state inner checked else checked in
-      Modes.check_keyword_operand state env ~keyword:value ~mutates:(mode = Mut) inner;
-      type_
+            :: state.keyword_modes;
+          let checked = check_expression state env ?expected inner in
+          Modes.check_keyword_operand state env ~keyword:value ~mutates:(mode = Mut) inner;
+          checked
+      | None when mode = Mut -> (
+          let inner_expected =
+            Option.bind expected (fun expected ->
+                Types.find_mut_inner (Conversions.read_expected_head state expected))
+          in
+          let checked = check_expression state env ?expected:inner_expected inner in
+          let inner_type = Modes.read_mutated_type state inner checked in
+          Modes.check_keyword_operand state env ~keyword:value ~mutates:true inner;
+          match State.normalize state inner_type with
+          | (Types.Error _ | Types.Hole | Types.Never) as special -> special
+          | viewed when Types.is_view viewed ->
+              State.make_error_type state (View_passed_mut { at = Written value.id })
+          | inner_type -> Types.make_mut inner_type)
+      | None ->
+          let checked = check_expression state env ?expected inner in
+          Modes.check_keyword_operand state env ~keyword:value ~mutates:false inner;
+          checked)
   | Binary { operator; left; right; _ } ->
       Operators.check_binary ~check_expression state env ?expected value operator left right
   | Is { value = tested; pattern = written; _ } ->
       let tested_type =
         Solver.run_in_statement state env (Written tested.id) (fun () ->
-            check_expression state env tested)
+            match tested.kind with
+            | Mode (Mut, inner) when Option.is_none (Places.find_keyword_operation inner) ->
+                let checked = check_expression state env inner in
+                let actual = Modes.read_mutated_type state inner checked in
+                State.record state tested actual;
+                Modes.check_keyword_operand state env ~keyword:tested ~mutates:true inner;
+                actual
+            | _ ->
+                let checked = check_expression state env tested in
+                Types.strip_mut (State.normalize state checked))
       in
       let mode = Places.classify_scrutinee_mode state.State.resolved state.State.tables tested in
       Pattern_typing.check_pattern state env written tested_type ~mode;
@@ -184,16 +181,13 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
   | Return inner ->
       State.reject_in_formula state env (Written value.id) Return_expression;
       (match (inner, env.output) with
-      | Some inner, Some (Returns output) ->
+      | Some inner, Some output ->
           Conversions.check_against_type ~check_expression state env inner output
-      | Some inner, Some (Lends part) ->
-          State.mark_lent_tails state inner;
-          Conversions.check_against_type ~check_expression state env inner part
-      | None, Some (Returns output) ->
+      | None, Some output ->
           if not (State.unify state output Types.unit) then
             Failures.report_mismatch state (Written value.id) ~expected:output ~actual:Types.unit
-      | Some inner, _ -> ignore (check_expression state env inner)
-      | None, _ -> ());
+      | Some inner, None -> ignore (check_expression state env inner)
+      | None, None -> ());
       Types.Never
   | Parenthesized inner ->
       let type_ = check_expression state env ?expected inner in
@@ -211,7 +205,16 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
       Values.match_ ~check_expression state env ?expected scrutinees arms
   | Provide { implementations; body } ->
       List.iter
-        (fun implementation -> ignore (check_expression state env implementation))
+        (fun (implementation : Syntax.expression) ->
+          ignore
+            (match implementation.kind with
+            | Mode (Mut, inner) when Option.is_none (Places.find_keyword_operation inner) ->
+                let checked = check_expression state env inner in
+                let actual = Modes.read_mutated_type state inner checked in
+                State.record state implementation actual;
+                Modes.check_keyword_operand state env ~keyword:implementation ~mutates:true inner;
+                actual
+            | _ -> check_expression state env implementation))
         implementations;
       Statements.check_block_value ~check_expression state env ?expected body
   | Block body -> Values.check_block ~check_expression state env ?expected body
@@ -255,7 +258,7 @@ and is_field state env (inner : Syntax.expression) (member : Syntax.name) =
     | Some type_ -> type_
     | None -> check_expression state env inner
   in
-  match Types.strip_view (Conversions.read_actual_head state inner base_type) with
+  match Types.strip_view (Types.strip_mut (Conversions.read_actual_head state inner base_type)) with
   | Types.Named { path; arguments } -> (
       match Members.find_fields state.lookups path arguments with
       | Some fields ->
@@ -265,10 +268,11 @@ and is_field state env (inner : Syntax.expression) (member : Syntax.name) =
 
 and check_index state env ?expected:_ (value : Syntax.expression) (base : Syntax.expression) items =
   let base_type =
-    Conversions.read_actual_head state base
-      (match state.tables.types.(base.id) with
-      | Some type_ -> type_
-      | None -> check_expression state env base)
+    Types.strip_mut
+      (Conversions.read_actual_head state base
+         (match state.tables.types.(base.id) with
+         | Some type_ -> type_
+         | None -> check_expression state env base))
   in
   match items with
   | [ Item ({ kind = Range { start; stop; _ }; _ } as range) ] -> (

@@ -3,6 +3,7 @@ type t = {
   read_interface : Names.key -> Environment.interface;
   read_scope : Names.key -> Environment.known_bounds Environment.scope;
   read_type_facts : Path.t -> Environment.type_facts;
+  find_type_facts : Path.t -> Environment.type_facts option;
   find_grant : Path.package -> Path.package -> Environment.grant option;
   find_key : Path.t -> Names.key option;
   find_container : Names.key -> Names.key option;

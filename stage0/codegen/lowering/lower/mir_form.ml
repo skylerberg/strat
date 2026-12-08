@@ -186,10 +186,7 @@ and lower_basic state (basic : Mir.basic) ~origin =
         | None -> Mir_places.make_discard_place state
       in
       lower_call_into state call destination ~origin
-  | Lend { part; call } -> lend state part call ~origin
-  | Live _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _
-  | Evaluated_assert _ ->
-      ()
+  | Live _ | Loan_start _ | Loan_end _ -> ()
   | Dead locals -> List.iter (Mir_drops.end_local state) locals
   | Assert condition ->
       let holds = Mir_places.lower_operand state condition in
@@ -220,7 +217,8 @@ and lower_basic state (basic : Mir.basic) ~origin =
 
 and assign state (target : Mir.place) (value : Mir.rvalue) ~origin =
   match (target, value) with
-  | { root = Local local; projections = [] }, Operand (Borrow { place = source; mode; _ }) ->
+  | { root = Local local; projections = [] }, Operand (Borrow { place = source; mode; type_; _ })
+    when not (Types.is_mut type_) ->
       Mir_places.alias state local (Mir_places.lower_place state source) ~writable:(mode = Mut)
   | _ -> (
       let ty = Mir_places.compute_target_type state target value in
@@ -262,10 +260,8 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
   | Operation { operation; type_arguments; operands } ->
       let type_arguments, value_arguments = Mir_places.split_arguments state type_arguments in
       ignore
-        (Intrinsics.lower ~value_arguments
-           ?reported:(Mir_places.find_reported_site state)
-           ~trace:(Lowering.find_panic_trace state) state.context.env state.builder
-           state.context.types (Scalar operation) ~type_arguments
+        (Intrinsics.lower ~value_arguments ~trace:(Lowering.find_panic_trace state)
+           state.context.env state.builder state.context.types (Scalar operation) ~type_arguments
            (List.map
               (fun operand ->
                 let operand_ty = Mir_places.compute_operand_type state operand in
@@ -360,7 +356,7 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
       Targets.lower_nested_function state ~function_type
         ~output:
           (match types_ty with
-          | Some (Types.Function function_type) -> Some (Types.Returns function_type.return_type)
+          | Some (Types.Function function_type) -> Some function_type.return_type
           | _ -> None)
         ~captures:
           (List.map
@@ -389,7 +385,6 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
             lambda.parameters parameter_places;
           lower_body inner (Option.get inner.frame.mir))
         destination
-  | Specification _ -> Definitions.raise_bug "a specification's expression in code that runs"
 
 and lower_mir_into ?(arguments = []) (state : Lowering.state) (expression_mir : Mir.Graph.t)
     (destination : Lowered.place) =
@@ -410,18 +405,15 @@ and lower_mir_into ?(arguments = []) (state : Lowering.state) (expression_mir : 
 
 and lower_call_into state (call : Mir.call) destination ~origin =
   match call.callee.target with
-  | Function _ | Trait_method _ -> (
+  | Function _ | Trait_method _ ->
       let path, instantiation = Mir_calls.resolve_item state call.callee in
       let signature, substitution = Mir_calls.read_callee_signature state path instantiation in
       let arguments = Mir_calls.evaluate_arguments state signature substitution call in
-      match signature.output with
-      | Returns _ ->
-          Targets.lower_item_call state
-            (Lowered.Item.make_code path instantiation)
-            ~signature ~substitution ~arguments ~destination
-            ~site:(Some (Mir_places.locate_site state origin))
-            ()
-      | Lends _ -> Definitions.raise_bug "a lending call that lends no part")
+      Targets.lower_item_call state
+        (Lowered.Item.make_code path instantiation)
+        ~signature ~substitution ~arguments ~destination
+        ~site:(Some (Mir_places.locate_site state origin))
+        ()
   | Intrinsic { operation; type_arguments } ->
       Mir_calls.lower_intrinsic state operation ~type_arguments call.arguments
         ~destination:(Some destination)
@@ -483,62 +475,6 @@ and lower_call_into state (call : Mir.call) destination ~origin =
            (Mir.list_parameter_arguments call))
         destination
 
-and lend state part (call : Mir.call) ~origin =
-  let place =
-    match call.callee.target with
-    | Function _ | Trait_method _ ->
-        let path, instantiation = Mir_calls.resolve_item state call.callee in
-        let signature, substitution = Mir_calls.read_callee_signature state path instantiation in
-        let arguments = Mir_calls.evaluate_arguments state signature substitution call in
-        let part_ty =
-          match signature.output with
-          | Lends ty -> Monomorphic.ground state.context.monomorphic substitution ty
-          | Returns _ -> Definitions.raise_bug "a lending call of a method that does not lend"
-        in
-        let site =
-          Option.value
-            (Mir_places.find_reported_site state)
-            ~default:(Constant (Site (Mir_places.locate_site state origin)))
-        in
-        let call destination =
-          Targets.lower_item_call state
-            (Lowered.Item.make_code path instantiation)
-            ~signature ~substitution ~arguments ~lending:[ site ] ~destination
-            ~site:(Some (Mir_places.locate_site state origin))
-            ()
-        in
-        if Lowering.is_zero_size state part_ty then begin
-          call (Mir_places.make_discard_place state);
-          Lowering.allocate_local state (Value part_ty)
-        end
-        else begin
-          let pointer =
-            Lowering.allocate_local state (Pointer { target = Value part_ty; writable = true })
-          in
-          call pointer;
-          Lowered.project pointer Deref
-        end
-    | Capability_method { capability; name } ->
-        Targets.raise_lending_capability_method capability name
-    | Indirect _ ->
-        Definitions.raise_bug "a lending call of a function value, whose type cannot lend"
-    | Intrinsic _ -> Definitions.raise_bug "a lending call of an intrinsic, which no intrinsic is"
-  in
-  Mir_places.bind_local state part place
-
-and lend_part state (part : Mir.operand) =
-  match part with
-  | Borrow { place = written; _ } -> (
-      let lent = Mir_places.lower_place state written in
-      if not (Lowering.is_reached_through_pointer state lent) then
-        Definitions.raise_bug "a lent place that is not reached through a pointer";
-      match Lowering.find_result_place state with
-      | Some result ->
-          Emit_c.Ir_builder.emit state.builder
-            (Assign (result, Use (Address { place = lent; writable = true })))
-      | None -> ())
-  | Use _ | Take _ | Immediate _ -> Definitions.raise_bug "a lent part that is not a place"
-
 and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.terminator) ~origin =
   match ending with
   | Goto target -> Mir_drops.goto state region target
@@ -589,9 +525,6 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
           returned
       in
       Mir_tasks.cancel state ~task ~winner ~number ~value
-  | Yield { part; resume } ->
-      Lowering.run_in_statement state (fun () -> lend_part state part);
-      Mir_drops.goto state region resume
   | For { iteration; part; body; after; resumption; loop; _ } ->
       Mir_drops.claim state region after;
       lower_for_loop state region ~iteration ~part ~body ~loop;
@@ -616,7 +549,7 @@ and lower_loop_body (state : Lowering.state) (region : Mir_drops.region) ~part ~
   run_region state inner ~entry:(body, 0)
 
 and lower_for_loop state (region : Mir_drops.region) ~(iteration : Mir.iteration) ~part ~body
-    ~(loop : Mir.loop) =
+    ~(loop : Mir.loop_info) =
   let origin = loop.origin in
   let task : Mir.task = Iteration { loop = loop.node } in
   let each = lower_loop_body state region ~part ~body in
@@ -636,12 +569,12 @@ and lower_for_loop state (region : Mir_drops.region) ~(iteration : Mir.iteration
   | Language.Loop_mode.Sequential ->
       Mir_loops.lower_for_each state ~schedule:Sequential ~iteration ~each ~origin
 
-let lower_code (state : Lowering.state) path ~parameters ?lending () =
+let lower_code (state : Lowering.state) path ~parameters () =
   let code_mir = Loop_parts.end_parts (Mir_places.read_mir_graph state.context path) in
   let frame =
     Mir_places.make_body_frame state
       ~owner:(Lowering.lookup_innermost_scope state)
-      ?lending ~lambdas:code_mir.lambdas code_mir.body
+      ~lambdas:code_mir.lambdas code_mir.body
   in
   state.frame <- { state.frame with mir = Some frame };
   List.iter2 (Mir_places.bind_local state) code_mir.body.parameters parameters;
