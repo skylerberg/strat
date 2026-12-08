@@ -113,10 +113,10 @@ def locate_variant_tool(truss):
 
 
 def check(truss, project):
-    completed = subprocess.run([str(truss), "check", "-C", str(project)], stdout=sys.stderr)
+    completed = subprocess.run([str(truss), "check", "--skip-proofs", "-C", str(project)], stdout=sys.stderr)
     if completed.returncode != 0:
         sys.exit(
-            f"truss check failed in {project.relative_to(repository)}. "
+            f"truss check --skip-proofs failed in {project.relative_to(repository)}. "
             "A body that fails to check records no references, so fix its errors first."
         )
 
