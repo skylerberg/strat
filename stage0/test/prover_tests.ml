@@ -6047,4 +6047,23 @@ let () =
       expect_not_proven Fixtures.Prover.concurrent_for_break_counts_other_iterations_cost
         "prover.cost");
   Harness.test "recursion through a lambda called twice in a loop is not linear time" (fun () ->
-      expect_not_proven Fixtures.Prover.recursion_through_a_lambda_called_in_a_loop "prover.cost")
+      expect_not_proven Fixtures.Prover.recursion_through_a_lambda_called_in_a_loop "prover.cost");
+  Harness.test "an `ensures` clause that binds a returned mutable borrow does not end the borrow"
+    (fun () ->
+      expect_not_proven Fixtures.Prover.ensures_binding_does_not_end_a_returned_borrow
+        "prover.ensures");
+  Harness.test
+    "a place read after the last use of its mutable borrow holds the value written through it"
+    (fun () -> expect_proven Fixtures.Prover.place_read_after_the_last_use_of_its_borrow);
+  Harness.test "a `match` guard does not end the mutable borrow that its arm writes through"
+    (fun () ->
+      expect_not_proven Fixtures.Prover.match_guard_does_not_end_a_borrow_its_arm_writes
+        "prover.ensures");
+  Harness.test
+    "a value read after the last use of its mutable borrow keeps its invariant on a path that \
+     panics" (fun () ->
+      expect_not_proven Fixtures.Prover.value_read_after_its_borrow_on_a_panicking_path
+        "prover.invariant");
+  Harness.test
+    "a mutable borrow of a field of a list element checks the element's invariant when it ends"
+    (fun () -> expect_proven Fixtures.Prover.borrowed_field_of_a_list_element)
