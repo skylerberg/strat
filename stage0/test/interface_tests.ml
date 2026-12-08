@@ -1594,4 +1594,7 @@ let () =
         Fixtures.Interface.public_impl_defining_a_private_associated_type "types.private_in_public");
   Harness.test "a field type nested sixty-six levels deep is accepted" (fun () ->
       expect_no_diagnostics
-        [ ("app.main", Fixtures.Interface.field_of_an_option_nested_sixty_six_deep) ])
+        [ ("app.main", Fixtures.Interface.field_of_an_option_nested_sixty_six_deep) ]);
+  Harness.test "a parameter's function type may return a mutable borrow" (fun () ->
+      expect_no_diagnostics
+        [ ("app.main", Fixtures.Interface.parameter_of_a_function_type_returning_a_mutable_borrow) ])

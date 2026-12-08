@@ -511,4 +511,9 @@ let () =
         "package.method_name_clash");
   Harness.test "a method and a member constant of one type cannot share a name" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.method_and_member_constant_of_one_name
-        "resolve.duplicate_definition")
+        "resolve.duplicate_definition");
+  Harness.test
+    "impls whose trait arguments are tuples of a type parameter overlap where the tuples meet"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Package_checks.impls_at_tuples_that_meet_at_int64
+        "package.overlapping_impls")

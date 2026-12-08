@@ -89,4 +89,7 @@ let () =
   Harness.test "deriving Hash beside a written Encode is rejected, since Hash derives Encode"
     (fun () ->
       Support.expect_one_diagnostic ~check:check_bodies
-        Fixtures.Derive.derived_hash_beside_a_written_encode "types.cannot_derive")
+        Fixtures.Derive.derived_hash_beside_a_written_encode "types.cannot_derive");
+  Harness.test "a type that holds a mutable borrow cannot derive Equal" (fun () ->
+      Support.expect_one_diagnostic ~check:check_bodies
+        Fixtures.Derive.type_holding_a_mutable_borrow_deriving_equal "types.cannot_derive")

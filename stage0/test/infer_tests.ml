@@ -3466,7 +3466,26 @@ let () =
         "types.private_in_public");
   Harness.test "a full call of a restated trait method checks the trait's type arguments" (fun () ->
       expect_one_diagnostic Fixtures.Infer.restated_trait_method_called_with_trait_arguments
-        "types.arity")
+        "types.arity");
+  Harness.test
+    "an impl whose trait argument is a tuple of its type parameter is found at an instance"
+    (fun () -> expect_fine Fixtures.Infer.impl_at_a_tuple_of_its_type_parameter);
+  Harness.test "a list literal cannot hold a mutable borrow" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.list_literal_of_mutable_borrows "types.misplaced_mut");
+  Harness.test "an explicit type argument cannot instantiate a type parameter as a mutable borrow"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.list_of_mutable_borrows_made_by_an_explicit_type_argument
+        "types.misplaced_mut");
+  Harness.test
+    "a generic function cannot build a list of an associated type defined as a mutable borrow"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.list_of_an_associated_type_defined_as_a_mutable_borrow
+        "types.misplaced_mut");
+  Harness.test
+    "a generic function whose inferred instantiation returns a view does not widen to views nothing"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Infer.generic_function_returning_a_view_bound_as_viewing_nothing "types.mismatch")
 
 let () =
   let expect_private_field fixture =
