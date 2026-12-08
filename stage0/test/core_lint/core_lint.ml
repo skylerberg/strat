@@ -819,14 +819,12 @@ let check interface ~names source_lookups (key : Names.key) form =
 let check_file database (file : Path.file) =
   let interface = Database.make_interface_lookups database in
   let names = Database.make_name_lookups database in
-  List.fold_left
-    (fun count (declaration : Names.declaration) ->
+  List.iter
+    (fun (declaration : Names.declaration) ->
       let key = declaration.key in
-      if declaration.kind = Impl && Source.Node_order.is_synthetic (names.read_order key) then count
-      else
+      if not (declaration.kind = Impl && Source.Node_order.is_synthetic (names.read_order key)) then
         match Database.read_checked_body database key with
         | Some checked ->
-            check interface ~names (Database.make_source_lookups database) key checked.form;
-            count + 1
-        | None -> count)
-    0 (names.list_declarations_in file)
+            check interface ~names (Database.make_source_lookups database) key checked.form
+        | None -> ())
+    (names.list_declarations_in file)

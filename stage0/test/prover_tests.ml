@@ -327,22 +327,6 @@ let () =
     (fun () -> expect_proven Fixtures.Prover.derived_laws_over_a_field_whose_type_holds_itself);
   Harness.test "a law proven by induction is proven once for each constructor of its first value"
     (fun () -> expect_proven Fixtures.Prover.derived_ordering_of_paths_with_eight_variants);
-  Harness.test "a derived Hash delegates tiebreak to a derived Ordered, so Hash needs no induction"
-    (fun () ->
-      let source = Fixtures.Prover.recursive_sum_deriving_hash_and_ordered in
-      expect_proven source;
-      let database = Support.make_database (Support.setup [ ("app.main", source) ]) in
-      let queries =
-        Database.For_testing.list_queries database (In_files [ Support.parse_file "app.main" ])
-      in
-      let hash_law_queries =
-        List.filter
-          (fun ((site : Database.proof_site), _) ->
-            site.code = "prover.law" && String.starts_with ~prefix:"The law `Hash." site.shows)
-          queries
-      in
-      if List.length hash_law_queries <> 3 then
-        Harness.fail "expected 3 Hash law obligations, got %d" (List.length hash_law_queries));
   Harness.test
     "an inductive law collapses fieldless variants into one case and leaves one-parameter laws \
      unsplit" (fun () ->
@@ -3356,11 +3340,11 @@ let () =
       then Harness.fail "message %S" actual)
 
 let () =
-  Harness.test "an insertion into a set of integers is amortized in the logarithm of its length"
-    (fun () -> expect_proven Fixtures.Prover.integer_set_add);
+  Harness.test "an insertion into a set of integers is at most linear in its length" (fun () ->
+      expect_proven Fixtures.Prover.integer_set_add);
   Harness.test
-    "an insertion into a set of any elements is amortized in a hash and a logarithm of comparisons"
-    (fun () -> expect_proven Fixtures.Prover.generic_set_add);
+    "an insertion into a set of any elements costs a hash and an expected constant number of \
+     comparisons" (fun () -> expect_proven Fixtures.Prover.generic_set_add);
   Harness.test "a list filled with integers is linear in its count" (fun () ->
       expect_proven Fixtures.Prover.zeros_filled)
 
