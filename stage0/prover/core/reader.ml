@@ -353,6 +353,11 @@ let read_ghost (symbolic_state : State.symbolic_state) ghost =
 let bind_ghost (symbolic_state : State.symbolic_state) ghost term =
   State.bind symbolic_state (Ghost ghost) (find_ghost_type symbolic_state ghost) term
 
+let rec list_encoded_fields : Mir.projection list -> string list = function
+  | Field field :: projections -> field :: list_encoded_fields projections
+  | Deref :: projections -> "current" :: list_encoded_fields projections
+  | (Tuple_element _ | Variant_field _ | Element _ | Range _) :: _ | [] -> []
+
 let compute_changes ?(also = []) (environment : State.environment) run
     (symbolic_state : State.symbolic_state) (blocks : Prover_tree.block list) =
   let list_parts (place : Mir.place) =
@@ -366,7 +371,7 @@ let compute_changes ?(also = []) (environment : State.environment) run
                 {
                   State.root;
                   root_description = describe_root symbolic_state run.infos.(local);
-                  fields = Mir.list_leading_fields place.Mir.projections;
+                  fields = list_encoded_fields place.Mir.projections;
                 }
             else None
         | Constant _ | Literal _ -> None)
