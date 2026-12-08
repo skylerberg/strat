@@ -2,6 +2,7 @@ use codegen.profile
 use codegen.startup
 use standard.files
 use standard.processes
+use standard.tasks
 use support.x86_64_level
 
 fn show_split_flags(text: String) -> String {
@@ -330,5 +331,154 @@ test "a shared precompiled header compiles batch units without leaking its path"
   }
   if parts.second.contains(parts.first) || parts.second.contains("types.h") {
     Panic.crash("the object names ${parts.first}")
+  }
+}
+
+test "compile_objects reuses cached objects, updates modification time, and skips the shared header on cache hits" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks {
+  let verified = files.with_temporary_directory(fn(directory) {
+    let header_text = "#line 1 \"<generated>\"\ntypedef __UINT64_TYPE__ uint64_t;\nstruct cached_pair { uint64_t left; uint64_t right; };\n"
+    let header_digest = hash_text(header_text)
+    let jobs = [
+      CompileJob(
+        name: "with header",
+        contents: Contents.Code,
+        text: "uint64_t cached_sum(struct cached_pair pair) { return pair.left + pair.right; }\n",
+        uses_header: true,
+        header_digest: Some(header_digest),
+      ),
+      CompileJob(
+        name: "without header",
+        contents: Contents.Data,
+        text: "const int cached_value = 7;\n",
+      ),
+    ]
+    let cold_compiler = find_test_compiler(directory)
+    let header_render_count: tasks.Cell[UInt64] = tasks.Cell.new(0)
+    let cold_progress: tasks.Cell[List[CompileProgress]] = tasks.Cell.new([])
+    let cold_paths = match compile_objects(
+      cold_compiler,
+      profile.Profile.Development,
+      jobs,
+      render_shared_header: fn() {
+        let updated = header_render_count.update(fn(count: mut UInt64) {
+          match count.checked_add(1) {
+            Some(next) => {
+              count = next
+              Some(next)
+            }
+            None => None
+          }
+        })
+        if updated is None {
+          Panic.crash("header render counter overflowed")
+        }
+        header_text.copy()
+      },
+      report_progress: fn(progress) {
+        let _ = cold_progress.update(fn(entries: mut List[CompileProgress]) {
+          mut entries.push(progress)
+          Unit
+        })
+      },
+    ) {
+      Ok(paths) => own paths
+      Err(message) => Panic.crash("cold compile_objects failed: ${message}")
+    }
+    let rendered_headers = header_render_count.update(fn(count: mut UInt64) { count })
+    if rendered_headers != 1 {
+      Panic.crash("expected shared header to render once on cold compile, rendered ${rendered_headers} times")
+    }
+    let cold_events = cold_progress.update(fn(entries: mut List[CompileProgress]) { entries.copy() })
+    if cold_events.last() != Some(CompileProgress(compiled: 2, total: 2, stored: 0)) {
+      Panic.crash("expected final cold progress (2/2, 0 stored)")
+    }
+    let stamped_time = Instant.from_unix_nanoseconds(1800000000000000000)
+    var warm_compiler = cold_compiler.copy()
+    warm_compiler.touch_time = Some(stamped_time)
+    let warm_progress: tasks.Cell[List[CompileProgress]] = tasks.Cell.new([])
+    let warm_paths = match compile_objects(
+      warm_compiler,
+      profile.Profile.Development,
+      jobs,
+      render_shared_header: fn() { Panic.crash("shared header rendered on a full object cache hit") },
+      report_progress: fn(progress) {
+        let _ = warm_progress.update(fn(entries: mut List[CompileProgress]) {
+          mut entries.push(progress)
+          Unit
+        })
+      },
+    ) {
+      Ok(paths) => own paths
+      Err(message) => Panic.crash("warm compile_objects failed: ${message}")
+    }
+    if warm_paths != cold_paths {
+      Panic.crash("warm object paths did not match cold object paths")
+    }
+    let warm_events = warm_progress.update(fn(entries: mut List[CompileProgress]) { entries.copy() })
+    if warm_events != [CompileProgress(compiled: 0, total: 0, stored: 2)] {
+      Panic.crash("expected warm progress to report 0/0 compiled and 2 stored")
+    }
+    for path in warm_paths {
+      let metadata = match FileRead.metadata(path) {
+        Ok(info) => info
+        Err(error) => Panic.crash("cannot read object metadata: ${error}")
+      }
+      if metadata.modified.unix_seconds() != 1800000000 {
+        Panic.crash("expected hit object mtime 1800000000, got ${metadata.modified.unix_seconds()}")
+      }
+    }
+    let entries = match FileRead.list(directory) {
+      Ok(listed) => own listed
+      Err(error) => Panic.crash("cannot list objects directory: ${error}")
+    }
+    if entries.length() != 2 {
+      Panic.crash("expected only 2 cached objects with no leftover temp files, found ${entries.length()}")
+    }
+  })
+  if verified is Err(error) {
+    Panic.crash("no temporary directory: ${error}")
+  }
+}
+
+test "object_key changes when source text, header digest, or compiler flags change" uses Environment, Panic, Processes {
+  let compiler = find_test_compiler(files.Path.new("objects"))
+  let base_key = object_key(
+    compiler,
+    profile.Profile.Development,
+    Contents.Code,
+    "int f(void) { return 1; }\n",
+    header_digest: Some(hash_text("struct s { int a; };")),
+  )
+  let changed_text_key = object_key(
+    compiler,
+    profile.Profile.Development,
+    Contents.Code,
+    "int f(void) { return 2; }\n",
+    header_digest: Some(hash_text("struct s { int a; };")),
+  )
+  let changed_header_key = object_key(
+    compiler,
+    profile.Profile.Development,
+    Contents.Code,
+    "int f(void) { return 1; }\n",
+    header_digest: Some(hash_text("struct s { int a; int b; };")),
+  )
+  var flagged_compiler = compiler.copy()
+  mut flagged_compiler.added_flags.push("-DEXTRA_FLAG=1")
+  let changed_flags_key = object_key(
+    flagged_compiler,
+    profile.Profile.Development,
+    Contents.Code,
+    "int f(void) { return 1; }\n",
+    header_digest: Some(hash_text("struct s { int a; };")),
+  )
+  if base_key == changed_text_key {
+    Panic.crash("source text change kept the same object key")
+  }
+  if base_key == changed_header_key {
+    Panic.crash("header digest change kept the same object key")
+  }
+  if base_key == changed_flags_key {
+    Panic.crash("compiler flag change kept the same object key")
   }
 }
