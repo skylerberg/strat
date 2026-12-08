@@ -24,7 +24,7 @@ let find_group_member (symbolic_state : State.symbolic_state) callee =
   | Some target when is_in_recursion_group symbolic_state.environment target -> Some target
   | Some _ | None -> None
 
-let is_constant_expression (code : Mir.t) =
+let is_constant_expression (code : Prover_tree.t) =
   let is_made_for_a_literal : Mir.operand Mir.target -> bool = function
     | Function { path; _ } -> Path.equal path (Well_known.make_method_path List_from_storage)
     | Trait_method { trait; _ } ->
@@ -34,9 +34,9 @@ let is_constant_expression (code : Mir.t) =
     | Capability_method _ | Indirect _ -> false
   in
   let calls_function = ref false in
-  Mir.iter_code
+  Prover_tree.iter_code
     (fun statement ->
-      match Mir.find_callee statement with
+      match Prover_tree.find_callee statement with
       | Some callee when not (is_made_for_a_literal callee.target) -> calls_function := true
       | Some _ | None -> ())
     code;
@@ -61,7 +61,8 @@ let make_catalog_dependency (environment : State.environment) (dependency : Call
         dependency.default;
   }
 
-let reject_constant_cycle (symbolic_state : State.symbolic_state) ~is_constant (code : Mir.t) =
+let reject_constant_cycle (symbolic_state : State.symbolic_state) ~is_constant
+    (code : Prover_tree.t) =
   let environment = symbolic_state.environment in
   if environment.lookups.list_recursion_group environment.node <> [] then
     List.iter

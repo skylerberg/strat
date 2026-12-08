@@ -20,9 +20,9 @@ let () =
           Parser.For_testing.contextual_keywords
       in
       if missing <> [] then Harness.fail "not listed: %s" (String.concat ", " missing));
-  Harness.test "Menhir resolves the grammar's three known conflicts by precedence, and no other"
+  Harness.test "Menhir resolves the grammar's twelve known conflicts by precedence, and no other"
     (fun () ->
-      let known_conflicts = 3 in
+      let known_conflicts = 12 in
       if Reference_parser.conflicts_resolved_by_precedence <> known_conflicts then
         Harness.fail
           "Menhir resolves %d conflicts by precedence, not %d. State how each new conflict \
@@ -111,7 +111,6 @@ let rejected_by_both =
     ("`self` in a function that is not a method", "fn f(self) {}\n", "parser.misplaced_self");
     ("`self` after another parameter", "fn T.f(a: A, self) {}\n", "parser.misplaced_self");
     ("`self` in a capability's method", "capability C {\n  fn f(self)\n}\n", "parser.misplaced_self");
-    ("`lends` without `mut`", "fn T.f(self) lends T { todo }\n", "parser.lends_without_mut");
     ("a misspelled resource in a `cost` clause", "fn f() cost tme O(1) {}\n", "parser.cost_word");
     ( "`potential` in a function's `cost`",
       "fn f() cost potential 1 {}\n",

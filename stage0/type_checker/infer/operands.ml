@@ -1,6 +1,12 @@
 let build (mode : Language.Mode.t) (node : Core.expression) : Core.operand =
   match (mode, node.kind) with
-  | (Read | Mut), Use place -> Place place
+  | (Read | Mut), Use place -> (
+      match Types.find_mut_inner node.type_ with
+      | Some inner -> Place (Deref { base = place; type_ = inner; origin = node.origin })
+      | None -> Place place)
+  | (Read | Mut), _ when Types.is_mut node.type_ ->
+      Place
+        (Deref { base = Temporary node; type_ = Types.strip_mut node.type_; origin = node.origin })
   | Read, Literal _ -> Place (Temporary node)
   | _ -> Value node
 

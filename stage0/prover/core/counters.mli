@@ -30,13 +30,16 @@ val spend_quantifier :
 val enter_body :
   State.symbolic_state ->
   (Costs.counter * Types.condition) list ->
-  body:Mir.body option ->
+  body:Prover_tree.body option ->
   State.symbolic_state
 
 type lambda_counters
 
 val enter_lambda :
-  State.symbolic_state -> Types.function_type -> Mir.body -> lambda_counters * State.symbolic_state
+  State.symbolic_state ->
+  Types.function_type ->
+  Prover_tree.body ->
+  lambda_counters * State.symbolic_state
 
 val check_lambda_exits :
   Query.t ->

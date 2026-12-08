@@ -3,14 +3,14 @@ let list_laws (environment : State.environment) trait =
   | Some key ->
       let source = Contracts.read_source_at_key environment.lookups key in
       List.map
-        (fun (law : Mir.law) -> (source, law))
+        (fun (law : Prover_tree.law) -> (source, law))
         (environment.lookups.mir.read_contract_part key).laws
   | None -> []
 
-let list_law_parameter_types ~substitution (law : Mir.law) =
+let list_law_parameter_types ~substitution (law : Prover_tree.law) =
   List.map (fun (_, type_) -> Types.substitute_erased substitution type_) law.parameters
 
-let bind_law_parameters symbolic_state source ~substitution (law : Mir.law) terms =
+let bind_law_parameters symbolic_state source ~substitution (law : Prover_tree.law) terms =
   let types = list_law_parameter_types ~substitution law in
   let locals, types =
     List.fold_left2
@@ -71,7 +71,7 @@ let is_congruence_tautology symbols premise holds =
   | _ -> false
 
 let make_law_fact ?below (symbolic_state : State.symbolic_state) source ~substitution
-    (law : Mir.law) =
+    (law : Prover_tree.law) =
   let types = list_law_parameter_types ~substitution law in
   if List.exists (fun ty -> Types.is_error ty) types then None
   else begin
@@ -148,10 +148,10 @@ let make_law_facts ?below (symbolic_state : State.symbolic_state) source ~substi
   | Some fact_ -> [ fact_ ]
   | None -> []
 
-let list_mentioned_trait_methods (trait : Path.t) (law : Mir.law) =
+let list_mentioned_trait_methods (trait : Path.t) (law : Prover_tree.law) =
   let methods = ref [] in
-  let visit (formula : Mir.formula) =
-    Mir.iter_formula
+  let visit (formula : Prover_tree.formula) =
+    Prover_tree.iter_formula
       (fun statement ->
         Option.iter
           (fun (callee : Mir.callee) ->
@@ -162,19 +162,20 @@ let list_mentioned_trait_methods (trait : Path.t) (law : Mir.law) =
             | Function { path = Path.Method { owner; name }; _ } when Path.equal owner trait ->
                 methods := name :: !methods
             | _ -> ())
-          (Mir.find_callee statement))
+          (Prover_tree.find_callee statement))
       formula
   in
   List.iter visit law.requires;
   visit law.states;
   !methods
 
-let is_relevant_law trait ~method_name (law : Mir.law) =
+let is_relevant_law trait ~method_name (law : Prover_tree.law) =
   match list_mentioned_trait_methods trait law with
   | [] -> true
   | methods -> List.mem method_name methods
 
-let is_relevant_supertrait_law trait (law : Mir.law) = list_mentioned_trait_methods trait law = []
+let is_relevant_supertrait_law trait (law : Prover_tree.law) =
+  list_mentioned_trait_methods trait law = []
 
 type law_assumption = Unbounded | Smaller_values of Logic.term | Unavailable
 
@@ -211,7 +212,7 @@ let assume_laws (symbolic_state : State.symbolic_state) (trait : Types.trait_ref
       let impl = Option.map fst (Encoding.find_impl environment required ty) in
       let assumption = classify_law_assumption symbolic_state required ty in
       let is_direct = Path.equal required.trait trait.trait in
-      let assume_law (source, (law : Mir.law)) =
+      let assume_law (source, (law : Prover_tree.law)) =
         if
           if is_direct then is_relevant_law required.trait ~method_name law
           else is_relevant_supertrait_law required.trait law

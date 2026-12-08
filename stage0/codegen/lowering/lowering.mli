@@ -1,14 +1,12 @@
 module Lookups = Lookups
 module Positions = Positions
 
-type unsupported = { construct : Catalog.Codegen.construct; at : Lowered.site option }
-
 type lowered =
   | Compiled of Emit_c.fragment
   | Folded of Lowered.data * Emit_c.fragment
   | Evaluate of Lowered.Item.t * Ground.ty
 
-type unbuildable = Unsupported of unsupported | Todo_types of Path.t list
+type unbuildable = Todo_types of Path.t list
 
 type 'value ran =
   | Ran of 'value

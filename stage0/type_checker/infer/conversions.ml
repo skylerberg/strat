@@ -94,7 +94,7 @@ let convert_scalar_or_function (state : State.state) (env : State.env)
       then None
       else refuse ()
 
-let convert (state : State.state) (env : State.env) ?argument
+let rec convert (state : State.state) (env : State.env) ?argument
     ?(expression : Syntax.expression option) at ~actual ~expected =
   let record_conversions conversions =
     match expression with
@@ -106,67 +106,87 @@ let convert (state : State.state) (env : State.env) ?argument
   let wanted = read_expected_head state expected in
   let is_read = argument = Some Language.Mode.Read in
   let is_mut = argument = Some Language.Mode.Mut in
-  let refuse () =
-    let is_view_of_wanted () =
-      match Types.find_viewed actual_type with
-      | Some viewed -> State.unify ~modulo_views:true state viewed wanted
-      | None -> false
-    in
-    if is_mut && is_view_of_wanted () then State.report state (View_passed_mut { at })
-    else
-      Failures.report_mismatch
-        ~holds_view:
-          (Option.is_some expression && holds_view_for_owner state ~view:actual_type ~owner:wanted)
-        state at ~expected ~actual;
-    None
+  let is_explicit_mut_value =
+    match expression with Some { kind = Mode (Mut, _); _ } -> true | _ -> false
   in
-  let is_known : Types.ty -> bool = function
-    | Variable _ | Error _ | Hole | Never -> false
-    | Named _ | Parameter _ | Projection _ | Function _ | Tuple _ | Integer -> true
-  in
-  let find_list_of_array ~wanted_list =
-    match Types.find_list_of_array actual_type with
-    | Some list when Types.is_well_known List (read_expected_head state wanted_list) -> Some list
-    | _ -> None
-  in
-  let is_wrapper_view () =
-    is_known actual_type
-    && (not (Types.is_view actual_type))
-    && Unify.list_unknowns state.unifier wanted = []
-    &&
-    let normalized_actual = State.normalize state actual_type in
-    let view = State.normalize state (Types.make_view normalized_actual) in
-    (not (Types.equal view normalized_actual)) && Types.equal (State.normalize state wanted) view
-  in
-  match Types.find_viewed wanted with
-  | None when (not is_mut) && is_wrapper_view () ->
-      record_conversions [ (Tables.To_view, expected) ]
-  | Some viewed when (not is_mut) && is_known actual_type && not (Types.is_view actual_type) -> (
-      match find_list_of_array ~wanted_list:viewed with
-      | Some list ->
-          if State.unify ~modulo_views:true state viewed list then
-            record_conversions [ (Tables.Array_as_list, list); (Tables.To_view, expected) ]
-          else ignore (refuse ())
-      | None ->
-          if State.unify ~modulo_views:true state viewed actual_type then
-            record_conversions [ (Tables.To_view, expected) ]
-          else ignore (refuse ()))
+  match (Types.find_mut_inner actual_type, Types.find_mut_inner wanted) with
+  | Some inner, None when is_mut ->
+      convert state env ?argument ?expression at ~actual:inner ~expected
+  | Some inner, None
+    when not
+           (match wanted with
+           | Types.Variable _
+             when argument = None || (argument = Some Language.Mode.Own && is_explicit_mut_value) ->
+               true
+           | _ -> false) ->
+      record_conversions [ (Tables.Deref_mut, inner) ];
+      convert state env ?argument ?expression at ~actual:inner ~expected
   | _ -> (
-      match
-        match argument with
-        | Some (Read | Mut) -> find_list_of_array ~wanted_list:wanted
-        | Some Own | None -> None
-      with
-      | Some list ->
-          if State.unify ~modulo_views:is_read state wanted list then
-            record_conversions [ (Tables.Array_as_list, expected) ]
-          else ignore (refuse ())
-      | None ->
-          record_conversions
-            (Option.to_list
-               (convert_scalar_or_function state env ?expression at
-                  ~is_argument:(Option.is_some argument) ~is_read ~refuse ~actual ~expected
-                  ~actual_type ~wanted)))
+      let refuse () =
+        let is_view_of_wanted () =
+          match Types.find_viewed actual_type with
+          | Some viewed -> State.unify ~modulo_views:true state viewed wanted
+          | None -> false
+        in
+        if is_mut && is_view_of_wanted () then State.report state (View_passed_mut { at })
+        else
+          Failures.report_mismatch
+            ~holds_view:
+              (Option.is_some expression
+              && holds_view_for_owner state ~view:actual_type ~owner:wanted)
+            state at ~expected ~actual;
+        None
+      in
+      let is_known : Types.ty -> bool = function
+        | Variable _ | Error _ | Hole | Never -> false
+        | Named _ | Parameter _ | Projection _ | Function _ | Tuple _ | Integer -> true
+      in
+      let find_list_of_array ~wanted_list =
+        match Types.find_list_of_array actual_type with
+        | Some list when Types.is_well_known List (read_expected_head state wanted_list) ->
+            Some list
+        | _ -> None
+      in
+      let is_wrapper_view () =
+        is_known actual_type
+        && (not (Types.is_view actual_type))
+        && Unify.list_unknowns state.unifier wanted = []
+        &&
+        let normalized_actual = State.normalize state actual_type in
+        let view = State.normalize state (Types.make_view normalized_actual) in
+        (not (Types.equal view normalized_actual))
+        && Types.equal (State.normalize state wanted) view
+      in
+      match Types.find_viewed wanted with
+      | None when (not is_mut) && is_wrapper_view () ->
+          record_conversions [ (Tables.To_view, expected) ]
+      | Some viewed when (not is_mut) && is_known actual_type && not (Types.is_view actual_type)
+        -> (
+          match find_list_of_array ~wanted_list:viewed with
+          | Some list ->
+              if State.unify ~modulo_views:true state viewed list then
+                record_conversions [ (Tables.Array_as_list, list); (Tables.To_view, expected) ]
+              else ignore (refuse ())
+          | None ->
+              if State.unify ~modulo_views:true state viewed actual_type then
+                record_conversions [ (Tables.To_view, expected) ]
+              else ignore (refuse ()))
+      | _ -> (
+          match
+            match argument with
+            | Some (Read | Mut) -> find_list_of_array ~wanted_list:wanted
+            | Some Own | None -> None
+          with
+          | Some list ->
+              if State.unify ~modulo_views:is_read state wanted list then
+                record_conversions [ (Tables.Array_as_list, expected) ]
+              else ignore (refuse ())
+          | None ->
+              record_conversions
+                (Option.to_list
+                   (convert_scalar_or_function state env ?expression at
+                      ~is_argument:(Option.is_some argument) ~is_read ~refuse ~actual ~expected
+                      ~actual_type ~wanted))))
 
 let coerce state env ?argument (value : Syntax.expression) ~actual ~expected =
   convert state env ?argument ~expression:value (Written value.id) ~actual ~expected

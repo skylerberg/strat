@@ -29,34 +29,41 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
   let part_mode : Language.Mode.t =
     match (mode : Language.Mode.t) with
     | Mut when Types.is_view type_ -> Read
-    | Read | Mut | Own -> mode
+    | Read | Mut | Own -> if Types.is_mut type_ then Mut else mode
   in
   let recurse = check_pattern_with state env ~binding:part_binding ~mode:part_mode in
   let check_unknown type_ =
     check_unknown_pattern state env written type_ ~binding:part_binding ~mode:part_mode
   in
-  let binds local =
-    state.tables.patterns.(written.id) <- Some (Binding_pattern { local; is_var; mode })
+  let binds ?(is_mut_borrow = false) local ~mode =
+    state.tables.patterns.(written.id) <-
+      Some (Binding_pattern { local; is_var; mode; is_mut_borrow })
   in
   match written.kind with
   | Wildcard | Pattern_error -> ()
   | Binding bound -> (
+      let is_mut_borrow, declared_type, declared_mode =
+        match Types.find_mut_inner type_ with
+        | Some inner when not is_var -> (true, inner, Language.Mode.Mut)
+        | Some _ | None -> (false, type_, mode)
+      in
       match State.find_target state bound with
       | Some Binding ->
-          binds bound.id;
-          State.declare_compiled state env bound type_ ~binding ~mode
+          binds ~is_mut_borrow bound.id ~mode:declared_mode;
+          State.declare_compiled ~is_mut_borrow state env bound declared_type ~binding
+            ~mode:declared_mode
       | Some (Local id) -> (
-          binds id;
+          binds ~is_mut_borrow id ~mode:declared_mode;
           match Hashtbl.find_opt state.locals id with
           | Some local ->
-              if not (State.unify state local.type_ type_) then
+              if not (State.unify state local.type_ declared_type) then
                 State.report state
                   (Alternative_type_mismatch
                      {
                        at = Written bound.id;
                        name = bound.text;
                        first = State.normalize_known state local.type_;
-                       here = State.normalize_known state type_;
+                       here = State.normalize_known state declared_type;
                      })
           | None -> ())
       | _ -> ())
@@ -84,7 +91,7 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                   check_qualified_constant state bound.id (Written bound.id) constant type_)
             [ start; stop ])
   | Variant { name = variant_name; fields } -> (
-      let type_ = Types.strip_view type_ in
+      let type_ = Types.strip_view (Types.strip_mut type_) in
       match type_ with
       | Types.Named { path; arguments } -> (
           match Members.find_variants state.lookups path arguments with
@@ -132,7 +139,7 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                (No_variants { at = Written written.id; type_ = State.normalize_known state type_ }))
       )
   | Record fields -> (
-      let type_ = Types.strip_view type_ in
+      let type_ = Types.strip_view (Types.strip_mut type_) in
       match type_ with
       | Types.Named { path; arguments } -> (
           match Members.find_fields state.lookups path arguments with
@@ -218,7 +225,7 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                (Not_a_record_pattern
                   { at = Written written.id; type_ = State.make_shown state type_ })))
   | Tuple patterns -> (
-      let type_ = Types.strip_view type_ in
+      let type_ = Types.strip_view (Types.strip_mut type_) in
       let check_each type_ = List.iter (fun inner -> recurse inner type_) patterns in
       let at : Core.origin = Written written.id in
       let report_no_tuple_type () =

@@ -30,11 +30,8 @@ let show_verb = function
 let show_lender = function
   | Ownership.Loop -> [ Description.Text "the loop" ]
   | Provide_block -> [ Text "the `provide` block" ]
-  | Rest_of_statement -> [ Text "a lending call until this statement ends" ]
   | Earlier_operand -> [ Text "an earlier operand of this expression" ]
-  | Alias root ->
-      (Description.Text "a lending call until " :: code_of (show_root root))
-      @ [ Text " goes out of scope" ]
+  | Borrow_holder root -> code_of (show_root root) @ [ Text ", which borrows it" ]
 
 let describe_loan loan =
   let through =
@@ -66,7 +63,6 @@ let describe_act = function
       ( (Description.Text "stores in " :: code_of (show_root root))
         @ [ Text ", which outlives this function," ],
         "A `mut` parameter stores only views that the function receives." )
-  | Lends -> ([ Text "lends" ], "A method lends a view only of its parameters.")
 
 let show_scrutinee_view scrutinee =
   (if scrutinee.Ownership.is_part then [ Description.Text "part of " ] else [])
@@ -89,12 +85,12 @@ let describe : Ownership.t -> Nodes.description = function
         @ Description.Text (Printf.sprintf " cannot %s while " (show_verb verb))
           :: code_of (show_root holder)
         @ [ Text ", which views it, is still live." ])
-  | Moved_out_of_lent { at = origin } ->
+  | Moved_out_of_borrow { at = origin } ->
       make Not_owned (Build.at origin)
         [
           Text
-            "This part is lent, so it cannot be moved: the loan ends when the statement ends. Copy \
-             it instead.";
+            "This value is accessed through a temporary mutable borrow, so it cannot be moved out \
+             without reinitializing it. Bind the borrow with `let` or copy the value instead.";
         ]
   | Arguments_overlap { at = range; exclusive; access; also; call } ->
       make Conflicting_loan (Build.over range)
@@ -144,13 +140,6 @@ let describe : Ownership.t -> Nodes.description = function
                   captures a variable by view, so the lambda would dangle."
                  (show_holder holder));
           ])
-  | Lent_part_bound { at = origin } ->
-      make Lent_part_escapes (Build.at origin)
-        [
-          Text
-            "This part is lent only until the statement ends, so it cannot be bound to a name. Use \
-             it in this statement, or copy it.";
-        ]
   | Capturing_lambda_stored { at = origin } ->
       make View_escapes (Build.at origin)
         [
@@ -251,32 +240,36 @@ let describe : Ownership.t -> Nodes.description = function
                afterwards. ";
           ]
         @ advice)
-  | Lent_owned_part { at = origin; part } ->
-      make View_escapes (Build.at origin)
-        (Description.Text "This lends a part of "
+  | Borrow_escapes { at = origin; borrowed; stored_in = None } ->
+      make Borrow_escapes (Build.at origin)
+        (Description.Text "This returns a mutable borrow of "
          ::
-         (match part with
+         (match borrowed with
          | Temporary -> [ Text "a temporary" ]
          | root -> code_of (show_root root))
         @ [
             Text
-              ", which the method owns and drops when it returns, so the part would dangle. Lend \
-               the whole value, move the part out of it and lend that, or return the part.";
+              ", which does not outlive this function, so the borrow would dangle. Borrow from a \
+               `mut` parameter, or return an owned value.";
           ])
-  | Lent_other_parameter { at = origin; root } ->
-      let root = code_of (show_root root) in
-      make Lends_other_parameter (Build.at origin)
-        ((Description.Text "This lends a part of " :: root)
-        @ [
-            Description.Text
-              ", which is not the method's first parameter. A caller keeps only the first argument \
-               lent, so it could mutate or drop ";
-          ]
-        @ root
+  | Borrow_escapes { at = origin; borrowed; stored_in = Some holder } ->
+      make Borrow_escapes (Build.at origin)
+        ((Description.Text "This stores a mutable borrow of " :: code_of (show_root borrowed))
+        @ (Description.Text " in " :: code_of (show_root holder))
         @ [
             Text
-              " while the part is lent. A method lends a part of its first parameter, a copy of a \
-               `Plain` value, or a whole value that it made.";
+              ", which outlives this function, so the borrow could dangle. Mutable borrows cannot \
+               be stored in a `mut` parameter.";
+          ])
+  | Dropped_while_borrowed { at = origin; owner; holder } ->
+      make Borrow_escapes (Build.at origin)
+        (code_of (show_root owner)
+        @ [
+            Text
+              (Printf.sprintf
+                 " is dropped at the end of its scope while %s still mutably borrows it, which \
+                  would dangle."
+                 (show_holder holder));
           ])
   | Branch_data_race { at = origin; place } ->
       make Data_race (Build.at origin)

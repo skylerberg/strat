@@ -52,7 +52,7 @@ let types =
     (List.filter_map
        (fun (builtin : Language.Builtin_type.t) ->
          match builtin with
-         | Storage | View | Handle | Shared -> None
+         | Storage | View | Mut | Handle | Shared -> None
          | _ -> Some (Well_known.make_builtin_type_path builtin))
        Language.Builtin_type.all
     @ List.map Well_known.make_path items)

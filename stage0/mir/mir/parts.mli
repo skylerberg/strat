@@ -1,28 +1,19 @@
-type code = { tree : Tree.t; graph : Graph.t; evaluated_asserts : (int * Graph.t) list }
-type body_part = Body of code | Initializer of code | No_code
-
-type contract_part = {
-  contract : Tree.contract option;
-  defaults : code Tree.default list;
-  laws : Tree.law list;
-  type_clauses : Tree.type_clauses option;
-}
+type code = { graph : Graph.t option; evaluated_asserts : (int * Graph.t) list }
+type 'code part = Body of 'code | Initializer of 'code | No_code
+type body_part = code part
+type 'code default = { variant : string option; name : string; value : 'code }
 
 type lookups = {
   find_source : Path.t -> Path.key option;
   read_body_part : Path.key -> body_part;
-  read_contract_part : Path.key -> contract_part;
+  read_defaults : Path.key -> code default list;
 }
 
 type 'form sourced = { source : Path.key; form : 'form }
 
-val find_code : body_part -> Tree.t option
-val read_body_part : lookups -> Path.t -> body_part sourced option
-val read_code : lookups -> Path.t -> Tree.t sourced option
+val find_part_body : 'code part -> 'code option
+val find_part_initializer : 'code part -> 'code option
+val find_default_value : string option -> string -> 'code default list -> 'code option
 val read_graph : lookups -> Path.t -> Graph.t sourced option
-val read_initializer : lookups -> Path.t -> Tree.t sourced option
 val read_initializer_graph : lookups -> Path.t -> Graph.t sourced option
-val read_contract : lookups -> Path.t -> Tree.contract sourced option
-val read_type_clauses : lookups -> Path.t -> Tree.type_clauses sourced option
-val read_defaults : lookups -> Path.t -> code Tree.default list sourced option
 val read_evaluated_assert : lookups -> Path.t -> int -> Graph.t sourced option

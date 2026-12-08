@@ -164,7 +164,6 @@ probe, so the test has nothing to read.
 | "derived methods of constant-time fields are constant time and allocate nothing" | stage1 reports `patterns.unreachable_arm` in the derived methods of a recursive type. | Regression |
 | "recursive functions over a recursive type without bounded scalars prove" | As above. | Regression |
 | "the derived laws of a type that holds itself in a field are proven from that field's validity" | As above. | Regression |
-| "lending from inside `concurrent` or `provide mut` forgets concurrent and provided mutations" | stage1 rejects the lend with `types.lent_value` before the prover runs. | Regression |
 
 ## Ownership
 
@@ -188,11 +187,9 @@ probe, so the test has nothing to read.
 | "a release unit puts each call on the line of the Truss call" | stage1's release unit puts a call's `#line` on the line of the enclosing function, not the line of the Truss call. | Regression |
 | "moving a definition changes only the line numbers of its release unit" | As above. | Regression |
 | "every C line of an allocating assignment is on the line of its Truss call" | stage1 puts the allocation of an allocating assignment on the line before the Truss call's. | Regression |
-| "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration" | stage1 accepts the lending method since it stopped reporting `types.lent_value` at a diverging tail. Whether the code it generates meets the claim has not been checked. | Regression |
-| "a call of a lending method that never lends compiles, and the code after it is unreachable" | As above. | Regression |
 | "a program waits for the signals it is sent" | stage1's program ends with the signal it is sent instead of waiting for it. | Regression |
 | "Shared's operations need Tasks except directly in a method of a capability's impl, and its value must be Storable" | stage1 reports only the unmet `Storable` bound, and not the uses of `Tasks` outside a method of a capability's impl. | Regression |
-| "the modules' tests build" | stage1 rejects the standard library's module tests with `types.not_a_value` at methods with type arguments, and with `types.lent_value`. | Regression |
+| "the modules' tests build" | stage1 rejects the standard library's module tests with `types.not_a_value` at methods with type arguments. | Regression |
 | "branches use the enclosing capabilities and bind lets for the code after the block" | stage1's program runs out of memory. | Regression |
 | "on threads, a task that leaves its thread in a coroutine resumes with any number of threads" | stage1 rejects the `provide` of `SeededTasks` with `capabilities.not_an_implementation`. | Regression |
 | "functions of one name in modules `a.b`, `a__b`, and `my-dir` build apart" | stage1 names a module by a path of identifiers, and `my-dir` is not one, so the probe cannot name the module. | Neutral |

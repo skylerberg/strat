@@ -94,6 +94,10 @@ let rec find_static state (value : Syntax.expression) : static_ option =
       | Some (Error error) -> Some (Static_type error))
   | _, Some { target = Definition (Capability, path); _ } -> Some (Static_capability path)
   | Parenthesized inner, None -> find_static state inner
+  | Mode (Mut, inner), None -> (
+      match find_static state inner with
+      | Some (Static_type type_) -> Some (Static_type (Types.make_mut type_))
+      | _ -> None)
   | Tuple_expression elements, None ->
       let rec collect resolved = function
         | [] -> Some (Static_type (Types.Tuple (List.rev resolved)))
@@ -130,7 +134,18 @@ and check_named_type state (value : Syntax.expression) path type_arguments =
                    })
           | _ ->
               require_type_bounds state (Written value.id) path arguments;
-              make_type arguments))
+              let applied = make_type arguments in
+              State.check_when_final state (fun () ->
+                  let final_applied = State.finalize_type state applied in
+                  match
+                    Interface.Impls.find_invalid_mut_container state.lookups.interface
+                      ~list_bounds:(State.lookup_bounds state) final_applied
+                  with
+                  | Some container ->
+                      State.report state
+                        (Mut_in_container { at = Written value.id; type_ = container })
+                  | None -> ());
+              applied))
 
 and check_written_arguments state items : (Types.argument list, Types.ty) result =
   let arguments =
@@ -215,14 +230,7 @@ let instantiate (state : State.state) ~written ~declared_on ?(extra = Types.no_s
   let substituted = Types.substitute_signature substitution signature in
   {
     declared = signature;
-    signature =
-      {
-        substituted with
-        output =
-          (match substituted.output with
-          | Returns output -> Returns (flatten output)
-          | Lends part -> Lends (flatten part));
-      };
+    signature = { substituted with output = flatten substituted.output };
     substitution;
     instantiation;
     flatten;

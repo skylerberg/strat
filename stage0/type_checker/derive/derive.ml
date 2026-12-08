@@ -104,6 +104,7 @@ and clone_type_expression writer (type_ : Syntax.type_expression) : Syntax.type_
           }
     | Tuple_type elements -> Tuple_type (List.map (clone_type_expression writer) elements)
     | View_type inner -> View_type (clone_type_expression writer inner)
+    | Mut_type inner -> Mut_type (clone_type_expression writer inner)
     | Type_error -> Type_error)
 
 and clone_generic writer ~extra_bound (parameter : Syntax.generic_parameter) :
@@ -1324,10 +1325,11 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
     let signature : Syntax.signature =
       {
         is_proof_fn = false;
+        is_transparent = false;
         name = Plain_name (lower_name writer name);
         generics = [];
         parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
-        result = Some (Returns (well_known_type writer Ordering));
+        result = Some (well_known_type writer Ordering);
         clauses = make_ensures_identical (build_specification ());
       }
     in
@@ -1354,10 +1356,11 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
+            is_transparent = false;
             name = Plain_name (lower_name writer "equal");
             generics = [];
             parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
-            result = Some (Returns (builtin_type writer Bool));
+            result = Some (builtin_type writer Bool);
             clauses = ensures_clause;
           }
         in
@@ -1370,14 +1373,14 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = true;
+            is_transparent = false;
             name = Plain_name (lower_name writer "encoding");
             generics = [];
             parameters = [ self_parameter () ];
             result =
               Some
-                (Returns
-                   (well_known_type writer Sequence
-                      ~arguments:[ Type_argument (builtin_type writer UInt64) ]));
+                (well_known_type writer Sequence
+                   ~arguments:[ Type_argument (builtin_type writer UInt64) ]);
             clauses = make_ensures_identical (build_encoding_body writer shape);
           }
         in
@@ -1390,11 +1393,12 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
+            is_transparent = false;
             name = Plain_name (lower_name writer "hash");
             generics = [];
             parameters =
               [ self_parameter (); named_parameter "hasher" (well_known_type writer Hasher) ];
-            result = Some (Returns (well_known_type writer Hasher));
+            result = Some (well_known_type writer Hasher);
             clauses = [];
           }
         in
@@ -1424,10 +1428,11 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
+            is_transparent = false;
             name = Plain_name (lower_name writer "default");
             generics = [];
             parameters = [];
-            result = Some (Returns (self_type writer));
+            result = Some (self_type writer);
             clauses = [];
           }
         in
@@ -1447,6 +1452,7 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
+            is_transparent = false;
             name = Plain_name (lower_name writer "serialize");
             generics = [ sink_parameter ];
             parameters = [ self_parameter (); named_parameter ~mode:Mut "sink" sink_type ];
@@ -1487,10 +1493,11 @@ let make_method_item ~resolve_type ~type_parameters ~type_item ~entry_span ~type
         let signature : Syntax.signature =
           {
             is_proof_fn = false;
+            is_transparent = false;
             name = Plain_name (lower_name writer "deserialize");
             generics = [ source_parameter ];
             parameters = [ named_parameter ~mode:Mut "source" source_type ];
-            result = Some (Returns return_type);
+            result = Some return_type;
             clauses = decreases_clause;
           }
         in

@@ -187,7 +187,7 @@ let describe_target (target : Resolve.target) =
   | Old -> ("a value as it was when the function was called", None)
   | Identical -> ("identity of two values, in a specification", None)
   | Visited -> ("the values of the loop's iterations before, in a loop's clauses", None)
-  | Final -> ("a lending method's part as the caller left it, in its `ensures`", None)
+  | Final -> ("a mutable borrow's value when the borrow ends, in a specification", None)
   | Specification_function _ -> ("a specification function", None)
 
 let explain_resolved (resolved : Resolve.resolved) (name : Syntax.name) =

@@ -2,7 +2,7 @@ type loop_start = { costs : Loop_costs.t; preserved : Kernel.preserved_validity 
 
 type while_loop = {
   while_at : Source.origin;
-  while_clauses : Mir.loop_clause list;
+  while_clauses : Prover_tree.loop_clause list;
   changed : State.changed_part list;
   bind_parts : State.symbolic_state -> State.symbolic_state;
   test : State.symbolic_state -> (State.symbolic_state * Logic.term) option;
@@ -23,7 +23,7 @@ type iterable =
 
 type for_loop = {
   for_at : Source.origin;
-  for_clauses : Mir.loop_clause list;
+  for_clauses : Prover_tree.loop_clause list;
   iterable : iterable;
   element_type : Types.ty;
   lent_element : Types.ty option;
@@ -39,20 +39,20 @@ type for_loop = {
 
 let is_valid_index index bound = Logic.(less_equal (int 0) index &&& less index bound)
 
-let find_clause_condition : Mir.loop_clause -> Types.condition = function
+let find_clause_condition : Prover_tree.loop_clause -> Types.condition = function
   | Invariant { clause = invariant; _ } -> invariant.holds_when
   | Decreases (measure :: _) -> measure.holds_when
   | Decreases [] -> []
   | Cost cost -> cost.holds_when
 
 let keep_holding_clauses (environment : State.environment) (query : Query.t)
-    (clauses : Mir.loop_clause list) =
+    (clauses : Prover_tree.loop_clause list) =
   List.filter
     (fun clause -> Conditions.holds_here environment query (find_clause_condition clause))
     clauses
 
-let check_invariant ~moment (symbolic_state : State.symbolic_state) (invariant : Mir.formula) reason
-    =
+let check_invariant ~moment (symbolic_state : State.symbolic_state)
+    (invariant : Prover_tree.formula) reason =
   let _, term =
     Validity.read_specification ~holds_when:invariant.holds_when symbolic_state invariant
   in
@@ -65,13 +65,13 @@ let check_invariant ~moment (symbolic_state : State.symbolic_state) (invariant :
 
 let check_loop_clauses (symbolic_state : State.symbolic_state) clauses ~moment =
   List.iter
-    (fun (clause : Mir.loop_clause) ->
+    (fun (clause : Prover_tree.loop_clause) ->
       match clause with
       | Invariant { clause = invariant; reason } ->
           check_invariant symbolic_state invariant reason ~moment
       | Decreases measures ->
           List.iter
-            (fun (measure : Mir.formula) ->
+            (fun (measure : Prover_tree.formula) ->
               Validity.check_defined symbolic_state ~holds_when:measure.holds_when measure)
             measures
       | Cost _ -> ())
@@ -79,7 +79,7 @@ let check_loop_clauses (symbolic_state : State.symbolic_state) clauses ~moment =
 
 let assume_invariants (symbolic_state : State.symbolic_state) clauses =
   List.iter
-    (fun (invariant : Mir.formula) ->
+    (fun (invariant : Prover_tree.formula) ->
       let _, term =
         Validity.read_specification (State.without_obligations symbolic_state) invariant
       in
@@ -183,10 +183,10 @@ let declare_elements_so_far (head : State.symbolic_state) ~element ~collection ~
            collected ~element)
   | None -> ()
 
-let names_visited (clauses : Mir.loop_clause list) =
+let names_visited (clauses : Prover_tree.loop_clause list) =
   List.exists
     (function
-      | Mir.Invariant { clause = invariant; _ } -> Contracts.mentions_visited invariant
+      | Prover_tree.Invariant { clause = invariant; _ } -> Contracts.mentions_visited invariant
       | Decreases measures -> List.exists Contracts.mentions_visited measures
       | Cost { bound = Order_of bound | At_most bound | Exactly bound; _ } ->
           Contracts.mentions_visited bound)
