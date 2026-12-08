@@ -2308,6 +2308,8 @@ let () =
         "ownership.conflicting_loan");
   Harness.test "a variable that a lambda modifies is usable after the call" (fun () ->
       expect_fine Fixtures.Ownership.lambda_modifying_a_variable_read_after_the_call);
+  Harness.test "a lambda in an invariant may name a field directly" (fun () ->
+      expect_fine Fixtures.Ownership.invariant_with_a_lambda_naming_a_field);
   Harness.test "a branch cannot read a variable that another branch modifies through a lambda"
     (fun () ->
       expect_one_diagnostic
@@ -2458,6 +2460,25 @@ let () =
       Support.expect_codes ~check
         Fixtures.Ownership.mut_borrow_of_an_element_of_an_owned_local_returned
         [ "ownership.borrow_escapes"; "ownership.borrow_escapes" ])
+
+let () =
+  Harness.test "a generic function cannot return its callback's result on a temporary" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.generic_result_of_a_callback_on_a_temporary_returned
+        "ownership.view_escapes");
+  Harness.test "a generic function cannot return a list of its callback's results on a temporary"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.generic_list_of_callback_results_on_a_temporary_returned
+        "ownership.view_escapes");
+  Harness.test "a generic function cannot return its callback's result on its local" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.generic_result_of_a_callback_on_a_local_returned
+        "ownership.view_escapes");
+  Harness.test "a generic function cannot return an associated type of its local" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.associated_type_of_a_generic_local_returned
+        "ownership.view_escapes");
+  Harness.test "a generic function cannot store a value that captures its local" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.generic_value_capturing_a_local_stored
+        "ownership.view_escapes")
 
 let () =
   let make_standard_packages files : Project.package list =

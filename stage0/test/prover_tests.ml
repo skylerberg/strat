@@ -1215,7 +1215,9 @@ let () =
       expect_not_proven Fixtures.Prover.spin_on_a_knot_whose_model_holds_it "prover.termination");
   Harness.test "a match with guards ends in an unreachable that is proven" (fun () ->
       expect_proven Fixtures.Prover.match_with_exhaustive_guards;
-      expect_not_proven Fixtures.Prover.match_with_guards_missing_zero "prover.unreachable")
+      expect_not_proven Fixtures.Prover.match_with_guards_missing_zero "prover.unreachable");
+  Harness.test "a match with no arms on a Never scrutinee is proven" (fun () ->
+      expect_proven Fixtures.Prover.match_without_arms_on_never)
 
 let () =
   Harness.test "a theorem the solver proves alone" (fun () ->
@@ -2274,6 +2276,7 @@ let () =
       expect_not_proven (constant_step ^ Fixtures.Prover.range_loop_of_constant_time) "prover.cost");
   Harness.test "a callee's cost of a constant amount of any size meets every O bound" (fun () ->
       expect_proven Fixtures.Prover.table_of_a_constant_size_in_linear_time;
+      expect_proven Fixtures.Prover.table_of_a_shifted_size_in_constant_time;
       expect_proven Fixtures.Prover.callee_of_a_large_constant_time);
   Harness.test "a callee's cost with a constant factor of any size meets the bound without it"
     (fun () -> expect_proven Fixtures.Prover.callee_of_a_constant_factor_in_linear_time);
@@ -2288,6 +2291,18 @@ let () =
       expect_proven Fixtures.Prover.range_loop_of_a_large_constant_count;
       expect_proven Fixtures.Prover.while_loop_of_a_large_constant_count;
       expect_proven Fixtures.Prover.large_constant_loops_per_element);
+  Harness.test "a callee's cost of a named constant of any size meets every O bound" (fun () ->
+      expect_proven Fixtures.Prover.table_of_a_named_constant_size_in_constant_time;
+      expect_proven Fixtures.Prover.table_of_a_derived_constant_size_in_constant_time;
+      expect_proven Fixtures.Prover.table_of_a_shifted_constant_size_in_constant_time);
+  Harness.test "a callee's cost with a named constant factor meets the bound without it" (fun () ->
+      expect_proven Fixtures.Prover.callee_of_a_named_constant_factor_in_linear_time);
+  Harness.test "a callee's cost that grows with an argument times a named constant is not constant"
+    (fun () ->
+      expect_not_proven Fixtures.Prover.callee_of_a_named_constant_factor_in_constant_time
+        "prover.cost");
+  Harness.test "a loop with a named constant count of any size meets every O bound" (fun () ->
+      expect_proven Fixtures.Prover.range_loop_of_a_named_constant_count);
   Harness.test "a loop with a constant count of iterations that grow with an input is not constant"
     (fun () -> expect_not_proven Fixtures.Prover.large_constant_loop_of_linear_calls "prover.cost");
   Harness.test "a loop with a constant count of recursive calls counts every call" (fun () ->
@@ -3959,6 +3974,10 @@ let () =
       (fun (run : Solver.run) -> if run.input_hash = input_hash then Some run.output else None)
       solved.runs
   in
+  test "a query's input names its tactic, so Z3 selects none with a timeout" (fun () ->
+      let input = Solver.show_input (Solver.make_request (make_self_comparison Logic.Less_equal)) in
+      if not (String.includes ~affix:"(set-option :tactic.default_tactic \"(then simplify " input)
+      then Harness.fail "the input names no tactic:\n%s" input);
   test "a stored run is read by its input hash, and Z3 is not run" (fun () ->
       let request = Solver.make_request (make_self_comparison Logic.Greater_equal) in
       let solver = find_solver () in
@@ -5870,4 +5889,59 @@ let () =
         "prover.ensures");
   Harness.test
     "a method returning a mutable borrow with a cost clause reading result proves without crashing"
-    (fun () -> expect_proven Fixtures.Prover.borrowing_method_cost_reading_result_proves)
+    (fun () -> expect_proven Fixtures.Prover.borrowing_method_cost_reading_result_proves);
+  Harness.test
+    "a loop that changes a field through a mutable borrow keeps the borrow's other fields"
+    (fun () -> expect_proven Fixtures.Prover.loop_changing_a_field_through_a_mutable_borrow);
+  Harness.test "a variant pattern inside `Some` binds a field through an `Option[mut T]`" (fun () ->
+      expect_proven Fixtures.Prover.variant_pattern_inside_some_through_a_mutable_borrow)
+
+let () =
+  Harness.test "a lambda's generalized facts restate no fact of their query" (fun () ->
+      let packages =
+        Support.setup [ ("app.main", Fixtures.Prover.counts_read_by_a_panicking_lambda) ]
+      in
+      let database = Support.make_database packages in
+      let is_lambda_variable ((name : Logic.symbol), _) =
+        match name with
+        | Variable { label; _ } -> String.starts_with ~prefix:"lambda." label
+        | _ -> false
+      in
+      let is_generalized (fact : Logic.term) =
+        match fact with Forall (bound, _, _) -> List.exists is_lambda_variable bound | _ -> false
+      in
+      let rec list_conjuncts (term : Logic.term) =
+        match term with
+        | Operation (And, parts) -> List.concat_map list_conjuncts parts
+        | _ -> [ term ]
+      in
+      let rec list_parts (term : Logic.term) =
+        match term with
+        | Operation (Implies, [ premise; conclusion ]) ->
+            list_conjuncts premise @ list_parts conclusion
+        | _ -> list_conjuncts term
+      in
+      let generalized_count = ref 0 in
+      List.iter
+        (fun (declaration : Names.declaration) ->
+          match Support.read_proofs database (Support.parse_file "app.main") declaration.key with
+          | Obligations { obligations; _ } ->
+              List.iter
+                (fun (obligation : Prover.Obligation.t) ->
+                  let generalized, stated = List.partition is_generalized obligation.query.facts in
+                  List.iter
+                    (fun (fact : Logic.term) ->
+                      incr generalized_count;
+                      match fact with
+                      | Forall (_, _, body) ->
+                          List.iter
+                            (fun part ->
+                              if List.mem part stated then
+                                Harness.fail "a generalized fact restates %s" (Logic.show_term part))
+                            (list_parts body)
+                      | _ -> ())
+                    generalized)
+                obligations
+          | Unsupported _ | Not_proven_here -> ())
+        (Support.list_declarations packages (Support.parse_module "app.main"));
+      if !generalized_count = 0 then Harness.fail "no fact of a query generalizes the lambda")

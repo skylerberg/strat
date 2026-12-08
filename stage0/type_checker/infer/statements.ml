@@ -113,35 +113,36 @@ and check_statement ~(check_expression : State.check_expression) state env
         Modes.read_mutated_type state written_target (check_expression state env written_target)
       in
       Modes.mutate state env ~by:Assignment written_target;
+      let check_operand_of_target_type () =
+        let right_type = check_expression state env ~expected:target_type value in
+        Operators.check_literal_operands state ~left:target_type ~right:right_type;
+        right_type
+      in
       match operator with
       | Assign ->
           Conversions.check_against_type ~check_expression state env value target_type;
           Modes.note_owned_value state env value
-      | Compound operation -> (
-          let right_type = check_expression state env ~expected:target_type value in
-          Operators.check_literal_operands state ~left:target_type ~right:right_type;
-          match operation with
-          | Arithmetic arithmetic ->
-              let method_, output = Operators.select_arithmetic_method arithmetic in
-              let result =
-                Operators.check_operator_call state written.id ~method_ ~output
-                  ~left:(written_target, target_type)
-                  ~right:(Some (value, right_type))
-              in
-              if not (State.unify state result target_type) then
-                Failures.report_mismatch state (Written value.id) ~expected:target_type
-                  ~actual:result
-          | Shift _ ->
-              ignore
-                (Operators.infer_shift_result state
-                   ~left:(Core.Written written_target.id, target_type)
-                   ~right:(Core.Written value.id, right_type))
-          | Bitwise _ ->
-              if not (State.unify state target_type right_type) then
-                Failures.report_mismatch state (Written value.id) ~expected:target_type
-                  ~actual:right_type;
-              ignore (Operators.infer_bitwise_result state (Written written_target.id) target_type))
-      )
+      | Compound (Shift _) ->
+          ignore
+            (Operators.infer_shift_result state
+               ~left:(Core.Written written_target.id, target_type)
+               ~right:(Core.Written value.id, check_expression state env value))
+      | Compound (Arithmetic arithmetic) ->
+          let right_type = check_operand_of_target_type () in
+          let method_, output = Operators.select_arithmetic_method arithmetic in
+          let result =
+            Operators.check_operator_call state written.id ~method_ ~output
+              ~left:(written_target, target_type)
+              ~right:(Some (value, right_type))
+          in
+          if not (State.unify state result target_type) then
+            Failures.report_mismatch state (Written value.id) ~expected:target_type ~actual:result
+      | Compound (Bitwise _) ->
+          let right_type = check_operand_of_target_type () in
+          if not (State.unify state target_type right_type) then
+            Failures.report_mismatch state (Written value.id) ~expected:target_type
+              ~actual:right_type;
+          ignore (Operators.infer_bitwise_result state (Written written_target.id) target_type))
   | For { pattern = written_pattern; annotation; iterable; clauses; body; _ } ->
       State.reject_in_formula state env (Written written.id) For_statement;
       let mode, inner =

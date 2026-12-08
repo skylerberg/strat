@@ -200,9 +200,6 @@ let list_type_fields (lookups : Lookups.t) path =
       (parameters, fields)
   | None -> ([], [])
 
-let list_type_arguments arguments =
-  List.filter_map (function Types.Type type_ -> Some type_ | _ -> None) arguments
-
 let list_contained_types (lookups : Lookups.t) path =
   let list_bounds =
     match Interface.Definition.find_type_interface lookups.interface path with
@@ -272,13 +269,14 @@ let grows lookups (start : Path.t) =
           | Types.Named { path = target; arguments } ->
               List.concat
                 (List.mapi
-                   (fun position argument ->
-                     match argument with
-                     | Types.Type argument when mentions argument ->
-                         [ ((target, position), argument <> Types.Parameter parameter) ]
-                     | Types.Type _ | Types.Value _ -> [])
+                   (fun position -> function
+                     | Types.Type argument ->
+                         (if mentions argument then
+                            [ ((target, position), argument <> Types.Parameter parameter) ]
+                          else [])
+                         @ list_targets argument
+                     | Types.Value _ -> [])
                    arguments)
-              @ List.concat_map list_targets (list_type_arguments arguments)
           | Types.Function { parameters; return_type; _ } ->
               List.concat_map (fun (_, type_) -> list_targets type_) parameters
               @ list_targets return_type
@@ -428,11 +426,11 @@ let check_associated_types (lookups : Lookups.t) ~list_contained (declaration : 
 
 let list_instantiations (key : Names.key) (form : Core.t) =
   let grows = function
-    | Types.Type ((Types.Named _ | Types.Tuple _ | Types.Function _) as constructed) ->
+    | Types.Type ((Types.Named _ | Types.Function _ | Types.Tuple _) as type_) ->
         Types.exists
           (function Types.Parameter { owner; _ } -> Path.equal owner key.path | _ -> false)
-          constructed
-    | Types.Type _ | Types.Value _ -> false
+          type_
+    | _ -> false
   in
   let edges = ref [] in
   Core_walk.walk_definition
