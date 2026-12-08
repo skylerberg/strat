@@ -76,10 +76,20 @@ let parse_sexps text =
   in
   parse_all 0 []
 
+let tactic_without_timeouts =
+  "(then simplify simplify propagate-values (using-params ctx-simplify :max_depth 30 :max_steps \
+   5000000) (using-params simplify :pull_cheap_ite true :push_ite_arith false :local_ctx true \
+   :local_ctx_limit 10000000 :hoist_ite true) solve-eqs lia2card elim-uncnstr smt)"
+
 let make_header ~steps =
   Printf.sprintf
-    "(set-option :smt.random_seed 0)\n(set-option :sat.random_seed 0)\n(set-option :rlimit %d)\n"
-    steps
+    "(set-option :smt.random_seed 0)\n\
+     (set-option :sat.random_seed 0)\n\
+     (set-option :rlimit %d)\n\
+     (set-option :tactic.lia2card.max_range 1)\n\
+     (set-option :tactic.lia2card.max_ite_nesting 1)\n\
+     (set-option :tactic.default_tactic \"%s\")\n"
+    steps tactic_without_timeouts
 
 let info_request = "(get-info :reason-unknown)\n(get-info :rlimit)\n"
 let end_of_answer = "truss.end-of-answer"

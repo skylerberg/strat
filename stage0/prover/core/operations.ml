@@ -228,6 +228,18 @@ let compute_exactly (operation : Intrinsic.scalar) left right =
       Facts.raise_bug "`%s` has no exact integer result"
         (Intrinsic.show_operation (Scalar operation))
 
+let find_literal_shift (operation : Intrinsic.scalar) ty left right =
+  match (left, right, Encoding.find_bounds ty, find_width ty) with
+  | Logic.Integer value, Logic.Integer amount, Some (_, high), Some bits
+    when Z.sign value >= 0 && Z.sign amount >= 0 && Z.lt amount (Z.of_int bits) ->
+      let shifted =
+        match operation with
+        | Shift_left -> Z.shift_left value (Z.to_int amount)
+        | _ -> Z.shift_right value (Z.to_int amount)
+      in
+      if Z.leq shifted high then Some (Logic.Integer shifted) else None
+  | _ -> None
+
 let translate_shift (symbolic_state : State.symbolic_state) ~(site : Invocation.site) ~amount_origin
     (operation : Intrinsic.scalar) ty left right =
   let source = symbolic_state.source and location = Facts.locate symbolic_state site.origin in
@@ -242,26 +254,29 @@ let translate_shift (symbolic_state : State.symbolic_state) ~(site : Invocation.
         (Shift_amount { amount; is_operand; bits })
         Logic.(less right (int bits))
   | None -> Facts.raise_unsupported location (Shift_of ty));
-  let shifted = declare_opaque_operation symbolic_state ty operation [ left; right ] in
-  (match (Encoding.find_bounds ty, find_width ty) with
-  | Some (low, high), Some bits
-    when Z.equal low Z.zero && not (Logic.mentions symbolic_state.bound right) ->
-      let scale = make_power symbolic_state (Logic.int 2) right in
-      Facts.assume symbolic_state
-        Logic.(
-          less_equal (int 0) right
-          &&& less right (int bits)
-          ==> (less_equal (int 1) scale
-              &&& less_equal scale (Integer (Z.shift_left Z.one (bits - 1)))));
-      Facts.assume symbolic_state
-        (match operation with
-        | Shift_left ->
+  match find_literal_shift operation ty left right with
+  | Some shifted -> shifted
+  | None ->
+      let shifted = declare_opaque_operation symbolic_state ty operation [ left; right ] in
+      (match (Encoding.find_bounds ty, find_width ty) with
+      | Some (low, high), Some bits
+        when Z.equal low Z.zero && not (Logic.mentions symbolic_state.bound right) ->
+          let scale = make_power symbolic_state (Logic.int 2) right in
+          Facts.assume symbolic_state
             Logic.(
-              less_equal (multiply left scale) (Integer high)
-              ==> equal shifted (multiply left scale))
-        | _ -> Logic.equal shifted (Logic.truncated_divide left scale))
-  | _ -> ());
-  shifted
+              less_equal (int 0) right
+              &&& less right (int bits)
+              ==> (less_equal (int 1) scale
+                  &&& less_equal scale (Integer (Z.shift_left Z.one (bits - 1)))));
+          Facts.assume symbolic_state
+            (match operation with
+            | Shift_left ->
+                Logic.(
+                  less_equal (multiply left scale) (Integer high)
+                  ==> equal shifted (multiply left scale))
+            | _ -> Logic.equal shifted (Logic.truncated_divide left scale))
+      | _ -> ());
+      shifted
 
 let translate_bitwise (symbolic_state : State.symbolic_state) (operation : Intrinsic.scalar) ty left
     right =

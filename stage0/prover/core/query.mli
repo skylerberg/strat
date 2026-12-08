@@ -20,6 +20,7 @@ type reason =
 
 val add_theorem : t -> because:reason -> Logic.term -> unit
 val define : t -> Logic.term -> Logic.term -> unit
+val find_definition : t -> Logic.term -> Logic.term option
 
 type mark
 
