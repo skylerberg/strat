@@ -47,7 +47,9 @@ type fact =
   | Contract
   | Body_form
   | Ownership_modes
-  | Body_mir
+  | Body_graph
+  | Body_tree
+  | Default_graphs
   | Contract_mir
   | Callees
   | Needs_termination_verdict

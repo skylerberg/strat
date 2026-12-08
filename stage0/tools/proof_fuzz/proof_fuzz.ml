@@ -54,7 +54,7 @@ type candidate = {
 }
 
 let list_runnable database =
-  let mir = Database.For_testing.make_mir_lookups database in
+  let mir = Database.For_testing.make_tree_lookups database in
   let interface = Database.make_interface_lookups database in
   let names = Database.make_name_lookups database in
   List.filter_map
@@ -62,14 +62,14 @@ let list_runnable database =
       let key = declaration.key in
       match
         ( Interface.Definition.find_declared_signature interface key.path,
-          Mir.read_contract mir key.path )
+          Prover_tree.read_contract mir key.path )
       with
       | ( Some ({ generics = []; receiver = None; uses; output; _ } as signature),
           Some { form = { requires; _ }; _ } )
         when uses = Types.no_capabilities
              && find_integer output <> None
              && List.for_all
-                  (fun (requirement : Mir.requirement) -> requirement.is_executable)
+                  (fun (requirement : Prover_tree.requirement) -> requirement.is_executable)
                   requires -> (
           let ranges =
             List.map
@@ -78,7 +78,7 @@ let list_runnable database =
           in
           let admits =
             List.map
-              (fun (requirement : Mir.requirement) ->
+              (fun (requirement : Prover_tree.requirement) ->
                 "("
                 ^ Source.Definition_span.quote
                     ((Database.make_source_lookups database).read_text key)

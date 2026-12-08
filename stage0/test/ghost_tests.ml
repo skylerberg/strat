@@ -124,11 +124,11 @@ let assert_before_return term code =
     code
 
 let define_never_negative ~witness formula reason =
-  Mir.Abstract
+  Prover_tree.Abstract
     { ensures = [ formula (is_at_least_zero Result) ]; witness = formula (Integer witness); reason }
 
 let define_square formula _ =
-  Mir.Defined (formula (Ghost_builder.Multiply (Parameter 0, Parameter 0)))
+  Prover_tree.Defined (formula (Ghost_builder.Multiply (Parameter 0, Parameter 0)))
 
 let value = Ghost_builder.Source "value"
 

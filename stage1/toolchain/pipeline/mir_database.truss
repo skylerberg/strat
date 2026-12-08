@@ -1,7 +1,8 @@
 use database
 use mir.mir
-use mir.reachable
 use prover.core
+use prover.reachable
+use prover.tree
 use standard.serialization
 use standard.sqlite
 use type_checker.names
@@ -19,7 +20,9 @@ public type DatabaseMirOutcome =
 
 type StoredMir(
   body_part: Option[mir.BodyPart],
-  contract_part: Option[mir.ContractPart],
+  default_graphs: Option[List[mir.FieldDefault[mir.Code]]],
+  tree_body_part: Option[tree.TreeBodyPart],
+  contract_part: Option[tree.ContractPart],
   disjoint_pairs: List[core.DisjointPair],
   ownership_checked: Bool,
 )
@@ -27,7 +30,9 @@ type StoredMir(
 
 type MirFingerprint(
   body_part: Option[mir.BodyPart],
-  contract_part: Option[mir.ContractPart],
+  default_graphs: Option[List[mir.FieldDefault[mir.Code]]],
+  tree_body_part: Option[tree.TreeBodyPart],
+  contract_part: Option[tree.ContractPart],
   disjoint_pairs: List[core.DisjointPair],
 )
   derives serialization.Serialize
@@ -36,9 +41,11 @@ fn load_stored_mir(
   store: mut database.Store,
   session: DatabaseSession,
   mir_table: mut mir.MirTable,
+  tree_table: mut tree.TreeTable,
   disjoint_pairs: mut Map[names.DefinitionId, List[core.DisjointPair]],
+  keeps_trees: Bool,
 ) -> Result[Set[names.DefinitionId], sqlite.Error]
-  uses Panic, RunForever
+  uses RunForever
 {
   var ownership_loaded: Set[names.DefinitionId] = Set.with_capacity(64)
   for package_id in session.active_package_ids {
@@ -53,8 +60,16 @@ fn load_stored_mir(
           if own decoded.body_part is Some(body_part) {
             mut mir_table.insert_body_part(local_id, own body_part)
           }
-          if own decoded.contract_part is Some(contract_part) {
-            mut mir_table.insert_contract_part(local_id, own contract_part)
+          if own decoded.default_graphs is Some(defaults) {
+            mut mir_table.insert_defaults(local_id, own defaults)
+          }
+          if keeps_trees {
+            if own decoded.tree_body_part is Some(tree_body_part) {
+              mut tree_table.insert_body_part(local_id, own tree_body_part)
+            }
+            if own decoded.contract_part is Some(contract_part) {
+              mut tree_table.insert_contract_part(local_id, own contract_part)
+            }
           }
           if decoded.ownership_checked {
             if !decoded.disjoint_pairs.is_empty() {
@@ -73,11 +88,12 @@ fn persist_mir_entries(
   store: mut database.Store,
   session: DatabaseSession,
   mir_table: mir.MirTable,
+  tree_table: tree.TreeTable,
   disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
   definition_ids: List[names.DefinitionId],
   ownership_checked: Bool,
 ) -> Result[Unit, PersistError]
-  uses Panic, RunForever
+  uses RunForever
 {
   if definition_ids.is_empty() {
     return Ok(Unit)
@@ -93,7 +109,15 @@ fn persist_mir_entries(
       Some(part) => Some(part.copy())
       None => None
     }
-    let contract_part = match mir_table.find_contract_part(definition_id) {
+    let default_graphs = match mir_table.find_defaults(definition_id) {
+      Some(defaults) => Some(defaults.copy())
+      None => None
+    }
+    let tree_body_part = match tree_table.find_body_part(definition_id) {
+      Some(part) => Some(part.copy())
+      None => None
+    }
+    let contract_part = match tree_table.find_contract_part(definition_id) {
       Some(part) => Some(part.copy())
       None => None
     }
@@ -108,11 +132,15 @@ fn persist_mir_entries(
     mut pairs.sort_unique()
     let fingerprint = MirFingerprint(
       body_part: body_part.copy(),
+      default_graphs: default_graphs.copy(),
+      tree_body_part: tree_body_part.copy(),
       contract_part: contract_part.copy(),
       disjoint_pairs: pairs.copy(),
     )
     let stored_mir = StoredMir(
       own body_part,
+      own default_graphs,
+      own tree_body_part,
       own contract_part,
       disjoint_pairs: own pairs,
       ownership_checked,
@@ -166,14 +194,23 @@ public fn lower_and_check_ownership_in_database(
   store: mut database.Store,
   session: DatabaseSession,
   report_progress: (fn(Progress) uses generic Granted),
+  keeps_trees: Bool = true,
 ) -> DatabaseMirOutcome
   uses Panic, RunForever, generic Granted
 {
   var mir_table = mir.MirTable.default()
+  var tree_table = tree.TreeTable.default()
   var disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]] = Map.with_capacity(
     frontend.checked_ids.length(),
   )
-  let ownership_loaded = match load_stored_mir(mut store, session, mut mir_table, mut disjoint_pairs) {
+  let ownership_loaded = match load_stored_mir(
+    mut store,
+    session,
+    mut mir_table,
+    mut tree_table,
+    mut disjoint_pairs,
+    keeps_trees: keeps_trees,
+  ) {
     Ok(loaded) => own loaded
     Err(error) => return DatabaseMirOutcome.MirStoreError(own error)
   }
@@ -183,7 +220,10 @@ public fn lower_and_check_ownership_in_database(
   var computed_ids: List[names.DefinitionId] = []
   for definition_id in frontend.checked_ids {
     let needs_lowering = mir_table.find_body_part(definition_id) is None
-      || mir_table.find_contract_part(definition_id) is None
+      || mir_table.find_defaults(definition_id) is None
+      || (keeps_trees
+        && (tree_table.find_body_part(definition_id) is None
+          || tree_table.find_contract_part(definition_id) is None))
     let needs_ownership = !ownership_loaded.contains(definition_id)
     if needs_lowering {
       mut unlowered_ids.push(definition_id)
@@ -196,21 +236,51 @@ public fn lower_and_check_ownership_in_database(
     }
   }
 
-  if !unlowered_ids.is_empty() {
+  let mir_stored = frontend.checked_ids.length().saturating_subtract(unlowered_ids.length())
+  let ownership_stored = frontend.checked_ids.length().saturating_subtract(unchecked_ids.length())
+
+  if unlowered_ids.is_empty() {
+    report_progress(Progress.Step(activity: "building MIR", completed: 0, total: 0, stored: Some(mir_stored)))
+    report_progress(Progress.StageEnded)
+  } else {
     reachable.lower_checked(
       frontend.interface_table,
       mut mir_table,
+      mut tree_table,
       frontend.inferences,
       unlowered_ids,
       report_progress: fn(activity, completed, total) {
-        report_progress(Progress.Step(activity: activity.copy(), completed: completed, total: total))
+        report_progress(
+          Progress.Step(
+            activity: activity.copy(),
+            completed: completed,
+            total: total,
+            stored: Some(mir_stored),
+          ),
+        )
       },
+      keeps_trees: keeps_trees,
     )
+    report_progress(
+      Progress.Step(
+        activity: "building MIR",
+        completed: unlowered_ids.length(),
+        total: unlowered_ids.length(),
+        stored: Some(mir_stored),
+      ),
+    )
+    report_progress(Progress.StageEnded)
   }
 
   var reported: List[Reported] = []
-  let diagnostic_ids = if !unchecked_ids.is_empty() {
-    run_ownership_pass_into(
+  let diagnostic_ids = if unchecked_ids.is_empty() {
+    report_progress(
+      Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: Some(ownership_stored)),
+    )
+    report_progress(Progress.StageEnded)
+    Set.with_capacity(0)
+  } else {
+    let ownership_diagnostic_ids = run_ownership_pass_into(
       frontend.interface_table,
       frontend.file_table,
       frontend.declaration_table,
@@ -221,10 +291,22 @@ public fn lower_and_check_ownership_in_database(
       unchecked_ids,
       mut disjoint_pairs,
       mut reported,
-      report_progress,
+      report_progress: fn(progress) {
+        report_progress(
+          attach_stage_stored(progress, stage_activity: "checking ownership", stored_count: ownership_stored),
+        )
+      },
     )
-  } else {
-    Set.with_capacity(0)
+    report_progress(
+      Progress.Step(
+        activity: "checking ownership",
+        completed: unchecked_ids.length(),
+        total: unchecked_ids.length(),
+        stored: Some(ownership_stored),
+      ),
+    )
+    report_progress(Progress.StageEnded)
+    own ownership_diagnostic_ids
   }
 
   var clean_computed_ids: List[names.DefinitionId] = List.with_capacity(computed_ids.length())
@@ -237,6 +319,7 @@ public fn lower_and_check_ownership_in_database(
     mut store,
     session,
     mir_table,
+    tree_table,
     disjoint_pairs,
     definition_ids: clean_computed_ids,
     ownership_checked: true,
@@ -249,7 +332,7 @@ public fn lower_and_check_ownership_in_database(
   let mir_computed = computed_ids.length()
   let mir_loaded = frontend.checked_ids.length().saturating_subtract(mir_computed)
   DatabaseMirOutcome.LoweredInDatabase(
-    lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: own reported),
+    lowered: Lowered(own mir_table, own tree_table, own disjoint_pairs, diagnostics: own reported),
     stats: MirDatabaseStats(mir_loaded, mir_computed),
   )
 }

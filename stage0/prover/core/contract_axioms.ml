@@ -276,7 +276,7 @@ let state_with_trigger (outer : State.symbolic_state) (application : application
             let valid_arguments =
               Logic.conjunction
                 (List.map2
-                   (fun (parameter : Mir.parameter) input ->
+                   (fun (parameter : Prover_tree.parameter) input ->
                      let ty =
                        Types.substitute_erased (substitution_of callee_clauses) parameter.type_
                      in
@@ -302,12 +302,12 @@ let state_with_trigger (outer : State.symbolic_state) (application : application
                     read_required precondition precondition.requires
                     @ read_required callee_clauses
                         (List.concat_map
-                           (fun (conditional : Mir.conditional_use) -> conditional.unless)
+                           (fun (conditional : Prover_tree.conditional_use) -> conditional.unless)
                            callee_clauses.conditional_uses)
                   in
                   if List.mem None required then None
                   else
-                    let read_ensures (clause : Mir.formula) =
+                    let read_ensures (clause : Prover_tree.formula) =
                       axiom.is_read_at_calls <- false;
                       Option.map
                         (fun term -> (clause, term, axiom.is_read_at_calls))
@@ -372,7 +372,7 @@ let state_with_trigger (outer : State.symbolic_state) (application : application
             List.iter
               (fun ((clauses : State.clauses), _, ensures) ->
                 List.iter
-                  (fun ((clause : Mir.formula), _, is_read_at_calls) ->
+                  (fun ((clause : Prover_tree.formula), _, is_read_at_calls) ->
                     if not is_read_at_calls then
                       Axiom_clause_table.replace (read_private_state outer.query).axiom_clauses
                         (symbol, clauses.callee.key, clauses.callee.definition, clause.origin)
@@ -422,7 +422,7 @@ let state_contract outer (application : application) (contract : State.contract)
     else if is_on_bound_values then add ~is_triggered:false
 
 let states (query : Query.t) (application : application) (clauses : State.clauses)
-    (clause : Mir.formula) =
+    (clause : Prover_tree.formula) =
   Axiom_clause_table.mem (read_private_state query).axiom_clauses
     (application.symbol, clauses.callee.key, clauses.callee.definition, clause.origin)
 
@@ -453,7 +453,7 @@ let apply_function (symbolic_state : State.symbolic_state) ~path ~type_arguments
   in
   let sorts =
     List.map
-      (fun (parameter : Mir.parameter) ->
+      (fun (parameter : Prover_tree.parameter) ->
         Encoding.sort_of
           (Types.substitute_erased (substitution_of contract.callee_clauses) parameter.type_))
       contract.callee_clauses.parameters

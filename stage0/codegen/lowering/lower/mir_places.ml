@@ -624,7 +624,7 @@ let reads (value : Mir.rvalue) local =
   | Compare { left; right; _ } -> is_in_operand left || is_in_operand right
   | Construct { fields; _ } -> List.exists (fun (_, field) -> is_in_operand field) fields
   | Is_variant { place; _ } -> is_in_place place
-  | Function_value _ | Lambda _ | Value_parameter _ | Specification _ -> false
+  | Function_value _ | Lambda _ | Value_parameter _ -> false
 
 let alias state local (source : Lowered.place) ~writable =
   let info = lookup_local_info state local in

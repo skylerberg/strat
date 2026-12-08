@@ -1,15 +1,10 @@
 include module type of struct
-  include Tree
+  include Instructions
 end
 
 module Graph = Graph
-
-include module type of struct
-  include Walk
-end
+module Callee = Callee
 
 include module type of struct
   include Parts
 end
-
-val find_local_name : source_local -> string option

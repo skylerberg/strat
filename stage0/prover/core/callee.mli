@@ -32,4 +32,4 @@ val find_callback :
   t ->
   int ->
   known:(int * Logic.term) list ->
-  (State.source * State.symbolic_state * Mir.callback) option
+  (State.source * State.symbolic_state * Prover_tree.callback) option

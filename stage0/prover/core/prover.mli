@@ -15,8 +15,8 @@ val prove : Lookups.t -> Names.key -> proof
 val list_owned_evaluations :
   Interface.Lookups.t ->
   Path.t ->
-  body:Mir.body_part ->
-  defaults:Mir.code Mir.default list ->
+  body:Prover_tree.body_part ->
+  defaults:Prover_tree.t Mir.default list ->
   Catalog.Codegen.evaluated list
 
 type proof_state = {

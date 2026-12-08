@@ -685,7 +685,7 @@ let evaluate backend evaluated =
           | Some (Ran encoded) -> Ran (Lowering.Encoding.decode (make_env backend) ty encoded)
           | Some (Unfinished stop) -> Unfinished stop
           | Some (Stopped stop) -> Stopped stop
-          | Some Computed_at_start -> Stopped Depends_on_seed
+          | Some Computed_at_start -> Computed_at_start
           | None -> raise_bug "%s is not evaluated" (Lowered.Item.to_string item))
       | Ok (Compiled _), _ -> raise_bug "%s is lowered to code" (Lowered.Item.to_string item))
     evaluated lowered

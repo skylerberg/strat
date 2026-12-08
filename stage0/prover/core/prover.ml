@@ -69,8 +69,8 @@ let prove (lookups : Lookups.t) (key : Names.key) =
   try
     match (interface, lazy (Translate.find_circular_proof lookups source ~path:key.path)) with
     | (Function_interface _ | Test_interface _), _
-      when Mir.find_code (lookups.mir.read_body_part key) = None -> (
-        match Mir.read_defaults lookups.mir key.path with
+      when Prover_tree.find_code (lookups.mir.read_body_part key) = None -> (
+        match Prover_tree.read_defaults lookups.mir key.path with
         | Some { form = _ :: _; _ } ->
             Obligations (Translate.translate_defaults lookups source ~path:key.path)
         | Some { form = []; _ } | None -> Not_proven_here)
@@ -110,11 +110,11 @@ let prove (lookups : Lookups.t) (key : Names.key) =
     | (Law_proof_interface _ | Error_interface _), _ -> Not_proven_here
     | Type_interface _, _ -> (
         let has_defaults () =
-          match Mir.read_defaults lookups.mir key.path with
+          match Prover_tree.read_defaults lookups.mir key.path with
           | Some { form = _ :: _; _ } -> true
           | Some { form = []; _ } | None -> false
         in
-        match Mir.read_type_clauses lookups.mir key.path with
+        match Prover_tree.read_type_clauses lookups.mir key.path with
         | Some { form = { invariants = _ :: _; _ }; _ } ->
             Obligations (Translate.translate_type lookups source ~path:key.path)
         | Some { form = { potential; _ }; _ } when Option.is_some potential || has_defaults () ->
@@ -130,33 +130,32 @@ type proof_state = {
   failure : Catalog.Prover.t option;
 }
 
-let list_owned_evaluations (interface : Interface.Lookups.t) path ~(body : Mir.body_part)
-    ~(defaults : Mir.code Mir.default list) : Catalog.Codegen.evaluated list =
+let list_owned_evaluations (interface : Interface.Lookups.t) path ~(body : Prover_tree.body_part)
+    ~(defaults : Prover_tree.t Mir.default list) : Catalog.Codegen.evaluated list =
   let initializer_evaluations =
     match body with
-    | Initializer code when Cycles.is_computed_constant code.tree ->
-        [ Catalog.Codegen.Constant path ]
+    | Initializer tree when Cycles.is_computed_constant tree -> [ Catalog.Codegen.Constant path ]
     | Initializer _ | Body _ | No_code -> []
   in
   let default_evaluations =
     if Translate.is_generic_owner interface path then []
     else
       List.filter_map
-        (fun (default : Mir.code Mir.default) ->
+        (fun (default : Prover_tree.t Mir.default) ->
           let default_path =
             Path.Default { owner = path; variant = default.variant; name = default.name }
           in
-          if Cycles.is_computed_constant default.value.tree then
+          if Cycles.is_computed_constant default.value then
             Some (Catalog.Codegen.Constant default_path)
           else None)
         defaults
   in
   let assertion_evaluations =
     match body with
-    | Body code | Initializer code ->
+    | Body tree | Initializer tree ->
         List.map
-          (fun (condition, _) -> Catalog.Codegen.Assertion { definition = path; condition })
-          code.evaluated_asserts
+          (fun condition -> Catalog.Codegen.Assertion { definition = path; condition })
+          (Prover_tree.list_evaluated_assert_origins tree)
     | No_code -> []
   in
   initializer_evaluations @ default_evaluations @ assertion_evaluations

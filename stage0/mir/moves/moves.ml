@@ -69,7 +69,7 @@ let list_rvalue_uses ~is_moving ~origin (rvalue : Mir.rvalue) =
   | Is_variant { place; _ } -> [ read ~origin place ]
   | Lambda { captures; _ } ->
       List.map (fun (capture : Mir.capture) -> read ~origin capture.place) captures
-  | Function_value _ | Value_parameter _ | Specification _ -> []
+  | Function_value _ | Value_parameter _ -> []
 
 let list_call_uses ~is_moving (call : Mir.call) =
   (match call.callee.target with
@@ -94,11 +94,7 @@ let list_uses ~is_moving (statement : Mir.Graph.statement) =
         (fun (provided : Mir.provided) ->
           list_operand_uses ~is_moving ~by_value:false provided.value)
         provided
-  | Basic
-      ( Live _ | Dead _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Ghost_assign _
-      | Ghost_choose _ | Proof _ | Evaluated_assert _ )
-  | Provide_end ->
-      []
+  | Basic (Live _ | Dead _ | Loan_start _ | Loan_end _) | Provide_end -> []
 
 let list_terminator_uses ~is_moving (basic : Mir.Graph.basic_block) =
   let origin = basic.terminator_origin in
@@ -136,9 +132,7 @@ let list_inits (statement : Mir.Graph.statement) : Mir.place list =
   match statement.kind with
   | Basic (Assign { target; _ }) -> [ target ]
   | Basic (Call { destination; _ }) -> Option.to_list destination
-  | Basic
-      ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
-      | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ )
+  | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
   | Provide_start _ | Provide_end ->
       []
 

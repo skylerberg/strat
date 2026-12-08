@@ -1,46 +1,46 @@
 let raise_bug format = Compiler_bug.raise_bug ~stage:"MIR" format
 
 type block = int
-type early_exit = { resume : block; returned : Tree.local option }
+type early_exit = { resume : block; returned : Instructions.local option }
 type branch = { entry : block; blocks : block list }
 
 type statement_kind =
-  | Basic of Tree.basic
-  | Provide_start of { provided : Tree.provided list; can_use_tasks : bool }
+  | Basic of Instructions.basic
+  | Provide_start of { provided : Instructions.provided list; can_use_tasks : bool }
   | Provide_end
 
 type statement = { kind : statement_kind; origin : Source.origin }
-type resumption = { winner : Tree.local; exits : early_exit list }
+type resumption = { winner : Instructions.local; exits : early_exit list }
 
 type loop_head = {
-  iteration : Tree.iteration;
-  part : Tree.local;
-  elements : Tree.elements option;
+  iteration : Instructions.iteration;
+  part : Instructions.local;
+  elements : Instructions.loop_elements option;
   body : block;
   blocks : block list;
   after : block;
   resumption : resumption option;
-  loop : Tree.loop;
+  loop : Instructions.loop_info;
 }
 
 type terminator =
   | Goto of block
-  | Branch of { condition : Tree.operand; yes : block; no : block }
+  | Branch of { condition : Instructions.operand; yes : block; no : block }
   | For of loop_head
   | Fork of {
-      fork : Tree.node;
+      fork : Instructions.node;
       branches : branch list;
       join : block option;
       resumption : resumption option;
     }
-  | Join of { fork : Tree.node }
+  | Join of { fork : Instructions.node }
   | Iteration_end of { loop : block }
-  | Return of Tree.operand option
+  | Return of Instructions.operand option
   | Cancel of {
-      task : Tree.task;
-      winner : Tree.local;
+      task : Instructions.task;
+      winner : Instructions.local;
       number : int;
-      returned : (Tree.operand * Tree.local) option;
+      returned : (Instructions.operand * Instructions.local) option;
     }
   | Unreachable
   | Written_unreachable
@@ -53,10 +53,11 @@ type basic_block = {
 }
 
 type body = {
-  parameters : Tree.local list;
-  captures : Tree.local list;
-  locals : Tree.local_info array;
+  parameters : Instructions.local list;
+  captures : Instructions.local list;
+  locals : Instructions.local_info array;
   blocks : basic_block array;
+  modifies : Types.modified list;
 }
 
 type t = { body : body; lambdas : body array }
@@ -65,7 +66,7 @@ let list_exits = function
   | Some resumption -> List.map (fun exit -> exit.resume) resumption.exits
   | None -> []
 
-let find_group : Tree.task -> Tree.node = function
+let find_group : Instructions.task -> Instructions.node = function
   | Branch { fork; _ } -> fork
   | Iteration { loop } -> loop
 
@@ -247,3 +248,48 @@ let list_block_successors (body : body) =
   make_successors ~is_chained:true
     (fun block -> Some body.blocks.(block).terminator)
     (Array.length body.blocks)
+
+let body_has_todo (body : body) =
+  Array.exists (fun (basic : basic_block) -> basic.terminator = Todo) body.blocks
+
+let has_todo (graph : t) = body_has_todo graph.body || Array.exists body_has_todo graph.lambdas
+
+let list_changed_places ~list_modified (body : body) =
+  let changed = ref [] in
+  let note_all items = List.iter (fun item -> changed := item :: !changed) items in
+  let note origin place =
+    changed := { Instructions.origin; place; is_elements = false } :: !changed
+  in
+  let note_local origin local = note origin { Instructions.root = Local local; projections = [] } in
+  Array.iter
+    (fun (basic : basic_block) ->
+      List.iter
+        (fun (statement : statement) ->
+          let origin = statement.origin in
+          match statement.kind with
+          | Basic basic ->
+              note_all (Instructions.list_basic_changed_places ~list_modified origin basic)
+          | Provide_start { provided; _ } ->
+              List.iter (note origin) (Instructions.list_mut_provided_places provided)
+          | Provide_end -> ())
+        basic.statements;
+      let origin = basic.terminator_origin in
+      match basic.terminator with
+      | For { iteration = Pull { cursor; next; _ }; _ } ->
+          note_all (Instructions.list_passed_changed_places ~list_modified origin next 0 cursor)
+      | Return (Some (Borrow { place; mode = Language.Mode.Mut; _ })) -> note origin place
+      | Cancel { winner; returned; _ } ->
+          note_local origin winner;
+          Option.iter
+            (fun (operand, local) ->
+              (match operand with
+              | Instructions.Borrow { place; mode = Language.Mode.Mut; _ } -> note origin place
+              | Borrow _ | Use _ | Take _ | Immediate _ -> ());
+              note_local origin local)
+            returned
+      | Goto _ | Branch _
+      | For { iteration = Range _; _ }
+      | Fork _ | Join _ | Iteration_end _ | Return _ | Unreachable | Written_unreachable | Todo ->
+          ())
+    body.blocks;
+  List.rev !changed

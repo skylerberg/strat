@@ -675,7 +675,7 @@ let emit_mut_borrow_mutations builder (value : Mir.rvalue) origin =
   | Tuple elements | Array elements -> emit_operands elements
   | Construct { fields; _ } -> emit_operands (List.map snd fields)
   | Operation _ | Compare _ | Not _ | Is_variant _ | Convert _ | Copy _ | Function_value _
-  | Lambda _ | Value_parameter _ | Specification _ ->
+  | Lambda _ | Value_parameter _ ->
       ()
 
 let compute_rvalue_held builder (value : Mir.rvalue) : held =
@@ -693,9 +693,7 @@ let compute_rvalue_held builder (value : Mir.rvalue) : held =
       make_value
         ~mut_sources:(list_operand_mut_sources builder operand)
         (list_operand_views builder operand)
-  | Operation _ | Compare _ | Is_variant _ | Function_value _ | Value_parameter _ | Specification _
-    ->
-      make_value []
+  | Operation _ | Compare _ | Is_variant _ | Function_value _ | Value_parameter _ -> make_value []
   | Not operand | Convert { value = operand; _ } | Copy operand ->
       make_value (list_operand_views builder operand)
   | Construct { fields; _ } ->
@@ -953,8 +951,7 @@ let emit_statement builder (statement : Mir.Graph.statement) =
           if duration = Loop_body then
             Hashtbl.replace builder.loop_body_starts builder.position.block
               (builder.position.index + 1)
-      | Loan_end loans -> emit builder (End_loans loans) origin
-      | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ -> ())
+      | Loan_end loans -> emit builder (End_loans loans) origin)
 
 let pull builder (iteration : Mir.iteration) origin =
   match iteration with

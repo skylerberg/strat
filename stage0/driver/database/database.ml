@@ -1167,6 +1167,7 @@ module For_testing = struct
     Lookups.make_interface database Tracker.untracked ~is_checked:false
 
   let make_mir_lookups database = Lookups.make_mir database Tracker.untracked
+  let make_tree_lookups database = Lookups.make_tree database Tracker.untracked
 
   let read_core database path =
     Option.bind
@@ -1235,14 +1236,14 @@ module For_testing = struct
            | exception Tracker.Reads_failed_fact -> [])
          (list_proof_keys { database; scope }))
 
-  let rewrite_body_part (mir : Mir.lookups) (key : Names.key) ~rewrite : Mir.lookups =
+  let rewrite_tree_body_part (mir : Prover_tree.lookups) (key : Names.key) ~rewrite :
+      Prover_tree.lookups =
     {
       mir with
       read_body_part =
         (fun requested ->
           match mir.read_body_part requested with
-          | Body code when requested = key ->
-              Body (Mir_builder.For_testing.make_code (rewrite code.tree))
+          | Body tree when requested = key -> Body (rewrite tree)
           | part -> part);
     }
 
@@ -1250,7 +1251,7 @@ module For_testing = struct
     drain_packages database ~through:last_checking_stage [ key.module_.package ];
     let lookups = make_proof_lookups database in
     let proof =
-      Prover.prove { lookups with mir = rewrite_body_part lookups.mir key ~rewrite } key
+      Prover.prove { lookups with mir = rewrite_tree_body_part lookups.mir key ~rewrite } key
     in
     let solve requests =
       List.map
@@ -1270,10 +1271,22 @@ module For_testing = struct
   let render_rewritten (database : t) (key : Names.key) ~rewrite =
     drain_packages database ~through:last_checking_stage [ key.module_.package ];
     let lookups = Lookups.make_lowering database Tracker.untracked
+    and tree_lookups = Lookups.make_tree database Tracker.untracked
     and system = Lookups.read_host_system () in
+    let mir : Mir.lookups =
+      {
+        lookups.mir with
+        read_body_part =
+          (fun requested ->
+            if requested = key then
+              match tree_lookups.read_body_part requested with
+              | Body tree -> Body (Mir_builder.For_testing.make_graph_code (rewrite tree))
+              | Initializer _ | No_code -> lookups.mir.read_body_part requested
+            else lookups.mir.read_body_part requested);
+      }
+    in
     match
-      Lowering.lower system
-        { lookups with mir = rewrite_body_part lookups.mir key ~rewrite }
+      Lowering.lower system { lookups with mir }
         (Lowered.Item.make_code key.path Ground.no_instantiation)
     with
     | Ok (Compiled fragment) ->

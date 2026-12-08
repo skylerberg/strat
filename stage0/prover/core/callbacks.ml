@@ -178,7 +178,7 @@ let declare_results (symbolic_state : State.symbolic_state) (function_type : Typ
   Validity.assume_valid symbolic_state output result;
   (exits, result)
 
-type parameter_contract = (State.source * State.symbolic_state * Mir.callback) option
+type parameter_contract = (State.source * State.symbolic_state * Prover_tree.callback) option
 
 let bind_inputs (symbolic_state : State.symbolic_state) inputs terms =
   List.fold_left2
@@ -187,7 +187,7 @@ let bind_inputs (symbolic_state : State.symbolic_state) inputs terms =
 
 let read_clauses (source : State.source) inside clauses =
   List.map
-    (fun (clause : Mir.formula) ->
+    (fun (clause : Prover_tree.formula) ->
       (Facts.quote source clause.origin, snd (Validity.read_specification inside clause)))
     clauses
 
@@ -414,7 +414,7 @@ let check_passed (symbolic_state : State.symbolic_state) ~at ~havoc_modified (ca
     | _, _ -> ()
 
 let check_impl_contract (symbolic_state : State.symbolic_state) ~havoc_modified ~parameter
-    ~function_type ~(own : Mir.callback) ~(trait : parameter_contract) =
+    ~function_type ~(own : Prover_tree.callback) ~(trait : parameter_contract) =
   let first_origin =
     match own.requires @ own.ensures with
     | first :: _ -> first.origin
