@@ -1,4 +1,5 @@
-use mir.call_edges
+use prover.tree
+use mir.callee
 use mir.mir
 use prover.diagnostics
 use prover.encoding
@@ -17,11 +18,10 @@ type ReaderExit =
   | Continues(symbolic_state: SymbolicState)
   | LeavesIteration(loop_node: UInt64, symbolic_state: SymbolicState)
   | LeavesBranch(task: mir.Task, exit: ForkExit)
-  | Lends(lent: LentPart)
 
 type ReaderRun(
   infos: List[mir.LocalInfo],
-  lambdas: List[mir.Body],
+  lambdas: List[tree.Body],
   newest_exits: List[ReaderExit],
 )
 
@@ -37,7 +37,7 @@ type CaseBranchStep(
   then_result: Option[BranchTerm],
 )
 
-fn make_reader_run(infos: List[mir.LocalInfo], lambdas: List[mir.Body]) -> ReaderRun {
+fn make_reader_run(infos: List[mir.LocalInfo], lambdas: List[tree.Body]) -> ReaderRun {
   ReaderRun(
     infos: infos.copy(),
     lambdas: lambdas.copy(),
@@ -81,14 +81,6 @@ fn map_reader_exit_result(
         ),
       )
     }
-    Lends(lent) => {
-      let updated = update(lent.lent_state)?
-      Ok(
-        ReaderExit.Lends(
-          lent: LentPart(lent_state: own updated, lent_origin: lent.lent_origin),
-        ),
-      )
-    }
   }
 }
 
@@ -115,11 +107,10 @@ fn resolve_mir_callee(
   environment: ProofEnvironment,
   substitution: types.Substitution,
   callee: mir.Callee,
-  is_lending: Bool,
 ) -> Callee
   uses Panic, RunForever
 {
-  resolve_callee(mut callees, mut undecided_conditions, context, environment, substitution, callee.target, is_lending, callee.uses)
+  resolve_callee(mut callees, mut undecided_conditions, context, environment, substitution, callee.target, callee.uses)
 }
 
 fn read_operand(
@@ -221,7 +212,7 @@ fn evaluate_call_values(
                 argument.value,
               ),
               term: term,
-              is_lent_capture: argument.is_lent_capture,
+              is_borrowed_capture: argument.is_borrowed_capture,
             ),
           ),
         )
@@ -284,7 +275,7 @@ fn read_call(
     }
     _ => None
   }
-  let callee = resolve_mir_callee(mut query.callees, mut query.undecided, context, environment, scope.substitution, call.callee, is_lending: false)
+  let callee = resolve_mir_callee(mut query.callees, mut query.undecided, context, environment, scope.substitution, call.callee)
   let values = evaluate_call_values(mut query, context, environment, scope, symbolic_state, run, at: call.origin, callee: callee, arguments: call.arguments)?
   apply_call(
     mut query,
@@ -341,6 +332,256 @@ fn oblige_unreachable(
   )
 }
 
+fn extract_mut_move_path(projections: List[mir.Projection]) -> Option[List[MutPathStep]] {
+  var steps: List[MutPathStep] = []
+  for projection in projections {
+    match projection {
+      Field(field) => mut steps.push(MutPathStep.Field(field: field))
+      TupleElement(index) => mut steps.push(MutPathStep.TupleElement(index: index))
+      VariantField(variant, field) => mut steps.push(MutPathStep.VariantField(variant: variant, field: field))
+      Deref | Element(..) | Range(..) => return None
+    }
+  }
+  Some(own steps)
+}
+
+fn read_value_operand(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  operand: mir.Operand,
+  is_reading_callback: Bool = false,
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  match operand {
+    Borrow(place, mode: Mut, operand_type, origin) => {
+      let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, operand_type)
+      if types.is_mut(value_type) {
+        let inner = types.strip_mut(value_type)
+        let current = read_place_with_infos(mut query, context, environment, scope, symbolic_state, run.infos, place)?
+        if scope.makes_obligations {
+          check_valid(
+            mut query,
+            context,
+            environment,
+            scope,
+            symbolic_state.condition,
+            locate_source(scope.source, origin),
+            value_type: inner,
+            term: current,
+            moment: diagnostics.InvariantMoment.PartBorrowed,
+          )?
+        }
+        let final_value = arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "prophecy", value_type: inner)
+        assume_valid(mut query, context, environment, scope, symbolic_state.condition, value_type: inner, term: final_value)?
+        write_place(mut query, context, environment, scope, mut symbolic_state, mut run, place, new_value: final_value)?
+        let ctor = encoding.make_constructor_symbol(mut query.arena, value_type, variant: None)
+        Ok(mut query.arena.apply(symbol: ctor, arguments: [current, final_value]))
+      } else {
+        read_place_with_infos(mut query, context, environment, scope, symbolic_state, run.infos, place)
+      }
+    }
+    Use(place, operand_type, ..) | Take(place, operand_type, ..) => {
+      let term = read_operand(mut query, context, environment, scope, symbolic_state, run, operand, is_reading_callback)?
+      let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, operand_type)
+      if interface.holds_mut_quiet(context.interface_table, environment.bounds, value_type) {
+        if place.root is Local(local) && extract_mut_move_path(place.projections) is Some(path) {
+          mark_mut_moved(
+            mut symbolic_state.moved_mut_paths,
+            make_local_key(run.infos, local),
+            symbolic_state.condition,
+            own path,
+          )
+        }
+      }
+      Ok(term)
+    }
+    Borrow(mode: Read | Own, ..) | Immediate(..) =>
+      read_operand(mut query, context, environment, scope, symbolic_state, run, operand, is_reading_callback)
+  }
+}
+
+fn resolve_dead_borrows_at(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  origin: core.Origin,
+  moved: List[MovedMutPath],
+  value_type: types.Type,
+  term: logic.Term,
+  path: List[MutPathStep],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  var moved_conditions: List[logic.Term] = []
+  for entry in moved {
+    if path.starts_with(entry.path) {
+      mut moved_conditions.push(entry.condition)
+    }
+  }
+  let active = if moved_conditions.is_empty() {
+    symbolic_state.copy()
+  } else {
+    let any_moved = logic.disjunction(mut query.arena, moved_conditions)
+    restrict_state(mut query.arena, symbolic_state.copy(), logic.not(mut query.arena, any_moved))
+  }
+  if is_state_unreachable(active.condition) {
+    return Ok(Unit)
+  }
+  if types.is_mut(value_type) {
+    let inner = types.strip_mut(value_type)
+    let current = encoding.select_field(
+      mut query.arena,
+      environment.current,
+      context.declaration_table,
+      context.interface_table,
+      value_type,
+      variant: None,
+      field: encoding.mut_current_field,
+      term: term,
+    )
+    let final_value = encoding.select_field(
+      mut query.arena,
+      environment.current,
+      context.declaration_table,
+      context.interface_table,
+      value_type,
+      variant: None,
+      field: encoding.mut_final_field,
+      term: term,
+    )
+    if scope.makes_obligations {
+      check_valid(
+        mut query,
+        context,
+        environment,
+        scope,
+        active.condition,
+        locate_source(scope.source, origin),
+        value_type: inner,
+        term: current,
+        moment: diagnostics.InvariantMoment.WhenBorrowEnds,
+      )?
+    }
+    let resolved_eq = logic.equal(mut query.arena, final_value, right: current)
+    assume_fact(
+      mut query.arena,
+      mut query.facts,
+      scope.quantifiers.bound,
+      active.condition,
+      term: resolved_eq,
+    )
+  } else if interface.holds_mut_quiet(context.interface_table, environment.bounds, value_type) {
+    if encoding.find_constructors(environment.current, context.declaration_table, context.interface_table, value_type) is Some(shapes) {
+      for shape in shapes {
+        let has_mut_field = shape.fields.any(fn(entry) {
+          interface.holds_mut_quiet(context.interface_table, environment.bounds, entry.field_type)
+        })
+        if has_mut_field {
+          let variant_state = match shape.variant {
+            None => active.copy()
+            Some(variant) => {
+              let test = encoding.test_variant(
+                mut query.arena,
+                environment.current,
+                context.declaration_table,
+                context.interface_table,
+                value_type,
+                variant,
+                term,
+              )
+              restrict_state(mut query.arena, active.copy(), test.term)
+            }
+          }
+          if !is_state_unreachable(variant_state.condition) {
+            for field_entry in shape.fields {
+              if interface.holds_mut_quiet(context.interface_table, environment.bounds, field_entry.field_type) {
+                let field_term = encoding.select_field(
+                  mut query.arena,
+                  environment.current,
+                  context.declaration_table,
+                  context.interface_table,
+                  value_type,
+                  shape.variant,
+                  field_entry.field,
+                  term,
+                )
+                var child_path = path.copy()
+                match shape.variant {
+                  Some(variant) => mut child_path.push(
+                    MutPathStep.VariantField(variant: variant, field: field_entry.field),
+                  )
+                  None => match types.strip_view(value_type) {
+                    Tuple(_) => mut child_path.push(MutPathStep.TupleElement(index: field_entry.field.index))
+                    _ => mut child_path.push(MutPathStep.Field(field: field_entry.field))
+                  }
+                }
+                resolve_dead_borrows_at(
+                  mut query,
+                  context,
+                  environment,
+                  scope,
+                  variant_state,
+                  origin,
+                  moved,
+                  field_entry.field_type,
+                  field_term,
+                  child_path,
+                )?
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn resolve_dead_borrows(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  run: ReaderRun,
+  local: UInt64,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let info = read_local_info(run.infos, local)
+  let value_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, info.local_type)
+  if !interface.holds_mut_quiet(context.interface_table, environment.bounds, value_type) {
+    return Ok(Unit)
+  }
+  let key = make_local_key(run.infos, local)
+  if symbolic_state.store.locals.get(key) is Some(term) {
+    let moved = match symbolic_state.moved_mut_paths.get(key) {
+      Some(entries) => entries.copy()
+      None => []
+    }
+    resolve_dead_borrows_at(
+      mut query,
+      context,
+      environment,
+      scope,
+      symbolic_state,
+      info.origin,
+      moved,
+      value_type,
+      term,
+      path: [],
+    )?
+  }
+  Ok(Unit)
+}
+
 fn read_rvalue(
   query: mut Query,
   context: ProverContext,
@@ -357,7 +598,7 @@ fn read_rvalue(
   let location = locate_source(scope.source, site.origin)
   let result_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, site.site_type)
   match value {
-    Operand(operand) => read_operand(mut query, context, environment, scope, symbolic_state, run, operand, is_reading_callback: is_reading_callback)
+    Operand(operand) => read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, operand, is_reading_callback: is_reading_callback)
     Compare(comparison, left, right) => {
       let left_term = read_operand(mut query, context, environment, scope, symbolic_state, run, left)?
       let right_term = read_operand(mut query, context, environment, scope, symbolic_state, run, right)?
@@ -478,7 +719,7 @@ fn read_rvalue(
     Construct(variant, fields, constructed_type: construct_type) => {
       var indexed_terms: List[IndexedTerm] = []
       for field in fields {
-        let term = read_operand(mut query, context, environment, scope, symbolic_state, run, field.value)?
+        let term = read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, field.value)?
         mut indexed_terms.push(IndexedTerm(field: field.field, term: term))
       }
       apply_construct(
@@ -495,14 +736,14 @@ fn read_rvalue(
     Array(elements) => {
       var terms: List[logic.Term] = []
       for element in elements {
-        mut terms.push(read_operand(mut query, context, environment, scope, symbolic_state, run, element)?)
+        mut terms.push(read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, element)?)
       }
       apply_list_literal(mut query, context, environment, scope, symbolic_state, site, terms)
     }
     Tuple(elements) => {
       var indexed_terms: List[IndexedTerm] = []
       for index, elements_element in elements.enumerate() {
-        let term = read_operand(mut query, context, environment, scope, symbolic_state, run, elements_element)?
+        let term = read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, elements_element)?
         mut indexed_terms.push(IndexedTerm(field: types.FieldIndex(index: index), term: term))
       }
       apply_construct(
@@ -527,7 +768,24 @@ fn read_rvalue(
         LambdaCode(code: read_lambda_body(run.lambdas, body), lambdas: run.lambdas.copy()),
         stated: None,
       )
-    Specification(specification) => match specification {
+  }
+}
+
+fn read_specification_value(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  specification: tree.Specification,
+  site: InvocationSite,
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  let location = locate_source(scope.source, site.origin)
+  let result_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, site.site_type)
+  match specification {
       Result => match symbolic_state.store.result {
         Some(result) => Ok(result)
         None => Panic.crash("Prover: `${context.declaration_table.show(scope.source.definition_id)}` reads `result` outside an `ensures`")
@@ -543,7 +801,22 @@ fn read_rvalue(
         Some(visited) => Ok(visited)
         None => Panic.crash("Prover: `${context.declaration_table.show(scope.source.definition_id)}` reads `visited` outside a loop's clause")
       }
-      FinalResult => Ok(read_final_result(symbolic_state.store.final_result))
+      Final(borrow) => {
+        let borrow_type = compute_operand_type(scope.substitution, context.interface_table, environment.bounds, borrow)
+        let term = read_operand(mut query, context, environment, scope, symbolic_state, run, borrow)?
+        Ok(
+          encoding.select_field(
+            mut query.arena,
+            environment.current,
+            context.declaration_table,
+            context.interface_table,
+            value_type: borrow_type,
+            variant: None,
+            field: encoding.mut_final_field,
+            term: term,
+          ),
+        )
+      }
       Identical(left: first, right: second) => {
         let first_value = read_operand(mut query, context, environment, scope, symbolic_state, run, first)?
         let second_value = read_operand(mut query, context, environment, scope, symbolic_state, run, second)?
@@ -601,7 +874,6 @@ fn read_rvalue(
           environment,
           scope.substitution,
           method_target,
-          is_lending: false,
           uses_capabilities: types.no_capabilities(),
         )
         compute_method_cost(mut query, context, environment, scope, metric, callee: resolved)
@@ -665,7 +937,6 @@ fn read_rvalue(
         Ok(mut query.arena.apply(symbol: symbol, arguments: own values))
       }
       Ghost(ghost) => Ok(read_ghost(symbolic_state.store.locals, ghost))
-    }
   }
 }
 
@@ -676,7 +947,7 @@ fn read_statements(
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  statements: List[mir.Statement],
+  statements: List[tree.Statement],
 ) -> Result[Bool, ProverAbort]
   uses Panic, RunForever
 {
@@ -696,7 +967,7 @@ fn read_block(
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  block: mir.Block,
+  block: tree.Block,
 ) -> Result[Option[logic.Term], ProverAbort]
   uses Panic, RunForever
 {
@@ -704,7 +975,7 @@ fn read_block(
     return Ok(None)
   }
   match block.value {
-    Some(value) => Ok(Some(read_operand(mut query, context, environment, scope, symbolic_state, run, value)?))
+    Some(value) => Ok(Some(read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, value)?))
     None => Panic.crash("Prover: a block with no value, whose end control reaches")
   }
 }
@@ -716,7 +987,7 @@ fn read_value_block(
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  block: mir.Block,
+  block: tree.Block,
 ) -> Result[logic.Term, ProverAbort]
   uses Panic, RunForever
 {
@@ -797,7 +1068,7 @@ fn read_cases(
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  cases: List[mir.Case],
+  cases: List[tree.Case],
 ) -> Result[Option[logic.Term], ProverAbort]
   uses Panic, RunForever
 {
@@ -962,7 +1233,7 @@ fn read_choice(
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  choice: mir.Choice,
+  choice: tree.Choice,
 ) -> Result[Option[logic.Term], ProverAbort]
   uses Panic, RunForever
 {
@@ -1057,7 +1328,7 @@ fn read_statement(
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  statement: mir.Statement,
+  statement: tree.Statement,
 ) -> Result[Bool, ProverAbort]
   uses Panic, RunForever
 {
@@ -1073,7 +1344,6 @@ fn read_statement(
       let chosen = read_choice(mut query, context, environment, scope, mut symbolic_state, mut run, choice)?
       write_assignment(mut query, context, environment, scope, mut symbolic_state, mut run, target, read: chosen)
     }
-    Yield(part) => read_yield(mut query, context, environment, scope, mut symbolic_state, mut run, statement, part)
     Jump(jump) => read_jump(mut query, context, environment, scope, mut symbolic_state, mut run, statement, jump)
     Fork(fork, branches, ..) =>
       read_fork(mut query, context, environment, scope, mut symbolic_state, mut run, statement.origin, fork, branches)
@@ -1130,9 +1400,9 @@ fn read_bit_vector_assertion(
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  statement: mir.Statement,
+  statement: tree.Statement,
   names: List[UInt64],
-  code: mir.Block,
+  code: tree.Block,
 ) -> Result[Bool, ProverAbort]
   uses Panic, RunForever
 {
@@ -1147,7 +1417,7 @@ fn read_bit_vector_assertion(
             local_type: info.local_type.copy(),
           ),
         )
-      Temporary | Lent(_) => Panic.crash("Prover: an assertion that names a temporary")
+      Temporary | Alias => Panic.crash("Prover: an assertion that names a temporary")
     }
   }
   let evaluated_term = read_value_block(mut query, context, environment, scope, mut symbolic_state, mut run, code)?
@@ -1182,7 +1452,7 @@ fn read_provide(
   origin: core.Origin,
   target: mir.Place,
   provided: List[mir.Provided],
-  body: mir.Block,
+  body: tree.Block,
 ) -> Result[Bool, ProverAbort]
   uses Panic, RunForever
 {
@@ -1220,7 +1490,7 @@ fn read_provide(
   let refresh: (fn(mut Query, mut SymbolicState) -> Result[Unit, ProverAbort] uses Panic, RunForever) =
     fn(refresh_query: mut Query, current: mut SymbolicState) {
       for place in mut_places {
-        let expanded = expand_place(mut refresh_query.arena, current.lending.aliases, run_snapshot.infos, place)?
+        let expanded = expand_place(mut refresh_query.arena, current.aliases, run_snapshot.infos, place)?
         let root = mir.Place(root: own expanded.root, projections: [])
         let root_type = compute_place_type(scope.substitution, context, environment.current, environment.bounds, run_snapshot.infos, root)?
         refresh_passed_place(
@@ -1230,7 +1500,7 @@ fn read_provide(
           scope,
           symbolic_state: mut current,
           value_type: root_type,
-          place: make_passed_place(run_snapshot.infos, root),
+          place: PassedPlace(place: root.copy(), infos: run_snapshot.infos.copy()),
         )?
       }
       Ok(Unit)
@@ -1263,8 +1533,8 @@ fn read_jump(
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  statement: mir.Statement,
-  jump: mir.Jump,
+  statement: tree.Statement,
+  jump: tree.Jump,
 ) -> Result[Bool, ProverAbort]
   uses Panic, RunForever
 {
@@ -1272,7 +1542,7 @@ fn read_jump(
   match jump {
     Return(returned) => {
       let returned_term = match returned {
-        Some(operand) => Some(read_operand(mut query, context, environment, scope, symbolic_state, run, operand)?)
+        Some(operand) => Some(read_value_operand(mut query, context, environment, scope, mut symbolic_state, mut run, operand)?)
         None => None
       }
       leave_reader(
@@ -1298,13 +1568,13 @@ fn read_jump(
         term: winner_term,
       )
       if returned is Some(returned_value) {
-        let term = read_operand(
+        let term = read_value_operand(
           mut query,
           context,
           environment,
           scope,
-          symbolic_state: symbolic_state,
-          run: run,
+          symbolic_state: mut symbolic_state,
+          run: mut run,
           operand: returned_value.value,
         )?
         let value_type = compute_operand_type(scope.substitution, context.interface_table, environment.bounds, returned_value.value)
@@ -1360,19 +1630,19 @@ fn read_basic(
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
   run: mut ReaderRun,
-  statement: mir.Statement,
-  basic: mir.Basic,
+  statement: tree.Statement,
+  basic: tree.Basic,
 ) -> Result[Bool, ProverAbort]
   uses Panic, RunForever
 {
   match basic {
-    Assign(target, value) => {
+    Runtime(Assign(target, value)) => {
       if target.projections.is_empty() && target.root is Local(local) {
-        if value is Operand(Borrow(place, mode: Mut, ..)) {
+        if value is Operand(Borrow(place, mode: Mut, operand_type, ..)) && !types.is_mut(operand_type) {
           let key = make_local_key(run.infos, local)
           bind_alias(
             mut symbolic_state.store.types,
-            mut symbolic_state.lending.aliases,
+            mut symbolic_state.aliases,
             own key,
             substitute_type(
               scope.substitution,
@@ -1395,7 +1665,7 @@ fn read_basic(
       let site = InvocationSite(origin: statement.origin, site_type: own target_type)
       let is_temp_callback_move = if target.projections.is_empty() && target.root is Local(held) {
         let is_temp = match read_local_info(run.infos, held).kind {
-          Temporary | Lent(_) => true
+          Temporary | Alias => true
           Source(..) => false
         }
         is_temp && (value is Operand(_) || value is Convert(conversion: Widen, ..))
@@ -1415,10 +1685,25 @@ fn read_basic(
       )?
       write_assignment(mut query, context, environment, scope, mut symbolic_state, mut run, target, Some(evaluated_term))
     }
-    Call(destination, call) =>
+    AssignSpecification(target, value) => {
+      let target_type = compute_target_type(scope.substitution, context, environment.current, environment.bounds, run.infos, target)?
+      let site = InvocationSite(origin: statement.origin, site_type: own target_type)
+      let evaluated_term = read_specification_value(
+        mut query,
+        context,
+        environment,
+        scope,
+        mut symbolic_state,
+        mut run,
+        specification: value,
+        site: site,
+      )?
+      write_assignment(mut query, context, environment, scope, mut symbolic_state, mut run, target, Some(evaluated_term))
+    }
+    Runtime(Call(destination, call)) =>
       read_call_statement(mut query, context, environment, scope, mut symbolic_state, mut run, destination, call)
-    Live(_) | LoanStart(..) | LoanEnd(_) | Echo(_) => Ok(true)
-    Dead(locals) => {
+    Runtime(Live(_) | LoanStart(..) | LoanEnd(_) | Echo(_)) => Ok(true)
+    Runtime(Dead(locals)) => {
       if scope.makes_obligations {
         for local in locals {
           let info = read_local_info(run.infos, local)
@@ -1433,11 +1718,12 @@ fn read_basic(
                   },
                 ),
               )
-            Source(is_var: false, ..) | Lent(_) => None
+            Source(is_var: false, ..) | Alias => None
           }
           let local_key = make_local_key(run.infos, local)
           if moment is Some(found_moment)
-            && symbolic_state.lending.changed_in_place.contains(local)
+            && !types.is_mut(info.local_type)
+            && symbolic_state.changed_in_place.contains(local)
             && symbolic_state.store.locals.get(local_key) is Some(term)
           {
             check_valid(
@@ -1454,40 +1740,11 @@ fn read_basic(
           }
         }
       }
-      if !symbolic_state.lending.open_lends.is_empty() {
-        var offset: UInt64 = 0
-        while offset < locals.length() {
-          let local = locals[locals.length() - 1 - offset]
-          let key = make_local_key(run.infos, local)
-          let lent_entries_opt = symbolic_state.lending.open_lends.get(key).copy()
-          if lent_entries_opt is Some(lent_entries) {
-            let final_value = read_place_with_infos(
-              mut query,
-              context,
-              environment,
-              without_obligations(scope.copy()),
-              symbolic_state,
-              run.infos,
-              mir.Place(root: mir.Root.Local(local), projections: []),
-            )?
-            for entry in lent_entries {
-              symbolic_state = when_condition(
-                mut query,
-                context,
-                environment,
-                scope,
-                symbolic_state: symbolic_state,
-                condition: entry.condition,
-                update: fn(branch_query: mut Query, lent_state: SymbolicState) {
-                  var ended = lent_state.copy()
-                  end_lend_action(mut branch_query, context, environment, scope, mut ended, entry.end_lend, final_value)?
-                  Ok(own ended)
-                },
-              )?
-            }
-          }
-          offset += 1
-        }
+      var offset: UInt64 = 0
+      while offset < locals.length() {
+        let local = locals[locals.length() - 1 - offset]
+        resolve_dead_borrows(mut query, context, environment, scope, symbolic_state, run, local)?
+        offset += 1
       }
       var dropped_keys: List[LocalKey] = []
       for local in locals {
@@ -1496,8 +1753,7 @@ fn read_basic(
       drop_locals_in_place(mut symbolic_state, dropped_keys)
       Ok(true)
     }
-    Lend(part, call) => read_lend(mut query, context, environment, scope, mut symbolic_state, mut run, part, call)
-    Assert(condition) => {
+    Runtime(Assert(condition)) => {
       let term = read_operand(mut query, context, environment, scope, symbolic_state, run, condition)?
       check_assertion(mut query, context.declaration_table, context.interface_table, environment, scope, symbolic_state.condition, statement.origin, term)?
       Ok(true)
@@ -1516,7 +1772,7 @@ fn read_basic(
                   local_type: info.local_type.copy(),
                 ),
               )
-            Temporary | Lent(_) =>
+            Temporary | Alias =>
               Panic.crash("Prover: a bit-vector assertion's formula that takes no source local")
           }
         }
@@ -1646,8 +1902,8 @@ fn read_basic(
           let statements = code.body.code.statements
           while offset < statements.length() && asserting_callee is None {
             let asserted = statements[statements.length() - 1 - offset]
-            if asserted.kind is Basic(Call(call, ..)) {
-              asserting_callee = call_edges.resolve_callee(
+            if asserted.kind is Basic(Runtime(Call(call, ..))) {
+              asserting_callee = callee.resolve_callee(
                 context.interface_table,
                 context.declaration_table,
                 context.member_table,
@@ -1729,9 +1985,9 @@ fn write_assignment(
   }
 }
 
-fn list_returned_locals(block: mir.Block) -> List[UInt64] {
+fn list_returned_locals(block: tree.Block) -> List[UInt64] {
   var locals: List[UInt64] = []
-  mir.iter_run_block(
+  tree.iter_run_block(
     block,
     fn(statement) modifies locals {
       match statement.kind {
@@ -1755,9 +2011,9 @@ fn read_body(
   environment: ProofEnvironment,
   scope: SymbolicScope,
   start: SymbolicState,
-  lambdas: List[mir.Body],
+  lambdas: List[tree.Body],
   locals: List[mir.LocalInfo],
-  code: mir.Block,
+  code: tree.Block,
 ) -> Result[BodyExits, ProverAbort]
   uses Panic, RunForever
 {
@@ -1792,16 +2048,14 @@ fn read_body(
     Panic.crash("Prover: a body whose end control reaches")
   }
   var returns: List[FunctionExit] = []
-  var lent_parts: List[LentPart] = []
   for exit in collected.exits {
     match exit {
       Returns(returned) => mut returns.push(returned.copy())
-      Lends(lent) => mut lent_parts.push(lent.copy())
       Breaks(_) | Continues(_) | LeavesIteration(..) | LeavesBranch(..) =>
         Panic.crash("Prover: a jump that leaves a loop or a branch that is not around it")
     }
   }
-  Ok(BodyExits(returns: own returns, lent_parts: own lent_parts))
+  Ok(BodyExits(returns: own returns))
 }
 
 fn bind_lambda_parameters(
@@ -1837,8 +2091,8 @@ fn run_lambda_body(
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
-  lambdas: List[mir.Body],
-  body: mir.Body,
+  lambdas: List[tree.Body],
+  body: tree.Body,
   value_type: types.Type,
   is_ghost: Option[Bool] = None,
   parameter_terms: Option[List[logic.Term]] = None,
@@ -1887,7 +2141,7 @@ fn run_tree(
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
-  tree: mir.Tree,
+  tree: tree.Tree,
   value_type: types.Type,
   obliges_witnesses: Bool,
   is_ghost: Option[Bool] = None,
@@ -1938,7 +2192,7 @@ fn run_code(
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
-  code: mir.Tree,
+  code: tree.Tree,
   value_type: types.Type,
   obliges_witnesses: Bool,
 ) -> Result[logic.Term, ProverAbort]
@@ -1963,7 +2217,7 @@ fn run_nested_code(
   environment: ProofEnvironment,
   scope: SymbolicScope,
   symbolic_state: mut SymbolicState,
-  code: mir.NestedTree,
+  code: tree.NestedTree,
   value_type: types.Type,
 ) -> Result[logic.Term, ProverAbort]
   uses Panic, RunForever

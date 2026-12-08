@@ -4,10 +4,10 @@ let is_datatype ty =
   | Tuple _ -> true
   | _ -> false
 
-let list_entry_values (entry : State.symbolic_state) (parameters : Mir.parameter list) =
+let list_entry_values (entry : State.symbolic_state) (parameters : Prover_tree.parameter list) =
   List.concat
     (List.mapi
-       (fun position (parameter : Mir.parameter) ->
+       (fun position (parameter : Prover_tree.parameter) ->
          let key = Locals.Core_local parameter.local in
          match (Locals.find_opt key entry.old_locals, Encoding.find_local_type entry key) with
          | Some value, Some type_ -> [ { State.position; type_; value } ]
@@ -103,7 +103,7 @@ let find_law_induction_premise (symbolic_state : State.symbolic_state) (clauses 
       Option.bind (read_induction_bound symbolic_state) (fun bound ->
           let compared =
             List.map2
-              (fun (parameter : Mir.parameter) input ->
+              (fun (parameter : Prover_tree.parameter) input ->
                 let ty = Types.substitute_erased substitution parameter.type_ in
                 match
                   ( Size_change.classify_holding interface ~heads:environment.inductive_heads ty,
@@ -249,7 +249,8 @@ let check_measured_recursion (symbolic_state : State.symbolic_state) location
              edge = measure_edge;
              measures =
                List.map
-                 (fun (measure : Mir.formula) -> Facts.quote symbolic_state.source measure.origin)
+                 (fun (measure : Prover_tree.formula) ->
+                   Facts.quote symbolic_state.source measure.origin)
                  symbolic_state.environment.measures;
            })
         (compare_measures symbolic_state ~callee_entry callee_measures)
@@ -310,7 +311,7 @@ let find_ranked_premise (symbolic_state : State.symbolic_state) (clauses : State
   let callee_ranks =
     List.concat
       (List.mapi
-         (fun position (parameter : Mir.parameter) ->
+         (fun position (parameter : Prover_tree.parameter) ->
            let type_ = Encoding.substitute_type callee_entry parameter.type_ in
            if is_datatype type_ then [ { State.position; type_; value = argument_at position } ]
            else [])
@@ -355,7 +356,7 @@ let reject_uncompared_recursion (symbolic_state : State.symbolic_state) location
       recursive_callee
 
 let reject_recursion_through_higher_order_argument (symbolic_state : State.symbolic_state) location
-    (statement : Mir.statement) =
+    (statement : Prover_tree.statement) =
   let environment = symbolic_state.environment in
   let reject recursion =
     Obligations.reject symbolic_state location (Recursion_through_argument recursion)
@@ -406,8 +407,8 @@ let reject_recursion_through_higher_order_argument (symbolic_state : State.symbo
 
 type loop_measure = { read : State.symbolic_state -> Logic.term list; at_head : Logic.term list }
 
-let find_written_measures (clauses : Mir.loop_clause list) =
-  List.find_map (function Mir.Decreases measures -> Some measures | _ -> None) clauses
+let find_written_measures (clauses : Prover_tree.loop_clause list) =
+  List.find_map (function Prover_tree.Decreases measures -> Some measures | _ -> None) clauses
 
 let read_measures (at : State.symbolic_state) measures =
   List.map
@@ -430,7 +431,8 @@ let make_comparison_measure (head : State.symbolic_state) measure_operands =
           | Equal | Not_equal -> Facts.raise_bug "an equality gives a loop its measure")
   | Some _ | None -> None
 
-let read_loop_measure ?implicit (clauses : Mir.loop_clause list) ~(head : State.symbolic_state) =
+let read_loop_measure ?implicit (clauses : Prover_tree.loop_clause list)
+    ~(head : State.symbolic_state) =
   let read =
     match find_written_measures clauses with
     | Some written -> Some (fun at -> read_measures at written)

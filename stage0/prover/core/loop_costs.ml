@@ -2,7 +2,7 @@ type gain = No_gain | Declared_potential_deducted
 type one_iteration_bound = { spent_at_head : Logic.term; bound : Logic.term }
 
 type rule =
-  | Clause_bound of { written : Mir.cost }
+  | Clause_bound of { written : Prover_tree.cost }
   | Per_iteration of {
       rules : (gain * Logic.term) list;
       mutable one_iteration_bound : one_iteration_bound option;
@@ -57,7 +57,7 @@ let measure_held_gains (entry : State.symbolic_state) (changed : State.changed_p
      ( (if holds_potential then [ Declared_potential_deducted; No_gain ] else [ No_gain ]),
        measure_gained ))
 
-let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Mir.loop_clause list)
+let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Prover_tree.loop_clause list)
     ~held_gains =
   List.map
     (fun (counter : Costs.counter) ->
@@ -67,7 +67,7 @@ let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Mir.loop_
       let entry = Counters.lookup_spent symbolic_state counter in
       let written =
         List.find_map
-          (fun (clause : Mir.loop_clause) ->
+          (fun (clause : Prover_tree.loop_clause) ->
             match clause with
             | Cost cost
               when Costs.is_same_resource cost ~locals:symbolic_state.locals counter
@@ -105,7 +105,7 @@ let list_loop_costs (symbolic_state : State.symbolic_state) (clauses : Mir.loop_
       { counter; entry; rule; measure_gained; holds_when })
     (List.map fst symbolic_state.spent)
 
-let read_amount ?holds_when (at : State.symbolic_state) (cost : Mir.cost) =
+let read_amount ?holds_when (at : State.symbolic_state) (cost : Prover_tree.cost) =
   match cost.bound with
   | Order_of amount | At_most amount | Exactly amount ->
       snd (Validity.read_specification ?holds_when at amount)
@@ -116,7 +116,8 @@ let make_clause_bound (counter : Costs.counter) ~since ~amount =
   | Exactly -> Logic.equal since amount
   | At_most -> Logic.less_equal since amount
 
-let oblige_clause (symbolic_state : State.symbolic_state) cost (written : Mir.cost) ~moment ~since =
+let oblige_clause (symbolic_state : State.symbolic_state) cost (written : Prover_tree.cost) ~moment
+    ~since =
   let amount = read_amount ~holds_when:cost.holds_when symbolic_state written in
   Obligations.oblige ~holds_when:cost.holds_when symbolic_state
     (Facts.locate symbolic_state written.origin)

@@ -1,17 +1,12 @@
 module Lookups = Lookups
 module Positions = Positions
 
-type unsupported = Lower.unsupported = {
-  construct : Catalog.Codegen.construct;
-  at : Lowered.site option;
-}
-
 type lowered =
   | Compiled of Emit_c.fragment
   | Folded of Lowered.data * Emit_c.fragment
   | Evaluate of Lowered.Item.t * Ground.ty
 
-type unbuildable = Unsupported of unsupported | Todo_types of Path.t list
+type unbuildable = Todo_types of Path.t list
 
 type 'value ran =
   | Ran of 'value
@@ -84,7 +79,6 @@ let lower system (lookups : Lookups.t) item =
       (fun () -> make (Lower.make_context ~env lookups) item)
   with
   | lowered -> Ok lowered
-  | exception Lower.Unsupported unsupported -> Error (Unsupported unsupported)
   | exception Monomorphic.Todo_type path -> Error (Todo_types [ path ])
 
 let test_runner : Lowered.Item.t =
@@ -141,8 +135,8 @@ let hash_fragment = function
 module Item_table = Hashtbl.Make (Lowered.Item)
 
 let merge_unbuildable failures =
-  match List.concat_map (function Todo_types types -> types | Unsupported _ -> []) failures with
-  | [] -> List.nth_opt failures 0
+  match List.concat_map (function Todo_types types -> types) failures with
+  | [] -> None
   | types -> Some (Todo_types (List.sort_uniq Path.compare types))
 
 let derive_test_keys ~read_lowered ~read_known_key component =

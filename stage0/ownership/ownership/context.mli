@@ -30,8 +30,9 @@ type context = {
 val is_plain : context -> Types.ty -> bool
 val is_view : context -> Types.ty -> bool
 val may_be_view : context -> Types.ty -> bool
+val holds_mut : context -> Types.ty -> bool
 val holds_function_accepting : context -> Types.function_type -> Types.ty -> bool
-val lends_nothing : context -> Types.ty -> bool
+val borrows_nothing : context -> Types.ty -> bool
 val stores_function : context -> Mir.callee -> int -> bool
 val can_callee_store_argument : context -> Mir.callee -> int -> bool
 val is_read_only_self_parameter : context -> Mir.callee -> int -> bool

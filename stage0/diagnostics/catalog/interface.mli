@@ -26,6 +26,16 @@ type granted =
 
 type proof_only_type_place = Field_place | Signature_place | Constant_place
 
+type misplaced_mut_place =
+  | Nested_mut
+  | Mut_view
+  | Mut_in_container of Types.ty
+  | Mut_in_indirect_variant of string
+  | Mut_in_parameter
+  | Mut_in_capability_method
+  | Mut_in_proof_function
+  | Mut_in_constant
+
 type t =
   | Recursion_limit of { limit : int; recursion : recursion }
   | Misplaced_self_type of { at : Source.origin }
@@ -274,6 +284,7 @@ type t =
     }
   | Default_without_body of { at : Source.origin; name : string }
   | Unknown_law of { at : Source.origin; trait : Types.trait_reference; law : string }
+  | Misplaced_mut of { at : Source.origin; place : misplaced_mut_place }
   | Not_granted of {
       at : Source.origin;
       granted : granted;

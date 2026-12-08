@@ -30,6 +30,7 @@ let rec walk_type_expression visit (type_ : Syntax.type_expression) =
       List.iter (walk_clause visit) clauses
   | Tuple_type elements -> List.iter (walk_type_expression visit) elements
   | View_type viewed -> walk_type_expression visit viewed
+  | Mut_type borrowed -> walk_type_expression visit borrowed
   | Type_error -> ()
 
 and walk_path_type visit (path_type : Syntax.path_type) =
@@ -287,9 +288,7 @@ let walk_signature visit (signature : Syntax.signature) =
   walk_definition_name visit signature.name;
   List.iter (walk_generic_parameter visit) signature.generics;
   List.iter (walk_parameter visit) signature.parameters;
-  (match signature.result with
-  | Some (Returns type_ | Lends type_) -> walk_type_expression visit type_
-  | None -> ());
+  Option.iter (walk_type_expression visit) signature.result;
   List.iter (walk_clause visit) signature.clauses
 
 let walk_field visit (field : Syntax.field) =

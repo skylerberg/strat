@@ -50,6 +50,7 @@ let encode env ty =
   in
   (match Representation.classify env ty with
   | View viewed -> encode_call viewed value
+  | Mut inner -> encode_call inner (Lowered.project value Deref)
   | Storage element ->
       append_bytes (Storage.project_capacity value) (Memory_layout.compute_integer_size UInt64);
       encode_elements element
@@ -133,6 +134,7 @@ let decode env ty encoded : Lowered.static_value =
     else
       match Representation.classify env ty with
       | View viewed -> decode_value viewed
+      | Mut _ -> raise_bug "a mutable borrow computed while compiling"
       | Storage element ->
           let capacity = Z.to_int (decode_integer reader UInt64) in
           Static_storage { element; elements = decode_elements element; capacity }

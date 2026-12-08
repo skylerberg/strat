@@ -43,7 +43,7 @@ let rec find_immutable state (env : State.env) (value : Syntax.expression) : imm
   | Mode (Mut, inner) when Option.is_some (Places.find_keyword_operation inner) ->
       find_immutable state env inner
   | Call _ ->
-      if Places.is_lent state.State.resolved state.State.tables value then None
+      if Places.is_mut_borrow state.State.resolved state.State.tables value then None
       else Some Not_a_place
   | _ -> Some Not_a_place
 
@@ -59,7 +59,7 @@ let read_mutated_type state (value : Syntax.expression) type_ =
   match find_index_view state value with
   | Some (self_type, trait) ->
       Solver.resolve_associated_type state self_type trait Index_output ~at:(Written value.id)
-  | None -> type_
+  | None -> Types.strip_mut (State.normalize state type_)
 
 let use_mutable_index (state : State.state) ~(report_with : mutation option)
     (value : Syntax.expression) =
@@ -90,8 +90,7 @@ let use_mutable_index (state : State.state) ~(report_with : mutation option)
                          { argument with mode = Language.Mode.Mut }
                        else argument)
                      arguments;
-                 callee_result = output;
-                 is_lending = true;
+                 callee_result = Types.make_mut output;
                });
           Ok ()
       | None ->
@@ -209,16 +208,23 @@ type argument_form =
   | With_mode of Language.Mode.t * Syntax.expression
   | Keyword_on_temporary
   | Place
-  | Lent
+  | Mut_borrow
   | Temporary
 
 let classify_argument state (value : Syntax.expression) =
   match find_mode_keyword state value with
   | Some (mode, inner, Places.Place) ->
-      With_mode ((match mode with Mut -> Mut | Own -> Own), inner)
+      if
+        mode = Mut
+        &&
+        match state.tables.types.(value.id) with
+        | Some type_ -> Types.is_mut type_
+        | None -> false
+      then Mut_borrow
+      else With_mode ((match mode with Mut -> Mut | Own -> Own), inner)
   | Some (_, _, Places.Temporary) -> Keyword_on_temporary
   | Some (_, _, Places.Operation _) | None ->
-      if Places.is_lent state.State.resolved state.State.tables value then Lent
+      if Places.is_mut_borrow state.State.resolved state.State.tables value then Mut_borrow
       else if Places.is_place state.State.resolved state.State.tables value then Place
       else Temporary
 
@@ -226,12 +232,12 @@ let is_temporary state value = classify_argument state value = Temporary
 
 let check_mode state env (value : Syntax.expression) ~recipient (mode : Language.Mode.t) type_ =
   match (mode, classify_argument state value) with
-  | Read, (Place | Temporary | Lent) -> ()
+  | Read, (Place | Temporary | Mut_borrow) -> ()
   | Read, With_mode _ ->
       State.report state (Mode_on_read_argument { at = Written value.id; recipient })
   | Mut, With_mode (Mut, inner) -> mutate state env ~by:Passed_mut inner
   | Mut, Place -> State.report state (Missing_mut_argument { at = Written value.id; recipient })
-  | Mut, Lent -> mutate state env ~by:Passed_mut value
+  | Mut, Mut_borrow -> mutate state env ~by:Passed_mut value
   | Mut, (Temporary | With_mode (Own, _)) when Types.is_view (State.normalize state type_) -> ()
   | Mut, (Temporary | With_mode (Own, _)) ->
       State.report state (Temporary_passed_mut { at = Written value.id; recipient })
@@ -243,7 +249,7 @@ let check_mode state env (value : Syntax.expression) ~recipient (mode : Language
               State.decide_property state Interface.Properties.Plain final_type
               = Interface.Properties.Holds
             then State.report state (Redundant_own { at = Written value.id; type_ = final_type }))
-  | Own, (Temporary | Lent) -> ()
+  | Own, (Temporary | Mut_borrow) -> ()
   | Own, Place -> note_place_without_keyword state env value ~needs:Own
   | Own, With_mode (Mut, _) -> State.report state (Mut_for_own { at = Written value.id; recipient })
   | (Mut | Own), With_mode (Read, _) | _, Keyword_on_temporary -> ()
@@ -280,4 +286,4 @@ let infer_view_of_borrowed_place (state : State.state) env (value : Syntax.expre
 let note_owned_value state env (value : Syntax.expression) =
   match classify_argument state value with
   | Place -> note_place_without_keyword state env value ~needs:Own
-  | With_mode _ | Keyword_on_temporary | Lent | Temporary -> ()
+  | With_mode _ | Keyword_on_temporary | Mut_borrow | Temporary -> ()

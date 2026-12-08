@@ -297,9 +297,9 @@ let () =
            \  }\n\
            \  mut lengths.sort()\n\
            \  lengths[0]\n"));
-  Harness.test "a lending method lends a place of its first parameter" (fun () ->
+  Harness.test "a method returns a mutable borrow of a place of its receiver" (fun () ->
       expect_fine
-        (make_method_source "book" "(mut self, index: UInt64) lends mut String"
+        (make_method_source "book" "(mut self, index: UInt64) -> mut String"
            "  mut self.books[index]\n"));
   Harness.test "a view of a borrowed parameter stored in a `mut` parameter escapes" (fun () ->
       let keep parameter =
@@ -564,7 +564,7 @@ let () =
   let reader = "type Reader(buffer: List[Int64])\n\n" in
   let expect_rejected = expect_rejected_after reader in
   let expect_accepted = expect_accepted_after reader in
-  expect_rejected "a lending method cannot lend a view of its local"
+  expect_rejected "a method returning a mutable borrow cannot borrow a view of its local"
     Fixtures.Ownership.reader_lending_a_view_of_a_local "ownership.view_escapes";
   expect_accepted "a method returns a view of a part of `self`"
     Fixtures.Ownership.reader_lending_a_view_of_self;
@@ -868,7 +868,8 @@ let () =
      Fixtures.Ownership.mut_loop_variable_moved_out "ownership.not_reinitialized";
    expect_rejected "a `mut` binding of a `match` that is moved out must be reinitialized in the arm"
      Fixtures.Ownership.mut_match_binding_moved_out "ownership.not_reinitialized";
-   expect_rejected "a lending method must reinitialize a place of its caller that it moved out"
+   expect_rejected
+     "a method returning a mutable borrow must reinitialize a place of its caller that it moved out"
      Fixtures.Ownership.holder_lending_its_moved_items "ownership.not_reinitialized");
   Harness.test "one place cannot be passed `mut` twice to one call" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.swap_of_one_place "ownership.conflicting_loan");
@@ -972,7 +973,7 @@ let () =
   Harness.test "an associated type that grows a type reaches the recursion limit" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.associated_type_that_grows_its_type
         "types.recursion_limit" ~says:"needs more than 64 nested types");
-  Harness.test "a lending method can lend from a `return` inside a loop" (fun () ->
+  Harness.test "a method returning a mutable borrow can return from inside a loop" (fun () ->
       expect_fine Fixtures.Ownership.bag_lending_from_a_loop)
 
 let () =
@@ -1018,7 +1019,7 @@ let () =
 let () =
   Harness.test "a call's result does not view a `Plain` argument" (fun () ->
       expect_fine Fixtures.Ownership.window_of_a_plain_start);
-  Harness.test "a diverging path of a lending method need not lend" (fun () ->
+  Harness.test "a diverging path of a method returning a mutable borrow need not return" (fun () ->
       expect_fine Fixtures.Ownership.grid_cell_that_may_diverge)
 
 let () =
@@ -1199,7 +1200,7 @@ let () =
     (fun () ->
       expect_one_diagnostic Fixtures.Ownership.string_mutated_while_its_trimmed_view_is_live
         "ownership.mutated_while_viewed");
-  Harness.test "a `List` lends a part through a lending method" (fun () ->
+  Harness.test "a `List` returns a mutable borrow through a method" (fun () ->
       expect_fine Fixtures.Ownership.then_block_reading_a_part_that_a_list_lends);
   Harness.test "a `List` cannot be mutated while a name aliases a part that a method of `List` lent"
     (fun () ->
@@ -1430,23 +1431,16 @@ let () =
       expect_one_diagnostic (grid ^ Fixtures.Ownership.lent_receiver_moved) "types.wrong_receiver");
   Harness.test "a view that a call returns is not returned as an owned value" (fun () ->
       expect_one_diagnostic (grid ^ Fixtures.Ownership.grid_cell_returned) "types.mismatch");
-  Harness.test "a `let` cannot bind a lent part" (fun () ->
-      expect_one_diagnostic
-        (grid ^ Fixtures.Ownership.let_of_a_grid_cell)
-        "ownership.lent_part_escapes" ~at:("held", 1));
-  Harness.test "a `let` cannot bind a field of a lent part" (fun () ->
-      expect_one_diagnostic
-        (grid ^ Fixtures.Ownership.let_of_a_grid_cell_name)
-        "ownership.lent_part_escapes" ~at:("name = mut", 1));
-  Harness.test "a `let` pattern cannot bind a part of a lent part" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.let_else_of_a_lent_option
-        "ownership.lent_part_escapes" ~at:("title) =", 1));
+  Harness.test "a `let` binds a mutable borrow returned by a call" (fun () ->
+      expect_fine (grid ^ Fixtures.Ownership.let_of_a_grid_cell));
+  Harness.test "a `let` pattern binds a field of a mutable borrow" (fun () ->
+      expect_fine Fixtures.Ownership.let_else_of_a_lent_option);
   Harness.test "a `let` copies a `Plain` lent part" (fun () ->
       expect_fine (counter ^ Fixtures.Ownership.let_of_a_lent_count));
   Harness.test "a `match` on a lent part binds views of it, which cannot be moved" (fun () ->
       expect_one_diagnostic (grid ^ Fixtures.Ownership.match_on_a_grid_cell) "ownership.not_owned");
   Harness.test
-    "a lending call keeps its whole receiver lent, so two parts cannot be lent `mut` in one \
+    "a mut-returning call borrows its whole receiver, so two parts cannot be borrowed `mut` in one \
      statement" (fun () ->
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.two_grid_cells_lent_mut_in_one_call)
@@ -1459,7 +1453,7 @@ let () =
     (fun () -> expect_fine (tally ^ Fixtures.Ownership.tally_element_assigned_from_another));
   Harness.test "two indexes of a user-defined collection are viewed in one statement" (fun () ->
       expect_fine (tally ^ Fixtures.Ownership.sum_of_two_tally_indexes));
-  Harness.test "a lending call's loan ends with its statement" (fun () ->
+  Harness.test "a temporary mutable borrow's loan ends with its statement" (fun () ->
       expect_fine (grid ^ Fixtures.Ownership.grid_cell_visited_then_counted));
   Harness.test "a loan started in a `while` condition ends before the loop body" (fun () ->
       expect_fine (counter ^ Fixtures.Ownership.while_condition_reading_a_lent_count));
@@ -1584,7 +1578,8 @@ let () =
       expect_one_diagnostic Fixtures.Ownership.record_update_moving_a_value_without_own
         "ownership.needs_owned";
       expect_fine Fixtures.Ownership.record_update_shorthand_passed_own);
-  Harness.test "a lending call on the left of ==> ends its loan after the implication" (fun () ->
+  Harness.test "a mut-returning call on the left of ==> ends its loan after the implication"
+    (fun () ->
       expect_fine
         "fn f(items: mut List[Int64]) -> Bool {\n\
         \  let holds = items.get(0) is Some(first) ==> first > 0\n\
@@ -1608,7 +1603,7 @@ let () =
         \  mut items.push(1)\n\
         \  holds\n\
          }\n");
-  Harness.test "a lending call on the left of ==> keeps its loan during the right operand"
+  Harness.test "a mut-returning call on the left of ==> keeps its loan during the right operand"
     (fun () ->
       expect_one_diagnostic
         "fn f(items: mut List[String]) -> Bool {\n\
@@ -1827,7 +1822,7 @@ let () =
      {\n\
     \  mut self.diagnostics.push(message.copy())\n\
      }\n\n\
-     fn Scanner.diagnostics_mut(mut self) lends mut List[String]\n\
+     fn Scanner.diagnostics_mut(mut self) -> mut List[String]\n\
     \  modifies self.diagnostics\n\
      {\n\
     \  mut self.diagnostics\n\
@@ -2113,7 +2108,7 @@ let () =
          \  n\n\
           }\n")
         "ownership.data_race");
-  Harness.test "lends mut with modifies allows reading unmodified fields and blocks conflicts"
+  Harness.test "mut return with modifies allows reading unmodified fields and blocks conflicts"
     (fun () ->
       expect_fine
         (scanner
@@ -2136,7 +2131,7 @@ let () =
          \  part.length()\n\
           }\n")
         "ownership.mutated_while_viewed";
-      expect_one_diagnostic
+      expect_fine
         (scanner
        ^ "fn mutate_source(text: mut String) -> String {\n\
          \  mut text.push_byte(33)\n\
@@ -2144,8 +2139,17 @@ let () =
           }\n\n\
           fn check(scanner: mut Scanner) {\n\
          \  mut scanner.diagnostics_mut().push(mutate_source(mut scanner.source))\n\
+          }\n");
+      expect_one_diagnostic
+        (scanner
+       ^ "fn mutate_source(text: mut String) -> String {\n\
+         \  mut text.push_byte(33)\n\
+         \  text.copy()\n\
+          }\n\n\
+          fn check(scanner: mut Scanner) {\n\
+         \  mut scanner.diagnostics_mut().push(mutate_source(mut scanner.diagnostics[0]))\n\
           }\n")
-        "ownership.mutated_while_viewed");
+        "ownership.conflicting_loan");
   Harness.test "a view returned by a mut call with modifies still borrows the whole argument"
     (fun () ->
       expect_one_diagnostic
@@ -2404,4 +2408,21 @@ let () =
       expect_one_diagnostic Fixtures.Ownership.trait_associated_view_stores_local_rejected
         "ownership.view_escapes");
   Harness.test "copying a borrowed element in a generic loop into a mut list is allowed" (fun () ->
-      expect_fine Fixtures.Ownership.generic_loop_copy_into_mut_list)
+      expect_fine Fixtures.Ownership.generic_loop_copy_into_mut_list);
+  Harness.test "disjoint local mutable borrows and reborrows end at their last use" (fun () ->
+      expect_fine Fixtures.Ownership.disjoint_reborrows_and_nll);
+  Harness.test "a mutable borrow of a local variable cannot escape its function" (fun () ->
+      Support.expect_codes ~check Fixtures.Ownership.local_mut_borrow_escapes
+        [ "ownership.borrow_escapes"; "ownership.borrow_escapes" ]);
+  Harness.test "reading an owner while a local mutable borrow of it is live is rejected" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.conflicting_read_while_mut_borrow_lives
+        "ownership.conflicting_loan");
+  Harness.test "two overlapping mutable borrows in one tuple are rejected" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.overlapping_tuple_mut_borrows
+        "ownership.conflicting_loan");
+  Harness.test "moving out of a temporary mutable borrow is rejected" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.move_out_of_temporary_mut_borrow
+        "ownership.not_owned");
+  Harness.test "moving out of a local mutable borrow requires reinitialization" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.move_out_of_local_mut_borrow_without_reinit
+        "ownership.not_reinitialized")

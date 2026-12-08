@@ -38,11 +38,10 @@ and call = {
   callee : callee;
   arguments : argument list;
   evaluation_order : int list;
-  is_lending : bool;
-  lending_arguments : lending_argument list;
+  viewed_arguments : viewed_argument list;
 }
 
-and lending_argument = { position : int; extends_value : bool }
+and viewed_argument = { position : int; extends_value : bool }
 and argument = { mode : Language.Mode.t; value : operand }
 and operand = Place of place | Value of expression
 
@@ -64,7 +63,7 @@ and place =
       type_ : Types.ty;
       origin : origin;
     }
-  | Lent of expression
+  | Deref of { base : place; type_ : Types.ty; origin : origin }
   | Temporary of expression
 
 and expression = { id : id; origin : origin; type_ : Types.ty; kind : kind }
@@ -75,6 +74,7 @@ and kind =
   | Boolean of bool
   | Literal of Language.Literal.t
   | Use of place
+  | Borrow_mut of place
   | Copy of operand
   | Function_value of { path : Path.t; instantiation : Types.instantiation }
   | Value_parameter of Types.parameter
@@ -111,7 +111,7 @@ and kind =
   | Current_target
   | Quantified of { quantifier : Language.Quantifier.t; binder : binder; body : expression }
   | Visited
-  | Final_result
+  | Final of expression
   | Identical of expression * expression
   | Specification_function of { function_ : specification_function; arguments : expression list }
   | Method_cost of { metric : Language.Metric.t; method_ : operand target }
@@ -161,7 +161,6 @@ and statement_kind =
   | Concurrent of statement list
   | Proof of block
   | Assert of { condition : condition; by : Language.Proof_method.t option }
-  | Yield of place
 
 and iteration =
   | Integer_range of { start : expression; stop : expression; inclusive : bool }

@@ -19,7 +19,6 @@ let contextual_keywords : (string * Truss.token) list =
     ("derives", DERIVES);
     ("ensures", ENSURES);
     ("invariant", INVARIANT);
-    ("lends", LENDS);
     ("modifies", MODIFIES);
     ("requires", REQUIRES);
     ("unless", UNLESS);

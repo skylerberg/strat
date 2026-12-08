@@ -3,8 +3,8 @@ type piece = { first : int; stop : int }
 let continues_after_newline : Token.kind -> bool = function
   | Punctuation (Open Curly) -> true
   | Lower
-      ( "cost" | "decreases" | "derives" | "ensures" | "invariant" | "lends" | "modifies"
-      | "requires" | "unless" | "uses" | "views" | "when" ) ->
+      ( "cost" | "decreases" | "derives" | "ensures" | "invariant" | "modifies" | "requires"
+      | "unless" | "uses" | "views" | "when" ) ->
       true
   | _ -> false
 

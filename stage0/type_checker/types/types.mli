@@ -36,8 +36,6 @@ and function_type = {
   may_modify_captures : bool;
 }
 
-and result = Returns of ty | Lends of ty
-
 and capability =
   | Built_in of Language.Builtin_capability.t
   | Capability of Path.t
@@ -91,10 +89,14 @@ val find_builtin : ty -> Language.Builtin_type.t option
 val is_well_known : Well_known.t -> ty -> bool
 val find_viewed : ty -> ty option
 val strip_view : ty -> ty
+val find_mut_inner : ty -> ty option
+val strip_mut : ty -> ty
 val may_modify_captures : ty -> bool
 val holds_modifying_function : ty -> bool
 val is_view : ty -> bool
 val make_view : ty -> ty
+val is_mut : ty -> bool
+val make_mut : ty -> ty
 val erase_views : ty -> ty
 val find_integer_bits : ty -> (int * bool) option
 val find_integer_range : ty -> (Z.t * Z.t) option
@@ -144,7 +146,7 @@ val compute_missing_capabilities :
 
 val replace_capabilities : (capability -> capability_set option) -> capability_set -> capability_set
 
-type property = Copyable | Plain | View | Holds_function
+type property = Copyable | Plain | View | Holds_mut | Holds_function
 type substitution
 
 val no_substitution : substitution
@@ -176,8 +178,6 @@ type evidence =
   | Bound
 
 val substitute_evidence : substitution -> evidence -> evidence
-val extract_result_type : result -> ty
-val is_lending : result -> bool
 val map_argument : (ty -> ty) -> argument -> argument
 val map_trait : (ty -> ty) -> trait_reference -> trait_reference
 
@@ -204,7 +204,7 @@ val show_condition : condition -> string
 val show_trait : trait_reference -> string
 val show_argument : argument -> string
 val show_capabilities : capability_set -> string
-val show_output : result -> string
+val show_output : ty -> string
 
 type generic_kind = Type_generic of trait_reference list | Value_generic
 type generic = { generic : parameter; kind : generic_kind }
@@ -225,7 +225,7 @@ type signature = {
   capability_parameters : parameter list;
   receiver : (Language.Mode.t * ty) option;
   parameters : parameter_info list;
-  output : result;
+  output : ty;
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
@@ -260,7 +260,7 @@ val substitute_signature : substitution -> signature -> signature
 val add_impl_generics_and_uses :
   impl_generics:generic list -> impl_uses:capability_set -> signature -> signature
 
-val make_function_type : signature -> function_type option
+val make_function_type : signature -> function_type
 
 type field = { field_name : string; field_type : ty; field_has_default : bool }
 type variant = { variant_name : string; fields : field list option; indirect : bool }

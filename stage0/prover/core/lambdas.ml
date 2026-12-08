@@ -138,7 +138,7 @@ let generalize_lambda (symbolic_state : State.symbolic_state) ~capture_free
         (Logic.forall ?trigger (parameters, wrap statement)))
     (List.map lift execution.shown @ exited)
 
-let bind_parameters (symbolic_state : State.symbolic_state) (code : Mir.body) terms =
+let bind_parameters (symbolic_state : State.symbolic_state) (code : Prover_tree.body) terms =
   List.fold_left2
     (fun inside parameter term ->
       let info = code.locals.(parameter) in
@@ -149,7 +149,7 @@ let bind_parameters (symbolic_state : State.symbolic_state) (code : Mir.body) te
     symbolic_state code.parameters terms
 
 let run_lambda_body ?(enter = Fun.id) ?is_ghost (symbolic_state : State.symbolic_state)
-    ~(lambdas : Mir.body array) (body : Mir.body) ~type_ =
+    ~(lambdas : Prover_tree.body array) (body : Prover_tree.body) ~type_ =
   let inside =
     enter
       (State.enter_body ~remove_temporaries:true ?is_ghost ~available:Types.no_capabilities
@@ -173,10 +173,11 @@ let run_tree_body (symbolic_state : State.symbolic_state) ~lambdas body ~type_ =
   | Some returned -> returned
   | None -> (symbolic_state, Encoding.arrive symbolic_state "unfinished" type_)
 
-let run_nested_tree symbolic_state (nested : Mir.nested_tree) ~type_ =
+let run_nested_tree symbolic_state (nested : Prover_tree.nested_tree) ~type_ =
   run_tree_body symbolic_state ~lambdas:nested.lambdas nested.body ~type_
 
-let run_code ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Mir.t) ~type_ =
+let run_code ~obliges_witnesses (symbolic_state : State.symbolic_state) (code : Prover_tree.t)
+    ~type_ =
   let returned, term =
     run_tree_body
       (Ghost_state.enter ~obliges_witnesses symbolic_state code)
@@ -189,7 +190,7 @@ let list_captured_locals (written : State.lambda_code) =
     (fun capture ->
       match written.code.locals.(capture).kind with
       | Source { local; _ } -> Some local
-      | Temporary | Lent _ -> None)
+      | Temporary | Alias -> None)
     written.code.captures
 
 let canonicalize_definition parameter_renaming term =
@@ -375,7 +376,7 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
                 Some
                   ( local,
                     Encoding.substitute_type symbolic_state written.code.locals.(capture).type_ )
-            | Source _ | Temporary | Lent _ -> None)
+            | Source _ | Temporary | Alias -> None)
           written.code.captures
       in
       let inside =
@@ -433,9 +434,9 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
             (fun term -> Validity.check_valid exit_ location output_type term ~moment:Lambda_result)
             returned;
           List.iter
-            (fun (local, lent_type, moment) ->
+            (fun (local, borrowed_type, moment) ->
               Option.iter
-                (fun term -> Validity.check_valid exit_ location lent_type term ~moment)
+                (fun term -> Validity.check_valid exit_ location borrowed_type term ~moment)
                 (Locals.find_opt (Core_local local) exit_.locals))
             (List.map
                (fun (_, local, input_type) ->
@@ -546,6 +547,6 @@ let make_passed_values (symbolic_state : State.symbolic_state) ~at (callee : Cal
                  passed_place = None;
                  type_ = Encoding.substitute_type symbolic_state site.type_;
                  term;
-                 is_lent_capture = false;
+                 is_borrowed_capture = false;
                } ))
        values arguments)

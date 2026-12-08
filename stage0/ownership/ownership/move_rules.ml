@@ -14,9 +14,7 @@ let decide_move context (place : Place.t) ~origin ~type_ ~is_returned ~is_captur
   let owned_scrutinee =
     if is_inside_view then None else Context.find_owned_scrutinee context place.root
   in
-  if Context.find_place_without_keyword context origin = Some Mut then
-    Refused (Needs_lent_mut { at = origin; place = shown })
-  else if is_returned && root_mode <> Own then
+  if is_returned && root_mode <> Own then
     if Context.is_view context type_ then Reads
     else
       Refused
@@ -54,16 +52,17 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
           {
             root = Local local;
             steps =
-              List.map
+              List.filter_map
                 (function
-                  | Mir.Field field | Variant_field { field; _ } -> Place.Field field
-                  | Mir.Tuple_element index -> Place.Tuple_element index
+                  | Mir.Field field | Variant_field { field; _ } -> Some (Place.Field field)
+                  | Mir.Tuple_element index -> Some (Place.Tuple_element index)
+                  | Mir.Deref -> None
                   | Element _ | Range _ ->
                       Compiler_bug.raise_bug ~stage:"Ownership"
                         "a moved path through an element or a range")
                 path.projections;
           }
-    | Source { is_binding = false; _ } | Temporary | Lent _ -> None
+    | Source { is_binding = false; _ } | Temporary | Alias -> None
   in
   let find_first_move state (path : Moves.path) =
     match List.sort compare (Moves.list_moved_at moves state path) with
@@ -90,7 +89,7 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
   let check_reinitialized state ~locals ?(is_moved_in_scope = fun _ -> true) make_diagnostic =
     List.iter
       (fun local ->
-        if Moves.is_lent_mut moves local then
+        if Moves.is_borrowed_mut moves local then
           match Moves.find_possibly_empty moves state { local; projections = [] } with
           | Some moved when not (Place_table.mem reported_not_reinitialized moved) -> (
               match (find_place moved, find_first_move state moved) with
@@ -165,8 +164,7 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
                     Moves.find_possibly_empty moves branch_entry moved = None)
                   (fun ~moved place -> Not_reinitialized_in_branch { moved; place }))
             concurrent_branches
-      | Goto _ | Branch _ | For _ | Fork _ | Yield _ | Cancel _ | Unreachable | Written_unreachable
-      | Todo ->
+      | Goto _ | Branch _ | For _ | Fork _ | Cancel _ | Unreachable | Written_unreachable | Todo ->
           ())
     body.blocks
 

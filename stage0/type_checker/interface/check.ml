@@ -60,11 +60,18 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
       let at : Source.origin = Written id in
       let list_bound_diagnostics = list_bound_diagnostics lookups ~package ~list_bounds ~at in
       match application with
-      | Type_application (Named { path; arguments }) ->
-          Option.fold ~none:[]
-            ~some:(fun (interface : Types.type_interface) ->
-              list_bound_diagnostics ~definition:path interface.type_generics arguments)
-            (Definition.find_type_interface lookups path)
+      | Type_application (Named { path; arguments } as applied) ->
+          let mut_container =
+            match Impls.find_invalid_mut_container lookups ~list_bounds applied with
+            | Some container ->
+                [ Catalog.Interface.Misplaced_mut { at; place = Mut_in_container container } ]
+            | None -> []
+          in
+          mut_container
+          @ Option.fold ~none:[]
+              ~some:(fun (interface : Types.type_interface) ->
+                list_bound_diagnostics ~definition:path interface.type_generics arguments)
+              (Definition.find_type_interface lookups path)
       | Type_application _ -> []
       | Trait_application { trait; trait_arguments; _ } ->
           Option.fold ~none:[]
@@ -167,7 +174,7 @@ let check_method_location (state : Checking.state) (head : Syntax.type_head) =
 
 let list_signature_paths (signature : Types.signature) =
   List.concat_map list_mentioned_paths
-    (Types.extract_result_type signature.output
+    (signature.output
     :: List.map (fun (parameter : Types.parameter_info) -> parameter.type_) signature.parameters)
   @ List.concat_map
       (fun (generic : Types.generic) ->
@@ -219,7 +226,7 @@ let check_main state resolved (clauses : Syntax.clause list) (signature : Types.
   in
   let exit_code =
     match signature.output with
-    | Returns (Named { path; arguments = [] }) -> Well_known.is Exit_code path
+    | Named { path; arguments = [] } -> Well_known.is Exit_code path
     | _ -> false
   in
   if not (list_of_strings && exit_code && signature.generics = [] && signature.receiver = None) then
@@ -601,6 +608,35 @@ let check_amortized_clauses (state : Checking.state) ~(owner : Path.t option)
         | _ -> ())
       clauses
 
+let holds_mut_wrapper (state : Checking.state) (type_ : Types.ty) =
+  Impls.holds_mut_wrapper state.lookups ~list_bounds:(Checking.list_bounds state) type_
+
+let check_signature_mut_placement (state : Checking.state) ~(is_capability : bool)
+    (signature : Syntax.signature) (elaborated : Types.signature) =
+  let named_parameter_origins =
+    List.filter_map
+      (fun (parameter : Syntax.parameter) ->
+        match parameter.kind with
+        | Named_parameter { type_; _ } -> Some (Source.Written type_.id)
+        | Self_parameter _ | Parameter_error -> None)
+      signature.parameters
+  in
+  if List.length named_parameter_origins = List.length elaborated.parameters then
+    List.iter2
+      (fun at (parameter : Types.parameter_info) ->
+        if holds_mut_wrapper state parameter.type_ then
+          Checking.report state (Misplaced_mut { at; place = Mut_in_parameter }))
+      named_parameter_origins elaborated.parameters;
+  Option.iter
+    (fun (result : Syntax.type_expression) ->
+      if is_capability && holds_mut_wrapper state elaborated.output then
+        Checking.report state
+          (Misplaced_mut { at = Written result.id; place = Mut_in_capability_method })
+      else if signature.is_proof_fn && holds_mut_wrapper state elaborated.output then
+        Checking.report state
+          (Misplaced_mut { at = Written result.id; place = Mut_in_proof_function }))
+    signature.result
+
 let check (state : Checking.state) =
   let lookups = state.lookups in
   let elaboration = state.elaboration in
@@ -623,6 +659,10 @@ let check (state : Checking.state) =
               Some path
           | _ -> None
         in
+        let is_capability =
+          match container_definition.kind with Capability _ -> true | _ -> false
+        in
+        check_signature_mut_placement state ~is_capability signature written;
         check_amortized_clauses state ~owner signature.clauses;
         match (container_definition, container_interface) with
         | { kind = Trait _; _ }, Trait_interface trait ->
@@ -646,6 +686,7 @@ let check (state : Checking.state) =
         | _ -> ())
     | Some _, _, _ -> ()
     | None, Function { signature; _ }, Function_interface elaborated ->
+        check_signature_mut_placement state ~is_capability:false signature elaborated;
         let owner = match state.key.path with Method { owner; _ } -> Some owner | _ -> None in
         check_amortized_clauses state ~owner signature.clauses;
         (match signature.name with
@@ -660,7 +701,7 @@ let check (state : Checking.state) =
     | None, Type_definition { name; body; clauses; _ }, Type_interface interface ->
         (match body with
         | Fields fields -> check_duplicates state Field_member (list_field_names fields)
-        | Variants variants ->
+        | Variants variants -> (
             check_duplicates state Variant_member
               (List.map (fun (variant : Syntax.variant) -> variant.name) variants);
             List.iter
@@ -668,7 +709,45 @@ let check (state : Checking.state) =
                 Option.iter
                   (fun fields -> check_duplicates state Field_member (list_field_names fields))
                   variant.fields)
-              variants
+              variants;
+            match interface.shape with
+            | Sum elaborated_variants ->
+                List.iter
+                  (fun (written_variant : Syntax.variant) ->
+                    if written_variant.indirect then
+                      match
+                        List.find_opt
+                          (fun (candidate : Types.variant) ->
+                            candidate.variant_name = written_variant.name.text)
+                          elaborated_variants
+                      with
+                      | Some { fields = Some elaborated_fields; _ } -> (
+                          match written_variant.fields with
+                          | Some written_fields ->
+                              let declared_fields =
+                                List.filter
+                                  (fun (field : Syntax.field) ->
+                                    match field.kind with
+                                    | Field_declaration _ -> true
+                                    | Field_error -> false)
+                                  written_fields
+                              in
+                              if List.length declared_fields = List.length elaborated_fields then
+                                List.iter2
+                                  (fun (written_field : Syntax.field) (field : Types.field) ->
+                                    if holds_mut_wrapper state field.field_type then
+                                      Checking.report state
+                                        (Misplaced_mut
+                                           {
+                                             at = Written written_field.id;
+                                             place =
+                                               Mut_in_indirect_variant written_variant.name.text;
+                                           }))
+                                  declared_fields elaborated_fields
+                          | None -> ())
+                      | _ -> ())
+                  variants
+            | Record _ | Todo_type | Builtin_type _ -> ())
         | Type_todo -> ());
         check_derives state interface clauses resolved;
         if interface.declares_potential && visibility = Public then
@@ -691,7 +770,9 @@ let check (state : Checking.state) =
         check_private_in_public state ~visibility
           (List.concat_map list_trait_paths trait.requires)
           (Written name.id)
-    | None, Constant { name = Plain_name name; _ }, Constant_interface constant ->
+    | None, Constant { name = Plain_name name; type_; _ }, Constant_interface constant ->
+        if holds_mut_wrapper state constant.constant_type then
+          Checking.report state (Misplaced_mut { at = Written type_.id; place = Mut_in_constant });
         check_private_in_public state ~visibility
           (list_mentioned_paths constant.constant_type)
           (Written name.id)

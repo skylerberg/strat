@@ -88,6 +88,7 @@ and check_placement cursor ~top (type_ : Syntax.type_expression) =
   | Path_type path -> check_path_placement cursor path
   | Tuple_type elements -> List.iter (check_placement cursor ~top:false) elements
   | View_type viewed -> check_placement cursor ~top:false viewed
+  | Mut_type borrowed -> check_placement cursor ~top:false borrowed
   | Self_type _ | Associated _ | Type_error -> ()
 
 and check_path_placement cursor (path : Syntax.path_type) =
@@ -140,13 +141,27 @@ and check_statement_parts cursor context (parent : Syntax.statement) =
     }
     parent
 
-let check_parameters ?(lends = false) cursor (parameters : Syntax.parameter list) =
+let rec has_mut_type (type_ : Syntax.type_expression) =
+  match type_.kind with
+  | Mut_type _ -> true
+  | View_type inner -> has_mut_type inner
+  | Tuple_type elements -> List.exists has_mut_type elements
+  | Path_type path ->
+      List.exists
+        (function
+          | Syntax.Type_argument argument | Constraint (_, argument) -> has_mut_type argument
+          | Count _ | Count_name _ -> false)
+        path.arguments
+  | Function_type _ | Self_type _ | Associated _ | Type_error -> false
+
+let check_parameters ?(returns_mut = false) cursor (parameters : Syntax.parameter list) =
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
       | Named_parameter { name; type_; default; _ } ->
           if name.text = "result" then report cursor name.id Parameter_named_result;
-          if lends && name.text = "final" then report cursor name.id Lending_parameter_named_final;
+          if returns_mut && name.text = "final" then
+            report cursor name.id Borrow_parameter_named_final;
           check_types ~parameter:true cursor plain type_;
           Option.iter (check_expression cursor plain) default
       | Self_parameter _ | Parameter_error -> ())
@@ -170,6 +185,7 @@ and check_trait_argument cursor (type_ : Syntax.type_expression) =
   | Associated _ | Self_type (Some _) -> report_associated_type ()
   | Tuple_type elements -> List.iter (check_trait_argument cursor) elements
   | View_type viewed -> check_trait_argument cursor viewed
+  | Mut_type borrowed -> check_trait_argument cursor borrowed
   | Self_type None | Type_error -> ()
 
 let check_header_trait cursor (trait_ : Syntax.path_type) =
@@ -219,8 +235,9 @@ let check_proof_signature cursor (signature : Syntax.signature) =
       | Parameter_error -> ())
     signature.parameters;
   (match signature.result with
-  | Some (Lends type_) -> report cursor type_.id (Not_in_proof_function Proof_lends)
-  | Some (Returns _) | None -> ());
+  | Some type_ when has_mut_type type_ ->
+      report cursor type_.id (Not_in_proof_function Proof_mut_result)
+  | Some _ | None -> ());
   List.iter
     (fun (clause : Syntax.clause) ->
       match clause.kind with
@@ -235,11 +252,9 @@ let check_signature cursor (signature : Syntax.signature) =
   check_function_name cursor signature.name;
   Syntax_walk.walk_definition_name (make_specification_visitor cursor) signature.name;
   check_generic_parameters cursor signature.generics;
-  let lends = match signature.result with Some (Lends _) -> true | _ -> false in
-  check_parameters ~lends cursor signature.parameters;
-  (match signature.result with
-  | Some (Returns type_ | Lends type_) -> check_types cursor plain type_
-  | None -> ());
+  let returns_mut = Option.fold ~none:false ~some:has_mut_type signature.result in
+  check_parameters ~returns_mut cursor signature.parameters;
+  Option.iter (check_types cursor plain) signature.result;
   check_clauses cursor signature.clauses;
   if signature.is_proof_fn then check_proof_signature cursor signature
 

@@ -1,9 +1,8 @@
 let () =
   Harness.test "a method, its receiver, and its result" (fun () ->
       Parse_support.expect_definition
-        "fn List[Element: Ordered].least(mut self, by: Order = Order.Ascending) lends mut Element \
-         {}"
-        "(fn List[Element: Ordered].least (mut self (by: Order (= (. Order Ascending)))) lends mut \
+        "fn List[Element: Ordered].least(mut self, by: Order = Order.Ascending) -> mut Element {}"
+        "(fn List[Element: Ordered].least (mut self (by: Order (= (. Order Ascending)))) -> mut \
          Element (block))";
       Parse_support.expect_error "fn hourly.Forecast.summary(self) -> String { todo }"
         ~code:Unexpected_token ~at:".");
@@ -257,8 +256,9 @@ let () =
 let () =
   Harness.test "a quantifier over a range is an expression in code" (fun () ->
       Parse_support.expect_statement "let x = forall i in s => i" "(let x (forall (in i s) i))");
-  Harness.test "a lending method's parameter cannot be named final" (fun () ->
-      Parse_support.expect_error Fixtures.Parser_rules.lending_method_with_a_parameter_named_final
+  Harness.test "a function returning a mutable borrow cannot name a parameter final" (fun () ->
+      Parse_support.expect_error
+        Fixtures.Parser_rules.mutable_borrow_function_with_a_parameter_named_final
         ~code:Reserved_specification_name ~at:"final";
       Parse_support.expect_definition "fn f(final: Bool) {}" "(fn f ((final: Bool)) (block))");
   Harness.test "a loop's cost clause" (fun () ->
@@ -309,16 +309,20 @@ let () =
   Harness.test "a proof block outside a function's body" (fun () ->
       Parse_support.expect_error Fixtures.Parser_rules.proof_block_in_a_test ~code:Misplaced_proof
         ~at:"proof");
-  Harness.test "a method that lends" (fun () ->
-      Parse_support.expect_definition Fixtures.Parser_rules.method_that_lends
-        "(fn Grid.cell (mut self (position: Position)) lends mut Cell (block (mut ([] (. self \
-         cells) 0))))");
+  Harness.test "a method returning a mutable borrow" (fun () ->
+      Parse_support.expect_definition Fixtures.Parser_rules.method_returning_mut_borrow
+        "(fn Grid.cell (mut self (position: Position)) -> mut Cell (block (mut ([] (. self cells) \
+         0))))";
+      Parse_support.expect_definition
+        "fn Map.get_mut(mut self, key: Key) -> Option[mut Value] { None }"
+        "(fn Map.get_mut (mut self (key: Key)) -> Option[mut Value] (block None))";
+      Parse_support.expect_definition
+        "fn Pair.split(mut self) -> (mut Int64, mut Int64) { (mut self.a, mut self.b) }"
+        "(fn Pair.split (mut self) -> (mut Int64, mut Int64) (block (tuple (mut (. self a)) (mut \
+         (. self b)))))");
   Harness.test "yield and yields are identifiers" (fun () ->
       Parse_support.expect_definition "fn yields(yield: Int64) -> Int64 { yield }"
         "(fn yields ((yield: Int64)) -> Int64 (block yield))");
-  Harness.test "lends own" (fun () ->
-      Parse_support.expect_error "fn T.part(own self) lends own Part {}" ~code:Lends_without_mut
-        ~at:"own Part");
   Harness.test "break outside a loop" (fun () ->
       Parse_support.expect_body_error "break" ~code:Misplaced_loop_exit ~at:"break");
   Harness.test "continue across a lambda" (fun () ->
@@ -352,9 +356,9 @@ let () =
         ~code:Not_in_proof_function ~at:"mut self";
       Parse_support.expect_error "proof fn Box.f(own self) -> Int64 { 0 }"
         ~code:Not_in_proof_function ~at:"own self");
-  Harness.test "a proof fn cannot use lends mut" (fun () ->
-      Parse_support.expect_error "proof fn Box.f(self) lends mut Int64 { self.value }"
-        ~code:Not_in_proof_function ~at:"Int64");
+  Harness.test "a proof fn cannot return a mutable borrow" (fun () ->
+      Parse_support.expect_error "proof fn Box.f(self) -> mut Int64 { self.value }"
+        ~code:Not_in_proof_function ~at:"mut Int64");
   Harness.test "a proof fn cannot declare uses, cost, or modifies" (fun () ->
       Parse_support.expect_error "proof fn f() uses Panic {}" ~code:Not_in_proof_function
         ~at:"uses Panic";

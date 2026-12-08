@@ -97,6 +97,7 @@ let build_debug env ty =
   in
   (match (classify_form ty, Representation.classify env ty) with
   | _, View viewed -> emit_output_call viewed value
+  | _, Mut inner -> emit_output_call inner (Lowered.project value Deref)
   | (Text | Sequence), Shape (Record [ (field, Typed field_ty) ]) ->
       write_storage field_ty (Lowered.project value (Field field)) ~as_text:(classify_form ty = Text)
   | _, Handle -> write_output_text "Handle"

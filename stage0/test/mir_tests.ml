@@ -1,8 +1,13 @@
 let make_mir_parts packages = Database.For_testing.make_mir_lookups (Support.make_database packages)
-let find_code (parts : Mir.lookups) key = Mir.find_code (parts.read_body_part key)
+
+let make_tree_parts packages =
+  Database.For_testing.make_tree_lookups (Support.make_database packages)
+
+let find_code (parts : Prover_tree.lookups) key = Prover_tree.find_code (parts.read_body_part key)
 
 let lower_tree_and_graph text =
   let packages = Support.setup [ ("app.main", text) ] in
+  let database = Support.make_database packages in
   match
     List.find_map
       (fun (declaration : Names.declaration) ->
@@ -13,11 +18,14 @@ let lower_tree_and_graph text =
       (Support.list_declarations packages (Support.parse_module "app.main"))
   with
   | Some key -> (
-      match (make_mir_parts packages).read_body_part key with
-      | Body { tree; graph; _ } ->
+      match
+        ( (Database.For_testing.make_tree_lookups database).read_body_part key,
+          (Database.For_testing.make_mir_lookups database).read_body_part key )
+      with
+      | Body tree, Body { graph = Some graph; _ } ->
           Mir_lint.check_graph "g" graph;
           (tree, graph)
-      | Initializer _ | No_code -> failwith "g has no MIR")
+      | _ -> failwith "g has no MIR")
   | None -> failwith "the program has no g"
 
 let lower_graph text = snd (lower_tree_and_graph text)
@@ -156,9 +164,28 @@ let () =
       if
         List.exists
           (fun (statement : Mir.Graph.statement) ->
-            match statement.kind with Basic (Lend _) -> true | _ -> false)
+            match statement.kind with
+            | Basic
+                (Call
+                   {
+                     call =
+                       {
+                         callee =
+                           {
+                             target =
+                               ( Function
+                                   { path = Method { name = "element" | "element_mut"; _ }; _ }
+                               | Trait_method { name = "element" | "element_mut"; _ } );
+                             _;
+                           };
+                         _;
+                       };
+                     _;
+                   }) ->
+                true
+            | _ -> false)
           (list_statements body)
-      then Harness.fail "the loop lends its element through a call");
+      then Harness.fail "the loop fetches its element through a call");
   Harness.test "a loop over another collection reads each element from a call of its `element`"
     (fun () ->
       let body = (lower_graph Fixtures.Mir.for_loop_over_an_iterable_row).body in
@@ -388,8 +415,8 @@ let () =
     (fun () ->
       let built, graph = lower_tree_and_graph Fixtures.Mir.if_else_on_two_comparisons in
       let chosen = ref 0 and jumps = ref [] in
-      Mir.iter_code
-        (fun (statement : Mir.statement) ->
+      Prover_tree.iter_code
+        (fun (statement : Prover_tree.statement) ->
           match statement.kind with
           | Choose _ -> incr chosen
           | Jump jump -> jumps := jump :: !jumps
@@ -435,22 +462,22 @@ let () =
       let built, graph = lower_tree_and_graph Fixtures.Mir.while_loop_with_a_break in
       let loops =
         List.filter_map
-          (fun (statement : Mir.statement) ->
+          (fun (statement : Prover_tree.statement) ->
             match statement.kind with While { body; _ } -> Some body | _ -> None)
           built.body.code.statements
       in
       (match loops with
       | [ body ] ->
-          let breaks (block : Mir.block) =
+          let breaks (block : Prover_tree.block) =
             block.value = None
             && List.exists
-                 (fun (statement : Mir.statement) -> statement.kind = Jump Break)
+                 (fun (statement : Prover_tree.statement) -> statement.kind = Jump Break)
                  block.statements
           in
           if
             not
               (List.exists
-                 (fun (statement : Mir.statement) ->
+                 (fun (statement : Prover_tree.statement) ->
                    match statement.kind with
                    | Choose { choice = Conditional { then_; else_; _ }; _ } ->
                        breaks then_ && else_.value <> None
@@ -479,10 +506,12 @@ let () =
     (fun () ->
       let mir, _ = lower_tree_and_graph Fixtures.Mir.function_and_lambda_passed_to_apply in
       let functions = ref [] in
-      Mir.iter_code
-        (fun (statement : Mir.statement) ->
+      Prover_tree.iter_code
+        (fun (statement : Prover_tree.statement) ->
           match statement.kind with
-          | Basic (Call { call = { arguments = { function_ = Some function_; _ } :: _; _ }; _ }) ->
+          | Basic
+              (Runtime
+                 (Call { call = { arguments = { function_ = Some function_; _ } :: _; _ }; _ })) ->
               functions := function_ :: !functions
           | _ -> ())
         mir;
@@ -535,7 +564,7 @@ let () =
           match List.rev call.arguments with
           | {
               mode = Mut;
-              is_lent_capture = true;
+              is_borrowed_capture = true;
               value = Borrow { place = { root = Local local; projections = [] }; mode = Mut; _ };
               _;
             }
@@ -615,7 +644,9 @@ let () =
       in
       let module_ = Support.parse_module "app.main" in
       let make_top_path name : Path.t = Top { module_; name } in
-      let parts = make_mir_parts packages in
+      let database = Support.make_database packages in
+      let parts = Database.For_testing.make_mir_lookups database in
+      let tree_parts = Database.For_testing.make_tree_lookups database in
       let read_default owner ?variant name =
         match Mir.read_initializer_graph parts (Default { owner; variant; name }) with
         | Some { form; _ } -> form
@@ -631,7 +662,8 @@ let () =
           (list_terminators default.body)
       in
       let add : Path.t = Method { owner = make_top_path "Tally"; name = "add" } in
-      if Mir.read_code parts add <> None then Harness.fail "`Tally.add` has a body's MIR";
+      if Prover_tree.read_code tree_parts add <> None then
+        Harness.fail "`Tally.add` has a body's MIR";
       if find_returned (read_default add "amount") <> Some 5 then
         Harness.fail "the default of `amount` is not 5";
       let advance : Path.t = Method { owner = make_top_path "Counter"; name = "advance" } in
@@ -642,10 +674,11 @@ let () =
   Harness.test "an omitted argument reads the default of the definition that declares it" (fun () ->
       let packages = Support.setup [ ("app.main", Fixtures.Mir.calls_that_omit_arguments) ] in
       let { Mir.form = code; _ } =
-        Option.get (Mir.read_code (make_mir_parts packages) (Support.make_top_path "app.main" "f"))
+        Option.get
+          (Prover_tree.read_code (make_tree_parts packages) (Support.make_top_path "app.main" "f"))
       in
       let defaults = ref [] in
-      Mir.iter_places
+      Prover_tree.iter_places
         (fun _ (place : Mir.place) ->
           match place.root with
           | Constant { path = Default _ as path; _ } -> defaults := Path.show path :: !defaults
@@ -663,40 +696,42 @@ let () =
           [ ("app.main", Fixtures.Mir.contract_with_quantified_and_conditional_clauses) ]
       in
       let g : Path.t = Top { module_ = Support.parse_module "app.main"; name = "g" } in
-      let list_parameters (clause : Mir.formula) =
+      let list_parameters (clause : Prover_tree.formula) =
         List.map
           (fun parameter ->
             match clause.locals.(parameter).kind with
             | Source { local; _ } -> Mir.find_local_name local
-            | Temporary | Lent _ -> None)
+            | Temporary | Alias -> None)
           clause.parameters
       in
-      let list_specifications (clause : Mir.formula) =
+      let list_specifications (clause : Prover_tree.formula) =
         let found = ref [] in
-        Mir.iter_formula
-          (fun (statement : Mir.statement) ->
+        Prover_tree.iter_formula
+          (fun (statement : Prover_tree.statement) ->
             match statement.kind with
-            | Basic (Assign { value = Specification specification; _ }) ->
+            | Basic (Assign_specification { value = specification; _ }) ->
                 found := specification :: !found
             | _ -> ())
           clause;
         List.rev !found
       in
-      let list_choices (clause : Mir.formula) =
+      let list_choices (clause : Prover_tree.formula) =
         let found = ref [] in
-        Mir.iter_formula
-          (fun (statement : Mir.statement) ->
+        Prover_tree.iter_formula
+          (fun (statement : Prover_tree.statement) ->
             match statement.kind with Choose { choice; _ } -> found := choice :: !found | _ -> ())
           clause;
         List.rev !found
       in
-      let computes_a_comparison (block : Mir.block) =
+      let computes_a_comparison (block : Prover_tree.block) =
         List.exists
-          (fun (statement : Mir.statement) ->
-            match statement.kind with Basic (Assign { value = Compare _; _ }) -> true | _ -> false)
+          (fun (statement : Prover_tree.statement) ->
+            match statement.kind with
+            | Basic (Runtime (Assign { value = Compare _; _ })) -> true
+            | _ -> false)
           block.statements
       in
-      match Mir.read_contract (make_mir_parts packages) g with
+      match Prover_tree.read_contract (make_tree_parts packages) g with
       | Some
           { form = { requires = [ quantified; connected; chosen ]; ensures = [ ensured ]; _ }; _ }
         -> (
@@ -742,12 +777,12 @@ let () =
         Support.setup [ ("app.main", Fixtures.Mir.contract_with_a_quantified_clause_that_runs) ]
       in
       let f : Path.t = Top { module_ = Support.parse_module "app.main"; name = "f" } in
-      match Mir.read_contract (make_mir_parts packages) f with
+      match Prover_tree.read_contract (make_tree_parts packages) f with
       | Some { form = { requires = [ quantified ]; _ }; _ } ->
           if not quantified.is_executable then Harness.fail "the quantified clause cannot run";
           let loops = ref 0 in
-          Mir.iter_formula
-            (fun (statement : Mir.statement) ->
+          Prover_tree.iter_formula
+            (fun (statement : Prover_tree.statement) ->
               match statement.kind with
               | For { loop = { quantified = Some _; _ }; _ } -> incr loops
               | _ -> ())
@@ -768,13 +803,13 @@ let () =
         | None -> failwith "the program has no g"
       in
       let mir =
-        match find_code (make_mir_parts packages) key with
+        match find_code (make_tree_parts packages) key with
         | Some mir -> mir
         | None -> failwith "g has no MIR"
       in
       let loops = ref [] and proofs = ref 0 in
-      Mir.iter_code
-        (fun (statement : Mir.statement) ->
+      Prover_tree.iter_code
+        (fun (statement : Prover_tree.statement) ->
           match statement.kind with
           | While { loop; compared; _ } -> loops := (loop, compared) :: !loops
           | Basic (Proof _) -> incr proofs
@@ -1030,7 +1065,7 @@ let make_call_edge_lookups text : Call_edges.lookups =
   | codes -> Harness.fail "the program has diagnostics: %s" (String.concat ", " codes));
   {
     interface = Database.make_interface_lookups database;
-    mir = Database.For_testing.make_mir_lookups database;
+    mir = Database.For_testing.make_tree_lookups database;
   }
 
 let make_derived_impl type_name trait : Path.t =
@@ -1179,7 +1214,8 @@ let () =
     (fun () ->
       let { Mir.form = code; _ } =
         Option.get
-          (Mir.read_code (Lazy.force lookups).mir (Support.make_top_path "app.main" "build_window"))
+          (Prover_tree.read_code (Lazy.force lookups).mir
+             (Support.make_top_path "app.main" "build_window"))
       in
       match
         List.filter
@@ -1193,7 +1229,8 @@ let () =
     (fun () ->
       let { Mir.form = code; _ } =
         Option.get
-          (Mir.read_code (Lazy.force lookups).mir (Support.make_top_path "app.main" "pick_size"))
+          (Prover_tree.read_code (Lazy.force lookups).mir
+             (Support.make_top_path "app.main" "pick_size"))
       in
       match
         List.filter
@@ -1208,13 +1245,15 @@ let () =
   let lookups = lazy (make_call_edge_lookups Fixtures.Mir.tagged_template) in
   let code =
     lazy
-      (match Mir.read_body_part (Lazy.force lookups).mir (Support.make_top_path "app.main" "f") with
+      (match
+         Prover_tree.read_body_part (Lazy.force lookups).mir (Support.make_top_path "app.main" "f")
+       with
       | Some { form = Body code; _ } -> code
       | Some { form = Initializer _ | No_code; _ } | None -> failwith "f has no body")
   in
-  let list_literals (code : Mir.t) =
+  let list_literals (code : Prover_tree.t) =
     let literals = ref [] in
-    Mir.iter_places
+    Prover_tree.iter_places
       (fun _ (place : Mir.place) ->
         match place.root with
         | Literal { value; _ } -> literals := value :: !literals
@@ -1232,10 +1271,10 @@ let () =
            (fun (path : Path.t) -> Path.locate_package path <> Path.standard_package)
            (Call_edges.list_path_edges (Lazy.force lookups) (Support.make_top_path "app.main" "f")));
       let literals : Language.Literal.t = Elements [ Text "hey" ] in
-      (match (Lazy.force code).evaluated_asserts with
+      (match Prover_tree.list_evaluated_assert_origins (Lazy.force code) with
       | [ _ ] -> ()
       | evaluated -> Harness.fail "%d assertions by evaluation" (List.length evaluated));
-      if not (List.mem literals (list_literals (Lazy.force code).tree)) then
+      if not (List.mem literals (list_literals (Lazy.force code))) then
         Harness.fail "the call names another literal")
 
 let () =
@@ -1366,15 +1405,17 @@ let () =
     (fun () ->
       let built, _ = lower_tree_and_graph program in
       let carried = ref [] in
-      Mir.iter_code
-        (fun (statement : Mir.statement) ->
+      Prover_tree.iter_code
+        (fun (statement : Prover_tree.statement) ->
           match statement.kind with
           | Basic
-              (Call
-                 {
-                   call = { callee = { target = Trait_method { name = "equal"; _ }; _ }; _ } as call;
-                   _;
-                 }) ->
+              (Runtime
+                 (Call
+                    {
+                      call =
+                        { callee = { target = Trait_method { name = "equal"; _ }; _ }; _ } as call;
+                      _;
+                    })) ->
               carried := ("a pattern carries " ^ show_callee call.callee) :: !carried
           | For { iteration = Pull { next; _ }; _ } ->
               carried := ("a loop carries " ^ show_callee next) :: !carried
@@ -1389,11 +1430,11 @@ let () =
   Harness.test "the callee that a statement invokes is found for a call and a pull" (fun () ->
       let built, _ = lower_tree_and_graph program in
       let invoked = ref [] in
-      Mir.iter_code
+      Prover_tree.iter_code
         (fun statement ->
           Option.iter
             (fun callee -> invoked := show_callee callee :: !invoked)
-            (Mir.find_callee statement))
+            (Prover_tree.find_callee statement))
         built;
       expect_shown (List.rev !invoked)
         ~expected:
@@ -1419,8 +1460,8 @@ let () =
          ^ Fixtures.Mir.provide_of_a_tally_over_a_loop_pulling_from_a_spawning_cursor)
       in
       let provides = ref [] in
-      Mir.iter_code
-        (fun (statement : Mir.statement) ->
+      Prover_tree.iter_code
+        (fun (statement : Prover_tree.statement) ->
           match statement.kind with
           | Provide { can_use_tasks; _ } -> provides := can_use_tasks :: !provides
           | _ -> ())

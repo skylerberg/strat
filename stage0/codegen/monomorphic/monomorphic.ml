@@ -213,18 +213,21 @@ let is_header context (ty : Ground.ty) =
   | Function _ | Tuple _ | Never -> false
 
 let rec compute_shape context env (ty : Ground.ty) =
-  match Ground.find_viewed ty with
-  | Some viewed ->
-      let viewed_layout = Memory_layout.of_type env viewed in
-      if
-        is_header context viewed
-        || viewed_layout.size <= Memory_layout.by_value_limit
-           && not (Memory_layout.holds_elements viewed_layout)
-      then compute_shape context env viewed
-      else Memory_layout.View_pointer viewed
+  match Ground.find_mut ty with
+  | Some inner -> (Memory_layout.Scalar (Pointer (Data inner)) : Memory_layout.shape)
   | None -> (
-      match (find_builtin_shape ty, ty) with
-      | Some shape, _ -> shape
-      | None, Named { path; arguments } -> compute_defined_shape context path arguments
-      | None, (Never | Function _ | Tuple _) ->
-          raise_bug "the unnamed type %s has no built-in shape" (Ground.to_string ty))
+      match Ground.find_viewed ty with
+      | Some viewed ->
+          let viewed_layout = Memory_layout.of_type env viewed in
+          if
+            is_header context viewed
+            || viewed_layout.size <= Memory_layout.by_value_limit
+               && not (Memory_layout.holds_elements viewed_layout)
+          then compute_shape context env viewed
+          else Memory_layout.View_pointer viewed
+      | None -> (
+          match (find_builtin_shape ty, ty) with
+          | Some shape, _ -> shape
+          | None, Named { path; arguments } -> compute_defined_shape context path arguments
+          | None, (Never | Function _ | Tuple _) ->
+              raise_bug "the unnamed type %s has no built-in shape" (Ground.to_string ty)))

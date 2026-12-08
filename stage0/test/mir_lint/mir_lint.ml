@@ -6,7 +6,7 @@ let rec list_place_locals (place : Mir.place) =
         | Element { index; _ } -> list_operand_locals index
         | Range { start; stop; _ } ->
             list_operand_locals start @ Option.fold ~none:[] ~some:list_operand_locals stop
-        | Field _ | Tuple_element _ | Variant_field _ -> [])
+        | Field _ | Tuple_element _ | Variant_field _ | Deref -> [])
       place.projections
 
 and list_operand_locals : Mir.operand -> Mir.local list = function
@@ -24,7 +24,7 @@ let list_written (place : Mir.place) =
   | { root = Local local; projections = [] } -> ([], [ local ])
   | _ -> (list_place_locals place, [])
 
-let rec list_rvalue_locals : Mir.rvalue -> Mir.local list = function
+let list_rvalue_locals : Mir.rvalue -> Mir.local list = function
   | Operand value | Not value | Convert { value; _ } | Copy value -> list_operand_locals value
   | Operation { operands; _ } | Tuple operands | Array operands ->
       List.concat_map list_operand_locals operands
@@ -34,76 +34,19 @@ let rec list_rvalue_locals : Mir.rvalue -> Mir.local list = function
   | Lambda { captures; _ } ->
       List.concat_map (fun (capture : Mir.capture) -> list_place_locals capture.place) captures
   | Function_value _ | Value_parameter _ -> []
-  | Specification (Result | Visited | Final_result | Ghost _) -> []
-  | Specification (Entry local) -> [ local ]
-  | Specification (Identical (first, second)) ->
-      list_operand_locals first @ list_operand_locals second
-  | Specification (Applied { arguments; _ } | Ghost_call { arguments; _ }) ->
-      List.concat_map list_operand_locals arguments
-  | Specification (Method_cost { method_; _ }) -> (
-      match method_ with Indirect callee -> list_operand_locals callee | _ -> [])
-  | Specification (Map entries) ->
-      List.concat_map
-        (fun (key, value) -> list_operand_locals key @ list_operand_locals value)
-        entries
-  | Specification (Quantified { range; parameter; matches; body; _ }) ->
-      (match range with
-        | Over_type _ -> []
-        | Over_range { start; stop; _ } -> list_operand_locals start @ list_operand_locals stop)
-      @ List.filter
-          (fun local -> local <> parameter)
-          (list_block_locals
-             { statements = matches.statements @ body.statements; value = body.value })
 
-and list_choice_locals : Mir.choice -> Mir.local list = function
-  | Conditional { condition; then_; else_; _ } ->
-      list_block_locals condition @ list_block_locals then_ @ list_block_locals else_
-  | Cases cases ->
-      List.concat_map
-        (fun (case : Mir.case) ->
-          list_block_locals case.tests
-          @ Option.fold ~none:[] ~some:list_block_locals case.guard
-          @ list_block_locals case.value)
-        cases
-  | Connective { left; right; _ } -> list_block_locals left @ list_block_locals right
-
-and list_block_locals (block : Mir.block) =
-  let read, given =
-    List.fold_left
-      (fun (read, given) (statement : Mir.statement) ->
-        let reads, gives, _ = collect_tree_effects statement.kind in
-        (List.filter (fun local -> not (List.mem local given)) reads @ read, gives @ given))
-      ([], []) block.statements
-  in
-  List.filter
-    (fun local -> not (List.mem local given))
-    (Option.fold ~none:[] ~some:list_operand_locals block.value)
-  @ read
-
-and collect_tree_effects : Mir.statement_kind -> Mir.local list * Mir.local list * Mir.local list =
-  function
-  | Basic basic -> collect_effects basic
-  | Choose { target; choice } ->
-      let read, given = list_written target in
-      (list_choice_locals choice @ read, given, [])
-  | Assert_by_bit_vector { condition; _ } -> (list_operand_locals condition, [], [])
-  | While _ | For _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _ ->
-      failwith "a statement that holds blocks or jumps, where a formula holds none"
-
-and collect_effects : Mir.basic -> Mir.local list * Mir.local list * Mir.local list = function
+let collect_effects : Mir.basic -> Mir.local list * Mir.local list * Mir.local list = function
   | Assign { target; value; _ } ->
       let read, given = list_written target in
       (list_rvalue_locals value @ read, given, [])
   | Call { destination; call } ->
       let read, given = Option.fold ~none:([], []) ~some:list_written destination in
       (list_call_locals call @ read, given, [])
-  | Lend { part; call } -> (list_call_locals call, [ part ], [])
   | Live locals -> ([], locals, [])
   | Dead locals -> ([], [], locals)
   | Assert value | Echo value -> (list_operand_locals value, [], [])
   | Loan_start { borrowed; _ } -> (list_operand_locals borrowed, [], [])
-  | Loan_end _ | Ghost_assert _ | Ghost_assign _ | Ghost_choose _ | Proof _ | Evaluated_assert _ ->
-      ([], [], [])
+  | Loan_end _ -> ([], [], [])
 
 let collect_graph_effects :
     Mir.Graph.statement_kind -> Mir.local list * Mir.local list * Mir.local list = function
@@ -131,7 +74,6 @@ let list_terminator_reads : Mir.Graph.terminator -> Mir.local list = function
   | For { iteration = Pull { cursor; _ }; resumption; _ } ->
       list_place_locals cursor @ list_resumption_reads resumption
   | Fork { resumption; _ } -> list_resumption_reads resumption
-  | Yield { part; _ } -> list_operand_locals part
   | Return (Some value) | Cancel { returned = Some (value, _); _ } -> list_operand_locals value
   | Goto _ | Join _ | Iteration_end _
   | Return None
@@ -152,7 +94,7 @@ let check definition (body : Mir.Graph.body) =
       match body.locals.(local).kind with
       | Source { local; _ } -> "source " ^ Option.value (Mir.find_local_name local) ~default:"?"
       | Temporary -> "temporary"
-      | Lent _ -> "lent"
+      | Alias -> "alias"
     in
     let origin =
       Array.fold_left
@@ -180,14 +122,12 @@ let check definition (body : Mir.Graph.body) =
                     | Copy _ -> "copy"
                     | Function_value _ -> "function"
                     | Lambda _ -> "lambda"
-                    | Value_parameter _ -> "value_parameter"
-                    | Specification _ -> "specification")
+                    | Value_parameter _ -> "value_parameter")
               | ( None,
                   Basic (Call { destination = Some { root = Local assigned; projections = [] }; _ })
                 )
                 when assigned = local ->
                   Some "call"
-              | None, Basic (Lend { part; _ }) when part = local -> Some "lend"
               | _ -> origin)
             origin basic.statements)
         None body.blocks
@@ -218,13 +158,22 @@ let check definition (body : Mir.Graph.body) =
           | Basic
               (Assign
                  {
+                   target = { root = Local _; projections = [] };
+                   value = Operand (Borrow { mode = Mut; type_; _ });
+                   _;
+                 })
+            when Types.is_mut type_ ->
+              ()
+          | Basic
+              (Assign
+                 {
                    target = { root = Local bound; projections = [] };
                    value = Operand (Borrow _);
                    _;
                  }) -> (
               bindings.(bound) <- bindings.(bound) + 1;
               match body.locals.(bound).kind with
-              | Lent _ | Source { mode = Read | Mut; _ } -> ()
+              | Alias | Source { mode = Read | Mut; _ } -> ()
               | Temporary | Source { mode = Own; _ } ->
                   raise_problem "_%d (%s) is bound to a place, and is declared to own its value"
                     bound (describe bound))
@@ -459,7 +408,7 @@ let check_file database (file : Path.file) =
         with Compiler_bug.Bug bug -> Harness.fail "%s: %s" definition bug.message
       with
       | Body code ->
-          check_graph definition code.graph;
+          Option.iter (check_graph definition) code.graph;
           List.iter (fun (_, asserted) -> check_graph definition asserted) code.evaluated_asserts
       | Initializer _ | No_code -> ())
     ((Database.make_name_lookups database).list_declarations_in file)

@@ -381,7 +381,7 @@ and check_modified_capture (state : State.state) env (target : Syntax.modified_c
     State.report state (Unmodifiable_capture { at; name; is_captured });
     declaration
   in
-  let accept_lent_capture declaration name type_ =
+  let accept_borrowed_capture declaration name type_ =
     State.check_when_final state (fun () ->
         match State.decide_property state Interface.Properties.View type_ with
         | Fails -> ()
@@ -402,13 +402,13 @@ and check_modified_capture (state : State.state) env (target : Syntax.modified_c
           match Modes.find_immutable_name state name with
           | Some (Captured _) -> refuse (Some id) name.text ~is_captured:true
           | _ when Types.may_modify_captures type_ -> Some id
-          | None -> accept_lent_capture (Some id) name.text type_
+          | None -> accept_borrowed_capture (Some id) name.text type_
           | Some _ -> refuse (Some id) name.text ~is_captured:false)
       | _ -> refuse None name.text ~is_captured:false)
   | Capture_self -> (
       let self = Some state.definition.id in
       match (Modes.find_immutable_self state env, env.self) with
-      | None, Some self_type -> accept_lent_capture self "self" self_type
+      | None, Some self_type -> accept_borrowed_capture self "self" self_type
       | None, None -> self
       | Some (Captured _), _ -> refuse self "self" ~is_captured:true
       | Some _, _ -> refuse self "self" ~is_captured:false)
@@ -457,7 +457,7 @@ and check_lambda ~(check_expression : State.check_expression) (state : State.sta
       (List.combine parameters annotations)
       function_type.parameters;
     let return_type = function_type.return_type in
-    let lambda_env = { env with output = Some (Returns return_type) } in
+    let lambda_env = { env with output = Some return_type } in
     let body_type =
       Statements.check_block_value ~check_expression state lambda_env ~expected:return_type body
     in
@@ -614,12 +614,24 @@ and join state env ~expected branches =
           first)
 
 and match_ ~(check_expression : State.check_expression) state env ?expected scrutinees arms =
+  let check_scrutinee (scrutinee : Syntax.expression) =
+    match scrutinee.kind with
+    | Mode (Mut, inner) when Option.is_none (Places.find_keyword_operation inner) ->
+        let checked = check_expression state env inner in
+        let actual = Modes.read_mutated_type state inner checked in
+        State.record state scrutinee actual;
+        Modes.check_keyword_operand state env ~keyword:scrutinee ~mutates:true inner;
+        actual
+    | _ ->
+        let checked = check_expression state env scrutinee in
+        Types.strip_mut (State.normalize state checked)
+  in
   let types =
     List.map
       (fun (scrutinee : Syntax.expression) ->
         ( scrutinee,
           Solver.run_in_statement state env (Written scrutinee.id) (fun () ->
-              check_expression state env scrutinee) ))
+              check_scrutinee scrutinee) ))
       scrutinees
   in
   let branch_types =

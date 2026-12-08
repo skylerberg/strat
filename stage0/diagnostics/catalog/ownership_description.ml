@@ -30,11 +30,8 @@ let show_verb = function
 let show_lender = function
   | Ownership.Loop -> [ Description.Text "the loop" ]
   | Provide_block -> [ Text "the `provide` block" ]
-  | Rest_of_statement -> [ Text "a lending call until this statement ends" ]
   | Earlier_operand -> [ Text "an earlier operand of this expression" ]
-  | Alias root ->
-      (Description.Text "a lending call until " :: code_of (show_root root))
-      @ [ Text " goes out of scope" ]
+  | Borrow_holder root -> code_of (show_root root) @ [ Text ", which borrows it" ]
 
 let describe_loan loan =
   let through =
@@ -46,12 +43,12 @@ let describe_loan loan =
   in
   if loan.is_mut then
     code_of (show_place loan.place)
-    @ (Description.Text " is lent `mut` to " :: show_lender loan.lender)
+    @ (Description.Text " is mutably borrowed by " :: show_lender loan.lender)
     @ through
     @ [ Text ", so it cannot be used here." ]
   else
     code_of (show_place loan.place)
-    @ Description.Text (Printf.sprintf " cannot %s while it is lent to " (show_verb loan.verb))
+    @ Description.Text (Printf.sprintf " cannot %s while it is borrowed by " (show_verb loan.verb))
       :: show_lender loan.lender
     @ through @ [ Text "." ]
 
@@ -66,7 +63,6 @@ let describe_act = function
       ( (Description.Text "stores in " :: code_of (show_root root))
         @ [ Text ", which outlives this function," ],
         "A `mut` parameter stores only views that the function receives." )
-  | Lends -> ([ Text "lends" ], "A method lends a view only of its parameters.")
 
 let show_scrutinee_view scrutinee =
   (if scrutinee.Ownership.is_part then [ Description.Text "part of " ] else [])
@@ -82,19 +78,19 @@ let describe_argument_access (access : Ownership.argument_access) call =
 
 let describe : Ownership.t -> Nodes.description = function
   | Conflicting_loan loan -> make Conflicting_loan (Build.at loan.at) (describe_loan loan)
-  | Mutated_while_lent loan -> make Mutated_while_viewed (Build.at loan.at) (describe_loan loan)
+  | Mutated_while_borrowed loan -> make Mutated_while_viewed (Build.at loan.at) (describe_loan loan)
   | Mutated_while_viewed { at = origin; place; verb; holder } ->
       make Mutated_while_viewed (Build.at origin)
         (code_of (show_place place)
         @ Description.Text (Printf.sprintf " cannot %s while " (show_verb verb))
           :: code_of (show_root holder)
         @ [ Text ", which views it, is still live." ])
-  | Moved_out_of_lent { at = origin } ->
+  | Moved_out_of_borrow { at = origin } ->
       make Not_owned (Build.at origin)
         [
           Text
-            "This part is lent, so it cannot be moved: the loan ends when the statement ends. Copy \
-             it instead.";
+            "This value is accessed through a temporary mutable borrow, so it cannot be moved out \
+             without reinitializing it. Bind the borrow with `let` or copy the value instead.";
         ]
   | Arguments_overlap { at = range; exclusive; access; also; call } ->
       make Conflicting_loan (Build.over range)
@@ -144,13 +140,6 @@ let describe : Ownership.t -> Nodes.description = function
                   captures a variable by view, so the lambda would dangle."
                  (show_holder holder));
           ])
-  | Lent_part_bound { at = origin } ->
-      make Lent_part_escapes (Build.at origin)
-        [
-          Text
-            "This part is lent only until the statement ends, so it cannot be bound to a name. Use \
-             it in this statement, or copy it.";
-        ]
   | Capturing_lambda_stored { at = origin } ->
       make View_escapes (Build.at origin)
         [
@@ -251,32 +240,36 @@ let describe : Ownership.t -> Nodes.description = function
                afterwards. ";
           ]
         @ advice)
-  | Lent_owned_part { at = origin; part } ->
-      make View_escapes (Build.at origin)
-        (Description.Text "This lends a part of "
+  | Borrow_escapes { at = origin; borrowed; stored_in = None } ->
+      make Borrow_escapes (Build.at origin)
+        (Description.Text "This returns a mutable borrow of "
          ::
-         (match part with
+         (match borrowed with
          | Temporary -> [ Text "a temporary" ]
          | root -> code_of (show_root root))
         @ [
             Text
-              ", which the method owns and drops when it returns, so the part would dangle. Lend \
-               the whole value, move the part out of it and lend that, or return the part.";
+              ", which does not outlive this function, so the borrow would dangle. Borrow from a \
+               `mut` parameter, or return an owned value.";
           ])
-  | Lent_other_parameter { at = origin; root } ->
-      let root = code_of (show_root root) in
-      make Lends_other_parameter (Build.at origin)
-        ((Description.Text "This lends a part of " :: root)
-        @ [
-            Description.Text
-              ", which is not the method's first parameter. A caller keeps only the first argument \
-               lent, so it could mutate or drop ";
-          ]
-        @ root
+  | Borrow_escapes { at = origin; borrowed; stored_in = Some holder } ->
+      make Borrow_escapes (Build.at origin)
+        ((Description.Text "This stores a mutable borrow of " :: code_of (show_root borrowed))
+        @ (Description.Text " in " :: code_of (show_root holder))
         @ [
             Text
-              " while the part is lent. A method lends a part of its first parameter, a copy of a \
-               `Plain` value, or a whole value that it made.";
+              ", which outlives this function, so the borrow could dangle. Mutable borrows cannot \
+               be stored in a `mut` parameter.";
+          ])
+  | Dropped_while_borrowed { at = origin; owner; holder } ->
+      make Borrow_escapes (Build.at origin)
+        (code_of (show_root owner)
+        @ [
+            Text
+              (Printf.sprintf
+                 " is dropped at the end of its scope while %s still mutably borrows it, which \
+                  would dangle."
+                 (show_holder holder));
           ])
   | Branch_data_race { at = origin; place } ->
       make Data_race (Build.at origin)
@@ -316,16 +309,15 @@ let describe : Ownership.t -> Nodes.description = function
             "Data race: the iterations of a `concurrent for` run at the same time, so the body can \
              mutate only its own element and its own locals.";
         ]
-  | Lent_element_race { at = origin; collection } ->
+  | Borrowed_element_race { at = origin; collection } ->
       make Data_race (Build.at origin)
         [
           Text
             (Printf.sprintf
-               "Data race: the iterations of a `concurrent for` run at the same time, and each is \
-                lent an element of %s to mutate. Only a `List` or an `Array` lends its elements to \
-                iterations that run at the same time: its elements at different positions are \
-                different places. Loop over a `mut` range of the collection's list, or use a `for` \
-                loop."
+               "Data race: the iterations of a `concurrent for` run at the same time, and each \
+                mutably borrows an element of %s. Only a `List` or an `Array` supports concurrent \
+                mutable iteration: its elements at different positions are disjoint places. Loop \
+                over a `mut` range of the collection's list, or use a `for` loop."
                (match collection with
                | Some collection -> Printf.sprintf "`%s`" (Types.show collection)
                | None -> "the collection"));
@@ -341,14 +333,6 @@ let describe : Ownership.t -> Nodes.description = function
                 a `for` loop, or pull owned values."
                (Types.show element));
         ]
-  | Needs_lent_mut { at = origin; place } ->
-      make Needs_lent_mut (Build.at origin)
-        (code_of (show_place place)
-        @ [
-            Text
-              " is a place in a value that is lent `mut`, so the place is lent `mut` too. Pass it \
-               `mut`, or pass a copy.";
-          ])
   | Returned_view_of_scrutinee { at = origin; place; scrutinee } ->
       make Needs_owned (Build.at origin)
         ((Description.Text "A returned value must be owned, and " :: code_of (show_place place))
@@ -445,8 +429,8 @@ let describe : Ownership.t -> Nodes.description = function
           :: code_of (show_root place.root)
         @ [
             Text
-              " is lent `mut`, so every part of it must be initialized when its loop iteration, \
-               its `match` arm, or its lambda ends.";
+              " is borrowed `mut`, so every part of it must be initialized when its loop \
+               iteration, its `match` arm, or its lambda ends.";
           ])
   | Not_reinitialized_in_branch { moved; place } ->
       make Not_reinitialized (Build.at moved)
@@ -455,7 +439,7 @@ let describe : Ownership.t -> Nodes.description = function
             Text
               " is moved out in this branch and not reinitialized in it. If another branch exits \
                the `concurrent` block early, the code after the block does not run, so each branch \
-               must reinitialize each place lent `mut` that it moves out of.";
+               must reinitialize each place borrowed `mut` that it moves out of.";
           ])
   | Resized_range { at = origin; call } ->
       make Resized_range (Build.at origin)

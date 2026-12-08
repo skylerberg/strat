@@ -8,7 +8,7 @@
 %token VAR VIEW WHILE WITH
 
 %token CAPABILITY IMPL INDIRECT INTERNAL LAW OPAQUE TEST THEOREM TRAIT TYPE
-%token COST DECREASES DERIVES ENSURES INVARIANT LENDS MODIFIES REQUIRES UNLESS USES VIEWS WHEN
+%token COST DECREASES DERIVES ENSURES INVARIANT MODIFIES REQUIRES UNLESS USES VIEWS WHEN
 %token AMORTIZED EXPECTED TIME ALLOCATIONS ALLOCATED_BYTES CALLS BIG_O POTENTIAL
 %token BY BIT_VECTOR EVALUATION TUPLE TRANSPARENT GENERIC
 
@@ -67,7 +67,6 @@ lower_name:
   | DERIVES { () }
   | ENSURES { () }
   | INVARIANT { () }
-  | LENDS { () }
   | MODIFIES { () }
   | VIEWS { () }
   | REQUIRES { () }
@@ -193,13 +192,11 @@ transparent_method_head:
 
 signature_tail(END_SAME, END_AFTER_NL):
   | ARROW type_expression clauses_tail(END_SAME, END_AFTER_NL) { () }
-  | LENDS MUT type_expression clauses_tail(END_SAME, END_AFTER_NL) { () }
   | clause_body(END_SAME, END_AFTER_NL) { () }
   | END_SAME { () }
   | NEWLINE after_signature_newline(END_SAME, END_AFTER_NL) { () }
 
 after_signature_newline(END_SAME, END_AFTER_NL):
-  | LENDS MUT type_expression clauses_tail(END_SAME, END_AFTER_NL) { () }
   | clause_body(END_SAME, END_AFTER_NL) { () }
   | END_AFTER_NL { () }
 
@@ -352,6 +349,10 @@ type_clause:
   | COST POTENTIAL expression { () }
 
 type_expression:
+  | non_mut_type { () }
+  | MUT type_expression { () }
+
+non_mut_type:
   | plain_type { () }
   | LPAREN function_type nonempty_list(function_type_clause) RPAREN { () }
   | LPAREN type_expression COMMA comma_list1(type_expression) RPAREN { () }
@@ -386,10 +387,10 @@ function_type:
   | FN LPAREN comma_list(function_type_parameter) RPAREN ARROW type_expression { () }
 
 function_type_parameter:
-  | type_expression { () }
-  | MUT type_expression { () }
-  | OWN type_expression { () }
-  | lower_name COLON mode_opt type_expression { () }
+  | non_mut_type { () }
+  | MUT non_mut_type { () }
+  | OWN non_mut_type { () }
+  | lower_name COLON mode_opt non_mut_type { () }
 
 function_type_clause:
   | USES capability_list { () }
@@ -791,7 +792,7 @@ lambda_modified:
 
 lambda_parameter:
   | pattern { () }
-  | pattern COLON mode_opt type_expression { () }
+  | pattern COLON mode_opt non_mut_type { () }
 
 if_expression:
   | IF expression newline_opt block %prec if_without_else { () }

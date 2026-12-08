@@ -54,7 +54,7 @@ let describe_changed_part { Prover.root; fields } =
   | Temporary | Compiler_local -> describe_value root
 
 let describe_invariant_moment = function
-  | Prover.When_lend_ends -> say "when the lend of this part ends"
+  | Prover.When_borrow_ends -> say "when this mutable borrow ends"
   | When_passed call -> Text "when it is passed to " :: describe_call call
   | Lambda_result -> say "for the value this lambda returns"
   | Lambda_mut_parameter -> say "for a `mut` parameter when this lambda ends"
@@ -67,7 +67,7 @@ let describe_invariant_moment = function
   | At_scope_end value ->
       (Description.Text "for " :: describe_value value) @ [ Text " when its scope ends" ]
   | Element_changed -> say "for the element changed here"
-  | Part_lent -> say "for the part lent here"
+  | Part_borrowed -> say "for the part borrowed here"
 
 let show_moment = function
   | Prover.On_entry -> "on entry to the loop"
@@ -554,21 +554,14 @@ let describe_obligation = function
                 has no `%s`."
                shown shown shown shown);
         ]
-  | Postcondition { clause; promiser; moment } -> (
-      let failure =
-        match (moment, promiser) with
-        | Where_lent, _ -> " may not hold for the part lent here."
-        | At_lend_end, _ -> " may not hold when the method ends here."
-        | At_return, None -> " may not hold when the function returns here."
-        | At_return, Some _ -> " may not hold when the method returns here."
-      in
+  | Postcondition { clause; promiser } -> (
       match promiser with
-      | None -> tick clause @ [ Text failure ]
+      | None -> tick clause @ [ Text " may not hold when the function returns here." ]
       | Some promiser ->
           [
             Text (Printf.sprintf "`%s`'s `" (Path.show_name promiser));
             quote_in clause;
-            Text ("`" ^ failure);
+            Text "` may not hold when the method returns here.";
           ])
   | Law_may_fail { trait; law; for_type; case } ->
       say

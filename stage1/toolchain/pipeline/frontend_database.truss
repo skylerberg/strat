@@ -36,11 +36,18 @@ public type DatabaseStats(
   resolved_computed: UInt64 = 0,
   interface_loaded: UInt64 = 0,
   interface_computed: UInt64 = 0,
+  bodies_loaded: UInt64 = 0,
+  bodies_computed: UInt64 = 0,
 )
   derives Equal
 
 public type DatabaseFrontendOutcome =
-  | Checked(output: FrontendOutput, stats: DatabaseStats, session: DatabaseSession)
+  | Checked(
+      output: FrontendOutput,
+      stats: DatabaseStats,
+      session: DatabaseSession,
+      preloaded_mir: PreloadedMir,
+    )
   | Failed(errors: FrontendErrors)
   | StoreError(error: sqlite.Error)
   | EncodeError(error: database.EncodeError)
@@ -93,6 +100,12 @@ type InterfaceFingerprint(
 )
   derives serialization.Serialize
 
+type DeclarationSourceStamp(
+  span_start: UInt64,
+  text_hash: List[UInt8],
+)
+  derives Equal
+
 public opaque type DatabaseSession(
   package_ids_by_name: Map[path.Package, UInt64],
   active_package_ids: List[UInt64],
@@ -101,6 +114,7 @@ public opaque type DatabaseSession(
   db_to_local_file: Map[UInt64, names.FileId],
   local_to_db_file: Map[names.FileId, UInt64],
   real_db_declarations: Set[UInt64],
+  source_stamps: Map[names.DefinitionId, DeclarationSourceStamp],
 )
 
 public fn DatabaseSession.package_ids(self) -> view Map[path.Package, UInt64] {
@@ -270,6 +284,7 @@ fn build_package_file_inputs(
   package_name: path.Package,
   file_table: names.FileTable,
   declaration_table: names.DeclarationTable,
+  source_stamps: mut Map[names.DefinitionId, DeclarationSourceStamp],
 ) -> PreparedPackageFiles
   uses Panic
 {
@@ -342,6 +357,12 @@ fn build_package_file_inputs(
       } else {
         None
       }
+      if text_hash is Some(hash) {
+        mut source_stamps.insert(
+          definition_id,
+          value: DeclarationSourceStamp(span_start: span.start, text_hash: hash.copy()),
+        )
+      }
       mut declaration_inputs.push(
         database.DeclarationInput(
           module: key.module.copy(),
@@ -390,10 +411,11 @@ fn sync_packages_to_store(
   var active_package_ids: List[UInt64] = List.with_capacity(ordered_packages.length())
   var local_files_by_package: Map[PackageFileKey, names.FileId] = Map.with_capacity(file_table.files.length())
   var local_defs_by_package: Map[PackageDeclarationKey, names.DefinitionId] = Map.with_capacity(64)
+  var source_stamps: Map[names.DefinitionId, DeclarationSourceStamp] = Map.with_capacity(64)
 
   for package in ordered_packages {
     let dependencies = collect_package_dependencies(package, package_ids_by_name)
-    let prepared = build_package_file_inputs(package.name, file_table, declaration_table)
+    let prepared = build_package_file_inputs(package.name, file_table, declaration_table, mut source_stamps)
     let package_id = if database_context.immutable_packages.contains(package.name) {
       let source_hash = compute_package_source_hash(prepared.file_inputs)
       let version = match package.manifest.truss {
@@ -521,6 +543,7 @@ fn sync_packages_to_store(
       own db_to_local_file,
       own local_to_db_file,
       own real_db_declarations,
+      own source_stamps,
     ),
   )
 }
@@ -591,7 +614,7 @@ fn load_stored_stages(
   store: mut database.Store,
   session: DatabaseSession,
 ) -> Result[(Map[names.DefinitionId, StoredResolution], Map[names.DefinitionId, StoredInterface]), sqlite.Error]
-  uses Panic, RunForever
+  uses RunForever
 {
   var stored_interfaces: Map[names.DefinitionId, StoredInterface] = Map.with_capacity(64)
   var stored_resolutions: Map[names.DefinitionId, StoredResolution] = Map.with_capacity(64)
@@ -779,18 +802,6 @@ fn persist_computed_definitions(
       Err(error) => return Err(PersistError.Encode(own error))
     }
 
-    let impl_trait_id, impl_type_id = match stored_interface.elaborated.interface {
-      ImplInterface(impl_interface) => {
-        let trait_db = lookup_real_db_id(session, impl_interface.trait.trait_definition)
-        let type_db = match interface.find_head(impl_interface.for_type) {
-          Some(head) => lookup_real_db_id(session, head)
-          None => None
-        }
-        (trait_db, type_db)
-      }
-      _ => (None, None)
-    }
-
     var dependency_targets: Set[UInt64] = Set.with_capacity(
       encoded_resolution.referenced_definitions.length()
         + encoded_interface.referenced_definitions.length(),
@@ -826,8 +837,6 @@ fn persist_computed_definitions(
       database.ResolvedWrite(
         declaration_id: db_id,
         resolved: own encoded_resolution.bytes,
-        impl_trait_id,
-        impl_type_id,
       ),
     )
     mut interface_writes.push(
@@ -851,6 +860,34 @@ fn persist_computed_definitions(
     return Err(PersistError.Store(own error))
   }
   Ok(own changed_ids)
+}
+
+fn attach_frontend_stored(
+  progress: Progress,
+  resolved_stored: UInt64,
+  interface_stored: UInt64,
+) -> Progress {
+  match progress {
+    Step(activity, completed, total, stored) => {
+      let attached = if activity == "resolving names" {
+        Some(resolved_stored)
+      } else if activity == "evaluating constants"
+        || activity == "elaborating headers"
+        || activity == "elaborating interfaces"
+        || activity == "elaborating bodies"
+      {
+        Some(interface_stored)
+      } else {
+        stored
+      }
+      Progress.Step(activity: activity.copy(), completed, total, stored: attached)
+    }
+    Items(activity, items, stored) => Progress.Items(activity: activity.copy(), items, stored)
+    Activity(text) => Progress.Activity(text: text.copy())
+    Building(progress: building) => Progress.Building(progress: building.copy())
+    StageEnded => Progress.StageEnded
+    StageAbandoned => Progress.StageAbandoned
+  }
 }
 
 fn run_resolve_and_interfaces_in_database(
@@ -918,6 +955,15 @@ fn run_resolve_and_interfaces_in_database(
       }
     }
 
+    if dirty_ids.is_empty() {
+      let loaded = all_ids.length()
+      report_progress(Progress.Step(activity: "resolving names", completed: 0, total: 0, stored: Some(loaded)))
+      report_progress(Progress.Step(activity: "elaborating interfaces", completed: 0, total: 0, stored: Some(loaded)))
+      report_progress(Progress.StageEnded)
+    }
+
+    let resolved_stored = stored_resolutions.length()
+    let interface_stored = stored_interfaces.length()
     if resolve_and_elaborate_into(
       mut resolutions,
       mut used_imports,
@@ -935,7 +981,9 @@ fn run_resolve_and_interfaces_in_database(
       checked_ids: dirty_checked_ids,
       checks_imports: !checked_imports,
       reported: mut reported,
-      report_progress: report_progress,
+      report_progress: fn(progress) {
+        report_progress(attach_frontend_stored(progress, resolved_stored, interface_stored))
+      },
     ) is Err(errors) {
       return DatabaseStagesOutcome.StageFailed(own errors)
     }
