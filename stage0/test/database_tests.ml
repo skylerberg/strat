@@ -1932,6 +1932,41 @@ let () =
         (list_propagated_with_roots ~roots:[ "read" ] ~before:(make_program "1")
            ~after:(make_program "2"))
         ~parts:[ make_lowered "read" ]);
+  Harness.test "an edit to a default recomputes the code that copies its value" (fun () ->
+      let make_program step =
+        [
+          ( "app.main",
+            "fn offset(step: Int64 = " ^ step
+            ^ ") -> Int64 { step }\nfn read() -> Int64 { offset() }\n" );
+        ]
+      in
+      expect_included
+        (list_propagated_with_roots ~roots:[ "read" ] ~before:(make_program "1")
+           ~after:(make_program "2"))
+        ~parts:[ make_lowered "read" ]);
+  Harness.test
+    "an edit to a default of a provided trait method recomputes the code that copies its value"
+    (fun () ->
+      let make_program step =
+        [
+          ( "app.main",
+            Printf.sprintf
+              "trait Stepper {\n\
+              \  fn base(self) -> Int64\n\
+              \  fn advance(self, step: Int64 = %s) -> Int64 { self.base() + step }\n\
+               }\n\
+               type Counter(value: Int64)\n\
+               impl Stepper for Counter {\n\
+              \  fn base(self) -> Int64 { self.value }\n\
+               }\n\
+               fn read() -> Int64 { Counter(value: 0).advance() }\n"
+              step );
+        ]
+      in
+      expect_included
+        (list_propagated_with_roots ~roots:[ "read" ] ~before:(make_program "1")
+           ~after:(make_program "2"))
+        ~parts:[ make_lowered "read" ]);
   Harness.test "adding a dependency to a manifest fixes the dependent's use of it" (fun () ->
       expect_included
         (lay_out_again ~before:(Support.setup tool_user)

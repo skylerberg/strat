@@ -130,6 +130,11 @@ let () =
 let make_example_constant name =
   Lowered.Item.make_constant (Top { module_ = Codegen_support.example; name })
 
+let make_example_default ~owner name =
+  Lowered.Item.make_constant
+    (Default
+       { owner = Top { module_ = Codegen_support.example; name = owner }; variant = None; name })
+
 let load_reader source ~reader ~constant =
   let reader = make_example_code reader in
   let _, backend = Codegen_support.load ~roots:[ reader; constant ] source in
@@ -147,22 +152,15 @@ let expect_value unit_text value =
 let () =
   Codegen_support.test "a left-out argument passes its default's value, not a read of its global"
     (fun () ->
-      let default =
-        Lowered.Item.make_constant
-          (Default
-             {
-               owner = Top { module_ = Codegen_support.example; name = "letter" };
-               variant = None;
-               name = "uppercase";
-             })
-      in
+      let default = make_example_default ~owner:"letter" "uppercase" in
       let _, unit_text =
         load_reader Fixtures.Lowering.call_leaving_out_an_argument ~reader:"lowercase_letter"
           ~constant:default
       in
       expect_no_read unit_text default;
       expect_value unit_text "((uint8_t)0)");
-  Codegen_support.test "a read of a folded integer constant is its value, not a load of its global"
+  Codegen_support.test
+    "a read of a constant whose interface records its value is that value, not a load of its global"
     (fun () ->
       let half_base = make_example_constant "half_base" in
       let _, unit_text =
@@ -183,9 +181,8 @@ let find_declaration unit_text constant =
   | None ->
       Codegen_support.fail "no declaration of %s in:\n%s" (Emit_c.make_symbol constant) unit_text
 
-let expect_qualified name source ~reader ~constant:constant_name ~is_read_only =
+let expect_qualified name source ~reader ~constant ~is_read_only =
   Codegen_support.test name (fun () ->
-      let constant = make_example_constant constant_name in
       let backend, unit_text = load_reader source ~reader ~constant in
       let definition =
         Emit_c.For_testing.render_c (Backend.For_testing.compile_fragment backend constant)
@@ -198,17 +195,28 @@ let expect_qualified name source ~reader ~constant:constant_name ~is_read_only =
 
 let () =
   expect_qualified "a folded list is const where it is defined and where it is read"
-    Fixtures.Lowering.read_of_a_folded_list ~reader:"prime_count" ~constant:"primes"
-    ~is_read_only:true;
+    Fixtures.Lowering.read_of_a_folded_list ~reader:"prime_count"
+    ~constant:(make_example_constant "primes") ~is_read_only:true;
   expect_qualified
     "a constant computed at the start is writable where it is defined and where it is read"
     Fixtures.Lowering.read_of_a_constant_computed_at_the_start ~reader:"prime_count"
-    ~constant:"primes" ~is_read_only:false;
+    ~constant:(make_example_constant "primes") ~is_read_only:false;
   expect_qualified
     "a constant that is run is writable where it is read, as where it is defined, since its reader \
      is lowered before it is run"
-    Fixtures.Lowering.read_of_a_constant_that_is_run ~reader:"square_count" ~constant:"squares"
-    ~is_read_only:false
+    Fixtures.Lowering.read_of_a_constant_that_is_run ~reader:"square_count"
+    ~constant:(make_example_constant "squares") ~is_read_only:false;
+  expect_qualified
+    "a constant folded through a call is read through its const global, not copied, so an edit to \
+     the callee leaves no stale copy"
+    Fixtures.Lowering.read_of_a_constant_folded_through_a_call ~reader:"read_limit"
+    ~constant:(make_example_constant "limit") ~is_read_only:true;
+  expect_qualified
+    "a default that reads a constant is read through its const global, not copied, so an edit to \
+     the constant leaves no stale copy"
+    Fixtures.Lowering.call_leaving_out_a_default_that_reads_a_constant ~reader:"first_letter"
+    ~constant:(make_example_default ~owner:"letter" "code")
+    ~is_read_only:true
 
 let () =
   Codegen_support.test

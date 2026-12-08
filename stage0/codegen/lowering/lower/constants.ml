@@ -159,9 +159,11 @@ let make_evaluated_state ?(item = fun evaluated : Lowered.Item.t -> Evaluator ev
 let rec fold_evaluated context ~visiting (evaluated : Lowered.Item.t) =
   let state, mir, ty = make_evaluated_state context evaluated in
   let visiting = match evaluated with Constant _ -> evaluated :: visiting | _ -> visiting in
-  (ty, fold_body ~visiting ~depth:call_depth ~steps:(ref step_limit) state mir [])
+  ( ty,
+    fold_body ~may_read_constants:true ~visiting ~depth:call_depth ~steps:(ref step_limit) state mir
+      [] )
 
-and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
+and fold_body ~may_read_constants ~visiting ~depth ~steps state (mir : Mir.Graph.t)
     (arguments : Lowered.static_value list) =
   let body = mir.body in
   let locals = Hashtbl.create 16 in
@@ -179,7 +181,7 @@ and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
       | Local local -> Hashtbl.find_opt locals local
       | Constant { path; substitution } ->
           let item = Targets.make_constant_item state path substitution in
-          if List.exists (Lowered.Item.equal item) visiting then None
+          if (not may_read_constants) || List.exists (Lowered.Item.equal item) visiting then None
           else snd (fold_evaluated state.context ~visiting item)
       | Literal { value; type_ } ->
           Some (Targets.make_static_literal state.context.env (Lowering.ground state type_) value)
@@ -290,7 +292,9 @@ and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
           collect_all
             (List.map (fun (argument : Mir.argument) -> fold_operand argument.value) arguments)
         in
-        let* value = fold_body ~visiting ~depth:(depth - 1) ~steps callee callee_mir values in
+        let* value =
+          fold_body ~may_read_constants ~visiting ~depth:(depth - 1) ~steps callee callee_mir values
+        in
         assign destination value
     | _ -> None
   in
@@ -334,28 +338,27 @@ let compile context evaluated =
   | ty, Some value -> Folded { data_item = evaluated; ty; value }
   | ty, None -> Run ty
 
-let rec holds_pointer (layout : Memory_layout.t) =
-  match layout.form with
-  | Scalar (Pointer _ | Nullable_pointer _) -> true
-  | Zero_size | Scalar _ | Tag_only _ -> false
-  | Struct fields ->
-      List.exists (fun (field : Memory_layout.field) -> holds_pointer field.layout) fields
-  | Array { element_layout; _ } -> holds_pointer element_layout
-  | Tagged { variants; _ } ->
-      List.exists (fun (variant : Memory_layout.variant) -> holds_pointer variant.payload) variants
-  | Niche_encoded { dataful; _ } -> holds_pointer dataful.payload
+let fold_closed context (evaluated : Lowered.Item.t) =
+  let state, mir, _ = make_evaluated_state context evaluated in
+  fold_body ~may_read_constants:false ~visiting:[] ~depth:0 ~steps:(ref step_limit) state mir []
+
+let is_value_in_interface (context : Definitions.context) (path : Path.t) constant =
+  match path with
+  | Default _ -> Option.is_some (fold_closed context constant)
+  | _ -> (
+      match context.lookups.find_constant_value path with
+      | Known _ -> true
+      | Calls_function | Depends_on_itself | Unevaluated -> false)
 
 let is_copied_into_reads (state : Lowering.state) ty =
   let layout = Memory_layout.of_type state.context.env ty in
-  layout.size > 0
-  && layout.size <= Memory_layout.by_value_limit
-  && (not (holds_pointer layout))
-  && Lowering.is_trivial state ty
+  layout.size > 0 && layout.size <= Memory_layout.by_value_limit && Lowering.is_trivial state ty
 
 let lower_read (state : Lowering.state) path substitution : Lowered.place =
   let item = Targets.make_constant_item state path substitution in
   match fold_evaluated state.context ~visiting:[] item with
-  | ty, Some value when is_copied_into_reads state ty ->
+  | ty, Some value
+    when is_copied_into_reads state ty && is_value_in_interface state.context path item ->
       Emit_c.Ir_builder.add_reference state.builder item;
       let copy = Lowering.allocate_local state (Value ty) in
       Emit_c.Ir_builder.emit state.builder (Assign (copy, Data { ty; value }));
