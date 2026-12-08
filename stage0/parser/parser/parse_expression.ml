@@ -1,5 +1,6 @@
-let is_clause_keyword = function
-  | Token.Keyword (Uses | Requires | Ensures | Decreases | Modifies | Cost) -> true
+let is_clause_keyword kind =
+  match Contextual_keyword.of_token kind with
+  | Some (Uses | Requires | Ensures | Decreases | Modifies | Cost) -> true
   | _ -> false
 
 type operator = Binary_operator of Syntax.binary | Is_operator | Range_operator of bool
@@ -123,6 +124,9 @@ let rec parse_type_expression cursor : Syntax.type_expression =
   | Keyword View, _, _ ->
       Cursor.advance cursor;
       Atoms.make_type_node cursor start (View_type (parse_type_expression cursor))
+  | Keyword Mut, _, _ ->
+      Cursor.advance cursor;
+      Atoms.make_type_node cursor start (Mut_type (parse_type_expression cursor))
   | Punctuation (Open Paren), _, _ -> parse_parenthesized_type cursor
   | Upper _, Punctuation Dot, Upper _ ->
       let parameter = Atoms.make_name cursor (Cursor.take cursor) in
@@ -378,7 +382,7 @@ and parse_capability_list cursor =
 and parse_capability_uses cursor =
   Cursor.parse_separated cursor ~separator:Comma (fun cursor : Syntax.capability_use ->
       let capability = parse_capability_reference cursor in
-      if Cursor.accept_keyword cursor Unless then (
+      if Contextual_keyword.accept_after_optional_newline cursor Unless then (
         let atoms = parse_condition_atoms cursor in
         let bounds =
           List.filter_map (function `Bound bound -> Some bound | `Value _ -> None) atoms
@@ -395,8 +399,8 @@ and parse_capability_uses cursor =
         { capability; unless = bounds; unless_values = values })
       else { capability; unless = []; unless_values = [] })
 
-and parse_condition_after cursor (keyword : Token.keyword) =
-  if Cursor.accept_keyword cursor keyword then
+and parse_condition_after cursor (keyword : Contextual_keyword.t) =
+  if Contextual_keyword.accept_after_optional_newline cursor keyword then
     List.filter_map
       (function
         | `Bound bound -> Some bound
@@ -458,11 +462,16 @@ and reject_repeated_clause cursor ~start clauses (clause : Syntax.clause) =
 
 and parse_clauses cursor ~in_function_type =
   let rec gather clauses =
-    let start = Cursor.index cursor in
-    match Cursor.peek_kind cursor with
-    | Keyword Decreases when in_function_type ->
-        Cursor.fail cursor (Function_type_clause Token.Decreases)
-    | kind when is_clause_keyword kind ->
+    let next_kind =
+      if Cursor.is cursor Newline then Cursor.peek_ahead cursor 1 else Cursor.peek_kind cursor
+    in
+    match Contextual_keyword.of_token next_kind with
+    | Some Decreases when in_function_type ->
+        if Cursor.is cursor Newline then Cursor.advance cursor;
+        Cursor.fail cursor (Function_type_clause "decreases")
+    | Some (Uses | Requires | Ensures | Decreases | Modifies | Cost) ->
+        if Cursor.is cursor Newline then Cursor.advance cursor;
+        let start = Cursor.index cursor in
         let clause =
           if in_function_type then parse_clause cursor
           else
@@ -473,7 +482,10 @@ and parse_clauses cursor ~in_function_type =
                   match Cursor.peek_kind cursor with
                   | kind when is_clause_keyword kind -> ()
                   | Punctuation (Open Curly) | End_of_file -> ()
-                  | Newline when Cursor.peek_ahead cursor 1 = Punctuation (Open Curly) -> ()
+                  | Newline
+                    when Cursor.peek_ahead cursor 1 = Punctuation (Open Curly)
+                         || is_clause_keyword (Cursor.peek_ahead cursor 1) ->
+                      ()
                   | _ ->
                       Cursor.skip_one cursor;
                       skip ()
@@ -493,20 +505,29 @@ and parse_clause cursor : Syntax.clause =
   let start = Cursor.index cursor in
   let keyword = Cursor.take cursor in
   let kind =
-    match keyword.kind with
-    | Keyword Uses -> Syntax.Uses (parse_capability_uses cursor)
-    | Keyword Requires -> Requires (parse_expression cursor)
-    | Keyword Ensures -> Ensures (parse_expression cursor)
-    | Keyword Decreases -> Decreases (parse_expression_list cursor)
-    | Keyword Modifies -> Modifies (parse_expression_list cursor)
-    | Keyword Cost -> Cost (parse_cost cursor)
+    match Contextual_keyword.of_token keyword.kind with
+    | Some Uses -> Syntax.Uses (parse_capability_uses cursor)
+    | Some Requires -> Requires (parse_expression cursor)
+    | Some Ensures -> Ensures (parse_expression cursor)
+    | Some Decreases -> Decreases (parse_expression_list cursor)
+    | Some Modifies -> Modifies (parse_expression_list cursor)
+    | Some Cost -> Cost (parse_cost cursor)
     | _ -> Cursor.fail cursor Clause
   in
   let condition =
     match kind with
-    | Uses _ -> if Cursor.is_keyword cursor When then Cursor.fail cursor Uses_separator else []
+    | Uses _ ->
+        if Contextual_keyword.is_after_optional_newline cursor When then begin
+          if Cursor.is cursor Newline then Cursor.advance cursor;
+          Cursor.fail cursor Uses_separator
+        end
+        else []
     | Modifies _ ->
-        if Cursor.is_keyword cursor When then Cursor.fail cursor Modifies_separator else []
+        if Contextual_keyword.is_after_optional_newline cursor When then begin
+          if Cursor.is cursor Newline then Cursor.advance cursor;
+          Cursor.fail cursor Modifies_separator
+        end
+        else []
     | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error ->
         parse_condition_after cursor When
   in
@@ -731,11 +752,16 @@ and parse_prefix cursor : Syntax.expression =
     | _ -> parse_postfix cursor
   in
   match Cursor.peek_kind cursor with
-  | Reserved As when not (Cursor.lookup_token cursor (Cursor.index cursor + 1)).line_break_before ->
-      let as_token = Cursor.take cursor in
-      let target = parse_type_expression cursor in
-      Habits.report_as_conversion cursor ~as_token ~target;
-      Atoms.make_error_expression cursor start
+  | Lower "as" -> (
+      let next = Cursor.lookup_token cursor (Cursor.index cursor + 1) in
+      match next.kind with
+      | Newline | End_of_file -> value
+      | _ when next.line_break_before -> value
+      | _ ->
+          let as_token = Cursor.take cursor in
+          let target = parse_type_expression cursor in
+          Habits.report_as_conversion cursor ~as_token ~target;
+          Atoms.make_error_expression cursor start)
   | _ -> value
 
 and parse_prefix_operator cursor start operator =
@@ -792,7 +818,7 @@ and parse_postfix cursor : Syntax.expression =
     | Punctuation Dot -> (
         Cursor.advance cursor;
         match Cursor.peek_kind cursor with
-        | Lower _ | Keyword Ensures ->
+        | Lower _ ->
             let name = Atoms.make_name cursor (Cursor.take cursor) in
             with_postfixes (Atoms.make_expression_node cursor start (Member (value, name)))
         | Upper _ ->
@@ -1179,10 +1205,8 @@ and parse_lambda cursor =
     Habits.report_lambda_result_type cursor ~from ~stop:(Cursor.compute_previous_stop cursor)
   end;
   let modified_captures =
-    if Cursor.is_keyword cursor Modifies then begin
-      Cursor.advance cursor;
+    if Contextual_keyword.accept_after_optional_newline cursor Modifies then
       Cursor.parse_separated cursor ~separator:Comma parse_modified_capture
-    end
     else []
   in
   Atoms.make_expression_node cursor start
@@ -1392,7 +1416,7 @@ and parse_statement cursor : Syntax.statement =
         Cursor.advance cursor
       end;
       make_statement_node (Assert { value; by })
-  | Reserved Loop when Cursor.peek_ahead cursor 1 = Punctuation (Open Curly) ->
+  | Lower "loop" when Cursor.peek_ahead cursor 1 = Punctuation (Open Curly) ->
       let loop_token = Cursor.take cursor in
       Habits.report_loop cursor ~loop_token;
       ignore (parse_body cursor);
@@ -1453,9 +1477,10 @@ and parse_for_loop cursor ~mode =
 
 and parse_loop_clauses cursor =
   let rec gather clauses =
-    let start = Cursor.index cursor in
-    match Cursor.peek_kind cursor with
-    | Keyword Cost ->
+    match Contextual_keyword.peek_after_optional_newline cursor with
+    | Some Cost ->
+        if Cursor.is cursor Newline then Cursor.advance cursor;
+        let start = Cursor.index cursor in
         let keyword = Cursor.take cursor in
         let cost = parse_cost cursor in
         if
@@ -1474,7 +1499,9 @@ and parse_loop_clauses cursor =
             }
              : Syntax.loop_clause)
           :: clauses)
-    | Keyword Invariant ->
+    | Some Invariant ->
+        if Cursor.is cursor Newline then Cursor.advance cursor;
+        let start = Cursor.index cursor in
         Cursor.advance cursor;
         let value = parse_expression cursor in
         gather
@@ -1485,7 +1512,9 @@ and parse_loop_clauses cursor =
             }
              : Syntax.loop_clause)
           :: clauses)
-    | Keyword Decreases ->
+    | Some Decreases ->
+        if Cursor.is cursor Newline then Cursor.advance cursor;
+        let start = Cursor.index cursor in
         let keyword = Cursor.take cursor in
         if
           List.exists

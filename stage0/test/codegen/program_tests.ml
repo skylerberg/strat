@@ -727,18 +727,6 @@ let () =
             Codegen_support.fail "panicked with %S" errors
       | status, _, errors -> Codegen_support.fail "ended with status %d: %s" status errors)
 
-let () =
-  Codegen_support.test "a program whose capability method lends is not built yet" (fun () ->
-      let _, backend = Codegen_support.load Fixtures.Program.store_lending_its_value in
-      match Codegen_support.build_program backend ~main:Codegen_support.example_main with
-      | Ok _ -> Codegen_support.fail "the program was built"
-      | Error message ->
-          if
-            not
-              (String.includes ~affix:"Stage0 cannot build this yet" message
-              && String.includes ~affix:"a capability method that lends" message)
-          then Codegen_support.fail "failed with: %s" message)
-
 let expect_panic_with fixture lines =
   let status, _, errors = Codegen_support.run_main fixture in
   Codegen_support.expect_int ~expected:101 status;

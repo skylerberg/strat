@@ -128,8 +128,7 @@ let instantiate context (target : Core.operand Core.target) =
       | None -> None)
   | Indirect function_value -> (
       match read_operand_type function_value with
-      | Function { parameters; return_type; _ } ->
-          Some (List.map snd parameters, Types.Returns return_type)
+      | Function { parameters; return_type; _ } -> Some (List.map snd parameters, return_type)
       | _ -> None)
 
 let check_call_types context (node : Core.expression) (call : Core.call) =
@@ -155,17 +154,13 @@ let check_call_types context (node : Core.expression) (call : Core.call) =
                 "argument %d of a call of `%s` has the type `%s`, and its parameter `%s`" position
                 callee (Types.show found) (Types.show expected))
           (List.combine parameters call.arguments);
-      let result = match output with Returns result | Lends result -> Some result in
-      Option.iter
-        (fun result ->
-          if
-            not
-              (fits context ~expected:node.type_ ~found:result
-              || fits context ~expected:result ~found:node.type_)
-          then
-            context.report "a call of `%s` has the type `%s`, and its callee returns `%s`" callee
-              (Types.show node.type_) (Types.show result))
-        result
+      if
+        not
+          (fits context ~expected:node.type_ ~found:output
+          || fits context ~expected:output ~found:node.type_)
+      then
+        context.report "a call of `%s` has the type `%s`, and its callee returns `%s`" callee
+          (Types.show node.type_) (Types.show output)
 
 let is_integer_trait path =
   List.exists
@@ -586,8 +581,10 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
               (Types.show used) (Types.show bound)
         | _ -> ())
     | Constant { type_ = constant; _ } -> check_type "a constant" constant
-    | Lent { kind = Call { is_lending = true; _ }; _ } | Temporary _ -> ()
-    | Lent _ -> report "a `Lent` place is not a call of a lending method"
+    | Temporary _ -> ()
+    | Deref { base; type_; _ } ->
+        check_type "a dereference" type_;
+        check_place base
     | Field { base; type_ = field; _ } ->
         check_type "a field" field;
         check_place base
@@ -606,22 +603,9 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
     match core_place with
     | Local _ | Temporary _ -> ()
     | Constant { path; _ } -> report "%s mutates the constant `%s`" subject (Path.show path)
-    | Field { base; _ } | Element { base; _ } | Range { base; _ } ->
+    | Field { base; _ } | Element { base; _ } | Range { base; _ } | Deref { base; _ } ->
         check_mutable_place subject base
-    | Lent { kind = Call { is_lending = true; _ }; _ } -> ()
-    | Lent _ -> report "%s mutates a `Lent` place that is not a call of a lending method" subject
   in
-  Core_walk.walk_definition
-    (track_location at
-       {
-         Core_walk.ignore_all with
-         statement =
-           (fun (node : Core.statement) ->
-             match node.kind with
-             | Yield core_place -> check_mutable_place "a `Yield`" core_place
-             | _ -> ());
-       })
-    form.definition;
   let rec list_bindings (pattern : Core.pattern) : (Core.local * Types.ty * Language.Mode.t) list =
     match pattern.kind with
     | Bind { local; mode; _ } -> [ (local, pattern.type_, mode) ]
@@ -732,8 +716,8 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
                    | _ -> report "the position of an `Elements` loop is not a `Bind`"
                  in
                  match element with
-                 | Lent { kind = Call { is_lending = true; _ }; _ } when mode = Mut -> ()
-                 | Temporary { kind = Call { is_lending = false; _ }; _ } when mode <> Mut -> ()
+                 | Deref { base = Temporary { kind = Call _; _ }; _ } when mode = Mut -> ()
+                 | Temporary { kind = Call _; _ } when mode <> Mut -> ()
                  | Element { index = { kind = Use (Local { local; _ }); _ }; _ }
                    when Some local = position ->
                      ()
@@ -760,7 +744,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
          place =
            (function
            | Element { id; _ } | Range { id; _ } -> check_unique id
-           | Local _ | Constant _ | Field _ | Lent _ | Temporary _ -> ());
+           | Local _ | Constant _ | Field _ | Deref _ | Temporary _ -> ());
        })
     form.definition;
   at := None;

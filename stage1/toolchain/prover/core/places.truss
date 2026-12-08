@@ -1,4 +1,5 @@
-use mir.call_edges
+use prover.tree
+use mir.callee
 use mir.mir
 use prover.diagnostics
 use prover.encoding
@@ -89,6 +90,7 @@ fn compute_place_type(
         Ok(find_place_field_type(substitution, context.declaration_table, context.interface_table, current, bounds, base_type, variant: None, field: types.FieldIndex(index: index)))
       VariantField(variant, field) =>
         Ok(find_place_field_type(substitution, context.declaration_table, context.interface_table, current, bounds, base_type, Some(variant), field))
+      Deref => Ok(types.strip_mut(base_type).copy())
       Element(..) => Ok(find_sequence_element(substitution, context.interface_table, bounds, base_type))
       Range(..) => {
         let viewed = types.strip_view(base_type)
@@ -165,7 +167,7 @@ fn describe_local_kind(kind: mir.LocalKind) -> String {
       None => "a local that the compiler introduces"
     }
     Temporary => "a temporary"
-    Lent(_) => "a lent part"
+    Alias => "an alias temporary"
   }
 }
 
@@ -231,13 +233,12 @@ fn read_index_operand(
         Ok(term)
       } else {
         let named = declare_fresh(mut query, scope.quantifiers.binders, label: "index", sort: logic.int_sort())
-        let equality = logic.equal(mut query.arena, named, right: term)
         assume_fact(
           mut query.arena,
           mut query.facts,
           scope.quantifiers.bound,
           symbolic_state.condition,
-          equality,
+          logic.equal(mut query.arena, named, right: term),
         )
         Ok(named)
       }
@@ -281,8 +282,11 @@ fn read_resolved_place(
         let field_type = compute_place_type(scope.substitution, context, environment.current, environment.bounds, infos, projected)?
         project_field(mut query, context, environment, scope.quantifiers, symbolic_state.condition, value_type: base_type, variant: Some(variant), field: field, field_type: field_type, term: term)
       }
+      Deref => {
+        let inner_type = types.strip_mut(base_type)
+        project_field(mut query, context, environment, scope.quantifiers, symbolic_state.condition, value_type: base_type, variant: None, field: encoding.mut_current_field, field_type: inner_type, term: term)
+      }
       Element(node, index, origin, ..) => {
-        let index_term = read_index_operand(mut query, context, environment, scope, symbolic_state, infos, index)?
         read_sequence_element(
           mut query,
           context,
@@ -291,7 +295,7 @@ fn read_resolved_place(
           symbolic_state,
           base_type,
           term,
-          index_term,
+          read_index_operand(mut query, context, environment, scope, symbolic_state, infos, index)?,
           node,
           origin,
         )?
@@ -336,20 +340,19 @@ fn read_place_with_infos(
 ) -> Result[logic.Term, ProverAbort]
   uses Panic, RunForever
 {
-  let alternatives = resolve_aliases(mut query.arena, symbolic_state.lending.aliases, infos, place)
+  let alternatives = resolve_aliases(mut query.arena, symbolic_state.aliases, infos, place)
   if alternatives.length() == 1 {
     read_resolved_place(mut query, context, environment, scope, symbolic_state, infos, alternatives[0].place, is_reading_callback: is_reading_callback)
   } else if alternatives.is_empty() {
     Panic.crash("Prover: a place that is no place")
   } else {
     let last_index = alternatives.length() - 1
-    let last_state = restrict_state(mut query.arena, symbolic_state.copy(), alternatives[last_index].condition)
     var term = read_resolved_place(
       mut query,
       context,
       environment,
       scope,
-      last_state,
+      restrict_state(mut query.arena, symbolic_state.copy(), alternatives[last_index].condition),
       infos,
       alternatives[last_index].place,
       is_reading_callback: is_reading_callback,
@@ -490,8 +493,11 @@ fn rebuild_place_projections(
         new_value: rebuilt,
       ))
     }
-    TupleElement(index) => {
-      let field = types.FieldIndex(index: index)
+    TupleElement(_) | Deref => {
+      let field = match projection {
+        TupleElement(index) => types.FieldIndex(index: index)
+        _ => encoding.mut_current_field
+      }
       let part = project_field(mut query, context, environment, scope.quantifiers, symbolic_state.condition, value_type: base_type, variant: None, field: field, field_type: part_type, term: whole)
       let rebuilt = rebuild_place_projections(
         mut query,
@@ -660,12 +666,11 @@ fn write_resolved_place(
 {
   let local = find_written_local(place)
   if !place.projections.is_empty() {
-    mut symbolic_state.lending.changed_in_place.insert(local)
+    mut symbolic_state.changed_in_place.insert(local)
   }
   let whole = if place.projections.is_empty() {
     new_value
   } else {
-    let root_term = read_root(mut query, context, environment, scope, symbolic_state, infos, place.root)?
     rebuild_place_projections(
       mut query,
       context,
@@ -675,7 +680,7 @@ fn write_resolved_place(
       infos,
       place,
       prefix: [],
-      whole: root_term,
+      whole: read_root(mut query, context, environment, scope, symbolic_state, infos, place.root)?,
       remaining_start: 0,
       new_value: new_value,
       defer_checks: defer_checks,
@@ -710,7 +715,7 @@ fn write_through_place(
 ) -> Result[List[ChangedElementCheck], ProverAbort]
   uses Panic, RunForever
 {
-  let alternatives = resolve_aliases(mut query.arena, symbolic_state.lending.aliases, infos, place)
+  let alternatives = resolve_aliases(mut query.arena, symbolic_state.aliases, infos, place)
   var has_enclosing_amortized = false
   for entry in symbolic_state.spent {
     if entry.counter.is_amortized {
@@ -753,7 +758,7 @@ fn write_through_place(
       )?
       let local = find_written_local(alternative.place)
       if !alternative.place.projections.is_empty() {
-        mut symbolic_state.lending.changed_in_place.insert(local)
+        mut symbolic_state.changed_in_place.insert(local)
       }
       let key = make_local_key(infos, local)
       let after_opt = branch_state.store.locals.get(key)
@@ -862,13 +867,12 @@ fn run_pending_element_checks(
   uses Panic, RunForever
 {
   for check in pending_checks {
-    let check_state = restrict_state(mut query.arena, after.copy(), check.condition)
     check_changed_element(
       mut query,
       context,
       environment,
       scope,
-      check_state,
+      restrict_state(mut query.arena, after.copy(), check.condition),
       check.origin,
       check.element_type,
       check.element,
@@ -884,7 +888,7 @@ fn describe_root_value(source: Source, info: mir.LocalInfo) -> diagnostics.Value
       Declared(name, ..) | TraitParameter(name, ..) => diagnostics.Value.Named(name: name.copy())
       Synthetic(..) => diagnostics.Value.Quoted(quoted: quote_origin(source, info.origin))
     }
-    Temporary | Lent(_) => diagnostics.Value.Temporary
+    Temporary | Alias => diagnostics.Value.Temporary
   }
 }
 
@@ -909,7 +913,7 @@ fn resolve_changed_parts(
   mut raw_places.append_items(also)
   var parts: List[ChangedPart] = []
   for place in raw_places {
-    for resolved in resolve_aliases(mut arena, symbolic_state.lending.aliases, run.infos, place) {
+    for resolved in resolve_aliases(mut arena, symbolic_state.aliases, run.infos, place) {
       if resolved.place.root is Local(local) {
         let root = make_local_key(run.infos, local)
         if symbolic_state.store.locals.get(root) is Some(_) {
@@ -969,19 +973,19 @@ fn resolve_changed_parts(
 fn list_scope_modified_parts(
   context: ProverContext,
   substitution: types.Substitution,
-  callee: mir.Callee,
+  target_callee: mir.Callee,
   position: UInt64,
 ) -> Option[List[types.Modified]]
   uses Panic, RunForever
 {
-  call_edges.list_callee_modified_parts(
+  callee.list_callee_modified_parts(
     context.interface_table,
     context.declaration_table,
     context.member_table,
     context.intrinsic_table,
     substitution,
-    callee,
-    position,
+    callee: target_callee,
+    position: position,
   )
 }
 
@@ -993,7 +997,7 @@ fn compute_changed_parts(
   source: Source,
   substitution: types.Substitution,
   symbolic_state: SymbolicState,
-  blocks: List[mir.Block],
+  blocks: List[tree.Block],
   also: List[mir.Place] = [],
 ) -> List[ChangedPart]
   uses Panic, RunForever
@@ -1006,11 +1010,11 @@ fn compute_changed_parts(
     source,
     substitution,
     symbolic_state,
-    mir.list_changed_places(
+    tree.list_changed_places(
       blocks,
       list_modified: fn(callee, position) { list_scope_modified_parts(context, substitution, callee, position) },
     ),
-    assigned_ghosts: mir.list_assigned_ghosts(blocks),
+    assigned_ghosts: tree.list_assigned_ghosts(blocks),
     also: also,
   )
 }
@@ -1059,13 +1063,12 @@ fn read_aliased_part(
 ) -> Result[logic.Term, ProverAbort]
   uses Panic, RunForever
 {
-  let part_state = restrict_state(mut query.arena, symbolic_state.copy(), part.condition)
   read_place_with_infos(
     mut query,
     context,
     environment,
     without_obligations(scope.copy()),
-    part_state,
+    restrict_state(mut query.arena, symbolic_state.copy(), part.condition),
     infos,
     part.place,
   )
@@ -1081,10 +1084,10 @@ fn bind_aliased_parts(
 ) -> Result[Unit, ProverAbort]
   uses Panic, RunForever
 {
-  if symbolic_state.lending.aliases.is_empty() {
+  if symbolic_state.aliases.is_empty() {
     return Ok(Unit)
   }
-  let aliases = symbolic_state.lending.aliases.copy()
+  let aliases = symbolic_state.aliases.copy()
   for alias_entry in aliases {
     if alias_entry.key is MirLocal(_) {
       continue

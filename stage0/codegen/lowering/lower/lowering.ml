@@ -9,8 +9,6 @@ type loop = {
   break_depth : int;
 }
 
-type lending = { site : Lowered.operand }
-
 type frame = {
   code : Definitions.code;
   mutable self_place : Lowered.place option;
@@ -31,7 +29,6 @@ and mir_frame = {
   flags : (Moves.path * Lowered.place) list;
   mutable move_state : Moves.state;
   mutable move_state_at_return : Moves.state option;
-  lending : lending option;
   mutable block : Mir.Graph.block;
 }
 
@@ -97,12 +94,6 @@ let is_zero_size state = Memory_layout.has_zero_size state.context.env
 
 let make_site state (span : Source.Definition_span.t) : Lowered.site =
   { definition = state.frame.code.definition; offset = span.start }
-
-type unsupported = { construct : Catalog.Codegen.construct; at : Lowered.site option }
-
-exception Unsupported of unsupported
-
-let raise_unsupported ?at construct = raise (Unsupported { construct; at })
 
 let require_written state =
   match state.frame.code.written with

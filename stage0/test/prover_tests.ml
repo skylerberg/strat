@@ -1342,8 +1342,9 @@ let () =
      lender" (fun () ->
       expect_proven Fixtures.Prover.cell_assigned_by_an_arm_after_lending_its_part_mut);
   let raised_before_lending = Fixtures.Prover.counter_raised_before_its_count_is_lent in
-  Harness.test "a caller assumes a clause on the lent part in the state where the method lends"
-    (fun () -> expect_not_proven raised_before_lending "prover.ensures" ~at:("seen", 2));
+  Harness.test
+    "a clause on `result` that names `self` refers to the final state, not the initial value"
+    (fun () -> expect_codes raised_before_lending [ "prover.ensures"; "prover.ensures" ]);
   Harness.test "a clause on the lent part that names the entry state tells a caller the part"
     (fun () ->
       expect_proven
@@ -1366,19 +1367,21 @@ let () =
           {\n\
          \  mut holder.slot() = 4\n\
           }\n"));
-  Harness.test "a trait's clause on the lent part is checked where the impl lends" (fun () ->
+  Harness.test "a trait's clause on `result` is checked when the impl returns" (fun () ->
       let kept = "ensures result == old(self.count())" in
       expect_not_proven
         (Support.apply_edit slotted (kept, kept ^ " + 1"))
-        "prover.ensures" ~at:("self.count\n  }\n}", 1)
-        ~says:"`Slotted`'s `result == old(self.count()) + 1` may not hold for the part lent here.");
-  Harness.test "a trait's clause on `final(result)` is checked when the impl's lend ends" (fun () ->
+        "prover.ensures" ~at:("mut self.count\n  }\n}", 1)
+        ~says:
+          "`Slotted`'s `result == old(self.count()) + 1` may not hold when the method returns here.");
+  Harness.test "a trait's clause on `final(result)` is checked when the impl returns" (fun () ->
       let kept = "ensures self.count() == final(result)" in
       expect_not_proven
         (Support.apply_edit slotted (kept, kept ^ " + 1"))
         "prover.ensures"
         ~says:
-          "`Slotted`'s `self.count() == final(result) + 1` may not hold when the method ends here.");
+          "`Slotted`'s `self.count() == final(result) + 1` may not hold when the method returns \
+           here.");
   Harness.test "a method that lends `mut` a part with an invariant assumes the caller left it valid"
     (fun () -> expect_proven Fixtures.Prover.holder_lending_a_part_with_an_invariant);
   Harness.test
@@ -1390,20 +1393,20 @@ let () =
       expect_not_proven
         (Support.apply_edit lent_while_counting ("ensures result == 6", "ensures result == 1"))
         "prover.ensures");
-  Harness.test
-    "a restated clause of a lending method is proven where it lends and when its lend ends"
+  Harness.test "a restated clause of a method returning a mutable borrow is proven on return"
     (fun () ->
       let restated = Fixtures.Prover.restated_clauses_of_a_lending_method in
       expect_proven restated;
       expect_not_proven
         (Support.apply_edit restated
            ("ensures result == old(self.count())", "ensures result > old(self.count())"))
-        "prover.ensures" ~says:"`result > old(self.count())` may not hold for the part lent here";
+        "prover.ensures"
+        ~says:"`result > old(self.count())` may not hold when the method returns here";
       expect_not_proven
         (Support.apply_edit restated
            ("ensures self.count() == final(result)", "ensures self.count() > final(result)"))
         "prover.ensures"
-        ~says:"`self.count() > final(result)` may not hold when the method ends here");
+        ~says:"`self.count() > final(result)` may not hold when the method returns here");
   Harness.test "a lending method that lends a part it does not promise" (fun () ->
       expect_not_proven Fixtures.Prover.couple_larger_lending_first "prover.ensures");
   Harness.test "a loop over a user's collection gets the facts of its `count` and its `element`"
@@ -2631,7 +2634,9 @@ let () =
           (fun (diagnostic : Diagnostic.t) -> diagnostic.message)
           (check packages (Support.parse_file "app.main"))
       in
-      if not (List.exists (String.includes ~affix:"may not hold for the part lent here") messages)
+      if
+        not
+          (List.exists (String.includes ~affix:"may not hold for the part borrowed here") messages)
       then Harness.fail "%s" (String.concat "; " messages));
   Harness.test "a loop keeps the validity of each value it mutates" (fun () ->
       expect_proven Fixtures.Prover.positive_reassigned_in_a_loop);
@@ -5319,7 +5324,7 @@ let () =
     (fun () ->
       expect_not_proven
         "type Box(value: UInt64)\n\n\
-         fn Box.slot(mut self, count: mut Int64) lends mut UInt64\n\
+         fn Box.slot(mut self, count: mut Int64) -> mut UInt64\n\
         \  uses Tasks\n\
         \  requires count < 100\n\
         \  ensures result == old(self.value) && count == old(count)\n\
@@ -5342,7 +5347,7 @@ let () =
         \  }\n\
          }\n\n\
          type Box(value: UInt64)\n\n\
-         fn Box.slot(mut self, counted: mut Counted) lends mut UInt64\n\
+         fn Box.slot(mut self, counted: mut Counted) -> mut UInt64\n\
         \  ensures result == old(self.value) && counted.calls == old(counted.calls)\n\
          {\n\
         \  provide mut counted {\n\
@@ -5801,6 +5806,47 @@ let () =
           ("app.lib", Fixtures.Prover.meter_with_a_hidden_field);
           ("app.main", Fixtures.Prover.loop_modifying_a_hidden_field);
         ])
+
+let () =
+  Harness.test "a constructor checks the type invariant of a mutated argument" (fun () ->
+      expect_not_proven Fixtures.Prover.constructor_argument_checks_broken_invariant
+        "prover.invariant");
+  Harness.test "a type checks its second invariant clause" (fun () ->
+      expect_not_proven Fixtures.Prover.second_type_invariant_clause_checked "prover.invariant");
+  Harness.test "a nested recursive type constructor proves its type invariant" (fun () ->
+      expect_proven Fixtures.Prover.recursive_type_validity_proves_for_nested_constructor);
+  Harness.test "a generic impl law proof does not assume the law it proves" (fun () ->
+      expect_not_proven Fixtures.Prover.generic_impl_law_proof_does_not_assume_self "prover.law");
+  Harness.test "a transparent proof fn exposes its body to callers" (fun () ->
+      expect_proven Fixtures.Prover.transparent_proof_fn_exposes_body);
+  Harness.test "a transparent proof fn strips proof blocks from its exposed body" (fun () ->
+      expect_proven Fixtures.Prover.transparent_proof_fn_strips_proof_block);
+  Harness.test "a transparent proof fn proves and exposes additional ensures" (fun () ->
+      expect_proven Fixtures.Prover.transparent_proof_fn_with_explicit_ensures);
+  Harness.test "a transparent proof fn rejects a false explicit ensures" (fun () ->
+      expect_not_proven Fixtures.Prover.transparent_proof_fn_false_explicit_ensures "prover.ensures");
+  Harness.test "a transparent proof fn in an impl exposes its body" (fun () ->
+      expect_proven Fixtures.Prover.transparent_proof_fn_in_impl);
+  Harness.test "an impl overriding a provided transparent proof fn must match its body" (fun () ->
+      expect_not_proven Fixtures.Prover.transparent_proof_fn_trait_override_rejected
+        "prover.ensures");
+  Harness.test "a transparent proof fn naming a private helper is opaque outside its module"
+    (fun () ->
+      let packages =
+        Support.setup
+          [
+            ("app.lib", Fixtures.Prover.transparent_proof_fn_hidden_helper);
+            ("app.main", Fixtures.Prover.transparent_proof_fn_hidden_helper_caller);
+          ]
+      in
+      (match Support.list_codes (Support.run_check ~check packages "app.lib") with
+      | [] -> ()
+      | actual -> Harness.fail "app.lib found [%s]" (String.concat "; " actual));
+      match Support.list_codes (Support.run_check ~check packages "app.main") with
+      | [ "prover.ensures" ] -> ()
+      | actual -> Harness.fail "app.main found [%s]" (String.concat "; " actual));
+  Harness.test "mutable borrow prophecies prove Option[mut T], tuples, branches, and loops"
+    (fun () -> expect_proven Fixtures.Prover.mut_borrow_prophecies)
 
 let () =
   Harness.test "a view kept from the previous iteration must be disjoint from a `mut` element"

@@ -127,9 +127,7 @@ let fold_literal state ty (constant : Mir.constant) =
 let enter_evaluated (context : Definitions.context) ~item ~(source : Names.key) ~substitution =
   Lowering.enter_item context ~item
     {
-      (Definitions.make_unwritten_code ~definition:source.path ~substitution
-         ~result:(Returns Types.unit))
-      with
+      (Definitions.make_unwritten_code ~definition:source.path ~substitution ~result:Types.unit) with
       written = Some (Definitions.read_written context source);
     }
 
@@ -228,8 +226,7 @@ and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
     | Array elements ->
         let* elements = collect_all (List.map fold_operand elements) in
         Some (Lowered.Static_array elements)
-    | Operation _ | Is_variant _ | Convert _ | Function_value _ | Lambda _ | Value_parameter _
-    | Specification _ ->
+    | Operation _ | Is_variant _ | Convert _ | Function_value _ | Lambda _ | Value_parameter _ ->
         None
   in
   let assign (destination : Mir.place option) value =
@@ -305,11 +302,8 @@ and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
     | Basic (Call { destination; call = called }) -> fold_call destination called
     | Basic (Assert condition) -> (
         match fold_operand condition with Some (Static_scalar (Bool true)) -> Some () | _ -> None)
-    | Basic
-        ( Live _ | Dead _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Ghost_assign _
-        | Ghost_choose _ | Proof _ | Evaluated_assert _ ) ->
-        Some ()
-    | Basic (Assign _ | Lend _ | Echo _) | Provide_start _ | Provide_end -> None
+    | Basic (Live _ | Dead _ | Loan_start _ | Loan_end _) -> Some ()
+    | Basic (Assign _ | Echo _) | Provide_start _ | Provide_end -> None
   in
   let rec run block =
     if !steps <= 0 then None
@@ -326,8 +320,8 @@ and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
           | _ -> None)
       | Return (Some value) -> fold_operand value
       | Return None
-      | For _ | Fork _ | Join _ | Iteration_end _ | Yield _ | Cancel _ | Unreachable
-      | Written_unreachable | Todo ->
+      | For _ | Fork _ | Join _ | Iteration_end _ | Cancel _ | Unreachable | Written_unreachable
+      | Todo ->
           None
     end
   in
@@ -350,9 +344,7 @@ let write_output (state : Lowering.state) output =
   Emit_c.Ir_builder.emit builder (Assign (descriptor, Use (Constant (Integer (Int32, Z.one)))));
   let signature = Definitions.read_signature state.context write_fully in
   let result =
-    match signature.output with
-    | Returns ty -> Monomorphic.ground state.context.monomorphic Types.no_substitution ty
-    | Lends _ -> Definitions.raise_bug "write_fully does not return"
+    Monomorphic.ground state.context.monomorphic Types.no_substitution signature.output
   in
   Targets.lower_item_call state
     (Lowered.Item.make_code write_fully Ground.no_instantiation)

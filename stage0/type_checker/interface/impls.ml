@@ -671,9 +671,7 @@ and forwards_bound_to_view lookups ~list_bounds ~depth ~checks_conditions ~(view
                (fun (argument : Types.parameter_info) (parameter : Types.parameter_info) ->
                  passes parameter.mode argument.type_ parameter.type_)
                of_view.parameters of_viewed.parameters
-          && Types.equal
-               (Types.extract_result_type of_view.output)
-               (Types.extract_result_type of_viewed.output))
+          && Types.equal of_view.output of_viewed.output)
         trait.methods
       && List.for_all
            (fun required ->
@@ -718,9 +716,7 @@ and forwards_to_viewed_method lookups (trait : Types.trait_interface)
        (fun (argument : Types.parameter_info) (parameter : Types.parameter_info) ->
          passes parameter.mode argument.type_ parameter.type_)
        of_view.parameters of_viewed.parameters
-  && Types.equal
-       (Types.extract_result_type of_view.output)
-       (Types.extract_result_type of_viewed.output)
+  && Types.equal of_view.output of_viewed.output
 
 and decide_property_trait lookups ~list_bounds trait type_ =
   let normalize = normalize lookups ~list_bounds in
@@ -999,6 +995,8 @@ and normalize_view lookups ~list_bounds ?defining (viewed : Types.ty) : Types.ty
   let normalize = normalize lookups ~list_bounds ?defining in
   match viewed with
   | _ when Types.is_view viewed -> viewed
+  | _ when Types.is_mut viewed ->
+      normalize_view lookups ~list_bounds ?defining (Types.strip_mut viewed)
   | Types.Error _ | Types.Hole | Types.Never | Types.Integer | Types.Function _ -> viewed
   | Types.Variable _ -> Types.make_view viewed
   | Types.Parameter _ | Types.Projection _ ->
@@ -1298,7 +1296,106 @@ let has_property property lookups ~list_bounds type_ =
 let is_copyable = has_property Copyable
 let is_plain = has_property Plain
 let is_view = has_property View
+let holds_mut = has_property Holds_mut
 let holds_function = has_property Holds_function
+
+let rec may_contain_mut (lookups : Lookups.t) ~seen = function
+  | Types.Named { path; arguments } as named ->
+      Types.is_mut named
+      || (match Well_known.find_builtin_type path with
+        | Some _ -> false
+        | None -> (
+            if List.mem path seen then false
+            else
+              match lookups.find_type_facts path with
+              | Some facts -> (
+                  match facts.holds_mut with
+                  | Always -> true
+                  | If_any conditions ->
+                      List.exists (may_contain_mut lookups ~seen:(path :: seen)) conditions)
+              | None -> false))
+      || List.exists
+           (function
+             | Types.Type argument -> may_contain_mut lookups ~seen argument
+             | Types.Value _ -> false)
+           arguments
+  | Types.Tuple elements -> List.exists (may_contain_mut lookups ~seen) elements
+  | Types.Projection _ -> true
+  | Types.Function _ | Types.Parameter _ | Types.Never | Types.Integer | Types.Variable _
+  | Types.Hole | Types.Error _ ->
+      false
+
+let holds_mut_wrapper (lookups : Lookups.t) ~list_bounds type_ =
+  (not (Types.exists Types.is_mut type_))
+  && may_contain_mut lookups ~seen:[] type_
+  &&
+    try decide_property Holds_mut lookups ~list_bounds type_ = Holds
+    with Properties.Recursion_limit _ -> false
+
+let find_invalid_mut_container (lookups : Lookups.t) ~list_bounds type_ =
+  if not (may_contain_mut lookups ~seen:[] type_) then None
+  else
+    let holds_mut_decision ty =
+      try decide_property Holds_mut lookups ~list_bounds ty
+      with Properties.Recursion_limit _ -> Properties.Fails
+    in
+    let visited = ref [] in
+    let rec visit ~depth type_ =
+      let type_ = normalize lookups ~list_bounds type_ in
+      if holds_mut_decision type_ <> Holds then None
+      else
+        match type_ with
+        | Types.Tuple elements -> List.find_map (visit ~depth) elements
+        | Types.Named { path; arguments } -> (
+            let check_arguments () =
+              List.find_map
+                (function Types.Type argument -> visit ~depth argument | Types.Value _ -> None)
+                arguments
+            in
+            match Well_known.find_builtin_type path with
+            | Some (Storage | Array | Shared) ->
+                if
+                  List.exists
+                    (function
+                      | Types.Type argument -> holds_mut_decision argument = Holds
+                      | Types.Value _ -> false)
+                    arguments
+                then Some type_
+                else check_arguments ()
+            | Some _ -> check_arguments ()
+            | None ->
+                if List.exists (Types.equal type_) !visited || depth > Properties.recursion_limit
+                then None
+                else begin
+                  visited := type_ :: !visited;
+                  match lookups.find_type_facts path with
+                  | None -> None
+                  | Some facts -> (
+                      let substitution = Types.make_substitution facts.generics arguments in
+                      let has_indirect_mut =
+                        List.exists
+                          (fun (contained, occurrence) ->
+                            occurrence = Environment.Indirect
+                            && holds_mut_decision (Types.substitute substitution contained) = Holds)
+                          facts.contains
+                      in
+                      if has_indirect_mut then Some type_
+                      else
+                        let in_args = check_arguments () in
+                        if Option.is_some in_args then in_args
+                        else
+                          match Definition.find_type_interface lookups path with
+                          | Some ({ shape = Record _ | Sum _; _ } as interface) ->
+                              List.find_map
+                                (visit ~depth:(depth + 1))
+                                (Types.list_instance_field_types interface arguments)
+                          | Some _ | None -> None)
+                end)
+        | Types.Function _ | Types.Parameter _ | Types.Projection _ | Types.Never | Types.Integer
+        | Types.Variable _ | Types.Hole | Types.Error _ ->
+            None
+    in
+    visit ~depth:0 type_
 
 let rec holds_function_accepting ?(enclosing = []) lookups (stored : Types.function_type)
     (type_ : Types.ty) =

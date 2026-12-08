@@ -56,9 +56,9 @@ let prepare_instance (instance : Instantiation.instance) receiver completion =
     }
 
 let hint_result state ?expected (instance : Instantiation.instance) =
-  match (expected, instance.signature.output) with
-  | Some expected, Types.Returns output -> State.unify_as_hint state output expected
-  | _ -> ()
+  match expected with
+  | Some expected -> State.unify_as_hint state instance.signature.output expected
+  | None -> ()
 
 let read_method_signature (state : State.state) method_path =
   match Instantiation.find_function_signature state.signatures state.lookups method_path with
@@ -164,11 +164,6 @@ let prepare_construction (state : State.state) ?expected ?type_arguments (value 
         | None -> report_unknown_variant variant)
   in
   let opaque_error = find_opaque_error state (Core.Written value.id) type_path type_ in
-  let fields =
-    if Hashtbl.mem state.lent_parts value.id then
-      Error (State.make_error_type state (Lent_value { at = Written value.id }))
-    else fields
-  in
   let fields =
     match viewed_header with
     | Some _ ->
@@ -471,10 +466,10 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
     | Some (Evidence (Impl _ | Derived_for_tuple _ | Bound) | Built_in | Accepted _) | None -> false
   in
   let keyword_mode = List.assoc_opt value.id state.keyword_modes in
-  let is_lent_base =
-    Option.is_none keyword_mode && Places.is_lent state.resolved state.tables base
+  let is_mut_base =
+    Option.is_none keyword_mode && Places.is_mut_borrow state.resolved state.tables base
   in
-  let place = Places.is_place state.resolved state.tables base || is_lent_base in
+  let place = Places.is_place state.resolved state.tables base || is_mut_base in
   let is_keyword_on_temporary = Option.is_some keyword_mode && not place in
   let find_method_receiver : Name_lookup.resolved_method -> Language.Mode.t option = function
     | Type_method method_path | List_method method_path ->
@@ -489,7 +484,8 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
     match resolved with
     | Name_lookup.Type_method method_path | List_method method_path ->
         prepare_method_with_receiver state env ?expected ~type_arguments value ~receiver:base
-          ~receiver_type:written_receiver_type method_path
+          ~receiver_type:(Types.strip_mut written_receiver_type)
+          method_path
     | Trait_method (trait, method_, _) ->
         prepare_trait_method_with_receiver state value ~receiver:base
           ~receiver_type:
@@ -546,7 +542,7 @@ let resolve_method_call (state : State.state) env ?expected (value : Syntax.expr
           | None -> prepare resolved
           | Some mode -> Rejected (report_wrong_receiver ~wanted:mode ~expected:(Some Read)))
       | Some Mut -> (
-          match (keyword_mode, is_lent_base) with
+          match (keyword_mode, is_mut_base) with
           | Some Mut, _ | None, true ->
               Modes.mutate state env ~by:Passed_mut base;
               prepare resolved
@@ -594,37 +590,37 @@ let reject_specification_call state (env : State.env) (value : Syntax.expression
                })))
 
 let finish_call state env (value : Syntax.expression) completion arguments left_out =
-  let elaborate callee ~result ~is_lending =
+  let elaborate callee ~result =
     State.elaborate state value.id
-      (Call { callee; arguments; omitted_defaults = left_out; callee_result = result; is_lending })
+      (Call { callee; arguments; omitted_defaults = left_out; callee_result = result })
   in
   match completion with
   | Function_call { path; callee; instance } ->
-      let result = Types.extract_result_type instance.signature.output in
-      elaborate callee ~result ~is_lending:(Types.is_lending instance.signature.output);
+      let result = instance.signature.output in
+      elaborate callee ~result;
       Option.value
         (reject_specification_call state env value path instance.signature)
         ~default:result
   | Trait_method_in_full { callee; instance; self_type; trait } ->
-      let result = Types.extract_result_type instance.signature.output in
-      elaborate callee ~result ~is_lending:(Types.is_lending instance.signature.output);
+      let result = instance.signature.output in
+      elaborate callee ~result;
       Solver.require state (Method_call (Written value.id)) self_type trait;
       State.normalize state result
   | Trait_method_with_receiver { callee; instance; receiver_type; trait } ->
       let result =
         if Well_known.is Copyable trait.trait then State.find_owned_of_view state receiver_type
-        else Types.extract_result_type instance.signature.output
+        else instance.signature.output
       in
-      elaborate callee ~result ~is_lending:(Types.is_lending instance.signature.output);
+      elaborate callee ~result;
       List.iter
         (Solver.require state (Method_call (Written value.id)) receiver_type)
         (Option.to_list (Name_lookup.find_sealed_provider state receiver_type trait) @ [ trait ]);
       State.normalize state result
   | Capability_method_call { capability; name; instance } ->
-      let result = Types.extract_result_type instance.signature.output in
-      elaborate (Tables.Capability_method { capability; name }) ~result ~is_lending:false;
+      let result = instance.signature.output in
+      elaborate (Tables.Capability_method { capability; name }) ~result;
       result
   | Construction { opaque_error = Some error; _ } -> error
   | Construction { callee; built; opaque_error = None } ->
-      elaborate callee ~result:built ~is_lending:false;
+      elaborate callee ~result:built;
       built

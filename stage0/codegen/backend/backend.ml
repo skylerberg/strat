@@ -65,14 +65,6 @@ let resolve_position backend site : Emit_c.position =
 let describe_failure backend failure =
   Catalog.Codegen_description.describe_failure ~show_file:backend.show_file failure
 
-let raise_unsupported backend (unsupported : Lowering.unsupported) =
-  raise_cannot_build
-    (Unsupported
-       {
-         construct = unsupported.construct;
-         location = Option.map (Lowering.Positions.locate_site backend.positions) unsupported.at;
-       })
-
 let locate_todo_types backend todo_types =
   List.map
     (fun path : Catalog.Codegen.todo_type ->
@@ -80,13 +72,10 @@ let locate_todo_types backend todo_types =
     todo_types
 
 let raise_unbuildable backend : Lowering.unbuildable -> 'never = function
-  | Unsupported unsupported -> raise_unsupported backend unsupported
   | Todo_types todo_types -> raise_cannot_build (Todo_types (locate_todo_types backend todo_types))
 
 let list_todo_types (lookups : lowered_lookups) root =
-  match lookups.read_test_key root with
-  | Error (Todo_types todo_types) -> todo_types
-  | Ok _ | Error (Unsupported _) -> []
+  match lookups.read_test_key root with Error (Todo_types todo_types) -> todo_types | Ok _ -> []
 
 let read_lowered backend item =
   match Item_table.find_opt backend.lowered item with
@@ -696,7 +685,7 @@ let evaluate backend evaluated =
           | Some (Ran encoded) -> Ran (Lowering.Encoding.decode (make_env backend) ty encoded)
           | Some (Unfinished stop) -> Unfinished stop
           | Some (Stopped stop) -> Stopped stop
-          | Some Computed_at_start -> Stopped Depends_on_seed
+          | Some Computed_at_start -> Computed_at_start
           | None -> raise_bug "%s is not evaluated" (Lowered.Item.to_string item))
       | Ok (Compiled _), _ -> raise_bug "%s is lowered to code" (Lowered.Item.to_string item))
     evaluated lowered

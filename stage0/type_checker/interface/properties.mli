@@ -35,7 +35,7 @@ val list_known_bounds : Lookups.t -> list_bounds:Bounds.t -> Types.ty -> Types.t
 val list_rigid_members :
   Lookups.t -> list_bounds:Bounds.t -> Types.ty -> Language.Builtin_type.t list
 
-type property = Types.property = Copyable | Plain | View | Holds_function
+type property = Types.property = Copyable | Plain | View | Holds_mut | Holds_function
 type occurrence = Environment.occurrence = In_place | Indirect | Function_parameter
 
 val compose_occurrences : occurrence -> occurrence -> occurrence

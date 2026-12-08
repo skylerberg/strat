@@ -1,7 +1,3 @@
-type unsupported = { construct : Catalog.Codegen.construct; at : Lowered.site option }
-
-exception Unsupported of unsupported
-
 type context
 
 val env : context -> Memory_layout.env
