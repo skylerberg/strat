@@ -20,6 +20,7 @@ public type DeclarationInput(
   span_start: Option[UInt64] = None,
   span_stop: Option[UInt64] = None,
   text_hash: Option[List[UInt8]] = None,
+  interface_text_hash: Option[List[UInt8]] = None,
 )
   derives Equal
 
@@ -56,6 +57,7 @@ type ExistingDeclarationRow(
   span_start: Option[UInt64],
   span_stop: Option[UInt64],
   text_hash: Option[List[UInt8]],
+  interface_text_hash: Option[List[UInt8]],
 )
 
 type PendingContainer(
@@ -99,7 +101,7 @@ fn record_structural_declaration(
   kind: language.DefinitionKind,
   visibility: language.Visibility,
 ) {
-  if kind == language.DefinitionKind.Impl {
+  if kind is Impl {
     invalidations.impl_changed = true
   } else {
     record_visibility_change(mut invalidations, module, visibility)
@@ -114,25 +116,20 @@ fn apply_structural_invalidations_in_tx(
   uses RunForever
 {
   if invalidations.public_changed {
-    mark_package_and_local_dependents_dirty_in_tx(
-      mut transaction,
-      package_id,
-      stage: Stage.Resolve,
-      clear_proof: false,
-    )?
+    mark_dirty_in_tx(mut transaction, DirtyDeclarations.InPackageAndLocalDependents(package_id), stage: Stage.Resolve)?
   } else if invalidations.internal_changed {
-    mark_package_dirty_in_tx(mut transaction, package_id, stage: Stage.Resolve)?
+    mark_dirty_in_tx(mut transaction, DirtyDeclarations.InPackage(package_id), stage: Stage.Resolve)?
   } else {
     for module in invalidations.private_modules {
-      mark_module_dirty_in_tx(mut transaction, package_id, module, stage: Stage.Resolve)?
+      mark_dirty_in_tx(mut transaction, DirtyDeclarations.InModule(package_id, module), stage: Stage.Resolve)?
     }
   }
   if invalidations.impl_changed {
-    mark_package_and_local_dependents_dirty_in_tx(
+    mark_dirty_in_tx(
       mut transaction,
-      package_id,
+      DirtyDeclarations.InPackageAndLocalDependents(package_id),
       stage: Stage.Interface,
-      clear_proof: true,
+      clears_proof: true,
     )?
   }
   Ok(Unit)
@@ -181,6 +178,7 @@ fn read_existing_declaration_row(row: sqlite.Row) -> Result[ExistingDeclarationR
   let span_start = row_optional_uint64(row, column: 8)?
   let span_stop = row_optional_uint64(row, column: 9)?
   let text_hash = row_optional_blob(row, column: 10)?
+  let interface_text_hash = row_optional_blob(row, column: 11)?
   Ok(ExistingDeclarationRow(
     id,
     key: DeclarationKey(own module, kind, own name, ordinal),
@@ -190,6 +188,7 @@ fn read_existing_declaration_row(row: sqlite.Row) -> Result[ExistingDeclarationR
     span_start,
     span_stop,
     own text_hash,
+    own interface_text_hash,
   ))
 }
 
@@ -201,7 +200,6 @@ fn resolve_pending_containers_in_tx(
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
-  let resolve_code = Stage.Resolve.code()
   for pending in pending_containers {
     let resolved_container_id = match pending.container_key {
       None => None
@@ -222,23 +220,15 @@ fn resolve_pending_containers_in_tx(
       }
     }
     if resolved_container_id != pending.existing_container_id {
-      if pending.is_new {
-        let _ = mut transaction.execute(
-          "UPDATE declaration SET container_id = ?1 WHERE id = ?2",
-          arguments: [
-            optional_uint64_value(resolved_container_id),
-            sqlite.Value.Integer(value: pending.declaration_id.to_signed_bits()),
-          ],
-        )?
-      } else {
-        let _ = mut transaction.execute(
-          "UPDATE declaration SET container_id = ?1, dirty_from_pass = CASE WHEN dirty_from_pass IS NULL OR dirty_from_pass > ?2 THEN ?2 ELSE dirty_from_pass END WHERE id = ?3",
-          arguments: [
-            optional_uint64_value(resolved_container_id),
-            sqlite.Value.Integer(value: resolve_code),
-            sqlite.Value.Integer(value: pending.declaration_id.to_signed_bits()),
-          ],
-        )?
+      let _ = mut transaction.execute(
+        "UPDATE declaration SET container_id = ?1 WHERE id = ?2",
+        arguments: [
+          optional_uint64_value(resolved_container_id),
+          sqlite.Value.Integer(value: pending.declaration_id.to_signed_bits()),
+        ],
+      )?
+      if !pending.is_new {
+        mark_dirty_in_tx(mut transaction, DirtyDeclarations.Declaration(pending.declaration_id), stage: Stage.Resolve)?
       }
     }
   }
@@ -311,7 +301,7 @@ fn sync_file_in_tx(
 
   let existing_rows = query_all_checked(
     mut transaction,
-    sql: "SELECT id, module, kind, name, ordinal, container_id, visibility, is_synthesized, span_start, span_stop, text_hash FROM declaration WHERE file_id = ?1",
+    sql: "SELECT id, module, kind, name, ordinal, container_id, visibility, is_synthesized, span_start, span_stop, text_hash, interface_text_hash FROM declaration WHERE file_id = ?1",
     arguments: [sqlite.Value.Integer(value: file_id.to_signed_bits())],
     read: read_existing_declaration_row,
   )?
@@ -349,7 +339,6 @@ fn sync_file_in_tx(
     delete_declaration_in_tx(mut transaction, declaration_id: removed_id)?
   }
 
-  let resolve_code = Stage.Resolve.code()
   for declaration in file_input.declarations {
     let key = DeclarationKey(
       module: declaration.module.copy(),
@@ -365,10 +354,10 @@ fn sync_file_in_tx(
           record_visibility_change(mut invalidations, module: declaration.module, visibility: stored.visibility)
           record_visibility_change(mut invalidations, module: declaration.module, visibility: declaration.visibility)
         }
-        let body_or_metadata_changed = stored.visibility != declaration.visibility
-          || stored.is_synthesized != declaration.is_synthesized
-          || stored.text_hash != declaration.text_hash
-        if body_or_metadata_changed {
+        let keeps_interface = stored.visibility == declaration.visibility
+          && stored.is_synthesized == declaration.is_synthesized
+          && stored.interface_text_hash == declaration.interface_text_hash
+        if !keeps_interface || stored.text_hash != declaration.text_hash {
           let _ = mut transaction.execute(
             """
             UPDATE declaration
@@ -377,10 +366,7 @@ fn sync_file_in_tx(
                 span_start = ?3,
                 span_stop = ?4,
                 text_hash = ?5,
-                dirty_from_pass = CASE
-                  WHEN dirty_from_pass IS NULL OR dirty_from_pass > ?6 THEN ?6
-                  ELSE dirty_from_pass
-                END
+                interface_text_hash = ?6
             WHERE id = ?7
             """,
             arguments: [
@@ -389,9 +375,15 @@ fn sync_file_in_tx(
               optional_uint64_value(declaration.span_start),
               optional_uint64_value(declaration.span_stop),
               optional_blob_value(declaration.text_hash),
-              sqlite.Value.Integer(value: resolve_code),
+              optional_blob_value(declaration.interface_text_hash),
               sqlite.Value.Integer(value: stored.id.to_signed_bits()),
             ],
+          )?
+          mark_dirty_in_tx(
+            mut transaction,
+            DirtyDeclarations.Declaration(stored.id),
+            stage: Stage.Resolve,
+            keeps_interface: keeps_interface,
           )?
         } else if stored.span_start != declaration.span_start || stored.span_stop != declaration.span_stop {
           let _ = mut transaction.execute(
@@ -413,7 +405,7 @@ fn sync_file_in_tx(
       None => {
         let moved_row = query_one_checked(
           mut transaction,
-          sql: "SELECT id, module, kind, name, ordinal, container_id, visibility, is_synthesized, span_start, span_stop, text_hash FROM declaration WHERE package_id = ?1 AND module = ?2 AND kind = ?3 AND name = ?4 AND ordinal = ?5",
+          sql: "SELECT id, module, kind, name, ordinal, container_id, visibility, is_synthesized, span_start, span_stop, text_hash, interface_text_hash FROM declaration WHERE package_id = ?1 AND module = ?2 AND kind = ?3 AND name = ?4 AND ordinal = ?5",
           arguments: [
             sqlite.Value.Integer(value: package_id.to_signed_bits()),
             sqlite.Value.Text(value: declaration.module.copy()),
@@ -439,10 +431,7 @@ fn sync_file_in_tx(
                   span_start = ?4,
                   span_stop = ?5,
                   text_hash = ?6,
-                  dirty_from_pass = CASE
-                    WHEN dirty_from_pass IS NULL OR dirty_from_pass > ?7 THEN ?7
-                    ELSE dirty_from_pass
-                  END
+                  interface_text_hash = ?7
               WHERE id = ?8
               """,
               arguments: [
@@ -452,10 +441,11 @@ fn sync_file_in_tx(
                 optional_uint64_value(declaration.span_start),
                 optional_uint64_value(declaration.span_stop),
                 optional_blob_value(declaration.text_hash),
-                sqlite.Value.Integer(value: resolve_code),
+                optional_blob_value(declaration.interface_text_hash),
                 sqlite.Value.Integer(value: stored.id.to_signed_bits()),
               ],
             )?
+            mark_dirty_in_tx(mut transaction, DirtyDeclarations.Declaration(stored.id), stage: Stage.Resolve)?
             mut pending_containers.push(PendingContainer(
               declaration_id: stored.id,
               existing_container_id: stored.container_id,
@@ -479,8 +469,10 @@ fn sync_file_in_tx(
                 span_start,
                 span_stop,
                 text_hash,
-                dirty_from_pass
-              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12)
+                dirty_from_pass,
+                interface_text_hash,
+                may_change_interface
+              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1)
               """,
               arguments: [
                 sqlite.Value.Integer(value: package_id.to_signed_bits()),
@@ -494,7 +486,8 @@ fn sync_file_in_tx(
                 optional_uint64_value(declaration.span_start),
                 optional_uint64_value(declaration.span_stop),
                 optional_blob_value(declaration.text_hash),
-                sqlite.Value.Integer(value: resolve_code),
+                sqlite.Value.Integer(value: Stage.Resolve.code()),
+                optional_blob_value(declaration.interface_text_hash),
               ],
             )?
             let inserted_id = transaction.last_insert_rowid().to_unsigned_bits()
@@ -518,7 +511,7 @@ fn sync_file_in_tx(
   }
 
   if imports_changed {
-    mark_file_dirty_in_tx(mut transaction, file_id, stage: Stage.Resolve)?
+    mark_dirty_in_tx(mut transaction, DirtyDeclarations.InFile(file_id), stage: Stage.Resolve)?
   }
 
   Ok(true)

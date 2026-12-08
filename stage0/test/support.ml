@@ -127,7 +127,7 @@ let expect_no_diagnostics ~check files =
                   (fun (diagnostic : Diagnostic.t) ->
                     Diagnostic.Code.name diagnostic.code ^ " " ^ diagnostic.message)
                   reported)));
-      ignore (Core_lint.check_file database (parse_file name)))
+      Core_lint.check_file database (parse_file name))
     files
 
 let apply_edit text (before, after) =

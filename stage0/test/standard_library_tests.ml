@@ -115,7 +115,7 @@ let () =
             Harness.test (name_lint_test name) (fun () ->
                 List.iter
                   (fun file ->
-                    ignore (Core_lint.check_file database file);
+                    Core_lint.check_file database file;
                     Mir_lint.check_file database file)
                   (list_clean files)))
           library)

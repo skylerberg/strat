@@ -146,10 +146,7 @@ let lower_tuple_method context ~item ~code ~trait ~name ~elements =
         Emit_c.Ir_builder.start state.builder next_block)
       elements;
     emit_tuple_return state (Use (Constant (Bool true))))
-  else if
-    (Well_known.is Ordered trait && name = "compare")
-    || (Well_known.is Hash trait && name = "tiebreak")
-  then
+  else if Well_known.is Ordered trait && name = "compare" then
     let other_place = Lowering.read_through_view state second_place in
     let ordering_ty = Ground.Named { path = Well_known.make_path Ordering; arguments = [] } in
     let last_index = List.length elements - 1 in

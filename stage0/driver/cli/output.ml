@@ -105,25 +105,26 @@ let make_rule ~left ~middle ~right =
 let top_rule = make_rule ~left:"┌" ~middle:"┬" ~right:"┐"
 let header_rule = make_rule ~left:"├" ~middle:"┼" ~right:"┤"
 let bottom_rule = make_rule ~left:"└" ~middle:"┴" ~right:"┘"
+let paint color text = match color with Some start -> start ^ text ^ reset_color | None -> text
 
-let make_row ~step ~items ~time =
+let make_row ~color ~step ~items ~time =
   Printf.sprintf "│ %s │ %s │ %s │"
-    (pad_right (cut step step_width) step_width)
-    (pad_left items items_width) (pad_left time time_width)
+    (paint color (pad_right (cut step step_width) step_width))
+    (paint color (pad_left items items_width))
+    (paint color (pad_left time time_width))
 
-let header_row = make_row ~step:"step" ~items:"items" ~time:"time"
+let header_row = make_row ~color:None ~step:"step" ~items:"items" ~time:"time"
 
-let paint_duration_text ~is_colored microseconds text =
-  let color =
-    if not is_colored then None
-    else if microseconds > 10_000_000 then Some "\027[0;31m"
-    else if microseconds > 1_000_000 then Some "\027[0;33m"
-    else None
-  in
-  match color with Some start -> start ^ text ^ reset_color | None -> text
+let find_duration_color ~is_colored microseconds =
+  if not is_colored then None
+  else if microseconds > 10_000_000 then Some "\027[0;31m"
+  else if microseconds > 1_000_000 then Some "\027[0;33m"
+  else None
 
-let paint_duration ~is_colored microseconds =
-  paint_duration_text ~is_colored microseconds (show_duration microseconds)
+let make_timed_row ~is_colored ~step ~items elapsed =
+  make_row
+    ~color:(find_duration_color ~is_colored elapsed)
+    ~step ~items ~time:(show_duration elapsed)
 
 let shows_status output = output.is_terminal && not output.json
 
@@ -161,12 +162,9 @@ let describe_items ~is_running = function
   | Uncounted -> ""
 
 let make_stage_row output stage ~is_running =
-  make_row ~step:stage.activity
+  make_timed_row ~is_colored:output.is_colored ~step:stage.activity
     ~items:(describe_items ~is_running stage.amount)
-    ~time:
-      (let elapsed = read_microseconds () - stage.started in
-       paint_duration_text ~is_colored:output.is_colored elapsed
-         (pad_left (show_duration elapsed) time_width))
+    (read_microseconds () - stage.started)
 
 let open_table output =
   if is_tabled output && not output.is_table_open then begin
@@ -263,5 +261,5 @@ let show_list = function
 module For_testing = struct
   let cut = cut
   let step_width = step_width
-  let paint_duration = paint_duration
+  let make_timed_row = make_timed_row
 end

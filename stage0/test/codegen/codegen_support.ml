@@ -242,7 +242,7 @@ let check_files ~list_diagnostics database files =
       (fun ((file : Path.file), text) ->
         match list_diagnostics database file with
         | [] ->
-            ignore (Core_lint.check_file database file);
+            Core_lint.check_file database file;
             []
         | diagnostics ->
             let source = Source.create ~path:(Path.show_file file) text in

@@ -24,7 +24,7 @@ let () =
   Harness.test "deriving Ordered needs Equal derived too" (fun () ->
       expect_one_diagnostic "type Point(x: Int64)\n  derives Ordered\n" "types.cannot_derive"
         ~says:"needs `Equal` to be derived too");
-  Harness.test "a derived Hash writes tiebreak, so a map key needs no Ordered" (fun () ->
+  Harness.test "a type that derives Hash without Ordered is a map key" (fun () ->
       Support.expect_no_diagnostics ~check:check_bodies
         [
           ( "app.main",
@@ -32,17 +32,10 @@ let () =
             \  | Clubs\n\
             \  | Hearts(rank: Int64)\n\
             \  derives Equal, Hash\n\n\
-             fn order(first: Suit, second: Suit) -> Ordering {\n\
-            \  first.tiebreak(second)\n\
-             }\n\n\
              fn count(table: Map[Suit, Int64]) -> UInt64 {\n\
             \  table.length()\n\
              }\n" );
         ]);
-  Harness.test "a generic type deriving Hash and Ordered keeps tiebreak independent of Ordered"
-    (fun () ->
-      Support.expect_no_diagnostics ~check:check_bodies
-        [ ("app.main", Fixtures.Derive.generic_deriving_hash_and_ordered) ]);
   Harness.test "a derived method's type parameter cannot shadow a type of its module" (fun () ->
       Support.expect_no_diagnostics ~check:check_bodies
         [
