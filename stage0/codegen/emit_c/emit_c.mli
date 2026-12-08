@@ -7,7 +7,7 @@ val make_symbol : Lowered.Item.t -> string
 
 type fragment = Fragment.t
 
-val make_data_fragment : Memory_layout.env -> Lowered.data -> fragment
+val make_data_fragment : Memory_layout.env -> is_read_only:bool -> Lowered.data -> fragment
 
 val make_global_fragment :
   Memory_layout.env -> item:Lowered.Item.t -> ty:Ground.ty -> computed_by:Lowered.Item.t -> fragment

@@ -1924,6 +1924,14 @@ let () =
       expect_untouched recomputed
         ~is_excluded:
           (( = ) (locate (Lowered (Lowered.Item.make_constant (make_main_path "first"))))));
+  Harness.test "an edit to a constant recomputes the code that copies its value" (fun () ->
+      let make_program first =
+        [ ("app.main", "let first: Int64 = " ^ first ^ "\nfn read() -> Int64 { first }\n") ]
+      in
+      expect_included
+        (list_propagated_with_roots ~roots:[ "read" ] ~before:(make_program "1")
+           ~after:(make_program "2"))
+        ~parts:[ make_lowered "read" ]);
   Harness.test "adding a dependency to a manifest fixes the dependent's use of it" (fun () ->
       expect_included
         (lay_out_again ~before:(Support.setup tool_user)

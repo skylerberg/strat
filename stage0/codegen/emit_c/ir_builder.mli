@@ -12,6 +12,7 @@ val lookup_local_type : t -> Lowered.local -> Lowered.ty
 val list_environment : t -> int -> (string * Lowered.ty) list
 val allocate_block : t -> Lowered.block
 val start : t -> Lowered.block -> unit
+val add_reference : t -> Lowered.Item.t -> unit
 val emit : t -> Lowered.statement -> unit
 val finish : t -> Lowered.terminator -> unit
 val run_in_block : t -> Lowered.block -> (unit -> unit) -> unit

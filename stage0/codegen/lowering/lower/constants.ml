@@ -334,43 +334,31 @@ let compile context evaluated =
   | ty, Some value -> Folded { data_item = evaluated; ty; value }
   | ty, None -> Run ty
 
-let write_fully = Well_known.make_path Write_fully
+let rec holds_pointer (layout : Memory_layout.t) =
+  match layout.form with
+  | Scalar (Pointer _ | Nullable_pointer _) -> true
+  | Zero_size | Scalar _ | Tag_only _ -> false
+  | Struct fields ->
+      List.exists (fun (field : Memory_layout.field) -> holds_pointer field.layout) fields
+  | Array { element_layout; _ } -> holds_pointer element_layout
+  | Tagged { variants; _ } ->
+      List.exists (fun (variant : Memory_layout.variant) -> holds_pointer variant.payload) variants
+  | Niche_encoded { dataful; _ } -> holds_pointer dataful.payload
 
-let write_output (state : Lowering.state) output =
-  let builder = state.builder in
-  let int32 = Ground.make_builtin Int32 in
-  let bytes_ty = Storage.make_storage_type (Ground.make_builtin UInt8) in
-  let descriptor = Lowering.allocate_temporary state int32 in
-  Emit_c.Ir_builder.emit builder (Assign (descriptor, Use (Constant (Integer (Int32, Z.one)))));
-  let signature = Definitions.read_signature state.context write_fully in
-  let result =
-    Monomorphic.ground state.context.monomorphic Types.no_substitution signature.output
-  in
-  Targets.lower_item_call state
-    (Lowered.Item.make_code write_fully Ground.no_instantiation)
-    ~signature ~substitution:Types.no_substitution
-    ~arguments:[ (Read, int32, descriptor); (Read, bytes_ty, output) ]
-    ~destination:(Lowering.allocate_temporary state result)
-    ~site:None ()
+let is_copied_into_reads (state : Lowering.state) ty =
+  let layout = Memory_layout.of_type state.context.env ty in
+  layout.size > 0
+  && layout.size <= Memory_layout.by_value_limit
+  && (not (holds_pointer layout))
+  && Lowering.is_trivial state ty
 
-let build_initializer (context : Definitions.context) evaluated : Emit_c.fragment =
-  let (state : Lowering.state), mir, ty =
-    make_evaluated_state ~item:(fun evaluated -> Initializer evaluated) context evaluated
-  in
-  Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder);
-  Lowering.run_in_scope state (fun () ->
-      Mir_form.lower_mir_into state mir { root = Static { item = evaluated; ty }; projections = [] });
-  Lowering.finish_item state ~rest:[] ()
-
-let build_evaluator (context : Definitions.context) evaluated : Emit_c.fragment =
-  let (state : Lowering.state), mir, ty = make_evaluated_state context evaluated in
-  Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder);
-  Lowering.run_in_scope state (fun () ->
-      let place = Lowering.allocate_temporary state ty in
-      Mir_form.lower_mir_into state mir place;
-      let output = Targets.begin_output state in
-      Encoding.encode_call context.env state.builder
-        ~output:(Address { place = output; writable = true })
-        ty place;
-      write_output state output);
-  Lowering.finish_item state ~rest:[] ()
+let lower_read (state : Lowering.state) path substitution : Lowered.place =
+  let item = Targets.make_constant_item state path substitution in
+  match fold_evaluated state.context ~visiting:[] item with
+  | ty, Some value when is_copied_into_reads state ty ->
+      Emit_c.Ir_builder.add_reference state.builder item;
+      let copy = Lowering.allocate_local state (Value ty) in
+      Emit_c.Ir_builder.emit state.builder (Assign (copy, Data { ty; value }));
+      copy
+  | ty, folded ->
+      { root = Static { item; ty; is_read_only = Option.is_some folded }; projections = [] }

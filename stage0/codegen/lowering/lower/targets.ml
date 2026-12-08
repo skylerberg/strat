@@ -452,15 +452,6 @@ let make_constant_item (state : Lowering.state) path substitution =
   in
   Lowered.Item.Constant { path; arguments }
 
-let lower_static_constant (state : Lowering.state) path substitution : Lowered.place =
-  let item = make_constant_item state path substitution in
-  let ty =
-    Monomorphic.ground state.context.monomorphic
-      (Types.substitute_substitution state.frame.code.substitution substitution)
-      (Interface.Definition.read_constant_type state.context.lookups.interface path)
-  in
-  { root = Static { item; ty }; projections = [] }
-
 let pull_loop state ~(option : Ground.ty) ~(call_next : Lowered.place -> unit)
     ~(body : Lowered.place -> unit) =
   Lowering.run_in_scope state (fun () ->

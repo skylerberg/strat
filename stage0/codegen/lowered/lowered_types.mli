@@ -11,7 +11,7 @@ type ty =
   | Trace
 
 type site = { definition : Path.t; offset : int }
-type root = Local of local | Static of { item : Item.t; ty : Ground.ty }
+type root = Local of local | Static of { item : Item.t; ty : Ground.ty; is_read_only : bool }
 
 type place = { root : root; projections : projection list }
 

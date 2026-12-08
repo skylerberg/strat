@@ -92,6 +92,7 @@ let () =
               {
                 item = Lowered.Item.make_constant (Codegen_support.definition "words");
                 ty = Codegen_support.text;
+                is_read_only = true;
               };
           projections = [];
         }
