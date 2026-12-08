@@ -1,6 +1,5 @@
 use codegen.backend
 use codegen.c_compiler
-use codegen.diagnostics
 use codegen.emit_c
 use codegen.ground
 use codegen.lowered
@@ -33,7 +32,7 @@ public type DatabaseCodegenError =
 
 public type DatabaseTestsOutcome =
   | RanTestsInDatabase(records: List[backend.TestRecord], stats: CodegenDatabaseStats)
-  | TestBackendFailed(failure: diagnostics.Failure)
+  | TestBackendFailed(message: String)
   | TestStoreError(error: sqlite.Error)
   | TestEncodeError(error: database.EncodeError)
 
@@ -98,6 +97,10 @@ public opaque type LoadedLoweredState(
   loaded_items: Set[lowered.Item],
   existing_entries_by_owner: Map[UInt64, List[StoredLoweredEntryBlob]],
 )
+
+public fn LoadedLoweredState.loaded_count(self) -> UInt64 {
+  self.loaded_items.length()
+}
 
 type PendingTestRun(
   original_index: UInt64,
@@ -796,24 +799,26 @@ public fn run_tests_in_database(
   declaration_table: names.DeclarationTable,
   default_table: names.DefaultTable,
   mir_table: mir.MirTable,
-  code_backend: mut backend.Backend,
+  code_backend: own backend.Backend,
   compiler: c_compiler.Compiler,
   time_limit_ms: UInt64,
   tests: List[names.DefinitionId],
-  report_progress: (fn(backend.Progress) -> Unit uses generic Granted),
+  report_progress: (fn(Progress) uses generic Granted),
 ) -> DatabaseTestsOutcome
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
+  var local_backend = own code_backend
   let loaded_state = match prepare_backend_in_database(
     mut store,
     session,
-    mut code_backend,
+    mut local_backend,
     build_profile: profile.Profile.Development,
     compiler: compiler,
   ) {
     Ok(state) => own state
     Err(error) => return DatabaseTestsOutcome.TestStoreError(own error)
   }
+  let lowered_loaded = loaded_state.loaded_count()
 
   var stored_test_results: Map[UInt64, List[UInt8]] = Map.with_capacity(tests.length())
   for package_id in session.active_package_ids {
@@ -840,9 +845,23 @@ public fn run_tests_in_database(
   for index, test_id in tests.enumerate() {
     let database_id = lookup_real_db_id(session, test_id)
     if is_deterministic_test(interface_table, test_id) && database_id is Some(test_db_id) {
-      let closure_units = match mut code_backend.collect_test_closure(test_id, report_progress) {
+      let closure_units = match mut local_backend.collect_test_closure(
+        test_id,
+        report_progress: fn(progress) {
+          match progress {
+            Lowered(total) => report_progress(
+              Progress.Items(
+                activity: "lowering",
+                items: total.saturating_subtract(lowered_loaded),
+                stored: Some(lowered_loaded),
+              ),
+            )
+            _ => report_progress(Progress.Building(progress: progress.copy()))
+          }
+        },
+      ) {
         Ok(units) => own units
-        Err(failure) => return DatabaseTestsOutcome.TestBackendFailed(own failure)
+        Err(failure) => return DatabaseTestsOutcome.TestBackendFailed(message: local_backend.describe_failure(failure))
       }
       if own closure_units is Some(units) {
         let uses_seed = units.any(fn(unit) { unit.fragment.reads_seed() })
@@ -903,9 +922,31 @@ public fn run_tests_in_database(
     for run in pending_runs {
       mut pending_test_ids.push(run.test_id)
     }
-    let fresh_records = match mut code_backend.run_tests(time_limit_ms, pending_test_ids, report_progress) {
+    let fresh_records = match mut local_backend.run_tests(
+      time_limit_ms,
+      pending_test_ids,
+      report_progress: fn(progress) {
+        match progress {
+          Lowered(total) => report_progress(
+            Progress.Items(
+              activity: "lowering",
+              items: total.saturating_subtract(lowered_loaded),
+              stored: Some(lowered_loaded),
+            ),
+          )
+          Running(_) => report_progress(
+            Progress.Items(
+              activity: "running tests",
+              items: tests_computed,
+              stored: Some(tests_loaded),
+            ),
+          )
+          _ => report_progress(Progress.Building(progress: progress.copy()))
+        }
+      },
+    ) {
       Ok(results) => own results
-      Err(failure) => return DatabaseTestsOutcome.TestBackendFailed(own failure)
+      Err(failure) => return DatabaseTestsOutcome.TestBackendFailed(message: local_backend.describe_failure(failure))
     }
     for run_index in 0..pending_runs.length() {
       if run_index < fresh_records.length() {
@@ -937,6 +978,22 @@ public fn run_tests_in_database(
         }
       }
     }
+  } else {
+    report_progress(
+      Progress.Items(
+        activity: "lowering",
+        items: local_backend.lowered_entries().length().saturating_subtract(lowered_loaded),
+        stored: Some(lowered_loaded),
+      ),
+    )
+    report_progress(
+      Progress.Items(
+        activity: "running tests",
+        items: 0,
+        stored: Some(tests_loaded),
+      ),
+    )
+    report_progress(Progress.StageEnded)
   }
 
   let lowered_stats = match persist_backend_lowered_in_database(
@@ -946,7 +1003,7 @@ public fn run_tests_in_database(
     declaration_table,
     default_table,
     mir_table,
-    code_backend,
+    local_backend,
     loaded_state,
   ) {
     Ok(stats) => stats
