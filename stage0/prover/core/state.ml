@@ -128,7 +128,7 @@ type passed = {
   passed_place : passed_place option;
   type_ : Types.ty;
   term : Logic.term;
-  is_lent_capture : bool;
+  is_borrowed_capture : bool;
 }
 
 type lambda_code = { code : Prover_tree.body; lambdas : Prover_tree.body array }

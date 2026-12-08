@@ -31,11 +31,11 @@ let check context (mir : Mir.Graph.t) =
               (match elements with
               | Some { element = From_call part; _ } when Types.is_mut body.locals.(part).type_ ->
                   Context.report context
-                    (Lent_element_race
+                    (Borrowed_element_race
                        { at = origin; collection = find_collection_type body ~inside part })
               | Some { element = From_call _ | Sequence_element _; _ } | None -> ());
               match iteration with
-              | Pull _ when Context.is_view context body.locals.(part).type_ ->
+              | Pull _ when Context.may_be_view context body.locals.(part).type_ ->
                   Context.report context
                     (Pulled_view
                        { at = block.terminator_origin; element = body.locals.(part).type_ })

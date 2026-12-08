@@ -23,7 +23,6 @@ type shape =
   | Sum of variant_shape list
   | Array of Ground.ty * int
   | View_pointer of Ground.ty
-  | Mut_pointer of Ground.ty
 
 and variant_shape = { name : string; indirect : bool; fields : (string * member) list }
 
@@ -52,7 +51,6 @@ val create : Libc.system -> compute_shape:(env -> Ground.ty -> shape) -> env
 val by_value_limit : int
 val holds_elements : t -> bool
 val find_view_target : env -> Ground.ty -> Ground.ty option
-val find_mut_target : env -> Ground.ty -> Ground.ty option
 val erase_copied_views : env -> Ground.ty -> Ground.ty
 val system : env -> Libc.system
 val compute_shape : env -> Ground.ty -> shape

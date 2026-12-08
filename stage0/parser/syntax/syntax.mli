@@ -68,8 +68,11 @@ and clause_kind =
   | Ensures of expression
   | Decreases of expression list
   | Modifies of expression list
+  | Views of viewed_target list
   | Cost of cost
   | Clause_error
+
+and viewed_target = { carried_only : bool; path : expression; id : id }
 
 and capability_use = {
   capability : capability_reference;

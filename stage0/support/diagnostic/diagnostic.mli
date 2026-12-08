@@ -200,6 +200,7 @@ module Code : sig
     | Implements_built_in_capability
     | Impl_uses
     | Impl_modifies
+    | Impl_views
     | Unknown_associated_type
     | Unknown_associated_capability
     | Not_a_field_path
@@ -240,9 +241,9 @@ module Code : sig
     | Needs_owned
     | Data_race
     | Borrow_escapes
-    | Needs_lent_mut
     | Task_outlives_view
     | Undeclared_change
+    | Undeclared_view
     | Resized_range
 
   type capabilities =

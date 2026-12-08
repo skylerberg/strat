@@ -153,6 +153,7 @@ and body = {
   is_functional : bool;
   value_type : Types.ty option;
   modifies : Types.modified list;
+  views : Types.viewed list option;
 }
 
 and ghost_definition =
