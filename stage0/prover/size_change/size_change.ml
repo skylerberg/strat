@@ -305,7 +305,7 @@ let classify_holding interface ~heads (root : Types.ty) =
                && (not (Well_known.is_built_from_elements path))
                && List.exists (Path.equal path) visiting ->
             let index = Dynarray.length nodes in
-            Dynarray.add_last nodes (Constant Absent);
+            Dynarray.add_last nodes (Constant (Out_of_reach ty));
             index
         | _ ->
             let index = Dynarray.length nodes in

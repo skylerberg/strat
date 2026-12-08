@@ -147,14 +147,23 @@ let merge ?value_type ~condition
                     values,
                   None ))
         | None -> (
-            match
-              List.find_map
-                (fun (_, (symbolic_state : State.symbolic_state), _) ->
-                  Locals.find_opt id symbolic_state.locals)
+            let values =
+              List.filter_map
+                (fun (on, (symbolic_state : State.symbolic_state), _) ->
+                  Option.map
+                    (fun term -> (on, symbolic_state, term))
+                    (Locals.find_opt id symbolic_state.locals))
                 paths
-            with
-            | Some term -> (term, None)
-            | None -> Facts.raise_bug "a local that no path binds"))
+            in
+            match values with
+            | (_, holding, term) :: _ ->
+                let sort =
+                  match Encoding.find_local_type holding id with
+                  | Some ty -> Encoding.sort_of ty
+                  | None -> ( match term with Logic.Boolean _ -> Logic.Bool | _ -> Logic.Int)
+                in
+                (define "joined" sort values, None)
+            | [] -> Facts.raise_bug "a local that no path binds"))
       keys
   in
   let locals = Locals.map fst joined_locals in

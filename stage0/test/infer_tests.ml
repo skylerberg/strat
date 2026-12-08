@@ -1219,6 +1219,10 @@ let () =
         ~says:"so the base is passed `own`, not `mut`");
   Harness.test "a let cannot be assigned" (fun () ->
       expect_one_diagnostic Fixtures.Infer.assignment_to_a_let "types.not_assignable");
+  Harness.test "a value generic cannot be assigned" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.assignment_to_a_value_generic "types.not_assignable");
+  Harness.test "a variant cannot be assigned" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.assignment_to_a_variant "types.not_assignable");
   Harness.test "a call cannot be assigned" (fun () ->
       expect_one_diagnostic Fixtures.Infer.assignment_to_a_call "types.not_assignable"
         ~says:"Only a place, such as a variable, a field, or an element, can be assigned.");

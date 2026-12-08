@@ -125,6 +125,13 @@ let () =
           (List.mem "package.overlapping_impls"
              (Support.list_codes (check packages (Support.parse_file "app.main"))))
       then Harness.fail "no overlap");
+  Harness.test "two impls of a trait overlap when tuples among their arguments unify" (fun () ->
+      let packages =
+        Support.setup [ ("app.main", Fixtures.Package_checks.impls_of_a_trait_of_unifying_tuples) ]
+      in
+      match Support.list_codes (check packages (Support.parse_file "app.main")) with
+      | [ "package.overlapping_impls" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
   Harness.test "a type's own method cannot share a name with a trait's" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.own_method_named_like_a_trait_method
         "package.method_name_clash");
@@ -179,6 +186,17 @@ let () =
       let packages =
         Support.setup
           [ ("app.main", Fixtures.Package_checks.function_calling_itself_with_a_growing_type) ]
+      in
+      if
+        not
+          (List.mem "package.instantiation_cycle"
+             (Support.list_codes (check packages (Support.parse_file "app.main"))))
+      then Harness.fail "no cycle");
+  Harness.test "generic code that instantiates itself with a tuple of its arguments is an error"
+    (fun () ->
+      let packages =
+        Support.setup
+          [ ("app.main", Fixtures.Package_checks.function_calling_itself_with_a_growing_tuple) ]
       in
       if
         not

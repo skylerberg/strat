@@ -177,7 +177,7 @@ let check_defined (symbolic_state : State.symbolic_state) ~holds_when
 
 let make_type_state (symbolic_state : State.symbolic_state) source (ty : Types.ty) self =
   let substitution =
-    match Encoding.find_visible_type symbolic_state.environment ty with
+    match Encoding.find_type_interface symbolic_state.environment ty with
     | Some (_, substitution) -> substitution
     | None -> Types.no_substitution
   in

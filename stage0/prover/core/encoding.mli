@@ -2,6 +2,9 @@ val find_bounds : Types.ty -> (Z.t * Z.t) option
 val find_float_format : Types.ty -> (int * int) option
 val make_constructor_symbol : Types.ty -> string option -> 'a Logic.Symbol.t
 
+val find_type_interface :
+  State.environment -> Types.ty -> (Types.type_interface * Types.substitution) option
+
 val find_visible_type :
   State.environment -> Types.ty -> (Types.type_interface * Types.substitution) option
 

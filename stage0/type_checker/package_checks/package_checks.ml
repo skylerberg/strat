@@ -105,6 +105,8 @@ let impls_overlap (first : Types.impl_interface) (second : Types.impl_interface)
         Path.equal left.path right.path
         && List.length left.arguments = List.length right.arguments
         && List.for_all2 occurs_in_argument left.arguments right.arguments
+    | Types.Tuple left, Types.Tuple right ->
+        List.length left = List.length right && List.for_all2 unify left right
     | left, right -> Types.equal left right
   and occurs_in_argument left right =
     match (left, right) with
@@ -268,15 +270,15 @@ let grows lookups (start : Path.t) =
         let rec list_targets (type_ : Types.ty) =
           match type_ with
           | Types.Named { path = target; arguments } ->
-              let arguments = list_type_arguments arguments in
               List.concat
                 (List.mapi
                    (fun position argument ->
-                     if mentions argument then
-                       [ ((target, position), argument <> Types.Parameter parameter) ]
-                     else [])
+                     match argument with
+                     | Types.Type argument when mentions argument ->
+                         [ ((target, position), argument <> Types.Parameter parameter) ]
+                     | Types.Type _ | Types.Value _ -> [])
                    arguments)
-              @ List.concat_map list_targets arguments
+              @ List.concat_map list_targets (list_type_arguments arguments)
           | Types.Function { parameters; return_type; _ } ->
               List.concat_map (fun (_, type_) -> list_targets type_) parameters
               @ list_targets return_type
@@ -426,14 +428,11 @@ let check_associated_types (lookups : Lookups.t) ~list_contained (declaration : 
 
 let list_instantiations (key : Names.key) (form : Core.t) =
   let grows = function
-    | Types.Type (Types.Named { arguments; _ }) ->
-        let mentions =
-          Types.exists (function
-            | Types.Parameter { owner; _ } -> Path.equal owner key.path
-            | _ -> false)
-        in
-        List.exists (function Types.Type type_ -> mentions type_ | _ -> false) arguments
-    | _ -> false
+    | Types.Type ((Types.Named _ | Types.Tuple _ | Types.Function _) as constructed) ->
+        Types.exists
+          (function Types.Parameter { owner; _ } -> Path.equal owner key.path | _ -> false)
+          constructed
+    | Types.Type _ | Types.Value _ -> false
   in
   let edges = ref [] in
   Core_walk.walk_definition

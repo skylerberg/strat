@@ -175,6 +175,21 @@ let () =
         "cycle reaching Out_of_reach through back-edge";
       expect_occurrence ~expected:`Absent (classify "CycleAbsentA") "cycle without target";
       expect_occurrence ~expected:`Absent (classify "CycleAbsentB") "cycle without target");
+  Harness.test "classify_holding cannot decide a type that holds itself with other arguments"
+    (fun () ->
+      let text =
+        "type Target(value: Int64)\n\
+         type Box[Element] =\n\
+        \  | Empty\n\
+        \  | Item(value: Element)\n\
+        \  | indirect Holder(inner: Box[Target])\n"
+      in
+      let lookups = make_lookups text in
+      let heads = [ top_path "Target" ] in
+      expect_occurrence ~expected:`Out_of_reach
+        (Size_change.classify_holding lookups.interface ~heads
+           (named_type ~arguments:[ Type (Types.make_builtin Int64) ] "Box"))
+        "Box[Int64], which holds a Box[Target]");
   Harness.test "classify_holding stays linear on dense mutually recursive diamond type graphs"
     (fun () ->
       let buffer = Buffer.create 2048 in
