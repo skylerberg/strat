@@ -127,7 +127,6 @@ type changed = { origin : Source.origin; place : place; is_elements : bool }
 val find_local_name : source_local -> string option
 val extract_operand_type : operand -> Types.ty
 val is_in_sequence : place -> bool
-val list_leading_fields : projection list -> string list
 val append_fields : place -> string list -> place
 val list_mut_provided_places : provided list -> place list
 val list_parameter_arguments : call -> argument list
