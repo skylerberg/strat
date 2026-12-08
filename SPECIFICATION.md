@@ -479,8 +479,8 @@ fn sum_and_difference(left: Int64, right: Int64) -> (Int64, Int64)
 - `view (T1, T2, ...)` normalizes to `(view T1, view T2, ...)`.
 - An anonymous tuple implements `Plain`, `Copyable`, `Storable`, `Equal`,
   `Ordered`, `Encode`, and `Hash` whenever all of its element types do.
-  `Ordered` and `Hash.tiebreak` compare elements lexicographically, and
-  `Hash.hash` hashes each element in order.
+  `Ordered` compares elements lexicographically, and `Hash.hash` hashes
+  each element in order.
 
 ### Recursive types
 
@@ -3146,7 +3146,7 @@ type Priority =
 | Trait | Derived implementation |
 |---|---|
 | `Equal` | Equal variants with equal fields |
-| `Hash` | `hash` hashes the discriminant of a variant, then each field in declaration order. `tiebreak` orders variants in declaration order, then fields in declaration order, each by its own `tiebreak`. Deriving `Hash` derives `Encode` too: `encoding` is the discriminant's encoding of a variant, followed by the concatenated encodings of the fields in declaration order |
+| `Hash` | `hash` hashes the discriminant of a variant, then each field in declaration order. Deriving `Hash` derives `Encode` too: `encoding` is the discriminant's encoding of a variant, followed by the concatenated encodings of the fields in declaration order |
 | `Ordered` | Variants in declaration order, then fields in declaration order |
 | `Default` | For a record, each field's written default, or its type's `default()` for a field without one. The value must meet the type's invariant |
 | `serialization.Serialize` | A record as its fields by name, in declaration order. A variant with no fields as its name, and a variant with fields as a record of them under its name |

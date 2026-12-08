@@ -830,10 +830,13 @@ potential it introduces itself (new values, field writes, and non-amortized
 callees). A non-amortized caller must pay for any potential an amortized
 callee spends, which is zero for a freshly created empty collection.
 
-**There are no expected-time bounds.** A hash map is `O(1)` only on average
-under random-hash assumptions that fail under adversarial input, and formal
-verification of expected bounds remains an open research problem.
-[Maps and sets](#maps-and-sets) guarantee worst-case bounds instead.
+**An expected bound averages over the seed.** A hash map is `O(1)` only on
+average over its hash function, so a function that hashes states a plain
+bound that holds for every seed and a `cost expected` bound on the average
+over every seed that the runtime can draw. The average is proven from the
+plain bound by linearity, with theorems that bound each average, as
+[Maps and sets](#maps-and-sets) does for the number of keys that share a
+home.
 
 | Rule | Reason |
 |---|---|
@@ -1682,29 +1685,35 @@ different versions build together, as Rust's editions allow.
 
 `Map` and `Set` iterate in insertion order until an entry is removed: a
 removal moves the last entry into the removed entry's place, so it costs O(1)
-instead of the O(n) of shifting every later entry. The order never varies from
-run to run, so tests stay deterministic and their results can be cached.
+instead of the O(n) of shifting every later entry. The order depends on no
+hash, so it never varies from run to run, and tests stay deterministic and
+their results can be cached.
 
-**A `Map` resists hash flooding deterministically.** Randomized per-process
-hash seeds vary timing and allocation counts across runs, making tests near
-resource limits flaky. Instead, a key whose 16 probed slots are full moves
-into a balanced tree that belongs to its home slot, sorted by the key's
-64-bit hash and then by `Hash.tiebreak`, guaranteeing an `O(log n)` worst
-case that a `cost` clause can promise. Each tree node stores its entry's
-hash, so a search compares integers and calls `tiebreak` only where two full
-hashes are equal.
+**A `Map` resists hash flooding with a seeded hash.** `core.Hasher` is a
+universal family whose member is chosen by `core.seed()`, which the runtime
+draws when the program starts. A program that does not know the seed cannot
+choose keys that share a home, and
+`universal_hashing.pair_collision_bound` bounds the fraction of seeds under
+which two given keys do. From that bound, the lookups, insertions, and
+removals of a `Map` state `cost expected` bounds: the expected number of
+keys that share a key's home is constant. Their plain bounds hold for every
+seed and are linear in the number of entries. `TRUSS_SEED` makes a run
+repeatable, and allocation counts do not depend on the seed, since both
+lists grow with the number of entries alone.
 
 | Rule | Reason |
 |---|---|
-| `Hash` declares `tiebreak`, a total order that agrees with `Equal`. | With only `==` and a hash, n keys that share one hash value take n comparisons to search, so no deterministic map proves a worst case below O(n). An order breaks the tie. In the standard library only `Map` hashes values, so the order belongs to `Hash`, and `derives Hash` writes both methods. |
+| A `Map` is one list of entries in insertion order and one list of chain heads, a power of two at least the number of entries. Each entry stores its key, its value, its full hash, and a link to the next entry of its chain: that entry's index plus one, or zero at the chain's end. | This is the layout of PHP 7's arrays. A lookup reads one head and walks entries of one dense list, comparing the stored hash before it calls `Equal`. An insertion appends the entry and links it at its head, allocating nothing beyond the amortized growth of the two lists. Growth relinks every entry from its stored hash, so it calls `hash` on no key. |
+| The number of heads is two to the power `home_bits`, and the code computes a home as `hash - ((hash >> home_bits) << home_bits)`. | Proofs state a home as `hash % heads.length()`, the form that the collision bound uses. The prover derives that remainder from the integer meaning of the two shifts, and C compilers turn them into one mask. A remainder by the stored length would be a 64-bit division, and the prover cannot relate `&` on 64-bit integers to `%`. |
+| Keys that share a home are chained, not probed. | The expected length of a chain is the number of keys that share a home, which the pairwise collision bound of a universal family bounds. Linear probing needs 5-independent hashing for an expected constant cost, and the polynomial hash of a string is not 5-independent. |
+| A chain links its entries in decreasing index order. | Each link then names the latest earlier entry of its home, a fact about one entry and the entries between it and its link, which the prover checks without reasoning about reachability. A walk ends because the indices decrease. An insertion appends the latest entry, which becomes the head of its chain. A removal first detaches the last entry, which always heads its chain, then unlinks the removed entry and links the moved one where its new index falls in its chain. |
+| `Map` promises no worst case below linear, and `Hash` declares no order. | With only `==` and a hash, n keys that share a home take n comparisons to search. A worst case of O(log n) needs an order that breaks ties between equal hashes, such as a balanced tree for each crowded home ordered by a method that every key type writes. Such trees make lookups and insertions slower and insertions allocate, to guard against crowding that the seeded hash makes improbable. |
 | `Hash` requires `Encode`, whose `encoding` gives the words that `hash` writes, and whose laws require that the encoding of one key is never a prefix of the encoding of an unequal key. | A hash function, seeded or not, can separate two keys only if they write different words. Before this law, `String` wrote its length after its bytes and `List` before its elements, so the records `("\0", [])` and `("", [0])` of a `String` and a `List[UInt64]` wrote the same words, and a hand-written `hash` could skip a field: such keys collide under every hash function. Distinct encodings alone do not survive concatenation, but prefix-free ones do, so a derived record's encoding is prefix-free when its fields' encodings are. |
 | The laws of `Encode` state that `encoding` agrees with `==` and is injective, and that two encodings that are not identical diverge. They do not state that unequal values diverge. | The prover instantiates a law on each term that matches its trigger. A law whose premise is `!(first == second)` triggers on every `==` between keys, and a proof about a `Map` holds many: each instance unfolds `encodings_diverge` and `starts_with` over two encodings, and simple proofs about the map's index reached the solver's step limit. A law on identical encodings triggers only where a proof compares encodings. The two laws together still give the divergence of unequal values. Each states its condition in its body, not in a `requires`, because a proof of a law assumes its `requires` in every assertion: a disequality of two encodings there made the solver compare the encodings of every pair of variants of a large sum. |
 | `encoding` and its laws belong to `Encode`, a trait of their own. | A recursive type's `encoding` calls `encoding` on its parts, which assumes the laws of their impl. If those laws were `Hash`'s, they would depend on the contract of `hash`, and the contract of `hash` reads `encoding`: a circular proof. `Ordered` and `Equal` are separate traits for the same reason. |
+| `get_mut` and `get_or_insert` return a mutable borrow of a value alone. | The borrow leaves the key, hash, and link of its entry untouched, so the index stays valid whatever the caller writes. |
 | `Hasher.write_bytes` writes the length, then the bytes packed eight to a little-endian word, the last word padded with zeros. `String` encodes its bytes the same way. | The hash spends one multiplication modulo 2^61 - 1 on each 32-bit half of a word. A byte in a word of its own cost two multiplications, one of them on a high half that is always zero. The length keeps the encoding prefix-free: two encodings of different lengths differ in their first word, and two of the same length have the same number of words. |
 | The hasher evaluates one word, or four words, in one step, with powers of the seed's point. | Horner evaluation is one chain of dependent multiplications, each waiting for the reduction before it. A step multiplies the state by a power of the point and each half word by its own power. The products of the half words do not depend on the state: the step sums them in 128 bits and folds the sum below 2^64, then adds the state's product and reduces modulo 2^61 - 1 once, so one multiplication and one reduction wait for the state. A call computes the square of the point, and the powers up to the eighth only for 32 bytes or more, which four-word steps repay. The step computes the same polynomial as Horner evaluation, so `pair_collision_bound`, on which the map's expected costs rest, still holds. |
-| Each home slot has its own overflow tree. | A search walks only the tree of its key's home, whose keys all collide with that key, so its cost depends on how many keys share the home and not on every key that overflowed. Under a seeded hash the expected number of keys that share a home is constant, which an expected cost needs. Growth splits each tree by the one hash bit that separates its two new homes and rebuilds balanced trees from the sorted halves, in time linear in the tree and with no call of `hash` or `tiebreak`, so insertion keeps its amortized cost. |
-| `tiebreak` is not `Ordered.compare`. | `Ordered` gives a type `<` and `sort`, an order that callers observe. A key needs only some order, so a type does not gain `<` to be a key. |
-| `Map` stores keys and values in separate lists. | Returning a mutable borrow of a value (such as from `get_mut` or `get_or_insert`) leaves the key list untouched, preserving the hash index invariant automatically. |
 | `retain` on `Map` and `SortedMap` passes key and value as two parameters. | `Map` has no `Entry` struct to lend, avoiding copies and sharing one callback shape across both map types. |
 
 ### Conventions
