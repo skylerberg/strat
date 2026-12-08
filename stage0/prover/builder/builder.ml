@@ -153,12 +153,12 @@ and list_extended_by (value : Core.expression) =
   | Block body | Provide { body; _ } -> list_extended_by_block body
   | Call called ->
       List.concat_map
-        (fun ({ position; extends_value } : Core.lending_argument) ->
+        (fun ({ position; extends_value } : Core.viewed_argument) ->
           match List.nth called.arguments position with
           | { value = Value expression; _ } when extends_value ->
               expression.id :: list_extended_by expression
           | { value; _ } -> list_extended_temporaries value)
-        called.lending_arguments
+        called.viewed_arguments
   | _ -> []
 
 and list_extended_by_base (base : Core.place) =
@@ -669,10 +669,10 @@ and lower_callee builder (callee : Core.callee) : Mir.callee option =
 and lower_call builder (called : Core.call) ~node ~origin : Mir.call option =
   let* callee = lower_callee builder called.callee in
   let* arguments = In_order.run_arguments builder called (plan_argument builder) in
-  let* lent_captures = lend_modified_captures builder called in
-  Some { Mir.callee; arguments = arguments @ lent_captures; node; origin }
+  let* borrowed_captures = borrow_modified_captures builder called in
+  Some { Mir.callee; arguments = arguments @ borrowed_captures; node; origin }
 
-and lend_modified_captures builder (called : Core.call) =
+and borrow_modified_captures builder (called : Core.call) =
   let rec list_modified_captures (written : Core.expression) =
     match written.kind with
     | Lambda { captures; _ } ->
@@ -683,15 +683,15 @@ and lend_modified_captures builder (called : Core.call) =
     | Convert { conversion = Widen; value = converted } -> list_modified_captures converted
     | _ -> []
   in
-  let lend ((capture : Core.capture), origin) lent =
-    let* lent = lent in
+  let borrow ((capture : Core.capture), origin) borrowed =
+    let* borrowed = borrowed in
     let* value =
       lower_operand builder Mut
         (Place (Local { local = capture.local; type_ = capture.type_; origin }))
     in
-    Some ({ Mir.mode = Mut; value; function_ = None; is_lent_capture = true } :: lent)
+    Some ({ Mir.mode = Mut; value; function_ = None; is_borrowed_capture = true } :: borrowed)
   in
-  List.fold_right lend
+  List.fold_right borrow
     (List.concat_map
        (fun ({ value; _ } : Core.argument) ->
          match value with Value written -> list_modified_captures written | Place _ -> [])
@@ -700,7 +700,8 @@ and lend_modified_captures builder (called : Core.call) =
 
 and plan_argument builder ({ mode; value } : Core.argument) =
   In_order.map
-    (fun (value, function_) : Mir.argument -> { mode; value; function_; is_lent_capture = false })
+    (fun (value, function_) : Mir.argument ->
+      { mode; value; function_; is_borrowed_capture = false })
     (In_order.evaluate_operand_with builder
        (fun () ->
          match value with
@@ -851,7 +852,7 @@ and collect_owned_bindings (pattern : Core.pattern) : Core.local list =
 and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Core.arm list) :
     Mir.operand option =
   let origin = node.origin in
-  let scrutinee_values, scrutinee_lends =
+  let scrutinee_values, scrutinee_loans =
     Emitter.run_in_scrutinee_frame builder (fun () ->
         let* scrutinee_values =
           In_order.run builder
@@ -880,7 +881,7 @@ and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Cor
   let result = allocate_value_local ?final_return builder node in
   let unmatched_ends = ref [] in
   let lower_case (arm : Core.arm) : Prover_tree.case =
-    let scope = Emitter.make_arm_scope ~scrutinee:scrutinee_lends in
+    let scope = Emitter.make_arm_scope ~scrutinee:scrutinee_loans in
     let deferred_locals =
       if Option.is_some arm.guard then
         List.concat
@@ -938,7 +939,7 @@ and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Cor
           in
           (tests, guard))
     in
-    unmatched_ends := Emitter.list_unmatched_ends scope ~scrutinee:scrutinee_lends arm.origin;
+    unmatched_ends := Emitter.list_unmatched_ends scope ~scrutinee:scrutinee_loans arm.origin;
     let bind_owned_alternative patterns =
       List.iter2
         (fun pattern (scrutinee : Scrutinee.t) ->
@@ -1150,13 +1151,13 @@ and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
                                  origin = pattern.origin;
                                };
                            function_ = None;
-                           is_lent_capture = false;
+                           is_borrowed_capture = false;
                          };
                          {
                            mode = Read;
                            value = lower_pattern_constant pattern value;
                            function_ = None;
-                           is_lent_capture = false;
+                           is_borrowed_capture = false;
                          };
                        ];
                      node = pattern.id;
@@ -1583,7 +1584,7 @@ and lower_elements_loop ?matched builder ~origin ~(pattern : Core.pattern)
 and lower_loop_element builder (element : Core.place) ~mode ~count :
     (Mir.place * Prover_tree.elements) option =
   let from_call part =
-    match find_lent_place builder part with
+    match find_borrowed_collection builder part with
     | Some collection ->
         Some
           ( Emitter.make_local_place part,
@@ -1629,7 +1630,7 @@ and lower_loop_element builder (element : Core.place) ~mode ~count :
       raise_bug
         "a loop over elements that are neither borrowed by a call nor elements of a sequence"
 
-and find_lent_place builder part =
+and find_borrowed_collection builder part =
   List.find_map
     (fun (statement : Prover_tree.statement) ->
       match statement.kind with

@@ -90,7 +90,7 @@ let check_body context (actions : Actions.t) moves =
     (fun local (info : Mir.local_info) ->
       match info.kind with
       | Source { local = core; _ } -> Context.Local_table.replace mir_local core local
-      | Temporary | Lent _ -> ())
+      | Temporary | Alias -> ())
     actions.body.locals;
   let is_live_after ({ block; index } : Actions.position) core =
     match Context.Local_table.find_opt mir_local core with
@@ -221,7 +221,7 @@ let check_body context (actions : Actions.t) moves =
     | None, Some (place, holder), _ -> report_mut_borrow_conflict ~at ~place ~holder ~verb
     | None, None, (place, loan, is_through_view) :: _ ->
         Context.report context
-          (Mutated_while_lent (find_loan context ~at loan ~is_through_view place ~verb))
+          (Mutated_while_borrowed (find_loan context ~at loan ~is_through_view place ~verb))
     | None, None, [] ->
         List.iter
           (fun ((holder : Place.root), viewed) ->
