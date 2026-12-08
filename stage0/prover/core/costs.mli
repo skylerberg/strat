@@ -15,7 +15,11 @@ val list_stated_bounds : Types.cost list -> Language.Metric.t -> Types.cost_boun
 val find_stated_operand : Types.cost list -> Language.Metric.t -> Logic.term option
 val bound : Logic.term -> Logic.term
 val units : Logic.term -> Logic.term
-val reduce_constants : Logic.term -> Logic.term
+
+val substitute_integer_constants :
+  find_definition:(Logic.term -> Logic.term option) -> Logic.term -> Logic.term
+
+val reduce_constants : find_definition:(Logic.term -> Logic.term option) -> Logic.term -> Logic.term
 val since : start:Logic.term -> Logic.term -> Logic.term
 
 val find_cost_bound :

@@ -155,6 +155,7 @@ val nest_under_conditions : term list -> term
 val is_matchable : term -> bool
 val disjunction : term list -> term
 val truncated_divide : term -> term -> term
+val evaluate_integer : find_definition:(term -> term option) -> term -> Z.t option
 val truncated_remainder : term -> term -> term
 val integer_of_bits : is_signed:bool -> width:int -> term -> term
 val mentions : symbol list -> term -> bool

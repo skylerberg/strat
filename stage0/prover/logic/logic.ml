@@ -567,6 +567,52 @@ let truncated_divide left right =
 
 let truncated_remainder left right = subtract left (multiply right (truncated_divide left right))
 
+let rec evaluate_integer ~find_definition term =
+  let evaluate = evaluate_integer ~find_definition in
+  let evaluate_all arguments =
+    List.fold_right
+      (fun argument values ->
+        match (evaluate argument, values) with
+        | Some value, Some values -> Some (value :: values)
+        | _ -> None)
+      arguments (Some [])
+  in
+  match term with
+  | Integer value -> Some value
+  | Symbol (Constant _) -> Option.bind (find_definition term) evaluate
+  | Operation (Negate, [ value ]) -> Option.map Z.neg (evaluate value)
+  | Operation (Add, arguments) -> Option.map (List.fold_left Z.add Z.zero) (evaluate_all arguments)
+  | Operation (Multiply, arguments) ->
+      Option.map (List.fold_left Z.mul Z.one) (evaluate_all arguments)
+  | Operation (Subtract, arguments) -> (
+      match evaluate_all arguments with
+      | Some (first :: rest) -> Some (List.fold_left Z.sub first rest)
+      | Some [] | None -> None)
+  | Operation (Div, [ dividend; divisor ]) -> (
+      match (evaluate dividend, evaluate divisor) with
+      | Some dividend, Some divisor when Z.sign dividend >= 0 && Z.sign divisor > 0 ->
+          Some (Z.div dividend divisor)
+      | _ -> None)
+  | Operation (Ite, [ condition; then_; else_ ]) ->
+      Option.bind (evaluate_boolean ~find_definition condition) (fun holds ->
+          evaluate (if holds then then_ else else_))
+  | _ -> None
+
+and evaluate_boolean ~find_definition term =
+  let compare holds left right =
+    match (evaluate_integer ~find_definition left, evaluate_integer ~find_definition right) with
+    | Some left, Some right -> Some (holds (Z.compare left right))
+    | _ -> None
+  in
+  match term with
+  | Boolean value -> Some value
+  | Operation (Less, [ left; right ]) -> compare (fun order -> order < 0) left right
+  | Operation (Less_equal, [ left; right ]) -> compare (fun order -> order <= 0) left right
+  | Operation (Greater, [ left; right ]) -> compare (fun order -> order > 0) left right
+  | Operation (Greater_equal, [ left; right ]) -> compare (fun order -> order >= 0) left right
+  | Operation (Equal, [ left; right ]) -> compare (fun order -> order = 0) left right
+  | _ -> None
+
 let integer_of_bits ~is_signed ~width bits =
   let unsigned = Operation (Bv2nat, [ bits ]) in
   if is_signed then
