@@ -1415,7 +1415,87 @@ let number_symbols query =
     rendered_bytes = 0;
   }
 
-let show_query query =
+exception Diagnostic_stop
+
+let diagnostic_printer =
+  {
+    render_symbol = show_symbol;
+    render_sort = render_smt_sort ~render_named:show_sort;
+    name_binder = (fun _ name -> show_symbol name);
+    list_triggers = (fun _ _ _ -> []);
+  }
+
+let show_term_prefix ~max term =
+  let buffer = Buffer.create 1024 in
+  (try
+     print_term diagnostic_printer []
+       (fun text ->
+         Buffer.add_string buffer text;
+         if Buffer.length buffer > max then raise Diagnostic_stop)
+       term
+   with Diagnostic_stop -> ());
+  Buffer.contents buffer
+
+let measure_dag term =
+  let sizes = Hashtbl.create 4096 in
+  let rec size term =
+    match Hashtbl.find_opt sizes term with
+    | Some known -> known
+    | None ->
+        let total = ref 1.0 in
+        ignore
+          (map_children
+             (fun child ->
+               total := !total +. size child;
+               child)
+             term);
+        Hashtbl.replace sizes term !total;
+        !total
+  in
+  let tree = size term in
+  (Hashtbl.length sizes, tree)
+
+let has_diagnosed = Atomic.make false
+
+let diagnose_oversized query =
+  if Atomic.compare_and_set has_diagnosed false true then begin
+    let out = Printf.eprintf in
+    out "DIAGNOSTIC oversized query: %d declarations, %d facts\n" (List.length query.declarations)
+      (List.length query.facts);
+    out "DIAGNOSTIC callstack:\n%s\n" (Printexc.raw_backtrace_to_string (Printexc.get_callstack 60));
+    let measured =
+      List.mapi (fun index fact -> (Printf.sprintf "fact %d" index, fact)) query.facts
+      @ [ ("goal", query.goal) ]
+      @ List.filter_map
+          (function
+            | Definition { symbol; body; _ } -> Some ("definition " ^ show_symbol symbol, body)
+            | _ -> None)
+          query.declarations
+    in
+    let measured =
+      List.map
+        (fun (label, term) ->
+          let distinct, tree = measure_dag term in
+          (label, term, distinct, tree))
+        measured
+    in
+    let ranked = List.sort (fun (_, _, _, a) (_, _, _, b) -> compare b a) measured in
+    List.iteri
+      (fun rank (label, term, distinct, tree) ->
+        if rank < 12 then
+          out "DIAGNOSTIC %s: distinct nodes %d, tree nodes %.0f\n" label distinct tree;
+        if rank < 4 then out "DIAGNOSTIC %s prefix:\n%s\n" label (show_term_prefix ~max:12000 term))
+      ranked;
+    out "DIAGNOSTIC goal prefix:\n%s\n%!" (show_term_prefix ~max:6000 query.goal)
+  end
+
+let rec show_query query =
+  try show_query_unguarded query
+  with Compiler_bug.Bug _ as error ->
+    diagnose_oversized query;
+    raise error
+
+and show_query_unguarded query =
   let numbering = number_symbols query in
   let render_assertion term =
     let buffer = Buffer.create 128 in
