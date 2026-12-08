@@ -1,0 +1,183 @@
+name: Release
+run-name: "Release: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (for example v0.1.0)
+        required: true
+        type: string
+      bootstrap:
+        description: Bootstrap compiler (stage0 or an existing release tag such as v0.1.0)
+        required: false
+        default: stage0
+        type: string
+      skip_proofs:
+        description: Skip proofs during the stage2 release build
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  DUNE_CACHE: enabled
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-latest
+          - target: macos-arm64
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - id: config
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+            bootstrap="${{ inputs.bootstrap }}"
+            skip_proofs="${{ inputs.skip_proofs }}"
+          else
+            tag="${{ github.ref_name }}"
+            bootstrap="stage0"
+            skip_proofs="false"
+          fi
+          if [ -z "$tag" ]; then
+            echo "release tag is empty" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "bootstrap=${bootstrap}" >> "$GITHUB_OUTPUT"
+          echo "skip_proofs=${skip_proofs}" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/z3
+
+      - name: Configure C compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            echo "TRUSS_CC=$(xcrun --find clang)" >> "$GITHUB_ENV"
+            echo "TRUSS_CFLAGS=-isysroot $(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+          elif command -v clang >/dev/null 2>&1; then
+            echo "TRUSS_CC=clang" >> "$GITHUB_ENV"
+          fi
+
+      - id: opam
+        if: steps.config.outputs.bootstrap == 'stage0'
+        uses: ./.github/actions/opam
+
+      - if: steps.config.outputs.bootstrap == 'stage0'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/dune
+          key: dune-${{ steps.opam.outputs.key }}-${{ github.sha }}
+          restore-keys: dune-${{ steps.opam.outputs.key }}-
+
+      - name: Build stage1 compiler with stage0
+        if: steps.config.outputs.bootstrap == 'stage0'
+        run: |
+          set -euo pipefail
+          opam exec -- dune build ./stage0/driver/truss/truss.exe
+          ./_build/default/stage0/driver/truss/truss.exe build \
+            --dev --skip-proofs --no-server \
+            -C stage1/toolchain/driver \
+            -o "$RUNNER_TEMP/truss-stage1"
+
+      - id: bootstrap
+        if: steps.config.outputs.bootstrap != 'stage0'
+        uses: ./.github/actions/truss-bootstrap
+        with:
+          tag: ${{ steps.config.outputs.bootstrap }}
+
+      - name: Build stage1 compiler with saved release
+        if: steps.config.outputs.bootstrap != 'stage0'
+        run: |
+          set -euo pipefail
+          "${{ steps.bootstrap.outputs.truss }}" build \
+            --dev --skip-proofs \
+            -C stage1/toolchain/driver \
+            -o "$RUNNER_TEMP/truss-stage1"
+
+      - name: Build release compiler and package archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.config.outputs.tag }}"
+          package_name="truss-${tag}-${{ matrix.target }}"
+          stage_dir="$RUNNER_TEMP/package/${package_name}"
+          rm -rf "$stage_dir"
+          mkdir -p "${stage_dir}/bin" "${stage_dir}/share/truss"
+          if [ "${{ steps.config.outputs.skip_proofs }}" = "true" ]; then
+            "$RUNNER_TEMP/truss-stage1" build --skip-proofs \
+              -C stage1/toolchain/driver \
+              -o "${stage_dir}/bin/truss"
+          else
+            "$RUNNER_TEMP/truss-stage1" build \
+              -C stage1/toolchain/driver \
+              -o "${stage_dir}/bin/truss"
+          fi
+          rm -rf "${stage_dir}/bin/truss.dSYM"
+          while IFS= read -r file; do
+            destination="${stage_dir}/share/truss/${file}"
+            mkdir -p "$(dirname "$destination")"
+            cp "$file" "$destination"
+          done < <(find standard -type f -name '*.truss' ! -name '*.tests.truss' ! -path '*/.*' ! -path '*/_build/*' | LC_ALL=C sort)
+          smoketest_dir="$RUNNER_TEMP/smoketest"
+          rm -rf "$smoketest_dir"
+          cp -R stage1/smoketest "$smoketest_dir"
+          env -u TRUSS_STANDARD "${stage_dir}/bin/truss" test -C "$smoketest_dir"
+          env -u TRUSS_STANDARD "${stage_dir}/bin/truss" run -C "$smoketest_dir"
+          tar -czf "$RUNNER_TEMP/${package_name}.tar.gz" -C "$RUNNER_TEMP/package" "$package_name"
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: truss-${{ matrix.target }}
+          path: ${{ runner.temp }}/truss-${{ steps.config.outputs.tag }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: ${{ runner.temp }}/release
+          merge-multiple: true
+
+      - name: Generate checksums and publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          cd "$RUNNER_TEMP/release"
+          LC_ALL=C sha256sum truss-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          release_args=(
+            "$tag"
+            --repo "${{ github.repository }}"
+            --title "$tag"
+            --generate-notes
+          )
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            release_args+=(--target "${{ github.sha }}")
+          fi
+          gh release create "${release_args[@]}" truss-*.tar.gz SHA256SUMS
