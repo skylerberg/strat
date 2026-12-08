@@ -2604,13 +2604,21 @@ fn build_name_kind(
       Local(id) => if was_local_hole(form.tables_with_holes, id) {
         core.ExpressionKind.Todo
       } else {
-        core.ExpressionKind.Use(
-          place: core.Place.Local(
-            local: core.Local.Declared(origin: id, name: head.name.syntax.text.copy()),
-            value_type: read_local_type(form.tables.local_types, id),
-            origin: core.Origin.Written(node_id: value.id),
-          ),
+        let local_type = read_local_type(form.tables.local_types, id)
+        let local_place = core.Place.Local(
+          local: core.Local.Declared(origin: id, name: head.name.syntax.text.copy()),
+          value_type: local_type.copy(),
+          origin: core.Origin.Written(node_id: value.id),
         )
+        let place = match types.find_mut_inner(local_type) {
+          Some(inner) => core.Place.Deref(
+            base: own local_place,
+            value_type: inner.copy(),
+            origin: core.Origin.Written(node_id: value.id),
+          )
+          None => own local_place
+        }
+        core.ExpressionKind.Use(place: own place)
       }
       LawParameter(index) => match form.law_parameters.get(index) {
         Some(entry) => core.ExpressionKind.Use(
@@ -2662,7 +2670,24 @@ fn build_name_kind(
           ),
         )
       }
-      ResultValue => core.ExpressionKind.Result
+      ResultValue => match env.output {
+        Some(output) if types.is_mut(output) => {
+          let raw = make_synthetic_expression(
+            mut form.next_node_id,
+            core.Origin.Written(node_id: value.id),
+            output,
+            core.ExpressionKind.Result,
+          )
+          core.ExpressionKind.Use(
+            place: core.Place.Deref(
+              base: core.Place.Temporary(expression: own raw),
+              value_type: types.strip_mut(output).copy(),
+              origin: core.Origin.Written(node_id: value.id),
+            ),
+          )
+        }
+        _ => core.ExpressionKind.Result
+      }
       Visited => core.ExpressionKind.Visited
       _ => Panic.crash("Infer: ${show_node_id(value.id.number())} is not a value and has no core node")
     }
@@ -2802,18 +2827,32 @@ fn build_index_kind(
         )
       }
       _ => match find_call(form.tables.elaborations, value.id.number()).copy() {
-        Some(call) => build_call_kind(
-          mut form,
-          declaration_table,
-          member_table,
-          default_table,
-          intrinsic_table,
-          interface_table,
-          env,
-          value,
-          call,
-          function_value: None,
-        )
+        Some(call) => {
+          let kind = build_call_kind(
+            mut form,
+            declaration_table,
+            member_table,
+            default_table,
+            intrinsic_table,
+            interface_table,
+            env,
+            value,
+            call,
+            function_value: None,
+          )
+          if types.is_mut(call.callee_result) && !types.is_mut(read_expression_type(form.tables.types, value)) {
+            let call_origin = compute_expression_origin(value, kind)
+            let call_expr = make_synthetic_expression(
+              mut form.next_node_id,
+              call_origin,
+              call.callee_result,
+              own kind,
+            )
+            core.ExpressionKind.Use(place: make_place(own call_expr))
+          } else {
+            own kind
+          }
+        }
         None => match types.find_sequence_element(read_expression_type(form.tables.types, base)) {
           Some(element) => {
             let built_base = make_place(build_expression(
@@ -2956,8 +2995,43 @@ fn build_specification_call(
       Panic.crash("Infer: `identical` does not have two arguments")
     }
     Final => if arguments.length() == 1 {
-      core.ExpressionKind.Final(
-        value: build_expression(
+      let argument = arguments[0].value
+      let borrowed_operand: Option[core.Expression] = match argument.syntax {
+        ValueName(name) => match resolve.find_head(form.resolved, expression: argument) {
+          Some(head) => match head.target {
+            ResultValue => match env.output {
+              Some(output) => Some(make_synthetic_expression(
+                mut form.next_node_id,
+                core.Origin.Written(node_id: argument.id),
+                output,
+                core.ExpressionKind.Result,
+              ))
+              None => Panic.crash("Infer: `final(result)` where nothing is returned")
+            }
+            Local(id) if types.is_mut(read_local_type(form.tables.local_types, id)) => {
+              let local_type = read_local_type(form.tables.local_types, id)
+              Some(make_synthetic_expression(
+                mut form.next_node_id,
+                core.Origin.Written(node_id: argument.id),
+                local_type,
+                core.ExpressionKind.Use(
+                  place: core.Place.Local(
+                    local: core.Local.Declared(origin: id, name: name.syntax.text.copy()),
+                    value_type: local_type.copy(),
+                    origin: core.Origin.Written(node_id: argument.id),
+                  ),
+                ),
+              ))
+            }
+            _ => None
+          }
+          None => None
+        }
+        _ => None
+      }
+      let operand = match own borrowed_operand {
+        Some(built) => own built
+        None => build_expression(
           mut form,
           declaration_table,
           member_table,
@@ -2965,9 +3039,10 @@ fn build_specification_call(
           intrinsic_table,
           interface_table,
           env,
-          arguments[0].value,
-        ),
-      )
+          argument,
+        )
+      }
+      core.ExpressionKind.Final(value: own operand)
     } else {
       Panic.crash("Infer: `final` does not have one argument")
     }
@@ -5744,17 +5819,21 @@ fn build_pattern_kind(
   match written.syntax {
     Wildcard => core.PatternKind.Wildcard
     Binding(bound) => match recorded {
-      Some(BindingPattern(local, is_var, mode)) => core.PatternKind.Bind(
-        local: core.Local.Declared(origin: local, name: bound.syntax.text.copy()),
-        is_var: is_var,
-        mode: mode,
-        may_alias: form_binding_may_alias(
-          form.bounds,
-          interface_table,
-          mode,
-          pattern_type,
-        ),
-      )
+      Some(BindingPattern(local, is_var, mode, is_mut_borrow)) => {
+        let effective_mode = if is_mut_borrow { language.Mode.Own } else { mode }
+        core.PatternKind.Bind(
+          local: core.Local.Declared(origin: local, name: bound.syntax.text.copy()),
+          is_var: is_var,
+          mode: effective_mode,
+          may_alias: !is_mut_borrow
+            && form_binding_may_alias(
+              form.bounds,
+              interface_table,
+              effective_mode,
+              pattern_type,
+            ),
+        )
+      }
       _ => Panic.crash("Infer: ${show_node_id(written.id.number())} is a pattern the checker did not record")
     }
     QualifiedConstant(_) => match recorded {
