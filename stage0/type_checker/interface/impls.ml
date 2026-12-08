@@ -1110,6 +1110,12 @@ and combine_modifies ~(declared : Types.signature option) ~(stated : Types.signa
       @ List.filter (fun (part : Types.modified) -> not (is_stated part.position)) declared.modifies
   | None -> stated.modifies
 
+and combine_views ~(declared : Types.signature option) ~(stated : Types.signature) =
+  match (stated.views, declared) with
+  | Some _, _ -> stated.views
+  | None, Some declared -> declared.views
+  | None, None -> None
+
 and read_signature lookups (path : Path.t) =
   let ( let* ) = Option.bind in
   match path with
@@ -1129,6 +1135,7 @@ and read_signature lookups (path : Path.t) =
             uses = stated.uses;
             costs = stated.costs;
             modifies = combine_modifies ~declared ~stated;
+            views = combine_views ~declared ~stated;
           }
       in
       let uses =
@@ -1296,6 +1303,11 @@ let has_property property lookups ~list_bounds type_ =
 let is_copyable = has_property Copyable
 let is_plain = has_property Plain
 let is_view = has_property View
+
+let may_be_view lookups ~list_bounds type_ =
+  Properties.decide_view_free lookups ~list_bounds ~normalize:(normalize lookups ~list_bounds) type_
+  = Fails
+
 let holds_mut = has_property Holds_mut
 let holds_function = has_property Holds_function
 
