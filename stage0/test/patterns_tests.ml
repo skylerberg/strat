@@ -177,4 +177,6 @@ let () =
       expect_one_diagnostic Fixtures.Patterns.anonymous_tuple_rest "types.arity");
   Harness.test "an unreachable arm in a transparent proof fn is reported once" (fun () ->
       expect_one_diagnostic Fixtures.Patterns.transparent_proof_fn_unreachable_arm
-        "patterns.unreachable_arm")
+        "patterns.unreachable_arm");
+  Harness.test "a record pattern over a mutable borrow cannot fail" (fun () ->
+      expect_fine Fixtures.Patterns.let_destructuring_a_mutable_borrow)

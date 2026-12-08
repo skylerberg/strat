@@ -3417,3 +3417,10 @@ let () =
       expect_one_diagnostic Fixtures.Infer.cursor_bound_by_let_iterated "types.wrong_mode");
   Harness.test "a `for` loop cannot advance a read-only cursor parameter" (fun () ->
       expect_one_diagnostic Fixtures.Infer.read_only_cursor_parameter_iterated "types.wrong_mode")
+
+let () =
+  Harness.test "a field of a view that a call borrows mutably is not assignable" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.field_of_a_view_borrowed_by_a_call_assigned
+        "types.not_assignable");
+  Harness.test "an element of a list that a call borrows mutably is assigned" (fun () ->
+      expect_fine Fixtures.Infer.element_of_a_list_borrowed_by_a_call_assigned)
