@@ -35,14 +35,22 @@ Both executables take the same commands:
 
 | Command | Output |
 |---|---|
-| `print FILE...` | The syntax tree of each file, then its diagnostics with their notes |
-| `tokens FILE...` | The tokens of each file, with their spans, then the lexer's diagnostics |
+| `print FILE...` | The syntax tree of each file that has no diagnostic. For any other file, the code and span of each diagnostic, and the span of each of its notes |
+| `tokens FILE...` | The tokens of each file, with their spans, then the code and span of each of the lexer's diagnostics, and the span of each of its notes |
 | `time ROUNDS FILE...` | For each file, the best time in nanoseconds of lexing it and of parsing its tokens over `ROUNDS` runs, then the sums |
 
 `./compare.sh print` and `./compare.sh tokens` report whether the two
 implementations agree on the whole corpus. To compare them on broken input,
 `tools/mutate_corpus.py` writes mutated copies of the corpus and a list of
 them to pass to both executables.
+
+The two compilers differ in three ways that the comparison leaves out:
+
+| Difference | In the comparison |
+|---|---|
+| stage0 words a diagnostic in its catalog, and stage1 in the pass that reports it | Both programs print a diagnostic's code and spans, and not its message |
+| stage1's parser returns no tree for a file with a syntax error | Both programs print a tree only for a file with no diagnostic |
+| stage0's tree holds the methods and law proofs of a trait or an `impl` apart from its other members | stage1's program prints them after the other members, as stage0's printer does |
 
 ## Updating state
 
@@ -102,11 +110,12 @@ that the program cannot reach:
 python3 -I stage1/tools/find_unused_definitions.py
 ```
 
-The script runs `truss check` on both projects and reads the references
-that the check recorded in their databases: each resolved name, and each
-callee, function value, and constant in a checked body, including its
-contract and invariants. From the references it decides which definitions
-are live:
+The script runs `truss check --skip-proofs` on both projects and reads the
+references that the check recorded in their databases: each resolved name,
+and each callee, function value, and constant in a checked body, including
+its contract and invariants. The prover records no reference, so the script
+skips it, and a proof that fails does not stop the report. From the
+references it decides which definitions are live:
 
 | Definition | Live when |
 |---|---|

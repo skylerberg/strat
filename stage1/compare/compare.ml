@@ -14,16 +14,9 @@ let escape value =
 let show_span (span : Source.span) = Printf.sprintf "%d..%d" span.start span.stop
 
 let show_diagnostic (diagnostic : Diagnostic.t) =
-  let lines =
-    Printf.sprintf "%s %s \"%s\""
-      (Diagnostic.Code.name diagnostic.code)
-      (show_span diagnostic.span) (escape diagnostic.message)
-    :: List.map
-         (fun ((span : Source.span), message) ->
-           Printf.sprintf "  note %s \"%s\"" (show_span span) (escape message))
-         diagnostic.notes
-  in
-  String.concat "\n" lines
+  String.concat "\n"
+    (Printf.sprintf "%s %s" (Diagnostic.Code.name diagnostic.code) (show_span diagnostic.span)
+    :: List.map (fun ((span : Source.span), _) -> "  note " ^ show_span span) diagnostic.notes)
 
 let show_form (form : Token.form) =
   match form with
@@ -85,7 +78,7 @@ let print_file path =
   let file, diagnostics = Parser.parse_source (Source.create ~path text) in
   let diagnostics = List.map (Syntax_catalog.Syntax_diagnostic.render ~text) diagnostics in
   print_string ("== " ^ path ^ "\n");
-  let tree = Syntax_print.show_file file in
+  let tree = if diagnostics = [] then Syntax_print.show_file file else "" in
   if tree <> "" then print_string (tree ^ "\n");
   List.iter (fun diagnostic -> print_string (show_diagnostic diagnostic ^ "\n")) diagnostics
 
