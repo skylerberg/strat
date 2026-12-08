@@ -13,39 +13,54 @@ type term =
   | Implies of term * term
   | Call of int * term list
 
-val find_first_origin : Mir.t -> Source.origin
-val prepend : Mir.statement list -> Mir.t -> Mir.t
-val declare_ghost : ?initial:int -> Mir.t -> Mir.t * int
-val formula : ?arity:int -> Mir.body -> origin:Source.origin -> term -> Mir.formula
-val generated : Source.origin -> Mir.ghost_reason
-val assign : int -> Mir.formula -> Mir.statement
+val find_first_origin : Prover_tree.t -> Source.origin
+val prepend : Prover_tree.statement list -> Prover_tree.t -> Prover_tree.t
+val declare_ghost : ?initial:int -> Prover_tree.t -> Prover_tree.t * int
+val formula : ?arity:int -> Prover_tree.body -> origin:Source.origin -> term -> Prover_tree.formula
+val generated : Source.origin -> Prover_tree.ghost_reason
+val assign : int -> Prover_tree.formula -> Prover_tree.statement
 
 val choose :
-  int -> condition:Mir.formula -> witness:Mir.formula -> Mir.ghost_reason -> Mir.statement
+  int ->
+  condition:Prover_tree.formula ->
+  witness:Prover_tree.formula ->
+  Prover_tree.ghost_reason ->
+  Prover_tree.statement
 
-val assert_ : Mir.formula -> Mir.ghost_reason -> Mir.statement
+val assert_ : Prover_tree.formula -> Prover_tree.ghost_reason -> Prover_tree.statement
 
 val define_ghost_function :
   ?parameter_types:Types.ty list ->
   ?result_type:Types.ty ->
-  Mir.t ->
-  Mir.ghost_definition ->
-  Mir.t * int
+  Prover_tree.t ->
+  Prover_tree.ghost_definition ->
+  Prover_tree.t * int
 
-val find_measure : Mir.statement -> Mir.formula
-val lift_formula : Mir.formula -> parameters:string list -> Mir.formula * Types.ty list
-val is_conditional : Mir.statement -> bool
-val is_while : Mir.statement -> bool
-val is_fork : Mir.statement -> bool
-val is_return : Mir.statement -> bool
-val find_source_local : Mir.body -> string -> Mir.local
-val find_statement : (Mir.statement -> bool) -> Mir.t -> Mir.statement
-val find_returned_origin : Mir.t -> Source.origin
+val find_measure : Prover_tree.statement -> Prover_tree.formula
+
+val lift_formula :
+  Prover_tree.formula -> parameters:string list -> Prover_tree.formula * Types.ty list
+
+val is_conditional : Prover_tree.statement -> bool
+val is_while : Prover_tree.statement -> bool
+val is_fork : Prover_tree.statement -> bool
+val is_return : Prover_tree.statement -> bool
+val find_source_local : Prover_tree.body -> string -> Mir.local
+val find_statement : (Prover_tree.statement -> bool) -> Prover_tree.t -> Prover_tree.statement
+val find_returned_origin : Prover_tree.t -> Source.origin
 
 val rewrite_first :
-  (Mir.statement -> bool) -> (Mir.statement -> Mir.statement list) -> Mir.t -> Mir.t
+  (Prover_tree.statement -> bool) ->
+  (Prover_tree.statement -> Prover_tree.statement list) ->
+  Prover_tree.t ->
+  Prover_tree.t
 
-val append_to_then : Mir.statement list -> Mir.statement -> Mir.statement
-val append_to_loop_body : Mir.statement list -> Mir.statement -> Mir.statement
-val add_loop_clause : Mir.loop_clause -> Mir.statement -> Mir.statement
-val append_to_branches : Mir.statement list -> Mir.statement -> Mir.statement
+val append_to_then : Prover_tree.statement list -> Prover_tree.statement -> Prover_tree.statement
+
+val append_to_loop_body :
+  Prover_tree.statement list -> Prover_tree.statement -> Prover_tree.statement
+
+val add_loop_clause : Prover_tree.loop_clause -> Prover_tree.statement -> Prover_tree.statement
+
+val append_to_branches :
+  Prover_tree.statement list -> Prover_tree.statement -> Prover_tree.statement

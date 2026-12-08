@@ -21,16 +21,9 @@ type target =
   | Function_value
   | Intrinsic of { operation : Intrinsic.operation; type_arguments : Types.argument list }
 
-type t = {
-  target : target;
-  group_member : Path.t option;
-  is_lending : bool;
-  uses : Types.capability_set;
-}
+type t = { target : target; group_member : Path.t option; uses : Types.capability_set }
 
-val resolve :
-  State.symbolic_state -> 'operand Mir.target -> is_lending:bool -> uses:Types.capability_set -> t
-
+val resolve : State.symbolic_state -> 'operand Mir.target -> uses:Types.capability_set -> t
 val may_abort : State.environment -> definition -> bool
 val find_parameter_type : State.environment -> t -> int -> Types.ty option
 
@@ -39,4 +32,4 @@ val find_callback :
   t ->
   int ->
   known:(int * Logic.term) list ->
-  (State.source * State.symbolic_state * Mir.callback) option
+  (State.source * State.symbolic_state * Prover_tree.callback) option

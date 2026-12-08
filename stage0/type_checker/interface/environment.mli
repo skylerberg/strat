@@ -68,6 +68,7 @@ type type_facts = {
   copyable : requirement;
   plain : requirement;
   view : exposure;
+  holds_mut : exposure;
   holds_function : exposure;
   contains : (Types.ty * occurrence) list;
 }

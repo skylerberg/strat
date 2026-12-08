@@ -44,15 +44,22 @@ let classify_keyword_operand resolved tables operand =
   | Some _ -> Temporary
   | None -> if is_place resolved tables operand then Place else Temporary
 
-let rec is_lent resolved (tables : Tables.t) (value : Syntax.expression) =
+let is_mut_typed (tables : Tables.t) (value : Syntax.expression) =
+  match tables.types.(value.id) with Some type_ -> Types.is_mut type_ | None -> false
+
+let rec is_mut_borrow resolved (tables : Tables.t) (value : Syntax.expression) =
+  is_mut_typed tables value
+  ||
   match value.kind with
   | Call _ -> (
-      match Tables.find_call tables value.id with Some call -> call.is_lending | None -> false)
-  | Member (base, _) | Parenthesized base -> is_lent resolved tables base
+      match Tables.find_call tables value.id with
+      | Some call -> Types.is_mut call.callee_result
+      | None -> false)
+  | Member (base, _) | Parenthesized base -> is_mut_borrow resolved tables base
   | Bracket (base, _) when resolved.Resolve.brackets.(value.id) <> Some Type_arguments ->
-      is_lent resolved tables base
+      is_mut_borrow resolved tables base
   | Mode (_, inner) when Option.is_some (find_keyword_operation inner) ->
-      is_lent resolved tables inner
+      is_mut_borrow resolved tables inner
   | _ -> false
 
 let rec is_plain_string_literal (value : Syntax.expression) =
@@ -86,13 +93,18 @@ let rec is_part_of_view tables (value : Syntax.expression) =
   | _ -> false
 
 let is_borrowed resolved tables (value : Syntax.expression) =
-  is_place resolved tables value || is_plain_string_literal value || is_lent resolved tables value
-  || is_in_sequence resolved value || is_part_of_view tables value
+  (not (is_mut_typed tables value))
+  && (is_place resolved tables value || is_plain_string_literal value
+     || is_mut_borrow resolved tables value
+     || is_in_sequence resolved value || is_part_of_view tables value)
 
 let classify_scrutinee_mode resolved tables (scrutinee : Syntax.expression) : Language.Mode.t =
   match scrutinee.kind with
   | Mode (Own, inner) when Option.is_none (find_keyword_operation inner) -> Own
   | Mode (Mut, inner) when Option.is_none (find_keyword_operation inner) -> Mut
+  | Mode (Mut, _) when is_mut_typed tables scrutinee -> Mut
   | _ ->
-      if is_reached_through_view tables scrutinee || is_borrowed resolved tables scrutinee then Read
+      if is_mut_typed tables scrutinee then Read
+      else if is_reached_through_view tables scrutinee || is_borrowed resolved tables scrutinee then
+        Read
       else Own

@@ -11,6 +11,7 @@ type owned_scrutinee = { scrutinee : Mir.source_local; is_part : bool }
 type decided_type = {
   plain : bool Lazy.t;
   view : bool Lazy.t;
+  holds_mut : bool Lazy.t;
   holds_function : bool Lazy.t;
   holds_array : bool Lazy.t;
 }
@@ -45,6 +46,7 @@ let decide context (type_ : Types.ty) =
         {
           plain = lazy (Interface.Impls.is_plain interface ~list_bounds type_);
           view = lazy (Interface.Impls.is_view interface ~list_bounds type_);
+          holds_mut = lazy (Interface.Impls.holds_mut interface ~list_bounds type_);
           holds_function = lazy (Interface.Impls.holds_function interface ~list_bounds type_);
           holds_array = lazy (Interface.Impls.holds_array interface type_);
         }
@@ -55,6 +57,7 @@ let decide context (type_ : Types.ty) =
 let holds_array context type_ = Lazy.force (decide context type_).holds_array
 let is_plain context type_ = Lazy.force (decide context type_).plain
 let is_view context type_ = Lazy.force (decide context type_).view
+let holds_mut context type_ = Lazy.force (decide context type_).holds_mut
 let holds_function context type_ = Lazy.force (decide context type_).holds_function
 
 let holds_function_accepting context stored type_ =
@@ -91,7 +94,7 @@ let list_modified_parts context (callee : Mir.callee) position (argument_type : 
     (place : Place.t) =
   let interface = context.lookups.interface in
   match
-    Call_edges.list_callee_modified_parts
+    Mir.Callee.list_callee_modified_parts
       ~read_signature:(Interface.Impls.read_signature interface)
       interface Types.no_substitution callee position
   with
@@ -192,7 +195,7 @@ let note_owned_scrutinee context (body : Mir.Graph.body) ~bound ~(viewed : Mir.p
              && List.for_all
                   (function
                     | Mir.Field _ | Tuple_element _ | Variant_field _ -> true
-                    | Element _ | Range _ -> false)
+                    | Element _ | Range _ | Deref -> false)
                   viewed.projections ->
           Local_table.replace context.owned_scrutinees binding
             { scrutinee; is_part = viewed.projections <> [] }
@@ -223,6 +226,7 @@ let collect context (mir : Mir.Graph.t) ~mode_keywords =
         match info.kind with
         | Source { local = core; mode; is_var; is_binding = true }
           when not (List.mem local body.captures) ->
+            let mode = if Types.is_mut info.type_ then Language.Mode.Mut else mode in
             Local_table.replace context.binding_modes core mode;
             Local_table.replace context.types core info.type_;
             if is_var then context.mutable_locals <- core :: context.mutable_locals

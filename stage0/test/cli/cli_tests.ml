@@ -1895,7 +1895,7 @@ let () =
       in
       expect_read lines ~reader:"demo.four" ~parts:[ "checked body" ] ~reads:"interface"
         ~of_:"demo.double";
-      expect_read lines ~reader:"demo.four" ~parts:[ "proof" ] ~reads:"MIR of the contract"
+      expect_read lines ~reader:"demo.four" ~parts:[ "proof" ] ~reads:"prover tree of the contract"
         ~of_:"demo.double");
   test "dependencies list the parts of other definitions that a definition reads" (fun () ->
       let lines =

@@ -1,5 +1,8 @@
 val find_induction_bound : State.symbolic_state -> State.ranked_value list -> Logic.term option
-val enter_definition : State.symbolic_state -> parameters:Mir.parameter list -> State.symbolic_state
+
+val enter_definition :
+  State.symbolic_state -> parameters:Prover_tree.parameter list -> State.symbolic_state
+
 val read_induction_bound : State.symbolic_state -> Logic.term option
 
 val makes_inductive_values :
@@ -50,12 +53,12 @@ val reject_uncompared_recursion :
   State.symbolic_state -> Obligation.location -> Path.t option -> unit
 
 val reject_recursion_through_higher_order_argument :
-  State.symbolic_state -> Obligation.location -> Mir.statement -> unit
+  State.symbolic_state -> Obligation.location -> Prover_tree.statement -> unit
 
 type loop_measure = { read : State.symbolic_state -> Logic.term list; at_head : Logic.term list }
 
-val find_written_measures : Mir.loop_clause list -> Mir.formula list option
-val read_measures : State.symbolic_state -> Mir.formula list -> Logic.term list
+val find_written_measures : Prover_tree.loop_clause list -> Prover_tree.formula list option
+val read_measures : State.symbolic_state -> Prover_tree.formula list -> Logic.term list
 
 val make_comparison_measure :
   State.symbolic_state ->
@@ -64,7 +67,7 @@ val make_comparison_measure :
 
 val read_loop_measure :
   ?implicit:(State.symbolic_state -> Logic.term list) ->
-  Mir.loop_clause list ->
+  Prover_tree.loop_clause list ->
   head:State.symbolic_state ->
   loop_measure option
 

@@ -220,11 +220,6 @@ let compute_test_keys snapshot database =
         (fun test ->
           match lookups.read_test_key (Lowering.make_root test) with
           | Ok _ -> ()
-          | Error (Unsupported unsupported) ->
-              failwith
-                (Printf.sprintf "%s has no key: %s" (Path.show test)
-                   (Catalog.Codegen_description.describe_failure ~show_file:Path.show_file
-                      (Unsupported { construct = unsupported.construct; location = None })))
           | Error (Todo_types _) ->
               failwith
                 (Printf.sprintf "%s has no key: it reaches a type defined as todo" (Path.show test)))

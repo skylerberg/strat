@@ -519,7 +519,7 @@ let check_with walk (lookups : Lookups.t) (key : Names.key) =
           | Let { pattern; else_ = None; _ } | For { pattern; _ } -> report_refutable pattern
           | Let { else_ = Some _; _ }
           | Evaluate _ | Assign _ | Compound_assign _ | While _ | Concurrent _ | Proof _ | Assert _
-          | Yield _ ->
+            ->
               ());
     };
   List.rev_map (fun diagnostic -> Catalog.Inference diagnostic) !diagnostics
@@ -529,3 +529,16 @@ let check_contract lookups key (form : Core.t) =
 
 let check_body lookups key (body : Core.block) =
   check_with (fun visit -> Core_walk.walk_block visit body) lookups key
+
+let check_proof_blocks lookups key (body : Core.block) =
+  check_with
+    (fun visit ->
+      Core_walk.walk_block
+        {
+          Core_walk.ignore_all with
+          statement =
+            (fun (node : Core.statement) ->
+              match node.kind with Proof nested -> Core_walk.walk_block visit nested | _ -> ());
+        }
+        body)
+    lookups key

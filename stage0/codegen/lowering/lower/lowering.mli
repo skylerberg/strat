@@ -9,8 +9,6 @@ type loop = {
   break_depth : int;
 }
 
-type lending = { site : Lowered.operand }
-
 type frame = {
   code : Definitions.code;
   mutable self_place : Lowered.place option;
@@ -31,7 +29,6 @@ and mir_frame = {
   flags : (Moves.path * Lowered.place) list;
   mutable move_state : Moves.state;
   mutable move_state_at_return : Moves.state option;
-  lending : lending option;
   mutable block : Mir.Graph.block;
 }
 
@@ -69,12 +66,6 @@ val ground : state -> Types.ty -> Ground.ty
 val is_trivial : state -> Ground.ty -> bool
 val is_zero_size : state -> Ground.ty -> bool
 val make_site : state -> Source.Definition_span.t -> Lowered.site
-
-type unsupported = { construct : Catalog.Codegen.construct; at : Lowered.site option }
-
-exception Unsupported of unsupported
-
-val raise_unsupported : ?at:Lowered.site -> Catalog.Codegen.construct -> 'a
 val require_written : state -> Definitions.written
 val quote_span : state -> Source.Definition_span.t -> string
 val lookup_innermost_scope : state -> scope

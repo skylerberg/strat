@@ -52,6 +52,9 @@ let () =
       expect_failure_saying
         "it reads `core.seed()`, which the runtime draws when the program starts"
         (prove_with_running Fixtures.Evaluate.assertion_reading_the_seed));
+  Codegen_support.test
+    "a field default that reads the seed is computed when the program starts, and is not reported"
+    (fun () -> expect_proven (prove_with_running Fixtures.Evaluate.field_default_reading_the_seed));
   Codegen_support.test "a template check whose code has errors is not run" (fun () ->
       let database =
         Codegen_support.make_database

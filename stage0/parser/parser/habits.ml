@@ -95,11 +95,12 @@ let report_as_conversion cursor ~(as_token : Token.t) ~(target : Syntax.type_exp
   | Path_type { path = { modules = []; last = { text = "Float64"; _ }; _ }; arguments = []; _ } ->
       report_float Float64
   | Type_error -> Cursor.report cursor as_token.span As_unknown_conversion
-  | Path_type _ | Self_type _ | Associated _ | Function_type _ | Tuple_type _ | View_type _ ->
+  | Path_type _ | Self_type _ | Associated _ | Function_type _ | Tuple_type _ | View_type _
+  | Mut_type _ ->
       report Library_conversion
 
 let report_elif cursor ~(elif_token : Token.t) = Cursor.report cursor elif_token.span Elif
 let report_loop cursor ~(loop_token : Token.t) = Cursor.report cursor loop_token.span Loop_keyword
 
-let report_constant_keyword cursor ~(token : Token.t) ~reserved =
-  Cursor.report cursor token.span (Constant_keyword { word = Token.spell_reserved reserved })
+let report_constant_keyword cursor ~(token : Token.t) ~word =
+  Cursor.report cursor token.span (Constant_keyword { word })

@@ -1,6 +1,6 @@
 let make_generated_state context ~item ~definition ~substitution =
   Lowering.enter_item context ~item
-    (Definitions.make_unwritten_code ~definition ~substitution ~result:(Returns Types.unit))
+    (Definitions.make_unwritten_code ~definition ~substitution ~result:Types.unit)
 
 let choose_result_place state result_ty =
   match Lowering.find_result_place state with
@@ -67,8 +67,7 @@ let build_entry context (item : Lowered.Item.t) (impl_method : Lowered.Item.impl
     match method_signature.receiver with Some (mode, _) -> mode | None -> Read
   in
   let result_ty =
-    Monomorphic.ground context.monomorphic Types.no_substitution
-      (Types.extract_result_type capability_signature.output)
+    Monomorphic.ground context.monomorphic Types.no_substitution capability_signature.output
   in
   Targets.lower_item_call state
     (Lowered.Item.make_code path { Ground.no_instantiation with type_arguments })
@@ -80,7 +79,7 @@ let build_entry context (item : Lowered.Item.t) (impl_method : Lowered.Item.impl
     ~site:None ();
   Emit_c.Ir_builder.build state.builder
     (Lowering.finish_function state
-       ~returns:(capability_signature.output <> Returns Never)
+       ~returns:(capability_signature.output <> Never)
        ~first:[ evidence ]
        ~rest:(List.filter_map (fun ((arrives, _), _, _) -> arrives) parameter_places)
        ())
@@ -134,8 +133,7 @@ let build_locked_entry context (item : Lowered.Item.t) ~capability ~name : Emit_
          })
   in
   let result_ty =
-    Monomorphic.ground context.monomorphic Types.no_substitution
-      (Types.extract_result_type capability_signature.output)
+    Monomorphic.ground context.monomorphic Types.no_substitution capability_signature.output
   in
   call_tasks Tasks_lock;
   Emit_c.Ir_builder.emit builder
@@ -152,7 +150,7 @@ let build_locked_entry context (item : Lowered.Item.t) ~capability ~name : Emit_
   call_tasks Tasks_unlock;
   Emit_c.Ir_builder.build state.builder
     (Lowering.finish_function state
-       ~returns:(capability_signature.output <> Returns Never)
+       ~returns:(capability_signature.output <> Never)
        ~first:[ evidence ]
        ~rest:(List.filter_map (fun ((arrives, _), _, _) -> arrives) parameter_places)
        ())
@@ -315,11 +313,7 @@ let build_program_main context (item : Lowered.Item.t) main_path : Emit_c.fragme
   state.evidence <-
     list_real_implementations state ~user:"main"
       (Definitions.list_evidence state.context Types.no_substitution signature.uses);
-  let exit_ty =
-    match signature.output with
-    | Returns ty -> Monomorphic.ground context.monomorphic Types.no_substitution ty
-    | _ -> Definitions.raise_bug "main lends"
-  in
+  let exit_ty = Monomorphic.ground context.monomorphic Types.no_substitution signature.output in
   let exit = Lowering.allocate_temporary state exit_ty in
   Targets.lower_item_call state
     (Lowered.Item.make_code main_path Ground.no_instantiation)

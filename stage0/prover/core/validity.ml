@@ -16,7 +16,8 @@ let private_state =
       })
 
 let type_declarations :
-    (State.source * Mir.type_clauses option Lazy.t) option Tables.Path_table.t Private_state.key =
+    (State.source * Prover_tree.type_clauses option Lazy.t) option Tables.Path_table.t
+    Private_state.key =
   Private_state.make_key (fun () -> Tables.Path_table.create 16)
 
 let list_valid_at (query : Query.t) term =
@@ -165,11 +166,13 @@ let note_place (symbolic_state : State.symbolic_state) ~node ~origin value =
     end
   end
 
-let read_specification ?holds_when (symbolic_state : State.symbolic_state) (formula : Mir.formula) =
+let read_specification ?holds_when (symbolic_state : State.symbolic_state)
+    (formula : Prover_tree.formula) =
   State.run_as_specification ?holds_when symbolic_state (fun specification ->
       symbolic_state.environment.read_formula specification formula ~arguments:[])
 
-let check_defined (symbolic_state : State.symbolic_state) ~holds_when (formula : Mir.formula) =
+let check_defined (symbolic_state : State.symbolic_state) ~holds_when
+    (formula : Prover_tree.formula) =
   ignore (read_specification ~holds_when symbolic_state formula)
 
 let make_type_state (symbolic_state : State.symbolic_state) source (ty : Types.ty) self =
@@ -197,8 +200,8 @@ let find_type_declaration (environment : State.environment) (ty : Types.ty) =
                     ( source,
                       lazy
                         (Option.map
-                           (fun ({ form; _ } : Mir.type_clauses Mir.sourced) -> form)
-                           (Mir.read_type_clauses environment.lookups.mir path)) ))
+                           (fun ({ form; _ } : Prover_tree.type_clauses Mir.sourced) -> form)
+                           (Prover_tree.read_type_clauses environment.lookups.mir path)) ))
                   (Contracts.find_source environment.lookups path)
             | _ -> None
           in
@@ -210,15 +213,16 @@ let find_type_clauses (environment : State.environment) ty =
   Option.bind (find_type_declaration environment ty) (fun (source, clauses) ->
       Option.map (fun clauses -> (source, clauses)) (Lazy.force clauses))
 
-let list_invariants (clauses : Mir.loop_clause list) =
+let list_invariants (clauses : Prover_tree.loop_clause list) =
   List.filter_map
-    (function Mir.Invariant { clause; _ } -> Some clause | Decreases _ | Cost _ -> None)
+    (function Prover_tree.Invariant { clause; _ } -> Some clause | Decreases _ | Cost _ -> None)
     clauses
 
 let find_invariants (environment : State.environment) (ty : Types.ty) =
   match find_type_clauses environment ty with
   | Some (source, { invariants = _ :: _ as invariants; _ }) ->
-      Some (source, List.map (fun (invariant : Mir.requirement) -> invariant.clause) invariants)
+      Some
+        (source, List.map (fun (invariant : Prover_tree.requirement) -> invariant.clause) invariants)
   | _ -> None
 
 let is_among (ty : Types.ty) types = List.exists (Types.equal ty) types

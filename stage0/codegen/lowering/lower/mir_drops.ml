@@ -100,7 +100,8 @@ let rec drop_path state (path : Moves.path) =
                       | Tuple_element index -> Printf.sprintf ".%d" index
                       | Variant_field { variant; field } -> Printf.sprintf ".(%s).%s" variant field
                       | Element _ -> "[_]"
-                      | Range _ -> "[_.._]")
+                      | Range _ -> "[_.._]"
+                      | Deref -> ".*")
                     path.projections))
       in
       Emit_c.Ir_builder.emit_when state.builder (Holds (Copy flag)) (fun () -> drop_held state path)
@@ -216,9 +217,12 @@ let drop_overwritten state (target : Mir.place) (destination : Lowered.place) ty
   match Moves.find_place_path target with
   | Some path
     when (not (Mir.is_in_sequence target))
-         && Moves.find_status (Mir_places.require_mir_frame state).moves
-              (Mir_places.require_mir_frame state).move_state { path with projections = [] }
-            <> None ->
+         && (Moves.find_status (Mir_places.require_mir_frame state).moves
+               (Mir_places.require_mir_frame state).move_state path
+             <> None
+            || Moves.find_status (Mir_places.require_mir_frame state).moves
+                 (Mir_places.require_mir_frame state).move_state { path with projections = [] }
+               <> None) ->
       drop_path state path
   | _ ->
       if not (Lowering.is_trivial state ty) then
