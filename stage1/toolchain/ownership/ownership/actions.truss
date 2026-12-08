@@ -103,14 +103,7 @@ type BodyActions(
   fork_join_loops: List[ForkJoinLoop],
 )
 
-type Held(views: List[View], mut_sources: List[MutBorrowSource])
-
-fn make_value_held(
-  views: own List[View],
-  mut_sources: own List[MutBorrowSource] = [],
-) -> Held {
-  Held(views: own views, mut_sources: own mut_sources)
-}
+type Held(views: List[View], mut_sources: List[MutBorrowSource] = [])
 
 type Reach =
   | PlaceOf(view_value: View)
@@ -132,6 +125,7 @@ type ActionsBuilder(
   captured: List[core.Local],
   modifying_functions: List[core.Local],
   held: HeldLocals,
+  carried_sources: Map[UInt64, List[View]],
   returned_temporaries: Set[UInt64],
   loop_body_starts: Map[UInt64, UInt64],
   unassigned_locals: List[UInt64],
@@ -180,9 +174,9 @@ fn resolve_alias(aliases: Map[UInt64, mir.Place], place: mir.Place) -> mir.Place
 
 fn merge_held(known: own Held, value: own Held) -> Held {
   var views = own known.views
-  mut views.append_items(value.views)
+  mut views.append(own value.views)
   var mut_sources = own known.mut_sources
-  mut mut_sources.append_items(value.mut_sources)
+  mut mut_sources.append(own value.mut_sources)
   Held(views: views.distinct(), mut_sources: mut_sources.distinct())
 }
 
@@ -398,7 +392,7 @@ fn access_place(
         body,
         place: resolved,
       )
-        || (lends_nothing(
+        || (borrows_nothing(
           mut context,
           interface_table,
           type_value,
@@ -412,8 +406,10 @@ fn access_place(
     None, _ => match resolved.root {
       Constant(..) | Literal(..) => Reach.Views(views: [])
       Local(local) => {
+        let local_info = lookup_local_info(body, local)
         let is_owned_temporary =
-          lookup_local_info(body, local).kind == mir.LocalKind.Temporary
+          local_info.kind == mir.LocalKind.Temporary
+            && !types.is_mut(local_info.local_type)
             && !is_inside_view(
               context.list_bounds,
               mut context.recursion_error,
@@ -423,7 +419,7 @@ fn access_place(
             )
             && match borrowed_as {
               Some(type_value) =>
-                !lends_nothing(mut context, interface_table, type_value)
+                !borrows_nothing(mut context, interface_table, type_value)
                   && !is_view(mut context, interface_table, type_value)
               None => false
             }
@@ -459,6 +455,33 @@ fn list_copy_views(
     place,
     borrowed_as: None,
   ))
+}
+
+fn list_operand_carried_views(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  carried_sources: Map[UInt64, List[View]],
+  body: mir.GraphBody,
+  operand: mir.Operand,
+) -> List[View]
+  uses Panic, RunForever
+{
+  match operand {
+    Borrow(place, ..) | Use(place, ..) | Take(place, ..) => {
+      let resolved = resolve_alias(held.aliases, place)
+      if resolved.root is Local(local) {
+        if carried_sources.get(local) is Some(sources) {
+          return sources.copy()
+        }
+      }
+      match track_place(held.aliases, body, resolved) {
+        Some(tracked) => [View.CopyOfViewIn(place: own tracked)]
+        None => list_copy_views(mut context, interface_table, held, body, place: resolved)
+      }
+    }
+    Immediate(..) => []
+  }
 }
 
 fn access_operand(
@@ -573,7 +596,7 @@ fn is_view_operand(
   uses Panic, RunForever
 {
   match find_operand_type(operand) {
-    Some(type_value) => is_view(mut context, interface_table, type_value)
+    Some(type_value) => may_be_view(mut context, interface_table, type_value)
     None => false
   }
 }
@@ -636,7 +659,7 @@ fn list_given_views(
   }
 }
 
-fn find_lent_place(
+fn find_borrowed_place(
   context: mut CheckContext,
   interface_table: interface.InterfaceTable,
   held: HeldLocals,
@@ -748,12 +771,12 @@ fn result_may_view(
 ) -> Bool
   uses Panic, RunForever
 {
-  (mode != language.Mode.Own && !lends_nothing(
+  (mode != language.Mode.Own && !borrows_nothing(
     mut context,
     interface_table,
     type_value,
   ))
-    || is_view(mut context, interface_table, type_value)
+    || may_be_view(mut context, interface_table, type_value)
 }
 
 fn find_viewable_argument(
@@ -825,12 +848,12 @@ fn evaluate_use(
   match use_entry.operand {
     Some(Use(place, operand_type, origin) | Borrow(place, operand_type, origin, ..) | Take(place, operand_type, origin)) if use_entry.moves => {
       let resolved = resolve_alias(builder.held.aliases, place)
-      let moves_through_non_lent_deref = resolved.projections.any(fn(proj) { proj is Deref })
+      let moves_through_non_borrowed_deref = resolved.projections.any(fn(proj) { proj is Deref })
         && match resolved.root {
-          Local(local) => !moves.is_lent_mut(moves_analysis, local)
+          Local(local) => !moves.is_borrowed_mut(moves_analysis, local)
           Constant(..) | Literal(..) => false
         }
-      if moves_through_non_lent_deref {
+      if moves_through_non_borrowed_deref {
         emit_action(mut builder.written, Action.MoveOutOfBorrow, origin)
         return
       }
@@ -1078,7 +1101,7 @@ fn list_argument_modified_places(
 ) -> List[TrackedPlace]
   uses Panic, RunForever
 {
-  if argument.is_lent_capture {
+  if argument.is_borrowed_capture {
     return [place.copy()]
   }
   match find_modified_parts(
@@ -1174,7 +1197,7 @@ fn emit_call(
       argument.mode,
       operand: argument.value,
     )
-    match find_lent_place(
+    match find_borrowed_place(
       mut context,
       interface_table,
       builder.held,
@@ -1198,7 +1221,7 @@ fn emit_call(
         } else {
           []
         }
-        let access = if argument.is_lent_capture {
+        let access = if argument.is_borrowed_capture {
           ArgumentAccess.ListedByLambda
         } else {
           ArgumentAccess.Passed(mode: argument.mode)
@@ -1224,7 +1247,7 @@ fn emit_call(
   var view_arguments: List[ViewArgument] = []
   for position, argument in call.arguments.enumerate() {
     if is_view_operand(mut context, interface_table, argument.value) {
-      let lent = find_lent_place(
+      let borrowed = find_borrowed_place(
         mut context,
         interface_table,
         builder.held,
@@ -1242,11 +1265,11 @@ fn emit_call(
       )
       var filtered: List[View] = []
       for view_value in own all_views {
-        let matches_lent = match lent, view_value {
-          Some(lent_place), BorrowOf(place) => place == lent_place
+        let matches_borrowed = match borrowed, view_value {
+          Some(borrowed_place), BorrowOf(place) => place == borrowed_place
           _, _ => false
         }
-        if !matches_lent && !is_modifying_function(builder.modifying_functions, extract_viewed_place(view_value)) {
+        if !matches_borrowed && !is_modifying_function(builder.modifying_functions, extract_viewed_place(view_value)) {
           mut filtered.push(own view_value)
         }
       }
@@ -1277,7 +1300,7 @@ fn emit_call(
   for position, argument in parameter_arguments.enumerate() {
     if argument.mode == language.Mode.Mut {
       match
-        find_lent_place(
+        find_borrowed_place(
           mut context,
           interface_table,
           builder.held,
@@ -1310,7 +1333,7 @@ fn emit_call(
             None => [ModifiedPart(place: own place, part_type: own stored_type)]
           }
           for target_part in targets {
-            if is_view(
+            if may_be_view(
               mut context,
               interface_table,
               target_part.part_type,
@@ -1323,7 +1346,7 @@ fn emit_call(
                   other.value,
                 ) {
                   let can_store = match find_operand_type(other.value) {
-                    Some(Function(function_type)) if !is_view(
+                    Some(Function(function_type)) if !may_be_view(
                       mut context,
                       interface_table,
                       function_type.return_type,
@@ -1340,17 +1363,49 @@ fn emit_call(
                         )
                     _ => true
                   }
-                  if can_store {
-                    mut stored_views.append(
-                      list_argument_views(
-                        mut context,
-                        interface_table,
-                        builder.held,
-                        builder.body,
-                        other.mode,
-                        operand: other.value,
-                      ),
+                  if can_store
+                    && can_callee_store_argument(
+                      interface_table,
+                      declaration_table,
+                      member_table,
+                      call.callee,
+                      other.position,
                     )
+                  {
+                    let is_definite_view = match find_operand_type(other.value) {
+                      Some(other_type) => is_view(mut context, interface_table, other_type)
+                        && !is_read_only_self_parameter(
+                          interface_table,
+                          declaration_table,
+                          member_table,
+                          call.callee,
+                          other.position,
+                        )
+                      None => false
+                    }
+                    if is_definite_view {
+                      mut stored_views.append(
+                        list_argument_views(
+                          mut context,
+                          interface_table,
+                          builder.held,
+                          builder.body,
+                          other.mode,
+                          operand: other.value,
+                        ),
+                      )
+                    } else {
+                      mut stored_views.append(
+                        list_operand_carried_views(
+                          mut context,
+                          interface_table,
+                          builder.held,
+                          builder.carried_sources,
+                          builder.body,
+                          operand: other.value,
+                        ),
+                      )
+                    }
                   }
                 }
               }
@@ -1396,31 +1451,145 @@ fn emit_call(
   }
 }
 
+fn extend_mir_place(place: mir.Place, field_path: List[types.FieldIndex]) -> mir.Place {
+  var projections = place.projections.copy()
+  for field in field_path {
+    mut projections.push(mir.Projection.Field(field: field))
+  }
+  mir.Place(root: place.root.copy(), projections: own projections)
+}
+
 fn list_result_views(
   context: mut CheckContext,
   interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  intrinsic_table: names.IntrinsicTable,
   held: HeldLocals,
   body: mir.GraphBody,
   call: mir.Call,
 ) -> List[View]
   uses Panic, RunForever
 {
-  var views: List[View] = []
-  for entry in list_viewable_arguments(
-    mut context,
+  match find_callee_views(
     interface_table,
-    call,
+    declaration_table,
+    member_table,
+    intrinsic_table,
+    call.callee,
   ) {
-    mut views.append(list_argument_views(
-      mut context,
-      interface_table,
-      held,
-      body,
-      entry.mode,
-      operand: entry.value,
-    ))
+    None => {
+      var views: List[View] = []
+      for entry in list_viewable_arguments(
+        mut context,
+        interface_table,
+        call,
+      ) {
+        mut views.append(list_argument_views(
+          mut context,
+          interface_table,
+          held,
+          body,
+          entry.mode,
+          operand: entry.value,
+        ))
+      }
+      views
+    }
+    Some(targets) => {
+      let arguments = mir.list_parameter_arguments(call)
+      var views: List[View] = []
+      for target in targets {
+        if target.position < arguments.length() {
+          let argument = arguments[target.position]
+          if find_operand_type(argument.value) is Some(argument_type) {
+            if target.carried_only {
+              if may_be_view(mut context, interface_table, argument_type) {
+                match argument.value {
+                  Borrow(place, ..) | Use(place, ..) | Take(place, ..) => {
+                    let extended = extend_mir_place(place, target.field_path)
+                    mut views.append(
+                      list_reach_views(
+                        access_place(
+                          mut context,
+                          interface_table,
+                          held,
+                          body,
+                          place: extended,
+                          borrowed_as: None,
+                        ),
+                      ),
+                    )
+                  }
+                  Immediate(..) => {}
+                }
+              }
+            } else if target.field_path.is_empty() {
+              if result_may_view(mut context, interface_table, argument.mode, argument_type) {
+                mut views.append(
+                  list_argument_views(
+                    mut context,
+                    interface_table,
+                    held,
+                    body,
+                    argument.mode,
+                    operand: argument.value,
+                  ),
+                )
+              }
+            } else {
+              let resolved_field = resolve_viewed_field(
+                mut context,
+                interface_table,
+                declaration_table,
+                argument_type,
+                target.field_path,
+              )
+              match argument.value, own resolved_field {
+                Borrow(place, ..) | Use(place, ..) | Take(place, ..), Some(field_type) => {
+                  if result_may_view(mut context, interface_table, argument.mode, field_type) {
+                    let borrowed_as: Option[types.Type] = if argument.mode == language.Mode.Own {
+                      None
+                    } else {
+                      Some(field_type.copy())
+                    }
+                    let extended = extend_mir_place(place, target.field_path)
+                    mut views.append(
+                      list_reach_views(
+                        access_place(
+                          mut context,
+                          interface_table,
+                          held,
+                          body,
+                          place: extended,
+                          borrowed_as: borrowed_as,
+                        ),
+                      ),
+                    )
+                  }
+                }
+                _, _ => {
+                  if result_may_view(mut context, interface_table, argument.mode, argument_type) {
+                    mut views.append(
+                      list_argument_views(
+                        mut context,
+                        interface_table,
+                        held,
+                        body,
+                        argument.mode,
+                        operand: argument.value,
+                      ),
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      views
+    }
   }
-  views
 }
 
 fn list_call_mut_sources(
@@ -1439,7 +1608,7 @@ fn list_call_mut_sources(
   for position, argument in call.arguments.enumerate() {
     if argument.mode == language.Mode.Mut {
       match
-        find_lent_place(
+        find_borrowed_place(
           mut context,
           interface_table,
           held,
@@ -1598,7 +1767,9 @@ fn compute_rvalue_held(
   context: mut CheckContext,
   interface_table: interface.InterfaceTable,
   held: HeldLocals,
+  carried_sources: Map[UInt64, List[View]],
   body: mir.GraphBody,
+  result_type: Option[types.Type],
   value: mir.Rvalue,
 ) -> Held
   uses Panic, RunForever
@@ -1621,13 +1792,13 @@ fn compute_rvalue_held(
               mut combined.append(own mut_sources)
               Held(views: entry.views.copy(), mut_sources: combined.distinct())
             }
-            None => make_value_held([], mut_sources: own mut_sources)
+            None => Held(views: [], mut_sources: own mut_sources)
           }
-          Constant(..) | Literal(..) => make_value_held([], mut_sources: own mut_sources)
+          Constant(..) | Literal(..) => Held(views: [], mut_sources: own mut_sources)
         }
       }
-      _ => make_value_held(
-        list_operand_views(mut context, interface_table, held, body, operand),
+      _ => Held(
+        views: list_operand_views(mut context, interface_table, held, body, operand),
         mut_sources: list_operand_mut_sources(mut context, interface_table, held.aliases, body, operand),
       )
     }
@@ -1635,15 +1806,44 @@ fn compute_rvalue_held(
     | Compare(..)
     | IsVariant(..)
     | FunctionValue(..)
-    | ValueParameter(_) => make_value_held([])
-    Not(operand) | Convert(value: operand, ..) | Copy(value: operand) =>
-      make_value_held(list_operand_views(
+    | ValueParameter(_) => Held(views: [])
+    Not(operand) | Convert(value: operand, ..) =>
+      Held(views: list_operand_views(
         mut context,
         interface_table,
         held,
         body,
         operand,
       ))
+    Copy(value: operand) => {
+      match result_type {
+        Some(type_value) if is_view(mut context, interface_table, type_value) =>
+          Held(views: list_operand_views(mut context, interface_table, held, body, operand))
+        Some(type_value) if may_be_view(mut context, interface_table, type_value) =>
+          Held(
+            views: list_operand_carried_views(
+              mut context,
+              interface_table,
+              held,
+              carried_sources,
+              body,
+              operand,
+            ),
+          )
+        None if is_view_operand(mut context, interface_table, operand) =>
+          Held(
+            views: list_operand_carried_views(
+              mut context,
+              interface_table,
+              held,
+              carried_sources,
+              body,
+              operand,
+            ),
+          )
+        _ => Held(views: [])
+      }
+    }
     Construct(fields, ..) => {
       var views: List[View] = []
       var mut_sources: List[MutBorrowSource] = []
@@ -1676,7 +1876,7 @@ fn compute_rvalue_held(
           operand: element,
         ))
       }
-      make_value_held(own views)
+      Held(own views)
     }
     Tuple(elements) => {
       var views: List[View] = []
@@ -1701,7 +1901,7 @@ fn compute_rvalue_held(
     }
     Lambda(captures, ..) => {
       if captures.is_empty() {
-        make_value_held([])
+        Held(views: [])
       } else {
         var views: List[View] = [
           View.BorrowOf(place: TrackedPlace(root: PlaceRoot.Environment, steps: [])),
@@ -1715,7 +1915,7 @@ fn compute_rvalue_held(
             }
           }
         }
-        make_value_held(own views)
+        Held(own views)
       }
     }
   }
@@ -1733,7 +1933,7 @@ fn emit_bound_value(
   uses Panic, RunForever
 {
   let local_type = lookup_local_info(builder.body, local).local_type.copy()
-  let holds_views = is_view(mut context, interface_table, local_type)
+  let holds_views = may_be_view(mut context, interface_table, local_type)
   let local_holds_mut = holds_mut(mut context, interface_table, local_type)
   let views: List[View] = match value {
     Operand(borrowed) => match borrowed {
@@ -1758,8 +1958,10 @@ fn emit_bound_value(
         mut context,
         interface_table,
         builder.held,
+        builder.carried_sources,
         builder.body,
-        value,
+        result_type: Some(local_type.copy()),
+        value: value,
       ).views
       _ => []
     }
@@ -1767,10 +1969,39 @@ fn emit_bound_value(
       mut context,
       interface_table,
       builder.held,
+      builder.carried_sources,
       builder.body,
-      value,
+      result_type: Some(local_type.copy()),
+      value: value,
     ).views
     _ => []
+  }
+  if !views.is_empty() {
+    let inherited: Option[List[View]] = match value {
+      Operand(Borrow(place, ..) | Use(place, ..) | Take(place, ..)) =>
+        match resolve_alias(builder.held.aliases, place).root {
+          Local(root) => match builder.carried_sources.get(root) {
+            Some(existing) => Some(existing.copy())
+            None => None
+          }
+          Constant(..) | Literal(..) => None
+        }
+      _ => None
+    }
+    let carried: List[View] = match own inherited {
+      Some(existing) => own existing
+      None => {
+        var demoted: List[View] = []
+        for view_value in views {
+          match view_value {
+            BorrowOf(place) => mut demoted.push(View.CopyOfViewIn(place: place.copy()))
+            other => mut demoted.push(other.copy())
+          }
+        }
+        own demoted
+      }
+    }
+    mut builder.carried_sources.insert(local, own carried)
   }
   let aliases_literal = match value {
     Operand(Borrow(place, mode: Read, ..)) => match place.root {
@@ -1793,8 +2024,10 @@ fn emit_bound_value(
       mut context,
       interface_table,
       builder.held,
+      builder.carried_sources,
       builder.body,
-      value,
+      result_type: Some(local_type.copy()),
+      value: value,
     ).mut_sources
     _ => []
   }
@@ -1927,7 +2160,7 @@ fn record_temporary_views(
     Local(local) if place.projections.is_empty() && lookup_local_info(
       builder.body,
       local,
-    ).kind == mir.LocalKind.Temporary && !builder.returned_temporaries.contains(local) && is_view(
+    ).kind == mir.LocalKind.Temporary && !builder.returned_temporaries.contains(local) && may_be_view(
       mut context,
       interface_table,
       lookup_local_info(builder.body, local).local_type,
@@ -2065,8 +2298,8 @@ fn emit_statement(
                   place_uses,
                   all_returned: true,
                 )
-                let held = make_value_held(
-                  list_copy_views(
+                let held = Held(
+                  views: list_copy_views(
                     mut context,
                     interface_table,
                     builder.held,
@@ -2115,8 +2348,10 @@ fn emit_statement(
                   mut context,
                   interface_table,
                   builder.held,
+                  builder.carried_sources,
                   builder.body,
-                  value,
+                  result_type: Some(lookup_local_info(builder.body, local).local_type.copy()),
+                  value: value,
                 )
                 record_temporary_views(
                   mut context,
@@ -2184,12 +2419,22 @@ fn emit_statement(
           )
           emit_mut_borrow_mutations(mut context, interface_table, mut builder, value, origin)
           let resolved_target = resolve_alias(builder.held.aliases, target)
+          let target_type = find_place_type(
+            mut context,
+            interface_table,
+            declaration_table,
+            builder.held.aliases,
+            builder.body,
+            resolved_target,
+          )
           let result = compute_rvalue_held(
             mut context,
             interface_table,
             builder.held,
+            builder.carried_sources,
             builder.body,
-            value,
+            result_type: target_type,
+            value: value,
           )
           match track_place(builder.held.aliases, builder.body, resolved_target) {
             Some(place) => {
@@ -2259,14 +2504,25 @@ fn emit_statement(
             )
             _ => []
           }
-          let held = make_value_held(
-            list_result_views(
+          let views = match target.root {
+            Local(local) if target.projections.is_empty() && may_be_view(
               mut context,
               interface_table,
+              lookup_local_info(builder.body, local).local_type,
+            ) => list_result_views(
+              mut context,
+              interface_table,
+              declaration_table,
+              member_table,
+              intrinsic_table,
               builder.held,
               builder.body,
               call: called,
-            ),
+            )
+            _ => []
+          }
+          let held = Held(
+            views: own views,
             mut_sources: own mut_sources,
           )
           record_temporary_views(
@@ -2377,6 +2633,7 @@ fn emit_return_value(
   moves_analysis: moves.Analysis,
   builder: mut ActionsBuilder,
   returns_to_caller: Bool,
+  has_views_clause: Bool,
   place_uses: List[moves.Use],
   origin: core.Origin,
   returned_value: Option[mir.Operand],
@@ -2399,8 +2656,8 @@ fn emit_return_value(
   }
   if returned_value is Some(value) {
     emit_mut_borrow_operand(mut builder, value)
-    if returns_to_caller && find_operand_type(value) is Some(type_value) {
-      if is_view(mut context, interface_table, type_value) {
+    if (returns_to_caller || has_views_clause) && find_operand_type(value) is Some(type_value) {
+      if may_be_view(mut context, interface_table, type_value) {
         let views = list_operand_views(
           mut context,
           interface_table,
@@ -2410,7 +2667,7 @@ fn emit_return_value(
         )
         emit_action(mut builder.written, Action.ReturnView(views: own views), origin)
       }
-      if holds_mut(mut context, interface_table, type_value) {
+      if returns_to_caller && holds_mut(mut context, interface_table, type_value) {
         let sources = list_operand_mut_sources(
           mut context,
           interface_table,
@@ -2433,6 +2690,7 @@ fn emit_terminator(
   moves_analysis: moves.Analysis,
   builder: mut ActionsBuilder,
   returns_to_caller: Bool,
+  has_views_clause: Bool,
   basic: mir.BasicBlock,
 )
   uses Panic, RunForever
@@ -2477,7 +2735,7 @@ fn emit_terminator(
             builder.body,
             place: cursor,
           )
-          hold_place(mut builder.held, part_place, make_value_held(own views))
+          hold_place(mut builder.held, part_place, Held(own views))
         }
       }
     }
@@ -2487,6 +2745,7 @@ fn emit_terminator(
       moves_analysis,
       mut builder,
       returns_to_caller,
+      has_views_clause,
       place_uses,
       origin,
       value,
@@ -2502,6 +2761,7 @@ fn emit_terminator(
         moves_analysis,
         mut builder,
         returns_to_caller,
+        has_views_clause,
         place_uses,
         origin,
         returned_operand,
@@ -2557,6 +2817,7 @@ fn build_body_actions(
   moves_analysis: moves.Analysis,
   body: mir.GraphBody,
   returns_to_caller: Bool,
+  has_views_clause: Bool,
 ) -> BodyActions
   uses Panic, RunForever
 {
@@ -2578,6 +2839,7 @@ fn build_body_actions(
     captured: own captured,
     modifying_functions: own modifying_functions,
     held: HeldLocals(values: Map.with_capacity(32), aliases: Map.with_capacity(8)),
+    carried_sources: Map.with_capacity(16),
     returned_temporaries: list_returned_temporaries(body),
     loop_body_starts: Map.with_capacity(4),
     unassigned_locals: [],
@@ -2615,6 +2877,7 @@ fn build_body_actions(
       moves_analysis,
       mut builder,
       returns_to_caller,
+      has_views_clause,
       basic,
     )
     mut block_steps.push(own builder.written)

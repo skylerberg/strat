@@ -78,6 +78,7 @@ let rec convert_ty : Ground.ty -> Types.ty = function
           uses = Types.make_capability_set (List.map Types.make_capability function_type.uses);
           costs = [];
           modifies = [];
+          views = None;
           may_modify_captures = false;
         }
 
@@ -213,7 +214,7 @@ let is_header context (ty : Ground.ty) =
 
 let rec compute_shape context env (ty : Ground.ty) =
   match Ground.find_mut ty with
-  | Some inner -> Memory_layout.Mut_pointer inner
+  | Some inner -> (Memory_layout.Scalar (Pointer (Data inner)) : Memory_layout.shape)
   | None -> (
       match Ground.find_viewed ty with
       | Some viewed ->

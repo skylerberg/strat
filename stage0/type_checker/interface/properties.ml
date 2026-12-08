@@ -462,16 +462,21 @@ let decide_property (lookups : Lookups.t) ~list_bounds ~normalize property type_
     (compute_conditions lookups ~facts_of:lookups.read_type_facts ~resolve:normalize ~compute_leaf
        property (normalize type_))
 
-let decide_storable (lookups : Lookups.t) ~list_bounds ~normalize type_ =
+let decide_storable_property (lookups : Lookups.t) ~list_bounds ~normalize property type_ =
   let compute_leaf type_ =
     if has_bound lookups ~list_bounds type_ (Well_known.make_path Storable) then Some [] else None
   in
-  let check property =
-    compute_decision ~is_conjunction:true
-      (compute_conditions lookups ~facts_of:lookups.read_type_facts ~resolve:normalize ~compute_leaf
-         property (normalize type_))
-  in
-  match check View with Holds -> check Holds_mut | (Fails | Depends_on _) as decision -> decision
+  compute_decision ~is_conjunction:true
+    (compute_conditions lookups ~facts_of:lookups.read_type_facts ~resolve:normalize ~compute_leaf
+       property (normalize type_))
+
+let decide_view_free lookups ~list_bounds ~normalize type_ =
+  decide_storable_property lookups ~list_bounds ~normalize View type_
+
+let decide_storable lookups ~list_bounds ~normalize type_ =
+  match decide_view_free lookups ~list_bounds ~normalize type_ with
+  | Holds -> decide_storable_property lookups ~list_bounds ~normalize Holds_mut type_
+  | (Fails | Depends_on _) as decision -> decision
 
 let collect_contents (lookups : Lookups.t) ~normalize type_ =
   walk_contents lookups ~facts_of:lookups.read_type_facts ~resolve:normalize (fst (normalize type_))

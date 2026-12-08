@@ -83,6 +83,7 @@ type builder = {
   captured : Mir.source_local list;
   modifying_functions : Mir.source_local list;
   held : (Mir.local, held) Hashtbl.t;
+  carried_sources : (Mir.local, view list) Hashtbl.t;
   returned_temporaries : Mir.local list;
   loop_body_starts : (Mir.Graph.block, int) Hashtbl.t;
   mutable unassigned_locals : Mir.local list;
@@ -97,7 +98,7 @@ let lookup_local_info (builder : builder) local = builder.body.locals.(local)
 let find_core_local builder (local : Mir.local) =
   match (lookup_local_info builder local).kind with
   | Source { local; _ } -> Some local
-  | Temporary | Lent _ -> None
+  | Temporary | Alias -> None
 
 let union known added = known @ List.filter (fun item -> not (List.mem item known)) added
 
@@ -252,7 +253,7 @@ let access_place builder (place : Mir.place) ~(borrowed_as : Types.ty option) =
       Place_of
         (if
            is_inside_view builder place
-           || (Context.lends_nothing builder.context type_ && not ranges_an_owner)
+           || (Context.borrows_nothing builder.context type_ && not ranges_an_owner)
          then Copy_of_view_in tracked
          else Borrow_of tracked)
   | None, _ -> (
@@ -262,11 +263,12 @@ let access_place builder (place : Mir.place) ~(borrowed_as : Types.ty option) =
           let info = lookup_local_info builder local in
           let is_owned_temporary =
             info.kind = Temporary
+            && (not (Types.is_mut info.type_))
             && (not (is_inside_view builder place))
             &&
             match borrowed_as with
             | Some type_ ->
-                (not (Context.lends_nothing builder.context type_))
+                (not (Context.borrows_nothing builder.context type_))
                 && not (Context.is_view builder.context type_)
             | None -> false
           in
@@ -278,6 +280,19 @@ let access_place builder (place : Mir.place) ~(borrowed_as : Types.ty option) =
           | Some (Alias _) -> raise_bug "an untracked local that names a place"))
 
 let list_copy_views builder place = list_reach_views (access_place builder place ~borrowed_as:None)
+
+let list_operand_carried_views builder (operand : Mir.operand) =
+  match operand with
+  | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> (
+      let resolved = resolve_alias builder place in
+      match resolved.root with
+      | Local local when Hashtbl.mem builder.carried_sources local ->
+          Hashtbl.find builder.carried_sources local
+      | _ -> (
+          match track_place builder resolved with
+          | Some tracked -> [ Copy_of_view_in tracked ]
+          | None -> list_copy_views builder resolved))
+  | Immediate _ -> []
 
 let access_operand builder ~is_use_by_reference (operand : Mir.operand) =
   match operand with
@@ -306,7 +321,7 @@ let find_operand_origin : Mir.operand -> Source.origin option = function
 
 let is_view_operand builder operand =
   match find_operand_type operand with
-  | Some type_ -> Context.is_view builder.context type_
+  | Some type_ -> Context.may_be_view builder.context type_
   | None -> false
 
 let list_operand_views builder operand = list_reach_views (access_value builder operand)
@@ -319,7 +334,7 @@ let list_given_views builder (operand : Mir.operand) =
   | (Use _ | Take _) when not (is_view_operand builder operand) -> []
   | Use _ | Take _ | Borrow _ | Immediate _ -> list_operand_views builder operand
 
-let find_lent_place builder (mode : Language.Mode.t) operand =
+let find_borrowed_place builder (mode : Language.Mode.t) operand =
   match access_argument builder mode operand with
   | Place_of view -> Some (extract_viewed_place view)
   | Views _ -> None
@@ -362,8 +377,8 @@ let list_operand_mut_sources builder (operand : Mir.operand) : mut_source list =
   | Use _ | Borrow _ | Take _ | Immediate _ -> []
 
 let result_may_view builder (mode : Language.Mode.t) type_ =
-  (mode <> Own && not (Context.lends_nothing builder.context type_))
-  || Context.is_view builder.context type_
+  (mode <> Own && not (Context.borrows_nothing builder.context type_))
+  || Context.may_be_view builder.context type_
 
 let find_viewable_argument builder ({ mode; value; _ } : Mir.argument) =
   match find_operand_type value with
@@ -402,14 +417,14 @@ let evaluate builder ~is_returned (use : Moves.use) =
              })
           origin
       in
-      let moves_through_non_lent_deref =
+      let moves_through_untracked_deref =
         List.mem Mir.Deref place.projections
         &&
         match place.root with
-        | Local local -> not (Moves.is_lent_mut builder.moves local)
+        | Local local -> not (Moves.is_borrowed_mut builder.moves local)
         | Constant _ | Literal _ -> true
       in
-      if moves_through_non_lent_deref then emit builder Move_out_of_borrow origin
+      if moves_through_untracked_deref then emit builder Move_out_of_borrow origin
       else
         match (track_place builder place, place.root) with
         | Some ({ root = Constant _; _ } as tracked), _
@@ -475,7 +490,7 @@ let list_modifying_functions builder mode operand =
            (List.map extract_viewed_place (list_argument_views builder mode operand)))
 
 let list_argument_modified builder (call : Mir.call) position (argument : Mir.argument) place =
-  if argument.is_lent_capture then [ place ]
+  if argument.is_borrowed_capture then [ place ]
   else
     match find_modified_parts builder call.callee position argument.value place with
     | Some parts -> List.map fst parts
@@ -514,20 +529,20 @@ let emit_call builder (call : Mir.call) origin =
   let borrowed_arguments =
     List.concat
       (List.mapi
-         (fun position ({ mode; value; is_lent_capture; _ } as argument : Mir.argument) ->
+         (fun position ({ mode; value; is_borrowed_capture; _ } as argument : Mir.argument) ->
            match find_operand_origin value with
            | None -> []
            | Some origin ->
                let modifying_functions = list_modifying_functions builder mode value in
                let passed =
-                 match find_lent_place builder mode value with
+                 match find_borrowed_place builder mode value with
                  | Some place when not (List.mem place modifying_functions) ->
                      let modified =
                        if mode = Mut then
                          list_argument_modified builder call position argument place
                        else []
                      and access : Catalog.Ownership.argument_access =
-                       if is_lent_capture then Listed_by_lambda else Passed mode
+                       if is_borrowed_capture then Listed_by_lambda else Passed mode
                      in
                      [ { place; modified; access; origin; position } ]
                  | Some _ | None -> []
@@ -544,12 +559,12 @@ let emit_call builder (call : Mir.call) origin =
       (List.mapi
          (fun position ({ mode; value; _ } : Mir.argument) ->
            if is_view_operand builder value then
-             let lent = find_lent_place builder mode value in
+             let borrowed = find_borrowed_place builder mode value in
              match
                ( find_operand_origin value,
                  List.filter
                    (fun view ->
-                     Some view <> Option.map (fun place -> Borrow_of place) lent
+                     Some view <> Option.map (fun place -> Borrow_of place) borrowed
                      && not (is_modifying_function builder (extract_viewed_place view)))
                    (list_argument_views builder mode value) )
              with
@@ -562,7 +577,8 @@ let emit_call builder (call : Mir.call) origin =
     emit builder (Arguments { borrowed_arguments; view_arguments }) origin;
   let can_store_in target (other : Mir.operand) =
     match find_operand_type other with
-    | Some (Types.Function stored) when not (Context.is_view builder.context stored.return_type) ->
+    | Some (Types.Function stored) when not (Context.may_be_view builder.context stored.return_type)
+      ->
         Context.holds_function_accepting builder.context stored target
     | _ -> true
   in
@@ -570,7 +586,7 @@ let emit_call builder (call : Mir.call) origin =
     (fun position (argument : Mir.argument) ->
       match argument with
       | { mode = Mut; value = target; _ } -> (
-          match (find_lent_place builder Mut target, find_stored_type builder Mut target) with
+          match (find_borrowed_place builder Mut target, find_stored_type builder Mut target) with
           | Some place, Some stored_type ->
               let targets =
                 match find_modified_parts builder call.callee position target place with
@@ -579,24 +595,30 @@ let emit_call builder (call : Mir.call) origin =
               in
               List.iter
                 (fun (target_place, target_type) ->
-                  if Context.is_view builder.context target_type then
-                    let others =
-                      List.filter
-                        (fun (_, other) ->
-                          other != target && is_view_operand builder other
-                          && can_store_in target_type other)
-                        (list_viewable_arguments builder call)
+                  if Context.may_be_view builder.context target_type then
+                    let stored_views =
+                      List.concat
+                        (List.mapi
+                           (fun other_position (argument : Mir.argument) ->
+                             match find_viewable_argument builder argument with
+                             | Some (other_mode, other)
+                               when other != target && is_view_operand builder other
+                                    && can_store_in target_type other
+                                    && Context.can_callee_store_argument builder.context call.callee
+                                         other_position -> (
+                                 match find_operand_type other with
+                                 | Some other_type
+                                   when Context.is_view builder.context other_type
+                                        && not
+                                             (Context.is_read_only_self_parameter builder.context
+                                                call.callee other_position) ->
+                                     list_argument_views builder other_mode other
+                                 | Some _ | None -> list_operand_carried_views builder other)
+                             | _ -> [])
+                           (Mir.list_parameter_arguments call))
                     in
                     emit builder
-                      (Store
-                         {
-                           place = target_place;
-                           views =
-                             List.concat_map
-                               (fun (mode, other) -> list_argument_views builder mode other)
-                               others;
-                           replaces_root = false;
-                         })
+                      (Store { place = target_place; views = stored_views; replaces_root = false })
                       origin)
                 targets
           | _ -> ())
@@ -612,16 +634,61 @@ let emit_call builder (call : Mir.call) origin =
     call.arguments
 
 let list_result_views builder (call : Mir.call) =
-  List.concat_map
-    (fun (mode, value) -> list_argument_views builder mode value)
-    (list_viewable_arguments builder call)
+  match Context.find_callee_views builder.context call.callee with
+  | None ->
+      List.concat_map
+        (fun (mode, value) -> list_argument_views builder mode value)
+        (list_viewable_arguments builder call)
+  | Some targets ->
+      let arguments = Mir.list_parameter_arguments call in
+      let list_target_views ({ position; field_path; carried_only } : Types.viewed) =
+        match List.nth_opt arguments position with
+        | None -> []
+        | Some ({ mode; value; _ } : Mir.argument) -> (
+            match find_operand_type value with
+            | None -> []
+            | Some argument_type -> (
+                let extend_place (place : Mir.place) =
+                  {
+                    place with
+                    projections =
+                      place.projections @ List.map (fun field -> Mir.Field field) field_path;
+                  }
+                in
+                if carried_only then
+                  if not (Context.may_be_view builder.context argument_type) then []
+                  else
+                    match value with
+                    | Borrow { place; _ } | Use { place; _ } | Take { place; _ } ->
+                        list_reach_views
+                          (access_place builder (extend_place place) ~borrowed_as:None)
+                    | Immediate _ -> []
+                else if field_path = [] then
+                  if result_may_view builder mode argument_type then
+                    list_argument_views builder mode value
+                  else []
+                else
+                  match
+                    (value, Context.resolve_viewed_field builder.context argument_type field_path)
+                  with
+                  | (Borrow { place; _ } | Use { place; _ } | Take { place; _ }), Some field_type ->
+                      if not (result_may_view builder mode field_type) then []
+                      else
+                        let borrowed_as = if mode = Own then None else Some field_type in
+                        list_reach_views (access_place builder (extend_place place) ~borrowed_as)
+                  | _ ->
+                      if result_may_view builder mode argument_type then
+                        list_argument_views builder mode value
+                      else []))
+      in
+      List.concat_map list_target_views targets
 
 let list_call_mut_sources builder (call : Mir.call) : mut_source list =
   List.concat
     (List.mapi
        (fun position ({ mode; value; _ } as argument : Mir.argument) ->
          if mode = Language.Mode.Mut then
-           match find_lent_place builder Mut value with
+           match find_borrowed_place builder Mut value with
            | Some place ->
                List.map
                  (fun modified -> Reborrow { borrowed = modified; is_exact = false })
@@ -678,7 +745,7 @@ let emit_mut_borrow_mutations builder (value : Mir.rvalue) origin =
   | Lambda _ | Value_parameter _ ->
       ()
 
-let compute_rvalue_held builder (value : Mir.rvalue) : held =
+let compute_rvalue_held builder ?result_type (value : Mir.rvalue) : held =
   match value with
   | Operand (Use { place = { root = Local local; projections } as place; _ } as operand)
     when (lookup_local_info builder local).kind = Temporary && not (Mir.is_in_sequence place) -> (
@@ -694,8 +761,16 @@ let compute_rvalue_held builder (value : Mir.rvalue) : held =
         ~mut_sources:(list_operand_mut_sources builder operand)
         (list_operand_views builder operand)
   | Operation _ | Compare _ | Is_variant _ | Function_value _ | Value_parameter _ -> make_value []
-  | Not operand | Convert { value = operand; _ } | Copy operand ->
-      make_value (list_operand_views builder operand)
+  | Not operand | Convert { value = operand; _ } -> make_value (list_operand_views builder operand)
+  | Copy operand ->
+      make_value
+        (match result_type with
+        | Some type_ when Context.is_view builder.context type_ ->
+            list_operand_views builder operand
+        | Some type_ when Context.may_be_view builder.context type_ ->
+            list_operand_carried_views builder operand
+        | None when is_view_operand builder operand -> list_operand_carried_views builder operand
+        | _ -> [])
   | Construct { fields; _ } ->
       let supplied = List.map snd fields in
       Value
@@ -722,7 +797,7 @@ let compute_rvalue_held builder (value : Mir.rvalue) : held =
 let emit_bound_value builder (local : Mir.local) (source_local : Mir.source_local)
     (value : Mir.rvalue) origin =
   let type_ = (lookup_local_info builder local).type_ in
-  let holds_views = Context.is_view builder.context type_ in
+  let holds_views = Context.may_be_view builder.context type_ in
   let holds_mut = Context.holds_mut builder.context type_ in
   let views =
     match value with
@@ -733,9 +808,22 @@ let emit_bound_value builder (local : Mir.local) (source_local : Mir.source_loca
              && not (Context.is_plain builder.context part_type)
         then list_operand_views builder borrowed
         else []
-    | _ when holds_views -> list_held_views (compute_rvalue_held builder value)
+    | _ when holds_views -> list_held_views (compute_rvalue_held builder ~result_type:type_ value)
     | _ -> []
   in
+  if views <> [] then begin
+    let demote = List.map (function Borrow_of place -> Copy_of_view_in place | other -> other) in
+    let carried =
+      match value with
+      | Operand (Borrow { place; _ } | Use { place; _ } | Take { place; _ }) -> (
+          match (resolve_alias builder place).root with
+          | Local root when Hashtbl.mem builder.carried_sources root ->
+              Hashtbl.find builder.carried_sources root
+          | _ -> demote views)
+      | _ -> demote views
+    in
+    Hashtbl.replace builder.carried_sources local carried
+  end;
   let aliases_literal =
     match value with
     | Operand (Borrow { place = { root = Literal _; _ }; mode = Read; _ }) -> true
@@ -748,7 +836,8 @@ let emit_bound_value builder (local : Mir.local) (source_local : Mir.source_loca
     | Operand (Borrow { place; mode = Mut; type_ = part_type; _ }) when not (Types.is_mut part_type)
       ->
         list_borrow_mut_sources builder place
-    | _ when holds_mut -> list_held_mut_sources (compute_rvalue_held builder value)
+    | _ when holds_mut ->
+        list_held_mut_sources (compute_rvalue_held builder ~result_type:type_ value)
     | _ -> []
   in
   if holds_mut || mut_sources <> [] then
@@ -810,7 +899,7 @@ let record_temporary_views builder (place : Mir.place) (held : held) origin =
   | { root = Local local; projections = [] }
     when (lookup_local_info builder local).kind = Temporary
          && (not (List.mem local builder.returned_temporaries))
-         && Context.is_view builder.context (lookup_local_info builder local).type_ ->
+         && Context.may_be_view builder.context (lookup_local_info builder local).type_ ->
       let views = list_held_views held in
       if views <> [] then
         emit builder
@@ -855,7 +944,7 @@ let emit_statement builder (statement : Mir.Graph.statement) =
                 | Temporary -> Some { root = Place.Temporary local; origin = info.origin }
                 | Source { local = core; _ } ->
                     Some { root = Place.Local core; origin = info.origin }
-                | Lent _ -> None)
+                | Alias -> None)
               locals
           in
           if ended <> [] then emit builder (End_scopes ended) origin
@@ -864,7 +953,7 @@ let emit_statement builder (statement : Mir.Graph.statement) =
              ||
              match (lookup_local_info builder local).kind with
              | Temporary -> true
-             | Lent _ -> not (Hashtbl.mem builder.held local)
+             | Alias -> not (Hashtbl.mem builder.held local)
              | Source _ -> false -> (
           builder.unassigned_locals <-
             List.filter (fun unassigned -> unassigned <> local) builder.unassigned_locals;
@@ -888,15 +977,18 @@ let emit_statement builder (statement : Mir.Graph.statement) =
               | _ ->
                   read_uses builder uses;
                   emit_mut_borrow_mutations builder value origin;
-                  let held = compute_rvalue_held builder value in
+                  let held =
+                    compute_rvalue_held builder ~result_type:(lookup_local_info builder local).type_
+                      value
+                  in
                   hold builder target held;
                   record_temporary_views builder target held origin;
                   record_temporary_mut_borrows builder target held origin)
-          | Lent _ -> (
+          | Alias -> (
               read_uses builder uses;
               match value with
               | Operand (Borrow { place; _ }) -> hold builder target (Alias place)
-              | _ -> raise_bug "a lent local that holds no borrow")
+              | _ -> raise_bug "an alias local that holds no borrow")
           | Source { local = core; _ } ->
               read_uses builder uses;
               emit_mut_borrow_mutations builder value origin;
@@ -905,7 +997,9 @@ let emit_statement builder (statement : Mir.Graph.statement) =
           read_uses builder uses;
           emit_mut_borrow_mutations builder value origin;
           let target = resolve_alias builder target in
-          let result = compute_rvalue_held builder value in
+          let result =
+            compute_rvalue_held builder ?result_type:(find_place_type builder target) value
+          in
           match track_place builder target with
           | Some place -> (
               emit builder (Assign place) origin;
@@ -929,7 +1023,15 @@ let emit_statement builder (statement : Mir.Graph.statement) =
                     list_call_mut_sources builder called
                 | _ -> []
               in
-              let held = make_value ~mut_sources (list_result_views builder called) in
+              let views =
+                match destination with
+                | { Mir.root = Local local; projections = [] }
+                  when Context.may_be_view builder.context (lookup_local_info builder local).type_
+                  ->
+                    list_result_views builder called
+                | _ -> []
+              in
+              let held = make_value ~mut_sources views in
               hold builder destination held;
               record_temporary_views builder destination held origin;
               record_temporary_mut_borrows builder destination held origin;
@@ -970,7 +1072,7 @@ let pull builder (iteration : Mir.iteration) origin =
         (track_place builder cursor)
   | Range _ -> ()
 
-let emit_terminator builder ~returns_to_caller (basic : Mir.Graph.basic_block) =
+let emit_terminator builder ~returns_to_caller ~has_views_clause (basic : Mir.Graph.basic_block) =
   let origin = basic.terminator_origin in
   let uses = Moves.list_terminator_uses builder.moves basic in
   let return_value value =
@@ -990,10 +1092,10 @@ let emit_terminator builder ~returns_to_caller (basic : Mir.Graph.basic_block) =
               (track_place builder place)
         | _ -> ());
         match find_operand_type value with
-        | Some type_ when returns_to_caller ->
-            if Context.is_view builder.context type_ then
+        | Some type_ when returns_to_caller || has_views_clause ->
+            if Context.may_be_view builder.context type_ then
               emit builder (Return_view (list_operand_views builder value)) origin;
-            if Context.holds_mut builder.context type_ then
+            if returns_to_caller && Context.holds_mut builder.context type_ then
               emit builder (Return_mut_borrow (list_operand_mut_sources builder value)) origin
         | _ -> ())
     | None -> ()
@@ -1013,7 +1115,7 @@ let emit_terminator builder ~returns_to_caller (basic : Mir.Graph.basic_block) =
       pull builder (Mir.Graph.read_loop_head builder.body loop).iteration origin
   | Join _ | Goto _ | Fork _ | Unreachable | Written_unreachable | Todo -> ()
 
-let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
+let of_body context moves (body : Mir.Graph.body) ~returns_to_caller ~has_views_clause : t =
   let builder =
     {
       context;
@@ -1024,16 +1126,17 @@ let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
           (fun local ->
             match body.locals.(local).kind with
             | Source { local = core; mode = Read | Own; _ } -> Some core
-            | Source { mode = Mut; _ } | Temporary | Lent _ -> None)
+            | Source { mode = Mut; _ } | Temporary | Alias -> None)
           body.captures;
       modifying_functions =
         List.filter_map
           (fun (info : Mir.local_info) ->
             match info.kind with
             | Source { local; _ } when Types.may_modify_captures info.type_ -> Some local
-            | Source _ | Temporary | Lent _ -> None)
+            | Source _ | Temporary | Alias -> None)
           (Array.to_list body.locals);
       held = Hashtbl.create 32;
+      carried_sources = Hashtbl.create 16;
       returned_temporaries = list_returned_temporaries body;
       loop_body_starts = Hashtbl.create 4;
       unassigned_locals = [];
@@ -1059,7 +1162,7 @@ let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
         basic.statements;
       write
         { block; index = List.length basic.statements }
-        (fun () -> emit_terminator builder ~returns_to_caller basic))
+        (fun () -> emit_terminator builder ~returns_to_caller ~has_views_clause basic))
     body.blocks;
   let is_terminator { block; index } = index = List.length body.blocks.(block).statements in
   let list_positions ?(find_start = fun _ -> None) blocks =

@@ -478,7 +478,7 @@ let enter_function ~substitution ~condition ?ruled_out (lookups : Lookups.t) (so
     environment.measures;
   { start; cases; code = mir; parameters; output }
 
-let check_ensures entered (symbolic_state : State.symbolic_state) location ~is_checked ~moment =
+let check_ensures entered (symbolic_state : State.symbolic_state) location =
   List.iter
     (fun case ->
       let inside = case.bind_values symbolic_state in
@@ -487,7 +487,7 @@ let check_ensures entered (symbolic_state : State.symbolic_state) location ~is_c
           let is_own_transparent_body =
             (not case.clauses.inherited) && case.clauses.transparent_body = Some ensured.origin
           in
-          if is_checked ensured && not is_own_transparent_body then
+          if not is_own_transparent_body then
             let _, term =
               Validity.read_specification ~holds_when:ensured.holds_when inside ensured
             in
@@ -501,7 +501,6 @@ let check_ensures entered (symbolic_state : State.symbolic_state) location ~is_c
                      (if case.clauses.inherited then
                         Some (Contracts.find_promiser case.clauses.callee)
                       else None);
-                   moment;
                  })
               term)
         case.clauses.ensures)
@@ -533,7 +532,7 @@ let check_returned_values entered
 
 let check_return entered ({ symbolic_state; returned; return_origin } : State.function_exit) =
   let exit_location = Facts.locate symbolic_state return_origin in
-  check_ensures entered symbolic_state exit_location ~is_checked:(fun _ -> true) ~moment:At_return;
+  check_ensures entered symbolic_state exit_location;
   List.iter
     (fun case ->
       let inside = case.bind_values ~result:returned symbolic_state in
@@ -703,7 +702,7 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
               (fun parameter ->
                 match proof.body.locals.(parameter) with
                 | { kind = Source { local; _ }; type_; _ } -> (local, type_)
-                | { kind = Temporary | Lent _; _ } ->
+                | { kind = Temporary | Alias; _ } ->
                     Facts.raise_bug "a parameter of the proof `%s` is a temporary"
                       (Names.show_key proof_source.key))
               proof.body.parameters

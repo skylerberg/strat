@@ -11,6 +11,7 @@ type expected =
   | Calls_target_end
   | Uses_separator
   | Modifies_separator
+  | Views_separator
   | Self_capability_set
   | Type_arguments_end
   | Capability_member
@@ -92,6 +93,7 @@ type proof_function_syntax =
   | Proof_uses
   | Proof_cost
   | Proof_modifies
+  | Proof_views
 
 type problem =
   | Unexpected of { expected : expected; found : Token.kind }
@@ -148,6 +150,7 @@ type problem =
   | Repeated_uses
   | Repeated_decreases
   | Repeated_modifies
+  | Repeated_views
   | Repeated_loop_decreases
   | Missing_body
   | One_field_tuple

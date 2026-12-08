@@ -20,7 +20,7 @@ let list_signature_entries (signature : Syntax.signature) =
             (fun (use : Syntax.capability_use) ->
               { capability = use.capability; entry = cover_use use })
             uses
-      | Requires _ | Ensures _ | Decreases _ | Modifies _ | Cost _ | Clause_error -> [])
+      | Requires _ | Ensures _ | Decreases _ | Modifies _ | Views _ | Cost _ | Clause_error -> [])
     signature.clauses
 
 let list_test_entries (capabilities : Syntax.capability_reference list) =

@@ -244,6 +244,7 @@ let check_proof_signature cursor (signature : Syntax.signature) =
       | Uses _ -> report cursor clause.id (Not_in_proof_function Proof_uses)
       | Cost _ -> report cursor clause.id (Not_in_proof_function Proof_cost)
       | Modifies _ -> report cursor clause.id (Not_in_proof_function Proof_modifies)
+      | Views _ -> report cursor clause.id (Not_in_proof_function Proof_views)
       | Requires _ | Ensures _ | Decreases _ | Clause_error -> ())
     signature.clauses
 

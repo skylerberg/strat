@@ -9,7 +9,7 @@ let () =
         "test 0 panicked\nmessage 47\nindex out of bounds\n  at example/main.truss:4:3\n");
   Codegen_support.test "an index of a map by a missing key panics out of bounds" (fun () ->
       Codegen_support.expect_output Fixtures.Lowering.map_index_by_a_missing_key
-        "test 0 panicked\nmessage 54\nindex out of bounds\n  at standard/map/map.truss:1200:9\n");
+        "test 0 panicked\nmessage 54\nindex out of bounds\n  at standard/map/map.truss:1205:9\n");
   Codegen_support.test
     "a check on the first line of an indented method reports its column in the file" (fun () ->
       Codegen_support.expect_output Fixtures.Lowering.panic_on_the_first_line_of_a_method_in_an_impl
@@ -22,8 +22,8 @@ let () =
 
 let () =
   Codegen_support.test
-    "a call of a lending method that never lends compiles, and the code after it is unreachable"
-    (fun () ->
+    "a call of a mut-returning method that never returns compiles, and the code after it is \
+     unreachable" (fun () ->
       Codegen_support.expect_output Fixtures.Lowering.call_of_a_lending_method_that_never_lends
         "test 0 panicked\n\
          message 108\n\
@@ -107,8 +107,8 @@ let () =
 
 let () =
   Codegen_support.test
-    "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration"
-    (fun () ->
+    "a caller of a mut-returning method receives a pointer, with no extra wrapper or zeroed \
+     declaration" (fun () ->
       let read : Lowered.Item.t =
         Code
           {

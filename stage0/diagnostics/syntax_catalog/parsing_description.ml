@@ -13,6 +13,7 @@ let show_expected = function
   | Function_type_clauses_end -> "`)` after the clauses of the function type"
   | Calls_target_end -> "`)` after the target of `calls`"
   | Modifies_separator -> "`,` or the end of the `modifies` clause, which takes no condition"
+  | Views_separator -> "`,` or the end of the `views` clause, which takes no condition"
   | Uses_separator ->
       "`,` or the end of the `uses` clause; a capability's condition follows `unless`, as in `uses \
        RunForever unless Source: core.FiniteCursor`"
@@ -25,7 +26,8 @@ let show_expected = function
   | Potential_word -> "`potential`; a type's only cost clause is `cost potential expression`"
   | Function_type_clause clause ->
       Printf.sprintf
-        "`uses`, `cost`, `modifies`, `requires`, or `ensures`; a function type has no `%s`" clause
+        "`uses`, `cost`, `modifies`, `views`, `requires`, or `ensures`; a function type has no `%s`"
+        clause
   | Body_start -> "`{` to start the body"
   | Cost_bound -> "a bound: `O(...)`, `<=`, or `==`"
   | Resource ->
@@ -148,7 +150,8 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Elif -> Elif
   | Misplaced_visibility _ -> Misplaced_visibility
   | Self_outside_method | Self_not_first | Self_in_capability -> Misplaced_self
-  | Repeated_uses | Repeated_decreases | Repeated_modifies | Repeated_loop_decreases ->
+  | Repeated_uses | Repeated_decreases | Repeated_modifies | Repeated_views
+  | Repeated_loop_decreases ->
       Repeated_clause
   | Missing_body -> Missing_body
   | One_field_tuple | Misplaced_tuple_word _ -> Misplaced_tuple
@@ -235,7 +238,8 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
             "A `proof fn` cannot return a mutable borrow: a `proof fn` never runs."
         | Proof_uses -> "A `proof fn` cannot declare `uses`: a `proof fn` never runs."
         | Proof_cost -> "A `proof fn` cannot declare `cost`: a `proof fn` never runs."
-        | Proof_modifies -> "A `proof fn` cannot declare `modifies`: a `proof fn` never runs.")
+        | Proof_modifies -> "A `proof fn` cannot declare `modifies`: a `proof fn` never runs."
+        | Proof_views -> "A `proof fn` cannot declare `views`: a `proof fn` never runs.")
   | Loop_exit_outside_loop word ->
       say (Printf.sprintf "`%s` is only allowed in a loop." (show_loop_exit word))
   | Loop_exit_across_lambda word ->
@@ -398,6 +402,10 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "A signature has at most one `modifies` clause; list every part that the function changes \
          in one, separated by commas."
+  | Repeated_views ->
+      say
+        "A signature has at most one `views` clause; list every viewed source in one, separated by \
+         commas."
   | Repeated_loop_decreases ->
       say
         "A loop has at most one `decreases` clause; list several measures in one, separated by \
@@ -436,13 +444,13 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
          `O(...)` bounds."
   | Function_type_needs_names ->
       say
-        "A function type with `requires`, `ensures`, or `modifies` names every input, as in \
-         `fn(index: UInt64)`, so that its clauses can mention them."
+        "A function type with `requires`, `ensures`, `modifies`, or `views` names every input, as \
+         in `fn(index: UInt64)`, so that its clauses can mention them."
   | Function_type_extra_names ->
       say
-        "A function type names its inputs only when a `requires`, `ensures`, or `modifies` \
-         mentions them; remove the names, since calls through a function value pass arguments by \
-         position."
+        "A function type names its inputs only when a `requires`, `ensures`, `modifies`, or \
+         `views` mentions them; remove the names, since calls through a function value pass \
+         arguments by position."
   | Parenthesized_type ->
       say "Parentheses around a function type are only for its clauses; remove them."
   | Empty_generic_parameters -> say "Generic parameters cannot be empty."
