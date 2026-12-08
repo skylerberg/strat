@@ -70,3 +70,12 @@ let () =
     (fun () ->
       Support.expect_codes ~check:check_bodies Fixtures.Derive.redefined_type_deriving_equal
         [ "resolve.duplicate_definition"; "types.no_impl" ])
+
+let () =
+  let expect_fine text = Support.expect_no_diagnostics ~check:check_bodies [ ("app.main", text) ] in
+  Harness.test "a tuple type's derived Default gives a field its written default" (fun () ->
+      expect_fine Fixtures.Derive.tuple_type_deriving_default_with_a_written_default_for_an_enum);
+  Harness.test "a tuple type's derived Deserialize gives a leading field its written default"
+    (fun () -> expect_fine Fixtures.Derive.tuple_type_deriving_deserialize_with_a_leading_default);
+  Harness.test "a derived Deserialize builds a variant written with an empty field list" (fun () ->
+      expect_fine Fixtures.Derive.variant_with_an_empty_field_list_deriving_deserialize)

@@ -1871,14 +1871,15 @@ clauses (any function called from a cost-bounded function must also state a
 | `cost allocations == 0` | Zero heap allocations |
 | `cost allocated_bytes <= n` | At most `n` bytes allocated |
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
-| `cost amortized time O(1)` | Amortized bound (as on `List.push`) |
+| `cost amortized time O(1)` | Amortized bound, only on a method of a type that declares `cost potential` (as on `List.push`) |
 
 Without a loop `cost` clause, the prover multiplies the loop's iteration bound
 by a single-iteration bound. Add a loop `cost` clause (stating cumulative cost
 so far, verified on entry, per iteration, and on exit) when that estimate is
 too loose (such as halving loops) or varies per iteration (nested loops over
-`visited`). Loop `cost` clauses are never `amortized`; inside a `cost
-amortized` function, loop clauses bill calls at their amortized costs.
+`visited`). Loop `cost` clauses are never `amortized`. Callers count an
+amortized bound as an ordinary `O(...)` bound. A function that calls
+`List.push` once per item states plain `cost time O(items.length())`.
 
 ```truss
 fn halvings(value: UInt64) -> UInt64
@@ -2215,7 +2216,7 @@ Contextual keywords (ordinary identifiers elsewhere):
 
 | Words | Meaning |
 |---|---|
-| `amortized`, `time`, `allocations`, `allocated_bytes`, `calls`, `O`, `potential` | `cost` clauses |
+| `amortized`, `expected`, `time`, `allocations`, `allocated_bytes`, `calls`, `O`, `potential` | `cost` clauses |
 | `result` | Return value in `ensures` and `cost` |
 | `old(expr)` | Entry value in specifications |
 | `identical(a, b)` | Value identity in specifications |

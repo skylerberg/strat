@@ -210,11 +210,7 @@ let call_trait_method writer trait method_ arguments =
 
 type field_info = { name : string; type_ : Syntax.type_expression; has_default : bool }
 type variant_info = { variant_name : string; fields : field_info list option }
-
-type shape =
-  | Record of { is_tuple : bool; fields : field_info list }
-  | Sum of variant_info list
-  | No_body
+type shape = Record of field_info list | Sum of variant_info list | No_body
 
 let extract_fields (fields : Syntax.field list) : field_info list option =
   let rec collect collected = function
@@ -229,13 +225,11 @@ let extract_fields (fields : Syntax.field list) : field_info list option =
   in
   collect [] fields
 
-let extract_shape ~is_tuple (body : Syntax.type_body) =
+let extract_shape (body : Syntax.type_body) =
   match body with
   | Type_todo -> No_body
   | Fields fields -> (
-      match extract_fields fields with
-      | Some fields -> Record { is_tuple; fields }
-      | None -> No_body)
+      match extract_fields fields with Some fields -> Record fields | None -> No_body)
   | Variants variants -> (
       let rec collect collected = function
         | [] -> Some (List.rev collected)
@@ -349,7 +343,7 @@ let build_equal_body writer shape =
   in
   match shape with
   | No_body -> expression writer True
-  | Record { fields; _ } -> compare_pairs (record_field_pairs writer fields)
+  | Record fields -> compare_pairs (record_field_pairs writer fields)
   | Sum [ variant ] ->
       match_on writer (expression writer Self_value)
         [ build_pair_variant_arm writer ~combine:compare_pairs ~mismatch:None variant ]
@@ -430,7 +424,7 @@ let build_payload_encoding writer subject ~prefix variants =
 
 let build_encoding_of writer subject ~prefix = function
   | No_body -> build_no_words writer
-  | Record { fields; _ } ->
+  | Record fields ->
       build_concatenation writer (list_encodings writer (list_field_values writer subject fields))
   | Sum variants when is_fieldless_sum variants -> build_discriminant_encoding writer subject
   | Sum variants ->
@@ -494,7 +488,7 @@ let build_hash_body writer shape =
   let discriminant () = build_discriminant writer (expression writer Self_value) in
   match shape with
   | No_body -> hasher ()
-  | Record { fields; _ } ->
+  | Record fields ->
       build_hash_of_values writer ~base:hasher (list_field_values writer Self_subject fields)
   | Sum variants when is_fieldless_sum variants -> build_hashes writer ~base:hasher [ discriminant ]
   | Sum variants ->
@@ -616,7 +610,7 @@ let build_encoding_law_proof writer law shape =
   | No_body -> []
   | Sum variants when is_fieldless_sum variants -> []
   | Record _ when law = Agreement -> []
-  | Record { fields; _ } ->
+  | Record fields ->
       let first_values = list_field_values writer first fields
       and second_values = list_field_values writer second fields in
       list_encoding_step_hints writer ~uses_equality ~first_values ~second_values
@@ -732,7 +726,7 @@ let build_compare_body ?(uses_then = false) writer shape =
   in
   match shape with
   | No_body -> ordering Ordering_equal
-  | Record { fields; _ } -> compare_pairs (record_field_pairs writer fields)
+  | Record fields -> compare_pairs (record_field_pairs writer fields)
   | Sum [ variant ] ->
       match_on writer (expression writer Self_value)
         [ build_pair_variant_arm writer ~combine:compare_pairs ~mismatch:None variant ]
@@ -786,22 +780,17 @@ let make_type_constructor writer ~type_path ~(generics : Syntax.generic_paramete
 
 let build_default_body writer ~type_path ~generics shape =
   match shape with
-  | Record { is_tuple; fields } ->
-      let constructor = make_type_constructor writer ~type_path ~generics () in
-      let arguments =
-        if is_tuple then
-          List.map (fun _ -> argument (call_trait_method writer Default "default" [])) fields
-        else
-          List.filter_map
-            (fun (field : field_info) ->
-              if field.has_default then None
-              else
-                Some
-                  (argument ~label:(lower_name writer field.name)
-                     (call_trait_method writer Default "default" [])))
-            fields
-      in
-      call writer constructor arguments
+  | Record fields ->
+      call writer
+        (make_type_constructor writer ~type_path ~generics ())
+        (List.filter_map
+           (fun (field : field_info) ->
+             if field.has_default then None
+             else
+               Some
+                 (argument ~label:(lower_name writer field.name)
+                    (call_trait_method writer Default "default" [])))
+           fields)
   | Sum _ | No_body -> expression writer Todo
 
 let build_serialize_body writer shape =
@@ -824,7 +813,7 @@ let build_serialize_body writer shape =
   let count_argument count = argument (expression writer (Integer (Z.of_int count))) in
   match shape with
   | No_body -> block writer []
-  | Record { fields; _ } ->
+  | Record fields ->
       let places =
         List.map
           (fun field -> (field, record_field_place writer (expression writer Self_value) field))
@@ -1046,7 +1035,7 @@ let build_deserialize_body writer ~resolve_type ~type_parameters ~type_path ~gen
                   [ statement writer (Expression (well_known_variant writer Option_none)) ]);
          })
   in
-  let build_fields_then_return ~is_tuple ?variant ?(needs_wildcard = false) ~end_method
+  let build_fields_then_return ?variant ?(needs_wildcard = false) ~end_method
       (fields : field_info list) =
     let indexed = List.mapi (fun index field -> (index, field)) fields in
     let required, defaulted = List.partition (fun (_, field) -> not field.has_default) indexed in
@@ -1057,33 +1046,24 @@ let build_deserialize_body writer ~resolve_type ~type_parameters ~type_path ~gen
     let read_statements =
       List.map
         (fun (index, field) ->
-          let_statement writer (required_name index) (read_required_field field))
-        required
-      @ List.map
-          (fun (index, field) ->
+          if not field.has_default then
+            let_statement writer (required_name index) (read_required_field field)
+          else
             let option_type =
               well_known_type writer Option
                 ~arguments:[ Type_argument (clone_type_expression writer field.type_) ]
             in
             let_statement writer ~annotation:option_type (optional_name index)
               (read_optional_field field))
-          defaulted
+        indexed
     in
     let make_construct pairs =
-      match (variant, is_tuple, fields) with
-      | Some variant_name, _, [] when pairs = [] ->
-          make_type_constructor writer ~type_path ~generics ~variant:variant_name ()
-      | _ ->
-          let constructor = make_type_constructor writer ~type_path ~generics ?variant () in
-          let arguments =
-            if is_tuple then List.map (fun (_, value) -> argument value) pairs
-            else
-              List.map
-                (fun ((field : field_info), value) ->
-                  argument ~label:(lower_name writer field.name) value)
-                pairs
-          in
-          call writer constructor arguments
+      call writer
+        (make_type_constructor writer ~type_path ~generics ?variant ())
+        (List.map
+           (fun ((field : field_info), value) ->
+             argument ~label:(lower_name writer field.name) value)
+           pairs)
     in
     let built_expression =
       match defaulted with
@@ -1102,8 +1082,8 @@ let build_deserialize_body writer ~resolve_type ~type_parameters ~type_path ~gen
                  required)
           in
           let destructure =
-            match (variant, is_tuple) with
-            | Some variant_name, _ ->
+            match variant with
+            | Some variant_name ->
                 pattern writer
                   (Variant
                      {
@@ -1119,14 +1099,7 @@ let build_deserialize_body writer ~resolve_type ~type_parameters ~type_path ~gen
                                          (Binding (lower_name writer (bound_name index))) )))
                               indexed);
                      })
-            | None, true ->
-                pattern writer
-                  (Tuple
-                     (List.map
-                        (fun (index, _) ->
-                          pattern writer (Binding (lower_name writer (bound_name index))))
-                        indexed))
-            | None, false ->
+            | None ->
                 pattern writer
                   (Record
                      (List.map
@@ -1199,9 +1172,9 @@ let build_deserialize_body writer ~resolve_type ~type_parameters ~type_path ~gen
   in
   match shape with
   | No_body -> block writer []
-  | Record { is_tuple; fields } ->
+  | Record fields ->
       let begin_statement = statement writer (Expression (try_call_source "begin_record" [])) in
-      let rest = build_fields_then_return ~is_tuple ~end_method:"end_record" fields in
+      let rest = build_fields_then_return ~end_method:"end_record" fields in
       block writer (begin_statement :: rest.statements)
   | Sum variants ->
       let variant_binding = "__derived_variant" in
@@ -1257,7 +1230,7 @@ let build_deserialize_body writer ~resolve_type ~type_parameters ~type_path ~gen
                   block writer
                     [ built_statement; end_statement; statement writer (Expression ok_expression) ]
               | Some fields ->
-                  build_fields_then_return ~is_tuple:false ~variant:variant.variant_name
+                  build_fields_then_return ~variant:variant.variant_name
                     ~needs_wildcard:(List.length variants > 1)
                     ~end_method:"end_variant" fields
             in
@@ -1571,8 +1544,7 @@ let list_entries ~resolve_type ~parameters (clauses : Syntax.type_clause list) =
 let expand ~resolve_type ~written_impl_heads (key : Names.key)
     (item : Syntax.definition Syntax.item) =
   match item.value.kind with
-  | Type_definition { is_tuple; generics; body; clauses; _ } when item.positions.syntax_errors = []
-    ->
+  | Type_definition { generics; body; clauses; _ } when item.positions.syntax_errors = [] ->
       let type_path = key.path in
       let is_written trait =
         List.exists
@@ -1597,7 +1569,7 @@ let expand ~resolve_type ~written_impl_heads (key : Names.key)
             match clause.kind with Type_invariant _ -> true | Derives _ | Potential _ -> false)
           clauses
       in
-      let shape = extract_shape ~is_tuple body in
+      let shape = extract_shape body in
       let _, impls, rejections =
         List.fold_left
           (fun (seen, impls, rejections) ((written : Syntax.path_type), target) ->

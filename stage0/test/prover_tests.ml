@@ -1199,7 +1199,9 @@ let () =
       expect_not_proven Fixtures.Prover.spin_on_a_knot_whose_model_holds_it "prover.termination");
   Harness.test "a match with guards ends in an unreachable that is proven" (fun () ->
       expect_proven Fixtures.Prover.match_with_exhaustive_guards;
-      expect_not_proven Fixtures.Prover.match_with_guards_missing_zero "prover.unreachable")
+      expect_not_proven Fixtures.Prover.match_with_guards_missing_zero "prover.unreachable");
+  Harness.test "a match with no arms on a Never scrutinee is proven" (fun () ->
+      expect_proven Fixtures.Prover.match_without_arms_on_never)
 
 let () =
   Harness.test "a theorem the solver proves alone" (fun () ->

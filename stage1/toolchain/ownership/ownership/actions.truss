@@ -1,3 +1,4 @@
+use mir.callee
 use mir.mir
 use mir.moves
 use ownership.diagnostics
@@ -46,13 +47,6 @@ type BorrowedArgument(
   origin: core.Origin,
   position: UInt64,
 )
-
-fn modifies_through_captures(argument: BorrowedArgument) -> Bool {
-  match argument.access {
-    ListedByLambda | ModifyingFunction => true
-    Passed(_) => false
-  }
-}
 
 type ViewArgument(position: UInt64, views: List[View], origin: core.Origin)
 
@@ -172,22 +166,16 @@ fn resolve_alias(aliases: Map[UInt64, mir.Place], place: mir.Place) -> mir.Place
   }
 }
 
-fn merge_held(known: own Held, value: own Held) -> Held {
-  var views = own known.views
-  mut views.append(own value.views)
-  var mut_sources = own known.mut_sources
-  mut mut_sources.append(own value.mut_sources)
-  Held(views: views.distinct(), mut_sources: mut_sources.distinct())
-}
-
 fn hold_place(held: mut HeldLocals, place: mir.Place, value: own Held) {
   match place.root {
-    Local(local) if place.projections.is_empty() => {
-      let merged = match mut held.values.take(local) {
-        Some(known) => merge_held(own known, own value)
-        None => own value
+    Local(local) if place.projections.is_empty() => match mut held.values.get_mut(local) {
+      Some(known) => {
+        mut known.views.append(own value.views)
+        known.views = known.views.distinct()
+        mut known.mut_sources.append(own value.mut_sources)
+        known.mut_sources = known.mut_sources.distinct()
       }
-      mut held.values.insert(local, own merged)
+      None => mut held.values.insert(local, own value)
     }
     _ => {}
   }
@@ -264,37 +252,283 @@ fn normalize_for_actions(
   }
 }
 
-fn find_projected_field_type(
+type ModifiedPart(place: TrackedPlace, part_type: types.Type)
+
+fn borrows_nothing(
+  context: mut CheckContext,
   interface_table: interface.InterfaceTable,
   type_value: types.Type,
-  variant: Option[types.VariantIndex],
-  field: types.FieldIndex,
-) -> Option[types.Type]
+) -> Bool
+  uses Panic, RunForever
+{
+  is_plain(mut context, interface_table, type_value)
+    && !holds_array(mut context.decided_types, interface_table, type_value)
+}
+
+fn find_callee_signature(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  callee: mir.Callee,
+) -> Option[view types.Signature]
+  views interface_table
+{
+  match callee.target {
+    Function(callee: function, ..) => interface.find_signature(
+      interface_table,
+      declaration_table,
+      member_table,
+      function,
+    )
+    TraitMethod(method, ..) | CapabilityMethod(method, ..) => interface.find_signature(
+      interface_table,
+      declaration_table,
+      member_table,
+      method,
+    )
+    Intrinsic(..) | Indirect(..) => None
+  }
+}
+
+fn stores_function(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  callee: mir.Callee,
+  position: UInt64,
+) -> Bool
   uses Panic
 {
-  let fields = match types.strip_mut(types.strip_view(type_value)) {
-    Named(definition, arguments) => {
-      let type_interface = interface.read_type_interface(interface_table, definition)
-      match variant {
-        None => types.instantiate_fields(type_interface.shape, type_interface.type_generics, arguments)
-        Some(variant_index) => match types.instantiate_variants(
-          type_interface.shape,
-          type_interface.type_generics,
-          arguments,
-        ) {
-          Some(variants) if variant_index.index < variants.length() =>
-            variants[variant_index.index].fields.copy()
-          _ => None
+  match callee.target {
+    Indirect(..) => true
+    _ => match find_callee_signature(
+      interface_table,
+      declaration_table,
+      member_table,
+      callee,
+    ) {
+      None => false
+      Some(signature) => {
+        let parameter: Option[types.ParameterInfo] = match signature.receiver {
+          None => signature.parameters.get(position).copy()
+          Some(_) => if position == 0 {
+            None
+          } else {
+            signature.parameters.get(position - 1).copy()
+          }
+        }
+        match parameter {
+          Some(parameter_info) =>
+            signature.capture_free_parameters.contains(parameter_info.name)
+          None => false
         }
       }
     }
-    _ => None
   }
-  match fields {
-    Some(declared_fields) if field.index < declared_fields.length() =>
-      Some(declared_fields[field.index].type.copy())
-    _ => None
+}
+
+fn can_callee_store_argument(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  callee: mir.Callee,
+  position: UInt64,
+) -> Bool
+  uses Panic, RunForever
+{
+  match find_callee_signature(interface_table, declaration_table, member_table, callee) {
+    None => true
+    Some(signature) => {
+      let parameter: Option[(language.Mode, types.Type)] = match signature.receiver {
+        None => if position < signature.parameters.length() {
+          let info = signature.parameters[position]
+          Some((info.mode, info.type.copy()))
+        } else {
+          None
+        }
+        Some(receiver) => if position == 0 {
+          Some((receiver.mode, receiver.type.copy()))
+        } else {
+          let shifted = position - 1
+          if shifted < signature.parameters.length() {
+            let info = signature.parameters[shifted]
+            Some((info.mode, info.type.copy()))
+          } else {
+            None
+          }
+        }
+      }
+      match own parameter {
+        None => true
+        Some((mode, parameter_type)) => {
+          let callee_bounds = interface.Bounds.close(interface_table, signature.generics)
+          let param_may_view = match interface.may_be_view(interface_table, callee_bounds, parameter_type) {
+            Ok(flag) => flag
+            Err(_) => true
+          }
+          if !param_may_view {
+            false
+          } else {
+            match callee.target {
+              Function(..) if mode != language.Mode.Own => {
+                let normalized = match interface.normalize(interface_table, callee_bounds, parameter_type) {
+                  Ok(resolved) => resolved
+                  Err(_) => parameter_type.copy()
+                }
+                match normalized {
+                  Parameter(_) => match interface.is_copyable(interface_table, callee_bounds, parameter_type) {
+                    Ok(flag) => flag
+                    Err(_) => true
+                  }
+                  _ => true
+                }
+              }
+              _ => true
+            }
+          }
+        }
+      }
+    }
   }
+}
+
+fn is_read_only_self_parameter(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  callee: mir.Callee,
+  position: UInt64,
+) -> Bool {
+  if position != 0 {
+    return false
+  }
+  match find_callee_signature(interface_table, declaration_table, member_table, callee) {
+    Some(signature) => match signature.receiver {
+      Some(receiver) if receiver.mode == language.Mode.Read => match receiver.type {
+        Parameter(parameter) => types.is_self_parameter(parameter)
+        _ => false
+      }
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn list_modified_parts(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  intrinsic_table: names.IntrinsicTable,
+  target_callee: mir.Callee,
+  position: UInt64,
+  argument_type: types.Type,
+  place: TrackedPlace,
+) -> Option[List[ModifiedPart]]
+  uses Panic, RunForever
+{
+  match
+    callee.list_callee_modified_parts(
+      interface_table,
+      declaration_table,
+      member_table,
+      intrinsic_table,
+      instance: types.Substitution.default(),
+      callee: target_callee,
+      position: position,
+    )
+  {
+    None => None
+    Some(parts) => {
+      if parts.any(fn(part) { part.field_path.is_empty() }) {
+        return None
+      }
+      let normalized_type = match
+        interface.normalize(
+          interface_table,
+          context.list_bounds,
+          argument_type,
+        )
+      {
+        Ok(normalized) => normalized
+        Err(diagnostic_item) => {
+          note_recursion_error(mut context.recursion_error, diagnostic_item)
+          argument_type.copy()
+        }
+      }
+      var resolved: List[ModifiedPart] = []
+      for part in parts {
+        match
+          interface.find_indexed_field_path_type(
+            interface_table,
+            declaration_table,
+            context.package,
+            normalized_type,
+            part.field_path,
+          )
+        {
+          Ok(part_type) => {
+            var steps = place.steps.copy()
+            for field in part.field_path {
+              mut steps.push(PlaceStep.Field(field: field))
+            }
+            mut resolved.push(
+              ModifiedPart(
+                place: TrackedPlace(root: place.root.copy(), steps: own steps),
+                part_type: own part_type,
+              ),
+            )
+          }
+          Err(_) => return None
+        }
+      }
+      Some(own resolved)
+    }
+  }
+}
+
+fn find_callee_views(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  intrinsic_table: names.IntrinsicTable,
+  target_callee: mir.Callee,
+) -> Option[List[types.Viewed]]
+  uses Panic, RunForever
+{
+  callee.list_callee_viewed_parts(
+    interface_table,
+    declaration_table,
+    member_table,
+    intrinsic_table,
+    instance: types.Substitution.default(),
+    callee: target_callee,
+  )
+}
+
+fn resolve_viewed_field(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  argument_type: types.Type,
+  field_path: List[types.FieldIndex],
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  let normalized = match interface.normalize(interface_table, context.list_bounds, argument_type) {
+    Ok(resolved) => resolved
+    Err(diagnostic_item) => {
+      note_recursion_error(mut context.recursion_error, diagnostic_item)
+      argument_type.copy()
+    }
+  }
+  interface.find_indexed_field_path_type(
+    interface_table,
+    declaration_table,
+    context.package,
+    normalized,
+    field_path,
+  ).ok()
 }
 
 fn is_inside_view(
@@ -340,7 +574,7 @@ fn is_inside_view(
             interface_table,
             sequence,
           )),
-        )
+        ).copy()
       }
       Range(sequence, ..) => {
         if types.is_view(sequence) {
@@ -373,13 +607,9 @@ fn access_place(
   uses Panic, RunForever
 {
   let resolved = resolve_alias(held.aliases, place)
-  let ranges_an_owner = if resolved.projections.is_empty() {
-    false
-  } else {
-    match resolved.projections[resolved.projections.length() - 1] {
-      Range(sequence, ..) => !types.is_view(sequence)
-      Element(..) | Field(_) | TupleElement(_) | VariantField(..) | Deref => false
-    }
+  let ranges_an_owner = match resolved.projections.last() {
+    Some(Range(sequence, ..)) => !types.is_view(sequence)
+    Some(_) | None => false
   }
   match track_place(held.aliases, body, resolved), borrowed_as {
     Some(tracked), None if ranges_an_owner => Reach.Views(views: [View.BorrowOf(place: own tracked)])
@@ -573,10 +803,10 @@ fn find_reached_place(reach: Reach) -> Option[TrackedPlace] {
   }
 }
 
-fn find_operand_type(operand: mir.Operand) -> Option[types.Type] {
+fn find_operand_type(operand: mir.Operand) -> Option[view types.Type] {
   match operand {
     Use(operand_type, ..) | Borrow(operand_type, ..) | Take(operand_type, ..) =>
-      Some(operand_type.copy())
+      Some(operand_type)
     Immediate(..) => None
   }
 }
@@ -697,7 +927,7 @@ fn find_stored_type(
     mode,
     operand,
   ) {
-    PlaceOf(_) => find_operand_type(operand)
+    PlaceOf(_) => find_operand_type(operand).copy()
     Views(_) => None
   }
 }
@@ -1044,25 +1274,21 @@ fn list_modifying_functions(
 ) -> List[TrackedPlace]
   uses Panic, RunForever
 {
-  var functions: List[TrackedPlace] = []
-  var seen: Set[TrackedPlace] = Set.with_capacity(4)
   if builder.modifying_functions.is_empty() {
-    return functions
+    return []
   }
-  for view_value in list_argument_views(
+  let views = list_argument_views(
     mut context,
     interface_table,
     builder.held,
     builder.body,
     mode,
     operand,
-  ) {
-    let place = extract_viewed_place(view_value)
-    if is_modifying_function(builder.modifying_functions, place) && mut seen.insert_new(place.copy()) {
-      mut functions.push(own place)
-    }
-  }
-  functions
+  )
+  views
+    .map(fn(view_value) { extract_viewed_place(view_value) })
+    .filter(fn(place) { is_modifying_function(builder.modifying_functions, place) })
+    .distinct()
 }
 
 fn emit_calls_of_modifying_functions(
@@ -1263,16 +1489,14 @@ fn emit_call(
         argument.mode,
         operand: argument.value,
       )
-      var filtered: List[View] = []
-      for view_value in own all_views {
+      var filtered = own all_views
+      mut filtered.retain(fn(view_value) {
         let matches_borrowed = match borrowed, view_value {
           Some(borrowed_place), BorrowOf(place) => place == borrowed_place
           _, _ => false
         }
-        if !matches_borrowed && !is_modifying_function(builder.modifying_functions, extract_viewed_place(view_value)) {
-          mut filtered.push(own view_value)
-        }
-      }
+        !matches_borrowed && !is_modifying_function(builder.modifying_functions, extract_viewed_place(view_value))
+      })
       match find_operand_origin(argument.value) {
         Some(argument_origin) if !filtered.is_empty() => mut view_arguments.push(
           ViewArgument(position: position, views: own filtered, origin: argument_origin),
@@ -1453,9 +1677,7 @@ fn emit_call(
 
 fn extend_mir_place(place: mir.Place, field_path: List[types.FieldIndex]) -> mir.Place {
   var projections = place.projections.copy()
-  for field in field_path {
-    mut projections.push(mir.Projection.Field(field: field))
-  }
+  mut projections.append(field_path.map(fn(field) { mir.Projection.Field(field: field) }))
   mir.Place(root: place.root.copy(), projections: own projections)
 }
 
@@ -1980,26 +2202,19 @@ fn emit_bound_value(
     let inherited: Option[List[View]] = match value {
       Operand(Borrow(place, ..) | Use(place, ..) | Take(place, ..)) =>
         match resolve_alias(builder.held.aliases, place).root {
-          Local(root) => match builder.carried_sources.get(root) {
-            Some(existing) => Some(existing.copy())
-            None => None
-          }
+          Local(root) => builder.carried_sources.get(root).copy()
           Constant(..) | Literal(..) => None
         }
       _ => None
     }
     let carried: List[View] = match own inherited {
       Some(existing) => own existing
-      None => {
-        var demoted: List[View] = []
-        for view_value in views {
-          match view_value {
-            BorrowOf(place) => mut demoted.push(View.CopyOfViewIn(place: place.copy()))
-            other => mut demoted.push(other.copy())
-          }
+      None => views.map(fn(view_value) {
+        match view_value {
+          BorrowOf(place) => View.CopyOfViewIn(place: place.copy())
+          other => other.copy()
         }
-        own demoted
-      }
+      })
     }
     mut builder.carried_sources.insert(local, own carried)
   }
@@ -2105,23 +2320,19 @@ fn list_loans(
 ) -> List[ActiveLoan]
   uses Panic, RunForever
 {
-  var loans: List[ActiveLoan] = []
-  for view_value in list_given_views(
+  list_given_views(
     mut context,
     interface_table,
     held,
     body,
     operand: borrowed,
-  ) {
-    mut loans.push(
-      ActiveLoan(
-        borrowed: extract_viewed_place(view_value),
-        mode: mode,
-        lender: lender.copy(),
-      ),
+  ).map(fn(view_value) {
+    ActiveLoan(
+      borrowed: extract_viewed_place(view_value),
+      mode: mode,
+      lender: lender.copy(),
     )
-  }
-  loans
+  })
 }
 
 fn read_uses(
@@ -2821,19 +3032,18 @@ fn build_body_actions(
 ) -> BodyActions
   uses Panic, RunForever
 {
-  var captured: List[core.Local] = []
-  for local in body.captures {
+  let captured: List[core.Local] = body.captures.filter_map(fn(local) {
     match body.locals[local].kind {
-      Source(local: core_local, mode: Read | Own, ..) => mut captured.push(core_local.copy())
-      Source(mode: Mut, ..) | Temporary | Alias => {}
+      Source(local: core_local, mode: Read | Own, ..) => Some(core_local.copy())
+      Source(mode: Mut, ..) | Temporary | Alias => None
     }
-  }
-  var modifying_functions: List[core.Local] = []
-  for info in body.locals {
-    if info.kind is Source(local: core_local, ..) && types.may_modify_captures(info.local_type) {
-      mut modifying_functions.push(core_local.copy())
+  })
+  let modifying_functions: List[core.Local] = body.locals.filter_map(fn(info) {
+    match info.kind {
+      Source(local: core_local, ..) if types.may_modify_captures(info.local_type) => Some(core_local.copy())
+      Source(..) | Temporary | Alias => None
     }
-  }
+  })
   var builder = ActionsBuilder(
     body: body,
     captured: own captured,
@@ -2888,12 +3098,9 @@ fn build_body_actions(
   for basic in body.blocks {
     match basic.terminator {
       Fork(branches, ..) => {
-        var branch_positions: List[List[Position]] = []
-        for branch in branches {
-          mut branch_positions.push(
-            list_positions(shape, branch.blocks, loop_start_block: None, loop_start_index: None),
-          )
-        }
+        let branch_positions = branches.map(fn(branch) {
+          list_positions(shape, branch.blocks, loop_start_block: None, loop_start_index: None)
+        })
         mut fork_join_blocks.push(ForkJoinBlock(branches: own branch_positions))
       }
       _ => {}
@@ -2910,28 +3117,22 @@ fn build_body_actions(
             loop_start_block: Some(head.body),
             loop_start_index: builder.loop_body_starts.get(head.body),
           )
-          var loop_positions: List[Position] = []
-          for pos in raw_positions {
+          let loop_positions = raw_positions.filter(fn(pos) {
             let is_term = pos.block < body.blocks.length()
               && pos.index == body.blocks[pos.block].statements.length()
             let ends_this_loop = is_term
               && mir.find_iteration_loop(body.blocks[pos.block].terminator) == Some(loop_block)
-            if !ends_this_loop {
-              mut loop_positions.push(pos)
-            }
-          }
-          var pattern_locals: List[core.Local] = []
-          if head.body < body.blocks.length() {
-            for statement in body.blocks[head.body].statements {
+            !ends_this_loop
+          })
+          let pattern_locals: List[core.Local] = if head.body < body.blocks.length() {
+            body.blocks[head.body].statements.filter_map(fn(statement) {
               match statement.kind {
-                Basic(Live(local)) => {
-                  if find_core_local(builder.body, local) is Some(core_local) {
-                    mut pattern_locals.push(own core_local)
-                  }
-                }
-                Basic(_) | ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+                Basic(Live(local)) => find_core_local(builder.body, local)
+                Basic(_) | ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => None
               }
-            }
+            })
+          } else {
+            []
           }
           var temporaries: List[UInt64] = []
           for inside_block in head.blocks {
