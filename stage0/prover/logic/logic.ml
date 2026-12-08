@@ -553,7 +553,12 @@ let nest_under_conditions facts =
 
 let truncated_divide left right =
   let is_nonnegative value = greater_equal value (Integer Z.zero) in
-  let div dividend divisor = Operation (Div, [ dividend; divisor ]) in
+  let div dividend divisor =
+    match (dividend, divisor) with
+    | Integer dividend, Integer divisor when Z.sign dividend >= 0 && Z.sign divisor > 0 ->
+        Integer (Z.div dividend divisor)
+    | _ -> Operation (Div, [ dividend; divisor ])
+  in
   ite (is_nonnegative left)
     (ite (is_nonnegative right) (div left right) (negate (div left (negate right))))
     (ite (is_nonnegative right)

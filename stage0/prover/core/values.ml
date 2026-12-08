@@ -340,7 +340,7 @@ let evaluate_constant (symbolic_state : State.symbolic_state) path substitution 
     ( Contracts.find_source symbolic_state.environment.lookups (find_constant_owner path),
       Prover_tree.read_initializer symbolic_state.environment.lookups.mir path )
   with
-  | Some (constant_source, _, _), Some { form = code; _ } ->
+  | Some (constant_source, _, _), Some { form = code; _ } -> (
       let substitution = Types.substitute_substitution symbolic_state.substitution substitution in
       let symbol : Logic.symbol =
         Constant { path; type_arguments = List.map snd (Types.list_arguments substitution) }
@@ -358,7 +358,10 @@ let evaluate_constant (symbolic_state : State.symbolic_state) path substitution 
           Validity.assume_valid top_level ty (Logic.Symbol symbol);
           if Types.is_empty_substitution substitution && Cycles.is_computed_constant code then
             note_run top_level (Constant path) symbol);
-      Logic.Symbol symbol
+      let constant = Logic.Symbol symbol in
+      match Query.find_definition symbolic_state.query constant with
+      | Some (Logic.Integer _ as value) -> value
+      | Some _ | None -> constant)
   | _ -> Facts.raise_bug "the constant %s has no initializer" (Path.show path)
 
 let check_built (symbolic_state : State.symbolic_state) (site : Invocation.site) ty term =
