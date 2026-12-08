@@ -336,14 +336,32 @@ fn open_checked_project(directory: files.Path) -> CommandProject
   open_tree_project(directory, command: ProjectCommand.CheckingCommand(command: CheckedCommand.CheckCommand(shows_holes: false)))
 }
 
+fn make_driver_test_database_context(command_project: CommandProject) -> pipeline.DatabaseContext {
+  let workspace_root = match command_project.root.text() {
+    Some(text) => text.copy()
+    None => "${command_project.root}"
+  }
+  pipeline.DatabaseContext(own workspace_root, compiler_version: "driver-test")
+}
+
 fn run_frontend(command_project: CommandProject) -> Result[pipeline.FrontendOutput, pipeline.FrontendErrors]
   uses Panic, RunForever
 {
-  pipeline.check_frontend(
+  var store = database.Store.open_memory().expect("open memory store")
+  let outcome = pipeline.check_frontend(
     list_all_packages(command_project),
     list_target_package_names(command_project),
+    mut store,
+    make_driver_test_database_context(command_project),
     report_progress: fn(_) {},
   )
+  let _ = own store.close()
+  match own outcome {
+    Checked(output, ..) => Ok(own output)
+    Failed(errors) => Err(own errors)
+    StoreError(error) => Panic.crash("unexpected store error: ${error}")
+    EncodeError(error) => Panic.crash("unexpected encode error: ${error}")
+  }
 }
 
 fn list_frontend_error_codes(frontend_errors: pipeline.FrontendErrors) -> List[String] {
@@ -1541,34 +1559,79 @@ fn list_release_refusals(main_text: String) -> List[String]
     write_tree(directory, make_demo_tree([TreeEntry(path: "main.truss", text: main_text.copy())]))
     let command_project = open_checked_project(directory)
     let x86_64 = command_project.loaded.layout.x86_64_level
-    let frontend = check_project(command_project)
-    let lowered = pipeline.lower_and_check_ownership(frontend, report_progress: fn(_) {})
-    var mir_table = own lowered.mir_table
-    let Some(proof_closure) = pipeline.prepare_proof_closure(
-      frontend,
-      mut mir_table,
-      lowered.disjoint_pairs.copy(),
-      lowered.diagnostics,
+    var store = database.Store.open_memory().expect("open memory store")
+    let frontend, session, preloaded_mir = match pipeline.check_frontend(
+      list_all_packages(command_project),
+      list_target_package_names(command_project),
+      mut store,
+      make_driver_test_database_context(command_project),
       report_progress: fn(_) {},
-    ) else {
-      Panic.crash("proof closure was blocked by frontend or ownership errors")
+    ) {
+      Checked(output, session, preloaded_mir, ..) => (own output, own session, own preloaded_mir)
+      Failed(frontend_errors) => {
+        let _ = own store.close()
+        Panic.crash("the project stopped before interfaces: ${list_frontend_error_codes(frontend_errors).join(", ")}")
+      }
+      StoreError(error) => {
+        let _ = own store.close()
+        Panic.crash("unexpected store error: ${error}")
+      }
+      EncodeError(error) => {
+        let _ = own store.close()
+        Panic.crash("unexpected encode error: ${error}")
+      }
     }
+    let lowered, tree_table = match pipeline.lower_and_check_ownership(
+      frontend,
+      own preloaded_mir,
+      mut store,
+      session,
+      report_progress: fn(_) {},
+    ) {
+      LoweredInDatabase(lowered, tree_table, ..) => (own lowered, own tree_table)
+      MirStoreError(error) => {
+        let _ = own store.close()
+        Panic.crash("unexpected store error: ${error}")
+      }
+      MirEncodeError(error) => {
+        let _ = own store.close()
+        Panic.crash("unexpected encode error: ${error}")
+      }
+    }
+    var mir_table = own lowered.mir_table
     let proved = match pipeline.prove(
       frontend.interface_table,
+      frontend.symbol_table,
+      frontend.package_graph,
       frontend.file_table,
       frontend.declaration_table,
       frontend.member_table,
       frontend.default_table,
       frontend.impl_table,
-      mir_table,
-      own proof_closure,
+      frontend.resolutions,
+      mut mir_table,
+      own tree_table,
+      own lowered.disjoint_pairs,
+      mut store,
+      session,
       command_project.root,
       x86_64,
       frontend.checked_ids,
       report_progress: fn(_) {},
     ) {
-      Ok(proved) => own proved
-      Err(message) => Panic.crash("the prover did not run: ${message}")
+      ProvedInDatabase(proved, ..) => own proved
+      ProofFailed(message) => {
+        let _ = own store.close()
+        Panic.crash("the prover did not run: ${message}")
+      }
+      ProofStoreError(error) => {
+        let _ = own store.close()
+        Panic.crash("unexpected store error: ${error}")
+      }
+      ProofEncodeError(error) => {
+        let _ = own store.close()
+        Panic.crash("unexpected encode error: ${error}")
+      }
     }
     var reported = frontend.diagnostics.copy()
     mut reported.append_items(lowered.diagnostics)
@@ -1580,17 +1643,24 @@ fn list_release_refusals(main_text: String) -> List[String]
       }
     }
     if !errors.is_empty() {
+      let _ = own store.close()
       Panic.crash("the program has errors:\n${errors.join("\n")}")
     }
     let entry = match find_single_entry_point(frontend.declaration_table, list_target_package_names(command_project)) {
       Ok(entry_point) => entry_point
-      Err(message) => Panic.crash(message)
+      Err(message) => {
+        let _ = own store.close()
+        Panic.crash(message)
+      }
     }
     let setup = match pipeline.prepare_backend_setup(command_project.root, x86_64) {
       Ok(prepared) => own prepared
-      Err(message) => Panic.crash(message)
+      Err(message) => {
+        let _ = own store.close()
+        Panic.crash(message)
+      }
     }
-    pipeline.lower_run_closure(
+    match pipeline.lower_run_closure(
       frontend.interface_table,
       frontend.symbol_table,
       frontend.package_graph,
@@ -1601,9 +1671,22 @@ fn list_release_refusals(main_text: String) -> List[String]
       frontend.impl_table,
       mut mir_table,
       frontend.resolutions,
+      mut store,
+      session,
       [entry],
       report_progress: fn(_) {},
-    )
+    ) {
+      Ok(_) => {}
+      Err(CodegenStoreError(error)) => {
+        let _ = own store.close()
+        Panic.crash("unexpected store error: ${error}")
+      }
+      Err(CodegenEncodeError(error)) => {
+        let _ = own store.close()
+        Panic.crash("unexpected encode error: ${error}")
+      }
+    }
+    let _ = own store.close()
     var code_backend = backend.Backend.create(
       frontend.interface_table,
       frontend.file_table,
