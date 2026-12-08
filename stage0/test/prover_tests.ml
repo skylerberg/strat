@@ -5863,7 +5863,12 @@ let () =
         "prover.ensures");
   Harness.test
     "a method returning a mutable borrow with a cost clause reading result proves without crashing"
-    (fun () -> expect_proven Fixtures.Prover.borrowing_method_cost_reading_result_proves)
+    (fun () -> expect_proven Fixtures.Prover.borrowing_method_cost_reading_result_proves);
+  Harness.test
+    "a loop that changes a field through a mutable borrow keeps the borrow's other fields"
+    (fun () -> expect_proven Fixtures.Prover.loop_changing_a_field_through_a_mutable_borrow);
+  Harness.test "a variant pattern inside `Some` binds a field through an `Option[mut T]`" (fun () ->
+      expect_proven Fixtures.Prover.variant_pattern_inside_some_through_a_mutable_borrow)
 
 let () =
   Harness.test "a lambda's generalized facts restate no fact of their query" (fun () ->
