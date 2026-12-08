@@ -40,7 +40,6 @@ do not want to pot them.
 | stage0 test | Divergence | Verdict |
 |---|---|---|
 | "a match on a type whose field failed to resolve reports nothing more" | A field of `Broken`'s variant `B` names an unknown type. stage1 then has no interface for `Broken`, and reports the arm `A` as `types.unknown_variant` after the resolver's `resolve.unknown_name`. stage0 reports only the unknown name. | Regression |
-| "a let whose type reaches an unresolved field type still reports that it can fail" | stage1 stops after resolution reports `resolve.unknown_name` and does not check the binding for `patterns.refutable`. | Regression |
 
 ## Core forms
 
@@ -55,7 +54,6 @@ do not want to pot them.
 |---|---|---|
 | "a capability's name alone grants only one of the prelude" | stage1 reports the call as `capabilities.not_granted`, as stage0 does, but reports no problem with the grant itself: a grant of `Ledger` names no capability of the prelude, and stage0 reports it as `Not_a_capability`. | Regression |
 | "a call that a `for` loop makes is named by the loop" | stage1 names the loop's call as "this call" and does not say that the `for` loop makes it. | Regression |
-| "an impl cannot swap the capability parameters of its trait's callbacks" | stage1 reports `types.impl_uses` instead of `types.signature_mismatch`. | Regression |
 
 ## Logic
 
@@ -135,20 +133,6 @@ probe, so the test has nothing to read.
 | "an `own` loop over an `IntoCursor` impl whose `Cursor` is no cursor reports only the impl" | stage1 also reports `types.not_iterable` at the loop. | Regression |
 | "an operator chooses the impl by both operands" | stage1's core form holds no call at the operator's node, so the impl that both operands choose is not recorded there. | Regression |
 | "an ordering on Self in a trait's law is its compare" | stage1's core form of `<` on `Self` calls another method than the trait's `compare`. | Regression |
-| "a redefined type's derives clause derives nothing for the first definition" | stage1 stops at `resolve.duplicate_definition` and does not report `types.no_impl` in the body. | Regression |
-| "a view passed `own` where its owning type is expected is a mismatch and redundant" | stage1 reports only `types.mismatch` and omits `types.redundant_mode`. | Regression |
-| "a complete positional list reports missing labels" | stage1 reports one `types.missing_label` instead of one for each unlabeled argument. | Regression |
-| "a partial positional list reports missing labels" | As above. | Regression |
-| "a trait's written arguments are the ones its call uses" | stage1 ignores the explicit type argument written on the trait call. | Regression |
-| "an argument without a parameter is still checked" | stage1 reports `types.positional_after_labeled` and stops checking the extra argument, omitting `types.string_addition`. | Regression |
-| "a variable named like another field of a tuple type is an error" | stage1 reports one `types.out_of_order` instead of two. | Regression |
-| "a bound goal of a clause is decided with the clause's condition" | stage1 crashes in grant checking with missing bound evidence for an accepted conditional bound goal. | Regression |
-| "a field of an index whose output is a view is not assignable" | stage1 accepts the assignment instead of reporting `types.not_assignable`. | Regression |
-| "an impl's method has its trait's bounds and parameter types under its own names" | stage1 stops at `types.signature_mismatch` instead of elaborating the method under its trait's adapted signature. | Regression |
-| "the body of an impl's method is checked under its trait's bounds" | As above. | Regression |
-| "an impl's method names its capability parameters as the trait's method does" | stage1 accepts a renamed capability parameter on an impl method instead of reporting `types.signature_mismatch`. | Regression |
-| "an impl's callback types name the capability parameters that its trait's name" | stage1 accepts a renamed capability parameter in a callback type of an impl method instead of reporting `types.signature_mismatch`. | Regression |
-| "only the built-in integer and float types implement the sealed number traits" | stage1 stops at interface errors (`types.unsatisfied_bound` and `types.missing_required_impl`) before running package checks for `package.sealed_trait_impl`. | Regression |
 
 ## Prover
 
@@ -180,27 +164,6 @@ probe, so the test has nothing to read.
 | "derived methods of constant-time fields are constant time and allocate nothing" | stage1 reports `patterns.unreachable_arm` in the derived methods of a recursive type. | Regression |
 | "recursive functions over a recursive type without bounded scalars prove" | As above. | Regression |
 | "the derived laws of a type that holds itself in a field are proven from that field's validity" | As above. | Regression |
-| "a type error in a callee's body blocks no caller's proof" | stage1's frontend stops on `resolve.unknown_name` before proving unaffected callers. | Regression |
-| "a body that calls a broken signature blocks no caller's proof" | stage1's frontend stops on `types.private_in_public` before proving unaffected callers. | Regression |
-| "a broken method of a trait blocks no call of its other methods" | stage1's frontend stops on `resolve.unknown_name` before proving unaffected callers. | Regression |
-| "a proof blocked by an error in a package its package depends on is not a bug" | stage1's frontend stops on `types.no_impl` in the dependency before proving. | Regression |
-| "a branch adds nothing to the query of a quantified obligation in its other branch" | stage1 emits 1 and 2 obligations for the two assertions instead of equal counts. | Regression |
-| "a value built on each branch of an `if` poses no query after the `if`" | stage1 poses 1 obligation after the `if` instead of 0. | Regression |
-| "a state says whether its proof trusts compiled code" | stage1 records 0 ensures proof states instead of 1. | Regression |
-| "a generic type that holds itself with its type arguments swapped depends on the impls of both arguments" | stage1 reports `prover.circular_proof` on the valid mutually parameterized invariant. | Regression |
-| "a caller's mutation of a part lent `mut` is its `final(result)`" | stage1 fails to prove `cell.value == 7` after mutating a returned `mut` borrow. | Regression |
-| "a clause that names `final(result)` holds when the lend ends and may name `result`" | stage1 fails to prove `counter.count == 4` from `final(result)`. | Regression |
-| "an impl of a lending trait method proves the trait's `ensures`, and a caller through a bound assumes them" | stage1 withholds `Slotted.count`'s contract for lacking `cost allocations == 0` and fails to prove `holder.count() == 4`. | Regression |
-| "a method that lends `mut` a part with an invariant assumes the caller left it valid" | stage1 hits the solver step limit proving `holder.first.value == 9`. | Regression |
-| "a later arm sees an earlier arm's guard's mutations" | stage1 fails to prove `value == 1 ==> result == 1` after a mutating match guard. | Regression |
-| "a string literal copied for its owner is one allocation" | stage1 fails `cost allocations == 1` on a copied string literal. | Regression |
-| "a string literal copied for its owner is not free" | stage1 accepts `cost allocations == 0` on a copied string literal. | Regression |
-| "a template copies its literal text once, as a string literal is copied" | stage1 fails `cost allocations == 1` on a template's literal text. | Regression |
-| "an ensures on a `mut` parameter that one branch of a final `if` breaks is refuted at that branch's end" | stage1 reports the failed `ensures` without `"always fails when reached"`. | Regression |
-| "concurrent branches with early exits may both run" | stage1 reports two `prover.ensures` diagnostics instead of one. | Regression |
-| "an amortized allocation bound spends stored potential" | stage1 fails `cost allocations == 1` after spending stored potential. | Regression |
-| "a loop havocs a variable mutably borrowed in its body" | stage1 unsoundly proves `result == 0` when the loop mutates `x` through `match mut x`. | Regression |
-| "size-change preserves pattern bindings inside loops" | stage1 reports a non-decreasing recursive call in `bound_condition`. | Regression |
 
 ## Ownership
 
@@ -229,15 +192,12 @@ probe, so the test has nothing to read.
 | "branches use the enclosing capabilities and bind lets for the code after the block" | stage1's program runs out of memory. | Regression |
 | "on threads, a task that leaves its thread in a coroutine resumes with any number of threads" | stage1 rejects the `provide` of `SeededTasks` with `capabilities.not_an_implementation`. | Regression |
 | "functions of one name in modules `a.b`, `a__b`, and `my-dir` build apart" | stage1 names a module by a path of identifiers, and `my-dir` is not one, so the probe cannot name the module. | Neutral |
-| "a test that reaches a constant whose evaluation reaches a todo is incomplete, and the others run" | stage1 does not report the expected incomplete outcome for a test reading a constant whose evaluation hits `todo`. | Regression |
-| "a derived equal stops at the first field that differs" | stage1 emits two branches instead of one in derived `Equal.equal` for a two-field record. | Regression |
 
 ## MIR
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
 | "an integer's inherited `max` calls that integer's `compare` and no other type's" | stage1's MIR of the inherited `max` records no calls of `compare` or `equal`. | Regression |
-| "a derived impl assumes its own method, and its method assumes the fields' impls" | stage1's derived `Equal` impl records no assumed `Equal.equal` method. | Regression |
 
 ## Resolution
 
