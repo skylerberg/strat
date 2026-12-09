@@ -4,16 +4,20 @@ use support.language
 
 public opaque type Store(database: sqlite.Database)
 
-public type ImmutablePackageResult(
-  package_id: UInt64,
-  was_created: Bool,
+public type PackageContentIdentity(
+  version: String,
+  source_hash: List[UInt8],
+  content_key: List[UInt8],
 )
   derives Equal
 
-public type LocalPackageSyncResult(
+public type PackageSyncResult(
   package_id: UInt64,
   was_created: Bool,
+  was_shared: Bool,
+  has_content_key: Bool,
   dependencies_changed: Bool,
+  content_key: List[UInt8],
 )
   derives Equal
 
@@ -563,50 +567,139 @@ fn list_package_dependencies_in_tx(
   )
 }
 
-public fn Store.ensure_immutable_package(
+fn find_package_by_content_key_in_tx(
+  transaction: mut sqlite.Database,
+  content_key: List[UInt8],
+) -> Result[Option[(UInt64, Option[String], Int64)], sqlite.Error]
+  uses RunForever
+{
+  query_one_checked(
+    mut transaction,
+    sql: "SELECT id, workspace_root, last_used_at FROM package WHERE content_key = ?1",
+    arguments: [sqlite.Value.Blob(value: content_key.copy())],
+    read: fn(row) {
+      let id = row_uint64(row, column: 0)?
+      let workspace_root = row_optional_text(row, column: 1)?
+      let last_used_at = row_int64(row, column: 2)?
+      Ok((id, own workspace_root, last_used_at))
+    },
+  )
+}
+
+fn find_local_package_in_tx(
+  transaction: mut sqlite.Database,
+  compiler_version: String,
+  workspace_root: String,
+  name: String,
+) -> Result[Option[(UInt64, Int64)], sqlite.Error]
+  uses RunForever
+{
+  query_one_checked(
+    mut transaction,
+    sql: "SELECT id, last_used_at FROM package WHERE compiler_version = ?1 AND workspace_root = ?2 AND name = ?3",
+    arguments: [
+      sqlite.Value.Text(value: compiler_version.copy()),
+      sqlite.Value.Text(value: workspace_root.copy()),
+      sqlite.Value.Text(value: name.copy()),
+    ],
+    read: fn(row) {
+      let id = row_uint64(row, column: 0)?
+      let last_used_at = row_int64(row, column: 1)?
+      Ok((id, last_used_at))
+    },
+  )
+}
+
+fn should_promote_workspace_package(
+  stored_workspace_root: Option[String],
+  workspace_root: String,
+) -> Bool {
+  match stored_workspace_root {
+    Some(owner_workspace) => owner_workspace != workspace_root
+    None => false
+  }
+}
+
+public fn Store.sync_package(
   mut self,
   compiler_version: String,
+  workspace_root: String,
   name: String,
-  version: String,
   source_hash: List[UInt8],
   dependencies: List[PackageDependency],
   now: Int64,
-) -> Result[ImmutablePackageResult, sqlite.Error]
+) -> Result[PackageSyncResult, sqlite.Error]
   uses RunForever
 {
-  let content_key = compute_content_key(compiler_version, name, source_hash, dependencies)
-  let existing_read = mut self.database.read_transaction(fn(transaction) {
-    query_one_checked(
-      mut transaction,
-      sql: "SELECT id, last_used_at FROM package WHERE content_key = ?1",
-      arguments: [sqlite.Value.Blob(value: content_key.copy())],
-      read: fn(row) {
-        let id = row_uint64(row, column: 0)?
-        let last_used_at = row_int64(row, column: 1)?
-        Ok((id, last_used_at))
-      },
-    )
-  })?
-  if existing_read is Some((package_id, stored_last_used_at))
-    && !needs_last_used_update(stored_last_used_at, now)
-  {
-    return Ok(ImmutablePackageResult(package_id, was_created: false))
-  }
   let ordered_dependencies = sorted_dependencies(dependencies)
+  let content_key = compute_content_key(compiler_version, name, source_hash, ordered_dependencies)
+  let read_hit: Option[PackageSyncResult] = mut self.database.read_transaction(fn(transaction) {
+    match find_package_by_content_key_in_tx(mut transaction, content_key)? {
+      Some((package_id, stored_workspace_root, stored_last_used_at)) => {
+        if !should_promote_workspace_package(stored_workspace_root, workspace_root)
+          && !needs_last_used_update(stored_last_used_at, now)
+        {
+          return Ok(
+            Some(
+              PackageSyncResult(
+                package_id,
+                was_created: false,
+                was_shared: stored_workspace_root is None,
+                has_content_key: true,
+                dependencies_changed: false,
+                content_key: content_key.copy(),
+              ),
+            ),
+          )
+        }
+        Ok(None)
+      }
+      None => match find_local_package_in_tx(mut transaction, compiler_version, workspace_root, name)? {
+        Some((package_id, stored_last_used_at)) => {
+          if needs_last_used_update(stored_last_used_at, now) {
+            Ok(None)
+          } else {
+            let stored_dependencies = list_package_dependencies_in_tx(mut transaction, package_id)?
+            if stored_dependencies == ordered_dependencies {
+              Ok(
+                Some(
+                  PackageSyncResult(
+                    package_id,
+                    was_created: false,
+                    was_shared: false,
+                    has_content_key: false,
+                    dependencies_changed: false,
+                    content_key: content_key.copy(),
+                  ),
+                ),
+              )
+            } else {
+              Ok(None)
+            }
+          }
+        }
+        None => Ok(None)
+      }
+    }
+  })?
+  if own read_hit is Some(result) {
+    return Ok(own result)
+  }
   mut self.database.write_transaction(fn(transaction) {
-    let existing = query_one_checked(
-      mut transaction,
-      sql: "SELECT id, last_used_at FROM package WHERE content_key = ?1",
-      arguments: [sqlite.Value.Blob(value: content_key.copy())],
-      read: fn(row) {
-        let id = row_uint64(row, column: 0)?
-        let last_used_at = row_int64(row, column: 1)?
-        Ok((id, last_used_at))
-      },
-    )?
-    match existing {
-      Some((package_id, stored_last_used_at)) => {
-        if needs_last_used_update(stored_last_used_at, now) {
+    match find_package_by_content_key_in_tx(mut transaction, content_key)? {
+      Some((package_id, stored_workspace_root, stored_last_used_at)) => {
+        let promotes = should_promote_workspace_package(stored_workspace_root, workspace_root)
+        let refreshes = needs_last_used_update(stored_last_used_at, now)
+        if promotes {
+          let next_used_at = if refreshes { now } else { stored_last_used_at }
+          let _ = mut transaction.execute(
+            "UPDATE package SET workspace_root = NULL, last_used_at = ?1 WHERE id = ?2",
+            arguments: [
+              sqlite.Value.Integer(value: next_used_at),
+              sqlite.Value.Integer(value: package_id.to_signed_bits()),
+            ],
+          )?
+        } else if refreshes {
           let _ = mut transaction.execute(
             "UPDATE package SET last_used_at = ?1 WHERE id = ?2",
             arguments: [
@@ -615,92 +708,23 @@ public fn Store.ensure_immutable_package(
             ],
           )?
         }
-        Ok(ImmutablePackageResult(package_id, was_created: false))
+        return Ok(
+          PackageSyncResult(
+            package_id,
+            was_created: false,
+            was_shared: promotes || stored_workspace_root is None,
+            has_content_key: true,
+            dependencies_changed: false,
+            content_key: content_key.copy(),
+          ),
+        )
       }
+      None => {}
+    }
+    match find_local_package_in_tx(mut transaction, compiler_version, workspace_root, name)? {
       None => {
         let _ = mut transaction.execute(
-          "INSERT INTO package (name, version, compiler_version, source_hash, content_key, workspace_root, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
-          arguments: [
-            sqlite.Value.Text(value: name.copy()),
-            sqlite.Value.Text(value: version.copy()),
-            sqlite.Value.Text(value: compiler_version.copy()),
-            sqlite.Value.Blob(value: source_hash.copy()),
-            sqlite.Value.Blob(value: content_key.copy()),
-            sqlite.Value.Integer(value: now),
-          ],
-        )?
-        let package_id = transaction.last_insert_rowid().to_unsigned_bits()
-        insert_package_dependencies_in_tx(mut transaction, package_id, dependencies: ordered_dependencies)?
-        Ok(ImmutablePackageResult(package_id, was_created: true))
-      }
-    }
-  })
-}
-
-public fn Store.sync_local_package(
-  mut self,
-  compiler_version: String,
-  workspace_root: String,
-  name: String,
-  dependencies: List[PackageDependency],
-  now: Int64,
-) -> Result[LocalPackageSyncResult, sqlite.Error]
-  uses RunForever
-{
-  let ordered_dependencies = sorted_dependencies(dependencies)
-  let unchanged_id: Option[UInt64] = mut self.database.read_transaction(fn(transaction) {
-    let existing = query_one_checked(
-      mut transaction,
-      sql: "SELECT id, last_used_at FROM package WHERE compiler_version = ?1 AND workspace_root = ?2 AND name = ?3",
-      arguments: [
-        sqlite.Value.Text(value: compiler_version.copy()),
-        sqlite.Value.Text(value: workspace_root.copy()),
-        sqlite.Value.Text(value: name.copy()),
-      ],
-      read: fn(row) {
-        let id = row_uint64(row, column: 0)?
-        let last_used_at = row_int64(row, column: 1)?
-        Ok((id, last_used_at))
-      },
-    )?
-    match existing {
-      Some((package_id, stored_last_used_at)) => {
-        if needs_last_used_update(stored_last_used_at, now) {
-          Ok(None)
-        } else {
-          let stored_dependencies = list_package_dependencies_in_tx(mut transaction, package_id)?
-          if stored_dependencies == ordered_dependencies {
-            Ok(Some(package_id))
-          } else {
-            Ok(None)
-          }
-        }
-      }
-      None => Ok(None)
-    }
-  })?
-  if unchanged_id is Some(package_id) {
-    return Ok(LocalPackageSyncResult(package_id, was_created: false, dependencies_changed: false))
-  }
-  mut self.database.write_transaction(fn(transaction) {
-    let existing = query_one_checked(
-      mut transaction,
-      sql: "SELECT id, last_used_at FROM package WHERE compiler_version = ?1 AND workspace_root = ?2 AND name = ?3",
-      arguments: [
-        sqlite.Value.Text(value: compiler_version.copy()),
-        sqlite.Value.Text(value: workspace_root.copy()),
-        sqlite.Value.Text(value: name.copy()),
-      ],
-      read: fn(row) {
-        let id = row_uint64(row, column: 0)?
-        let last_used_at = row_int64(row, column: 1)?
-        Ok((id, last_used_at))
-      },
-    )?
-    match existing {
-      None => {
-        let _ = mut transaction.execute(
-          "INSERT INTO package (name, version, compiler_version, content_key, workspace_root, last_used_at) VALUES (?1, NULL, ?2, NULL, ?3, ?4)",
+          "INSERT INTO package (name, version, compiler_version, source_hash, content_key, workspace_root, last_used_at) VALUES (?1, NULL, ?2, NULL, NULL, ?3, ?4)",
           arguments: [
             sqlite.Value.Text(value: name.copy()),
             sqlite.Value.Text(value: compiler_version.copy()),
@@ -710,7 +734,16 @@ public fn Store.sync_local_package(
         )?
         let package_id = transaction.last_insert_rowid().to_unsigned_bits()
         insert_package_dependencies_in_tx(mut transaction, package_id, dependencies: ordered_dependencies)?
-        Ok(LocalPackageSyncResult(package_id, was_created: true, dependencies_changed: false))
+        Ok(
+          PackageSyncResult(
+            package_id,
+            was_created: true,
+            was_shared: false,
+            has_content_key: false,
+            dependencies_changed: false,
+            content_key: content_key.copy(),
+          ),
+        )
       }
       Some((package_id, stored_last_used_at)) => {
         if needs_last_used_update(stored_last_used_at, now) {
@@ -724,23 +757,86 @@ public fn Store.sync_local_package(
         }
         let stored_dependencies = list_package_dependencies_in_tx(mut transaction, package_id)?
         if stored_dependencies == ordered_dependencies {
-          Ok(LocalPackageSyncResult(package_id, was_created: false, dependencies_changed: false))
+          Ok(
+            PackageSyncResult(
+              package_id,
+              was_created: false,
+              was_shared: false,
+              has_content_key: false,
+              dependencies_changed: false,
+              content_key: content_key.copy(),
+            ),
+          )
         } else {
           let _ = mut transaction.execute(
             "DELETE FROM package_dependency WHERE package_id = ?1",
             arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
           )?
           insert_package_dependencies_in_tx(mut transaction, package_id, dependencies: ordered_dependencies)?
+          let _ = mut transaction.execute(
+            "UPDATE package SET content_key = NULL, dependency_symbols_hash = NULL, symbols_hash = NULL WHERE id = ?1",
+            arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+          )?
           mark_dirty_in_tx(
             mut transaction,
             DirtyDeclarations.InPackageAndLocalDependents(package_id),
             stage: Stage.Resolve,
             clears_proof: true,
           )?
-          Ok(LocalPackageSyncResult(package_id, was_created: false, dependencies_changed: true))
+          Ok(
+            PackageSyncResult(
+              package_id,
+              was_created: false,
+              was_shared: false,
+              has_content_key: false,
+              dependencies_changed: true,
+              content_key: content_key.copy(),
+            ),
+          )
         }
       }
     }
+  })
+}
+
+fn publish_package_content_in_tx(
+  transaction: mut sqlite.Database,
+  package_id: UInt64,
+  identity: PackageContentIdentity,
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let _ = mut transaction.execute(
+    """
+    UPDATE package
+    SET
+      version = ?1,
+      source_hash = ?2,
+      content_key = CASE
+        WHEN EXISTS (SELECT 1 FROM package WHERE content_key = ?3 AND id != ?4) THEN NULL
+        ELSE ?3
+      END
+    WHERE id = ?4
+    """,
+    arguments: [
+      sqlite.Value.Text(value: identity.version.copy()),
+      sqlite.Value.Blob(value: identity.source_hash.copy()),
+      sqlite.Value.Blob(value: identity.content_key.copy()),
+      sqlite.Value.Integer(value: package_id.to_signed_bits()),
+    ],
+  )?
+  Ok(Unit)
+}
+
+public fn Store.publish_package_content(
+  mut self,
+  package_id: UInt64,
+  identity: PackageContentIdentity,
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  mut self.database.write_transaction(fn(transaction) {
+    publish_package_content_in_tx(mut transaction, package_id, identity)
   })
 }
 
@@ -2253,6 +2349,7 @@ public fn Store.write_package_declarations(
   declarations: List[DeclaredWrite],
   member_links: List[MemberLinkWrite],
   impl_links: List[ImplLinkWrite],
+  content_identity: Option[PackageContentIdentity] = None,
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
@@ -2303,6 +2400,9 @@ public fn Store.write_package_declarations(
         sqlite.Value.Integer(value: package_id.to_signed_bits()),
       ],
     )?
+    if content_identity is Some(identity) {
+      publish_package_content_in_tx(mut transaction, package_id, identity)?
+    }
     Ok(Unit)
   })
 }
