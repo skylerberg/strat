@@ -28,7 +28,12 @@ type Share(index: UInt64, count: UInt64)
   derives Equal
 
 type CheckedCommand =
-  | CheckCommand(shows_holes: Bool, is_standard: Bool = false, share: Option[Share] = None)
+  | CheckCommand(
+      shows_holes: Bool,
+      is_standard: Bool = false,
+      share: Option[Share] = None,
+      export_package: Option[String] = None,
+    )
   | BuildCommand(output: Option[String], is_dev: Bool)
   | RunCommand(is_release: Bool, program_arguments: List[String])
   | TestCommand(name_filter: Option[String], written_paths: List[String], is_standard: Bool = false, share: Option[Share] = None, is_release: Bool = false)
@@ -83,6 +88,10 @@ fn build_cli_parser() -> arguments.Parser {
     .option(
       name: "share",
       help: "Prove only definitions in share INDEX/COUNT.",
+    )
+    .option(
+      name: "export-package",
+      help: "Export the checked package as a pre-built SQLite archive at this path.",
     )
   let build_cmd = add_shared_options(
     arguments.Parser.new(
@@ -332,6 +341,7 @@ fn parse_cli(cli_arguments: List[String]) -> Result[CliOptions, ExitCode]
         shows_holes: sub_parsed.flag("holes"),
         is_standard: sub_parsed.flag("standard"),
         share: share,
+        export_package: read_optional_string(sub_parsed, name: "export-package"),
       )
     } else if command_name == "build" {
       CheckedCommand.BuildCommand(
@@ -527,6 +537,7 @@ type CommandProject(
   root: files.Path,
   loaded: project.Project,
   standard_package: project.Package,
+  standard_archive: Option[files.Path] = None,
 )
 
 fn locate_package_directory(command: ProjectCommand, working_directory: files.Path) -> Result[files.Path, String]
@@ -650,6 +661,30 @@ fn make_failed_frontend_program(
   )
 }
 
+fn import_standard_archive(
+  store: mut database.Store,
+  archive_path: files.Path,
+  compiler_version: String,
+  now: Int64,
+) -> Result[Map[path.Package, UInt64], String]
+  uses FileRead, RunForever
+{
+  let imported = match mut store.import_package(archive_path, compiler_version, now) {
+    Ok(packages) => own packages
+    Err(error) => return Err("could not import standard package archive `${archive_path}`: ${error}")
+  }
+  var prebuilt: Map[path.Package, UInt64] = Map.with_capacity(imported.length())
+  for entry in imported {
+    if entry.name == path.show_package(path.standard_package()) {
+      mut prebuilt.insert(path.standard_package().copy(), value: entry.package_id)
+    }
+  }
+  if !prebuilt.contains(path.standard_package()) {
+    return Err("standard package archive `${archive_path}` does not contain `standard`")
+  }
+  Ok(own prebuilt)
+}
+
 fn run_checked_stages(
   store: mut database.Store,
   compiler_version: String,
@@ -659,6 +694,9 @@ fn run_checked_stages(
   target_packages: List[path.Package],
   skip_proofs: Bool,
   proof_share: Option[Share] = None,
+  keeps_trees_override: Bool = false,
+  extra_immutable_packages: List[path.Package] = [],
+  standard_archive: Option[files.Path] = None,
 ) -> CheckedStagesOutcome
   uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, StatusLine, Tasks
 {
@@ -666,10 +704,24 @@ fn run_checked_stages(
     Some(text) => text.copy()
     None => "${project_root}"
   }
+  let now = Clock.now().unix_seconds()
+  let prebuilt_packages = match standard_archive {
+    Some(archive_path) => match import_standard_archive(mut store, archive_path, compiler_version, now) {
+      Ok(packages) => own packages
+      Err(message) => return CheckedStagesOutcome.CannotRun(own message)
+    }
+    None => Map.with_capacity(0)
+  }
+  var immutable_packages = pipeline.default_immutable_packages()
+  for package_name in extra_immutable_packages {
+    mut immutable_packages.insert(package_name.copy())
+  }
   let database_context = pipeline.DatabaseContext(
     own workspace_root,
     compiler_version: compiler_version.copy(),
-    now: Clock.now().unix_seconds(),
+    immutable_packages: own immutable_packages,
+    prebuilt_packages: own prebuilt_packages,
+    now: now,
   )
   var frontend, session, preloaded_mir = match pipeline.check_frontend(
     all_packages,
@@ -677,7 +729,7 @@ fn run_checked_stages(
     mut store,
     database_context,
     report_progress: fn(progress) { show_pipeline_progress(progress) },
-    keeps_trees: !skip_proofs,
+    keeps_trees: !skip_proofs || keeps_trees_override,
   ) {
     Checked(output, session, preloaded_mir, ..) => (own output, own session, own preloaded_mir)
     Failed(errors) => return CheckedStagesOutcome.FrontendFailed(own errors)
@@ -775,6 +827,7 @@ type CheckedTarget(
   time_limit_ms: UInt64,
   all_packages: List[project.Package],
   target_packages: List[path.Package],
+  standard_archive: Option[files.Path] = None,
 )
 
 fn is_standard_command(command: ProjectCommand) -> Bool {
@@ -845,8 +898,12 @@ fn run_command(options: CliOptions, is_colored: Bool) -> CommandOutcome
     Some(root) => root.copy()
     None => package_directory.copy()
   }
-  let standard_package = match standard_sources.load_standard_package(project_root) {
-    Ok(loaded) => own loaded
+  let (standard_package, standard_archive) = match standard_sources.locate_standard_archive(project_root) {
+    Ok(Some(archive_path)) => (standard_sources.make_prebuilt_standard_package(), Some(own archive_path))
+    Ok(None) => match standard_sources.load_standard_package(project_root) {
+      Ok(loaded) => (own loaded, None)
+      Err(message) => return report_cannot_run(message)
+    }
     Err(message) => return report_cannot_run(message)
   }
   run_project_command(
@@ -858,6 +915,7 @@ fn run_command(options: CliOptions, is_colored: Bool) -> CommandOutcome
       root: own project_root,
       loaded: own loaded_project,
       own standard_package,
+      own standard_archive,
     ),
     is_colored,
   )
@@ -875,26 +933,102 @@ fn run_project_command(
   let target_packages = list_target_package_names(command_project)
   let all_packages = list_all_packages(command_project)
   match command {
-    ShowCommand(paths, is_body_shown) => {
-      let declared = pipeline.declare_program(
-        all_packages,
-        report_progress: fn(progress) { show_pipeline_progress(progress) },
-      )
-      let report = show_paths(
-        declared.symbol_table,
-        declared.package_graph,
-        declared.file_table,
-        declared.declaration_table,
-        declared.impl_table,
-        target_packages,
-        written_paths: paths,
-        is_body_shown: is_body_shown,
-        is_json: options.is_json,
-      )
-      StatusLine.end_table()
-      Console.print(report.output)
-      Console.print_error(report.error_output)
-      CommandOutcome.Exit(report.code)
+    ShowCommand(paths, is_body_shown) => match command_project.standard_archive {
+      Some(archive_path) => {
+        let (opened_store, compiler_version) = match open_database_for_command(command_project.working_directory) {
+          Ok(opened) => own opened
+          Err(message) => return report_cannot_run(message)
+        }
+        var store = own opened_store
+        let now = Clock.now().unix_seconds()
+        let prebuilt_packages = match import_standard_archive(mut store, archive_path, compiler_version, now) {
+          Ok(packages) => own packages
+          Err(message) => {
+            close_database_with_gc(own store)
+            return report_cannot_run(message)
+          }
+        }
+        let workspace_root = match command_project.root.text() {
+          Some(text) => text.copy()
+          None => "${command_project.root}"
+        }
+        let database_context = pipeline.DatabaseContext(
+          own workspace_root,
+          compiler_version: compiler_version.copy(),
+          prebuilt_packages: own prebuilt_packages,
+          now: now,
+        )
+        let frontend_outcome = pipeline.check_frontend(
+          all_packages,
+          [],
+          mut store,
+          database_context,
+          report_progress: fn(progress) { show_pipeline_progress(progress) },
+          keeps_trees: false,
+        )
+        var frontend, session = match own frontend_outcome {
+          Checked(output, session, ..) => (own output, own session)
+          Failed(_) => {
+            close_database_with_gc(own store)
+            return report_cannot_run("could not declare project for `show`")
+          }
+          StoreError(error) => {
+            close_database_with_gc(own store)
+            return report_cannot_run("code database error: ${error}")
+          }
+          EncodeError(error) => {
+            close_database_with_gc(own store)
+            return report_cannot_run("code database error: ${error}")
+          }
+        }
+        if pipeline.load_file_sources_for_definitions(
+          mut store,
+          session,
+          frontend.declaration_table,
+          mut frontend.file_table,
+          definition_ids: frontend.file_table.list_ids(),
+        ) is Err(error) {
+          close_database_with_gc(own store)
+          return report_cannot_run("code database error: ${error}")
+        }
+        close_database_with_gc(own store)
+        let report = show_paths(
+          frontend.symbol_table,
+          frontend.package_graph,
+          frontend.file_table,
+          frontend.declaration_table,
+          frontend.impl_table,
+          target_packages,
+          written_paths: paths,
+          is_body_shown: is_body_shown,
+          is_json: options.is_json,
+        )
+        StatusLine.end_table()
+        Console.print(report.output)
+        Console.print_error(report.error_output)
+        CommandOutcome.Exit(report.code)
+      }
+      None => {
+        let declared = pipeline.declare_program(
+          all_packages,
+          report_progress: fn(progress) { show_pipeline_progress(progress) },
+        )
+        let report = show_paths(
+          declared.symbol_table,
+          declared.package_graph,
+          declared.file_table,
+          declared.declaration_table,
+          declared.impl_table,
+          target_packages,
+          written_paths: paths,
+          is_body_shown: is_body_shown,
+          is_json: options.is_json,
+        )
+        StatusLine.end_table()
+        Console.print(report.output)
+        Console.print_error(report.error_output)
+        CommandOutcome.Exit(report.code)
+      }
     }
     CheckingCommand(command: checked_command) =>
       run_checked_command(options, checked_command, command_project, target_packages, all_packages, is_colored)
@@ -932,6 +1066,7 @@ fn run_checked_command(
       time_limit_ms: command_project.loaded.layout.time_limit_ms,
       all_packages: all_packages.copy(),
       target_packages: target_packages.copy(),
+      standard_archive: command_project.standard_archive.copy(),
     ),
     is_colored,
   )
@@ -998,6 +1133,17 @@ fn execute_checked_command(
     CheckCommand(share, ..) => share
     _ => None
   }
+  let export_package_path = match command {
+    CheckCommand(export_package, ..) => export_package.copy()
+    _ => None
+  }
+  if export_package_path is Some(_) && target_packages.length() != 1 {
+    return report_cannot_run("--export-package requires a single target package")
+  }
+  let extra_immutable_packages = match export_package_path {
+    Some(_) => target_packages.copy()
+    None => []
+  }
   let checked_stages = run_checked_stages(
     mut store,
     compiler_version,
@@ -1007,6 +1153,9 @@ fn execute_checked_command(
     target_packages,
     skip_proofs: options.skip_proofs,
     proof_share: proof_share,
+    keeps_trees_override: export_package_path is Some(_),
+    extra_immutable_packages: extra_immutable_packages,
+    standard_archive: target.standard_archive,
   )
   var program, session = match own checked_stages {
     ReadyProgram(program, session) => (own program, own session)
@@ -1040,6 +1189,24 @@ fn execute_checked_command(
   }
 
   match command {
+    CheckCommand(export_package: Some(written_path), ..) => {
+      let Some(exported_package) = target_packages.first() else {
+        return report_cannot_run("--export-package requires a single target package")
+      }
+      let Some(package_id) = session.package_ids().get(exported_package) else {
+        return report_cannot_run("exported package `${path.show_package(exported_package)}` was not recorded in the code database")
+      }
+      let output_path = place_path(working_directory, written_path)
+      if output_path.parent() is Some(parent_directory) {
+        if files.create_directories(parent_directory) is Err(error) {
+          return report_cannot_run("could not create archive directory `${parent_directory}`: ${error}")
+        }
+      }
+      match mut store.export_package(package_id, output_path) {
+        Ok(_) => CommandOutcome.Exit(ExitCode.success)
+        Err(error) => report_cannot_run("could not export package archive `${output_path}`: ${error}")
+      }
+    }
     CheckCommand(..) => CommandOutcome.Exit(ExitCode.success)
     BuildCommand(output, is_dev) => {
       let entry = match find_single_entry_point(program.declaration_table, target_packages) {
