@@ -124,6 +124,7 @@ says, and is an ordinary name elsewhere:
 
 | Words | Meaning |
 |---|---|
+| `as` | After the module path in a `use` declaration: binds an import alias (`use standard.http as std_http`) |
 | `internal` | Before a definition: package-wide visibility (see [Visibility](#visibility)) |
 | `opaque` | After `public`: an opaque type definition (see [Visibility](#visibility)) |
 | `type`, `tuple` | A type definition, an associated type in a `trait`, or an associated type definition in an `impl` (`tuple` before `type` declares a tuple type) |
@@ -327,7 +328,7 @@ let active_names = users
 
 ```ebnf
 file        = { use NEWLINE } { definition NEWLINE } ;
-use         = "use" module_path ;
+use         = "use" module_path [ "as" LOWER_NAME ] ;
 module_path = LOWER_NAME { "." LOWER_NAME } ;
 
 definition = [ visibility ] ( function | type_definition | trait
@@ -351,16 +352,11 @@ its file or its position in the file.
   module, so `impl Shown for Box[Marker]` is an error if `Marker` is a type
   in the module.
 - In an expression, a name before `.` resolves as a local, an imported
-  module, a module definition, or a package name, with locals shadowing the
-  other three: in `for network in subnets { network.contains(address) }`,
-  `network` is the local even if the file imports a `network` module.
-- Within a module, definitions, submodules, and imported module short names
-  must be distinct.
-- A module may define a name matching a package's first path segment; any
-  path starting with that ambiguous name is an error.
-- After a module prefix, a path matches the longest module path before
-  selecting a definition: in `standard.json.parse`, `standard.json` is the
-  module and `parse` is its function.
+  module alias, or a module definition, with locals shadowing the other two:
+  in `for network in subnets { network.contains(address) }`, `network` is the
+  local even if the file imports a `network` module.
+- Within a file, imported module aliases must be distinct from each other and
+  from the module's value definitions.
 
 ## Types
 
@@ -511,7 +507,7 @@ type           = path_type
                | "(" function_type { function_type_clause } ")"
                | "(" type "," type { "," type } [ "," ] ")" ;
 
-path_type      = [ module_path "." ] UPPER_NAME [ type_arguments ] ;
+path_type      = [ LOWER_NAME "." ] UPPER_NAME [ type_arguments ] ;
 type_arguments = "[" type_argument { "," type_argument } [ "," ] "]" ;
 type_argument  = type | INTEGER | LOWER_NAME | UPPER_NAME "=" type ;
 ```
@@ -930,7 +926,7 @@ function      = [ [ "transparent" ] "proof" ] "fn" function_name [ generics ] pa
                 { clause } body ;
 function_name = LOWER_NAME | member_head "." LOWER_NAME ;
 member_head   = UPPER_NAME [ generics ] ;
-type_head     = [ module_path "." ] UPPER_NAME [ generics ] ;
+type_head     = [ LOWER_NAME "." ] UPPER_NAME [ generics ] ;
 
 parameters    = "(" list(parameter) ")" ;
 parameter     = [ mode ] "self"
@@ -2078,9 +2074,9 @@ pattern_primary = "_"
                 | pattern_fields ;
 range_end       = literal_pattern | constant ;
 literal_pattern = [ "-" ] INTEGER | "true" | "false" | plain_string
-                | [ module_path "." ] TAGGED_STRING ;
-constant        = module_path "." LOWER_NAME
-                | [ module_path "." ] UPPER_NAME "." LOWER_NAME ;
+                | [ LOWER_NAME "." ] TAGGED_STRING ;
+constant        = LOWER_NAME "." LOWER_NAME
+                | [ LOWER_NAME "." ] UPPER_NAME "." LOWER_NAME ;
 pattern_fields  = "(" list(pattern_field) ")" ;
 pattern_field   = LOWER_NAME ":" pattern | pattern | ".." ;
 tuple_pattern   = pattern "," pattern { "," pattern } ;
@@ -3510,8 +3506,10 @@ let settings = json.parse(text)?
   names, and brings those modules' visible traits into dot-call and
   type-qualified method lookup ([Method lookup](#method-lookup)). A `use`
   that only brings a trait method into scope counts as used.
-- There are no import aliases. A full path works without a `use`, and
-  importing two modules with the same last name is an error.
+- Every external module must be imported with `use`; unimported full paths
+  are not allowed. By default, `use` binds the module's last segment as its
+  alias; `use standard.http as std_http` binds `std_http` instead. Importing
+  two modules under the same alias is an error.
 
 ### Module paths
 
@@ -3525,7 +3523,7 @@ beside the package's manifest are its root module, `weather`.
   definitions without a module, private ones included. Two files of a
   module cannot define one name.
 - A module's subdirectory is a module of its own: `forecast/hourly/` is
-  `weather.forecast.hourly`, which names `weather.forecast` by its full path
+  `weather.forecast.hourly`, which imports `weather.forecast` with `use`
   like any other module.
 - A package's name is one or more `lower_snake_case` parts joined by `.`,
   such as `weather` or `acme.climate.weather`. The module `forecast` of
