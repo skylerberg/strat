@@ -333,7 +333,7 @@ module_path = LOWER_NAME { "." LOWER_NAME } ;
 
 definition = [ visibility ] ( function | type_definition | trait
                             | capability | constant | theorem )
-           | capability_impl | impl | test ;
+           | capability_impl | impl | test | test_provide ;
 visibility = "public" [ "opaque" ] | "internal" ;
 ```
 
@@ -3201,7 +3201,9 @@ type Priority =
 ## Tests
 
 ```ebnf
-test = "test" plain_string [ "uses" capability_list ] block ;
+test         = "test" plain_string [ "uses" capability_list ] block ;
+test_provide = "test" "provide" capability_list "(" LOWER_NAME ")"
+               [ "uses" capability_list ] block ;
 ```
 
 ```truss
@@ -3212,16 +3214,41 @@ test "config loads with defaults" uses RunForever {
   }
   assert config == Ok(Config.default())
 }
+
+test provide Database(run)
+  uses FileRead, FileWrite, RunForever
+{
+  var store = open_test_database()
+  provide mut store {
+    run()
+  }
+  let _ = own store.close()
+}
+
+test "inserts and reads a row" uses Database {
+  Database.insert("key", value: "value")
+  assert Database.get("key") == Some("value")
+}
 ```
 
 - `plain_string` is a `STRING` with no interpolation.
 - A test declares the capabilities its code uses with `uses`, as a
-  function does, or provides them. A test whose `uses` names a capability
-  other than `Panic` or `RunForever` is *external*: it gets the real
-  implementations of exactly those capabilities. Any other test is
+  function does, or provides them.
+- A test's `uses` names capabilities with a [real
+  implementation](#standard-capabilities) or user-defined capabilities
+  provided by a `test provide` in the same module.
+- A `test provide` provides one or more user-defined capabilities (those
+  with no real implementation) to tests in its module. Its parameter has
+  type `fn() uses C, ...`, where `C, ...` are the provided capabilities,
+  and runs the tests assigned to that worker inside the provided scope.
+- At most one `test provide` in a module may provide a given capability.
+  A `test provide`'s `uses` may name capabilities with a real
+  implementation or other capabilities provided by a `test provide` in the
+  same module; these dependencies must be acyclic.
+- A test is *external* if its own non-provided capabilities or the
+  capabilities of its transitive `test provide` providers include any
+  capability other than `Panic` or `RunForever`. Any other test is
   deterministic.
-- A test's `uses` names only capabilities with a [real
-  implementation](#standard-capabilities).
 - A failed `assert` fails the test; otherwise subsequent statements may assume
   the asserted condition.
 - Tests execute only when all proofs in their packages pass (`todo` proof
@@ -3573,7 +3600,7 @@ and the prelude changes only with a language version.
 | `internal` | The whole package |
 | `public` | Every package |
 
-- An `impl` and a test take no visibility. An `impl` has the minimum
+- An `impl`, a `test`, and a `test provide` take no visibility. An `impl` has the minimum
   visibility of its trait and referenced types.
 - A method, constant, or law proof written in a trait, a capability, or an
   `impl` takes no visibility, and is as visible as the definition it is
