@@ -51,9 +51,6 @@ list(item)  = [ item { "," item } [ "," ] ] ;
 lines(item) = [ item { NEWLINE item } ] ;
 ```
 
-[`grammar/truss.mly`](grammar/truss.mly) is the whole grammar written for
-Menhir.
-
 Some examples show a signature without a body. In a program, every function
 has a body, except a method declared in a trait or a capability.
 
