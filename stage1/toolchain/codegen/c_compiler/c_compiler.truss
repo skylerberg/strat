@@ -19,6 +19,7 @@ public type Compiler(
   debug_prefix_maps: List[DebugPrefixMap],
   objects_directory: files.Path,
   touch_time: Option[Instant] = None,
+  uses_lld: Bool = false,
 )
   derives Equal
 
@@ -49,6 +50,8 @@ internal type CompileProgress(
 let command_variable: String = "TRUSS_CC"
 let flags_variable: String = "TRUSS_CFLAGS"
 let retained_source_variable: String = "TRUSS_KEEP_C"
+let thinlto_cache_directory_name: String = "thinlto"
+let thinlto_cache_policy: String = "prune_interval=20m:prune_after=168h:cache_size_bytes=512m"
 
 fn environment_variable(name: String) -> Option[String]
   uses Environment
@@ -184,6 +187,7 @@ public fn find(
   for candidate in candidates {
     match identify(candidate) {
       Ok(identity) => {
+        let uses_lld = detect_lld(candidate, identity, system, added_flags)
         return Ok(Compiler(
           command: candidate.copy(),
           identity: own identity,
@@ -193,6 +197,7 @@ public fn find(
           debug_prefix_maps: debug_prefix_maps.copy(),
           objects_directory: objects_directory.copy(),
           touch_time: touch_time,
+          uses_lld: uses_lld,
         ))
       }
       Err(error) => mut errors.push(own error)
@@ -203,6 +208,27 @@ public fn find(
 
 fn is_clang(identity: String) -> Bool {
   identity.contains("clang")
+}
+
+fn has_custom_linker_flag(flags: List[String]) -> Bool {
+  flags.any(fn(flag) { flag.starts_with("-fuse-ld=") })
+}
+
+fn detect_lld(
+  command: String,
+  identity: String,
+  system: libc.System,
+  added_flags: List[String],
+) -> Bool
+  uses Processes
+{
+  if !(system.os is Linux) || !is_clang(identity) || has_custom_linker_flag(added_flags) {
+    return false
+  }
+  match run_captured(command, arguments: ["-fuse-ld=lld", "-Wl,--version"]) {
+    Ok(output) => output.status.is_success() && String.from_utf8_lossy(output.output).contains("LLD")
+    Err(_) => false
+  }
 }
 
 fn required_flags() -> List[String] {
@@ -256,9 +282,45 @@ fn optimization_flags(identity: String, build_profile: profile.Profile, contents
   }
 }
 
-fn link_flags(added_flags: List[String], identity: String, build_profile: profile.Profile) -> List[String] {
-  var flags = optimization_flags(identity, build_profile: build_profile, contents: Contents.Code)
-  mut flags.append_items(added_flags)
+fn thinlto_cache_directory(compiler: Compiler) -> files.Path {
+  compiler.objects_directory.join(thinlto_cache_directory_name)
+}
+
+fn uses_thinlto_cache(compiler: Compiler, build_profile: profile.Profile) -> Bool {
+  if !(build_profile is Release) || !is_clang(compiler.identity) {
+    return false
+  }
+  match compiler.system.os {
+    Macos => true
+    Linux => compiler.uses_lld
+  }
+}
+
+fn link_flags(compiler: Compiler, build_profile: profile.Profile) -> List[String] {
+  var flags = optimization_flags(compiler.identity, build_profile: build_profile, contents: Contents.Code)
+  if compiler.uses_lld {
+    mut flags.push("-fuse-ld=lld")
+  }
+  if uses_thinlto_cache(compiler, build_profile) {
+    let cache_path = path_string(thinlto_cache_directory(compiler))
+    if !cache_path.is_empty() {
+      match compiler.system.os {
+        Macos => {
+          mut flags.push("-Xlinker")
+          mut flags.push("-cache_path_lto")
+          mut flags.push("-Xlinker")
+          mut flags.push(own cache_path)
+        }
+        Linux => {
+          mut flags.push("-Xlinker")
+          mut flags.push("--thinlto-cache-dir=${cache_path}")
+          mut flags.push("-Xlinker")
+          mut flags.push("--thinlto-cache-policy=${thinlto_cache_policy}")
+        }
+      }
+    }
+  }
+  mut flags.append_items(compiler.added_flags)
   flags
 }
 
@@ -851,6 +913,21 @@ fn link_with_flags(
   }
 }
 
+fn prepare_thinlto_cache(compiler: Compiler, build_profile: profile.Profile) -> Result[Unit, String]
+  uses FileRead, FileWrite
+{
+  if uses_thinlto_cache(compiler, build_profile) {
+    let cache_directory = thinlto_cache_directory(compiler)
+    if !path_string(cache_directory).is_empty() {
+      match files.create_directories(cache_directory) {
+        Ok(_) => {}
+        Err(error) => return Err("cannot create ThinLTO cache directory: ${error}")
+      }
+    }
+  }
+  Ok(Unit)
+}
+
 internal fn link_objects(
   compiler: Compiler,
   build_profile: profile.Profile,
@@ -858,9 +935,10 @@ internal fn link_objects(
   output: files.Path,
   libraries: List[String] = [],
 ) -> Result[Unit, String]
-  uses FileWrite, Processes
+  uses FileRead, FileWrite, Processes
 {
-  let flags = link_flags(compiler.added_flags, compiler.identity, build_profile)
+  prepare_thinlto_cache(compiler, build_profile)?
+  let flags = link_flags(compiler, build_profile)
   link_with_flags(compiler.command, flags, objects, output, libraries: libraries)
 }
 
@@ -874,11 +952,12 @@ internal fn link_with_dsym_bundle(
 ) -> Result[Unit, String]
   uses Environment, FileRead, FileWrite, Processes, RunForever
 {
+  prepare_thinlto_cache(compiler, build_profile)?
   let process_identifier = Environment.platform().process_identifier
   let output_digest = hex_digest(hash_text(path_string(output)))
   let lto_objects = compiler.objects_directory.join("lto.${process_identifier}.${output_digest}")
-  var flags: List[String] = ["-Wl,-object_path_lto,${path_string(lto_objects)}"]
-  mut flags.append(link_flags(compiler.added_flags, compiler.identity, build_profile: build_profile))
+  var flags: List[String] = ["-Xlinker", "-object_path_lto", "-Xlinker", path_string(lto_objects)]
+  mut flags.append(link_flags(compiler, build_profile: build_profile))
   let link_result = link_with_flags(
     compiler.command,
     flags: flags,
