@@ -1025,7 +1025,7 @@ cannot be trusted to remember one table (*LLM habits*).
 | Rule | Reason |
 |---|---|
 | A range binds more loosely than arithmetic. | `0..count - 1` means `0..(count - 1)`. |
-| `+=` exists, and `++` and `--` do not. | `a += b` evaluates the place `a` once, so a long place expression is not mistyped the second time, and an index is proven in bounds once. As expressions, `++` and `--` are confusing and rarely clearer than `+= 1`. |
+| `+=` exists, and `++` and `--` do not. | `a += b` evaluates the place `a` once, so a long place expression is not mistyped the second time, and an index is checked once. As expressions, `++` and `--` are confusing and rarely clearer than `+= 1`. |
 | A compound assignment passes the old value to the operator as owned. | `matrix += other` can update in place, with no separate trait such as Rust's `AddAssign`. |
 
 **An arithmetic operator calls a trait with a type parameter for its right
@@ -1087,18 +1087,19 @@ Rules: [Failure](SPECIFICATION.md#failure).
 Running out of memory and overflowing the stack can panic in any code,
 because no language rules them out.
 
-**In functions with `uses Panic`, arithmetic overflow panics automatically.**
-Because `uses Panic` already advertises that the function may crash,
-individual operators need not be rewritten as `checked_add(...).expect(...)`,
-and the panic already reports the failure and source location. Functions
-without `Panic` must prove that every operation fits, so release builds omit
-overflow checks.
+**In functions with `uses Panic`, failing operations panic automatically.**
+Because `uses Panic` already advertises that the function may crash, an
+operation need not be rewritten as a checked call followed by `expect`, and
+the panic already reports the failure and source location. Functions without
+`Panic` must prove that every operation succeeds, so release builds omit
+their checks.
 
 | Rule | Reason |
 |---|---|
-| Code using `Panic unless C` proves its integer operations when `C` holds. | Declaring `Panic` for one `expect` then does not disable overflow proofs for instantiations that never panic. |
-| A lambda with inferred capabilities takes `Panic` for integer operations if its enclosing code has `Panic`. | A lambda passed to `map` need not prove what its enclosing function does not, while a lambda matching a `Panic`-free function type still proves every operation. |
-| Indexing, slicing, and `unreachable` are proven even when `Panic` is available. | Indexing and slicing use `requires` preconditions, and `unreachable` asserts the point cannot execute. Deliberate crashes call `Panic.crash`. |
+| Code using `Panic unless C` proves its failing operations when `C` holds. | Declaring `Panic` for one `expect` then does not disable the proofs of instantiations that never panic. |
+| A lambda with inferred capabilities takes `Panic` for a failing operation, or a call that uses `Panic unless`, if its enclosing code has `Panic`. | A lambda passed to `map` need not prove what its enclosing function does not, while a lambda matching a `Panic`-free function type still proves every operation. |
+| The element that a loop visits is not a failing operation. | Its position is below the count that the loop read, and the loop holds its collection, so a loop in code with `Panic` checks nothing in a release build and does not use `Panic`. |
+| `unreachable` is proven even when `Panic` is available. | `unreachable` asserts that the point cannot execute, so a crash there would contradict it. Deliberate crashes call `Panic.crash`. |
 
 **A panic cannot be caught.** Catching a panic could expose a value whose
 invariant was broken mid-update. Programs that must stay up prove panic
@@ -1314,10 +1315,14 @@ specialization, with no overlapping `impl`s.
 `impl` for `List` says which element it is.
 
 **An `impl` method keeps its trait's exact precondition.** It may restate
-the precondition in the type's own terms (such as `key < self.length()` for
-`Index`'s `self.contains_key(key)`), provided each implies the other.
+the precondition in the type's own terms, provided each implies the other.
 Disallowing weaker preconditions ensures every trait postcondition, cost
-clause, and restated clause holds for every call the method accepts.
+clause, and restated clause holds for every call the method accepts. A
+`proof fn` never runs, so it cannot panic: where its trait method uses
+`Panic unless P`, `P` is part of its precondition. `Sequence.at` therefore
+requires `0 <= key && key < self.length()` for `Index.at`'s
+`Panic unless self.contains_key(key)`, and every index of a `Sequence` in a
+specification is proven.
 
 **A subtrait can strengthen the contract of a supertrait's method**
 (specification inheritance). For example, `FiniteCursor` refines

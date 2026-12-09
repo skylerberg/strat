@@ -247,10 +247,10 @@ test "caller with Panic" uses Panic {
 - **Prefer `requires`**, `if` guards, `checked_*`, or `saturating_*` over
   `Panic`. Use `uses Panic unless` only when a function must serve both callers
   that prove the bound and callers that accept a crash; plain `uses Panic`
-  propagates to every caller and disables overflow proofs in that function.
+  propagates to every caller and disables the proofs of that function's failing
+  operations.
 - **Arithmetic in contracts is exact** (`Integer`), so `left + right <= UInt8.maximum`
   cannot itself overflow.
-- **Indexing is proven even under `uses Panic`** ([Chapter 5](#unrecoverable-errors-with-panic)).
 
 ### Functions and control flow
 
@@ -968,14 +968,12 @@ and exit with status 101 plus a stack trace.
   `Duration.seconds`) use the same pattern.
 - `Panic.crash(message)` diverges, so subsequent code may rely on the guarded
   condition being false.
-- Indexing is still proven even under `uses Panic`; use `.get(i).expect(...)`
-  to panic on an unproven index.
 
 ```truss
-fn third(items: List[Int64]) -> Int64
+fn largest(items: List[Int64]) -> Int64
   uses Panic
 {
-  items.get(2).expect("the list holds at least three items")
+  items.maximum().expect("the list holds at least one item")
 }
 
 fn average(total: UInt64, count: UInt64) -> UInt64
@@ -988,7 +986,7 @@ fn average(total: UInt64, count: UInt64) -> UInt64
 }
 
 test "Panic helpers" uses Panic {
-  assert third([10, 20, 30]) == 30
+  assert largest([10, 30, 20]) == 30
   assert average(20, count: 4) == 5
 }
 ```
@@ -1233,7 +1231,7 @@ geometry = ["Console"]
 
 `List[Element]` is a growable heap sequence. Empty literals require a type
 annotation (`var names: List[String] = []`). Indexing (`numbers[1]`) and slices
-(`numbers[1..3]`, `numbers[..2]`, `numbers[1..]`) are proven in bounds; `get`
+(`numbers[1..3]`, `numbers[..2]`, `numbers[1..]`) must be in bounds; `get`
 returns `Option`.
 
 | Loop form | Behavior |
@@ -2105,7 +2103,7 @@ impl core.Index for Board {
   }
 
   fn at(self, key: UInt64) -> Bool
-    requires key < self.cells.length()
+    uses Panic unless key < self.cells.length()
   {
     self.cells[key]
   }

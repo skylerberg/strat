@@ -2490,10 +2490,10 @@ let pending: Stack[Int64] = [1, 2, 3]
 
 | Indexing | Meaning |
 |---|---|
-| `items[i]` | Element `i`, which is proven in bounds |
-| `items[1..4]` | The range of elements 1 to 3, a `List`, whose bounds are proven |
-| `items.model()[1..4]` | In a specification, the `Sequence` of positions 1 to 3 of a `Sequence`, whose bounds are proven |
-| `ports[name]` | The value for `name`, which is proven present |
+| `items[i]` | Element `i` |
+| `items[1..4]` | The range of elements 1 to 3, a `List` |
+| `items.model()[1..4]` | In a specification, the `Sequence` of positions 1 to 3 of a `Sequence` |
+| `ports[name]` | The value for `name` |
 | `items[i] = value` | Replaces element `i` |
 | `ports[own name] = 8080` | Inserts or replaces the value for `name` |
 
@@ -2507,6 +2507,8 @@ let pending: Stack[Int64] = [1, 2, 3]
   `Integer` bounds. `items[start..stop]` is `items.range(start, stop)`,
   whose contract in `standard.specification` states the slice's length and
   elements.
+- An index or a range outside its collection is a failing operation
+  ([Failure](#failure)).
 - Indices and slice bounds evaluate before accessing the target (so
   `items[grow(mut items)]` checks against the post-`grow` length) and are
   checked even if the result is discarded (`let _ = items[2]`).
@@ -2682,8 +2684,8 @@ public trait Add[Right] {
 ## Failure
 
 Only code holding `Panic` may panic (via `Panic.crash`, a panicking callee
-such as `expect`, or a failing integer operation). Out-of-memory and stack
-overflow are the only untracked exceptions.
+such as `expect`, or a failing operation). Out-of-memory and stack overflow
+are the only untracked exceptions.
 
 No allocation holds more than `core.maximum_length` (`Int64.maximum`)
 elements, so `String.length()` and `List.length()` ensure
@@ -2691,30 +2693,28 @@ elements, so `String.length()` and `List.length()` ensure
 `UInt64`.
 
 Potentially failing operations (integer overflow, division or remainder by
-zero, out-of-bounds indexing or slicing, oversize shifts, and `unreachable`)
-are compile-time proof obligations in every function and test. Unproven
+zero, oversize shifts, and out-of-bounds indexing or slicing) are
+compile-time proof obligations in every function and test. Unproven
 operations fail to compile unless handled by:
 
 1. Proving the condition locally (such as with an `if`).
 2. Requiring it with `requires`.
 3. Calling a checked method returning `Option` or `Result` (such as
    `checked_add` or `get`).
-4. For integer operations only, declaring `uses Panic`.
+4. Declaring `uses Panic`.
 
-**In functions holding `Panic`, failing integer operations panic
-automatically** instead of requiring proofs. Indexing, slicing, and
-`unreachable` remain proof obligations even with `Panic`.
+**In functions holding `Panic`, failing operations panic automatically**
+instead of requiring proofs.
 
-- Functions with `Panic unless C` still prove integer operations when `C`
-  holds.
+- Functions with `Panic unless C` still prove their failing operations when
+  `C` holds.
 - A lambda has `Panic` if its expected function type includes `Panic`, or if
-  its capabilities are inferred inside a scope holding `Panic` (for integer
-  operations).
-- `unreachable` can be satisfied only by proving it unreachable.
+  its capabilities are inferred inside a scope holding `Panic`.
+- `unreachable` is proven unreachable in every function.
 - `Panic` is a built-in capability that cannot be provided, so panics cannot
   be caught. `Panic.crash(message)` prints its message and source location
   to standard error and exits the process with a nonzero status without
-  running further Truss code. Failing integer operations panic similarly.
+  running further Truss code. Failing operations panic similarly.
 
 ## Capabilities
 
@@ -3003,9 +3003,10 @@ trait Ordered: Equal {
   must be implied by the trait's. Direct calls use the `impl`'s contract;
   generic calls through a bound use the trait's.
 - **An `impl` method keeps its trait's exact precondition.** It may restate
-  `requires` in its own terms (as `List.at` writes `key < self.length()` for
-  `core.Index`'s `self.contains_key(key)`), provided each implies the
-  other.
+  `requires` in its own terms, provided each implies the other. A `proof fn`
+  cannot panic, so its precondition includes its trait method's condition
+  on `Panic`: `Sequence.at` requires `0 <= key && key < self.length()` for
+  `core.Index.at`'s `Panic unless self.contains_key(key)`.
 - An `impl` method without a `cost time` clause inherits its trait's.
 - **Supertraits:** A type must implement all required supertraits before
   implementing a subtrait, and bounds include supertraits. Supertrait
@@ -3055,7 +3056,7 @@ trait Index {
   type Output
   fn contains_key(self, key: Self.Key) -> Bool
   fn at(self, key: Self.Key) -> view Self.Output
-    requires self.contains_key(key)
+    uses Panic unless self.contains_key(key)
 }
 ```
 
