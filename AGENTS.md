@@ -168,10 +168,7 @@ the tools.
   them declares `uses Panic`.
 - **A test does not widen its package's grants.** A grant in `truss.toml`
   covers the package's code as well as its tests, so a grant added for a
-  test lets the package's code use the capability unchecked. A test that
-  needs an operation it cannot prove safe, such as an index it cannot
-  prove in bounds, checks the condition itself and crashes, as
-  `testing.element` does.
+  test lets the package's code use the capability unchecked.
 - **A test of a whole program is in the `probes` package.** It builds the
   probe's packages in memory, runs the pipeline on them, and selects the
   diagnostics of the passes under test: `inference_passes` in
