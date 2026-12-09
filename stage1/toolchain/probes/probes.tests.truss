@@ -374,17 +374,65 @@ fn import_probe_standard_archive(
   Panic.crash("probe standard archive ${archive_path} does not contain standard")
 }
 
+fn resolve_worker_probe_database_path(base_path: files.Path) -> files.Path
+  uses Environment
+{
+  let pid = Environment.platform().process_identifier
+  let stem = base_path.file_name().unwrap_or("code.sqlite")
+  let stripped = stem.strip_suffix(".sqlite").unwrap_or(stem)
+  base_path.with_file_name("${stripped}-${pid}.sqlite")
+}
+
+fn ensure_worker_database_seeded_from_archive(
+  worker_path: files.Path,
+  archive_path: files.Path,
+)
+  uses FileRead, FileWrite, Panic
+{
+  if files.is_present(worker_path) {
+    return
+  }
+  if worker_path.parent() is Some(parent_directory) {
+    if files.create_directories(parent_directory) is Err(error) {
+      Panic.crash("could not create probe database directory ${parent_directory}: ${error}")
+    }
+  }
+  let bytes = match FileRead.read(archive_path) {
+    Ok(content) => own content
+    Err(error) => Panic.crash("could not read probe standard archive ${archive_path}: ${error}")
+  }
+  let staging = worker_path.with_file_name(".${worker_path.file_name().unwrap_or("probe.sqlite")}.tmp")
+  if FileWrite.write(staging, bytes) is Err(error) {
+    Panic.crash("could not write probe database staging file ${staging}: ${error}")
+  }
+  if FileWrite.rename(staging, to: worker_path) is Err(error) {
+    let _ = FileWrite.remove(staging)
+    Panic.crash("could not move probe database ${staging} to ${worker_path}: ${error}")
+  }
+}
+
 fn open_prebuilt_probe_store(
   archive_path: files.Path,
   workspace_suffix: String = "",
 ) -> (database.Store, ProbeStoreConfig, UInt64)
   uses Environment, FileRead, FileWrite, Panic, RunForever
 {
-  let database_path = resolve_probe_database_path_without_standard()
+  let database_path = resolve_worker_probe_database_path(resolve_probe_database_path_without_standard())
   let compiler_version = resolve_probe_compiler_version()
   let workspace_root = probe_workspace_root(suffix: workspace_suffix)
+  ensure_worker_database_seeded_from_archive(database_path, archive_path)
   var store = open_probe_store_at(database_path)
-  let standard_package_id = import_probe_standard_archive(mut store, archive_path, compiler_version)
+  let standard_package_id = match mut store.find_immutable_package(
+    compiler_version,
+    name: path.show_package(path.standard_package()),
+  ) {
+    Ok(Some(existing_id)) => existing_id
+    Ok(None) => import_probe_standard_archive(mut store, archive_path, compiler_version)
+    Err(error) => {
+      let _ = own store.close()
+      Panic.crash("could not look up probe standard package: ${error}")
+    }
+  }
   let config = ProbeStoreConfig(own database_path, own compiler_version, own workspace_root)
   (own store, own config, standard_package_id)
 }
@@ -461,6 +509,47 @@ fn run_probe_packages_checked(
   }
 }
 
+fn run_probe_packages_with_prebuilt_standard(
+  archive_path: files.Path,
+  probe_packages: List[project.Package],
+  target_packages: List[path.Package],
+  loads_full_stored: Bool = false,
+) -> Result[CheckedProbe, pipeline.FrontendErrors]
+  uses Environment, FileRead, FileWrite, Panic, RunForever
+{
+  var store, config, standard_package_id = open_prebuilt_probe_store(archive_path)
+  if mut store.delete_workspace(config.compiler_version, config.workspace_root) is Err(error) {
+    let _ = own store.close()
+    Panic.crash("could not clear probe workspace ${config.workspace_root}: ${error}")
+  }
+  var prebuilt_packages: Map[path.Package, UInt64] = Map.with_capacity(1)
+  mut prebuilt_packages.insert(path.standard_package().copy(), value: standard_package_id)
+  var packages: List[project.Package] = [standard_sources.make_prebuilt_standard_package()]
+  mut packages.append(probe_packages.copy())
+  let database_context = pipeline.DatabaseContext(
+    workspace_root: config.workspace_root.copy(),
+    compiler_version: config.compiler_version.copy(),
+    prebuilt_packages: own prebuilt_packages,
+  )
+  let outcome = pipeline.check_frontend(
+    packages,
+    target_packages,
+    mut store,
+    database_context,
+    report_progress: fn(_) {},
+    loads_full_stored: loads_full_stored,
+  )
+  let _ = own store.close()
+  match own outcome {
+    Checked(output, session, preloaded_mir, ..) => Ok(
+      CheckedProbe(frontend: own output, own session, own preloaded_mir, own config),
+    )
+    Failed(errors) => Err(own errors)
+    StoreError(error) => Panic.crash("probe database store error: ${error}")
+    EncodeError(error) => Panic.crash("probe database encode error: ${error}")
+  }
+}
+
 fn run_probe_frontend_checked(
   probe: Probe,
   loads_full_stored: Bool = false,
@@ -468,37 +557,12 @@ fn run_probe_frontend_checked(
   uses Environment, FileRead, FileWrite, Panic, RunForever
 {
   if resolve_probe_standard_archive() is Some(archive_path) {
-    var store, config, standard_package_id = open_prebuilt_probe_store(archive_path)
-    if mut store.delete_workspace(config.compiler_version, config.workspace_root) is Err(error) {
-      let _ = own store.close()
-      Panic.crash("could not clear probe workspace ${config.workspace_root}: ${error}")
-    }
-    var prebuilt_packages: Map[path.Package, UInt64] = Map.with_capacity(1)
-    mut prebuilt_packages.insert(path.standard_package().copy(), value: standard_package_id)
-    var packages: List[project.Package] = [standard_sources.make_prebuilt_standard_package()]
-    mut packages.append(make_probe_packages(probe))
-    let database_context = pipeline.DatabaseContext(
-      workspace_root: config.workspace_root.copy(),
-      compiler_version: config.compiler_version.copy(),
-      prebuilt_packages: own prebuilt_packages,
-    )
-    let outcome = pipeline.check_frontend(
-      packages,
+    return run_probe_packages_with_prebuilt_standard(
+      archive_path,
+      make_probe_packages(probe),
       list_probe_packages(probe),
-      mut store,
-      database_context,
-      report_progress: fn(_) {},
       loads_full_stored: loads_full_stored,
     )
-    let _ = own store.close()
-    return match own outcome {
-      Checked(output, session, preloaded_mir, ..) => Ok(
-        CheckedProbe(frontend: own output, own session, own preloaded_mir, own config),
-      )
-      Failed(errors) => Err(own errors)
-      StoreError(error) => Panic.crash("probe database store error: ${error}")
-      EncodeError(error) => Panic.crash("probe database encode error: ${error}")
-    }
   }
   let standard_package = load_standard_package()
   var packages: List[project.Package] = [standard_package.copy()]
