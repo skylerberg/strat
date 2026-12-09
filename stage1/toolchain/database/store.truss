@@ -54,12 +54,44 @@ public type ProfileArtifactRow(
 )
   derives Equal
 
-public type PackageDeclaredRow(
+public type PackageHashesRow(
   dependency_symbols_hash: List[UInt8],
   symbols_hash: List[UInt8],
+)
+  derives Equal
+
+public type FileMetaRow(
+  id: UInt64,
+  path: String,
+  imports: Option[List[UInt8]],
+)
+  derives Equal
+
+public type DeclaredWrite(
+  declaration_id: UInt64,
   declared: List[UInt8],
 )
   derives Equal
+
+public type MemberLinkWrite(
+  declaration_id: UInt64,
+  owner_id: UInt64,
+)
+  derives Equal
+
+public type ImplLinkWrite(
+  declaration_id: UInt64,
+  trait_id: UInt64,
+  for_type_id: UInt64,
+  is_home: Bool,
+)
+  derives Equal
+
+public type ModuleNameQuery(
+  module: String,
+  name: String,
+)
+  derives Equal, Hash
 
 public type FileStamp(
   id: UInt64,
@@ -186,6 +218,13 @@ let create_batch_tables_sql: String =
   CREATE TEMP TABLE changed_declaration (id INTEGER PRIMARY KEY);
   CREATE TEMP TABLE written_declaration (id INTEGER PRIMARY KEY);
   CREATE TEMP TABLE seed_declaration (id INTEGER PRIMARY KEY);
+  CREATE TEMP TABLE active_package (id INTEGER PRIMARY KEY);
+  CREATE TEMP TABLE name_lookup (name TEXT PRIMARY KEY);
+  CREATE TEMP TABLE module_name_lookup (
+    module TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (module, name)
+  );
   """
 
 fn prepare_store_database(database: mut sqlite.Database) -> Result[Unit, sqlite.Error]
@@ -2068,10 +2107,6 @@ fn delete_package_in_tx(
     arguments: [package_argument.copy()],
   )?
   let _ = mut transaction.execute(
-    "DELETE FROM package_declared WHERE package_id = ?1",
-    arguments: [package_argument.copy()],
-  )?
-  let _ = mut transaction.execute(
     "DELETE FROM package_dependency WHERE package_id = ?1",
     arguments: [package_argument.copy()],
   )?
@@ -2225,54 +2260,489 @@ public fn Store.is_package_seeded(
   })
 }
 
-public fn Store.read_package_declared(
+public fn Store.read_package_hashes(
   mut self,
   package_id: UInt64,
-) -> Result[Option[PackageDeclaredRow], sqlite.Error]
+) -> Result[Option[PackageHashesRow], sqlite.Error]
   uses RunForever
 {
   mut self.database.read_transaction(fn(transaction) {
     query_one_checked(
       mut transaction,
-      sql: "SELECT dependency_symbols_hash, symbols_hash, declared FROM package_declared WHERE package_id = ?1",
+      sql: """
+        SELECT dependency_symbols_hash, symbols_hash
+        FROM package
+        WHERE id = ?1 AND dependency_symbols_hash IS NOT NULL AND symbols_hash IS NOT NULL
+        """,
       arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
       read: fn(row) {
         let dependency_symbols_hash = row_blob(row, column: 0)?
         let symbols_hash = row_blob(row, column: 1)?
-        let declared = row_blob(row, column: 2)?
-        Ok(PackageDeclaredRow(own dependency_symbols_hash, own symbols_hash, own declared))
+        Ok(PackageHashesRow(own dependency_symbols_hash, own symbols_hash))
       },
     )
   })
 }
 
-public fn Store.write_package_declared(
+public fn Store.list_package_modules(
+  mut self,
+  package_id: UInt64,
+) -> Result[List[String], sqlite.Error]
+  uses RunForever
+{
+  mut self.database.read_transaction(fn(transaction) {
+    query_all_checked(
+      mut transaction,
+      sql: "SELECT DISTINCT module FROM file WHERE package_id = ?1 ORDER BY module ASC",
+      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+      read: fn(row) { row_text(row, column: 0) },
+    )
+  })
+}
+
+public fn Store.count_package_files(
+  mut self,
+  package_id: UInt64,
+) -> Result[UInt64, sqlite.Error]
+  uses RunForever
+{
+  mut self.database.read_transaction(fn(transaction) {
+    let count_row = query_one_checked(
+      mut transaction,
+      sql: "SELECT COUNT(*) FROM file WHERE package_id = ?1",
+      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+      read: fn(row) { row_int64(row, column: 0) },
+    )?
+    match count_row {
+      Some(count) if count >= 0 => Ok(count.to_unsigned_bits())
+      _ => Err(corrupt_row_error("invalid file count"))
+    }
+  })
+}
+
+public fn Store.write_package_declarations(
   mut self,
   package_id: UInt64,
   dependency_symbols_hash: List[UInt8],
   symbols_hash: List[UInt8],
-  declared: List[UInt8],
+  declarations: List[DeclaredWrite],
+  member_links: List[MemberLinkWrite],
+  impl_links: List[ImplLinkWrite],
 ) -> Result[Unit, sqlite.Error]
   uses RunForever
 {
   mut self.database.write_transaction(fn(transaction) {
     let _ = mut transaction.execute(
-      """
-      INSERT INTO package_declared (package_id, dependency_symbols_hash, symbols_hash, declared)
-      VALUES (?1, ?2, ?3, ?4)
-      ON CONFLICT (package_id) DO UPDATE SET
-        dependency_symbols_hash = excluded.dependency_symbols_hash,
-        symbols_hash = excluded.symbols_hash,
-        declared = excluded.declared
-      """,
+      "UPDATE declaration SET owner_id = NULL, impl_trait_id = NULL, impl_for_type_id = NULL, impl_is_home = 0 WHERE package_id = ?1",
+      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+    )?
+    for entry in declarations {
+      let _ = mut transaction.execute(
+        """
+        INSERT INTO declaration_declared (declaration_id, declared)
+        SELECT id, ?1 FROM declaration WHERE id = ?2
+        ON CONFLICT (declaration_id) DO UPDATE SET declared = excluded.declared
+        """,
+        arguments: [
+          sqlite.Value.Blob(value: entry.declared.copy()),
+          sqlite.Value.Integer(value: entry.declaration_id.to_signed_bits()),
+        ],
+      )?
+    }
+    for link in member_links {
+      let _ = mut transaction.execute(
+        "UPDATE declaration SET owner_id = ?1 WHERE id = ?2",
+        arguments: [
+          sqlite.Value.Integer(value: link.owner_id.to_signed_bits()),
+          sqlite.Value.Integer(value: link.declaration_id.to_signed_bits()),
+        ],
+      )?
+    }
+    for link in impl_links {
+      let is_home_flag: Int64 = if link.is_home { 1 } else { 0 }
+      let _ = mut transaction.execute(
+        "UPDATE declaration SET impl_trait_id = ?1, impl_for_type_id = ?2, impl_is_home = ?3 WHERE id = ?4",
+        arguments: [
+          sqlite.Value.Integer(value: link.trait_id.to_signed_bits()),
+          sqlite.Value.Integer(value: link.for_type_id.to_signed_bits()),
+          sqlite.Value.Integer(value: is_home_flag),
+          sqlite.Value.Integer(value: link.declaration_id.to_signed_bits()),
+        ],
+      )?
+    }
+    let _ = mut transaction.execute(
+      "UPDATE package SET dependency_symbols_hash = ?1, symbols_hash = ?2 WHERE id = ?3",
       arguments: [
-        sqlite.Value.Integer(value: package_id.to_signed_bits()),
         sqlite.Value.Blob(value: dependency_symbols_hash.copy()),
         sqlite.Value.Blob(value: symbols_hash.copy()),
-        sqlite.Value.Blob(value: declared.copy()),
+        sqlite.Value.Integer(value: package_id.to_signed_bits()),
       ],
     )?
     Ok(Unit)
+  })
+}
+
+public fn Store.read_file_metadata(
+  mut self,
+  file_ids: List[UInt64],
+) -> Result[List[FileMetaRow], sqlite.Error]
+  uses RunForever
+{
+  if file_ids.is_empty() {
+    return Ok([])
+  }
+  mut self.database.read_transaction(fn(transaction) {
+    replace_seed_declarations_in_tx(mut transaction, file_ids)?
+    let rows = query_all_checked(
+      mut transaction,
+      sql: """
+        SELECT file.id, file.path, file.imports
+        FROM file
+        JOIN temp.seed_declaration seed ON file.id = seed.id
+        ORDER BY file.id ASC
+        """,
+      read: fn(row) {
+        let id = row_uint64(row, column: 0)?
+        let path = row_text(row, column: 1)?
+        let imports = row_optional_blob(row, column: 2)?
+        Ok(FileMetaRow(id, own path, own imports))
+      },
+    )?
+    let _ = mut transaction.execute("DELETE FROM temp.seed_declaration")?
+    Ok(own rows)
+  })
+}
+
+public fn Store.list_declared_for_ids(
+  mut self,
+  declaration_ids: List[UInt64],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  if declaration_ids.is_empty() {
+    return Ok([])
+  }
+  mut self.database.read_transaction(fn(transaction) {
+    replace_seed_declarations_in_tx(mut transaction, seed_ids: declaration_ids)?
+    let rows = query_all_checked(
+      mut transaction,
+      sql: """
+        SELECT dd.declaration_id, dd.declared
+        FROM temp.seed_declaration seed
+        JOIN declaration_declared dd ON dd.declaration_id = seed.id
+        ORDER BY dd.declaration_id ASC
+        """,
+      read: fn(row) {
+        let declaration_id = row_uint64(row, column: 0)?
+        let blob = row_blob(row, column: 1)?
+        Ok(StageBlob(declaration_id, own blob))
+      },
+    )?
+    let _ = mut transaction.execute("DELETE FROM temp.seed_declaration")?
+    Ok(own rows)
+  })
+}
+
+public fn Store.list_children_declared_for_ids(
+  mut self,
+  container_ids: List[UInt64],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  if container_ids.is_empty() {
+    return Ok([])
+  }
+  mut self.database.read_transaction(fn(transaction) {
+    replace_seed_declarations_in_tx(mut transaction, seed_ids: container_ids)?
+    let rows = query_all_checked(
+      mut transaction,
+      sql: """
+        SELECT dd.declaration_id, dd.declared
+        FROM declaration child
+        JOIN temp.seed_declaration seed ON child.container_id = seed.id
+        JOIN declaration_declared dd ON dd.declaration_id = child.id
+        ORDER BY dd.declaration_id ASC
+        """,
+      read: fn(row) {
+        let declaration_id = row_uint64(row, column: 0)?
+        let blob = row_blob(row, column: 1)?
+        Ok(StageBlob(declaration_id, own blob))
+      },
+    )?
+    let _ = mut transaction.execute("DELETE FROM temp.seed_declaration")?
+    Ok(own rows)
+  })
+}
+
+public fn Store.list_module_top_level_declared(
+  mut self,
+  package_id: UInt64,
+  modules: List[String],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  if modules.is_empty() {
+    return Ok([])
+  }
+  mut self.database.read_transaction(fn(transaction) {
+    let _ = mut transaction.execute("DELETE FROM temp.name_lookup")?
+    for module in modules {
+      let _ = mut transaction.execute(
+        "INSERT OR IGNORE INTO temp.name_lookup (name) VALUES (?1)",
+        arguments: [sqlite.Value.Text(value: module.copy())],
+      )?
+    }
+    let rows = query_all_checked(
+      mut transaction,
+      sql: """
+        SELECT dd.declaration_id, dd.declared
+        FROM declaration decl
+        JOIN temp.name_lookup wanted ON decl.module = wanted.name
+        JOIN declaration_declared dd ON dd.declaration_id = decl.id
+        WHERE decl.package_id = ?1
+          AND decl.container_id IS NULL
+          AND decl.kind IN (1, 2, 3, 4, 5, 6)
+        ORDER BY dd.declaration_id ASC
+        """,
+      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+      read: fn(row) {
+        let declaration_id = row_uint64(row, column: 0)?
+        let blob = row_blob(row, column: 1)?
+        Ok(StageBlob(declaration_id, own blob))
+      },
+    )?
+    let _ = mut transaction.execute("DELETE FROM temp.name_lookup")?
+    Ok(own rows)
+  })
+}
+
+public fn Store.list_declared_by_module_and_name(
+  mut self,
+  package_id: UInt64,
+  queries: List[ModuleNameQuery],
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  if queries.is_empty() {
+    return Ok([])
+  }
+  mut self.database.read_transaction(fn(transaction) {
+    let _ = mut transaction.execute("DELETE FROM temp.module_name_lookup")?
+    for query in queries {
+      let _ = mut transaction.execute(
+        "INSERT OR IGNORE INTO temp.module_name_lookup (module, name) VALUES (?1, ?2)",
+        arguments: [
+          sqlite.Value.Text(value: query.module.copy()),
+          sqlite.Value.Text(value: query.name.copy()),
+        ],
+      )?
+    }
+    let rows = query_all_checked(
+      mut transaction,
+      sql: """
+        SELECT dd.declaration_id, dd.declared
+        FROM declaration decl
+        JOIN temp.module_name_lookup wanted
+          ON decl.module = wanted.module AND decl.name = wanted.name
+        JOIN declaration_declared dd ON dd.declaration_id = decl.id
+        WHERE decl.package_id = ?1
+        ORDER BY dd.declaration_id ASC
+        """,
+      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+      read: fn(row) {
+        let declaration_id = row_uint64(row, column: 0)?
+        let blob = row_blob(row, column: 1)?
+        Ok(StageBlob(declaration_id, own blob))
+      },
+    )?
+    let _ = mut transaction.execute("DELETE FROM temp.module_name_lookup")?
+    Ok(own rows)
+  })
+}
+
+public fn Store.list_package_declared_all(
+  mut self,
+  package_id: UInt64,
+) -> Result[List[StageBlob], sqlite.Error]
+  uses RunForever
+{
+  mut self.database.read_transaction(fn(transaction) {
+    query_all_checked(
+      mut transaction,
+      sql: """
+        SELECT dd.declaration_id, dd.declared
+        FROM declaration decl
+        JOIN declaration_declared dd ON dd.declaration_id = decl.id
+        WHERE decl.package_id = ?1
+        ORDER BY dd.declaration_id ASC
+        """,
+      arguments: [sqlite.Value.Integer(value: package_id.to_signed_bits())],
+      read: fn(row) {
+        let declaration_id = row_uint64(row, column: 0)?
+        let blob = row_blob(row, column: 1)?
+        Ok(StageBlob(declaration_id, own blob))
+      },
+    )
+  })
+}
+
+public fn Store.list_declaration_closure(
+  mut self,
+  seed_ids: List[UInt64],
+  active_package_ids: List[UInt64],
+  includes_body_edges: Bool = false,
+) -> Result[List[UInt64], sqlite.Error]
+  uses RunForever
+{
+  if seed_ids.is_empty() {
+    return Ok([])
+  }
+  let expand_sql = if includes_body_edges {
+    """
+    WITH RECURSIVE reached(id) AS (
+      SELECT id FROM temp.seed_declaration
+      UNION
+      SELECT edge.target_id
+      FROM declaration_dependency edge
+      JOIN reached ON edge.dependent_id = reached.id
+      UNION
+      SELECT child.id
+      FROM declaration child
+      JOIN reached ON child.container_id = reached.id
+      UNION
+      SELECT decl.container_id
+      FROM declaration decl
+      JOIN reached ON decl.id = reached.id
+      WHERE decl.container_id IS NOT NULL
+      UNION
+      SELECT member.id
+      FROM declaration member
+      JOIN temp.active_package ap ON member.package_id = ap.id
+      JOIN reached ON member.owner_id = reached.id
+      WHERE member.owner_id IS NOT NULL
+      UNION
+      SELECT member.owner_id
+      FROM declaration member
+      JOIN reached ON member.id = reached.id
+      WHERE member.owner_id IS NOT NULL
+      UNION
+      SELECT decl.impl_trait_id
+      FROM declaration decl
+      JOIN reached ON decl.id = reached.id
+      WHERE decl.impl_trait_id IS NOT NULL
+      UNION
+      SELECT decl.impl_for_type_id
+      FROM declaration decl
+      JOIN reached ON decl.id = reached.id
+      WHERE decl.impl_for_type_id IS NOT NULL
+    )
+    INSERT OR IGNORE INTO temp.seed_declaration (id)
+    SELECT id FROM reached
+    """
+  } else {
+    """
+    WITH RECURSIVE reached(id) AS (
+      SELECT id FROM temp.seed_declaration
+      UNION
+      SELECT edge.target_id
+      FROM declaration_dependency edge
+      JOIN reached ON edge.dependent_id = reached.id
+      WHERE (edge.depth & ?1) != 0
+      UNION
+      SELECT child.id
+      FROM declaration child
+      JOIN reached ON child.container_id = reached.id
+      UNION
+      SELECT decl.container_id
+      FROM declaration decl
+      JOIN reached ON decl.id = reached.id
+      WHERE decl.container_id IS NOT NULL
+      UNION
+      SELECT member.id
+      FROM declaration member
+      JOIN temp.active_package ap ON member.package_id = ap.id
+      JOIN reached ON member.owner_id = reached.id
+      WHERE member.owner_id IS NOT NULL
+      UNION
+      SELECT member.owner_id
+      FROM declaration member
+      JOIN reached ON member.id = reached.id
+      WHERE member.owner_id IS NOT NULL
+      UNION
+      SELECT decl.impl_trait_id
+      FROM declaration decl
+      JOIN reached ON decl.id = reached.id
+      WHERE decl.impl_trait_id IS NOT NULL
+      UNION
+      SELECT decl.impl_for_type_id
+      FROM declaration decl
+      JOIN reached ON decl.id = reached.id
+      WHERE decl.impl_for_type_id IS NOT NULL
+    )
+    INSERT OR IGNORE INTO temp.seed_declaration (id)
+    SELECT id FROM reached
+    """
+  }
+  let expand_arguments = if includes_body_edges {
+    []
+  } else {
+    [sqlite.Value.Integer(value: depth_interface_bit.to_signed_bits())]
+  }
+  let activate_impls_sql =
+    """
+    INSERT OR IGNORE INTO temp.seed_declaration (id)
+    SELECT impl.id
+    FROM declaration impl
+    JOIN temp.active_package ap ON impl.package_id = ap.id
+    JOIN temp.seed_declaration r_type ON impl.impl_for_type_id = r_type.id
+    LEFT JOIN declaration trait_decl ON trait_decl.id = impl.impl_trait_id
+    WHERE impl.impl_for_type_id IS NOT NULL
+      AND (
+        impl.impl_is_home = 1
+        OR EXISTS (SELECT 1 FROM temp.seed_declaration r_trait WHERE r_trait.id = impl.impl_trait_id)
+        OR trait_decl.kind = 4
+        OR EXISTS (
+          SELECT 1
+          FROM temp.seed_declaration r_sib
+          JOIN declaration sib ON sib.id = r_sib.id
+          WHERE sib.kind = 9
+            AND sib.package_id = impl.package_id
+            AND sib.module = impl.module
+            AND sib.impl_for_type_id = impl.impl_for_type_id
+        )
+      )
+    UNION
+    SELECT impl.id
+    FROM declaration impl
+    JOIN temp.active_package ap ON impl.package_id = ap.id
+    JOIN temp.seed_declaration r_trait ON impl.impl_trait_id = r_trait.id
+    JOIN declaration trait_decl ON trait_decl.id = r_trait.id
+    WHERE impl.impl_trait_id IS NOT NULL
+      AND trait_decl.kind = 4
+    """
+  mut self.database.read_transaction(fn(transaction) {
+    replace_seed_declarations_in_tx(mut transaction, seed_ids)?
+    let _ = mut transaction.execute("DELETE FROM temp.active_package")?
+    insert_batch_ids_in_tx(
+      mut transaction,
+      insert_sql: "INSERT OR IGNORE INTO temp.active_package (id) VALUES (?1)",
+      ids: active_package_ids,
+    )?
+    while true {
+      let _ = mut transaction.execute(expand_sql, arguments: expand_arguments)?
+      let added_impls = mut transaction.execute(activate_impls_sql)?
+      if added_impls == 0 {
+        break
+      }
+    }
+    let reached = query_all_checked(
+      mut transaction,
+      sql: "SELECT id FROM temp.seed_declaration ORDER BY id ASC",
+      read: fn(row) { row_uint64(row, column: 0) },
+    )?
+    let _ = mut transaction.execute("DELETE FROM temp.seed_declaration")?
+    let _ = mut transaction.execute("DELETE FROM temp.active_package")?
+    Ok(own reached)
   })
 }
 
