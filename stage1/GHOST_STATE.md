@@ -31,8 +31,6 @@ prover to check anything that it did not write in source.
 
 ## Additions
 
-Names are stage1's; stage0 uses the same names in OCaml's case.
-
 | Addition | Purpose |
 |---|---|
 | `Tree.ghosts: List[GhostDeclaration]` | The ghost state of a definition: each ghost's type and initial value |
@@ -177,13 +175,12 @@ public type GhostReason =
 
 A written assertion keeps today's description, which quotes its source.
 A generated check names the construct it checks by `origin`, and its
-description by `check`. The catalog of generated checks is a module of
-the MIR package in stage1, `mir/catalog_ghost`, and an interface of the
-catalog library in stage0, `diagnostics/catalog/ghost.mli`, which MIR
-may depend on since the catalog depends on nothing of MIR. This change
-adds one check, `Assertion`: "This generated assertion may not hold." A
-producer adds its own checks, each with its code and message. The
-prover passes a check to the catalog and never branches on it.
+description by `check`. The catalog of generated checks is
+`mir/catalog_ghost`, a module of the MIR package, which gives a check's
+code with `find_code` and its message with `describe`. This change adds one
+check, `Assertion`: "This generated assertion may not hold." A producer adds
+its own checks, each with its code and message. The prover's catalog calls
+`find_code` and `describe`, and never branches on a check.
 
 ## The prover
 
@@ -208,22 +205,22 @@ Ghost code is inserted after the ownership check, so ownership never
 sees it. Every other consumer must leave it alone. A ghost is not a
 local, so no consumer of locals sees one.
 
-| Consumer | stage1 | stage0 | Treatment |
-|---|---|---|---|
-| Code generation | `codegen/lowering/mir_form.truss`, `codegen/lowering/constants.truss` | `codegen/lowering/lower/mir_form.ml`, `codegen/lowering/lower/constants.ml` | Erase ghost statements |
-| MIR walks | `mir/mir/walk.truss` | `mir/mir/walk.ml` | Visit formulas in ghost statements and ghost declarations; list the ghosts a block assigns, so loops havoc them |
-| Moves | `mir/moves/moves.truss` | `mir/moves/moves.ml` | No move or borrow |
-| Call edges | `mir/call_edges` | `mir/call_edges/call_edges.ml` | A `GhostCall` is no edge. A call in a ghost formula is a dependency on the callee's contract, as a call in a specification is. |
-| Termination | `prover/size_change/summarize.truss` | `prover/size_change/size_change.ml` | A `GhostCall` is no call |
-| The MIR builder | `mir/mir_builder/builder.truss` | `mir/mir_builder/builder.ml` | Builds `GhostAssert` and `Invariant` with `Written`; builds no ghost and no ghost function |
+| Consumer | Module | Treatment |
+|---|---|---|
+| Code generation | `codegen/lowering/mir_form.truss`, `codegen/lowering/constants.truss` | Erase ghost statements |
+| MIR walks | `mir/mir/walk.truss` | Visit formulas in ghost statements and ghost declarations; list the ghosts a block assigns, so loops havoc them |
+| Moves | `mir/moves/moves.truss` | No move or borrow |
+| Call edges | `mir/call_edges` | A `GhostCall` is no edge. A call in a ghost formula is a dependency on the callee's contract, as a call in a specification is. |
+| Termination | `prover/size_change/summarize.truss` | A `GhostCall` is no call |
+| The MIR builder | `mir/mir_builder/builder.truss` | Builds `GhostAssert` and `Invariant` with `Written`; builds no ghost and no ghost function |
 
 ## Tests
 
-There is no producer yet, so tests insert ghost code themselves. stage0
-has a hook, `Database.For_testing.prove_rewritten`, that applies a
-test's rewrite to a definition's MIR before the prover reads it, and a
-small builder of ghost statements and formulas for the tests. Each test
-states one claim:
+There is no producer yet, so tests insert ghost code themselves. The
+pipeline has no hook for it: `lower_and_check_ownership` returns the MIR
+table as a value, so a probe replaces the definition's body part with
+`mir_builder.build_code` of the rewritten tree before `pipeline.prove`,
+where a producer will. Each test states one claim:
 
 | Test | Claim |
 |---|---|
@@ -241,11 +238,10 @@ states one claim:
 | A generated assertion in a `test` that fails | One failed obligation: running the test does not check it, so it is not assumed |
 | A program with ghost code inserted | Generates the same C as without it |
 
-In stage1, the walks are tested in the MIR package with MIR built in the
-test, and the prover's handling as probes, which are type-checked here
-and not run.
+The walks are tested in the MIR package with MIR built in the test, and
+the prover's handling as probes.
 
-## Decided while building stage0
+## Decisions
 
 | Question | Decision |
 |---|---|
@@ -254,37 +250,11 @@ and not run.
 | What a failed generated invariant says | The check's message, plus the moment, as a written invariant's message has: "It is a loop invariant, which must hold on entry to the loop." |
 | What a failed written choice or abstract witness says | `AssertionMayFail`, quoting the condition or the witness. No source produces either yet. |
 | A generated check in a `test` | Obliged. A written assertion in a test is assumed, since running the test checks it; running checks nothing that a pass generated. |
-| A second test hook | `Database.For_testing.render_rewritten`, for the test that ghost code generates the same C |
+| The field that holds an abstract function's `ensures` | `postconditions`, since `ensures` is a keyword of Truss. `Contract` names its own field the same way. |
+| Where the prover enters a tree | `run_code` in `prover/core/lambdas.truss` enters a definition's tree, and states whether the run is the definition's own proof. A nested tree runs in the ghost state already entered. |
+| How a check chooses between its written and its generated obligation | `locate_ghost_check` in `prover/core/obligations.truss`. An assertion, a choice, a witness, and a loop invariant share it. |
 
 Open, for a later change: a chosen value is assumed in its type's range
 only, and an abstract function's result is not assumed valid. Each is a
 missing assumption, which can fail a proof but never proves something
 false.
-
-## Decided while building stage1
-
-The decisions above hold in stage1, with these differences:
-
-| Question | Decision |
-|---|---|
-| The field that holds an abstract function's `ensures` | `postconditions`, since `ensures` is a keyword of Truss. `Contract` names its own field the same way. |
-| Where a generated check's code and message are | In `mir/catalog_ghost`, as `find_code` and `describe`. The prover's catalog calls both and does not match on the check. |
-| The hook that rewrites a definition's MIR in tests | No hook in the pipeline. `lower_and_check_ownership` returns the MIR table as a value, so a probe replaces the definition's body part with `mir_builder.build_code` of the rewritten tree before `pipeline.prove`, where a producer will. |
-| Where the prover enters a tree | `run_code` in `prover/core/lambdas.truss` enters a definition's tree, and states whether the run is the definition's own proof. A nested tree runs in the ghost state already entered. |
-| How a check chooses between its written and its generated obligation | `locate_ghost_check` in `prover/core/obligations.truss`. An assertion, a choice, a witness, and a loop invariant share it. |
-
-## Order of work
-
-Build it in stage0 first, then port it to stage1 from this document, not
-from stage0's code:
-
-1. stage0's tests run here, and nearly all of this change is
-   integration: the prover's handling and every consumer's erasure. Only
-   a whole-program test shows that a ghost joins, loops, and erases
-   correctly. stage1's whole-program tests are probes, which are not run
-   here.
-2. stage0's database stores MIR as a blob of the contract and body
-   facts, so new MIR constructs need no change to its schema, and this
-   change adds no fact. The database does not shape this design.
-3. Porting from this document, not from the OCaml, keeps stage0's shape
-   out of stage1.

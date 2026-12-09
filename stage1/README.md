@@ -1,20 +1,19 @@
 # Stage 1
 
 This directory holds stage1, the Truss toolchain written in Truss, and the
-programs that time its front end against stage0's.
+program that times its front end.
 
 | Path | Contents |
 |---|---|
 | `toolchain/` | A Truss project: the toolchain, one package per directory |
-| `compare/` | The timing program in two implementations: `compare.ml` times stage0's lexer and parser, and the Truss package `compare` times stage1's, in one format |
-| `tools/benchmark.py` | The standard benchmark of the two implementations |
-| `tools/run_tests.sh` | Runs `truss test` on each package of `toolchain/` that has a test file |
-| `DIVERGENCES.md` | The stage0 tests whose claims stage1 does not meet, and whether each difference is a regression |
-| `tools/find_unused_definitions.py` | The definitions of `toolchain/` that the `main` functions of `toolchain/` and `compare/` cannot reach, and the variants of reachable types that no reachable definition constructs |
-| `tools/generate_forbidden_characters.py` | The generator of `lexer`'s table of forbidden characters |
+| `smoketest/` | A program that CI tests and runs with each compiler that it builds |
+| `frontend_timer/` | The program that times the lexer and the parser |
+| `tools/benchmark.py` | The standard benchmark of the lexer and the parser |
+| `REGRESSIONS.md` | The claims of the retired OCaml compiler's tests that stage1 does not meet |
+| `GHOST_STATE.md` | The design of ghost state in MIR |
 
-The Truss package `compare` is a project of its own. Its `[paths]` gives the
-directories of the packages in `toolchain/` that it reaches:
+The Truss package `frontend_timer` is a project of its own. Its `[paths]`
+gives the directories of the packages in `toolchain/` that it reaches:
 
 | Package | Contents | Dependencies |
 |---|---|---|
@@ -24,27 +23,24 @@ directories of the packages in `toolchain/` that it reaches:
 | `lexer` | The lexer, with its insertion of line breaks and closing brackets | `support`, `token` |
 | `parser` | The parser, with its precedence and context checks | `support`, `syntax`, `token` |
 
-`truss build` in `compare/` writes the program to `compare/compare`.
+`truss build` in `frontend_timer/` writes the program to
+`frontend_timer/frontend_timer`.
 
 The lexer and the parser are independent: `lexer.lex` returns a
 `token.Lexed`, and `parser.parse` takes one.
 
-Both executables take one command:
+The program takes one command:
 
 | Command | Output |
 |---|---|
 | `time ROUNDS FILE...` | For each file, the best time in nanoseconds of lexing it and of parsing its tokens over `ROUNDS` runs, then the sums |
 
-The programs time the two front ends and do not compare their results.
-stage1 no longer mirrors stage0: its parser returns no tree for a file with
-a syntax error, and it words its own diagnostics.
-
 ## Updating state
 
 Truss has no persistent data structures: `copy()` of a `List`, a `Map`, or a
-record that holds them takes time in proportion to their size. Code ported
-from OCaml often updates a value by copying it, so a loop that updates a
-value through such a helper takes quadratic time. Update in place instead:
+record that holds them takes time in proportion to their size. A loop that
+updates a value by copying it through a helper therefore takes quadratic
+time. Update in place instead:
 
 | Instead of | Write |
 |---|---|
@@ -65,57 +61,20 @@ branches; the `.copy()` then shows the cost where it is paid.
 ## Benchmark
 
 `python3 -I stage1/tools/benchmark.py remote liquid` copies this
-checkout to a directory on `liquid` that it deletes afterwards, builds and
-measures there under `flock ~/benchmark/truss.lock`, and reports here. The
+checkout to a directory on `liquid` that it deletes afterwards, builds
+`frontend_timer` and measures it there under `flock ~/benchmark/truss.lock`,
+and reports here. The host builds with the `truss` in `$TRUSS_HOME/bin`, else
+in `~/.truss/bin`, else on its `PATH`; `--truss` names another. The
 measuring takes about a minute:
 
 | Measurement | What a change in it says |
 |---|---|
-| The corpus, five rounds of both programs, each file at its best of three, split into files under 2 KB and the rest | Throughput, and the overhead of each call to `lex` and `parse` |
-| The worst-case inputs of `stage0/tools/benchmark`, at 20,000 repetitions, and 200,000 for the three about numbers | The error paths, and whether one of them became quadratic |
-| The deepest chain of `else if` stage1 parses before its stack overflows | The size of stage1's stack frames |
+| The corpus, five rounds, each file at its best of three, split into files under 2 KB and the rest | Throughput, and the overhead of each call to `lex` and `parse` |
+| The worst-case inputs in `benchmark.py`, at 20,000 repetitions, and 200,000 for the three about numbers | The error paths, and whether one of them became quadratic |
+| The deepest chain of `else if` the parser parses before its stack overflows | The size of the parser's stack frames |
 
-Each run is saved under `~/.cache/truss-frontend-benchmark/LABEL/`, and the
+Each run is saved under `~/.cache/truss-frontend-timer/LABEL/`, and the
 report compares it with the label's previous run, or with the result that
-`--baseline` names. stage0 is timed in the same run as a control: unless a
-change edits stage0's lexer or parser, its change says how much the machine
-moved, and the ratio of the two cancels that drift. `local` measures this
-machine instead, whose load varies too much for a small change to show.
-
-## Unused definitions
-
-stage0 reports a private or internal function or constant that no
-definition uses, as `usage.unused_function` or `usage.unused_constant`. It
-counts every public one as used, because a package outside the project may
-use it, and it reports no unused type. Only `toolchain/` and `compare/` use
-stage1's packages, so `tools/find_unused_definitions.py` treats those two
-projects as the whole program and reports each definition of `toolchain/`
-that the program cannot reach:
-
-```sh
-python3 -I stage1/tools/find_unused_definitions.py
-```
-
-The script runs `truss check --skip-proofs` on both projects and reads the
-references that the check recorded in their databases: each resolved name,
-and each callee, function value, and constant in a checked body, including
-its contract and invariants. The prover records no reference, so the script
-skips it, and a proof that fails does not stop the report. From the
-references it decides which definitions are live:
-
-| Definition | Live when |
-|---|---|
-| Each project's `main`, a test, a theorem, or a law proof | Always, since the toolchain runs or proves it |
-| A method or constant written in a trait or an impl | Its trait or impl is live |
-| An impl | Its implementing type is live or is defined outside the two projects, since a trait method call records no reference to the impl it dispatches to |
-| Any other definition | A live definition references it |
-
-The report lists each definition that is not live, with its visibility and
-kind. An impl that a `derives` clause writes shares its type's position, so
-the report lists the type alone.
-
-The script checks with the main checkout's compiler, as "Checking stage1 in
-a worktree" in [AGENTS.md](../AGENTS.md) describes; seed a worktree's
-database first. `--truss` names another compiler. The script decodes the
-database with the `kind.ml` and `declarations.ml` in that compiler's dune
-build directory. The first check of `compare/` takes about a minute.
+`--baseline` names. The report gives the spread of the corpus's rounds; a
+change smaller than the spread may be the machine's drift. `local` measures
+this machine instead, whose load varies too much for a small change to show.

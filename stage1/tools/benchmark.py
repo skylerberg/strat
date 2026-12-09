@@ -18,6 +18,7 @@ worst_case_count = 20000
 short_case_scale = 10
 worst_case_rounds = 2
 deepest_probe_limit = 10000
+timer_package = "stage1/frontend_timer"
 
 worst_cases = [
     ("unclosed_openers", lambda count: "let x: Int64 = " + "(" * count + "\n"),
@@ -50,6 +51,10 @@ def find_root():
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+def find_timer(root):
+    return os.path.join(root, timer_package, "frontend_timer")
+
+
 def run_command(command, directory, environment=None, check=True, timeout=None):
     return subprocess.run(
         command, cwd=directory, env=environment, capture_output=True, text=True, check=check, timeout=timeout
@@ -70,72 +75,53 @@ def read_timings(text):
     return files
 
 
-class Executables:
-    def __init__(self, root):
-        self.truss = os.path.join(root, "_build/default/stage0/driver/truss/truss.exe")
-        self.ocaml = os.path.join(root, "_build/default/stage1/compare/compare.exe")
-        self.port = os.path.join(root, "stage1/compare/compare")
-
-    def program(self, language):
-        return self.ocaml if language == "ocaml" else self.port
-
-
-def build(root, executables):
+def build(root, truss):
     started = time.monotonic()
-    run_command(["dune", "build", "stage0/driver/truss/truss.exe", "stage1/compare/compare.exe"], root)
-    dune_seconds = time.monotonic() - started
-    started = time.monotonic()
-    environment = dict(os.environ, TRUSS_NO_SERVER="1")
-    built = run_command([executables.truss, "build"], os.path.join(root, "stage1/compare"), environment, check=False)
+    built = run_command(
+        [truss, "build", "--skip-proofs", "-C", timer_package, "-o", find_timer(root)], root, check=False
+    )
     if built.returncode != 0:
         sys.exit("truss build failed:\n" + built.stdout + built.stderr)
-    return {"dune_seconds": dune_seconds, "port_seconds": time.monotonic() - started}
+    return time.monotonic() - started
 
 
-def time_corpus(root, executables, corpus):
+def time_corpus(root, corpus):
     runs = []
-    best = {"ocaml": {}, "truss": {}}
-    for round_index in range(corpus_rounds):
-        order = ["ocaml", "truss"] if round_index % 2 == 0 else ["truss", "ocaml"]
-        sums = {}
-        for language in order:
-            output = run_command([executables.program(language), "time", str(rounds_per_file)] + corpus, root).stdout
-            timings = read_timings(output)
-            sums[language] = [sum(row[0] for row in timings.values()), sum(row[1] for row in timings.values())]
-            for path, row in timings.items():
-                previous = best[language].get(path)
-                best[language][path] = row if previous is None else [min(previous[0], row[0]), min(previous[1], row[1]), row[2]]
-        runs.append(sums)
-    files = {path: {"bytes": best["ocaml"][path][2], "ocaml": best["ocaml"][path][:2], "truss": best["truss"][path][:2]} for path in best["ocaml"]}
+    best = {}
+    for _ in range(corpus_rounds):
+        output = run_command([find_timer(root), "time", str(rounds_per_file)] + corpus, root).stdout
+        timings = read_timings(output)
+        runs.append([sum(row[0] for row in timings.values()), sum(row[1] for row in timings.values())])
+        for path, row in timings.items():
+            previous = best.get(path)
+            best[path] = row if previous is None else [min(previous[0], row[0]), min(previous[1], row[1]), row[2]]
+    files = {path: {"bytes": row[2], "nanoseconds": row[:2]} for path, row in best.items()}
     return runs, files
 
 
-def time_worst_cases(root, executables, directory):
+def time_worst_cases(root, directory):
     results = {}
     for name, make_input in worst_cases:
         path = os.path.join(directory, name + ".truss")
         with open(path, "w") as output:
             output.write(make_input(worst_case_count))
-        entry = {}
-        for language in ("ocaml", "truss"):
-            completed = run_command([executables.program(language), "time", str(worst_case_rounds), path], root, check=False, timeout=300)
-            timings = read_timings(completed.stdout)
-            if completed.returncode == 0 and path in timings:
-                entry[language] = timings[path][:2]
-            else:
-                lines = (completed.stdout + completed.stderr).strip().splitlines()
-                entry[language] = lines[-1] if lines else "exit %d" % completed.returncode
-        results[name] = entry
+        completed = run_command([find_timer(root), "time", str(worst_case_rounds), path], root, check=False, timeout=300)
+        timings = read_timings(completed.stdout)
+        if completed.returncode == 0 and path in timings:
+            results[name] = timings[path][:2]
+        else:
+            lines = (completed.stdout + completed.stderr).strip().splitlines()
+            results[name] = lines[-1] if lines else "exit %d" % completed.returncode
     return results
 
 
-def find_deepest_else_if(root, executables, directory):
+def find_deepest_else_if(root, directory):
     path = os.path.join(directory, "else_if.truss")
 
     def parses(depth):
         with open(path, "w") as output:
             output.write(make_else_if_chain(depth))
-        return run_command([executables.port, "time", "1", path], root, check=False, timeout=120).returncode == 0
+        return run_command([find_timer(root), "time", "1", path], root, check=False, timeout=120).returncode == 0
 
     passing = 0
     failing = None
@@ -161,19 +147,18 @@ def find_deepest_else_if(root, executables, directory):
 
 def measure(arguments):
     root = find_root()
-    executables = Executables(root)
     if arguments.corpus:
         corpus = [line.strip() for line in open(arguments.corpus) if line.strip()]
     else:
         corpus = list_corpus(root)
     started = datetime.datetime.now(datetime.timezone.utc)
     clock = time.monotonic()
-    build_seconds = build(root, executables)
+    build_seconds = build(root, arguments.truss)
     measured = time.monotonic()
-    runs, files = time_corpus(root, executables, corpus)
+    runs, files = time_corpus(root, corpus)
     with tempfile.TemporaryDirectory() as directory:
-        worst = time_worst_cases(root, executables, directory)
-        deepest = find_deepest_else_if(root, executables, directory)
+        worst = time_worst_cases(root, directory)
+        deepest = find_deepest_else_if(root, directory)
     result = {
         "label": arguments.label,
         "host": socket.gethostname(),
@@ -181,7 +166,7 @@ def measure(arguments):
         "has_uncommitted_changes": arguments.has_uncommitted_changes,
         "started": started.isoformat(timespec="seconds"),
         "stack_limit": resource.getrlimit(resource.RLIMIT_STACK)[0],
-        "build": build_seconds,
+        "build_seconds": build_seconds,
         "measuring_seconds": time.monotonic() - measured,
         "total_seconds": time.monotonic() - clock,
         "corpus_runs": runs,
@@ -197,7 +182,7 @@ def measure(arguments):
 
 def find_results_directory(label):
     cache = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    return os.path.join(cache, "truss-frontend-benchmark", label)
+    return os.path.join(cache, "truss-frontend-timer", label)
 
 
 def find_latest_result(directory):
@@ -213,16 +198,16 @@ def describe_change(new, old):
     return "%+.1f%%" % ((new - old) * 100.0 / old)
 
 
-def sum_stage(files, paths, language, stage):
-    return sum(files[path][language][stage] for path in paths)
+def sum_stage(files, paths, stage):
+    return sum(files[path]["nanoseconds"][stage] for path in paths)
 
 
 def format_milliseconds(nanoseconds):
     return "%.1f ms" % (nanoseconds / 1e6)
 
 
-def describe_spread(runs, language, stage):
-    values = [run[language][stage] for run in runs]
+def describe_spread(runs, stage):
+    values = [run[stage] for run in runs]
     median = statistics.median(values)
     return "%.1f%%" % ((max(values) - min(values)) * 100.0 / median) if median else ""
 
@@ -241,10 +226,7 @@ def report(result, baseline):
     if baseline:
         old_commit = baseline["commit"][:10] + (" with uncommitted changes" if baseline["has_uncommitted_changes"] else "")
         print("Compared with the run of %s, %s" % (baseline["started"], old_commit))
-    print(
-        "Build %.0f s (dune %.0f s, the port %.0f s); measuring %.0f s"
-        % (result["build"]["dune_seconds"] + result["build"]["port_seconds"], result["build"]["dune_seconds"], result["build"]["port_seconds"], result["measuring_seconds"])
-    )
+    print("Build %.0f s; measuring %.0f s" % (result["build_seconds"], result["measuring_seconds"]))
     print()
     files = result["corpus_files"]
     paths = sorted(files)
@@ -252,67 +234,54 @@ def report(result, baseline):
     shared = [path for path in paths if path in old_files]
     small = [path for path in paths if files[path]["bytes"] < 2000]
     large = [path for path in paths if files[path]["bytes"] >= 2000]
-    header = ["Corpus, best of %d per file" % (corpus_rounds * rounds_per_file), "OCaml", "Truss", "Truss/OCaml", "spread"]
+    header = ["Corpus, best of %d per file" % (corpus_rounds * rounds_per_file), "Time", "spread"]
     if baseline:
-        header += ["Truss change", "OCaml change", "ratio change"]
+        header.append("change")
     rows = [header]
     groups = [("all %d files" % len(paths), paths), ("%d files under 2 KB" % len(small), small), ("%d files of 2 KB or more" % len(large), large)]
     for stage, stage_name in ((0, "lexing"), (1, "parsing")):
         for group_name, group in groups:
-            ocaml = sum_stage(files, group, "ocaml", stage)
-            truss = sum_stage(files, group, "truss", stage)
-            row = ["%s, %s" % (stage_name, group_name), format_milliseconds(ocaml), format_milliseconds(truss), "%.3f" % (truss / ocaml if ocaml else 0)]
-            row.append(describe_spread(result["corpus_runs"], "truss", stage) if group is paths else "")
+            row = ["%s, %s" % (stage_name, group_name), format_milliseconds(sum_stage(files, group, stage))]
+            row.append(describe_spread(result["corpus_runs"], stage) if group is paths else "")
             if baseline:
                 common = [path for path in group if path in old_files]
-                new_ocaml = sum_stage(files, common, "ocaml", stage)
-                new_truss = sum_stage(files, common, "truss", stage)
-                old_ocaml = sum_stage(old_files, common, "ocaml", stage)
-                old_truss = sum_stage(old_files, common, "truss", stage)
-                new_ratio = new_truss / new_ocaml if new_ocaml else 0
-                old_ratio = old_truss / old_ocaml if old_ocaml else 0
-                row += [describe_change(new_truss, old_truss), describe_change(new_ocaml, old_ocaml), describe_change(new_ratio, old_ratio)]
+                row.append(describe_change(sum_stage(files, common, stage), sum_stage(old_files, common, stage)))
             rows.append(row)
     print_table(rows)
     if baseline and len(shared) != len(paths):
         print("Changes are over the %d files both runs timed." % len(shared))
     print()
-    scale = result.get("short_case_scale", 1)
-    header = ["Worst case, %d repetitions; numbers %d times as many" % (result["worst_case_count"], scale), "OCaml lex", "OCaml parse", "Truss lex", "Truss parse"]
+    scale = result["short_case_scale"]
+    header = ["Worst case, %d repetitions; numbers %d times as many" % (result["worst_case_count"], scale), "Lexing", "Parsing"]
     if baseline:
-        header.append("Truss change")
+        header.append("change")
     rows = [header]
-    for name, entry in result["worst_cases"].items():
+    is_comparable = baseline is not None and baseline["short_case_scale"] == scale and baseline["worst_case_count"] == result["worst_case_count"]
+    for name, timing in result["worst_cases"].items():
         row = [name.replace("_", " ")]
-        for language in ("ocaml", "truss"):
-            value = entry[language]
-            if isinstance(value, list):
-                row += [format_milliseconds(value[0]), format_milliseconds(value[1])]
-            else:
-                row += [value, ""]
+        row += [format_milliseconds(timing[0]), format_milliseconds(timing[1])] if isinstance(timing, list) else [timing, ""]
         if baseline:
-            old = baseline["worst_cases"].get(name, {}).get("truss")
-            new = entry["truss"]
-            is_comparable = baseline.get("short_case_scale", 1) == scale and baseline["worst_case_count"] == result["worst_case_count"]
-            row.append(describe_change(sum(new), sum(old)) if is_comparable and isinstance(new, list) and isinstance(old, list) else "")
+            old_timing = baseline["worst_cases"].get(name)
+            is_timed = is_comparable and isinstance(timing, list) and isinstance(old_timing, list)
+            row.append(describe_change(sum(timing), sum(old_timing)) if is_timed else "")
         rows.append(row)
     print_table(rows)
     print()
     deepest = result["deepest_else_if"]
     depth = ("at least %d" if deepest["is_limited_by_probe"] else "%d") % deepest["depth"]
-    line = "Deepest else-if chain the Truss port parses, with a stack of %d KB: %s" % (result["stack_limit"] // 1024, depth)
+    line = "Deepest else-if chain the parser parses, with a stack of %d KB: %s" % (result["stack_limit"] // 1024, depth)
     if baseline:
         line += " (was %d)" % baseline["deepest_else_if"]["depth"]
     print(line)
     if baseline and shared:
         movements = []
         for path in shared:
-            new = sum(files[path]["truss"])
-            old = sum(old_files[path]["truss"])
+            new = sum(files[path]["nanoseconds"])
+            old = sum(old_files[path]["nanoseconds"])
             movements.append((abs(new - old), new - old, old, path))
         movements.sort(reverse=True)
         print()
-        print("Files whose Truss time moved most:")
+        print("Files whose time moved most:")
         for _, change, old, path in movements[:5]:
             print("  %+.2f ms (%s) %s" % (change / 1e6, describe_change(old + change, old), path))
 
@@ -349,7 +318,8 @@ def run_locally(arguments):
     with tempfile.TemporaryDirectory() as directory:
         output = os.path.join(directory, "result.json")
         measure_arguments = argparse.Namespace(
-            corpus=None, output=output, label=arguments.label, commit=commit, has_uncommitted_changes=has_changes
+            corpus=None, output=output, label=arguments.label, commit=commit, has_uncommitted_changes=has_changes,
+            truss=arguments.truss,
         )
         measure(measure_arguments)
         save_and_report(output, arguments.label, arguments.baseline)
@@ -367,16 +337,18 @@ def run_remotely(arguments):
         try:
             run_command(
                 ["rsync", "-a", "--exclude", "_build", "--exclude", ".git", "--exclude", ".truss",
-                 "--exclude", "/stage1/compare/compare", "--exclude", "*.dSYM", root + "/", "%s:%s/" % (arguments.host, remote_directory)],
+                 "--exclude", "/%s/frontend_timer" % timer_package, "--exclude", "*.dSYM", root + "/",
+                 "%s:%s/" % (arguments.host, remote_directory)],
                 root,
             )
             run_command(["scp", "-q", corpus_path, "%s:%s/corpus.txt" % (arguments.host, remote_directory)], root)
             measure_command = " ".join(
                 shlex.quote(part)
                 for part in ["python3", "-I", "stage1/tools/benchmark.py", "measure", "--corpus", "corpus.txt", "--output", "result.json",
-                             "--label", label, "--commit", commit] + (["--has-uncommitted-changes"] if has_changes else [])
+                             "--label", label, "--commit", commit, "--truss", arguments.truss]
+                + (["--has-uncommitted-changes"] if has_changes else [])
             )
-            remote_command = "eval $(opam env --switch=default) && cd ~/%s && flock -w 900 ~/benchmark/truss.lock timeout 1500 %s" % (
+            remote_command = 'export PATH="${TRUSS_HOME:-$HOME/.truss}/bin:$PATH" && cd ~/%s && flock -w 900 ~/benchmark/truss.lock timeout 1500 %s' % (
                 remote_directory, measure_command)
             completed = run_command(["ssh", arguments.host, remote_command], root, check=False)
             if completed.returncode != 0:
@@ -389,21 +361,25 @@ def run_remotely(arguments):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Time stage0's front end against its Truss port.")
+    parser = argparse.ArgumentParser(description="Time stage1's lexer and parser.")
     commands = parser.add_subparsers(dest="command", required=True)
+    truss_help = "the compiler that builds the timer; a remote host searches TRUSS_HOME/bin, else ~/.truss/bin, first"
     remote = commands.add_parser("remote", help="build and measure on HOST under its benchmark lock, then report here")
     remote.add_argument("host")
     remote.add_argument("--label")
     remote.add_argument("--baseline", help="a saved result to compare with, instead of the label's latest")
+    remote.add_argument("--truss", default="truss", help=truss_help)
     local = commands.add_parser("local", help="build and measure in this checkout")
     local.add_argument("--label", default="local")
     local.add_argument("--baseline", help="a saved result to compare with, instead of the label's latest")
+    local.add_argument("--truss", default="truss", help=truss_help)
     measured = commands.add_parser("measure", help="build and measure, and write the result as JSON")
     measured.add_argument("--corpus")
     measured.add_argument("--output", required=True)
     measured.add_argument("--label", required=True)
     measured.add_argument("--commit")
     measured.add_argument("--has-uncommitted-changes", action="store_true")
+    measured.add_argument("--truss", default="truss", help=truss_help)
     show = commands.add_parser("show", help="report a saved result")
     show.add_argument("result")
     show.add_argument("--baseline")

@@ -91,8 +91,8 @@ It does not mean everyday vocabulary.
    value is, such as `found_type` against `expected_type`.
 
    Do not use a letter where the value has a name: write `builder`, not
-   `b`; `cache`, not `t`; `Types.ty`, not `T.ty`. A letter in place of a
-   name says nothing about the value, and the next author copies it.
+   `b`; `cache`, not `t`. A letter in place of a name says nothing about
+   the value, and the next author copies it.
 
    A letter is the right name where it is the convention, and a longer
    name would read worse:
@@ -101,8 +101,6 @@ It does not mean everyday vocabulary.
    |---|---|
    | Mathematics: coordinates, real arguments, counts in a formula | `x`, `y`, `n` |
    | An index in a quantifier or a short loop | `forall i in 0..n`, `i < j` |
-   | A module's main type, by the OCaml convention | `type t`, `Cache.t` |
-   | A type variable | `'a`, `'value` |
    | A name a published specification gives, so the code reads against it | SHA-2's `a` to `h` |
    | A test's program, where the name stands for nothing | `fn f(x: Int64)` |
 
@@ -116,18 +114,17 @@ It does not mean everyday vocabulary.
 
 Before you commit, reread what you wrote against rules 1 to 7.
 
-## Compilers
+## The compiler
 
-Two compilers implement the language: stage0, in OCaml under `stage0/`, and
-stage1, in Truss under `stage1/toolchain/`. This is transitional and stage0
-should not be updated unless absolutely needed. We are in the middle of
-switching to pure self-hosting and stage0 will be deleted as soon as we finish
-that transition.
+The compiler is written in Truss, in `stage1/toolchain/`, and compiles
+itself. `install.sh` installs its latest release, and
+[README.md](README.md) says how the release builds the compiler of a
+checkout.
 
 ## Writing tests
 
-These rules hold for the tests of both compilers and of the standard
-library.
+These rules hold for the tests of the compiler, the standard library, and
+the tools.
 
 - **A test states one claim.** It gives a small input and asserts exact
   facts about the result, such as the tokens or a diagnostic's code and
@@ -139,8 +136,8 @@ library.
   output, so its test fails when any part of the dump changes and never
   says which fact it meant to check.
 - **Fuzzers and benchmarks are tools, not tests.** They are in
-  `stage0/tools/` and `stage1/tools/`, and they run by hand. Each problem
-  that a fuzzer finds becomes a focused test.
+  `stage1/tools/`, and they run by hand. Each problem that a fuzzer finds
+  becomes a focused test.
 - **A test of a Truss module is in the module.** It goes in a file of the
   module's directory whose name ends in `.tests.truss`, such as
   `standard/http/hpack/hpack.tests.truss` or
@@ -156,7 +153,7 @@ library.
   most `Panic` and `RunForever` keeps its result until the code it reaches
   changes. A test that declares any other capability runs every time.
 
-### stage1
+### Tests of the compiler
 
 - **The source under test is a string literal in the test.** A raw string
   holds source of several lines.
@@ -177,15 +174,16 @@ library.
   `testing.element` does.
 - **A test of a whole program is in the `probes` package.** It builds the
   probe's packages in memory, runs the pipeline on them, and selects the
-  diagnostics of the passes that its stage0 suite ran: `inference_passes`
-  in `inference.tests.truss` selects resolution, imports, interfaces, and
+  diagnostics of the passes under test: `inference_passes` in
+  `inference.tests.truss` selects resolution, imports, interfaces, and
   inference. These tests load the standard library from disk, which needs
   `FileRead` and `Environment` granted to `packages`, and `probes` keeps
   that grant out of every other package.
-- **A probe loads the standard library that its stage0 suite loaded.**
-  Where the stage0 suite gives the `standard` package a few small files,
-  the probe does too. Loading the whole library from disk costs far more,
-  most of it in declaring, resolving, and elaborating the library.
+- **A probe loads only the standard library that it needs.** Where a few
+  small files of the `standard` package serve the claim, the probe gives
+  the package those files alone. Loading the whole library from disk costs
+  far more, most of it in declaring, resolving, and elaborating the
+  library.
 - **A probe runs the pipeline once for each source.** Every run parses
   and declares the standard library again (reusing its resolutions,
   interfaces, and MIR from the shared probe database). A test that
@@ -193,24 +191,23 @@ library.
   `check_probe_text` and reads each fact from that frontend, as
   `expect_checked_type` does. It does not bind a copy of the source for
   each helper call.
-- **A probe that compares two runs tests no stored result.** Each probe
-  clears its worker's local workspace in the shared database before
-  checking, so a stage0 test of a result that is computed again after an
-  edit is ported to the database tests of `pipeline`, such as
-  `codegen_database.tests.truss`.
-- **A probe selects passes as its stage0 suite selected checkers.** stage0
-  reports unused definitions and unused parameters under its
-  `Package_usage` checker, which `fragment_checkers` leaves out, so stage1
-  reports them under `Pass.PackageUsage`, which `fragment_passes` leaves out
-  and `package_passes` includes.
+- **A test of a stored result is a database test of `pipeline`.** Each
+  probe clears its worker's local workspace in the shared database before
+  checking, so a probe cannot compare two runs. A test of a result that is
+  computed again after an edit is in the database tests of `pipeline`,
+  such as `codegen_database.tests.truss`.
+- **A probe of unused definitions selects `package_passes`.** The compiler
+  reports unused definitions and unused parameters under
+  `Pass.PackageUsage`, which `fragment_passes` leaves out and
+  `package_passes` includes.
 - **A check of a package checks its dependencies' test files.**
   `truss check -C stage1/toolchain/driver` checks the tests of every
   package that the driver reaches, but not those of `probes`, which no
   package depends on.
-- **A stage0 test whose claim stage1 does not meet is not ported.** List
-  it in `stage1/DIVERGENCES.md` with the behavior that differs and a
-  verdict: regression, neutral, or enhancement.
-- **A ported test checks its claim in stage1's representation.** stage1
+- **A fix of a known regression adds its test.** `stage1/REGRESSIONS.md`
+  lists the claims of the retired OCaml compiler's tests that the compiler
+  does not meet. A fix adds a test of the claim and removes its entry.
+- **A test of a span checks the compiler's representation.** The compiler
   records a node's span as its offset in the file and a syntax error as a
   broken part of its definition. The parser's tests of relative spans
   therefore check offsets in the file, and its tests of error spans check
@@ -218,35 +215,34 @@ library.
 
 ## Running tests
 
-CI is the full gate for stage0 and the standard library. It runs every
-stage0 test suite and every proof of the standard library on the pull
-request merged with `main`. Do not repeat it on the development machine,
-which every session shares.
+CI is the full gate. It builds the compiler of the pull request merged
+with `main` from the latest release. With that compiler it proves the
+standard library and the compiler, and runs the tests of the standard
+library, the compiler, the probes, and the tools. Do not repeat it on the
+development machine, which every session shares.
 
-Before you push, run only:
+Before you push, run only these, with the installed release of `truss`:
 
-1. `dune build`, and `dune build @fmt` if OCaml changed.
-2. The test suites of the libraries that the change edits: for a change in
-   `stage0/parser/parser`, the parser's suites. Run a suite as its executable,
-   such as `stage0/test/parser_tests.exe`.
-3. For a change under `standard/`, the check and the proofs of the modules
-   that the change edits, and their tests.
-4. For a change under `stage1/toolchain`, `truss test` of each package
-   that the change edits, other than `probes`, run by the main checkout's
-   stage0 compiler as "Checking stage1 in a worktree" describes:
+1. For a change under `standard/`, `truss test --standard --skip-proofs`
+   with the directories of the modules that the change edits:
+   `truss test --standard --skip-proofs standard/json` for a change in
+   `standard/json`. It checks the standard library and runs the tests of
+   those modules. The compiler proves the standard library only as a
+   whole, so CI proves it.
+2. For a change under `stage1/toolchain`, `truss test` of each package
+   that the change edits, other than `probes`:
    `truss test -C stage1/toolchain/lexer` for a change in the lexer.
    `truss test` checks and proves the package, then builds and runs its
-   tests. A change under `stage1/` alone skips item 1.
+   tests.
+3. For a change to a tool, `truss test` of the tool:
+   `truss test -C truss-lint` for a change in `truss-lint`.
+
+If the change needs a feature that the release lacks, build the compiler
+as [README.md](README.md) describes and run its tests with that compiler.
 
 Then push. If CI reports a failure, fix it and push again.
 
-CI tests no stage1 code: it checks stage1's files only for comments. A
-change under `stage1/` alone therefore merges without waiting for CI.
-
-- Do not run `dune build @runtest`, `dune test`, or the proofs of the whole
-  standard library.
-- A change that only alters what compiles, such as a moved module or an
-  edited `dune` file, needs the build and nothing else.
+- Do not run the proofs of the whole standard library.
 - A change to documents alone needs no local check.
 - Do not run the tests of `stage1/toolchain/probes` unless the user asks
   for them, even for a change that edits them. At present they take too
@@ -266,61 +262,29 @@ export TRUSS_CC="$(xcrun --find clang)"
 export TRUSS_CFLAGS="-isysroot $(xcrun --show-sdk-path)"
 ```
 
-Both variables reach the background `truss` server with every command, and
-both are part of the fingerprint that names an object, so changing them never
-reuses a stale object. Do not set the SDK through `SDKROOT`: the server keeps
-the value it started with, and the fingerprint leaves it out.
+Both variables are part of the fingerprint that names a compiled object, so
+changing them never reuses a stale object. Do not set the SDK through
+`SDKROOT`: the fingerprint leaves it out, so an object compiled against
+another SDK is reused.
 
-## Checking stage1 in a worktree
+## The code database
 
-A change that does not edit `stage0/` builds no stage0 in its worktree.
-Check it with the main checkout's compiler, and seed the worktree's
-database from the main checkout's database. That compiler wrote that
-database, so the first check starts warm.
+`truss` keeps its results in one SQLite database for each user:
+`~/Library/Application Support/truss/code.sqlite` on macOS, and
+`truss/code.sqlite` under `$XDG_DATA_HOME`, else under `~/.local/share`, on
+Linux. `TRUSS_DATABASE` names another file. Every checkout and worktree
+shares the database.
 
-`truss` keeps a project's results in `.truss/database.sqlite` under the
-project's root. The database records a digest of the stage0 sources of the
-compiler that wrote it, and `truss` deletes a database that a compiler with
-another digest wrote. The digest covers the files under `stage0/`, not where
-the compiler was built. The main checkout's compiler is usually built from
-an older `stage0/` than a new worktree has, so a compiler built in the
-worktree has another digest, and its first check of `stage1/toolchain`
-starts cold and proves everything again.
+| Results of | Keyed by |
+|---|---|
+| The standard library | The compiler version and the library's source |
+| Any other package | The compiler version, the project's root, and the package's name |
 
-Run this from the worktree's root, before the worktree's first check:
-
-```sh
-MAIN="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
-TRUSS="$MAIN/_build/default/stage0/driver/truss/truss.exe"
-"$TRUSS" check -C "$MAIN/stage1/toolchain/driver" > /dev/null
-mkdir -p stage1/toolchain/.truss
-sqlite3 "$MAIN/stage1/toolchain/.truss/database.sqlite" \
-  "VACUUM INTO '$PWD/stage1/toolchain/.truss/database.sqlite'"
-"$TRUSS" check -C stage1/toolchain/prover
-```
-
-- The check of `driver` in the main checkout reaches every stage1 package
-  and brings the main checkout's database up to date with the code checked
-  out there. The first check there is cold and takes about half an hour;
-  later ones redo only what changed, such as code pulled into `main`. Its
-  diagnostics describe the main checkout, not your change, so the block
-  discards them.
-- The server commits a check's results only when the check finishes, so a
-  copy taken while a check runs in the main checkout lacks that check's
-  results. The server runs one request at a time, so the block's check
-  waits for one that another session started, and the copy follows the
-  commit.
-- Copy with `VACUUM INTO`, not `cp`. The source's server holds the database
-  open in WAL mode, so a copy of the file alone can miss committed pages or
-  contain a torn page. `VACUUM INTO` refuses to overwrite a file, so copy
-  before the worktree's first check writes a database of its own.
-- The main checkout's compiler can lag `main`'s stage0. A stage1 change
-  does not need it current, since it matches the database it wrote.
-- A change that edits `stage0/`, or that needs a stage0 change the main
-  checkout's compiler lacks, builds its own compiler in the worktree, and
-  its first check starts cold.
-- Nothing else needs copying. The database stores paths relative to the
-  project's root, and `truss` writes `.truss/.gitignore` itself.
+The compiler version is the path, size, and modification time of the
+`truss` executable, or `TRUSS_COMPILER_VERSION` when it is set. A new
+worktree therefore reuses the standard library's results but checks and
+proves its own packages from scratch, and an upgraded compiler starts every
+package from scratch.
 
 ## God objects
 

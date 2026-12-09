@@ -56,6 +56,11 @@ Appendices: [A. Keywords](#appendix-a-keywords),
 The `truss` binary checks, tests, builds, and runs Truss code on Linux and macOS
 (x86-64 and ARM64). It requires a C compiler (`clang` or `cc`, override with
 `TRUSS_CC`) and Z3 5.3.3 (`z3`, override with `TRUSS_Z3`) on `PATH`.
+`install.sh` installs the latest release into `~/.truss`:
+
+```text
+$ curl -fsSL https://raw.githubusercontent.com/skylerberg/truss/main/install.sh | sh
+```
 
 ```text
 $ truss new hello && cd hello
@@ -859,7 +864,7 @@ Without `invariant power >= 1`, `while power <= limit` fails with
   `RunForever` receives no real OS capabilities and is cached until code it
   reaches changes. A test naming any other capability (`test "..." uses Clock`)
   is *external*: it receives the real capability and is never cached.
-- **Commands:** `truss test [PATH...]`, `--match TEXT`, `--rerun`, `--timings`.
+- **Commands:** `truss test [PATH...]`, `--match TEXT`, `--release`.
   Default per-test time limit is 10 seconds (configurable under `[test]`).
 - **`todo`** acts as a typed hole (expression, body, or type definition) that
   passes `truss check` so you can build top-down or debug a proof temporarily.
@@ -872,7 +877,7 @@ Without `invariant power >= 1`, `while power <= limit` fails with
 - **`echo expression`** prints debug output for any type with source location
   (attached to test output or stderr) and returns the value unchanged. Wrap
   `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
-  `truss build` and `truss publish` reject reachable `echo` expressions.
+  `truss build` rejects reachable `echo` expressions.
 
 ```truss
 fn price_with_tax(cents: UInt64) -> UInt64
@@ -1221,17 +1226,8 @@ geometry = ["Console"]
   outside the project in `[paths]`, relative to the manifest, such as
   `lexer = "../toolchain/lexer"`. Packages depend on a path package by name,
   as on a package of the project. `[paths]` lists every package outside the
-  project that the build reaches and the registry does not provide, a path
-  package's own dependencies included. A path package replaces the
-  registry's package of the same name.
-- **Registry:** a dependency that neither the project nor `[paths]` provides
-  is a registry package, whatever its name, and `truss.lock` names its
-  version. `truss add acme.geometry` adds a dependency with `[]` grants and
-  writes `truss.lock`; `truss upgrade` updates versions; `truss publish
-  1.4.2` publishes once all proofs and deterministic tests pass with no `todo`
-  or `echo`. Releases under the same name stay backwards compatible (public
-  paths preserved, preconditions never stronger, postconditions never weaker,
-  costs never higher); breaking changes publish under a new name (`_v2`).
+  project that the build reaches, a path package's own dependencies
+  included.
 
 ### Lists
 
@@ -2256,21 +2252,16 @@ From tightest to loosest binding:
 |---|---|
 | `truss new NAME` | Create package `NAME` in a new directory |
 | `truss check [--holes]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors; count the `todo` holes (`--holes` lists each with its type or goal and the bindings in scope) |
-| `truss test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--rerun`, `--timings`) |
+| `truss test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`) |
 | `truss run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
-| `truss build [-o PATH]` | Release build; rejects reachable `todo` or `echo` |
+| `truss build [-o PATH] [--dev]` | Release build; rejects reachable `todo` or `echo` |
+| `truss install [DIRECTORY]` | Release build installed into `~/.truss/bin` (`--root DIRECTORY`, `--name NAME`) |
 | `truss show PATH...` | Print signatures (`--body` includes implementations) |
-| `truss explain FILE:LINE:COL` | Describe symbol/expression type and signature at position |
-| `truss dependents NAME` / `dependencies NAME` | Query reverse / forward definition dependencies |
-| `truss rename FROM TO` | Refactor definition, method, or module and all references |
-| `truss add PACKAGE...` / `upgrade [PACKAGE...]` | Add (with `[]` grants) or upgrade registry dependencies |
-| `truss publish VERSION` | Publish finished package to the registry |
-| `truss status` / `stop` | Inspect or stop the incremental background server |
 
-- Every command accepts `-C DIRECTORY` and `--json`. Exit codes: `0` (ok), `1`
-  (code error), `2` (invocation/tool error). `NO_COLOR` disables ANSI colors.
-- `--no-server` (`TRUSS_NO_SERVER=1`) bypasses the background server.
-  `TRUSS_CC` and `TRUSS_Z3` override the C compiler and Z3 paths.
+- Every command accepts `-C DIRECTORY`, and every command but `new` accepts
+  `--json` and `--skip-proofs`. Exit codes: `0` (ok), `1` (code error), `2`
+  (invocation/tool error).
+- `TRUSS_CC` and `TRUSS_Z3` override the C compiler and Z3 paths.
   `TRUSS_CFLAGS` adds arguments to every compile and link of C. It splits
   into arguments as a POSIX shell splits words, without expansion: blanks
   separate arguments, single quotes keep every character, double quotes keep
