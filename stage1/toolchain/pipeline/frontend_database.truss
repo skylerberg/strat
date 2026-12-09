@@ -35,6 +35,7 @@ public type DatabaseContext(
   workspace_root: String,
   compiler_version: String,
   immutable_packages: Set[path.Package] = default_immutable_packages(),
+  prebuilt_packages: Map[path.Package, UInt64] = Map.with_capacity(0),
   now: Int64 = 0,
 )
 
@@ -558,17 +559,15 @@ fn build_package_file_inputs(
 
 fn encode_declared_package(
   declared_package: StoredDeclaredPackage,
+  local_to_db_def: Map[names.DefinitionId, UInt64],
+  local_to_db_file: Map[names.FileId, UInt64],
 ) -> Result[List[UInt8], database.EncodeError] {
-  let empty_defs: Map[names.DefinitionId, UInt64] = Map.with_capacity(0)
-  let empty_files: Map[names.FileId, UInt64] = Map.with_capacity(0)
-  let encoded = database.encode(declared_package, empty_defs, empty_files)?
+  let encoded = database.encode(declared_package, local_to_db_def, local_to_db_file)?
   Ok(own encoded.bytes)
 }
 
 fn decode_declared_package(bytes: List[UInt8]) -> Result[StoredDeclaredPackage, database.DecodeError] {
-  let empty_defs: Map[UInt64, names.DefinitionId] = Map.with_capacity(0)
-  let empty_files: Map[UInt64, names.FileId] = Map.with_capacity(0)
-  database.decode[StoredDeclaredPackage](bytes, empty_defs, empty_files)
+  database.decode_raw_ids[StoredDeclaredPackage](bytes)
 }
 
 fn encode_positions(positions: source.Positions) -> Result[List[UInt8], database.EncodeError] {
@@ -617,6 +616,56 @@ fn load_positions_for_definitions(
   Ok(Unit)
 }
 
+fn load_file_sources_for_files(
+  store: mut database.Store,
+  session: DatabaseSession,
+  file_table: mut names.FileTable,
+  file_ids: List[names.FileId],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  var query_db_file_ids: List[UInt64] = []
+  var seen_file_ids: Set[names.FileId] = Set.with_capacity(file_ids.length())
+  for file_id in file_ids {
+    if !file_table.has_source_text(file_id) && mut seen_file_ids.insert_new(file_id) {
+      if session.local_to_db_file.get(file_id) is Some(db_file_id) {
+        mut query_db_file_ids.push(db_file_id)
+      }
+    }
+  }
+  if query_db_file_ids.is_empty() {
+    return Ok(Unit)
+  }
+  let rows = mut store.read_file_sources(query_db_file_ids)?
+  for row in own rows {
+    if session.db_to_local_file.get(row.id) is Some(local_file_id) {
+      mut file_table.replace_file_source(
+        local_file_id,
+        source.Source.create(row.path, text: own row.source),
+      )
+    }
+  }
+  Ok(Unit)
+}
+
+public fn load_file_sources_for_definitions(
+  store: mut database.Store,
+  session: DatabaseSession,
+  declaration_table: names.DeclarationTable,
+  file_table: mut names.FileTable,
+  definition_ids: List[names.DefinitionId],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  var file_ids: List[names.FileId] = []
+  for definition_id in definition_ids {
+    if declaration_table.find_declaration(definition_id) is Some(declaration) {
+      mut file_ids.push(declaration.file)
+    }
+  }
+  load_file_sources_for_files(mut store, session, mut file_table, file_ids)
+}
+
 fn build_stored_declared_package(
   modules: List[path.ModulePath],
   symbol_entries: List[StoredSymbolEntry],
@@ -631,7 +680,7 @@ fn build_stored_declared_package(
 {
   var stored_files: List[names.StoredDeclaredFile] = List.with_capacity(package_file_ids.length())
   for file_id in package_file_ids {
-    let Some(database_file_id) = local_to_db_file.get(file_id) else {
+    if !local_to_db_file.contains(file_id) {
       return None
     }
     let program_file = file_table.read_file(file_id)
@@ -641,7 +690,7 @@ fn build_stored_declared_package(
     }
     var items: List[names.StoredDeclaredItem] = List.with_capacity(program_file.definitions.length())
     for definition_id in program_file.definitions {
-      let Some(database_id) = local_to_db_def.get(definition_id) else {
+      if !local_to_db_def.contains(definition_id) {
         return None
       }
       let declaration = declaration_table.read_declaration(definition_id)
@@ -682,14 +731,14 @@ fn build_stored_declared_package(
           own generic_parameters,
           own capability_names,
           own trait_laws,
-          database_id,
+          definition_id,
         ),
       )
     }
     mut stored_files.push(
       names.StoredDeclaredFile(
         file_path: program_file.file_path.copy(),
-        database_file_id,
+        file_id,
         imports: program_file.imports.copy(),
         own items,
       ),
@@ -706,6 +755,7 @@ fn build_stored_declared_package(
 }
 
 fn apply_stored_declared_package(
+  file_paths_by_id: Option[Map[UInt64, String]],
   package: project.Package,
   stored_package: own StoredDeclaredPackage,
   symbol_table: mut names.SymbolTable,
@@ -721,13 +771,21 @@ fn apply_stored_declared_package(
 ) -> Bool
   uses Panic
 {
-  var project_file_indices: Map[path.FilePath, UInt64] = Map.with_capacity(package.files.length())
-  for index, package_file in package.files.enumerate() {
-    mut project_file_indices.insert(package_file.file.copy(), value: index)
-  }
-  for stored_file in stored_package.files {
-    if !project_file_indices.contains(stored_file.file_path) {
-      return false
+  var project_file_paths: Map[path.FilePath, String] = Map.with_capacity(package.files.length())
+  if file_paths_by_id is None {
+    for package_file in package.files {
+      mut project_file_paths.insert(package_file.file.copy(), value: package_file.path.copy())
+    }
+    for stored_file in stored_package.files {
+      if !project_file_paths.contains(stored_file.file_path) {
+        return false
+      }
+    }
+  } else if file_paths_by_id is Some(by_id) {
+    for stored_file in stored_package.files {
+      if !by_id.contains(stored_file.file_id.index) {
+        return false
+      }
     }
   }
   for module_path in stored_package.modules {
@@ -740,20 +798,25 @@ fn apply_stored_declared_package(
     }
   }
   for stored_file in own stored_package.files {
-    let Some(file_index) = project_file_indices.get(stored_file.file_path) else {
-      return false
+    let database_file_id = stored_file.file_id.index
+    let file_path_text = match file_paths_by_id {
+      Some(by_id) => match by_id.get(database_file_id) {
+        Some(stored_path) => stored_path.copy()
+        None => return false
+      }
+      None => match project_file_paths.get(stored_file.file_path) {
+        Some(project_path) => project_path.copy()
+        None => return false
+      }
     }
-    let Some(package_file) = package.files.get(file_index) else {
-      return false
-    }
-    let file_source = source.Source.decode(package_file.path, package_file.bytes)
-    let database_file_id = stored_file.database_file_id
-    let database_definition_ids = stored_file.items.map(fn(item) { item.database_id })
+    let file_source = source.Source.create(file_path_text, text: "")
+    let database_definition_ids = stored_file.items.map(fn(item) { item.definition_id.index })
     let local_file_id = mut file_table.add_stored_file(
       mut declaration_table,
       mut default_table,
       own file_source,
       own stored_file,
+      has_source_text: false,
     )
     mut db_to_local_file.insert(database_file_id, value: local_file_id)
     mut local_to_db_file.insert(local_file_id, value: database_file_id)
@@ -770,6 +833,45 @@ fn apply_stored_declared_package(
   }
   mut impls.append(own stored_package.impls)
   true
+}
+
+fn attach_syntax_for_definitions_from_store(
+  store: mut database.Store,
+  session: DatabaseSession,
+  symbol_table: names.SymbolTable,
+  package_graph: names.PackageGraph,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  definition_ids: List[names.DefinitionId],
+) -> Result[Unit, sqlite.Error]
+  uses Panic, RunForever
+{
+  var missing_modules: Set[path.ModulePath] = Set.with_capacity(4)
+  for definition_id in definition_ids {
+    if file_table.find_definition(definition_id) is None {
+      if declaration_table.find_declaration(definition_id) is Some(declaration) {
+        mut missing_modules.insert(declaration.module_path.copy())
+      }
+    }
+  }
+  if missing_modules.is_empty() {
+    return Ok(Unit)
+  }
+  var module_file_ids: List[names.FileId] = []
+  for file_index, program_file in file_table.files.enumerate() {
+    if missing_modules.contains(program_file.file_path.module_path) && !program_file.has_source_text {
+      mut module_file_ids.push(names.FileId(index: file_index))
+    }
+  }
+  load_file_sources_for_files(mut store, session, mut file_table, file_ids: module_file_ids)?
+  attach_syntax_for_definitions(
+    symbol_table,
+    package_graph,
+    mut file_table,
+    mut declaration_table,
+    definition_ids,
+  )
+  Ok(Unit)
 }
 
 fn attach_syntax_for_definitions(
@@ -897,6 +999,75 @@ fn prepare_and_sync_frontend(
       )
     }
 
+    let is_checked = checked_packages.contains(package.name)
+    if database_context.prebuilt_packages.get(package.name) is Some(prebuilt_package_id) && !is_checked {
+      mut package_ids_by_name.insert(package.name.copy(), value: prebuilt_package_id)
+      mut active_package_ids.push(prebuilt_package_id)
+      let dependency_symbols_hash_option = compute_dependency_symbols_hash(
+        package.name,
+        package_graph,
+        symbols_hash_by_package,
+      )
+      let stored_declared_row = match mut store.read_package_declared(prebuilt_package_id) {
+        Ok(row) => own row
+        Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
+      }
+      let file_path_rows = match mut store.list_package_file_paths(prebuilt_package_id) {
+        Ok(rows) => own rows
+        Err(error) => return PrepareDatabaseOutcome.PrepareStoreError(own error)
+      }
+      var file_paths_by_id: Map[UInt64, String] = Map.with_capacity(file_path_rows.length())
+      for row in file_path_rows {
+        mut file_paths_by_id.insert(row.id, value: row.path.copy())
+      }
+      let Some(row) = own stored_declared_row else {
+        Panic.crash("Frontend database: prebuilt package ${path.show_package(package.name)} has no stored declarations")
+      }
+      let Some(dep_hash) = own dependency_symbols_hash_option else {
+        Panic.crash("Frontend database: prebuilt package ${path.show_package(package.name)} is missing dependency symbols")
+      }
+      if row.dependency_symbols_hash != dep_hash {
+        Panic.crash("Frontend database: prebuilt package ${path.show_package(package.name)} dependency symbols mismatch")
+      }
+      let stored_package = match decode_declared_package(row.declared) {
+        Ok(decoded) => own decoded
+        Err(error) => Panic.crash(
+          "Frontend database: could not decode prebuilt package ${path.show_package(package.name)}: ${error}",
+        )
+      }
+      let prebuilt_file_count = stored_package.files.length()
+      if !apply_stored_declared_package(
+        Some(own file_paths_by_id),
+        package,
+        own stored_package,
+        mut symbol_table,
+        mut file_table,
+        mut declaration_table,
+        mut default_table,
+        mut impls,
+        mut db_to_local_file,
+        mut local_to_db_file,
+        mut db_to_local_def,
+        mut local_to_db_def,
+        mut real_db_declarations,
+      ) {
+        Panic.crash("Frontend database: failed to apply prebuilt package ${path.show_package(package.name)}")
+      }
+      mut symbols_hash_by_package.insert(package.name.copy(), value: row.symbols_hash.copy())
+      if prebuilt_file_count > package.files.length() {
+        let extra_files = prebuilt_file_count - package.files.length()
+        total_files = match total_files.checked_add(extra_files) {
+          Some(sum) => sum
+          None => Panic.crash("Frontend database: total file count overflow")
+        }
+      }
+      stored_files_count = match stored_files_count.checked_add(prebuilt_file_count) {
+        Some(sum) => sum
+        None => Panic.crash("Frontend database: stored file count overflow")
+      }
+      continue
+    }
+
     let project_file_entries = collect_project_file_entries(package)
     let dependencies = collect_package_dependencies(package, package_ids_by_name)
     let package_id = if database_context.immutable_packages.contains(package.name) {
@@ -931,7 +1102,6 @@ fn prepare_and_sync_frontend(
 
     mut package_ids_by_name.insert(package.name.copy(), value: package_id)
     mut active_package_ids.push(package_id)
-    let is_checked = checked_packages.contains(package.name)
     if is_checked {
       mut checked_package_ids.push(package_id)
     }
@@ -962,6 +1132,7 @@ fn prepare_and_sync_frontend(
         if row.dependency_symbols_hash == dep_hash {
           if decode_declared_package(row.declared) is Ok(stored_package) {
             if apply_stored_declared_package(
+              None,
               package,
               own stored_package,
               mut symbol_table,
@@ -1183,7 +1354,7 @@ fn prepare_and_sync_frontend(
             local_to_db_file,
             local_to_db_def,
           ) is Some(stored_package) {
-            let encoded_bytes = match encode_declared_package(stored_package) {
+            let encoded_bytes = match encode_declared_package(stored_package, local_to_db_def, local_to_db_file) {
               Ok(bytes) => own bytes
               Err(error) => return PrepareDatabaseOutcome.PrepareEncodeError(own error)
             }
@@ -1966,13 +2137,15 @@ fn prepare_definitions_for_inference(
     mut interface_table,
   )?
   if !missing_syntax_ids.is_empty() {
-    attach_syntax_for_definitions(
+    attach_syntax_for_definitions_from_store(
+      mut store,
+      session,
       symbol_table,
       package_graph,
       mut file_table,
       mut declaration_table,
       definition_ids: missing_syntax_ids,
-    )
+    )?
   }
   Ok(Unit)
 }
@@ -2094,13 +2267,15 @@ fn load_constant_dependency_resolutions(
     reachable_local_ids,
     mut interface_table,
   )?
-  attach_syntax_for_definitions(
+  attach_syntax_for_definitions_from_store(
+    mut store,
+    session,
     symbol_table,
     package_graph,
     mut file_table,
     mut declaration_table,
     definition_ids: reachable_local_ids,
-  )
+  )?
   Ok(Unit)
 }
 
@@ -2390,13 +2565,17 @@ fn run_resolve_and_interfaces_in_database(
   }
   var loaded_count = all_ids.length() - dirty_ids.length()
 
-  attach_syntax_for_definitions(
+  if attach_syntax_for_definitions_from_store(
+    mut store,
+    session,
     symbol_table,
     package_graph,
     mut file_table,
     mut declaration_table,
     definition_ids: dirty_ids,
-  )
+  ) is Err(error) {
+    return DatabaseStagesOutcome.StageStoreError(own error)
+  }
 
   if !dirty_ids.is_empty() {
     if resolve_definitions_into(
@@ -2452,13 +2631,17 @@ fn run_resolve_and_interfaces_in_database(
     }
     if !extra_dirty_ids.is_empty() {
       loaded_count = all_ids.length() - dirty_ids.length()
-      attach_syntax_for_definitions(
+      if attach_syntax_for_definitions_from_store(
+        mut store,
+        session,
         symbol_table,
         package_graph,
         mut file_table,
         mut declaration_table,
         definition_ids: extra_dirty_ids,
-      )
+      ) is Err(error) {
+        return DatabaseStagesOutcome.StageStoreError(own error)
+      }
       if resolve_definitions_into(
         mut resolutions,
         mut used_imports,
