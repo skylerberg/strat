@@ -62,8 +62,7 @@ def run_command(command, directory, environment=None, check=True, timeout=None):
 
 
 def list_corpus(root):
-    paths = run_command(["git", "ls-files", "*.truss"], root).stdout.split()
-    return [path for path in paths if not path.startswith("stage1/")]
+    return run_command(["git", "ls-files", "*.truss"], root).stdout.split()
 
 
 def read_timings(text):
@@ -336,7 +335,7 @@ def run_remotely(arguments):
             output.write("\n".join(list_corpus(root)) + "\n")
         try:
             run_command(
-                ["rsync", "-a", "--exclude", "_build", "--exclude", ".git", "--exclude", ".truss",
+                ["rsync", "-a", "--exclude", "_build", "--exclude", ".git",
                  "--exclude", "/%s/frontend_timer" % timer_package, "--exclude", "*.dSYM", root + "/",
                  "%s:%s/" % (arguments.host, remote_directory)],
                 root,
