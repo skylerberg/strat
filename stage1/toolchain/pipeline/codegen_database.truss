@@ -56,7 +56,6 @@ type CompilerFingerprint(
 
 type DefinitionSourceStamp(
   declaration_id: UInt64,
-  span_start: UInt64,
   text_hash: List[UInt8],
 )
   derives Equal, serialization.Serialize, serialization.Deserialize
@@ -97,7 +96,7 @@ public opaque type LoadedLoweredState(
   database_profile: database.Profile,
   target_fingerprint: LoweredTargetFingerprint,
   interface_hashes: Map[UInt64, List[UInt8]],
-  source_stamps: Map[UInt64, DeclarationSourceStamp],
+  source_text_hashes: Map[UInt64, List[UInt8]],
   loaded_items: Set[lowered.Item],
   existing_entries_by_owner: Map[UInt64, List[StoredLoweredEntryBlob]],
 )
@@ -146,14 +145,14 @@ fn make_compiler_fingerprint(
 }
 
 fn validate_site_source_stamps(
-  source_stamps: Map[UInt64, DeclarationSourceStamp],
+  source_text_hashes: Map[UInt64, List[UInt8]],
   stored_stamps: List[DefinitionSourceStamp],
 ) -> Bool {
   for stored in stored_stamps {
-    let Some(current) = source_stamps.get(stored.declaration_id) else {
+    let Some(current_hash) = source_text_hashes.get(stored.declaration_id) else {
       return false
     }
-    if current.span_start != stored.span_start || current.text_hash != stored.text_hash {
+    if current_hash != stored.text_hash {
       return false
     }
   }
@@ -178,9 +177,44 @@ fn compute_dependencies_interface_hash(
 
 fn collect_stored_kind_site_definitions(kind: StoredLoweredKind) -> List[names.DefinitionId] {
   match kind {
-    StoredCompiled(fragment) => fragment.all_sites().map(fn(site) { site.definition }).sorted_unique()
+    StoredCompiled(fragment) => {
+      var definitions: List[names.DefinitionId] = []
+      for site in fragment.all_sites() {
+        mut definitions.push(site.definition)
+        mut definitions.push(site.source_definition)
+      }
+      definitions.sorted_unique()
+    }
     StoredEvaluate(..) => []
   }
+}
+
+fn collect_position_target_ids(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  definition_ids: List[names.DefinitionId],
+) -> List[names.DefinitionId]
+  uses Panic
+{
+  var targets: List[names.DefinitionId] = []
+  var seen: Set[names.DefinitionId] = Set.with_capacity(definition_ids.length())
+  for reachable_id in definition_ids {
+    if mut seen.insert_new(reachable_id) {
+      mut targets.push(reachable_id)
+    }
+    let source_owner = match default_table.find_default_name(reachable_id) {
+      Some(default_name) => default_name.owner
+      None => reachable_id
+    }
+    if interface.find_form_source(interface_table, declaration_table, member_table, source_owner) is Some(form_id) {
+      if mut seen.insert_new(form_id) {
+        mut targets.push(form_id)
+      }
+    }
+  }
+  own targets
 }
 
 fn restore_lowered_item(kind: own StoredLoweredKind) -> lowering.LoweredItem {
@@ -454,25 +488,7 @@ fn preload_and_lower_run_closure_into(
   let all_ids = file_table.list_ids()
   let mir_before = snapshot_mir_presence(all_ids, mir_table, tree_table: None)
 
-  let unparsed_reachable = collect_unparsed_definitions(
-    interface_table,
-    file_table,
-    declaration_table,
-    member_table,
-    default_table,
-    definition_ids: run_reachable,
-  )
-  if !unparsed_reachable.is_empty() {
-    attach_syntax_for_definitions(
-      symbol_table,
-      package_graph,
-      mut file_table,
-      mut declaration_table,
-      definition_ids: unparsed_reachable,
-    )
-  }
-
-  match extended_resolutions {
+  let reached_nodes = match extended_resolutions {
     Some(loaded_resolutions) => lower_run_closure_into(
       interface_table,
       symbol_table,
@@ -502,6 +518,21 @@ fn preload_and_lower_run_closure_into(
       report_progress,
     )
   }
+  var all_position_roots = run_reachable.copy()
+  mut all_position_roots.append(own reached_nodes)
+  let position_targets = collect_position_target_ids(
+    interface_table,
+    declaration_table,
+    member_table,
+    default_table,
+    definition_ids: all_position_roots,
+  )
+  load_positions_for_definitions(
+    mut store,
+    session,
+    mut file_table,
+    definition_ids: position_targets,
+  )?
   Ok(list_newly_lowered_ids(
     all_ids,
     before: mir_before,
@@ -580,18 +611,15 @@ public fn prepare_backend(
   let target_fingerprint = make_target_fingerprint(compiler)
 
   var interface_hashes: Map[UInt64, List[UInt8]] = Map.with_capacity(256)
-  var source_stamps: Map[UInt64, DeclarationSourceStamp] = Map.with_capacity(256)
+  var source_text_hashes: Map[UInt64, List[UInt8]] = Map.with_capacity(256)
   for package_id in session.active_package_ids {
     for pair in mut store.list_package_interface_hashes(package_id)? {
       let (declaration_id, interface_hash) = own pair
       mut interface_hashes.insert(declaration_id, value: own interface_hash)
     }
     for stamp_record in mut store.list_package_declaration_stamps(package_id)? {
-      if stamp_record.span_start is Some(span_start) && own stamp_record.text_hash is Some(text_hash) {
-        mut source_stamps.insert(
-          stamp_record.id,
-          value: DeclarationSourceStamp(span_start, own text_hash),
-        )
+      if own stamp_record.text_hash is Some(text_hash) {
+        mut source_text_hashes.insert(stamp_record.id, value: own text_hash)
       }
     }
   }
@@ -612,7 +640,7 @@ public fn prepare_backend(
         }
         var retained_entries: List[StoredLoweredEntryBlob] = List.with_capacity(stored_lowered.entries.length())
         for entry in own stored_lowered.entries {
-          let stamps_valid = validate_site_source_stamps(source_stamps, stored_stamps: entry.site_source_stamps)
+          let stamps_valid = validate_site_source_stamps(source_text_hashes, stored_stamps: entry.site_source_stamps)
           let interfaces_valid = if stamps_valid {
             match compute_dependencies_interface_hash(entry.dependency_definitions, interface_hashes) {
               Some(current_hash) => current_hash == entry.dependencies_interface_hash
@@ -646,7 +674,7 @@ public fn prepare_backend(
       database_profile,
       target_fingerprint,
       own interface_hashes,
-      own source_stamps,
+      own source_text_hashes,
       own loaded_items,
       own existing_entries_by_owner,
     ),
@@ -723,15 +751,14 @@ public fn persist_backend_lowered(
         all_stamps_available = false
         break
       }
-      let Some(stamp) = loaded_state.source_stamps.get(site_db_id) else {
+      let Some(text_hash) = loaded_state.source_text_hashes.get(site_db_id) else {
         all_stamps_available = false
         break
       }
       mut site_source_stamps.push(
         DefinitionSourceStamp(
           declaration_id: site_db_id,
-          span_start: stamp.span_start,
-          text_hash: stamp.text_hash.copy(),
+          text_hash: text_hash.copy(),
         ),
       )
     }
@@ -927,7 +954,7 @@ fn compute_test_closure_hash(
     let sites = entry.fragment.all_sites()
     mut encoder.variable_uint64(sites.length())
     for site in sites {
-      if declaration_table.is_declared(site.definition) {
+      if declaration_table.is_declared(site.source_definition) {
         let position = lowering.resolve_position(declaration_table, file_table, site)
         write_length_prefixed_text(mut encoder, position.file)
         mut encoder.uint64(position.line, order: binary.ByteOrder.LittleEndian)
