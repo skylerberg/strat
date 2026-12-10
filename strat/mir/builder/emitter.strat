@@ -1,0 +1,1566 @@
+use mir.mir
+use standard.math
+use support.language
+use type_checker.core
+use type_checker.types
+
+type ScopeFrame = Bindings | Statement
+  derives Equal
+
+type Scope(
+  frame: ScopeFrame,
+  bound: List[UInt64],
+  loans: List[UInt64],
+  temporaries: List[UInt64],
+)
+
+type TaskExitKind = ExitReturn | ExitBreak | ExitContinue
+  derives Equal
+
+type PendingExit(
+  returned_slot: Option[UInt64],
+  returned_type: Option[types.Type],
+  exit_kind: TaskExitKind,
+  outer_tasks: List[mir.Task],
+  loop_count: UInt64,
+  target_depth: UInt64,
+  origin: core.Origin,
+)
+
+type Group(winner: UInt64, exits: List[PendingExit])
+
+type EnclosingLoop(
+  depth: UInt64,
+  tasks_before: UInt64,
+  provides: UInt64,
+  break_target: UInt64,
+  continue_terminator: mir.Terminator,
+  has_break: Bool,
+)
+
+type TaskEntry(task: mir.Task, scope_depth: UInt64, provides: UInt64)
+
+type SavedCondition(statement_scope_id: UInt64, bound_before_length: UInt64, scope_id: UInt64)
+
+type SavedGuardedBlock(scope_id: UInt64)
+
+type OpenBlock(index: UInt64, emitted: List[mir.GraphStatement])
+
+type GraphEmitter(
+  infos: List[mir.LocalInfo],
+  blocks: List[Option[mir.BasicBlock]],
+  reached_blocks: List[Bool],
+  current: Option[OpenBlock],
+  sources: Map[core.Local, UInt64],
+  scopes_arena: List[Scope],
+  active_scopes: List[UInt64],
+  loops: List[EnclosingLoop],
+  provides: UInt64,
+  compound_target: Option[mir.Place],
+  lambdas: List[mir.GraphBody],
+  lambdas_offset: UInt64,
+  loan_count: UInt64,
+  deferred: Option[List[UInt64]],
+  extended: Map[UInt64, UInt64],
+  binds_to_statement: Bool,
+  tasks: List[TaskEntry],
+  groups: Map[UInt64, Group],
+  held_places: Map[UInt64, mir.Place],
+  bound_to_places: Set[UInt64],
+)
+  invariant forall i in 0..active_scopes.length() => active_scopes[i] < scopes_arena.length()
+  invariant blocks.length() == reached_blocks.length()
+
+fn unit_value() -> mir.Operand {
+  mir.Operand.Immediate(value: mir.Constant.Unit, operand_type: types.unit_type())
+}
+
+fn make_local_place(local: UInt64) -> mir.Place {
+  mir.Place(root: mir.Root.Local(local: local), projections: [])
+}
+
+fn group_key(task: mir.Task) -> UInt64 {
+  match task {
+    Branch(fork, ..) => fork
+    Iteration(loop_node) => loop_node
+  }
+}
+
+fn subtract_provides(current: UInt64, outer: UInt64) -> UInt64
+  uses Panic
+{
+  if current < outer {
+    Panic.crash("compiler bug in MIR: provide nesting depth underflow")
+  }
+  current - outer
+}
+
+fn operand_mentions_scope_local(scope: Scope, operand: mir.Operand) -> Bool {
+  match operand {
+    Use(place, ..) | Borrow(place, ..) | Take(place, ..) => place_mentions_scope_local(scope, place)
+    Immediate(..) => false
+  }
+}
+
+fn place_mentions_scope_local(scope: Scope, place: mir.Place) -> Bool {
+  match place.root {
+    Local(local) if scope.bound.contains(local) || scope.temporaries.contains(local) => return true
+    Local(_) | Constant(..) | Literal(..) => {}
+  }
+  for projection in place.projections {
+    match projection {
+      Element(index, ..) => {
+        if operand_mentions_scope_local(scope, index) {
+          return true
+        }
+      }
+      Range(start, stop, ..) => {
+        if operand_mentions_scope_local(scope, start) {
+          return true
+        }
+        if stop is Some(stop_operand) && operand_mentions_scope_local(scope, stop_operand) {
+          return true
+        }
+      }
+      Field(_) | TupleElement(_) | VariantField(..) | Deref => {}
+    }
+  }
+  false
+}
+
+fn GraphEmitter.create(lambdas_offset: UInt64 = 0) -> GraphEmitter {
+  GraphEmitter(
+    infos: [],
+    blocks: [None],
+    reached_blocks: [true],
+    current: Some(OpenBlock(index: 0, emitted: [])),
+    sources: Map.with_capacity(16),
+    scopes_arena: [],
+    active_scopes: [],
+    loops: [],
+    provides: 0,
+    compound_target: None,
+    lambdas: [],
+    lambdas_offset: lambdas_offset,
+    loan_count: 0,
+    deferred: None,
+    extended: Map.with_capacity(8),
+    binds_to_statement: false,
+    tasks: [],
+    groups: Map.with_capacity(1),
+    held_places: Map.with_capacity(8),
+    bound_to_places: Set.with_capacity(8),
+  )
+}
+
+fn GraphEmitter.reaches(self) -> Bool {
+  self.current is Some(_)
+}
+
+fn GraphEmitter.allocate_block(mut self) -> UInt64
+  ensures result < self.blocks.length()
+{
+  let index = self.blocks.length()
+  mut self.blocks.push(None)
+  mut self.reached_blocks.push(false)
+  index
+}
+
+fn GraphEmitter.mark_block_reached(mut self, target: UInt64)
+  uses Panic
+{
+  if target >= self.reached_blocks.length() {
+    Panic.crash("compiler bug in MIR: block index out of range")
+  }
+  self.reached_blocks[target] = true
+}
+
+fn GraphEmitter.is_block_reached(self, block: UInt64) -> Bool {
+  block < self.reached_blocks.length() && self.reached_blocks[block]
+}
+
+fn GraphEmitter.list_blocks_since(self, first: UInt64) -> List[UInt64] {
+  var collected: List[UInt64] = []
+  for block_index in first..self.blocks.length() {
+    mut collected.push(block_index)
+  }
+  collected
+}
+
+fn GraphEmitter.start_block(mut self, index: UInt64) {
+  self.current = Some(OpenBlock(index: index, emitted: []))
+}
+
+fn GraphEmitter.take_current(mut self) -> Option[OpenBlock] {
+  mut self.current.take()
+}
+
+fn GraphEmitter.restore_current(mut self, open_block: own Option[OpenBlock]) {
+  self.current = own open_block
+}
+
+fn GraphEmitter.note_terminator_targets(mut self, terminator: mir.Terminator)
+  uses Panic
+{
+  match terminator {
+    Goto(target) => mut self.mark_block_reached(target)
+    Branch(yes, no, ..) => {
+      mut self.mark_block_reached(yes)
+      mut self.mark_block_reached(no)
+    }
+    For(head) => {
+      mut self.mark_block_reached(head.body)
+      mut self.mark_block_reached(head.after)
+      if head.resumption is Some(resumed) {
+        for exit in resumed.exits {
+          mut self.mark_block_reached(exit.resume)
+        }
+      }
+    }
+    Fork(branches, join, resumption, ..) => {
+      for branch in branches {
+        mut self.mark_block_reached(branch.entry)
+      }
+      if join is Some(join_block) {
+        mut self.mark_block_reached(join_block)
+      }
+      if resumption is Some(resumed) {
+        for exit in resumed.exits {
+          mut self.mark_block_reached(exit.resume)
+        }
+      }
+    }
+    Join(_) | IterationEnd(_) | Return(_) | Cancel(..) | Unreachable | WrittenUnreachable | Todo => {}
+  }
+}
+
+fn GraphEmitter.close_open_block(
+  mut self,
+  open_block: own OpenBlock,
+  terminator: own mir.Terminator,
+  origin: core.Origin,
+)
+  uses Panic
+{
+  mut self.note_terminator_targets(terminator)
+  if open_block.index >= self.blocks.length() {
+    Panic.crash("compiler bug in MIR: block index out of range")
+  }
+  self.blocks[open_block.index] = Some(
+    mir.BasicBlock(
+      statements: own open_block.emitted,
+      terminator: own terminator,
+      terminator_origin: origin,
+    ),
+  )
+}
+
+fn GraphEmitter.close_current(
+  mut self,
+  terminator: own mir.Terminator,
+  origin: core.Origin,
+)
+  uses Panic
+{
+  if mut self.current.take() is Some(open_block) {
+    mut self.close_open_block(own open_block, own terminator, origin)
+  }
+}
+
+fn GraphEmitter.close_empty_block(
+  mut self,
+  index: UInt64,
+  terminator: own mir.Terminator,
+  origin: core.Origin,
+)
+  uses Panic
+{
+  mut self.close_open_block(OpenBlock(index: index, emitted: []), own terminator, origin)
+}
+
+fn GraphEmitter.branch_on(
+  mut self,
+  value: mir.Operand,
+  yes: UInt64,
+  no: UInt64,
+  origin: core.Origin,
+)
+  uses Panic
+{
+  match value {
+    Immediate(value: Boolean(true), ..) =>
+      mut self.close_current(mir.Terminator.Goto(target: yes), origin)
+    Immediate(value: Boolean(false), ..) =>
+      mut self.close_current(mir.Terminator.Goto(target: no), origin)
+    _ => mut self.close_current(
+      mir.Terminator.Branch(condition: value.copy(), yes: yes, no: no),
+      origin,
+    )
+  }
+}
+
+fn GraphEmitter.make_lambda_builder(self) -> GraphEmitter
+  uses Panic
+{
+  let offset = match self.lambdas_offset.checked_add(self.lambdas.length()) {
+    Some(value) => value
+    None => Panic.crash("compiler bug in MIR: lambda offset overflow")
+  }
+  GraphEmitter.create(lambdas_offset: offset)
+}
+
+fn GraphEmitter.absorb_lambda_builder(mut self, lambda_graph: own mir.Graph) -> UInt64
+  uses Panic
+{
+  mut self.lambdas.append(own lambda_graph.lambdas)
+  let index = match self.lambdas_offset.checked_add(self.lambdas.length()) {
+    Some(value) => value
+    None => Panic.crash("compiler bug in MIR: lambda index overflow")
+  }
+  mut self.lambdas.push(own lambda_graph.body)
+  index
+}
+
+fn GraphEmitter.allocate_local(
+  mut self,
+  kind: mir.LocalKind,
+  local_type: types.Type,
+  origin: core.Origin,
+) -> UInt64
+  ensures self.scopes_arena.length() == old(self.scopes_arena.length())
+{
+  let local = self.infos.length()
+  mut self.infos.push(
+    mir.LocalInfo(
+      kind: kind.copy(),
+      local_type: local_type.copy(),
+      origin: origin,
+      has_several_bindings: false,
+      is_bound_from_a_local: false,
+    ),
+  )
+  local
+}
+
+fn GraphEmitter.lookup_local_info(self, local: UInt64) -> view mir.LocalInfo
+  uses Panic
+{
+  match self.infos.get(local) {
+    Some(info) => info
+    None => Panic.crash("compiler bug in MIR: local index out of range")
+  }
+}
+
+fn GraphEmitter.add_temporary(mut self, local: UInt64) {
+  if !self.active_scopes.is_empty() {
+    let top_scope_id = self.active_scopes[self.active_scopes.length() - 1]
+    mut self.scopes_arena[top_scope_id].temporaries.push(local)
+  }
+}
+
+fn GraphEmitter.note_bound_from_a_local(mut self, local: UInt64)
+  uses Panic
+{
+  if local >= self.infos.length() {
+    Panic.crash("compiler bug in MIR: local index out of range")
+  }
+  self.infos[local].is_bound_from_a_local = true
+}
+
+fn GraphEmitter.note_bound_to_place(mut self, local: UInt64)
+  uses Panic
+{
+  if self.bound_to_places.contains(local) {
+    if local >= self.infos.length() {
+      Panic.crash("compiler bug in MIR: local index out of range")
+    }
+    self.infos[local].has_several_bindings = true
+  } else {
+    mut self.bound_to_places.insert(local)
+  }
+}
+
+fn GraphEmitter.allocate_temporary(
+  mut self,
+  local_type: types.Type,
+  origin: core.Origin,
+) -> UInt64 {
+  let local = mut self.allocate_local(mir.LocalKind.Temporary, local_type, origin)
+  mut self.add_temporary(local)
+  local
+}
+
+fn GraphEmitter.emit_statement(mut self, kind: own mir.GraphStatementKind, origin: core.Origin) {
+  match mut self.current {
+    Some(open_block) => mut open_block.emitted.push(mir.GraphStatement(kind: own kind, origin: origin))
+    None => {}
+  }
+}
+
+fn GraphEmitter.emit_statements(mut self, statements: own List[mir.GraphStatement]) {
+  for statement in own statements {
+    mut self.emit_statement(own statement.kind, statement.origin)
+  }
+}
+
+fn GraphEmitter.emit_basic(mut self, basic: own mir.Basic, origin: core.Origin) {
+  mut self.emit_statement(mir.GraphStatementKind.Basic(basic: own basic), origin)
+}
+
+fn GraphEmitter.emit_provide_ends(mut self, count: UInt64, origin: core.Origin) {
+  for _ in 0..count {
+    mut self.emit_statement(mir.GraphStatementKind.ProvideEnd, origin)
+  }
+}
+
+fn GraphEmitter.assign(mut self, target: mir.Place, value: own mir.Rvalue, origin: core.Origin) {
+  mut self.emit_basic(mir.Basic.Assign(target: target.copy(), value: own value), origin)
+}
+
+fn GraphEmitter.hold(
+  mut self,
+  value_type: types.Type,
+  origin: core.Origin,
+  value: own mir.Rvalue,
+) -> Option[mir.Operand] {
+  if !self.reaches() {
+    return None
+  }
+  let local = mut self.allocate_temporary(value_type, origin)
+  mut self.assign(make_local_place(local), own value, origin)
+  Some(
+    mir.Operand.Use(
+      place: make_local_place(local),
+      operand_type: value_type.copy(),
+      origin: origin,
+    ),
+  )
+}
+
+fn GraphEmitter.find_source(self, local: core.Local) -> Option[UInt64] {
+  self.sources.get(local)
+}
+
+fn GraphEmitter.add_source(mut self, core_local: core.Local, local: UInt64) {
+  mut self.sources.insert(core_local.copy(), local)
+}
+
+fn GraphEmitter.remove_source(mut self, core_local: core.Local) {
+  let _ = mut self.sources.remove(core_local)
+}
+
+fn GraphEmitter.read_source(self, local: core.Local) -> UInt64
+  uses Panic
+{
+  match self.sources.get(local) {
+    Some(existing) => existing
+    None => Panic.crash("compiler bug in MIR: a local that nothing binds")
+  }
+}
+
+fn GraphEmitter.find_statement_scope_id(self) -> UInt64
+  ensures result < self.scopes_arena.length()
+  uses Panic
+{
+  var cursor = self.active_scopes.length()
+  while cursor > 0
+    invariant cursor <= self.active_scopes.length()
+  {
+    cursor = cursor - 1
+    let scope_id = self.active_scopes[cursor]
+    if self.scopes_arena[scope_id].frame is Statement {
+      return scope_id
+    }
+  }
+  Panic.crash("compiler bug in MIR: code lowered outside any statement")
+}
+
+fn GraphEmitter.find_binding_scope_id(self) -> Option[UInt64]
+  ensures result is Some(scope_id) ==> scope_id < self.scopes_arena.length()
+  uses Panic
+{
+  if self.binds_to_statement {
+    Some(self.find_statement_scope_id())
+  } else {
+    var cursor = self.active_scopes.length()
+    while cursor > 0
+      invariant cursor <= self.active_scopes.length()
+    {
+      cursor = cursor - 1
+      let scope_id = self.active_scopes[cursor]
+      if self.scopes_arena[scope_id].frame is Bindings {
+        return Some(scope_id)
+      }
+    }
+    None
+  }
+}
+
+fn GraphEmitter.register_binding(mut self, local: UInt64)
+  uses Panic
+{
+  match self.find_binding_scope_id() {
+    Some(scope_id) => mut self.scopes_arena[scope_id].bound.push(local)
+    None => {}
+  }
+}
+
+fn GraphEmitter.bind_source(
+  mut self,
+  local: core.Local,
+  mode: language.Mode,
+  value_type: types.Type,
+  origin: core.Origin,
+  is_var: Bool = false,
+) -> UInt64
+  uses Panic
+{
+  match self.sources.get(local) {
+    Some(bound) => bound
+    None => {
+      let bound = mut self.allocate_local(
+        mir.LocalKind.Source(
+          local: local.copy(),
+          mode: mode,
+          is_var: is_var,
+          is_binding: true,
+        ),
+        value_type,
+        origin,
+      )
+      mut self.sources.insert(local.copy(), bound)
+      match mut self.deferred {
+        Some(deferred_list) => mut deferred_list.push(bound)
+        None => mut self.register_binding(bound)
+      }
+      bound
+    }
+  }
+}
+
+fn GraphEmitter.bind_guard_view(
+  mut self,
+  local: core.Local,
+  value_type: types.Type,
+  origin: core.Origin,
+) -> UInt64
+  uses Panic
+{
+  match self.sources.get(local) {
+    Some(bound) => bound
+    None => {
+      let synthetic = core.Local.Synthetic(id: UInt64.maximum_value() - self.infos.length())
+      let bound = mut self.allocate_local(
+        mir.LocalKind.Source(
+          local: own synthetic,
+          mode: language.Mode.Read,
+          is_var: false,
+          is_binding: true,
+        ),
+        value_type,
+        origin,
+      )
+      mut self.sources.insert(local.copy(), bound)
+      match mut self.deferred {
+        Some(deferred_list) => mut deferred_list.push(bound)
+        None => mut self.register_binding(bound)
+      }
+      bound
+    }
+  }
+}
+
+fn GraphEmitter.start_loan(
+  mut self,
+  borrowed: mir.Operand,
+  mode: language.Mode,
+  duration: mir.LoanDuration,
+  origin: core.Origin,
+) -> UInt64
+  uses Panic
+{
+  let loan = self.loan_count
+  self.loan_count = loan + 1
+  mut self.emit_basic(
+    mir.Basic.LoanStart(
+      loan: loan,
+      borrowed: borrowed.copy(),
+      mode: mode,
+      duration: duration,
+    ),
+    origin,
+  )
+  if !self.active_scopes.is_empty() {
+    let top_scope_id = self.active_scopes[self.active_scopes.length() - 1]
+    mut self.scopes_arena[top_scope_id].loans.push(loan)
+  }
+  loan
+}
+
+fn GraphEmitter.end_loans(mut self, loans: List[UInt64], origin: core.Origin) {
+  if !loans.is_empty() {
+    mut self.emit_basic(mir.Basic.LoanEnd(loans: loans.copy()), origin)
+    for scope_id in self.active_scopes {
+      mut self.scopes_arena[scope_id].loans.retain(fn(loan) { !loans.contains(loan) })
+    }
+  }
+}
+
+fn list_scope_ends_from_data(scope: Scope, origin: core.Origin) -> List[mir.GraphStatement] {
+  var result: List[mir.GraphStatement] = []
+  if !scope.loans.is_empty() {
+    mut result.push(
+      mir.GraphStatement(
+        kind: mir.GraphStatementKind.Basic(basic: mir.Basic.LoanEnd(loans: scope.loans.copy())),
+        origin: origin,
+      ),
+    )
+  }
+  if !scope.bound.is_empty() {
+    mut result.push(
+      mir.GraphStatement(
+        kind: mir.GraphStatementKind.Basic(basic: mir.Basic.Dead(locals: scope.bound.copy())),
+        origin: origin,
+      ),
+    )
+  }
+  if !scope.temporaries.is_empty() {
+    mut result.push(
+      mir.GraphStatement(
+        kind: mir.GraphStatementKind.Basic(basic: mir.Basic.Dead(locals: scope.temporaries.copy())),
+        origin: origin,
+      ),
+    )
+  }
+  result
+}
+
+fn GraphEmitter.list_scope_ends(self, scope_id: UInt64, origin: core.Origin) -> List[mir.GraphStatement]
+  uses Panic
+{
+  match self.scopes_arena.get(scope_id) {
+    Some(scope) => list_scope_ends_from_data(scope, origin)
+    None => Panic.crash("compiler bug in MIR: scope index out of range")
+  }
+}
+
+fn GraphEmitter.end_scope_data(mut self, scope: Scope, origin: core.Origin) {
+  mut self.emit_statements(list_scope_ends_from_data(scope, origin))
+}
+
+fn GraphEmitter.end_scope(mut self, scope_id: UInt64, origin: core.Origin)
+  uses Panic
+{
+  let ends = self.list_scope_ends(scope_id, origin)
+  mut self.emit_statements(own ends)
+}
+
+fn GraphEmitter.make_block_scope(mut self) -> UInt64
+  ensures result < self.scopes_arena.length()
+{
+  let scope_id = self.scopes_arena.length()
+  mut self.scopes_arena.push(
+    Scope(frame: ScopeFrame.Bindings, bound: [], loans: [], temporaries: []),
+  )
+  scope_id
+}
+
+fn GraphEmitter.make_statement_scope(mut self) -> UInt64
+  ensures result < self.scopes_arena.length()
+{
+  let scope_id = self.scopes_arena.length()
+  mut self.scopes_arena.push(
+    Scope(frame: ScopeFrame.Statement, bound: [], loans: [], temporaries: []),
+  )
+  scope_id
+}
+
+fn GraphEmitter.exit_block_scope(mut self, origin: core.Origin)
+  uses Panic
+{
+  match mut self.active_scopes.pop() {
+    Some(scope_id) => mut self.end_scope(scope_id, origin)
+    None => Panic.crash("compiler bug in MIR: exited a scope with no active scope")
+  }
+}
+
+fn GraphEmitter.enter_scope(mut self) -> UInt64 {
+  let scope_id = mut self.make_block_scope()
+  mut self.active_scopes.push(scope_id)
+  scope_id
+}
+
+fn GraphEmitter.exit_scope(mut self, origin: core.Origin)
+  uses Panic
+{
+  mut self.exit_block_scope(origin)
+}
+
+fn GraphEmitter.enter_statement(mut self) -> UInt64 {
+  let scope_id = mut self.make_statement_scope()
+  mut self.active_scopes.push(scope_id)
+  scope_id
+}
+
+fn GraphEmitter.exit_statement(mut self, origin: core.Origin)
+  uses Panic
+{
+  mut self.exit_block_scope(origin)
+}
+
+fn GraphEmitter.leave_scopes(mut self, depth: UInt64, origin: core.Origin)
+  uses Panic
+{
+  var cursor = self.active_scopes.length()
+  while cursor > depth {
+    cursor = cursor - 1
+    match self.active_scopes.get(cursor) {
+      Some(scope_id) => mut self.end_scope(scope_id, origin)
+      None => Panic.crash("compiler bug in MIR: active scope index out of range")
+    }
+  }
+}
+
+fn GraphEmitter.hold_past_scopes(
+  mut self,
+  origin: core.Origin,
+  value: mir.Operand,
+) -> mir.Operand {
+  match value {
+    Use(operand_type, ..) => {
+      let local = mut self.allocate_local(mir.LocalKind.Temporary, operand_type, origin)
+      mut self.assign(make_local_place(local), mir.Rvalue.Operand(value: value.copy()), origin)
+      mir.Operand.Use(place: make_local_place(local), operand_type: operand_type.copy(), origin: origin)
+    }
+    Borrow(mode: Mut, operand_type, ..) if types.is_mut(operand_type) => {
+      let local = mut self.allocate_local(mir.LocalKind.Temporary, operand_type, origin)
+      mut self.assign(make_local_place(local), mir.Rvalue.Operand(value: value.copy()), origin)
+      mir.Operand.Use(place: make_local_place(local), operand_type: operand_type.copy(), origin: origin)
+    }
+    Immediate(..) | Borrow(..) | Take(..) => value.copy()
+  }
+}
+
+fn GraphEmitter.return_from_scopes(
+  mut self,
+  value: Option[mir.Operand],
+  origin: core.Origin,
+)
+  uses Panic
+{
+  let held = match value {
+    Some(returned) => Some(mut self.hold_past_scopes(origin, value: returned))
+    None => None
+  }
+  mut self.leave_scopes(depth: 0, origin: origin)
+  let provides = self.provides
+  mut self.emit_provide_ends(provides, origin)
+  mut self.close_current(mir.Terminator.Return(value: own held), origin)
+}
+
+fn GraphEmitter.hold_operand(
+  mut self,
+  value: mir.Operand,
+  value_type: types.Type,
+  origin: core.Origin,
+) -> mir.Operand
+  uses Panic
+{
+  match value {
+    Immediate(..) | Take(..) => value.copy()
+    Borrow(mode: Mut, operand_type, ..) if !types.is_mut(operand_type) => value.copy()
+    Use(place, ..) => {
+      if place.projections.is_empty() {
+        match place.root {
+          Local(local) => match self.infos.get(local) {
+            Some(info) if info.kind is Temporary => return value.copy()
+            Some(_) => {}
+            None => Panic.crash("compiler bug in MIR: local index out of range")
+          }
+          _ => {}
+        }
+      }
+      let local = mut self.allocate_temporary(value_type, origin)
+      mut self.assign(make_local_place(local), mir.Rvalue.Operand(value: value.copy()), origin)
+      mir.Operand.Use(place: make_local_place(local), operand_type: value_type.copy(), origin: origin)
+    }
+    Borrow(mode: Mut, ..) => {
+      let local = mut self.allocate_temporary(value_type, origin)
+      mut self.assign(make_local_place(local), mir.Rvalue.Operand(value: value.copy()), origin)
+      mir.Operand.Use(place: make_local_place(local), operand_type: value_type.copy(), origin: origin)
+    }
+    Borrow(place, mode, ..) => {
+      let local = mut self.allocate_local(mir.LocalKind.Alias, value_type, origin)
+      mut self.add_temporary(local)
+      mut self.held_places.insert(local, place.copy())
+      mut self.assign(make_local_place(local), mir.Rvalue.Operand(value: value.copy()), origin)
+      mir.Operand.Borrow(
+        place: make_local_place(local),
+        operand_type: value_type.copy(),
+        mode: mode,
+        origin: origin,
+      )
+    }
+  }
+}
+
+fn GraphEmitter.borrow_place(self, place: mir.Place) -> mir.Place
+  uses RunForever
+{
+  match place.root {
+    Local(local) => match self.held_places.get(local) {
+      Some(held) => {
+        var resolved = self.borrow_place(held)
+        mut resolved.projections.append_items(place.projections)
+        resolved
+      }
+      None => place.copy()
+    }
+    Constant(..) | Literal(..) => place.copy()
+  }
+}
+
+fn GraphEmitter.enter_condition(mut self, scope_id: UInt64) -> SavedCondition
+  uses Panic
+{
+  if scope_id >= self.scopes_arena.length() {
+    Panic.crash("compiler bug in MIR: scope index out of range")
+  }
+  let statement_scope_id = self.find_statement_scope_id()
+  let bound_before_length = self.scopes_arena[statement_scope_id].bound.length()
+  mut self.active_scopes.push(scope_id)
+  SavedCondition(
+    statement_scope_id: statement_scope_id,
+    bound_before_length: bound_before_length,
+    scope_id: scope_id,
+  )
+}
+
+fn GraphEmitter.exit_condition(mut self, saved: SavedCondition)
+  uses Panic
+{
+  let _ = mut self.active_scopes.pop()
+  if saved.statement_scope_id >= self.scopes_arena.length()
+    || saved.scope_id >= self.scopes_arena.length()
+  {
+    Panic.crash("compiler bug in MIR: scope index out of range")
+  }
+  let statement_bound = self.scopes_arena[saved.statement_scope_id].bound
+  if saved.bound_before_length > statement_bound.length() {
+    Panic.crash("compiler bug in MIR: a statement scope lost ${saved.bound_before_length - statement_bound.length()} bound locals")
+  }
+  let split = saved.bound_before_length
+  let bound_before_split = statement_bound[..split]
+  let moved_names = statement_bound[split..].filter(fn(local) { !bound_before_split.contains(local) })
+  mut self.scopes_arena[saved.statement_scope_id].bound.truncate(split)
+  mut self.scopes_arena[saved.scope_id].bound.append(own moved_names)
+}
+
+fn GraphEmitter.enter_scrutinee_frame(mut self) -> SavedCondition
+  uses Panic
+{
+  mut self.enter_condition(mut self.make_block_scope())
+}
+
+fn GraphEmitter.exit_scrutinee_frame(mut self, saved: SavedCondition) -> UInt64
+  uses Panic
+{
+  mut self.exit_condition(saved)
+  if saved.scope_id >= self.scopes_arena.length() {
+    Panic.crash("compiler bug in MIR: scope index out of range")
+  }
+  let temporaries = self.scopes_arena[saved.scope_id].temporaries.copy()
+  for temporary in temporaries {
+    mut self.add_temporary(temporary)
+  }
+  if saved.scope_id >= self.scopes_arena.length() {
+    Panic.crash("compiler bug in MIR: scope index out of range")
+  }
+  self.scopes_arena[saved.scope_id].temporaries = []
+  saved.scope_id
+}
+
+fn GraphEmitter.make_arm_scope(mut self, scrutinee_scope_id: UInt64) -> UInt64
+  ensures result < self.scopes_arena.length()
+  uses Panic
+{
+  let arm_scope = match self.scopes_arena.get(scrutinee_scope_id) {
+    Some(scrutinee) => scrutinee.copy() with (frame: ScopeFrame.Bindings)
+    None => Panic.crash("compiler bug in MIR: scope index out of range")
+  }
+  let scope_id = self.scopes_arena.length()
+  mut self.scopes_arena.push(own arm_scope)
+  scope_id
+}
+
+fn GraphEmitter.remove_binding(mut self, scope_id: UInt64, local: UInt64)
+  uses Panic
+{
+  if scope_id >= self.scopes_arena.length() {
+    Panic.crash("compiler bug in MIR: scope index out of range")
+  }
+  mut self.scopes_arena[scope_id].bound.retain(fn(bound_local) { bound_local != local })
+}
+
+fn GraphEmitter.enter_guarded_block(
+  mut self,
+  scope_id: UInt64,
+  origin: core.Origin,
+) -> SavedGuardedBlock
+  uses Panic
+{
+  let scope = match self.scopes_arena.get(scope_id) {
+    Some(existing) => existing.copy()
+    None => Panic.crash("compiler bug in MIR: scope index out of range")
+  }
+  mut self.end_scope_data(
+    Scope(
+      frame: ScopeFrame.Bindings,
+      bound: [],
+      loans: own scope.loans,
+      temporaries: own scope.temporaries,
+    ),
+    origin,
+  )
+  let active_id = self.scopes_arena.length()
+  mut self.scopes_arena.push(
+    Scope(
+      frame: ScopeFrame.Bindings,
+      bound: own scope.bound,
+      loans: [],
+      temporaries: [],
+    ),
+  )
+  mut self.active_scopes.push(active_id)
+  SavedGuardedBlock(scope_id: active_id)
+}
+
+fn GraphEmitter.exit_guarded_block(mut self, origin: core.Origin)
+  uses Panic
+{
+  mut self.exit_block_scope(origin)
+}
+
+fn GraphEmitter.finish_value_scope(
+  mut self,
+  value: Option[mir.Operand],
+  origin: core.Origin,
+) -> Option[mir.Operand]
+  uses Panic
+{
+  let promoted = if self.active_scopes.length() >= 2 {
+    let scope_id = self.active_scopes[self.active_scopes.length() - 1]
+    let enclosing_id = self.active_scopes[self.active_scopes.length() - 2]
+    match value {
+      Some(Use(place, operand_type, origin: use_origin)) => {
+        let bare_local = if place.projections.is_empty() {
+          match place.root {
+            Local(local) => Some(local)
+            Constant(..) | Literal(..) => None
+          }
+        } else {
+          None
+        }
+        match bare_local {
+          Some(local) if self.scopes_arena[scope_id].temporaries.contains(local) => {
+            mut self.scopes_arena[scope_id].temporaries.retain(fn(temporary) { temporary != local })
+            mut self.scopes_arena[enclosing_id].temporaries.push(local)
+            value.copy()
+          }
+          _ => if place_mentions_scope_local(self.scopes_arena[scope_id], place) {
+            let held = mut self.allocate_local(mir.LocalKind.Temporary, operand_type, origin)
+            mut self.scopes_arena[enclosing_id].temporaries.push(held)
+            mut self.assign(
+              make_local_place(held),
+              mir.Rvalue.Operand(
+                value: mir.Operand.Use(
+                  place: place.copy(),
+                  operand_type: operand_type.copy(),
+                  origin: use_origin,
+                ),
+              ),
+              origin,
+            )
+            Some(
+              mir.Operand.Use(
+                place: make_local_place(held),
+                operand_type: operand_type.copy(),
+                origin: origin,
+              ),
+            )
+          } else {
+            value.copy()
+          }
+        }
+      }
+      Some(Borrow(place, mode: Mut, operand_type, origin: borrow_origin)) if types.is_mut(operand_type)
+        && place_mentions_scope_local(self.scopes_arena[scope_id], place) => {
+        let held = mut self.allocate_local(mir.LocalKind.Temporary, operand_type, origin)
+        mut self.scopes_arena[enclosing_id].temporaries.push(held)
+        mut self.assign(
+          make_local_place(held),
+          mir.Rvalue.Operand(
+            value: mir.Operand.Borrow(
+              place: place.copy(),
+              operand_type: operand_type.copy(),
+              mode: language.Mode.Mut,
+              origin: borrow_origin,
+            ),
+          ),
+          origin,
+        )
+        Some(
+          mir.Operand.Use(
+            place: make_local_place(held),
+            operand_type: operand_type.copy(),
+            origin: origin,
+          ),
+        )
+      }
+      _ => value.copy()
+    }
+  } else {
+    value.copy()
+  }
+  mut self.exit_scope(origin)
+  promoted
+}
+
+fn GraphEmitter.enter_loop(
+  mut self,
+  break_target: UInt64,
+  continue_terminator: own mir.Terminator,
+) {
+  mut self.loops.push(
+    EnclosingLoop(
+      depth: self.active_scopes.length(),
+      tasks_before: self.tasks.length(),
+      provides: self.provides,
+      break_target: break_target,
+      continue_terminator: own continue_terminator,
+      has_break: false,
+    ),
+  )
+}
+
+fn GraphEmitter.exit_loop(mut self) -> Bool
+  uses Panic
+{
+  match mut self.loops.pop() {
+    Some(exited) => exited.has_break
+    None => Panic.crash("compiler bug in MIR: leaving a loop that was never entered")
+  }
+}
+
+fn GraphEmitter.enter_task(mut self, task: mir.Task) {
+  mut self.tasks.push(
+    TaskEntry(task: task, scope_depth: self.active_scopes.length(), provides: self.provides),
+  )
+}
+
+fn GraphEmitter.exit_task(mut self) {
+  let _ = mut self.tasks.pop()
+}
+
+fn GraphEmitter.obtain_group_winner(mut self, task: mir.Task, origin: core.Origin) -> UInt64 {
+  let key = group_key(task)
+  match self.groups.get(key) {
+    Some(existing) => existing.winner
+    None => {
+      let winner = mut self.allocate_local(
+        mir.LocalKind.Temporary,
+        local_type: types.make_primitive(language.Primitive.UInt32),
+        origin: origin,
+      )
+      mut self.groups.insert(key, Group(winner: winner, exits: []))
+      winner
+    }
+  }
+}
+
+fn GraphEmitter.list_tasks_left(self, exit_kind: TaskExitKind) -> List[mir.Task]
+  uses Panic
+{
+  var left: List[mir.Task] = []
+  match exit_kind {
+    ExitReturn => mut left.append(self.tasks.reversed().map(fn(entry) { entry.task }))
+    ExitBreak | ExitContinue => {
+      if self.loops.is_empty() {
+        Panic.crash("compiler bug in MIR: a loop exit outside a loop")
+      }
+      let enclosing = self.loops[self.loops.length() - 1]
+      var cursor = self.tasks.length()
+      while cursor > enclosing.tasks_before
+        invariant cursor <= self.tasks.length()
+      {
+        cursor = cursor - 1
+        let task = self.tasks[cursor].task
+        match task, exit_kind {
+          Iteration(_), ExitContinue => {}
+          _, _ => mut left.push(task)
+        }
+      }
+    }
+  }
+  left
+}
+
+fn GraphEmitter.find_task_entry(self, task: mir.Task) -> Option[TaskEntry] {
+  self.tasks.reversed().find(fn(entry) { entry.task == task })
+}
+
+fn GraphEmitter.leave_remaining_tasks(
+  mut self,
+  returned: Option[mir.Operand],
+  tasks: List[mir.Task],
+  exit_kind: TaskExitKind,
+  loop_count: UInt64,
+  target_depth: UInt64,
+  origin: core.Origin,
+)
+  uses Panic
+{
+  if tasks.is_empty() {
+    mut self.leave_scopes(target_depth, origin)
+    match exit_kind {
+      ExitReturn => {
+        let provides = self.provides
+        mut self.emit_provide_ends(provides, origin)
+        mut self.close_current(mir.Terminator.Return(value: returned.copy()), origin)
+      }
+      ExitContinue => {
+        if self.loops.is_empty() {
+          Panic.crash("compiler bug in MIR: a `continue` outside a loop")
+        }
+        let loop_index = self.loops.length() - 1
+        let enclosing_provides = self.loops[loop_index].provides
+        let continue_terminator = self.loops[loop_index].continue_terminator.copy()
+        let left_provides = subtract_provides(self.provides, enclosing_provides)
+        mut self.emit_provide_ends(left_provides, origin)
+        mut self.close_current(own continue_terminator, origin)
+      }
+      ExitBreak => {
+        if self.loops.length() >= loop_count {
+          if self.loops.is_empty() {
+            Panic.crash("compiler bug in MIR: a `break` outside a loop")
+          }
+          let loop_index = self.loops.length() - 1
+          let enclosing_provides = self.loops[loop_index].provides
+          let break_target = self.loops[loop_index].break_target
+          let left_provides = subtract_provides(self.provides, enclosing_provides)
+          mut self.emit_provide_ends(left_provides, origin)
+          mut self.close_current(mir.Terminator.Goto(target: break_target), origin)
+        }
+      }
+    }
+    return
+  }
+  let task = tasks[0]
+  let outer = tasks[1..].copy()
+  let task_entry = match self.find_task_entry(task) {
+    Some(entry) => entry
+    None => Panic.crash("compiler bug in MIR: an exit from a task that does not enclose it")
+  }
+  mut self.leave_scopes(task_entry.scope_depth, origin)
+  let winner = mut self.obtain_group_winner(task, origin)
+  let key = group_key(task)
+  var returned_slot: Option[UInt64] = None
+  var returned_type: Option[types.Type] = None
+  var cancel_return: Option[mir.CancelReturn] = None
+  match returned {
+    Some(value) => {
+      let operand_type = mir.extract_operand_type(value)
+      let slot = mut self.allocate_local(mir.LocalKind.Temporary, operand_type, origin)
+      returned_slot = Some(slot)
+      returned_type = Some(operand_type.copy())
+      cancel_return = Some(mir.CancelReturn(value: value.copy(), local: slot))
+    }
+    None => {}
+  }
+  let group = mut self.groups.get_or_insert(key, default: Group(winner: winner, exits: []))
+  let exit_number = group.exits.length() + 1
+  mut group.exits.push(
+    PendingExit(
+      returned_slot: returned_slot,
+      returned_type: own returned_type,
+      exit_kind: exit_kind,
+      outer_tasks: own outer,
+      loop_count: loop_count,
+      target_depth: target_depth,
+      origin: origin,
+    ),
+  )
+  let left_provides = subtract_provides(self.provides, task_entry.provides)
+  mut self.emit_provide_ends(left_provides, origin)
+  mut self.close_current(
+    mir.Terminator.Cancel(
+      task: task,
+      winner: winner,
+      number: exit_number,
+      returned: own cancel_return,
+    ),
+    origin,
+  )
+}
+
+fn GraphEmitter.leave_tasks(
+  mut self,
+  tasks: List[mir.Task],
+  exit_kind: TaskExitKind,
+  returned_value: Option[mir.Operand],
+  origin: core.Origin,
+)
+  uses Panic
+{
+  let held_return = match exit_kind, returned_value {
+    ExitReturn, Some(value) => Some(mut self.hold_past_scopes(origin, value))
+    _, _ => None
+  }
+  let loop_count = self.loops.length()
+  let target_depth = match exit_kind {
+    ExitReturn => 0
+    ExitBreak | ExitContinue => {
+      if self.loops.is_empty() {
+        Panic.crash("compiler bug in MIR: a loop exit outside a loop")
+      }
+      self.loops[self.loops.length() - 1].depth
+    }
+  }
+  mut self.leave_remaining_tasks(
+    returned: held_return,
+    tasks: tasks,
+    exit_kind: exit_kind,
+    loop_count: loop_count,
+    target_depth: target_depth,
+    origin: origin,
+  )
+}
+
+fn GraphEmitter.finish_group(
+  mut self,
+  key: UInt64,
+  next_block: UInt64,
+  origin: core.Origin,
+) -> Option[mir.Resumption]
+  uses Panic
+{
+  let group_option = match self.groups.get(key) {
+    Some(group) if !group.exits.is_empty() => Some(group.copy())
+    _ => None
+  }
+  mut self.groups.remove(key)
+  match own group_option {
+    Some(group) => {
+      let winner = group.winner
+      mut self.add_temporary(winner)
+      mut self.assign(
+        make_local_place(winner),
+        value: mir.Rvalue.Operand(
+          value: mir.Operand.Immediate(
+            value: mir.Constant.Integer(value: math.BigInteger.zero()),
+            operand_type: types.make_primitive(language.Primitive.UInt32),
+          ),
+        ),
+        origin: origin,
+      )
+      let saved_current = mut self.take_current()
+      var built_exits: List[mir.GraphEarlyExit] = []
+      for pending_exit in own group.exits {
+        let entry = mut self.allocate_block()
+        mut self.start_block(entry)
+        let resumed_operand = match pending_exit.returned_slot, pending_exit.returned_type {
+          Some(slot), Some(value_type) => Some(
+            mir.Operand.Use(
+              place: make_local_place(slot),
+              operand_type: value_type.copy(),
+              origin: pending_exit.origin,
+            ),
+          )
+          _, _ => None
+        }
+        mut self.leave_remaining_tasks(
+          resumed_operand,
+          pending_exit.outer_tasks,
+          pending_exit.exit_kind,
+          pending_exit.loop_count,
+          pending_exit.target_depth,
+          pending_exit.origin,
+        )
+        if self.reaches() {
+          mut self.close_current(mir.Terminator.Goto(target: next_block), origin)
+        }
+        mut built_exits.push(
+          mir.GraphEarlyExit(resume: entry, returned: pending_exit.returned_slot),
+        )
+      }
+      mut self.restore_current(own saved_current)
+      Some(mir.Resumption(winner: winner, exits: own built_exits))
+    }
+    _ => None
+  }
+}
+
+fn GraphEmitter.enter_binding_to_statement(mut self) -> Bool {
+  let previous = self.binds_to_statement
+  self.binds_to_statement = true
+  previous
+}
+
+fn GraphEmitter.exit_binding_to_statement(mut self, previous: Bool) {
+  self.binds_to_statement = previous
+}
+
+fn GraphEmitter.enter_extended_to_scope(
+  mut self,
+  target_scope: Option[UInt64],
+  nodes: List[UInt64],
+) -> List[UInt64] {
+  var added: List[UInt64] = []
+  if target_scope is Some(scope_id) {
+    for node in nodes {
+      if !self.extended.contains(node) {
+        mut self.extended.insert(node, scope_id)
+        mut added.push(node)
+      }
+    }
+  }
+  added
+}
+
+fn GraphEmitter.enter_extended_to_binding_scope(mut self, nodes: List[UInt64]) -> List[UInt64]
+  uses Panic
+{
+  let target = self.find_binding_scope_id()
+  mut self.enter_extended_to_scope(target, nodes)
+}
+
+fn GraphEmitter.enter_extended_to_current_scope(mut self, nodes: List[UInt64]) -> List[UInt64] {
+  let target = if self.active_scopes.is_empty() {
+    None
+  } else {
+    Some(self.active_scopes[self.active_scopes.length() - 1])
+  }
+  mut self.enter_extended_to_scope(target, nodes)
+}
+
+fn GraphEmitter.exit_extended(mut self, added: List[UInt64]) {
+  for node in added {
+    mut self.extended.remove(node)
+  }
+}
+
+fn GraphEmitter.enter_deferring(mut self) -> Option[List[UInt64]] {
+  mut self.deferred.replace([])
+}
+
+fn GraphEmitter.exit_deferring(mut self, previous: own Option[List[UInt64]]) -> List[UInt64]
+  uses Panic
+{
+  let bound = own self.deferred
+  self.deferred = own previous
+  match own bound {
+    Some(deferred) => own deferred
+    None => Panic.crash("compiler bug in MIR: leaving a deferring scope that was never entered")
+  }
+}
+
+fn GraphEmitter.enter_compound_target(mut self, target: mir.Place) -> Option[mir.Place] {
+  mut self.compound_target.replace(target.copy())
+}
+
+fn GraphEmitter.exit_compound_target(mut self, previous: own Option[mir.Place]) {
+  self.compound_target = own previous
+}
+
+fn GraphEmitter.allocate_place_temporary(
+  mut self,
+  node: UInt64,
+  value_type: types.Type,
+  origin: core.Origin,
+) -> UInt64
+  uses Panic
+{
+  let local = mut self.allocate_local(mir.LocalKind.Temporary, value_type, origin)
+  match self.extended.get(node) {
+    Some(scope_id) => {
+      if scope_id >= self.scopes_arena.length() {
+        Panic.crash("compiler bug in MIR: scope index out of range")
+      }
+      mut self.scopes_arena[scope_id].temporaries.push(local)
+    }
+    None => mut self.add_temporary(local)
+  }
+  local
+}
+
+fn GraphEmitter.extend_operand(
+  mut self,
+  node: UInt64,
+  operand: mir.Operand,
+  value_type: types.Type,
+  origin: core.Origin,
+) -> mir.Operand
+  uses Panic
+{
+  match self.extended.get(node) {
+    None => operand.copy()
+    Some(target_scope_id) => match operand {
+      Use(place, ..) => {
+        if target_scope_id >= self.scopes_arena.length() {
+          Panic.crash("compiler bug in MIR: scope index out of range")
+        }
+        if place.projections.is_empty() {
+          match place.root {
+            Local(local) => match self.infos.get(local) {
+              Some(info) if info.kind is Temporary => {
+                if !self.scopes_arena[target_scope_id].temporaries.contains(local) {
+                  for scope_id in self.active_scopes
+                    invariant target_scope_id < self.scopes_arena.length()
+                  {
+                    if scope_id != target_scope_id {
+                      mut self.scopes_arena[scope_id].temporaries.retain(fn(temporary) { temporary != local })
+                    }
+                  }
+                  mut self.scopes_arena[target_scope_id].temporaries.push(local)
+                }
+                return operand.copy()
+              }
+              Some(_) => {}
+              None => Panic.crash("compiler bug in MIR: local index out of range")
+            }
+            _ => {}
+          }
+        }
+        let local = mut self.allocate_local(mir.LocalKind.Temporary, value_type, origin)
+        mut self.scopes_arena[target_scope_id].temporaries.push(local)
+        mut self.assign(make_local_place(local), mir.Rvalue.Operand(value: operand.copy()), origin)
+        mir.Operand.Use(place: make_local_place(local), operand_type: value_type.copy(), origin: origin)
+      }
+      Immediate(..) | Borrow(..) | Take(..) => operand.copy()
+    }
+  }
+}
+
+fn GraphEmitter.list_unmatched_ends(
+  self,
+  scope_id: UInt64,
+  scrutinee_scope_id: UInt64,
+  origin: core.Origin,
+) -> List[mir.GraphStatement]
+  uses Panic
+{
+  match self.scopes_arena.get(scope_id), self.scopes_arena.get(scrutinee_scope_id) {
+    Some(scope), Some(scrutinee) => list_scope_ends_from_data(
+      Scope(
+        frame: scope.frame,
+        bound: scope.bound.filter(fn(bound_local) { !scrutinee.bound.contains(bound_local) }),
+        loans: scope.loans.filter(fn(loan) { !scrutinee.loans.contains(loan) }),
+        temporaries: scope.temporaries.filter(fn(temporary) { !scrutinee.temporaries.contains(temporary) }),
+      ),
+      origin,
+    )
+    _, _ => Panic.crash("compiler bug in MIR: scope index out of range")
+  }
+}
+
+fn GraphEmitter.return_value(mut self, value: Option[mir.Operand], origin: core.Origin)
+  uses Panic
+{
+  if !self.reaches() {
+    return
+  }
+  let tasks = self.list_tasks_left(TaskExitKind.ExitReturn)
+  if tasks.is_empty() {
+    mut self.return_from_scopes(value, origin)
+  } else {
+    mut self.leave_tasks(tasks, exit_kind: TaskExitKind.ExitReturn, returned_value: value, origin: origin)
+  }
+}
+
+fn GraphEmitter.break_loop(mut self, origin: core.Origin)
+  uses Panic
+{
+  if !self.reaches() {
+    return
+  }
+  if self.loops.is_empty() {
+    Panic.crash("compiler bug in MIR: a `break` outside a loop")
+  }
+  self.loops[self.loops.length() - 1].has_break = true
+  let tasks = self.list_tasks_left(TaskExitKind.ExitBreak)
+  if tasks.is_empty() {
+    let loop_index = self.loops.length() - 1
+    let enclosing_depth = self.loops[loop_index].depth
+    let enclosing_provides = self.loops[loop_index].provides
+    let break_target = self.loops[loop_index].break_target
+    mut self.leave_scopes(enclosing_depth, origin)
+    let left_provides = subtract_provides(self.provides, enclosing_provides)
+    mut self.emit_provide_ends(left_provides, origin)
+    mut self.close_current(mir.Terminator.Goto(target: break_target), origin)
+  } else {
+    mut self.leave_tasks(tasks, exit_kind: TaskExitKind.ExitBreak, returned_value: None, origin: origin)
+  }
+}
+
+fn GraphEmitter.continue_loop(mut self, origin: core.Origin)
+  uses Panic
+{
+  if !self.reaches() {
+    return
+  }
+  if self.loops.is_empty() {
+    Panic.crash("compiler bug in MIR: a `continue` outside a loop")
+  }
+  let tasks = self.list_tasks_left(TaskExitKind.ExitContinue)
+  if tasks.is_empty() {
+    let loop_index = self.loops.length() - 1
+    let enclosing_depth = self.loops[loop_index].depth
+    let enclosing_provides = self.loops[loop_index].provides
+    let continue_terminator = self.loops[loop_index].continue_terminator.copy()
+    mut self.leave_scopes(enclosing_depth, origin)
+    let left_provides = subtract_provides(self.provides, enclosing_provides)
+    mut self.emit_provide_ends(left_provides, origin)
+    mut self.close_current(own continue_terminator, origin)
+  } else {
+    mut self.leave_tasks(tasks, exit_kind: TaskExitKind.ExitContinue, returned_value: None, origin: origin)
+  }
+}
+
+fn GraphEmitter.finish(
+  own self,
+  parameters: own List[UInt64],
+  captures: own List[UInt64] = [],
+  modified_parts: own List[types.Modified] = [],
+  viewed_parts: own Option[List[types.Viewed]] = None,
+) -> mir.Graph
+  uses Panic, RunForever
+{
+  if self.reaches() {
+    Panic.crash("compiler bug in MIR: a body whose end control reaches")
+  }
+  for index in 0..parameters.length()
+    invariant forall i in 0..index => parameters[i] < self.infos.length()
+  {
+    if parameters[index] >= self.infos.length() {
+      Panic.crash("compiler bug in MIR: parameter local ${parameters[index]} is out of range")
+    }
+  }
+  for index in 0..captures.length()
+    invariant forall i in 0..index => captures[i] < self.infos.length()
+  {
+    if captures[index] >= self.infos.length() {
+      Panic.crash("compiler bug in MIR: capture local ${captures[index]} is out of range")
+    }
+  }
+  mir.Graph(
+    body: mir.GraphBody(
+      parameters: own parameters,
+      captures: own captures,
+      locals: own self.infos,
+      blocks: mir.canonicalize(own self.blocks),
+      modifies: own modified_parts,
+      views: own viewed_parts,
+    ),
+    lambdas: own self.lambdas,
+  )
+}

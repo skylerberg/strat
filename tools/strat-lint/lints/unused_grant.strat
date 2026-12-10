@@ -1,0 +1,260 @@
+use packages.project
+use support.grant
+use support.path
+use support.source
+use type_checker.grant_check
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+
+public type PackageUses(package: path.Package, grant_uses: Set[interface.GrantUse], used_packages: Set[path.Package])
+
+fn add_grant_uses(package: path.Package, requirements: List[interface.GrantRequirement], grant_uses: mut Set[interface.GrantUse]) {
+  for requirement in requirements {
+    for grant_use in interface.list_grant_uses(package, requirement.dependency, requirement.used_capabilities) {
+      mut grant_uses.insert(own grant_use)
+    }
+  }
+}
+
+public fn collect_package_uses(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  interface_table: interface.InterfaceTable,
+  inferences: infer.InferenceTable,
+  packages: List[path.Package],
+) -> List[PackageUses]
+  uses Panic, RunForever
+{
+  var all_uses: List[PackageUses] = []
+  for package in packages {
+    var grant_uses: Set[interface.GrantUse] = Set.with_capacity(16)
+    var used_packages: Set[path.Package] = Set.with_capacity(16)
+    for definition_id in declaration_table.list_package_definitions(package) {
+      if inferences.find_checked(definition_id) is Some(checked) {
+        for used_package in checked.used_packages {
+          mut used_packages.insert(used_package.copy())
+        }
+        let body_requirements = grant_check.list_body_grant_requirements(
+          interface_table,
+          declaration_table,
+          member_table,
+          definition_id,
+          checked.form,
+        )
+        if body_requirements is Ok(requirements) {
+          add_grant_uses(package, requirements, grant_uses: mut grant_uses)
+        }
+      }
+      if interface_table.find_elaborated(definition_id) is Some(_) {
+        let signature_requirements = interface.list_signature_grant_requirements(
+          interface_table,
+          file_table,
+          declaration_table,
+          member_table,
+          definition_id,
+        )
+        if signature_requirements is Ok(requirements) {
+          add_grant_uses(package, requirements, grant_uses: mut grant_uses)
+        }
+      }
+    }
+    mut all_uses.push(PackageUses(package: package.copy(), own grant_uses, own used_packages))
+  }
+  all_uses
+}
+
+fn find_package_uses(all_uses: List[PackageUses], package: path.Package) -> Option[view PackageUses] {
+  for package_uses in all_uses {
+    if package_uses.package == package {
+      return Some(package_uses)
+    }
+  }
+  None
+}
+
+fn show_capability(granted_capability: grant.Capability) -> String {
+  match granted_capability {
+    Prelude(name) => name.copy()
+    FullPath(module_path, name) => "${module_path.join(".")}.${name}"
+  }
+}
+
+fn is_dependency_key(line: String, dependency: String) -> Bool {
+  line.starts_with("\"${dependency}\"") || line.starts_with("${dependency} ") || line.starts_with("${dependency}=")
+}
+
+type WrittenCapability(name: String, span: source.Span)
+
+type GrantArray(open_bracket: UInt64, close_bracket: UInt64, capabilities: List[WrittenCapability])
+
+type GrantScan = BeforeArray | InArray | InString(start: UInt64) | InEscape(start: UInt64) | InComment
+
+fn scan_grant_array(entry: String, offset: UInt64) -> Option[GrantArray]
+  uses Panic
+{
+  var scan = GrantScan.BeforeArray
+  var open_bracket: UInt64 = 0
+  var capabilities: List[WrittenCapability] = []
+  for position, character in entry.characters_with_offsets() {
+    let current = scan
+    match current {
+      BeforeArray =>
+        if character == Character"[" {
+          open_bracket = offset.saturating_add(position)
+          scan = GrantScan.InArray
+        } else if character == Character"\n" {
+          return None
+        }
+      InArray =>
+        if character == Character"\"" {
+          scan = GrantScan.InString(start: position)
+        } else if character == Character"#" {
+          scan = GrantScan.InComment
+        } else if character == Character"]" {
+          return Some(GrantArray(open_bracket, close_bracket: offset.saturating_add(position), own capabilities))
+        }
+      InString(start) =>
+        if character == Character"\\" {
+          scan = GrantScan.InEscape(start)
+        } else if character == Character"\"" {
+          let name = match entry.get_substring(from: start.saturating_add(1), to: position) {
+            Some(written) => written.copy()
+            None => ""
+          }
+          mut capabilities.push(
+            WrittenCapability(
+              name: own name,
+              span: source.make_span(offset.saturating_add(start), stop: offset.saturating_add(position).saturating_add(1)),
+            ),
+          )
+          scan = GrantScan.InArray
+        }
+      InEscape(start) => scan = GrantScan.InString(start)
+      InComment =>
+        if character == Character"\n" {
+          scan = GrantScan.InArray
+        }
+    }
+  }
+  None
+}
+
+fn find_grant_array(manifest: source.Source, dependency: String) -> Option[GrantArray]
+  uses Panic
+{
+  var is_in_dependencies = false
+  for line_start in manifest.line_starts {
+    let line_end = manifest.compute_line_end(line_start)
+    let Some(line) = manifest.text.get_substring(from: line_start, to: line_end) else {
+      continue
+    }
+    let trimmed = line.trim()
+    if trimmed.starts_with("[") {
+      is_in_dependencies = trimmed == "[dependencies]"
+    } else if is_in_dependencies && is_dependency_key(trimmed, dependency) {
+      let Some(entry) = manifest.text.get_substring(from: line_start, to: manifest.text.length()) else {
+        return None
+      }
+      return scan_grant_array(entry, offset: line_start)
+    }
+  }
+  None
+}
+
+fn make_removal(grant_array: GrantArray, index: UInt64, removed: source.Span) -> Edit
+  uses Panic
+{
+  let span = match grant_array.capabilities.get(index.saturating_add(1)) {
+    Some(next) => source.make_span(removed.start, stop: next.span.start)
+    None => match index.checked_subtract(1) {
+      Some(previous_index) => match grant_array.capabilities.get(previous_index) {
+        Some(previous) => source.make_span(previous.span.stop, stop: removed.stop)
+        None => removed
+      }
+      None => source.make_span(grant_array.open_bracket.saturating_add(1), stop: grant_array.close_bracket)
+    }
+  }
+  Edit(span: span, replacement: "")
+}
+
+type LocatedGrant(span: source.Span, edits: List[Edit])
+
+fn locate_grant(grant_array: Option[GrantArray], capability_name: String) -> LocatedGrant
+  uses Panic
+{
+  let Some(written_array) = grant_array else {
+    return LocatedGrant(span: source.make_zero_width(0), edits: [])
+  }
+  for index, written_capability in written_array.capabilities.enumerate() {
+    if written_capability.name == capability_name {
+      return LocatedGrant(
+        span: written_capability.span,
+        edits: [make_removal(written_array, index, removed: written_capability.span)],
+      )
+    }
+  }
+  LocatedGrant(
+    span: source.make_span(written_array.open_bracket, stop: written_array.close_bracket.saturating_add(1)),
+    edits: [],
+  )
+}
+
+fn find_manifest(manifests: List[ManifestSource], package: path.Package) -> Option[view source.Source] {
+  for manifest in manifests {
+    if manifest.package == package {
+      return Some(manifest.file_source)
+    }
+  }
+  None
+}
+
+public fn check_grants(
+  symbol_table: names.SymbolTable,
+  package_graph: names.PackageGraph,
+  declaration_table: names.DeclarationTable,
+  all_uses: List[PackageUses],
+  packages: List[project.Package],
+  manifests: List[ManifestSource],
+) -> List[Finding]
+  uses Panic
+{
+  var findings: List[Finding] = []
+  for package in packages {
+    let Some(manifest) = find_manifest(manifests, package.name) else {
+      continue
+    }
+    let Some(package_uses) = find_package_uses(all_uses, package.name) else {
+      continue
+    }
+    for dependency in package.dependencies {
+      if !package_uses.used_packages.contains(dependency.package) {
+        continue
+      }
+      let shown_dependency = path.show_package(dependency.package)
+      let grant_array = find_grant_array(manifest, dependency: shown_dependency)
+      for granted_capability in dependency.capabilities {
+        let resolved = interface.resolve_grant(symbol_table, package_graph, declaration_table, package.name, [granted_capability.copy()])
+        for capability_definition in resolved.capabilities {
+          let grant_use = interface.GrantUse(dependency: dependency.package.copy(), capability_definition: capability_definition)
+          if !package_uses.grant_uses.contains(grant_use) {
+            let shown_capability = show_capability(granted_capability)
+            let located = locate_grant(grant_array, capability_name: shown_capability)
+            mut findings.push(
+              Finding(
+                lint: Lint.UnusedGrant,
+                source_path: manifest.path.copy(),
+                message: "`${path.show_package(package.name)}` grants `${shown_capability}` to `${shown_dependency}`, and no use of `${shown_dependency}` needs it",
+                primary: Label(span: located.span, text: ""),
+                secondary: [],
+                edits: own located.edits,
+              ),
+            )
+          }
+        }
+      }
+    }
+  }
+  findings
+}
