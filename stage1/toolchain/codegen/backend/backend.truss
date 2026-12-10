@@ -77,10 +77,8 @@ public type Progress =
   | Lowered(total: UInt64)
   | Compiling(compiled: UInt64, total: UInt64, stored: Option[UInt64] = None)
   | Linking(objects: UInt64)
-  | Evaluating(evaluations: UInt64)
-  | Running(tests: UInt64)
-  | Started(test_index: UInt64)
-  | Ended(test_index: UInt64, record: TestRecord)
+  | Evaluating(evaluated: UInt64, total: UInt64)
+  | Running(ended: UInt64, total: UInt64)
 
 public type UnshippableFailure =
   | Todo
@@ -97,6 +95,7 @@ public type Unshippable(
 public type ProgramTrace(reached_definitions: List[names.DefinitionId], unshippable: List[Unshippable])
 
 let wall_clock_factor: UInt64 = 30
+let report_chunk_size: UInt64 = 65536
 
 type LinkedItem =
   | Lowered(item: lowered.Item)
@@ -455,24 +454,33 @@ fn Backend.find_unfinished(
 fn run_test_program(
   program_path: files.Path,
   test_count: UInt64,
+  report_ended: (fn(UInt64) -> Unit uses generic Granted),
   arguments: List[String] = [],
   removes_program: Bool = true,
-) -> Result[List[ReportEvent], diagnostics.Failure]
-  uses FileWrite, Panic, Processes, RunForever
+) -> Result[List[TestRecord], diagnostics.Failure]
+  uses FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
-  var command = processes.Command.new(path_string(program_path))
+  let command = processes.Command.new(path_string(program_path))
+    .arguments(arguments)
     .input(processes.Redirect.Discard)
-    .output(processes.Redirect.Capture)
-    .error_output(processes.Redirect.Capture)
-  for argument in arguments {
-    command = own command.argument(argument)
-  }
-  let run_result = Processes.run(command)
+    .output(processes.Redirect.Pipe)
+    .error_output(processes.Redirect.Pipe)
+  let records = read_test_report(command, test_count, report_ended)
   if removes_program {
     let _ = FileWrite.remove(program_path)
   }
-  let process_output = match own run_result {
-    Ok(output) => own output
+  records
+}
+
+fn read_test_report(
+  command: processes.Command,
+  test_count: UInt64,
+  report_ended: (fn(UInt64) -> Unit uses generic Granted),
+) -> Result[List[TestRecord], diagnostics.Failure]
+  uses Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  var child = match Processes.spawn(command) {
+    Ok(spawned) => own spawned
     Err(error) => return Err(
       diagnostics.Failure.TestProgramEnded(
         outcome: diagnostics.TestProgramOutcome.FailedToStart,
@@ -481,33 +489,55 @@ fn run_test_program(
     )
   }
   var reader = ReportReader.create(test_count)
-  let events = match mut reader.feed_bytes(process_output.output) {
-    Ok(parsed) => own parsed
-    Err(message) => return Err(diagnostics.Failure.UnreadableTestReport(message: own message))
+  var unreadable_reason: Option[String] = None
+  var error_output: List[UInt8] = []
+  let report_pipe = mut child.take_output()
+  let error_pipe = mut child.take_error_output()
+  concurrent {
+    if own report_pipe is Some(pipe) {
+      var report = own pipe
+      var chunk: List[UInt8] = List.with_capacity(report_chunk_size)
+      while true {
+        mut chunk.clear()
+        match mut report.read(mut chunk, limit: report_chunk_size) {
+          Ok(0) => break
+          Ok(_) => if unreadable_reason is None {
+            match mut reader.feed_bytes(chunk) {
+              Ok(_) => report_ended(reader.ended_count)
+              Err(message) => unreadable_reason = Some(own message)
+            }
+          }
+          Err(error) => {
+            unreadable_reason = Some("${error}")
+            break
+          }
+        }
+      }
+    }
+    if own error_pipe is Some(pipe) {
+      var error_stream = own pipe
+      let _ = mut error_stream.read_to_end(mut error_output)
+    }
+  }
+  let status = mut child.wait()
+  if own unreadable_reason is Some(message) {
+    return Err(diagnostics.Failure.UnreadableTestReport(message: own message))
   }
   if reader.has_pending_bytes() {
     return Err(diagnostics.Failure.UnreadableTestReport(message: "it ends partway through a record"))
   }
-  var reported = List.filled(false, count: test_count)
-  for event in events {
-    match event {
-      TestStarted(..) => {}
-      TestEnded(number, ..) => {
-        if number < reported.length() {
-          reported[number] = true
-        }
-      }
-    }
-  }
-  if reported.contains(false) {
-    return Err(
+  match (own reader).finish() {
+    Some(records) => Ok(own records)
+    None => Err(
       diagnostics.Failure.TestProgramEnded(
-        outcome: test_program_outcome(process_output.status),
-        errors: String.from_utf8_lossy(process_output.error_output),
+        outcome: match status {
+          Ok(exit_status) => test_program_outcome(exit_status)
+          Err(error) => diagnostics.TestProgramOutcome.WaitFailed(error: "${error}")
+        },
+        errors: String.from_utf8_lossy(error_output),
       ),
     )
   }
-  Ok(own events)
 }
 
 fn Backend.note_evaluator_dependencies(
@@ -603,6 +633,7 @@ fn Backend.run_evaluators(
       Panic.crash("Backend: evaluations wait for each other's results")
     }
     mut ready.sort()
+    let ready_count = ready.length()
     var runnable: List[lowered.Item] = []
     for evaluator in own ready {
       let needed = dependencies.get(evaluator).unwrap_or([])
@@ -616,6 +647,8 @@ fn Backend.run_evaluators(
       }
     }
     if !runnable.is_empty() {
+      let total = order.length()
+      let evaluated = total - pending_count + ready_count - runnable.length()
       let cpu_time_limit_ms = self.evaluation_cpu_time_limit_ms.max(1)
       let program_path = mut self.make_program_path()
       mut self.build_test_program(
@@ -627,17 +660,14 @@ fn Backend.run_evaluators(
         output: program_path,
         report_progress: report_progress,
       )?
-      report_progress(Progress.Evaluating(evaluations: runnable.length()))
-      let events = run_test_program(program_path, runnable.length())?
-      for event in own events {
-        match own event {
-          TestStarted(..) => {}
-          TestEnded(number, record) => {
-            if number < runnable.length() {
-              mut self.record_run(runnable[number], make_run(record))
-            }
-          }
-        }
+      report_progress(Progress.Evaluating(evaluated, total))
+      let records = run_test_program(
+        program_path,
+        runnable.length(),
+        report_ended: fn(ended) { report_progress(Progress.Evaluating(evaluated: evaluated + ended, total)) },
+      )?
+      for evaluator, record in runnable.zip(records) {
+        mut self.record_run(evaluator, make_run(record))
       }
     }
   }
@@ -1285,10 +1315,11 @@ public fn Backend.build_tests_binary(
 
 public fn run_prebuilt_tests(
   program_path: files.Path,
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
   share_index: Option[UInt64] = None,
   share_count: Option[UInt64] = None,
 ) -> Result[List[(String, TestRecord)], diagnostics.Failure]
-  uses FileWrite, Panic, Processes, RunForever
+  uses FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
 {
   let list_command = processes.Command.new(path_string(program_path))
     .argument("--list-tests")
@@ -1327,25 +1358,18 @@ public fn run_prebuilt_tests(
   if selected_names.is_empty() {
     return Ok([])
   }
-  let events = run_test_program(
+  let total = selected_names.length()
+  report_progress(Progress.Running(ended: 0, total))
+  let records = run_test_program(
     program_path,
-    selected_names.length(),
+    total,
+    report_ended: fn(ended) { report_progress(Progress.Running(ended, total)) },
     arguments: run_arguments,
     removes_program: false,
   )?
-  var records: Map[UInt64, TestRecord] = Map.with_capacity(selected_names.length())
-  for event in own events {
-    match own event {
-      TestStarted(..) => {}
-      TestEnded(number, record) => mut records.insert(number, own record)
-    }
-  }
-  var results: List[(String, TestRecord)] = List.with_capacity(selected_names.length())
-  for index, name in selected_names.enumerate() {
-    match records.get(index) {
-      Some(record) => mut results.push((name.copy(), record.copy()))
-      None => Panic.crash("Backend: the prebuilt test ${index} has no result")
-    }
+  var results: List[(String, TestRecord)] = List.with_capacity(total)
+  for name, record in selected_names.zip(records) {
+    mut results.push((name.copy(), record.copy()))
   }
   Ok(own results)
 }
@@ -1375,7 +1399,6 @@ public fn Backend.run_tests(
       match self.find_unfinished(test_needed) {
         Some(unfinished) => {
           let record = self.make_incomplete_record(stop_evaluation(unfinished.evaluated, unfinished.stop))
-          report_progress(Progress.Ended(test_index: entry.index, record: record.copy()))
           mut records.insert(entry.index, own record)
         }
         None => mut runnable.push(own entry)
@@ -1397,23 +1420,15 @@ public fn Backend.run_tests(
       output: program_path,
       report_progress: report_progress,
     )?
-    report_progress(Progress.Running(tests: runnable.length()))
-    let events = run_test_program(program_path, runnable.length())?
-    for event in own events {
-      match own event {
-        TestStarted(number) => {
-          if number < runnable.length() {
-            report_progress(Progress.Started(test_index: runnable[number].index))
-          }
-        }
-        TestEnded(number, record) => {
-          if number < runnable.length() {
-            let test_index = runnable[number].index
-            mut records.insert(test_index, record.copy())
-            report_progress(Progress.Ended(test_index: test_index, record: own record))
-          }
-        }
-      }
+    let unrunnable_count = tests.length() - runnable.length()
+    report_progress(Progress.Running(ended: unrunnable_count, total: tests.length()))
+    let runnable_records = run_test_program(
+      program_path,
+      runnable.length(),
+      report_ended: fn(ended) { report_progress(Progress.Running(ended: unrunnable_count + ended, total: tests.length())) },
+    )?
+    for entry, record in runnable.zip(runnable_records) {
+      mut records.insert(entry.index, record.copy())
     }
   } else {
     report_progress(Progress.Lowered(total: self.lowered_items.length()))
