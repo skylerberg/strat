@@ -5,6 +5,7 @@ use prover.logic
 use prover.tree
 use standard.math
 use standard_library.intrinsic
+use standard_library.libc
 use standard_library.well_known
 use support.language
 use type_checker.core
@@ -1091,6 +1092,7 @@ fn verify_direct_call(
       result_typed: result_typed,
     )
   }
+  let result_typed = encoding.TypedTerm(value_type: resolved_result_type.copy(), term: result_term)
   let param_pairs = evaluated.param_typed.map(fn(typed) { (typed.value_type.copy(), typed.term) })
   let passes_recursive_lambda = call_passes_recursive_lambda(model, body_spec, call)
   let captured_fn_locals = collect_captured_function_locals(body_spec, call)
@@ -1099,6 +1101,7 @@ fn verify_direct_call(
     providers: body_spec.providers, resolved: resolved,
     arg_terms: param_pairs, passes_recursive_lambda: passes_recursive_lambda,
     captured_function_locals: captured_fn_locals,
+    result_typed: Some(own result_typed),
   )
   finish_call_result(mut path, resolved_result_type, result_term)
 }
@@ -1284,7 +1287,11 @@ fn try_verify_contracted_intrinsic(
   assume_call_postconditions(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, clauses: resolved.clauses, pre_param_typed: evaluated.param_typed, post_param_typed: post_param_typed, result_typed: result_typed)
   if charge_cost {
     let param_pairs = evaluated.param_typed.map(fn(typed) { (typed.value_type.copy(), typed.term) })
-    charge_direct_call(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, providers: body_spec.providers, resolved: resolved, arg_terms: param_pairs)
+    charge_direct_call(
+      mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope,
+      providers: body_spec.providers, resolved: resolved, arg_terms: param_pairs,
+      result_typed: Some(result_typed.copy()),
+    )
   }
   finish_call_result(mut path, resolved_result_type, result_term)
 }
@@ -1454,6 +1461,199 @@ fn verify_buffer_intrinsic(
   }
 }
 
+type LibcArgumentEntry(name: String, passes: Option[libc.Passes])
+
+fn find_libc_value(
+  name: String,
+  arguments: List[LibcArgumentEntry],
+  operands: List[logic.Term],
+) -> Option[logic.Term] {
+  arguments.find_index(fn(argument) { argument.name == name }).and_then(fn(position) { operands.get(position) })
+}
+
+fn compute_libc_extent(
+  arena: mut logic.Arena,
+  extent: libc.Extent,
+  arguments: List[LibcArgumentEntry],
+  operands: List[logic.Term],
+) -> Option[logic.Term]
+  uses Panic
+{
+  match extent {
+    Counted(by, each) => match find_libc_value(by, arguments, operands) {
+      Some(value) =>
+        if each == 1 {
+          Some(value)
+        } else {
+          Some(logic.multiply(mut arena, left: mut arena.integer(math.BigInteger.from(each)), right: value))
+        }
+      None => None
+    }
+    Exactly(elements) => Some(mut arena.integer(math.BigInteger.from(elements)))
+    Number(number) => {
+      let sym = mut arena.intern_symbol(logic.SymbolNode.LibcNumber(number: number))
+      Some(mut arena.symbol_term(sym))
+    }
+    ThroughZero => None
+  }
+}
+
+fn verify_libc_intrinsic(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
+  model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, call: tree.Call, evaluated: EvaluatedArguments,
+  function_value: libc.Function, resolved_result_type: types.Type,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  let signature = libc.make_signature(function_value)
+  var arguments: List[LibcArgumentEntry] = []
+  for parameter in signature.parameters {
+    match parameter.passes {
+      Value(_) | Elements(..) | Room(..) | ElementsToChange(..) =>
+        mut arguments.push(LibcArgumentEntry(name: parameter.name.copy(), passes: Some(parameter.passes.copy())))
+      Written(names, ..) => {
+        for written_name in names {
+          mut arguments.push(LibcArgumentEntry(name: written_name.copy(), passes: None))
+        }
+      }
+      Always(_) | Fixed(_) => {}
+    }
+  }
+  let post_params = havoc_call_mut_arguments(
+    mut symbols, mut axioms, mut path, model, tree_table,
+    scope: body_spec.scope, allowed: allowed, call: call, evaluated: evaluated, modifies_opt: None,
+  )
+  let call_location = locate(body_spec.scope.source, call.origin)
+  let operands = evaluated.param_terms
+  for position in 0..arguments.length() {
+    if position >= operands.length() {
+      break
+    }
+    let operand = operands[position]
+    match arguments[position].passes {
+      Some(Room(scalar, extent)) => {
+        if position < post_params.length() {
+          let after = post_params[position].term
+          let element = types.make_primitive(intrinsic.convert_libc_scalar(scalar))
+          let storage_type = types.Type.Storage(element: element.copy())
+          let before_model_opt = collection_model_term(mut symbols.arena, model.tables, value_type: storage_type, value: operand)
+          let after_model_opt = collection_model_term(mut symbols.arena, model.tables, value_type: storage_type, value: after)
+          if before_model_opt is Some((_, before_model)) && after_model_opt is Some((_, after_model)) {
+            let before_len = sequence_length_term(mut symbols.arena, element, seq_term: before_model)
+            let after_len = sequence_length_term(mut symbols.arena, element, seq_term: after_model)
+            let before_cap = storage_capacity_term(mut symbols.arena, storage_type, operand)
+            let after_cap = storage_capacity_term(mut symbols.arena, storage_type, after)
+            mut path.assume(logic.equal(mut symbols.arena, left: after_len, right: before_len))
+            mut path.assume(logic.equal(mut symbols.arena, left: after_cap, right: before_cap))
+            mut path.assume(logic.equal(mut symbols.arena, left: after_model, right: before_model))
+            if compute_libc_extent(mut symbols.arena, extent, arguments, operands) is Some(counted) {
+              let needed = logic.add(mut symbols.arena, left: before_len, right: counted)
+              mut path.assert_check(
+                allowed,
+                check: ir.Check(
+                  location: call_location,
+                  obligation: diagnostics.Obligation.IntrinsicRequirement(
+                    at: quote(body_spec.scope.source, call.origin),
+                    requirement: diagnostics.Requirement.RoomWritten,
+                  ),
+                  goal: logic.less_equal(mut symbols.arena, left: needed, right: before_cap),
+                ),
+              )
+            }
+          }
+        }
+      }
+      Some(ElementsToChange(scalar, extent)) => {
+        if position < post_params.length() {
+          let after = post_params[position].term
+          let element = types.make_primitive(intrinsic.convert_libc_scalar(scalar))
+          let storage_type = types.Type.Storage(element: element.copy())
+          let before_model_opt = collection_model_term(mut symbols.arena, model.tables, value_type: storage_type, value: operand)
+          let after_model_opt = collection_model_term(mut symbols.arena, model.tables, value_type: storage_type, value: after)
+          if before_model_opt is Some((_, before_model)) && after_model_opt is Some((_, after_model)) {
+            let before_len = sequence_length_term(mut symbols.arena, element, seq_term: before_model)
+            let after_len = sequence_length_term(mut symbols.arena, element, seq_term: after_model)
+            let before_cap = storage_capacity_term(mut symbols.arena, storage_type, operand)
+            let after_cap = storage_capacity_term(mut symbols.arena, storage_type, after)
+            mut path.assume(logic.equal(mut symbols.arena, left: after_len, right: before_len))
+            mut path.assume(logic.equal(mut symbols.arena, left: after_cap, right: before_cap))
+            if compute_libc_extent(mut symbols.arena, extent, arguments, operands) is Some(counted) {
+              mut path.assert_check(
+                allowed,
+                check: ir.Check(
+                  location: call_location,
+                  obligation: diagnostics.Obligation.IntrinsicRequirement(
+                    at: quote(body_spec.scope.source, call.origin),
+                    requirement: diagnostics.Requirement.ElementsMutated,
+                  ),
+                  goal: logic.less_equal(mut symbols.arena, left: counted, right: before_len),
+                ),
+              )
+            }
+          }
+        }
+      }
+      Some(Elements(scalar, extent)) => {
+        let element = types.make_primitive(intrinsic.convert_libc_scalar(scalar))
+        let storage_type = types.Type.Storage(element: element.copy())
+        if collection_model_term(mut symbols.arena, model.tables, value_type: storage_type, value: operand) is Some((_, elements_model)) {
+          let elements_len = sequence_length_term(mut symbols.arena, element, seq_term: elements_model)
+          match compute_libc_extent(mut symbols.arena, extent, arguments, operands) {
+            Some(counted) => {
+              mut path.assert_check(
+                allowed,
+                check: ir.Check(
+                  location: call_location,
+                  obligation: diagnostics.Obligation.IntrinsicRequirement(
+                    at: quote(body_spec.scope.source, call.origin),
+                    requirement: diagnostics.Requirement.ElementsRead,
+                  ),
+                  goal: logic.less_equal(mut symbols.arena, left: counted, right: elements_len),
+                ),
+              )
+            }
+            None => {
+              let last = logic.subtract(mut symbols.arena, left: elements_len, right: logic.one_term())
+              let last_element = sequence_get_term(mut symbols, element, seq_term: elements_model, index_term: last)
+              let zero_goal = logic.and(
+                mut symbols.arena,
+                left: logic.greater_equal(mut symbols.arena, left: elements_len, right: logic.one_term()),
+                right: logic.equal(mut symbols.arena, left: last_element, right: logic.zero_term()),
+              )
+              mut path.assert_check(
+                allowed,
+                check: ir.Check(
+                  location: call_location,
+                  obligation: diagnostics.Obligation.IntrinsicRequirement(
+                    at: quote(body_spec.scope.source, call.origin),
+                    requirement: diagnostics.Requirement.EndsWithZero,
+                  ),
+                  goal: zero_goal,
+                ),
+              )
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  let arrived = arrive_valid(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, label: "libc.result", value_type: resolved_result_type)
+  if signature.at_most is Some(at_most_name) {
+    if find_libc_value(at_most_name, arguments, operands) is Some(bound) {
+      mut path.assume(
+        logic.implies(
+          mut symbols.arena,
+          premise: logic.greater_equal(mut symbols.arena, left: arrived, right: logic.zero_term()),
+          conclusion: logic.less_equal(mut symbols.arena, left: arrived, right: bound),
+        ),
+      )
+    }
+  }
+  finish_call_result(mut path, resolved_result_type, arrived)
+}
+
 fn verify_runtime_intrinsic(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
   model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
@@ -1466,21 +1666,40 @@ fn verify_runtime_intrinsic(
   let intrinsic_cost = intrinsic.classify_cost(operation)
   match runtime_op {
     Crash => {
-      if !allowed.permits_panic()
-        && !types.list_uses(call.callee.uses).any(fn(use_item) { use_item.base is BuiltIn(builtin: Panic) })
-      {
-        mut path.assert_check(
-          allowed,
-          check: ir.Check(
-            location: locate(body_spec.scope.source, call.origin),
-            obligation: diagnostics.Obligation.UnreachableReached,
-            goal: logic.false_term(),
-            is_refutable: false,
+      mut path.stop()
+      None
+    }
+    Libc(function_value) => {
+      let time_amount = if intrinsic_cost.time is ConstantTime { Some(logic.one_term()) } else { None }
+      charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Time), amount: time_amount)
+      verify_libc_intrinsic(mut symbols, mut axioms, mut path, model, tree_table, allowed, body_spec, call, evaluated, function_value, resolved_result_type)
+    }
+    EnvironmentEntry => {
+      let time_amount = if intrinsic_cost.time is ConstantTime { Some(logic.one_term()) } else { None }
+      charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Time), amount: time_amount)
+      let arrived = arrive_valid(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, label: "env.entry", value_type: resolved_result_type)
+      let byte = types.make_primitive(language.Primitive.UInt8)
+      if collection_model_term(mut symbols.arena, model.tables, value_type: resolved_result_type, value: arrived) is Some((_, env_model)) {
+        let env_len = sequence_length_term(mut symbols.arena, byte, seq_term: env_model)
+        let idx_sym = mut symbols.make_fresh_symbol("env.index")
+        let idx_term = mut symbols.arena.symbol_term(idx_sym)
+        let at_term = sequence_get_term(mut symbols, byte, seq_term: env_model, index_term: idx_term)
+        let in_bounds = logic.and(
+          mut symbols.arena,
+          left: logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: idx_term),
+          right: logic.less(mut symbols.arena, left: idx_term, right: env_len),
+        )
+        let nonzero = logic.not(mut symbols.arena, logic.equal(mut symbols.arena, left: at_term, right: logic.zero_term()))
+        mut path.assume(
+          logic.make_forall(
+            mut symbols.arena,
+            variables: [logic.BoundVariable(symbol: idx_sym, sort: logic.int_sort())],
+            body: logic.implies(mut symbols.arena, premise: in_bounds, conclusion: nonzero),
+            trigger: [at_term],
           ),
         )
       }
-      mut path.stop()
-      None
+      finish_call_result(mut path, resolved_result_type, arrived)
     }
     SystemIsOs(_) | SystemIsArchitecture(_) => {
       charge_atomic_operation(mut symbols, mut path)
