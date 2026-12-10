@@ -5,6 +5,9 @@ from collections import defaultdict
 
 
 def module_of(test_name: str) -> str:
+    prefix, separator, _ = test_name.partition(".test ")
+    if separator:
+        return prefix
     prefix, separator, _ = test_name.partition('."')
     if separator:
         return prefix
