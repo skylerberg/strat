@@ -141,20 +141,38 @@ fn bind_quantified_params(
   (own variables, own premises, own valuation, own typed_terms)
 }
 
+fn parameter_alignment_offset(
+  parameters: List[tree.Parameter],
+  argument_count: UInt64,
+) -> UInt64
+  ensures result == 0 || result == 1
+  ensures result == 1 ==> parameters.length() + 1 == argument_count
+{
+  if parameters.length() + 1 == argument_count
+    && (parameters.is_empty() || !(parameters[0].local is SelfLocal))
+  {
+    1
+  } else {
+    0
+  }
+}
+
 fn bind_matching_locals(
   base: Valuation,
   parameters: List[tree.Parameter],
   typed_terms: List[encoding.TypedTerm],
 ) -> Valuation {
   var valuation = base.copy()
-  let limit = if parameters.length() < typed_terms.length() {
+  let offset = parameter_alignment_offset(parameters, typed_terms.length())
+  let available = if typed_terms.length() >= offset { typed_terms.length() - offset } else { 0 }
+  let limit = if parameters.length() < available {
     parameters.length()
   } else {
-    typed_terms.length()
+    available
   }
   for index in 0..limit {
     let parameter = parameters[index]
-    let typed = typed_terms[index]
+    let typed = typed_terms[index + offset]
     mut valuation.bind_local(parameter.local, typed.value_type, typed.term)
   }
   valuation
@@ -741,7 +759,21 @@ fn build_impl_subtyping_task(
   )
 }
 
-fn check_callback_requires_clauses(
+type SuppliedCallbackContract =
+  | NamedFunction(
+    function: names.DefinitionId,
+    substitution: types.Substitution,
+    caller_scope: TypeScope,
+    recursion: RecursionSpec,
+  )
+  | CallbackParam(
+    scope: TypeScope,
+    callback: tree.Callback,
+    name: String,
+  )
+  | UnpromisedExpr
+
+fn check_callback_contract_implication(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
   path: mut Path,
@@ -750,27 +782,66 @@ fn check_callback_requires_clauses(
   allowed: AllowedCapabilities,
   expected_scope: TypeScope,
   expected_callback: tree.Callback,
-  supplied_scope: TypeScope,
-  supplied_parameters: List[tree.Parameter],
-  supplied_preconditions: List[tree.Formula],
-  supplied_base_valuation: Valuation,
-  function_value_desc: diagnostics.FunctionValue,
+  expected_return_type: types.Type,
+  supplied: SuppliedCallbackContract,
   use_kind: diagnostics.FunctionUse,
   call_location: diagnostics.Location,
   expected_base_valuation: Valuation = Valuation.empty(),
 )
   uses Panic, RunForever
 {
-  let has_active_supplied = supplied_preconditions.any(fn(clause) {
-    formula_when_holds(supplied_scope, model.tables.interface_table, clause.when)
+  let has_expected_posts = expected_callback.postconditions.any(fn(clause) {
+    formula_when_holds(expected_scope, model.tables.interface_table, clause.when)
   })
-  if !has_active_supplied {
+  let named_clauses = match supplied {
+    NamedFunction(function, substitution, caller_scope, ..) => collect_clauses(
+      model.tables.declaration_table,
+      model.tables.interface_table,
+      model.member_table,
+      bounds: caller_scope.bounds,
+      entries: [(function, substitution.copy())],
+    )
+    CallbackParam(..) | UnpromisedExpr => []
+  }
+  let has_recursive_check = match supplied {
+    NamedFunction(function, recursion, ..) =>
+      !recursion.entry_measures.is_empty() && is_in_recursion_group(model, proof_node: recursion.home, target: function)
+    CallbackParam(..) | UnpromisedExpr => false
+  }
+  let has_supplied_pres = match supplied {
+    NamedFunction(caller_scope, ..) => named_clauses.any(fn(entry) {
+      let (clause_source, clause_sub) = entry
+      match tree_table.find_contract_part(clause_source) {
+        Some(part) => match part.contract {
+          Some(contract) => {
+            let sub_scope = TypeScope(
+              home: caller_scope.home,
+              source: clause_source,
+              substitution: clause_sub.copy(),
+              bounds: caller_scope.bounds.copy(),
+            )
+            contract.preconditions.any(fn(req) {
+              formula_when_holds(sub_scope, model.tables.interface_table, req.clause.when)
+            })
+          }
+          None => false
+        }
+        None => false
+      }
+    })
+    CallbackParam(scope, callback, ..) => callback.preconditions.any(fn(clause) {
+      formula_when_holds(scope, model.tables.interface_table, clause.when)
+    })
+    UnpromisedExpr => false
+  }
+  if !has_supplied_pres && !has_expected_posts && !has_recursive_check {
     return
   }
-  var merged_expected_base = match path.view_store() {
+  let saved_store_valuation = match path.view_store() {
     Some(store) => store.valuation.copy()
     None => return
   }
+  var merged_expected_base = saved_store_valuation.copy()
   for key, typed_value in expected_base_valuation.bindings {
     mut merged_expected_base.bind(key, value: typed_value)
   }
@@ -778,7 +849,7 @@ fn check_callback_requires_clauses(
     mut symbols,
     mut axioms,
     mut path,
-    label: "callback.requires",
+    label: "callback.contract",
     populate: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, branch_path: mut Path) {
       let expected_specs = specs_from_parameters(expected_scope, model.tables.interface_table, expected_callback.parameters)
       let (expected_valuation, param_terms) = bind_path_params(
@@ -791,7 +862,7 @@ fn check_callback_requires_clauses(
         base: merged_expected_base,
         specs: expected_specs,
       )
-      let expected_env = SpecEnv.at(scope: expected_scope, valuation: expected_valuation, ghosts: empty_ghost_scope())
+      let expected_env = SpecEnv.at(scope: expected_scope, valuation: expected_valuation.copy(), ghosts: empty_ghost_scope())
       let expected_clauses = denote_active_clauses(
         mut inner_symbols,
         mut inner_axioms,
@@ -800,132 +871,228 @@ fn check_callback_requires_clauses(
         expected_callback.preconditions,
       )
       assume_closed_clauses(mut branch_path, expected_clauses)
-      let supplied_valuation = bind_matching_locals(supplied_base_valuation, supplied_parameters, param_terms)
-      let supplied_env = SpecEnv.at(scope: supplied_scope, valuation: supplied_valuation, ghosts: empty_ghost_scope())
-      let supplied_clauses = denote_active_formulas(
-        mut inner_symbols,
-        mut inner_axioms,
-        model,
-        supplied_env,
-        supplied_preconditions,
-      )
-      for clause in supplied_clauses {
-        let (origin, formula) = clause
-        let goal = formula.emit(mut inner_symbols, mut branch_path)
-        let check = ir.Check(
-          location: call_location,
-          obligation: diagnostics.Obligation.FunctionRequirement(
-            function_value: function_value_desc.copy(),
-            use_kind: use_kind.copy(),
-            clause: quote(supplied_scope.source, origin),
-          ),
-          goal,
+      match supplied {
+        NamedFunction(function, caller_scope, recursion, ..) => {
+          let fn_desc = diagnostics.FunctionValue.NamedFunction(function)
+          for entry in named_clauses {
+            let (clause_source, clause_sub) = entry
+            if tree_table.find_contract_part(clause_source) is Some(part) && part.contract is Some(contract) {
+              if !contract.preconditions.is_empty() {
+                let supplied_scope = TypeScope(
+                  home: caller_scope.home,
+                  source: clause_source,
+                  substitution: clause_sub.copy(),
+                  bounds: caller_scope.bounds.copy(),
+                )
+                let supplied_val = bind_matching_locals(Valuation.empty(), contract.parameters, param_terms)
+                let supplied_env = SpecEnv.at(scope: supplied_scope, valuation: supplied_val, ghosts: empty_ghost_scope())
+                let pre_formulas = contract.preconditions.map(fn(req) { req.clause.copy() })
+                for clause in denote_active_formulas(mut inner_symbols, mut inner_axioms, model, supplied_env, pre_formulas) {
+                  let (origin, formula) = clause
+                  let goal = formula.emit(mut inner_symbols, mut branch_path)
+                  let check = ir.Check(
+                    location: call_location,
+                    obligation: diagnostics.Obligation.FunctionRequirement(
+                      function_value: fn_desc.copy(),
+                      use_kind: use_kind.copy(),
+                      clause: quote(supplied_scope.source, origin),
+                    ),
+                    goal,
+                  )
+                  mut branch_path.assert_check(allowed, own check)
+                }
+                break
+              }
+            }
+          }
+          if has_recursive_check {
+            var callee_measures: List[logic.Term] = []
+            for entry in named_clauses {
+              let (clause_source, clause_sub) = entry
+              let Some(part) = tree_table.find_contract_part(clause_source) else { continue }
+              let Some(contract) = part.contract else { continue }
+              if contract.decreases.is_empty() {
+                continue
+              }
+              let call_scope = make_clause_scope(caller_scope, clause_source, clause_sub)
+              let call_val = bind_matching_locals(Valuation.empty(), contract.parameters, param_terms)
+              let call_env = SpecEnv.at(scope: call_scope, valuation: call_val, ghosts: empty_ghost_scope())
+              for measure in contract.decreases {
+                if formula_when_holds(call_scope, model.tables.interface_table, measure.when) {
+                  mut callee_measures.push(
+                    denote_formula(mut inner_symbols, mut inner_axioms, model, call_env, formula: measure).emit(
+                      mut inner_symbols, mut branch_path,
+                    ),
+                  )
+                }
+              }
+              break
+            }
+            if !callee_measures.is_empty() {
+              var entry_terms: List[logic.Term] = List.with_capacity(recursion.entry_measures.length())
+              var measure_quotes: List[diagnostics.Quoted] = List.with_capacity(recursion.entry_measures.length())
+              for entry_measure in recursion.entry_measures
+                invariant measure_quotes.length() == entry_terms.length()
+              {
+                let (origin, term) = entry_measure
+                mut entry_terms.push(term)
+                mut measure_quotes.push(quote(caller_scope.source, origin))
+              }
+              let prefix_len = if entry_terms.length() < callee_measures.length() {
+                entry_terms.length()
+              } else {
+                callee_measures.length()
+              }
+              if prefix_len > 0 {
+                let goal = logic.decreases_lexicographically(
+                  mut inner_symbols.arena,
+                  before: entry_terms[..prefix_len].copy(),
+                  after: callee_measures[..prefix_len].copy(),
+                )
+                mut branch_path.assert_check(
+                  allowed,
+                  check: ir.Check(
+                    location: call_location,
+                    obligation: diagnostics.Obligation.MeasureMayNotDecrease(
+                      edge: diagnostics.RecursiveEdge.FunctionValue(function),
+                      measures: measure_quotes[..prefix_len].copy(),
+                    ),
+                    goal,
+                  ),
+                )
+              }
+            }
+          }
+        }
+        CallbackParam(scope: supplied_scope, callback: supplied_cb, name) => {
+          let fn_desc = diagnostics.FunctionValue.CallbackParameter(name: name.copy())
+          let supplied_val = bind_matching_locals(saved_store_valuation, supplied_cb.parameters, param_terms)
+          let supplied_env = SpecEnv.at(scope: supplied_scope, valuation: supplied_val, ghosts: empty_ghost_scope())
+          for clause in denote_active_formulas(mut inner_symbols, mut inner_axioms, model, supplied_env, supplied_cb.preconditions) {
+            let (origin, formula) = clause
+            let goal = formula.emit(mut inner_symbols, mut branch_path)
+            let check = ir.Check(
+              location: call_location,
+              obligation: diagnostics.Obligation.FunctionRequirement(
+                function_value: fn_desc.copy(),
+                use_kind: use_kind.copy(),
+                clause: quote(supplied_scope.source, origin),
+              ),
+              goal,
+            )
+            mut branch_path.assert_check(allowed, own check)
+          }
+        }
+        UnpromisedExpr => {}
+      }
+      if has_expected_posts {
+        var post_param_terms: List[encoding.TypedTerm] = List.with_capacity(param_terms.length())
+        for index, param_typed in param_terms.enumerate() {
+          let is_mut_param = index < expected_callback.parameters.length() && expected_callback.parameters[index].mode is Mut
+          if is_mut_param {
+            let fresh_post = arrive_valid(
+              mut inner_symbols, mut inner_axioms, mut branch_path, model, tree_table,
+              scope: expected_scope, label: "callback.post_arg", value_type: param_typed.value_type,
+            )
+            mut post_param_terms.push(encoding.TypedTerm(value_type: param_typed.value_type.copy(), term: fresh_post))
+          } else {
+            mut post_param_terms.push(param_typed.copy())
+          }
+        }
+        let resolved_ret_type = types.erase_views(expected_return_type)
+        let result_term = arrive_valid(
+          mut inner_symbols, mut inner_axioms, mut branch_path, model, tree_table,
+          scope: expected_scope, label: "callback.result", value_type: resolved_ret_type,
         )
-        mut branch_path.assert_check(allowed, own check)
+        let result_typed = encoding.TypedTerm(value_type: resolved_ret_type.copy(), term: result_term)
+        let unpromised = match supplied {
+          NamedFunction(function, substitution, caller_scope, ..) => {
+            let has_mut = expected_callback.parameters.any(fn(param) { param.mode is Mut })
+            let sig_uses = match find_signature_in_interface(model.tables.interface_table, function) {
+              Some(sig) => normalize_capabilities_in_scope(
+                model.tables.interface_table, caller_scope.bounds, substitution, sig.uses,
+              )
+              None => types.no_capabilities()
+            }
+            let is_pure_fn = !has_mut
+              && resolved_ret_type != types.unit_type()
+              && !has_effectful_capability(sig_uses)
+              && !types.list_uses(sig_uses).any(fn(item) { item.base is BuiltIn(builtin: RunForever) })
+              && may_emit_callee_axiom(
+                model.tables.declaration_table,
+                model.recursion,
+                home: caller_scope.home,
+                callee: function,
+                uses_set: sig_uses,
+              )
+            if is_pure_fn {
+              let resolved_call = ResolvedCall(
+                callee: function,
+                substitution: substitution.copy(),
+                clauses: named_clauses.copy(),
+                uses: sig_uses.copy(),
+                trait_method: None,
+                impl_definition: None,
+              )
+              let arg_types = param_terms.map(fn(typed) { typed.value_type.copy() })
+              let arg_raw_terms = param_terms.map(fn(typed) { typed.term })
+              let fn_symbol = resolve_pure_call_symbol(
+                mut inner_symbols, mut inner_axioms, model, scope: caller_scope,
+                resolved: resolved_call, arg_types: arg_types, result_type: resolved_ret_type,
+              )
+              let fn_applied = mut inner_symbols.arena.apply(symbol: fn_symbol, arguments: own arg_raw_terms)
+              mut branch_path.assume(logic.equal(mut inner_symbols.arena, left: result_term, right: fn_applied))
+            }
+            assume_call_postconditions(
+              mut inner_symbols, mut inner_axioms, mut branch_path, model, tree_table,
+              scope: caller_scope, clauses: named_clauses,
+              pre_param_typed: param_terms, post_param_typed: post_param_terms, result_typed: result_typed,
+            )
+            diagnostics.Unpromised.EnsuresMayNotPromise(promiser: function)
+          }
+          CallbackParam(scope: supplied_scope, callback: supplied_cb, name) => {
+            let entry_val = bind_matching_locals(saved_store_valuation, supplied_cb.parameters, param_terms)
+            var current_val = bind_matching_locals(saved_store_valuation, supplied_cb.parameters, post_param_terms)
+            mut current_val.set_result(Some(result_typed.copy()))
+            let post_env = SpecEnv(
+              scope: supplied_scope.copy(),
+              entry: own entry_val,
+              current: own current_val,
+              ghosts: empty_ghost_scope(),
+            )
+            assume_closed_clauses(
+              mut branch_path,
+              denote_active_clauses(mut inner_symbols, mut inner_axioms, model, post_env, supplied_cb.postconditions),
+            )
+            diagnostics.Unpromised.TypeMayNotPromise(name: name.copy())
+          }
+          UnpromisedExpr => diagnostics.Unpromised.NothingPromises
+        }
+        var post_expected_val = bind_matching_locals(merged_expected_base, expected_callback.parameters, post_param_terms)
+        mut post_expected_val.set_result(Some(own result_typed))
+        let post_expected_env = SpecEnv(
+          scope: expected_scope.copy(),
+          entry: own expected_valuation,
+          current: own post_expected_val,
+          ghosts: empty_ghost_scope(),
+        )
+        for clause in denote_active_formulas(
+          mut inner_symbols, mut inner_axioms, model, post_expected_env, expected_callback.postconditions,
+        ) {
+          let (origin, formula) = clause
+          let goal = formula.emit(mut inner_symbols, mut branch_path)
+          let check = ir.Check(
+            location: call_location,
+            obligation: diagnostics.Obligation.CallbackPromise(
+              promise: quote(expected_scope.source, origin),
+              unpromised: unpromised.copy(),
+            ),
+            goal,
+          )
+          mut branch_path.assert_check(allowed, own check)
+        }
       }
     },
-  )
-}
-
-fn check_callback_requires_implication(
-  symbols: mut SymbolTable,
-  axioms: mut AxiomQueue,
-  path: mut Path,
-  model: ProgramModel,
-  tree_table: tree.TreeTable,
-  caller_scope: TypeScope,
-  allowed: AllowedCapabilities,
-  expected_scope: TypeScope,
-  expected_callback: tree.Callback,
-  supplied_function: names.DefinitionId,
-  supplied_substitution: types.Substitution,
-  function_value_desc: diagnostics.FunctionValue,
-  use_kind: diagnostics.FunctionUse,
-  call_location: diagnostics.Location,
-  expected_base_valuation: Valuation = Valuation.empty(),
-)
-  uses Panic, RunForever
-{
-  let clauses = collect_clauses(
-    model.tables.declaration_table,
-    model.tables.interface_table,
-    model.member_table,
-    bounds: caller_scope.bounds,
-    entries: [(supplied_function, supplied_substitution.copy())],
-  )
-  for entry in clauses {
-    let (clause_source, clause_substitution) = entry
-    if tree_table.find_contract_part(clause_source) is Some(part) && part.contract is Some(contract) {
-      if !contract.preconditions.is_empty() {
-        let supplied_scope = TypeScope(
-          home: caller_scope.home,
-          source: clause_source,
-          substitution: clause_substitution.copy(),
-          bounds: caller_scope.bounds.copy(),
-        )
-        check_callback_requires_clauses(
-          mut symbols,
-          mut axioms,
-          mut path,
-          model,
-          tree_table,
-          allowed,
-          expected_scope,
-          expected_callback,
-          supplied_scope,
-          supplied_parameters: contract.parameters,
-          supplied_preconditions: contract.preconditions.map(fn(req) { req.clause.copy() }),
-          supplied_base_valuation: Valuation.empty(),
-          function_value_desc: function_value_desc,
-          use_kind: use_kind,
-          call_location: call_location,
-          expected_base_valuation: expected_base_valuation,
-        )
-        return
-      }
-    }
-  }
-}
-
-fn check_callback_to_callback_requires(
-  symbols: mut SymbolTable,
-  axioms: mut AxiomQueue,
-  path: mut Path,
-  model: ProgramModel,
-  tree_table: tree.TreeTable,
-  allowed: AllowedCapabilities,
-  expected_scope: TypeScope,
-  expected_callback: tree.Callback,
-  supplied_scope: TypeScope,
-  supplied_callback: tree.Callback,
-  function_value_desc: diagnostics.FunctionValue,
-  use_kind: diagnostics.FunctionUse,
-  call_location: diagnostics.Location,
-  expected_base_valuation: Valuation = Valuation.empty(),
-)
-  uses Panic, RunForever
-{
-  let base_valuation = match path.view_store() {
-    Some(store) => store.valuation.copy()
-    None => return
-  }
-  check_callback_requires_clauses(
-    mut symbols,
-    mut axioms,
-    mut path,
-    model,
-    tree_table,
-    allowed,
-    expected_scope,
-    expected_callback,
-    supplied_scope,
-    supplied_parameters: supplied_callback.parameters,
-    supplied_preconditions: supplied_callback.preconditions,
-    supplied_base_valuation: base_valuation,
-    function_value_desc: function_value_desc,
-    use_kind: use_kind,
-    call_location: call_location,
-    expected_base_valuation: expected_base_valuation,
   )
 }
 
@@ -1585,6 +1752,217 @@ fn emit_type_valid_axiom(
   }
 }
 
+fn emit_function_value_axiom(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  axiom: FunctionValueAxiom,
+  commands: mut List[ir.Command],
+)
+  uses Panic, RunForever
+{
+  let clauses = collect_clauses(
+    model.tables.declaration_table,
+    model.tables.interface_table,
+    model.member_table,
+    bounds: axiom.bounds,
+    entries: [(axiom.function, axiom.substitution.copy())],
+  )
+  let base_scope = TypeScope(
+    home: axiom.home,
+    source: axiom.home,
+    substitution: types.Substitution.default(),
+    bounds: axiom.bounds.copy(),
+  )
+  let param_specs = axiom.function_type.parameters.map(fn(param) {
+    BoundParamSpec(label: "fn_val.arg", local: None, value_type: types.erase_views(param.type))
+  })
+  let (pre_vars, pre_premises, _, pre_terms) = bind_quantified_params(
+    mut symbols, mut axioms, model, tree_table, scope: base_scope, specs: param_specs,
+  )
+  var required_terms = pre_premises.copy()
+  if find_effective_precondition_clause(tree_table, clauses) is Some(pre_entry) {
+    let (pre_source, pre_sub) = pre_entry
+    if tree_table.find_contract_part(pre_source) is Some(part) && part.contract is Some(contract) {
+      let pre_scope = TypeScope(home: axiom.home, source: pre_source, substitution: pre_sub.copy(), bounds: axiom.bounds.copy())
+      let pre_val = bind_matching_locals(Valuation.empty(), contract.parameters, pre_terms)
+      let pre_env = SpecEnv.at(scope: pre_scope, valuation: pre_val, ghosts: empty_ghost_scope())
+      let pre_formulas = contract.preconditions.map(fn(req) { req.clause.copy() })
+      for clause in denote_active_formulas(mut symbols, mut axioms, model, pre_env, pre_formulas) {
+        let (_, formula) = clause
+        let closed = formula.close_as_goal(mut symbols.arena)
+        if closed.term != logic.true_term() {
+          mut required_terms.push(closed.term)
+        }
+      }
+    }
+  }
+  if !clauses.is_empty() {
+    let (primary_source, primary_sub) = clauses[0]
+    if tree_table.find_contract_part(primary_source) is Some(part) && part.contract is Some(contract) {
+      let use_scope = TypeScope(home: axiom.home, source: primary_source, substitution: primary_sub.copy(), bounds: axiom.bounds.copy())
+      let use_val = bind_matching_locals(Valuation.empty(), contract.parameters, pre_terms)
+      let use_env = SpecEnv.at(scope: use_scope, valuation: use_val, ghosts: empty_ghost_scope())
+      for conditional in contract.conditional_uses {
+        for clause in denote_active_formulas(mut symbols, mut axioms, model, use_env, conditional.unless) {
+          let (_, formula) = clause
+          let closed = formula.close_as_goal(mut symbols.arena)
+          if closed.term != logic.true_term() {
+            mut required_terms.push(closed.term)
+          }
+        }
+      }
+    }
+  }
+  let fn_val_term = mut symbols.arena.symbol_term(axiom.symbol)
+  let pre_raw_terms = pre_terms.map(fn(typed) { typed.term })
+  let pre_arg_types = pre_terms.map(fn(typed) { typed.value_type.copy() })
+  let return_type = types.erase_views(axiom.function_type.return_type)
+  let has_mut_params = axiom.function_type.parameters.any(fn(param) { param.mode is Mut })
+  let sig_uses = match find_signature_in_interface(model.tables.interface_table, axiom.function) {
+    Some(sig) => normalize_capabilities_in_scope(
+      model.tables.interface_table, axiom.bounds, axiom.substitution, sig.uses,
+    )
+    None => axiom.function_type.uses.copy()
+  }
+  let is_pure_fn = !has_mut_params
+    && return_type != types.unit_type()
+    && !has_effectful_capability(sig_uses)
+    && !types.list_uses(sig_uses).any(fn(item) { item.base is BuiltIn(builtin: RunForever) })
+    && may_emit_callee_axiom(
+      model.tables.declaration_table,
+      model.recursion,
+      home: axiom.home,
+      callee: axiom.function,
+      uses_set: sig_uses,
+    )
+  var pure_callee_term: Option[logic.Term] = None
+  if is_pure_fn {
+    let resolved_call = ResolvedCall(
+      callee: axiom.function,
+      substitution: axiom.substitution.copy(),
+      clauses: clauses.copy(),
+      uses: sig_uses.copy(),
+      trait_method: None,
+      impl_definition: None,
+    )
+    let callee_symbol = resolve_pure_call_symbol(
+      mut symbols, mut axioms, model, scope: base_scope, resolved: resolved_call,
+      arg_types: pre_arg_types, result_type: return_type,
+    )
+    let callee_applied = mut symbols.arena.apply(symbol: callee_symbol, arguments: pre_raw_terms.copy())
+    pure_callee_term = Some(callee_applied)
+    let fn_applied = apply_function_value(mut symbols.arena, axiom.function_type, callee: fn_val_term, arguments: pre_raw_terms)
+    let eq_term = logic.equal(mut symbols.arena, left: fn_applied, right: callee_applied)
+    let apply_body = if required_terms.is_empty() {
+      eq_term
+    } else {
+      logic.implies(mut symbols.arena, premise: logic.conjunction(mut symbols.arena, required_terms), conclusion: eq_term)
+    }
+    let apply_axiom = if pre_vars.is_empty() {
+      apply_body
+    } else {
+      logic.make_forall(mut symbols.arena, variables: pre_vars.copy(), body: apply_body, trigger: [fn_applied])
+    }
+    mut commands.push(ir.Command.Assume(term: apply_axiom))
+  }
+  var all_vars = pre_vars.copy()
+  var post_terms: List[encoding.TypedTerm] = List.with_capacity(pre_terms.length())
+  var post_conclusions: List[logic.Term] = []
+  for index, param in axiom.function_type.parameters.enumerate() {
+    if index >= pre_terms.length() {
+      break
+    }
+    if param.mode is Mut {
+      let post_sym = mut symbols.make_fresh_symbol("fn_val.post")
+      let post_type = pre_terms[index].value_type.copy()
+      let post_sort = encoding.sort_of(mut symbols.arena, post_type)
+      let post_term = mut symbols.arena.symbol_term(post_sym)
+      mut all_vars.push(logic.BoundVariable(symbol: post_sym, sort: post_sort))
+      mut post_terms.push(encoding.TypedTerm(value_type: post_type.copy(), term: post_term))
+      if valid_or_range_term(mut symbols, mut axioms, model, tree_table, scope: base_scope, value_type: post_type, term: post_term) is Some(post_valid) {
+        mut post_conclusions.push(post_valid)
+      }
+    } else {
+      mut post_terms.push(pre_terms[index].copy())
+    }
+  }
+  let res_term = if return_type != types.unit_type() {
+    let res_sym = mut symbols.make_fresh_symbol("fn_val.result")
+    let res_sort = encoding.sort_of(mut symbols.arena, return_type)
+    let term = mut symbols.arena.symbol_term(res_sym)
+    mut all_vars.push(logic.BoundVariable(symbol: res_sym, sort: res_sort))
+    if valid_or_range_term(mut symbols, mut axioms, model, tree_table, scope: base_scope, value_type: return_type, term: term) is Some(res_valid) {
+      mut post_conclusions.push(res_valid)
+    }
+    term
+  } else {
+    mut symbols.arena.symbol_term(logic.unit_symbol())
+  }
+  if pure_callee_term is Some(callee_applied) {
+    mut post_conclusions.push(logic.equal(mut symbols.arena, left: res_term, right: callee_applied))
+  }
+  let result_typed = encoding.TypedTerm(value_type: return_type.copy(), term: res_term)
+  let current_module = model.tables.declaration_table.read_declaration(axiom.home).module_path
+  for entry in clauses {
+    let (clause_source, clause_sub) = entry
+    if tree_table.find_contract_part(clause_source) is Some(part) && part.contract is Some(contract) {
+      let aborting = is_definition_aborting(model.recursion, definition_id: clause_source)
+      let active_posts = match contract.transparent_body {
+        Some(transparent_origin) if aborting => contract.postconditions.filter(fn(post) {
+          post.origin != transparent_origin && !names_hidden_definition(model, current_module, post)
+        })
+        _ => contract.postconditions.filter(fn(post) { !names_hidden_definition(model, current_module, post) })
+      }
+      if active_posts.is_empty() {
+        continue
+      }
+      let post_scope = TypeScope(home: axiom.home, source: clause_source, substitution: clause_sub.copy(), bounds: axiom.bounds.copy())
+      let entry_val = bind_matching_locals(Valuation.empty(), contract.parameters, pre_terms)
+      var current_val = bind_matching_locals(Valuation.empty(), contract.parameters, post_terms)
+      mut current_val.set_result(Some(result_typed.copy()))
+      let post_env = SpecEnv(
+        scope: own post_scope,
+        entry: own entry_val,
+        current: own current_val,
+        ghosts: empty_ghost_scope(),
+      )
+      for clause in denote_active_formulas(mut symbols, mut axioms, model, post_env, active_posts) {
+        let (_, formula) = clause
+        let closed = formula.close(mut symbols.arena)
+        if closed.term != logic.true_term() {
+          mut post_conclusions.push(closed.term)
+        }
+      }
+    }
+  }
+  if !post_conclusions.is_empty() {
+    if make_callback_ensures_term(
+      mut symbols.arena,
+      function_type: axiom.function_type,
+      callee_term: fn_val_term,
+      pre_params: pre_terms,
+      post_params: post_terms,
+      result_term: res_term,
+    ) is Some(ensures_atom) {
+      var cb_premises = required_terms.copy()
+      mut cb_premises.push(ensures_atom)
+      let body = logic.implies(
+        mut symbols.arena,
+        premise: logic.conjunction(mut symbols.arena, cb_premises),
+        conclusion: logic.conjunction(mut symbols.arena, post_conclusions),
+      )
+      let ensures_axiom = if all_vars.is_empty() {
+        body
+      } else {
+        logic.make_forall(mut symbols.arena, variables: own all_vars, body: body, trigger: [ensures_atom])
+      }
+      mut commands.push(ir.Command.Assume(term: ensures_axiom))
+    }
+  }
+}
+
 fn drain_axiom_queue(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -1607,6 +1985,10 @@ fn drain_axiom_queue(
         Constant(axiom) => emit_constant_axiom(mut symbols, mut axioms, model, default_table, tree_table, axiom, mut commands)
         TraitLaws(axiom) => emit_trait_laws_axiom(mut symbols, mut axioms, mut unit_diagnostics, model, tree_table, graph, proven_law, axiom, mut commands)
         TypeValid(axiom) => emit_type_valid_axiom(mut symbols, mut axioms, model, tree_table, axiom, mut commands)
+        FunctionValue(axiom) => emit_function_value_axiom(mut symbols, mut axioms, model, tree_table, axiom, mut commands)
+        Lambda(axiom) => for assumption in own axiom.assumptions {
+          mut commands.push(ir.Command.Assume(term: assumption))
+        }
       }
     }
   }

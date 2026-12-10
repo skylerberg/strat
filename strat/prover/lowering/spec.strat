@@ -1521,8 +1521,12 @@ fn denote_call_expr(
         Buffer(_) | Runtime(_) => None
       }
     }
-    Function(..) | TraitMethod(..) | CapabilityMethod(..) => {
+    CapabilityMethod(..) => None
+    Function(..) | TraitMethod(..) => {
       let Some(resolved) = resolve_call(model.tables, model.member_table, env.scope, callee: call.callee) else {
+        return None
+      }
+      if has_effectful_capability(resolved.uses) {
         return None
       }
       if resolved.trait_method is Some((method_id, _))
@@ -1815,48 +1819,127 @@ fn denote_expr_list(
   Some(own terms)
 }
 
-fn assume_functional_lambda(
+fn denote_function_value(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
-  builder: mut FormulaBuilder,
   model: ProgramModel,
-  env: SpecEnv,
-  fn_type: types.Type,
-  fn_term: logic.Term,
-  lambda_body: tree.Body,
-  lambdas: List[tree.Body],
-)
+  scope: TypeScope,
+  function: names.DefinitionId,
+  instantiation: types.Instantiation,
+  result_type: types.Type,
+) -> logic.Term
   uses Panic, RunForever
 {
-  let Function(function_type) = types.erase_views(fn_type) else {
-    return
+  let substituted_inst = substitute_instantiation_in_scope(scope, model.tables.interface_table, instantiation)
+  let interned_args = mut symbols.arena.intern_arguments(substituted_inst.type_arguments)
+  let symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.ForCallee(kind: logic.CalleeSymbolKind.FunctionValue, callee: function, type_arguments: own interned_args),
+  )
+  let sort = encoding.sort_of(mut symbols.arena, result_type)
+  mut symbols.declare_constant(symbol, sort)
+  if types.erase_views(result_type) is Function(function_type) {
+    let supplied_sub = if find_signature_in_interface(model.tables.interface_table, function) is Some(_) {
+      bind_callee_substitution(model.tables.interface_table, callee: function, instantiation: substituted_inst)
+    } else {
+      types.Substitution.default()
+    }
+    mut axioms.enqueue_function_value(
+      FunctionValueAxiom(
+        symbol,
+        home: scope.home,
+        bounds: scope.bounds.copy(),
+        function,
+        substitution: own supplied_sub,
+        function_type: function_type.copy(),
+      ),
+    )
   }
-  if lambda_body.parameters.length() != function_type.parameters.length() {
-    return
-  }
-  var bound_vars: List[logic.BoundVariable] = List.with_capacity(lambda_body.parameters.length())
-  var arg_terms: List[logic.Term] = List.with_capacity(lambda_body.parameters.length())
-  var param_premises: List[logic.Term] = []
-  var body_valuation = env.current.copy()
-  for parameter in lambda_body.parameters {
-    let param_type = substitute_type(env.scope, model.tables.interface_table, parameter.local_type)
-    let param_sort = encoding.sort_of(mut symbols.arena, param_type)
-    let param_symbol = mut symbols.make_fresh_symbol("lambda_arg")
-    let param_term = mut symbols.arena.symbol_term(param_symbol)
-    mut bound_vars.push(logic.BoundVariable(symbol: param_symbol, sort: param_sort))
-    mut arg_terms.push(param_term)
-    mut body_valuation.bind_local(parameter.local, value_type: param_type, term: param_term)
-    let in_range = encoding.make_in_range(mut symbols.arena, value_type: param_type, term: param_term)
-    if in_range != logic.true_term() {
-      mut param_premises.push(in_range)
+  mut symbols.arena.symbol_term(symbol)
+}
+
+fn is_pure_functional_lambda(function_type: types.FunctionType) -> Bool {
+  !function_type.parameters.any(fn(param) { param.mode is Mut })
+    && !function_type.may_modify_captures
+    && !has_effectful_capability(function_type.uses)
+    && !types.list_uses(function_type.uses).any(fn(item) { item.base is BuiltIn(builtin: RunForever) })
+}
+
+fn term_is_canonical_lambda_body(
+  arena: logic.Arena,
+  term: logic.Term,
+  canonical_vars: Set[logic.Symbol],
+  bound_vars: mut Set[logic.Symbol],
+) -> Bool
+  uses Panic, RunForever
+{
+  match arena.read_term(term) {
+    Symbol(symbol) => {
+      if bound_vars.contains(symbol) || canonical_vars.contains(symbol) {
+        true
+      } else {
+        !(arena.read_symbol(symbol) is Variable(..))
+      }
+    }
+    Integer(_) | Boolean(_) | Bits(..) => true
+    Apply(arguments, ..) | Operation(arguments, ..) => {
+      for arg in arguments {
+        if !term_is_canonical_lambda_body(arena, arg, canonical_vars, mut bound_vars) {
+          return false
+        }
+      }
+      true
+    }
+    Is(argument, ..) => term_is_canonical_lambda_body(arena, argument, canonical_vars, mut bound_vars)
+    Forall(variables, triggers, body) => {
+      var added: List[logic.Symbol] = []
+      for variable in variables {
+        if mut bound_vars.insert_new(variable.symbol) {
+          mut added.push(variable.symbol)
+        }
+      }
+      var is_canonical = term_is_canonical_lambda_body(arena, body, canonical_vars, mut bound_vars)
+      if is_canonical {
+        for trigger in triggers {
+          if !term_is_canonical_lambda_body(arena, trigger, canonical_vars, mut bound_vars) {
+            is_canonical = false
+            break
+          }
+        }
+      }
+      for symbol in added {
+        mut bound_vars.remove(symbol)
+      }
+      is_canonical
+    }
+    Exists(variables, body) => {
+      var added: List[logic.Symbol] = []
+      for variable in variables {
+        if mut bound_vars.insert_new(variable.symbol) {
+          mut added.push(variable.symbol)
+        }
+      }
+      let is_canonical = term_is_canonical_lambda_body(arena, body, canonical_vars, mut bound_vars)
+      for symbol in added {
+        mut bound_vars.remove(symbol)
+      }
+      is_canonical
     }
   }
-  let Some(body_formula) = denote_block(
-    mut symbols, mut axioms, model, env: env.with_current(body_valuation), block: lambda_body.code, lambdas: lambdas,
-  ) else {
-    return
-  }
-  let return_type = substitute_type(env.scope, model.tables.interface_table, function_type.return_type)
+}
+
+fn build_functional_lambda_axioms(
+  symbols: mut SymbolTable,
+  function_type: types.FunctionType,
+  fn_term: logic.Term,
+  bound_vars: List[logic.BoundVariable],
+  param_premises: List[logic.Term],
+  arg_terms: List[logic.Term],
+  return_type: types.Type,
+  body_formula: Formula,
+) -> List[logic.Term]
+  uses Panic
+{
+  var results: List[logic.Term] = []
   let applied = apply_function_value(mut symbols.arena, function_type, callee: fn_term, arguments: arg_terms)
   let is_bool_return = types.erase_views(return_type) == types.bool_type()
   let eq_closed = if is_bool_return {
@@ -1864,13 +1947,12 @@ fn assume_functional_lambda(
     logic.equal(mut symbols.arena, left: applied, right: closed.term)
   } else {
     let eq_term = logic.equal(mut symbols.arena, left: applied, right: body_formula.term)
-    let closed = Formula(
+    Formula(
       term: eq_term, existentials: body_formula.existentials.copy(), facts: body_formula.facts.copy(),
-    ).close(mut symbols.arena)
-    closed.term
+    ).close(mut symbols.arena).term
   }
   if bound_vars.is_empty() {
-    mut builder.assume(eq_closed)
+    mut results.push(eq_closed)
   } else {
     let quantified_body = if param_premises.is_empty() {
       eq_closed
@@ -1879,7 +1961,7 @@ fn assume_functional_lambda(
         mut symbols.arena, premise: logic.conjunction(mut symbols.arena, param_premises), conclusion: eq_closed,
       )
     }
-    mut builder.assume(
+    mut results.push(
       logic.make_forall(mut symbols.arena, variables: bound_vars.copy(), body: quantified_body, trigger: [applied]),
     )
   }
@@ -1895,7 +1977,7 @@ fn assume_functional_lambda(
     let res_sort = encoding.sort_of(mut symbols.arena, function_type.return_type)
     mut cb_sorts.push(res_sort)
     let cb_symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.CallbackEnsures(sorts: own cb_sorts))
-    let res_symbol = mut symbols.make_fresh_symbol("lambda.result")
+    let res_symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.Variable(label: "lambda.result", numbers: [0]))
     let res_term = mut symbols.arena.symbol_term(res_symbol)
     var cb_args: List[logic.Term] = [fn_term]
     mut cb_args.append_items(arg_terms)
@@ -1915,7 +1997,7 @@ fn assume_functional_lambda(
     var cb_premises = param_premises.copy()
     mut cb_premises.push(cb_applied)
     let cb_premise = logic.conjunction(mut symbols.arena, cb_premises)
-    mut builder.assume(
+    mut results.push(
       logic.make_forall(
         mut symbols.arena,
         variables: own cb_vars,
@@ -1923,6 +2005,171 @@ fn assume_functional_lambda(
         trigger: [cb_applied],
       ),
     )
+  }
+  results
+}
+
+fn denote_functional_lambda(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  fn_type: types.Type,
+  lambda_body: tree.Body,
+  lambdas: List[tree.Body],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let erased_fn = types.erase_views(fn_type)
+  let Function(function_type) = erased_fn else {
+    return mut builder.fresh_value(mut symbols, label: "lambda", value_type: fn_type)
+  }
+  if lambda_body.parameters.length() != function_type.parameters.length()
+    || !is_pure_functional_lambda(function_type)
+  {
+    return mut builder.fresh_value(mut symbols, label: "lambda", value_type: fn_type)
+  }
+  var cap_vars: List[logic.BoundVariable] = []
+  var cap_sorts: List[logic.Sort] = []
+  var cap_terms: List[logic.Term] = []
+  var cap_canonical_terms: List[logic.Term] = []
+  var cap_premises: List[logic.Term] = []
+  var canonical_var_set: Set[logic.Symbol] = Set.with_capacity(lambda_body.captures.length() + lambda_body.parameters.length())
+  var body_valuation = env.current.copy()
+  for capture_index, capture in lambda_body.captures.enumerate() {
+    if env.current.read_local(capture.local) is Some(bound) {
+      let cap_type = substitute_type(env.scope, model.tables.interface_table, capture.capture_type)
+      let cap_sort = encoding.sort_of(mut symbols.arena, cap_type)
+      let cap_symbol = mut symbols.arena.intern_symbol(
+        logic.SymbolNode.Variable(label: "lambda.cap", numbers: [capture_index]),
+      )
+      let cap_var_term = mut symbols.arena.symbol_term(cap_symbol)
+      mut canonical_var_set.insert(cap_symbol)
+      mut cap_vars.push(logic.BoundVariable(symbol: cap_symbol, sort: cap_sort))
+      mut cap_sorts.push(cap_sort)
+      mut cap_terms.push(bound.term)
+      mut cap_canonical_terms.push(cap_var_term)
+      mut body_valuation.bind_local(capture.local, value_type: cap_type, term: cap_var_term)
+      let in_range = encoding.make_in_range(mut symbols.arena, value_type: cap_type, term: cap_var_term)
+      if in_range != logic.true_term() {
+        mut cap_premises.push(in_range)
+      }
+    }
+  }
+  var param_vars: List[logic.BoundVariable] = List.with_capacity(lambda_body.parameters.length())
+  var arg_terms: List[logic.Term] = List.with_capacity(lambda_body.parameters.length())
+  var param_premises: List[logic.Term] = []
+  for param_index, parameter in lambda_body.parameters.enumerate() {
+    let param_type = substitute_type(env.scope, model.tables.interface_table, parameter.local_type)
+    let param_sort = encoding.sort_of(mut symbols.arena, param_type)
+    let param_symbol = mut symbols.arena.intern_symbol(
+      logic.SymbolNode.Variable(label: "lambda.param", numbers: [param_index]),
+    )
+    let param_term = mut symbols.arena.symbol_term(param_symbol)
+    mut canonical_var_set.insert(param_symbol)
+    mut param_vars.push(logic.BoundVariable(symbol: param_symbol, sort: param_sort))
+    mut arg_terms.push(param_term)
+    mut body_valuation.bind_local(parameter.local, value_type: param_type, term: param_term)
+    let in_range = encoding.make_in_range(mut symbols.arena, value_type: param_type, term: param_term)
+    if in_range != logic.true_term() {
+      mut param_premises.push(in_range)
+    }
+  }
+  let Some(body_formula) = denote_block(
+    mut symbols, mut axioms, model, env: env.with_current(body_valuation), block: lambda_body.code, lambdas: lambdas,
+  ) else {
+    return mut builder.fresh_value(mut symbols, label: "lambda", value_type: fn_type)
+  }
+  let return_type = substitute_type(env.scope, model.tables.interface_table, function_type.return_type)
+  let is_bool_return = types.erase_views(return_type) == types.bool_type()
+  let def_term = if is_bool_return {
+    body_formula.close(mut symbols.arena).term
+  } else {
+    body_formula.term
+  }
+  var check_bound: Set[logic.Symbol] = Set.with_capacity(4)
+  var is_canonical = body_formula.existentials.is_empty()
+    && term_is_canonical_lambda_body(symbols.arena, def_term, canonical_var_set, mut check_bound)
+  if is_canonical {
+    for fact in body_formula.facts {
+      if !term_is_canonical_lambda_body(symbols.arena, fact, canonical_var_set, mut check_bound) {
+        is_canonical = false
+        break
+      }
+    }
+  }
+  if is_canonical {
+    let fn_sort = encoding.sort_of(mut symbols.arena, erased_fn)
+    var lambda_sorts = cap_sorts.copy()
+    mut lambda_sorts.push(fn_sort)
+    let lambda_symbol = mut symbols.arena.intern_symbol(
+      logic.SymbolNode.Lambda(sorts: own lambda_sorts, definition: def_term),
+    )
+    let canonical_fn_term = if cap_canonical_terms.is_empty() {
+      mut symbols.arena.symbol_term(lambda_symbol)
+    } else {
+      mut symbols.arena.apply(symbol: lambda_symbol, arguments: cap_canonical_terms.copy())
+    }
+    var all_vars = cap_vars.copy()
+    mut all_vars.append(own param_vars)
+    var all_premises: List[logic.Term] = []
+    if !body_formula.facts.is_empty() {
+      mut all_premises.append(own cap_premises)
+      mut all_premises.append(own param_premises)
+    }
+    let lambda_axioms = build_functional_lambda_axioms(
+      mut symbols,
+      function_type,
+      fn_term: canonical_fn_term,
+      bound_vars: all_vars,
+      param_premises: all_premises,
+      arg_terms: arg_terms,
+      return_type: return_type,
+      body_formula: body_formula,
+    )
+    mut axioms.enqueue_lambda(LambdaAxiom(symbol: lambda_symbol, assumptions: own lambda_axioms))
+    if cap_terms.is_empty() {
+      mut symbols.arena.symbol_term(lambda_symbol)
+    } else {
+      mut symbols.arena.apply(symbol: lambda_symbol, arguments: own cap_terms)
+    }
+  } else {
+    let fn_term = mut builder.fresh_value(mut symbols, label: "lambda", value_type: fn_type)
+    var local_bound: List[logic.BoundVariable] = List.with_capacity(lambda_body.parameters.length())
+    var local_args: List[logic.Term] = List.with_capacity(lambda_body.parameters.length())
+    var local_premises: List[logic.Term] = []
+    var local_val = env.current.copy()
+    for parameter in lambda_body.parameters {
+      let param_type = substitute_type(env.scope, model.tables.interface_table, parameter.local_type)
+      let param_sort = encoding.sort_of(mut symbols.arena, param_type)
+      let param_symbol = mut symbols.make_fresh_symbol("lambda_arg")
+      let param_term = mut symbols.arena.symbol_term(param_symbol)
+      mut local_bound.push(logic.BoundVariable(symbol: param_symbol, sort: param_sort))
+      mut local_args.push(param_term)
+      mut local_val.bind_local(parameter.local, value_type: param_type, term: param_term)
+      let in_range = encoding.make_in_range(mut symbols.arena, value_type: param_type, term: param_term)
+      if in_range != logic.true_term() {
+        mut local_premises.push(in_range)
+      }
+    }
+    if denote_block(
+      mut symbols, mut axioms, model, env: env.with_current(local_val), block: lambda_body.code, lambdas: lambdas,
+    ) is Some(local_body_formula) {
+      for assumption in build_functional_lambda_axioms(
+        mut symbols,
+        function_type,
+        fn_term,
+        bound_vars: local_bound,
+        param_premises: local_premises,
+        arg_terms: local_args,
+        return_type: return_type,
+        body_formula: local_body_formula,
+      ) {
+        mut builder.assume(assumption)
+      }
+    }
+    fn_term
   }
 }
 
@@ -1999,28 +2246,25 @@ fn denote_expr(
     }
     Read(place) | BorrowMut(place) => return denote_place(mut symbols, mut axioms, mut builder, model, env, place, lambdas)
     Copy(value) => return denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: value, lambdas: lambdas)
-    FunctionValue(function, instantiation, ..) => {
-      let substituted_inst = substitute_instantiation_in_scope(env.scope, model.tables.interface_table, instantiation)
-      let interned_args = mut symbols.arena.intern_arguments(substituted_inst.type_arguments)
-      let symbol = mut symbols.arena.intern_symbol(
-        logic.SymbolNode.ForCallee(kind: logic.CalleeSymbolKind.FunctionValue, callee: function, type_arguments: own interned_args),
-      )
-      let sort = encoding.sort_of(mut symbols.arena, result_type)
-      mut symbols.declare_constant(symbol, sort)
-      Some(mut symbols.arena.symbol_term(symbol))
-    }
+    FunctionValue(function, instantiation, ..) => Some(
+      denote_function_value(
+        mut symbols, mut axioms, model, scope: env.scope, function: function, instantiation: instantiation, result_type: result_type,
+      ),
+    )
     ValueParameter(parameter) => {
       var visited: List[names.GenericParameter] = []
       Some(denote_value_parameter(mut symbols.arena, env.scope.substitution, parameter, mut visited))
     }
     Lambda(body: body_index, ..) => {
-      let fn_term = mut builder.fresh_value(mut symbols, label: "lambda", value_type: result_type)
       if body_index < lambdas.length() && lambdas[body_index].is_functional {
-        assume_functional_lambda(
-          mut symbols, mut axioms, mut builder, model, env, fn_type: result_type, fn_term: fn_term, lambda_body: lambdas[body_index], lambdas: lambdas,
+        Some(
+          denote_functional_lambda(
+            mut symbols, mut axioms, mut builder, model, env, fn_type: result_type, lambda_body: lambdas[body_index], lambdas: lambdas,
+          ),
         )
+      } else {
+        Some(mut builder.fresh_value(mut symbols, label: "lambda", value_type: result_type))
       }
-      Some(fn_term)
     }
     Call(call) => denote_call_expr(mut symbols, mut axioms, mut builder, model, env, call, result_type, lambdas)
     CurrentTarget => return env.current.read_compound_target()

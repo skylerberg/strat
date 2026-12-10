@@ -144,7 +144,7 @@ fn verify_lambda_body(
       Read => {}
     }
   }
-  var postconditions: List[tree.Formula] = []
+  var callback_postconditions: List[CallbackPostcondition] = []
   if expected_callback is Some(callback) {
     for cb_param, arg_typed in callback.parameters.zip(param_typed) {
       mut branch_path.bind_local(cb_param.local, value_type: arg_typed.value_type, term: arg_typed.term)
@@ -154,7 +154,7 @@ fn verify_lambda_body(
     assume_closed_clauses(mut branch_path, denote_active_clauses(mut symbols, mut axioms, model, pre_env, callback.preconditions))
     for post in callback.postconditions {
       if formula_when_holds(callback_scope, model.tables.interface_table, post.when) {
-        mut postconditions.push(post.copy())
+        mut callback_postconditions.push(CallbackPostcondition(scope: callback_scope.copy(), formula: post.copy()))
       }
     }
   }
@@ -173,12 +173,13 @@ fn verify_lambda_body(
     ghosts: body_spec.ghosts.copy(),
     returns: ReturnSpec(
       return_type: find_lambda_return_type(model, body_spec.scope, lambda_body),
-      postconditions: own postconditions,
+      postconditions: [],
       costs: [],
       mut_params: own mut_params,
       own_params: own own_params,
       entry_ledger: entry_ledger.copy(),
       entry_potential: logic.zero_term(),
+      callback_postconditions: own callback_postconditions,
       lambda_function_type: lambda_type.copy(),
       modified_captures: own modified_captures,
     ),
@@ -195,7 +196,17 @@ fn verify_lambda_body(
   if !lambda_has_recursive && !block_may_return(lambda_body.code) && branch_path.view_store() is Some(branch_store) {
     for metric in language.Metric.all() {
       let resource = core.Resource.Metric(metric)
-      match branch_store.ledger.read_upper(resource), entry_ledger.read_upper(resource) {
+      let after_opt = if metric is Time {
+        branch_store.ledger.read_unit_upper(resource)
+      } else {
+        branch_store.ledger.read_upper(resource)
+      }
+      let before_opt = if metric is Time {
+        entry_ledger.read_unit_upper(resource)
+      } else {
+        entry_ledger.read_upper(resource)
+      }
+      match after_opt, before_opt {
         Some(after_upper), Some(before_upper) => {
           let delta = logic.normalize_linear(mut symbols.arena, logic.subtract(mut symbols.arena, left: after_upper, right: before_upper))
           if term_mentions_only_older_symbols(symbols.arena, max_symbol_count: symbols_before_lambda, term: delta) {
@@ -548,14 +559,15 @@ fn check_recursive_decreases(
 
 fn find_expected_callback_entry(
   tree_table: tree.TreeTable, scope: TypeScope,
-  clauses: List[(names.DefinitionId, types.Substitution)], position: UInt64,
+  clauses: List[(names.DefinitionId, types.Substitution)], position: UInt64, arg_count: UInt64,
 ) -> Option[ExpectedCallback] {
   for entry in clauses {
     let (clause_source, clause_sub) = entry
     let Some(part) = tree_table.find_contract_part(clause_source) else { continue }
     let Some(contract) = part.contract else { continue }
+    let offset = parameter_alignment_offset(contract.parameters, arg_count)
     for cb_entry in contract.callbacks {
-      if cb_entry.position == position {
+      if position >= offset && cb_entry.position == position - offset {
         return Some(ExpectedCallback(
           callback: cb_entry.callback.copy(),
           scope: make_clause_scope(scope, clause_source, clause_sub),
@@ -641,13 +653,17 @@ fn check_call_function_arguments(
   uses Panic, RunForever
 {
   for position, argument in tree.list_parameter_arguments(call).enumerate() {
-    let (expected_callback_opt, callback_scope, callee_val) = match find_expected_callback_entry(tree_table, body_spec.scope, clauses, position) {
+    let (expected_callback_opt, callback_scope, callee_val) = match find_expected_callback_entry(tree_table, body_spec.scope, clauses, position, arg_count: param_typed.length()) {
       Some(expected) => (
         Some(expected.callback.copy()),
         expected.scope.copy(),
         bind_matching_locals(Valuation.empty(), expected.callee_parameters, param_typed),
       )
       None => (None, body_spec.scope.copy(), Valuation.empty())
+    }
+    let arg_return_type = match substitute_type(body_spec.scope, model.tables.interface_table, argument.value.expr_type) {
+      Function(ft) => ft.return_type.copy()
+      _ => types.unit_type()
     }
     match argument.function_argument {
       Some(LambdaExpression(body: body_index, lambda_type, ..)) => {
@@ -687,31 +703,25 @@ fn check_call_function_arguments(
           None => make_empty_callback_for_type(model, body_spec.scope, expr_type: argument.value.expr_type)
         }
         let supplied_sub = find_function_value_substitution(model, body_spec.scope, fn_id, argument.value)
-        check_callback_requires_implication(
-          mut symbols, mut axioms, mut path, model, tree_table, caller_scope: body_spec.scope, allowed: allowed,
-          expected_scope: callback_scope, expected_callback: expected_cb,
-          supplied_function: fn_id, supplied_substitution: supplied_sub,
-          function_value_desc: diagnostics.FunctionValue.NamedFunction(function: fn_id),
+        check_callback_contract_implication(
+          mut symbols, mut axioms, mut path, model, tree_table, allowed: allowed,
+          expected_scope: callback_scope, expected_callback: expected_cb, expected_return_type: arg_return_type,
+          supplied: SuppliedCallbackContract.NamedFunction(
+            function: fn_id,
+            substitution: supplied_sub.copy(),
+            caller_scope: body_spec.scope.copy(),
+            recursion: body_spec.recursion.copy(),
+          ),
           use_kind: diagnostics.FunctionUse.PassedForParameter,
           call_location: locate(body_spec.scope.source, ref_origin),
           expected_base_valuation: callee_val,
         )
         if position < param_typed.length() {
-          let resolved_ref = ResolvedCall(
-            callee: fn_id,
-            substitution: supplied_sub.copy(),
-            clauses: collect_clauses(model.tables.declaration_table, model.tables.interface_table, model.member_table, body_spec.scope.bounds, entries: [(fn_id, supplied_sub.copy())]),
-            uses: types.no_capabilities(),
-            trait_method: None,
-            impl_definition: None,
+          assume_named_function_costs(
+            mut symbols, mut path, model, tree_table, scope: body_spec.scope,
+            function: fn_id, substitution: supplied_sub,
+            fn_type: param_typed[position].value_type, fn_term: param_typed[position].term,
           )
-          if find_constant_allocations_bound(model, tree_table, body_spec.scope, resolved: resolved_ref) is Some(alloc_count) {
-            let bound_term = mut symbols.arena.integer(math.BigInteger.from(alloc_count))
-            assume_callback_cost_upper(
-              mut symbols, mut path, metric: language.Metric.Allocations,
-              fn_type: param_typed[position].value_type, fn_term: param_typed[position].term, upper_bound: bound_term,
-            )
-          }
         }
       }
       None => {
@@ -722,11 +732,22 @@ fn check_call_function_arguments(
             None => tree.Callback(parameters: supplied_cb.parameters.copy(), preconditions: [], postconditions: [])
           }
           let cb_name = tree.find_local_name(cb_local).unwrap_or("callback")
-          check_callback_to_callback_requires(
+          check_callback_contract_implication(
             mut symbols, mut axioms, mut path, model, tree_table, allowed,
-            expected_scope: callback_scope, expected_callback: expected_cb,
-            supplied_scope: body_spec.scope, supplied_callback: supplied_cb,
-            function_value_desc: diagnostics.FunctionValue.CallbackParameter(name: own cb_name),
+            expected_scope: callback_scope, expected_callback: expected_cb, expected_return_type: arg_return_type,
+            supplied: SuppliedCallbackContract.CallbackParam(
+              scope: body_spec.scope.copy(),
+              callback: supplied_cb.copy(),
+              name: own cb_name,
+            ),
+            use_kind: diagnostics.FunctionUse.PassedForParameter, call_location: call_location,
+            expected_base_valuation: callee_val,
+          )
+        } else if expected_callback_opt is Some(expected_cb) {
+          check_callback_contract_implication(
+            mut symbols, mut axioms, mut path, model, tree_table, allowed,
+            expected_scope: callback_scope, expected_callback: expected_cb, expected_return_type: arg_return_type,
+            supplied: SuppliedCallbackContract.UnpromisedExpr,
             use_kind: diagnostics.FunctionUse.PassedForParameter, call_location: call_location,
             expected_base_valuation: callee_val,
           )

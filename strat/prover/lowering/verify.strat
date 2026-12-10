@@ -26,6 +26,11 @@ type InheritedCost(
   cost: tree.Cost,
 )
 
+type CallbackPostcondition(
+  scope: TypeScope,
+  formula: tree.Formula,
+)
+
 type ReturnSpec(
   return_type: types.Type,
   postconditions: List[tree.Formula],
@@ -36,6 +41,7 @@ type ReturnSpec(
   entry_potential: logic.Term,
   inherited_postconditions: List[InheritedPostcondition] = [],
   inherited_costs: List[InheritedCost] = [],
+  callback_postconditions: List[CallbackPostcondition] = [],
   lambda_function_type: Option[types.FunctionType] = None,
   modified_captures: List[(core.Local, types.Type)] = [],
 )
@@ -315,16 +321,22 @@ fn bind_inherited_valuations(
   body_parameters: List[core.Local],
   return_value: Option[encoding.TypedTerm],
 ) -> (Valuation, Valuation) {
-  let param_count = if trait_parameters.length() < body_parameters.length() {
+  let body_offset = parameter_alignment_offset(trait_parameters, body_parameters.length())
+  let available = if body_parameters.length() >= body_offset {
+    body_parameters.length() - body_offset
+  } else {
+    0
+  }
+  let param_count = if trait_parameters.length() < available {
     trait_parameters.length()
   } else {
-    body_parameters.length()
+    available
   }
   var inherited_entry = Valuation.empty()
   var inherited_curr = Valuation.empty()
   for index in 0..param_count {
     let trait_local = trait_parameters[index].local
-    let body_local = body_parameters[index]
+    let body_local = body_parameters[index + body_offset]
     if entry.read_local(body_local) is Some(entry_bound) {
       mut inherited_entry.bind_local(trait_local, value_type: entry_bound.value_type, term: entry_bound.term)
     }
@@ -429,6 +441,34 @@ fn check_return_obligations(
         location: locate(body_spec.scope.source, return_origin),
         obligation: diagnostics.Obligation.Postcondition(clause, promiser: inherited_promiser),
         goal: goal,
+        cited: Some(clause),
+      ),
+    )
+  }
+  for cb_post in body_spec.returns.callback_postconditions {
+    let todo_origins = list_formula_todo_origins(cb_post.formula)
+    if !todo_origins.is_empty() {
+      for origin in todo_origins {
+        mut unit_diagnostics.add_hole(ir.Hole(definition_id: cb_post.scope.source, origin))
+      }
+      continue
+    }
+    let cb_post_env = SpecEnv(
+      scope: cb_post.scope.copy(),
+      entry: body_spec.entry.copy(),
+      current: post_valuation.copy(),
+      ghosts: body_spec.ghosts.copy(),
+    )
+    let goal = denote_formula(mut symbols, mut axioms, model, env: cb_post_env, formula: cb_post.formula).emit(
+      mut symbols, mut path,
+    )
+    let clause = quote(cb_post.scope.source, cb_post.formula.origin)
+    mut path.assert_check(
+      allowed,
+      check: ir.Check(
+        location: locate(body_spec.scope.source, return_origin),
+        obligation: diagnostics.Obligation.LambdaPromise(promise: clause),
+        goal,
         cited: Some(clause),
       ),
     )
@@ -1462,10 +1502,19 @@ fn verify_operator_expr(
       if converts_function_expression && value.kind is FunctionValue(function: fn_id, is_argument: true, ..) {
         let expected_cb = make_empty_callback_for_type(model, body_spec.scope, expr_type: result_type)
         let supplied_sub = find_function_value_substitution(model, body_spec.scope, fn_id, expr: value)
-        check_callback_requires_implication(
-          mut symbols, mut axioms, mut path, model, tree_table, caller_scope: body_spec.scope, allowed: allowed,
-          expected_scope: body_spec.scope, expected_callback: expected_cb, supplied_function: fn_id, supplied_substitution: supplied_sub,
-          function_value_desc: diagnostics.FunctionValue.NamedFunction(function: fn_id),
+        let fn_ret_type = match types.erase_views(result_type) {
+          Function(ft) => ft.return_type.copy()
+          _ => types.unit_type()
+        }
+        check_callback_contract_implication(
+          mut symbols, mut axioms, mut path, model, tree_table, allowed: allowed,
+          expected_scope: body_spec.scope, expected_callback: expected_cb, expected_return_type: fn_ret_type,
+          supplied: SuppliedCallbackContract.NamedFunction(
+            function: fn_id,
+            substitution: own supplied_sub,
+            caller_scope: body_spec.scope.copy(),
+            recursion: body_spec.recursion.copy(),
+          ),
           use_kind: diagnostics.FunctionUse.UsedAsValue(type_value: result_type.copy()),
           call_location: locate(body_spec.scope.source, origin),
         )
@@ -2059,7 +2108,8 @@ fn verify_quantifier_checks(
         costs: [],
         spent_resources: spent_resources,
         loop_count: range_count,
-        iter_upper_bounds: uniform_uppers,
+        iter_upper_bounds: uniform_uppers.concrete,
+        iter_unit_upper_bounds: uniform_uppers.units,
       )
     }
   }
@@ -2165,34 +2215,67 @@ fn verify_expr(
       Some(own copied)
     }
     FunctionValue(function, instantiation, is_argument) => {
-      let substituted_inst = substitute_instantiation_in_scope(body_spec.scope, model.tables.interface_table, instantiation)
-      let interned_args = mut symbols.arena.intern_arguments(substituted_inst.type_arguments)
-      let symbol = mut symbols.arena.intern_symbol(
-        logic.SymbolNode.ForCallee(kind: logic.CalleeSymbolKind.FunctionValue, callee: function, type_arguments: own interned_args),
+      let fn_term = denote_function_value(
+        mut symbols, mut axioms, model, scope: body_spec.scope, function: function, instantiation: instantiation, result_type: result_type,
       )
-      mut symbols.declare_constant(symbol, sort: encoding.sort_of(mut symbols.arena, result_type))
+      let substituted_inst = substitute_instantiation_in_scope(body_spec.scope, model.tables.interface_table, instantiation)
+      let supplied_sub = if find_signature_in_interface(model.tables.interface_table, function) is Some(_) {
+        bind_callee_substitution(model.tables.interface_table, callee: function, instantiation: substituted_inst)
+      } else {
+        types.Substitution.default()
+      }
+      assume_named_function_costs(
+        mut symbols, mut path, model, tree_table, scope: body_spec.scope,
+        function: function, substitution: supplied_sub, fn_type: result_type, fn_term: fn_term,
+      )
+      assume_function_type_costs(mut symbols, mut path, value_type: result_type, fn_term: fn_term)
       if !is_argument {
         let expected_cb = make_empty_callback_for_type(model, body_spec.scope, expr_type: result_type)
-        let supplied_sub = if find_signature_in_interface(model.tables.interface_table, function) is Some(_) {
-          bind_callee_substitution(model.tables.interface_table, callee: function, instantiation: substituted_inst)
-        } else {
-          types.Substitution.default()
+        let fn_ret_type = match types.erase_views(result_type) {
+          Function(ft) => ft.return_type.copy()
+          _ => types.unit_type()
         }
-        check_callback_requires_implication(
-          mut symbols, mut axioms, mut path, model, tree_table, caller_scope: body_spec.scope, allowed: allowed,
-          expected_scope: body_spec.scope, expected_callback: expected_cb, supplied_function: function, supplied_substitution: supplied_sub,
-          function_value_desc: diagnostics.FunctionValue.NamedFunction(function: function),
+        check_callback_contract_implication(
+          mut symbols, mut axioms, mut path, model, tree_table, allowed: allowed,
+          expected_scope: body_spec.scope, expected_callback: expected_cb, expected_return_type: fn_ret_type,
+          supplied: SuppliedCallbackContract.NamedFunction(
+            function,
+            substitution: own supplied_sub,
+            caller_scope: body_spec.scope.copy(),
+            recursion: body_spec.recursion.copy(),
+          ),
           use_kind: diagnostics.FunctionUse.UsedAsValue(type_value: result_type.copy()),
           call_location: locate(body_spec.scope.source, expr.origin),
         )
       }
-      Some(encoding.TypedTerm(value_type: own result_type, term: mut symbols.arena.symbol_term(symbol)))
+      Some(encoding.TypedTerm(value_type: own result_type, term: fn_term))
     }
     ValueParameter(parameter) => {
       var visited: List[names.GenericParameter] = []
       Some(encoding.TypedTerm(value_type: own result_type, term: denote_value_parameter(mut symbols.arena, body_spec.scope.substitution, parameter, mut visited)))
     }
     Lambda(body, is_argument, ..) => {
+      let current_val_opt = match path.view_store() {
+        Some(store) => Some(store.valuation.copy())
+        None => None
+      }
+      let lambda_term = if body < body_spec.tables.lambdas.length() && body_spec.tables.lambdas[body].is_functional {
+        match own current_val_opt {
+          Some(current_val) => {
+            var builder = FormulaBuilder.create()
+            let term = denote_functional_lambda(
+              mut symbols, mut axioms, mut builder, model, env: spec_env(body_spec, current: own current_val),
+              fn_type: result_type, lambda_body: body_spec.tables.lambdas[body], lambdas: body_spec.tables.lambdas,
+            )
+            let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
+            term
+          }
+          None => mut path.arrive(mut symbols, label: "lambda", value_type: result_type)
+        }
+      } else {
+        mut path.arrive(mut symbols, label: "lambda", value_type: result_type)
+      }
+      assume_function_type_costs(mut symbols, mut path, value_type: result_type, fn_term: lambda_term)
       if !is_argument {
         let lambda_type = match result_type {
           Function(function_type) => Some(function_type.copy())
@@ -2201,22 +2284,8 @@ fn verify_expr(
         verify_lambda_body(
           mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed,
           body_spec, body_index: body, expected_callback: None, callback_scope: body_spec.scope, lambda_type: lambda_type,
+          lambda_term: Some(lambda_term), lambda_value_type: Some(result_type.copy()),
         )
-      }
-      let lambda_term = mut path.arrive(mut symbols, label: "lambda", value_type: result_type)
-      if body < body_spec.tables.lambdas.length() && body_spec.tables.lambdas[body].is_functional {
-        let current_val_opt = match path.view_store() {
-          Some(store) => Some(store.valuation.copy())
-          None => None
-        }
-        if own current_val_opt is Some(current_val) {
-          var builder = FormulaBuilder.create()
-          assume_functional_lambda(
-            mut symbols, mut axioms, mut builder, model, env: spec_env(body_spec, current: own current_val),
-            fn_type: result_type, fn_term: lambda_term, lambda_body: body_spec.tables.lambdas[body], lambdas: body_spec.tables.lambdas,
-          )
-          let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
-        }
       }
       Some(encoding.TypedTerm(value_type: own result_type, term: lambda_term))
     }
