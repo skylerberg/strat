@@ -1,57 +1,69 @@
-# Truss
+# Strat
 
-Truss is a programming language. This repository holds its standard library
-and stage0, its compiler, which is written in OCaml.
+Strat is a statically verified programming language. This repository holds
+its compiler, which is written in Strat, its standard library, and tools
+written in Strat.
+
+## Installing the compiler
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | sh
+```
+
+`install.sh` downloads the latest release from GitHub, checks the archive
+against the release's `SHA256SUMS`, and installs the compiler as
+`~/.strat/bin/strat` and its standard library under
+`~/.strat/share/strat/standard`. Releases are built for Linux on x86-64 and
+macOS on ARM64. Put `~/.strat/bin` on `PATH`.
+
+| Option | Variable | Default |
+|---|---|---|
+| `--version TAG` | `STRAT_VERSION` | The latest release |
+| `--prefix DIRECTORY` | `STRAT_HOME` | `~/.strat` |
+
+Pass an option to the piped script after `sh -s --`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | sh -s -- --version v0.0.11
+```
+
+Run the script again to upgrade. `strat install` installs a program into the
+same `bin` directory, which `STRAT_HOME` also moves.
+
+The compiler builds programs with a C compiler, `clang` or `cc` on `PATH` or
+the one that `STRAT_CC` names, and proves them with Z3 5.3.3, `z3` on `PATH`
+or the one that `STRAT_Z3` names.
 
 ## Building the compiler
 
-With opam and a switch of OCaml 5.5 or later, install the dependencies:
+The released compiler builds the compiler of a checkout. Run this from the
+checkout's root:
 
 ```sh
-opam install . --deps-only --with-test --with-dev-setup
+STRAT_STANDARD="$HOME/.strat/share/strat/standard" \
+  strat build --skip-proofs -C strat/driver
 ```
 
-`--with-test` installs menhir, which the test suites' reference parser needs.
-`--with-dev-setup` installs the ocamlformat version that `dune build @fmt`
-checks against.
+The compiler is written to `strat/driver/driver`. `STRAT_STANDARD`
+gives the released compiler the standard library that it was released with.
+Without it, `strat` finds the checkout's `standard/`, which may use a feature
+that the release lacks. `--skip-proofs` skips the proofs, which
+`strat check -C strat/driver` runs. CI builds the compiler the
+same way, from the latest release.
 
-Build every library, executable, and test suite:
+## Layout
 
-```sh
-eval $(opam env)
-dune build
-```
-
-To build only the `truss` executable, name its target:
-
-```sh
-dune build stage0/driver/truss/truss.exe
-```
-
-The executable is `_build/default/stage0/driver/truss/truss.exe`.
-
-## Building the documentation
-
-The documentation is odoc's pages for the stage0 libraries, with graphs of
-the libraries' dependencies. The page of each library also lists the names
-it uses from other libraries and the names other libraries use from it, and
-each definition lists the modules that use it. Both lists leave out the
-libraries and modules of stage0/test and stage0/tools until you check Show
-test and tools. It needs odoc, dune-deps, Graphviz, and jq:
-
-```sh
-opam install odoc dune-deps
-brew install graphviz jq
-```
-
-macOS 15 and later include jq. On Linux, install Graphviz and jq from the
-system's package manager instead, such as `apt install graphviz jq`.
-
-Build it:
-
-```sh
-stage0/tools/docs/build.sh
-```
-
-The script prints the absolute path of the index page,
-`_build/docs/index.html`.
+| Path | Contents |
+|---|---|
+| `strat/` | The compiler, one package per directory |
+| `standard/` | The standard library |
+| `smoketest/` | A program that CI tests and runs with each compiler that it builds |
+| `tools/strat-diff/` | Lists the public types and signatures that differ between two revisions |
+| `tools/strat-doc/` | Generates documentation for a project |
+| `tools/strat-doctest/` | Writes each Strat block of Markdown documents as a package for `strat test` |
+| `tools/strat-format/` | Formats Strat source |
+| `tools/strat-lint/` | Reports lint findings and fixes them |
+| `tools/strat-proofs/` | Inspects the work of the prover |
+| `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
+| `install.sh` | Installs a release |
+| [GUIDE.md](GUIDE.md) | A guide to writing Strat |

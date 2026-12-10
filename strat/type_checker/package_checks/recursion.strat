@@ -1,0 +1,587 @@
+use support.source
+use syntax
+use type_checker.interface
+use type_checker.interface_diagnostics
+use type_checker.names
+use type_checker.types
+
+type WrittenField(
+  variant: Option[types.Variant],
+  field: types.Field,
+)
+
+type ContainedType(
+  written: WrittenField,
+  target: names.DefinitionId,
+  occurrence: interface.Occurrence,
+)
+
+type ContainedCache(
+  entries: Map[names.DefinitionId, List[ContainedType]],
+)
+
+type OccurrenceKey(
+  definition: names.DefinitionId,
+  occurrence: interface.Occurrence,
+)
+  derives Equal, Hash
+
+type SelfOccurrence(
+  written: WrittenField,
+  occurrence: interface.Occurrence,
+)
+
+type ParameterNode(
+  definition: names.DefinitionId,
+  index: UInt64,
+)
+
+type GrownKey(
+  definition: names.DefinitionId,
+  index: UInt64,
+  has_grown: Bool,
+)
+  derives Equal, Hash
+
+type GrownEdge(
+  target: ParameterNode,
+  is_growing: Bool,
+)
+
+type RecursiveOccurrence(
+  recursive: types.Type,
+  occurrence: interface.Occurrence,
+)
+  derives Equal, Ordered
+
+fn empty_contained_cache() -> ContainedCache {
+  ContainedCache(entries: Map.with_capacity(64))
+}
+
+fn list_type_fields(
+  interface_table: interface.InterfaceTable,
+  definition: names.DefinitionId,
+) -> List[WrittenField] {
+  match interface.find_type_interface(interface_table, definition) {
+    Some(type_interface) => {
+      var fields: List[WrittenField] = []
+      match type_interface.shape {
+        Record(record_fields) => {
+          for field in record_fields {
+            mut fields.push(WrittenField(variant: None, field: field.copy()))
+          }
+        }
+        Sum(variants) => {
+          for variant in variants {
+            if variant.fields is Some(variant_fields) {
+              for field in variant_fields {
+                mut fields.push(
+                  WrittenField(variant: Some(variant.copy()), field: field.copy()),
+                )
+              }
+            }
+          }
+        }
+        TodoType => {}
+      }
+      fields
+    }
+    None => []
+  }
+}
+
+fn list_contained_types(
+  interface_table: interface.InterfaceTable,
+  cache: mut ContainedCache,
+  definition: names.DefinitionId,
+) -> Result[List[ContainedType], interface_diagnostics.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  match cache.entries.get(definition) {
+    Some(cached) => return Ok(cached.copy())
+    None => {}
+  }
+  let type_interface = interface.read_type_interface(interface_table, definition)
+  let bounds = interface.Bounds.close(interface_table, type_interface.type_generics)
+  var contained: List[ContainedType] = []
+  for written in list_type_fields(interface_table, definition) {
+    let outer_occurrence = match written.variant {
+      Some(variant) if variant.is_indirect => interface.Occurrence.Indirect
+      _ => interface.Occurrence.InPlace
+    }
+    let contents = interface.collect_contents(
+      interface_table,
+      bounds,
+      written.field.type,
+    )?
+    for entry in contents.contained {
+      match entry.type {
+        Declared(definition: target, ..) => {
+          mut contained.push(
+            ContainedType(
+              written: written.copy(),
+              target: target,
+              occurrence: interface.compose_occurrences(outer_occurrence, inner: entry.occurrence),
+            ),
+          )
+        }
+        _ => {}
+      }
+    }
+  }
+  mut cache.entries.insert(definition, contained.copy())
+  Ok(own contained)
+}
+
+fn trace_self_occurrences(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  cache: mut ContainedCache,
+  start: names.DefinitionId,
+  visited: mut Set[OccurrenceKey],
+  current: names.DefinitionId,
+  occurrence: interface.Occurrence,
+) -> Result[List[interface.Occurrence], interface_diagnostics.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  if current == start {
+    return Ok([occurrence])
+  }
+  let visit_key = OccurrenceKey(definition: current, occurrence)
+  if
+    declaration_table.locate_package(current) != declaration_table.locate_package(start)
+      || visited.contains(visit_key)
+  {
+    return Ok([])
+  }
+  mut visited.insert(visit_key)
+  let steps = list_contained_types(interface_table, mut cache, current)?
+  var occurrences: List[interface.Occurrence] = []
+  for step in steps {
+    let next_occurrences = trace_self_occurrences(
+      interface_table,
+      declaration_table,
+      mut cache,
+      start,
+      mut visited,
+      current: step.target,
+      occurrence: interface.compose_occurrences(outer: occurrence, inner: step.occurrence),
+    )?
+    mut occurrences.append_items(next_occurrences)
+  }
+  Ok(own occurrences)
+}
+
+fn list_self_occurrences(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  cache: mut ContainedCache,
+  start: names.DefinitionId,
+) -> Result[List[SelfOccurrence], interface_diagnostics.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  var visited: Set[OccurrenceKey] = Set.with_capacity(16)
+  let initial = list_contained_types(
+    interface_table,
+    mut cache,
+    definition: start,
+  )?
+  var results: List[SelfOccurrence] = []
+  for entry in initial {
+    let occurrences = trace_self_occurrences(
+      interface_table,
+      declaration_table,
+      mut cache,
+      start,
+      mut visited,
+      current: entry.target,
+      occurrence: entry.occurrence,
+    )?
+    for occurrence in occurrences {
+      mut results.push(SelfOccurrence(written: entry.written.copy(), occurrence))
+    }
+  }
+  Ok(own results)
+}
+
+fn collect_growth_targets(
+  parameter: names.GenericParameter,
+  type_value: types.Type,
+  edges: mut List[GrownEdge],
+)
+  uses Panic, RunForever
+{
+  match type_value {
+    Declared(definition: target, arguments) => {
+      for position, entry in arguments.enumerate() {
+        if entry is Type(argument) {
+          let mentions_parameter = types.type_exists(
+            fn(candidate) {
+              match candidate {
+                GenericParameter(other) => other == parameter
+                _ => false
+              }
+            },
+            argument,
+          )
+          if mentions_parameter {
+            let is_growing = argument != types.Type.GenericParameter(parameter)
+            mut edges.push(
+              GrownEdge(
+                target: ParameterNode(definition: target, index: position),
+                is_growing,
+              ),
+            )
+          }
+          collect_growth_targets(parameter, argument, mut edges)
+        }
+      }
+    }
+    Array(element, ..) | Storage(element) | Shared(element) | View(inner: element) | Mut(inner: element) =>
+      collect_growth_targets(parameter, element, mut edges)
+    Function(function_type) => {
+      for parameter_type in function_type.parameters {
+        collect_growth_targets(parameter, parameter_type.type, mut edges)
+      }
+      collect_growth_targets(parameter, function_type.return_type, mut edges)
+    }
+    AnonymousTuple(elements) => {
+      for element in elements {
+        collect_growth_targets(parameter, element, mut edges)
+      }
+    }
+    _ => {}
+  }
+}
+
+fn list_growth_edges(
+  interface_table: interface.InterfaceTable,
+  node: ParameterNode,
+) -> List[GrownEdge]
+  uses Panic, RunForever
+{
+  let Some(type_interface) = interface.find_type_interface(interface_table, node.definition) else {
+    return []
+  }
+  if node.index >= type_interface.type_generics.length() {
+    Panic.crash("growth edge to generic ${node.index} of definition ${node.definition.index}, which has ${type_interface.type_generics.length()}")
+  }
+  let parameter = type_interface.type_generics[node.index].generic
+  var edges: List[GrownEdge] = []
+  match type_interface.shape {
+    Record(record_fields) => {
+      for field in record_fields {
+        collect_growth_targets(parameter, field.type, mut edges)
+      }
+    }
+    Sum(variants) => {
+      for variant in variants {
+        if variant.fields is Some(variant_fields) {
+          for field in variant_fields {
+            collect_growth_targets(parameter, field.type, mut edges)
+          }
+        }
+      }
+    }
+    TodoType => {}
+  }
+  edges
+}
+
+fn walk_growth(
+  interface_table: interface.InterfaceTable,
+  start: names.DefinitionId,
+  visited: mut Set[GrownKey],
+  node: ParameterNode,
+  has_grown: Bool,
+) -> Bool
+  uses Panic, RunForever
+{
+  if node.definition == start && has_grown {
+    return true
+  }
+  let visit_key = GrownKey(
+    definition: node.definition,
+    index: node.index,
+    has_grown,
+  )
+  if visited.contains(visit_key) {
+    return false
+  }
+  mut visited.insert(visit_key)
+  for edge in list_growth_edges(interface_table, node) {
+    if
+      walk_growth(
+        interface_table,
+        start,
+        mut visited,
+        node: edge.target,
+        has_grown: has_grown || edge.is_growing,
+      )
+    {
+      return true
+    }
+  }
+  false
+}
+
+fn grows(interface_table: interface.InterfaceTable, start: names.DefinitionId) -> Bool
+  uses Panic, RunForever
+{
+  let Some(type_interface) = interface.find_type_interface(interface_table, start) else {
+    return false
+  }
+  var visited: Set[GrownKey] = Set.with_capacity(16)
+  for index in 0..type_interface.type_generics.length() {
+    let start_node = ParameterNode(definition: start, index)
+    for edge in list_growth_edges(interface_table, start_node) {
+      if
+        walk_growth(
+          interface_table,
+          start,
+          mut visited,
+          node: edge.target,
+          has_grown: edge.is_growing,
+        )
+      {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn read_written_variant(
+  variants: List[syntax.Node[syntax.VariantDeclaration]],
+  variant: types.Variant,
+) -> syntax.Node[syntax.VariantDeclaration]
+  uses Panic
+{
+  for written in variants {
+    if written.syntax.name.syntax.text == variant.variant_name {
+      return written.copy()
+    }
+  }
+  Panic.crash("Package_checks: the variant `${variant.variant_name}` is not in its type's definition")
+}
+
+fn locate_field_among(fields: List[syntax.Node[syntax.Field]], field_name: String) -> source.NodeId
+  uses Panic
+{
+  for written in fields {
+    if written.syntax.name.syntax.text == field_name {
+      return written.id
+    }
+  }
+  Panic.crash("Package_checks: the field `${field_name}` is not in its type's definition")
+}
+
+fn find_field(body: syntax.TypeBody, written: WrittenField) -> source.NodeId
+  uses Panic
+{
+  match body, written.variant {
+    Fields(fields), None => locate_field_among(fields, written.field.field_name)
+    Variants(variants), Some(variant) => {
+      let written_variant = read_written_variant(variants, variant)
+      match written_variant.syntax.fields {
+        Some(fields) => locate_field_among(fields, written.field.field_name)
+        None =>
+          Panic.crash(
+            "Package_checks: the field `${written.field.field_name}` is not in its type's definition",
+          )
+      }
+    }
+    _, _ =>
+      Panic.crash(
+        "Package_checks: the field `${written.field.field_name}` is not in its type's definition",
+      )
+  }
+}
+
+fn find_first_occurrence(
+  occurrences: List[SelfOccurrence],
+  wanted: interface.Occurrence,
+) -> Option[WrittenField] {
+  occurrences.find(fn(entry) { entry.occurrence == wanted }).map(fn(entry) { entry.written.copy() })
+}
+
+fn check_recursion(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  cache: mut ContainedCache,
+  definition_id: names.DefinitionId,
+  definition: syntax.Node[syntax.Definition],
+) -> Result[List[PlacedDiagnostic], interface_diagnostics.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  match definition.syntax {
+    TypeDefinition(name, body, ..) => {
+      if grows(interface_table, definition_id) {
+        return Ok([
+          place_package(definition_id, interface_diagnostics.PackageDiagnostic.GrowingType),
+        ])
+      }
+      let occurrences = list_self_occurrences(
+        interface_table,
+        declaration_table,
+        mut cache,
+        definition_id,
+      )?
+      var diagnostics: List[PlacedDiagnostic] = []
+      if find_first_occurrence(occurrences, wanted: interface.Occurrence.InPlace) is Some(written) {
+        match body, written.variant {
+          Variants(variants), Some(variant) => {
+            let written_variant = read_written_variant(variants, variant)
+            mut diagnostics.push(
+              place_package(
+                definition_id,
+                interface_diagnostics.PackageDiagnostic.VariantInPlace(
+                  variant: written_variant.syntax.name.id,
+                ),
+              ),
+            )
+          }
+          Fields(_), None => {
+            mut diagnostics.push(place_package(definition_id, interface_diagnostics.PackageDiagnostic.RecordInPlace))
+          }
+          _, _ =>
+            Panic.crash(
+              "Package_checks: the interface of `${name.syntax.text}` and its definition disagree on whether it is a sum type",
+            )
+        }
+      }
+      if
+        find_first_occurrence(occurrences, wanted: interface.Occurrence.FunctionParameter)
+          is Some(written)
+      {
+        mut diagnostics.push(
+          place_package(
+            definition_id,
+            interface_diagnostics.PackageDiagnostic.FunctionParameterField(
+              field: find_field(body, written),
+              type_name: name.syntax.text.copy(),
+            ),
+          ),
+        )
+      }
+      Ok(own diagnostics)
+    }
+    _ => Ok([])
+  }
+}
+
+fn find_written_associated(definition: syntax.Node[syntax.Definition], name: String) -> Option[source.NodeId] {
+  match definition.syntax {
+    Impl(members, ..) => {
+      for member in members {
+        match member.syntax {
+          AssociatedDefinition(name: written, ..) if written.syntax.text == name => return Some(member.id)
+          _ => {}
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn is_reported_at_definition(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  cache: mut ContainedCache,
+  recursion: interface.Recursion,
+) -> Result[Bool, interface_diagnostics.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  match recursion.recursive {
+    Declared(definition, ..) => {
+      let occurrences = list_self_occurrences(
+        interface_table,
+        declaration_table,
+        mut cache,
+        definition,
+      )?
+      Ok(occurrences.any(fn(entry) { entry.occurrence == recursion.occurrence }))
+    }
+    _ => Ok(false)
+  }
+}
+
+fn check_associated_types(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  cache: mut ContainedCache,
+  definition_id: names.DefinitionId,
+  definition: syntax.Node[syntax.Definition],
+  impl_generics: List[types.Generic],
+  implements: types.TraitReference,
+) -> Result[List[PlacedDiagnostic], interface_diagnostics.InterfaceDiagnostic]
+  uses Panic, RunForever
+{
+  let bounds = interface.Bounds.close(interface_table, impl_generics)
+  var diagnostics: List[PlacedDiagnostic] = []
+  for binding in implements.associated {
+    let member = match find_written_associated(definition, binding.name) {
+      Some(member_id) => member_id
+      None =>
+        Panic.crash(
+          "Package_checks: the associated type `${binding.name}` is not in its impl's definition",
+        )
+    }
+    let contents = interface.collect_contents(
+      interface_table,
+      bounds,
+      binding.value,
+    )?
+    var relevant: List[RecursiveOccurrence] = []
+    for recursion in contents.recursions {
+      if
+        recursion.defining.contains(definition_id)
+          && !is_reported_at_definition(
+            interface_table,
+            declaration_table,
+            mut cache,
+            recursion,
+          )?
+      {
+        mut relevant.push(
+          RecursiveOccurrence(
+            recursive: recursion.recursive.copy(),
+            occurrence: recursion.occurrence,
+          ),
+        )
+      }
+    }
+    mut relevant.sort_unique()
+    for entry in own relevant {
+      match entry.occurrence {
+        InPlace => {
+          mut diagnostics.push(
+            place_package(
+              definition_id,
+              interface_diagnostics.PackageDiagnostic.AssociatedTypeInPlace(
+                member,
+                name: binding.name.copy(),
+                recursive: own entry.recursive,
+              ),
+            ),
+          )
+        }
+        FunctionParameter => {
+          mut diagnostics.push(
+            place_package(
+              definition_id,
+              interface_diagnostics.PackageDiagnostic.AssociatedFunctionParameter(
+                member,
+                name: binding.name.copy(),
+                recursive: own entry.recursive,
+              ),
+            ),
+          )
+        }
+        Indirect => {}
+      }
+    }
+  }
+  Ok(own diagnostics)
+}

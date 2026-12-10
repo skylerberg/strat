@@ -1,0 +1,1759 @@
+use prover.tree
+use prover.diagnostics
+use prover.encoding
+use prover.logic
+use standard_library.well_known
+use support.language
+use type_checker.core
+use type_checker.names
+use type_checker.types
+
+type LoopStart(costs: LoopCosts, preserved: PreservedValidity)
+
+type LoopBodyExits(ends: List[SymbolicState], breaks: List[SymbolicState])
+
+type CountedLoopBounds(since: QueryMark, normal_count: logic.Term, break_count: logic.Term)
+
+fn is_valid_index(arena: mut logic.Arena, index: logic.Term, bound: logic.Term) -> logic.Term
+  uses Panic
+{
+  let nonneg = logic.less_equal(mut arena, logic.zero_term(), right: index)
+  let below = logic.less(mut arena, index, right: bound)
+  logic.and(mut arena, nonneg, right: below)
+}
+
+fn find_loop_clause_condition(clause: tree.LoopClause) -> List[types.BoundCondition] {
+  match clause {
+    Invariant(clause: invariant_formula, ..) => invariant_formula.when.copy()
+    Decreases(measures) => match measures.first() {
+      Some(measure) => measure.when.copy()
+      None => []
+    }
+    Cost(cost_item) => cost_item.when.copy()
+  }
+}
+
+fn keep_holding_loop_clauses(
+  undecided_conditions: mut UndecidedConditions,
+  context: ProverContext,
+  bound_conditions: List[types.BoundCondition],
+  current: names.DefinitionId,
+  clauses: List[tree.LoopClause],
+) -> List[tree.LoopClause]
+  uses Panic, RunForever
+{
+  var kept: List[tree.LoopClause] = []
+  for clause in clauses {
+    if condition_holds_here(
+      mut undecided_conditions,
+      context,
+      bound_conditions,
+      current,
+      find_loop_clause_condition(clause),
+    ) {
+      mut kept.push(clause.copy())
+    }
+  }
+  kept
+}
+
+fn check_loop_invariant(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  invariant_formula: tree.Formula,
+  reason: tree.GhostReason,
+  moment: diagnostics.Moment,
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  let evaluated = read_specification(
+    mut query,
+    context,
+    environment,
+    scope,
+    symbolic_state,
+    invariant_formula,
+    Some(invariant_formula.when),
+  )?
+  oblige_ghost_check(
+    mut query,
+    environment.gate,
+    scope,
+    symbolic_state.condition,
+    reason,
+    written_check: LocatedObligation(
+      origin: invariant_formula.origin,
+      obligation: diagnostics.Obligation.LoopInvariant(
+        clause: quote_origin(scope.source, invariant_formula.origin),
+        moment: moment,
+      ),
+    ),
+    goal: evaluated,
+    moment: Some(moment),
+    holds_when: Some(invariant_formula.when),
+  )
+  Ok(Unit)
+}
+
+fn check_loop_clauses(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  clauses: List[tree.LoopClause],
+  moment: diagnostics.Moment,
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  for clause in clauses {
+    match clause {
+      Invariant(clause: invariant_formula, reason) =>
+        check_loop_invariant(mut query, context, environment, scope, symbolic_state, invariant_formula, reason, moment)?
+      Decreases(measures) => {
+        for measure in measures {
+          check_formula_defined(mut query, context, environment, scope, symbolic_state, measure.when, measure)?
+        }
+      }
+      Cost(_) => {}
+    }
+  }
+  Ok(Unit)
+}
+
+fn assume_loop_invariants(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  clauses: List[tree.LoopClause],
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  let quiet_scope = without_obligations(scope.copy())
+  for invariant_formula in list_loop_invariants(clauses) {
+    let evaluated = read_specification(
+      mut query,
+      context,
+      environment,
+      scope: quiet_scope,
+      symbolic_state: symbolic_state,
+      formula: invariant_formula,
+    )?
+    assume_fact(mut query.arena, mut query.facts, scope.quantifiers.bound, symbolic_state.condition, evaluated)
+  }
+  Ok(Unit)
+}
+
+fn assume_measure_progress(
+  query: mut Query,
+  quantifiers: QuantifierScope,
+  head_condition: logic.Term,
+  iterations: logic.Term,
+  on_entry: logic.Term,
+  at_head: logic.Term,
+)
+  uses Panic, RunForever
+{
+  let last = declare_fresh(mut query, quantifiers.binders, label: "last", sort: logic.int_sort())
+  let zero_iters = logic.equal(mut query.arena, iterations, right: logic.zero_term())
+  let at_most_entry = logic.less_equal(mut query.arena, at_head, right: on_entry)
+  let first_branch = logic.implies(mut query.arena, zero_iters, conclusion: at_most_entry)
+  let positive_iters = logic.greater_equal(mut query.arena, iterations, right: logic.one_term())
+  let last_nonneg = logic.less_equal(mut query.arena, logic.zero_term(), right: last)
+  let prev_iters = logic.subtract(mut query.arena, iterations, right: logic.one_term())
+  let prev_plus_last = logic.add(mut query.arena, prev_iters, right: last)
+  let within_entry = logic.less_equal(mut query.arena, prev_plus_last, right: on_entry)
+  let strictly_less = logic.less(mut query.arena, at_head, right: last)
+  let progress_conj = logic.conjunction(mut query.arena, [last_nonneg, within_entry, strictly_less])
+  let second_branch = logic.implies(mut query.arena, positive_iters, conclusion: progress_conj)
+  let fact = logic.and(mut query.arena, first_branch, right: second_branch)
+  assume_fact(
+    mut query.arena,
+    mut query.facts,
+    quantifiers.bound,
+    path_condition: head_condition,
+    term: fact,
+  )
+}
+
+fn declare_visited(
+  query: mut Query,
+  quantifiers: QuantifierScope,
+  path_condition: logic.Term,
+  element: types.Type,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let visited = declare_fresh(
+    mut query,
+    quantifiers.binders,
+    label: "parts",
+    sort: encoding.sort_of(mut query.arena, encoding.make_sequence_type(element)),
+  )
+  let visited_len = make_sequence_length(mut query.arena, element, term: visited)
+  let len_nonneg = logic.greater_equal(mut query.arena, visited_len, right: logic.zero_term())
+  assume_fact(
+    mut query.arena,
+    mut query.facts,
+    quantifiers.bound,
+    path_condition,
+    len_nonneg,
+  )
+  visited
+}
+
+fn names_visited_in_clauses(clauses: List[tree.LoopClause]) -> Bool {
+  clauses.any(fn(loop_clause) {
+    match loop_clause {
+      Invariant(clause: invariant_formula, ..) => mentions_visited(invariant_formula)
+      Decreases(measures) => measures.any(fn(measure) { mentions_visited(measure) })
+      Cost(cost_item) => mentions_visited(cost_item.bound.formula())
+    }
+  })
+}
+
+fn assume_visited_is_a_prefix(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  bound: List[logic.Symbol],
+  path_condition: logic.Term,
+  element: types.Type,
+  visited: logic.Term,
+  entry_model: logic.Term,
+  model: logic.Term,
+)
+  uses Panic, RunForever
+{
+  let position = query_make_fresh_name(mut query.arena, mut query.fresh, label: "position")
+  let index_term = mut query.arena.symbol_term(position)
+  let visited_len = make_sequence_length(mut query.arena, element, term: visited)
+  let model_len = make_sequence_length(mut query.arena, element, term: model)
+  let entry_len = make_sequence_length(mut query.arena, element, term: entry_model)
+  let ahead_index = logic.add(mut query.arena, visited_len, right: index_term)
+  if
+    index_sequence(mut query, context, environment, element, term: visited, index: index_term) is Some(visited_value)
+      && index_sequence(
+        mut query,
+        context,
+        environment,
+        element,
+        term: entry_model,
+        index: index_term,
+      ) is Some(entry_value)
+      && index_sequence(
+        mut query,
+        context,
+        environment,
+        element,
+        term: model,
+        index: index_term,
+      ) is Some(remaining_value)
+      && index_sequence(
+        mut query,
+        context,
+        environment,
+        element,
+        term: entry_model,
+        index: ahead_index,
+      ) is Some(entry_value_ahead)
+  {
+    let total_len = logic.add(mut query.arena, visited_len, right: model_len)
+    let len_eq = logic.equal(mut query.arena, total_len, right: entry_len)
+    let valid_visited = is_valid_index(mut query.arena, index_term, bound: visited_len)
+    let visited_eq = logic.equal(mut query.arena, visited_value, right: entry_value)
+    let visited_body = logic.implies(mut query.arena, valid_visited, conclusion: visited_eq)
+    let visited_forall = logic.make_forall(
+      mut query.arena,
+      [logic.BoundVariable(symbol: position, sort: logic.int_sort())],
+      trigger: [],
+      body: visited_body,
+    )
+    let valid_model = is_valid_index(mut query.arena, index_term, bound: model_len)
+    let remaining_eq = logic.equal(mut query.arena, remaining_value, right: entry_value_ahead)
+    let model_body = logic.implies(mut query.arena, valid_model, conclusion: remaining_eq)
+    let model_forall = logic.make_forall(
+      mut query.arena,
+      [logic.BoundVariable(symbol: position, sort: logic.int_sort())],
+      trigger: [],
+      body: model_body,
+    )
+    let fact = logic.conjunction(mut query.arena, [len_eq, visited_forall, model_forall])
+    assume_fact(
+      mut query.arena,
+      mut query.facts,
+      bound: bound,
+      path_condition: path_condition,
+      term: fact,
+    )
+    assume_extensional(
+      mut query,
+      context,
+      environment,
+      bound: bound,
+      path_condition: path_condition,
+      value_type: encoding.make_sequence_type(element),
+      left: visited,
+      right: entry_model,
+    )
+  }
+}
+
+fn oblige_next_gives_the_model(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  quantifiers: QuantifierScope,
+  makes_obligations: Bool,
+  available: types.CapabilitySet,
+  obligation_condition: List[types.BoundCondition],
+  after_condition: logic.Term,
+  location: diagnostics.Location,
+  element: types.Type,
+  has_another: logic.Term,
+  pulled: logic.Term,
+  model: logic.Term,
+  model_after: logic.Term,
+)
+  uses Panic, RunForever
+{
+  let position = query_make_fresh_name(mut query.arena, mut query.fresh, label: "position")
+  let index_term = mut query.arena.symbol_term(position)
+  let model_len = make_sequence_length(mut query.arena, element, term: model)
+  let after_len = make_sequence_length(mut query.arena, element, term: model_after)
+  let next_index = logic.add(mut query.arena, index_term, right: logic.one_term())
+  if
+    index_sequence(mut query, context, environment, element, term: model, index: logic.zero_term()) is Some(first)
+      && index_sequence(
+        mut query,
+        context,
+        environment,
+        element,
+        term: model_after,
+        index: index_term,
+      ) is Some(value_after)
+      && index_sequence(
+        mut query,
+        context,
+        environment,
+        element,
+        term: model,
+        index: next_index,
+      ) is Some(value_ahead)
+  {
+    let len_pos = logic.greater(mut query.arena, model_len, right: logic.zero_term())
+    let pulled_eq = logic.equal(mut query.arena, pulled, right: first)
+    let after_plus_one = logic.add(mut query.arena, after_len, right: logic.one_term())
+    let len_step = logic.equal(mut query.arena, after_plus_one, right: model_len)
+    let valid_after = is_valid_index(mut query.arena, index_term, bound: after_len)
+    let shifted_eq = logic.equal(mut query.arena, value_after, right: value_ahead)
+    let shifted_body = logic.implies(mut query.arena, valid_after, conclusion: shifted_eq)
+    let shifted_forall = logic.make_forall(
+      mut query.arena,
+      [logic.BoundVariable(symbol: position, sort: logic.int_sort())],
+      trigger: [],
+      body: shifted_body,
+    )
+    let has_another_conj = logic.conjunction(mut query.arena, [len_pos, pulled_eq, len_step, shifted_forall])
+    let has_another_branch = logic.implies(mut query.arena, has_another, conclusion: has_another_conj)
+    let not_another = logic.not(mut query.arena, has_another)
+    let empty_model = logic.equal(mut query.arena, model_len, right: logic.zero_term())
+    let done_branch = logic.implies(mut query.arena, not_another, conclusion: empty_model)
+    let goal = logic.and(mut query.arena, has_another_branch, right: done_branch)
+    oblige(
+      mut query,
+      environment.gate,
+      quantifiers,
+      makes_obligations,
+      available,
+      obligation_condition,
+      state_condition: after_condition,
+      location: location,
+      obligation: diagnostics.Obligation.VisitedOutOfOrder,
+      goal: goal,
+    )
+  }
+}
+
+fn finish_loop(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  entry_locals: Map[LocalKey, logic.Term],
+  head_scope: SymbolicScope,
+  through_scope: SymbolicScope,
+  at: core.Origin,
+  clauses: List[tree.LoopClause],
+  measure: Option[LoopMeasure],
+  start: mut LoopStart,
+  head: SymbolicState,
+  path_condition: logic.Term,
+  iterations: Option[logic.Term],
+  iteration_bounds: List[logic.Term],
+  most: List[logic.Term],
+  ends: List[SymbolicState],
+  breaks: List[SymbolicState],
+  normal_exit: Option[SymbolicState],
+  with_through: (fn(mut Query, SymbolicState) -> Result[SymbolicState, UnsupportedError] uses generic Granted),
+  check_end: (fn(mut Query, SymbolicState) -> Result[Unit, UnsupportedError] uses generic Granted),
+  finish_normal: (fn(mut Query, SymbolicState) -> Result[Option[SymbolicState], UnsupportedError] uses generic Granted),
+  counted: Option[CountedLoopBounds] = None,
+  restore_for_scope: Bool = false,
+) -> Result[Option[SymbolicState], UnsupportedError]
+  uses Panic, RunForever, generic Granted
+{
+  let location = locate_source(scope.source, at)
+  var through_ends: List[SymbolicState] = []
+  for end_state in ends {
+    mut through_ends.push(with_through(mut query, end_state)?)
+  }
+  var through_breaks: List[SymbolicState] = []
+  for break_state in breaks {
+    mut through_breaks.push(with_through(mut query, break_state)?)
+  }
+  check_loop_iterations(
+    mut query,
+    context,
+    environment,
+    at,
+    through_scope,
+    head,
+    mut start.costs,
+    iterations,
+    iteration_bounds,
+    path_condition,
+    through_ends,
+    through_breaks,
+  )?
+  for index in 0..ends.length() {
+    if index >= through_ends.length() {
+      break
+    }
+    let end_state = ends[index]
+    let through = through_ends[index]
+    check_loop_clauses(mut query, context, environment, through_scope, symbolic_state: through, clauses: clauses, moment: diagnostics.Moment.AfterIteration)?
+    check_preserved_validity(mut query, context, environment, scope, end_state, location, start.preserved)?
+    check_loop_measure(mut query, context, environment, through_scope, symbolic_state: through, location: location, measure: measure)?
+    check_end(mut query, end_state)?
+  }
+  var exits: List[SymbolicState] = []
+  if normal_exit is Some(exit_state) {
+    let left_normal = match counted {
+      Some(counted_bounds) =>
+        leave_counted_loop_costs(
+          mut query,
+          context,
+          environment,
+          head_scope,
+          clause_at: head,
+          exit_state: exit_state,
+          loop_costs: start.costs,
+          iterations: iterations,
+          most_list: most,
+          count: counted_bounds.normal_count,
+          since: counted_bounds.since,
+        )?
+      None => leave_loop_costs(mut query, context, environment, head_scope, clause_at: head, exit_state: exit_state, loop_costs: start.costs, iterations: iterations, most_list: most)?
+    }
+    if finish_normal(mut query, left_normal)? is Some(finished) {
+      mut exits.push(own finished)
+    }
+  }
+  let next_iterations = match iterations {
+    Some(count) => Some(logic.add(mut query.arena, count, right: logic.one_term()))
+    None => None
+  }
+  for left_at in through_breaks {
+    let left_break = match counted {
+      Some(counted_bounds) =>
+        leave_counted_loop_costs(
+          mut query,
+          context,
+          environment,
+          through_scope,
+          clause_at: left_at,
+          exit_state: left_at,
+          loop_costs: start.costs,
+          iterations: next_iterations,
+          most_list: most,
+          count: counted_bounds.break_count,
+          since: counted_bounds.since,
+        )?
+      None =>
+        leave_loop_costs(
+          mut query,
+          context,
+          environment,
+          through_scope,
+          clause_at: left_at,
+          exit_state: left_at,
+          loop_costs: start.costs,
+          iterations: next_iterations,
+          most_list: most,
+        )?
+    }
+    mut exits.push(own left_break)
+  }
+  if restore_for_scope {
+    leave_loop_scope(mut query, context, environment, scope, entry_locals, own exits)
+  } else {
+    join_states(mut query, context, environment, scope, own exits)
+  }
+}
+
+fn list_loop_invariants(clauses: List[tree.LoopClause]) -> List[tree.Formula] {
+  clauses.filter_map(fn(loop_clause) {
+    match loop_clause {
+      Invariant(clause, ..) => Some(clause.copy())
+      Decreases(_) | Cost(_) => None
+    }
+  })
+}
+
+fn read_iteration_exits(
+  query: mut Query,
+  run: mut ReaderRun,
+  havoc_other_iterations: (fn(mut Query, SymbolicState) -> Result[SymbolicState, UnsupportedError] uses generic Granted),
+  read: (fn(mut Query, mut ReaderRun) -> Result[Option[SymbolicState], UnsupportedError] uses generic Granted),
+) -> Result[LoopBodyExits, UnsupportedError]
+  uses generic Granted
+{
+  let collected = collect_reader_exits(mut query, mut run, read)?
+  var ends: List[SymbolicState] = []
+  var breaks: List[SymbolicState] = []
+  for exit in own collected.exits {
+    match own exit {
+      Continues(symbolic_state) => mut ends.push(own symbolic_state)
+      Breaks(symbolic_state) => mut breaks.push(havoc_other_iterations(mut query, symbolic_state)?)
+      Returns(returned) => {
+        let updated = havoc_other_iterations(mut query, returned.symbolic_state)?
+        leave_reader(
+          mut run,
+          ReaderExit.Returns(
+            exit: FunctionExit(
+              symbolic_state: own updated,
+              returned: returned.returned,
+              return_origin: returned.return_origin,
+            ),
+          ),
+        )
+      }
+    }
+  }
+  if own collected.reached is Some(ended) {
+    mut ends.push(own ended)
+  }
+  Ok(LoopBodyExits(ends: own ends, breaks: own breaks))
+}
+
+fn find_while_comparison(
+  condition: tree.Expr,
+  lambdas: List[tree.Body],
+) -> LoopMeasureSource
+  uses Panic
+{
+  match condition.kind {
+    Operator(Compare(comparison, left, right)) => LoopMeasureSource.ComparisonMeasure(
+      comparison,
+      left: left.copy(),
+      right: right.copy(),
+      lambdas: lambdas.copy(),
+    )
+    Operator(Connective(connective: And, left, ..)) => find_while_comparison(left, lambdas)
+    _ => Panic.crash("Prover: the comparison that measures a `while` loop is missing from its condition")
+  }
+}
+
+fn read_while(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  statement: tree.Statement,
+  loop_info: tree.Loop,
+  condition: tree.Expr,
+  body: tree.Block,
+  has_implicit_measure: Bool,
+) -> Result[Bool, UnsupportedError]
+  uses Panic, RunForever
+{
+  let clauses = keep_holding_loop_clauses(
+    mut query.undecided,
+    context,
+    environment.gate.condition,
+    environment.current,
+    loop_info.clauses,
+  )
+  let changed = resolve_changed_parts(
+    context.interface_table,
+    environment.bounds,
+    scope.source,
+    scope.substitution,
+    symbolic_state,
+    tree.list_changed_places_in_statement(
+      statement,
+      list_modified: fn(callee, position) { list_scope_modified_parts(context, scope.substitution, callee, position) },
+    ),
+    assigned_ghosts: tree.list_assigned_ghosts_in_statement(statement),
+  )
+  check_loop_clauses(mut query, context, environment, scope, symbolic_state, clauses, moment: diagnostics.Moment.OnEntry)?
+  let loop_costs = enter_loop_costs(mut query, context, environment, scope, symbolic_state, entry: symbolic_state, clauses: clauses, changed: changed)?
+  let havocked = havoc_parts(mut query, context, environment, scope, symbolic_state, changed)?
+  var start = LoopStart(costs: own loop_costs, preserved: havocked.preserved.copy())
+  var base_head = own havocked.symbolic_state
+  bind_aliased_parts(mut query, context, environment, scope, mut base_head)?
+  let iterations = declare_loop_iterations(mut query, scope.quantifiers, base_head.condition, start.costs)
+  let head = enter_loop_head_costs(mut query, context, environment, scope, base_head, start.costs, iterations)?
+  assume_loop_invariants(mut query, context, environment, scope, symbolic_state: head, clauses: clauses)?
+  var tested_state = head.copy()
+  let condition_scope = push_lexical_scope(mut run)
+  let tested_term = read_expr(mut query, context, environment, scope, symbolic_state: mut tested_state, run: mut run, expr: condition)?
+  let condition_locals = pop_lexical_scope(mut run, condition_scope)
+  let entered = match tested_term {
+    Some(cond_term) => {
+      var entered_state = restrict_state(mut query.arena, tested_state.copy(), cond_term)
+      spend_loop_step(mut query.arena, mut entered_state.spent)
+      Some(own entered_state)
+    }
+    None => None
+  }
+  let body_exits = match entered {
+    Some(entered_state) =>
+      read_iteration_exits(
+        mut query,
+        mut run,
+        havoc_other_iterations: fn(_: mut Query, exit_state: SymbolicState) { Ok(exit_state.copy()) },
+        read: fn(inner_query: mut Query, inner_run: mut ReaderRun) {
+          var body_state = entered_state.copy()
+          let collected = collect_reader_exits(
+            mut inner_query,
+            mut inner_run,
+            read: fn(q: mut Query, r: mut ReaderRun) modifies body_state {
+              read_block_statements_only(mut q, context, environment, scope, mut body_state, mut r, body)
+            },
+          )?
+          for exit in collected.exits {
+            let closed_exit = map_reader_exit_result(
+              exit,
+              update: fn(exit_state: SymbolicState) modifies inner_query {
+                var updated = exit_state.copy()
+                close_scope_locals(mut inner_query, context, environment, scope, mut updated, condition_locals)?
+                Ok(own updated)
+              },
+            )?
+            leave_reader(mut inner_run, own closed_exit)
+          }
+          if collected.reached {
+            close_scope_locals(mut inner_query, context, environment, scope, mut body_state, condition_locals)?
+            Ok(Some(own body_state))
+          } else {
+            Ok(None)
+          }
+        },
+      )?
+    None => LoopBodyExits(ends: [], breaks: [])
+  }
+  let inside = match entered {
+    Some(entered_state) => entered_state.copy()
+    None => restrict_state(mut query.arena, head.copy(), condition: logic.false_term())
+  }
+  let implicit_measure = if has_implicit_measure {
+    Some(find_while_comparison(condition, run.lambdas))
+  } else {
+    None
+  }
+  let measure = read_loop_measure(mut query, context, environment, clauses, scope, head, implicit_measure)?
+  require_loop_measure(
+    mut query,
+    environment.gate,
+    scope.quantifiers,
+    scope.makes_obligations,
+    scope.terminates,
+    scope.available,
+    scope.obligation_condition,
+    state_condition: head.condition,
+    location: locate_source(scope.source, loop_info.origin),
+    loop_name: "a `while` loop",
+    is_measured: measure is Some(_),
+  )
+  var iteration_bounds: List[logic.Term] = []
+  if measure is Some(loop_measure) && iterations is Some(iter_term) {
+    let entry_measures = evaluate_loop_measure(
+      mut query,
+      context,
+      environment,
+      scope,
+      at: symbolic_state,
+      source: loop_measure.source,
+    )?
+    if loop_measure.at_head.length() == 1 && entry_measures.length() == 1 {
+      assume_measure_progress(
+        mut query,
+        scope.quantifiers,
+        head.condition,
+        iterations: iter_term,
+        on_entry: entry_measures[0],
+        at_head: loop_measure.at_head[0],
+      )
+      mut iteration_bounds.push(logic.add(mut query.arena, entry_measures[0], right: logic.one_term()))
+    }
+  }
+  var most: List[logic.Term] = []
+  for bound in iteration_bounds {
+    mut most.push(logic.at_least_zero(mut query.arena, bound))
+  }
+  let normal_exit = match tested_term {
+    Some(cond_term) => {
+      Some(restrict_state(mut query.arena, own tested_state, logic.not(mut query.arena, cond_term)))
+    }
+    None => None
+  }
+  match finish_loop(
+    mut query,
+    context,
+    environment,
+    scope,
+    symbolic_state.store.locals,
+    head_scope: scope,
+    through_scope: scope,
+    at: loop_info.origin,
+    clauses: clauses,
+    measure: measure,
+    start: mut start,
+    head: head,
+    path_condition: inside.condition,
+    iterations: iterations,
+    iteration_bounds: iteration_bounds,
+    most: most,
+    ends: body_exits.ends,
+    breaks: body_exits.breaks,
+    normal_exit: normal_exit,
+    with_through: fn(_: mut Query, exit_state: SymbolicState) {
+      Ok(exit_state.copy())
+    },
+    check_end: fn(_: mut Query, _: SymbolicState) {
+      Ok(Unit)
+    },
+    finish_normal: fn(normal_query: mut Query, exit_state: SymbolicState) {
+      var normal_state = exit_state.copy()
+      close_scope_locals(mut normal_query, context, environment, scope, mut normal_state, condition_locals)?
+      Ok(Some(own normal_state))
+    },
+  )? {
+    Some(after) => {
+      symbolic_state = own after
+      Ok(true)
+    }
+    None => Ok(false)
+  }
+}
+
+type ElementsLoopInfo(
+  count: tree.Expr,
+  position: tree.Pattern,
+  element: tree.Place,
+  collection: tree.Place,
+  mode: language.Mode,
+)
+
+fn read_for(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  statement: tree.Statement,
+  loop_info: tree.Loop,
+  pattern: tree.Pattern,
+  iteration: tree.Iteration,
+  body: tree.Block,
+) -> Result[Bool, UnsupportedError]
+  uses Panic, RunForever
+{
+  if loop_info.schedule is Concurrent {
+    check_ruled_out_uses(
+      mut query,
+      context,
+      environment.current,
+      environment.gate,
+      scope,
+      symbolic_state.condition,
+      loop_info.origin,
+      uses_set: types.make_capability_set([
+        types.Capability.Capability(definition: names.make_well_known_id(well_known.Item.Tasks)),
+      ]),
+    )
+  }
+  let clauses = keep_holding_loop_clauses(
+    mut query.undecided,
+    context,
+    environment.gate.condition,
+    environment.current,
+    loop_info.clauses,
+  )
+  let loop_lambdas = run.lambdas.copy()
+  let elements: Option[ElementsLoopInfo] = match iteration {
+    Elements(count, position, element, collection, mode) => Some(
+      ElementsLoopInfo(
+        count: count.copy(),
+        position: position.copy(),
+        element: element.copy(),
+        collection: collection.copy(),
+        mode,
+      ),
+    )
+    IntegerRange(..) | Cursor(..) => None
+  }
+  let has_invariant_count = match elements {
+    Some(elements_info) => elements_info.mode is Mut
+    None => false
+  }
+  let read_count_at: (fn(mut Query, SymbolicScope, SymbolicState) -> Result[Option[logic.Term], UnsupportedError] uses Panic, RunForever) =
+    fn(count_query: mut Query, count_scope: SymbolicScope, at: SymbolicState) {
+      if has_invariant_count && elements is Some(elements_info) {
+        var count_run = make_reader_run(loop_lambdas)
+        var count_state = clear_spent(at.copy())
+        let evaluated = read_value_expr(
+          mut count_query,
+          context,
+          environment,
+          count_scope,
+          mut count_state,
+          mut count_run,
+          elements_info.count,
+        )?
+        Ok(Some(evaluated))
+      } else {
+        Ok(None)
+      }
+    }
+  let bind_position_or_element: (fn(mut Query, SymbolicScope, SymbolicState, logic.Term) -> Result[SymbolicState, UnsupportedError] uses Panic, RunForever) =
+    fn(bind_query: mut Query, bind_scope: SymbolicScope, target_state: SymbolicState, value: logic.Term) {
+      var bind_run = make_reader_run(loop_lambdas)
+      var current = target_state.copy()
+      let target_pattern = match elements {
+        Some(elements_info) => elements_info.position.copy()
+        None => pattern.copy()
+      }
+      let value_type = substitute_type(
+        bind_scope.substitution,
+        context.interface_table,
+        environment.bounds,
+        target_pattern.pattern_type,
+      )
+      let scrutinee = MatchScrutinee(term: value, value_type: own value_type, place: None)
+      let _ = match_pattern(
+        mut bind_query,
+        context,
+        environment,
+        bind_scope,
+        mut current,
+        mut bind_run,
+        target_pattern,
+        scrutinee,
+      )?
+      Ok(own current)
+    }
+  let run_loop_body: (fn(mut Query, SymbolicState, mut ReaderRun, logic.Term) -> Result[LoopBodyExits, UnsupportedError] uses Panic, RunForever) =
+    fn(
+      body_query: mut Query,
+      inside: SymbolicState,
+      body_run: mut ReaderRun,
+      step_value: logic.Term,
+    ) {
+      let concurrent_changed = if loop_info.schedule is Concurrent {
+        resolve_changed_parts(
+          context.interface_table,
+          environment.bounds,
+          scope.source,
+          scope.substitution,
+          inside,
+          tree.list_changed_places_in_statement(
+            statement,
+            list_modified: fn(callee, position) { list_scope_modified_parts(context, scope.substitution, callee, position) },
+          ),
+          assigned_ghosts: tree.list_assigned_ghosts_in_statement(statement),
+        )
+      } else {
+        []
+      }
+      read_iteration_exits(
+        mut body_query,
+        mut body_run,
+        havoc_other_iterations: fn(havoc_query: mut Query, exited: SymbolicState) {
+          if loop_info.schedule is Concurrent {
+            let forgotten = forget_changes(mut havoc_query, context, environment, scope, symbolic_state: exited, changed: concurrent_changed)?
+            if read_count_at(mut havoc_query, scope, forgotten)? is Some(forgotten_count)
+              && read_count_at(mut havoc_query, scope, exited)? is Some(exited_count)
+            {
+              assume_fact(
+                mut havoc_query.arena,
+                mut havoc_query.facts,
+                bound: scope.quantifiers.bound,
+                path_condition: forgotten.condition,
+                term: logic.equal(mut havoc_query.arena, forgotten_count, right: exited_count),
+              )
+            }
+            Ok(own forgotten)
+          } else {
+            Ok(exited.copy())
+          }
+        },
+        read: fn(inner_query: mut Query, inner_run: mut ReaderRun) {
+          var body_state = inside.copy()
+          let iter_scope = push_lexical_scope(mut inner_run)
+          let collected = collect_reader_exits(
+            mut inner_query,
+            mut inner_run,
+            read: fn(q: mut Query, r: mut ReaderRun) modifies body_state {
+              match elements {
+                Some(elements_info) => {
+                  let pos_type = substitute_type(
+                    scope.substitution,
+                    context.interface_table,
+                    environment.bounds,
+                    elements_info.position.pattern_type,
+                  )
+                  let pos_scrutinee = MatchScrutinee(term: step_value, value_type: own pos_type, place: None)
+                  let _ = match_pattern(mut q, context, environment, scope, mut body_state, mut r, elements_info.position, pos_scrutinee)?
+                  let Some(resolved_elem) = resolve_place(mut q, context, environment, scope, mut body_state, mut r, elements_info.element)? else {
+                    return Ok(false)
+                  }
+                  let elem_term = read_aliased_place(mut q, context, environment, scope, body_state, resolved_elem)?
+                  let elem_type = compute_resolved_place_type(scope.substitution, context.interface_table, environment.bounds, resolved_elem)
+                  let elem_scrutinee = MatchScrutinee(term: elem_term, value_type: own elem_type, place: Some(own resolved_elem))
+                  let _ = match_pattern(mut q, context, environment, scope, mut body_state, mut r, pattern, elem_scrutinee)?
+                  bind_aliased_parts(mut q, context, environment, scope, mut body_state)?
+                }
+                None => {
+                  let elem_type = substitute_type(
+                    scope.substitution,
+                    context.interface_table,
+                    environment.bounds,
+                    pattern.pattern_type,
+                  )
+                  let scrutinee = MatchScrutinee(term: step_value, value_type: own elem_type, place: None)
+                  let _ = match_pattern(mut q, context, environment, scope, mut body_state, mut r, pattern, scrutinee)?
+                  bind_aliased_parts(mut q, context, environment, scope, mut body_state)?
+                }
+              }
+              read_block_statements_only(mut q, context, environment, scope, mut body_state, mut r, body)
+            },
+          )?
+          let iter_locals = pop_lexical_scope(mut inner_run, iter_scope)
+          for exit in collected.exits {
+            let closed_exit = map_reader_exit_result(
+              exit,
+              update: fn(exit_state: SymbolicState) modifies inner_query {
+                var updated = exit_state.copy()
+                close_scope_locals(mut inner_query, context, environment, scope, mut updated, iter_locals)?
+                Ok(own updated)
+              },
+            )?
+            leave_reader(mut inner_run, own closed_exit)
+          }
+          if collected.reached {
+            close_scope_locals(mut inner_query, context, environment, scope, mut body_state, iter_locals)?
+            Ok(Some(own body_state))
+          } else {
+            Ok(None)
+          }
+        },
+      )
+    }
+  let ended = match iteration {
+    Cursor(cursor, next, next_origin) => {
+      reject_recursion_through_higher_order_argument(
+        mut query,
+        context,
+        environment,
+        scope,
+        symbolic_state.condition,
+        locate_source(scope.source, next_origin),
+        tree.EdgeSite.CallSite(origin: next_origin, callee: next.copy(), call: None),
+      )
+      let Some(resolved_cursor) = resolve_place(mut query, context, environment, scope, mut symbolic_state, mut run, cursor)? else {
+        return Ok(false)
+      }
+      let resolved_next = resolve_tree_callee(mut query.callees, mut query.undecided, context, environment, scope.substitution, next)
+      prove_cursor_loop(
+        mut query,
+        context,
+        environment,
+        scope,
+        symbolic_state,
+        mut run,
+        statement,
+        loop_at: loop_info.origin,
+        clauses: clauses,
+        element_type: pattern.pattern_type,
+        cursor_place: resolved_cursor,
+        next_callee: resolved_next,
+        next_origin: next_origin,
+        run_body: run_loop_body,
+      )?
+    }
+    IntegerRange(start, stop, is_inclusive) => {
+      let Some(low) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, start)? else {
+        return Ok(false)
+      }
+      let Some(high) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, stop)? else {
+        return Ok(false)
+      }
+      prove_range_loop(
+        mut query,
+        context,
+        environment,
+        scope,
+        symbolic_state,
+        mut run,
+        statement,
+        loop_info.origin,
+        clauses,
+        pattern.pattern_type,
+        elements: None,
+        low: low,
+        high: high,
+        inclusive: is_inclusive,
+        read_count_at: read_count_at,
+        bind_element: bind_position_or_element,
+        run_body: run_loop_body,
+      )?
+    }
+    Elements(count, ..) => {
+      let Some(high) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, count)? else {
+        return Ok(false)
+      }
+      prove_range_loop(
+        mut query,
+        context,
+        environment,
+        scope,
+        symbolic_state,
+        mut run,
+        statement,
+        loop_info.origin,
+        clauses,
+        pattern.pattern_type,
+        elements,
+        low: logic.zero_term(),
+        high: high,
+        inclusive: false,
+        read_count_at: read_count_at,
+        bind_element: bind_position_or_element,
+        run_body: run_loop_body,
+      )?
+    }
+  }
+  match own ended {
+    Some(after) => {
+      symbolic_state = own after
+      if loop_info.schedule is Concurrent {
+        spend_wait_for_tasks(mut query, scope.quantifiers, symbolic_state.condition, mut symbolic_state.spent)
+      }
+      Ok(true)
+    }
+    None => Ok(false)
+  }
+}
+
+fn prove_cursor_loop(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  run: mut ReaderRun,
+  statement: tree.Statement,
+  loop_at: core.Origin,
+  clauses: List[tree.LoopClause],
+  element_type: types.Type,
+  cursor_place: ResolvedPlace,
+  next_callee: Callee,
+  next_origin: core.Origin,
+  run_body: (fn(mut Query, SymbolicState, mut ReaderRun, logic.Term) -> Result[LoopBodyExits, UnsupportedError] uses Panic, RunForever),
+) -> Result[Option[SymbolicState], UnsupportedError]
+  uses Panic, RunForever
+{
+  let location = locate_source(scope.source, loop_at)
+  let cursor_access = PassedPlace(place: cursor_place.copy())
+  let cursor_type = compute_resolved_place_type(scope.substitution, context.interface_table, environment.bounds, cursor_place)
+  let _ = read_passed_place(mut query, context, environment, scope, symbolic_state, cursor_access)?
+  let resolved_element_type = substitute_type(scope.substitution, context.interface_table, environment.bounds, element_type)
+  let find_cursor_model: (fn(mut Query, SymbolicState) -> Result[Option[logic.Term], UnsupportedError] uses Panic, RunForever) =
+    fn(model_query: mut Query, at: SymbolicState) {
+      if names_visited_in_clauses(clauses) {
+        let cursor_term = read_passed_place(
+          mut model_query,
+          context,
+          environment,
+          scope,
+          symbolic_state: at,
+          passed: cursor_access,
+        )?
+        Ok(find_model_term(
+          mut model_query,
+          context,
+          environment,
+          value_type: substitute_type(scope.substitution, context.interface_table, environment.bounds, cursor_type),
+          term: cursor_term,
+          element: resolved_element_type,
+        ))
+      } else {
+        Ok(None)
+      }
+    }
+  let entry_model = find_cursor_model(mut query, symbolic_state)?
+  match next_callee.target {
+    DefinitionTarget(definition) if definition.trait_method is Some(_) => {}
+    DefinitionTarget(_) | FunctionValueTarget | IntrinsicTarget(..) =>
+      Panic.crash("Prover: a loop over `${types.show(context.declaration_table, cursor_type)}` pulls no `Cursor`")
+  }
+  let option_type = types.make_declared(
+    names.make_well_known_id(well_known.Item.Option),
+    [resolved_element_type.copy()],
+  )
+  let pulling = InvocationSite(origin: next_origin, site_type: option_type.copy())
+  let measures = find_written_measures(clauses)
+  require_loop_measure(
+    mut query,
+    environment.gate,
+    scope.quantifiers,
+    scope.makes_obligations,
+    scope.terminates,
+    scope.available,
+    scope.obligation_condition,
+    symbolic_state.condition,
+    location,
+    loop_name: "a loop over a cursor",
+    is_measured: measures is Some(_),
+  )
+  let empty_visited = make_empty_sequence(mut query, scope.quantifiers, symbolic_state.condition, resolved_element_type)
+  let entry_scope = with_visited(scope.copy(), empty_visited)
+  let entry_measure = match measures {
+    Some(measure_formulas) => {
+      let evaluated = read_measures_at(mut query, context, environment, entry_scope, symbolic_state, measure_formulas)?
+      if evaluated.length() == 1 {
+        Some(evaluated[0])
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+  let most = match entry_measure {
+    Some(measured) => {
+      [logic.at_least_zero(mut query.arena, logic.add(mut query.arena, measured, right: logic.one_term()))]
+    }
+    None => []
+  }
+  let changed_in = resolve_changed_parts(
+    context.interface_table,
+    environment.bounds,
+    scope.source,
+    scope.substitution,
+    symbolic_state,
+    tree.list_changed_places_in_statement(
+      statement,
+      list_modified: fn(callee, position) { list_scope_modified_parts(context, scope.substitution, callee, position) },
+    ),
+    assigned_ghosts: tree.list_assigned_ghosts_in_statement(statement),
+    also: [cursor_place.copy()],
+  )
+  check_loop_clauses(
+    mut query,
+    context,
+    environment,
+    entry_scope,
+    symbolic_state,
+    clauses: clauses,
+    moment: diagnostics.Moment.OnEntry,
+  )?
+  let loop_costs = enter_loop_costs(mut query, context, environment, entry_scope, symbolic_state, symbolic_state, clauses, changed_in)?
+  let havocked = havoc_parts(mut query, context, environment, scope, symbolic_state, changed_in)?
+  var start = LoopStart(costs: own loop_costs, preserved: havocked.preserved.copy())
+  var base_head = own havocked.symbolic_state
+  bind_aliased_parts(mut query, context, environment, scope, mut base_head)?
+  let before = declare_visited(mut query, scope.quantifiers, base_head.condition, element: resolved_element_type)
+  let count = make_sequence_length(mut query.arena, resolved_element_type, term: before)
+  let head_scope = with_visited(scope.copy(), before)
+  if entry_measure is Some(on_entry) && measures is Some(measure_formulas) {
+    let at_head_list = read_measures_at(mut query, context, environment, head_scope, base_head, measure_formulas)?
+    if at_head_list.length() == 1 {
+      assume_measure_progress(
+        mut query,
+        scope.quantifiers,
+        base_head.condition,
+        iterations: count,
+        on_entry: on_entry,
+        at_head: at_head_list[0],
+      )
+    }
+  }
+  if entry_model is Some(entry_model_term) && find_cursor_model(mut query, base_head)? is Some(model_term) {
+    assume_visited_is_a_prefix(
+      mut query,
+      context,
+      environment,
+      scope.quantifiers.bound,
+      base_head.condition,
+      resolved_element_type,
+      visited: before,
+      entry_model: entry_model_term,
+      model: model_term,
+    )
+  }
+  let iterations = Some(count)
+  let head = enter_loop_head_costs(mut query, context, environment, head_scope, base_head, start.costs, iterations)?
+  assume_loop_invariants(mut query, context, environment, head_scope, symbolic_state: head, clauses: clauses)?
+  let ended_mark = query_mark(query)
+  let cursor_term = read_passed_place(mut query, context, environment, head_scope, symbolic_state: head, passed: cursor_access)?
+  var after = head.copy()
+  let pulled = match apply_call(
+    mut query,
+    context,
+    environment,
+    head_scope,
+    symbolic_state: mut after,
+    site: pulling,
+    callee: next_callee,
+    through: None,
+    values: [
+      Passed(
+        position: 0,
+        mode: language.Mode.Mut,
+        origin: Some(next_origin),
+        passed_place: Some(cursor_access.copy()),
+        value_type: cursor_type.copy(),
+        term: cursor_term,
+        is_borrowed_capture: false,
+      ),
+    ],
+  )? {
+    Some(result) => result
+    None => Panic.crash("Prover: `Cursor.next` did not return")
+  }
+  let some_variant_index = types.well_known_variant_index(well_known.Variant.OptionSome)
+  let some_field_index = types.well_known_field_index(well_known.Field.OptionSomeValue)
+  let some_variant = Some(some_variant_index)
+  let some_ctor = encoding.make_constructor_symbol(mut query.arena, option_type, some_variant)
+  let has_another = mut query.arena.is_constructor(constructor: some_ctor, argument: pulled)
+  let inside_after = restrict_state(mut query.arena, after.copy(), has_another)
+  let element = project_field(
+    mut query,
+    context,
+    environment,
+    head_scope.quantifiers,
+    inside_after.condition,
+    value_type: option_type,
+    variant: some_variant,
+    field: some_field_index,
+    field_type: resolved_element_type,
+    term: pulled,
+  )
+  if find_cursor_model(mut query, head)? is Some(model)
+    && find_cursor_model(mut query, after)? is Some(model_after)
+  {
+    oblige_next_gives_the_model(
+      mut query,
+      context,
+      environment,
+      head_scope.quantifiers,
+      head_scope.makes_obligations,
+      head_scope.available,
+      head_scope.obligation_condition,
+      after.condition,
+      location,
+      resolved_element_type,
+      has_another,
+      pulled: element,
+      model: model,
+      model_after: model_after,
+    )
+  }
+  let through = append_element(
+    mut query,
+    context,
+    environment,
+    head_scope.quantifiers,
+    inside_after.condition,
+    element: resolved_element_type,
+    shorter: before,
+    appended: element,
+  )
+  let through_scope = with_visited(scope.copy(), through)
+  let advance: (fn(mut Query, SymbolicState) -> Result[SymbolicState, UnsupportedError] uses Panic, RunForever) =
+    fn(adv_query: mut Query, target: SymbolicState) {
+      let now = read_passed_place(mut adv_query, context, environment, head_scope, symbolic_state: after, passed: cursor_access)?
+      var updated = target.copy()
+      let pending_checks = write_passed_place(mut adv_query, context, environment, head_scope, symbolic_state: mut updated, place_info: cursor_access, new_value: now)?
+      run_pending_element_checks(mut adv_query, context, environment, head_scope, after: updated, pending_checks: pending_checks)?
+      updated.spent = after.spent.copy()
+      Ok(own updated)
+    }
+  var inside = advance(mut query, restrict_state(mut query.arena, head.copy(), has_another))?
+  assume_valid(
+    mut query,
+    context,
+    environment,
+    head_scope,
+    path_condition: inside.condition,
+    value_type: resolved_element_type,
+    term: element,
+  )?
+  spend_loop_step(mut query.arena, mut inside.spent)
+  let body_exits = run_body(mut query, inside, mut run, element)?
+  let not_another = logic.not(mut query.arena, has_another)
+  let exit_head = restrict_state(mut query.arena, head.copy(), not_another)
+  let normal_exit = Some(advance(mut query, exit_head)?)
+  let loop_measure = read_loop_measure(mut query, context, environment, clauses, head_scope, head, implicit: None)?
+  let break_count = make_sequence_length(mut query.arena, resolved_element_type, term: through)
+  finish_loop(
+    mut query,
+    context,
+    environment,
+    scope,
+    symbolic_state.store.locals,
+    head_scope,
+    through_scope,
+    loop_at,
+    clauses,
+    loop_measure,
+    mut start,
+    head,
+    inside.condition,
+    iterations,
+    iteration_bounds: most,
+    most: most,
+    ends: body_exits.ends,
+    breaks: body_exits.breaks,
+    normal_exit: normal_exit,
+    with_through: fn(_: mut Query, exit_state: SymbolicState) {
+      Ok(exit_state.copy())
+    },
+    check_end: fn(_: mut Query, _: SymbolicState) {
+      Ok(Unit)
+    },
+    finish_normal: fn(_: mut Query, exit_state: SymbolicState) {
+      Ok(Some(exit_state.copy()))
+    },
+    counted: Some(
+      CountedLoopBounds(
+        since: ended_mark,
+        normal_count: count,
+        break_count: break_count,
+      ),
+    ),
+    restore_for_scope: true,
+  )
+}
+
+fn assume_loop_visited_elements(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  base_head: SymbolicState,
+  lambdas: List[tree.Body],
+  ranged: types.Type,
+  low: logic.Term,
+  step_count: logic.Term,
+  element: types.Type,
+  before: logic.Term,
+  over_positions: Bool,
+  has_element_call: Bool,
+  elements: Option[ElementsLoopInfo],
+  find_element_at: (fn(mut Query, SymbolicScope, SymbolicState, logic.Term) -> Result[Option[logic.Term], UnsupportedError] uses Panic, RunForever),
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  if !over_positions {
+    let position = query_make_fresh_name(mut query.arena, mut query.fresh, label: "index")
+    let position_term = mut query.arena.symbol_term(position)
+    if index_sequence(
+      mut query,
+      context,
+      environment,
+      element,
+      term: before,
+      index: position_term,
+    ) is Some(visited_index)
+    {
+      let valid_index = is_valid_index(mut query.arena, position_term, bound: step_count)
+      let offset = encoding.offset_value(mut query.arena, ranged, low, position_term)
+      let eq = logic.equal(mut query.arena, visited_index, right: offset)
+      let body = logic.implies(mut query.arena, valid_index, conclusion: eq)
+      let quantified = logic.make_forall(
+        mut query.arena,
+        [logic.BoundVariable(symbol: position, sort: logic.int_sort())],
+        trigger: [],
+        body: body,
+      )
+      assume_fact(
+        mut query.arena,
+        mut query.facts,
+        bound: scope.quantifiers.bound,
+        path_condition: base_head.condition,
+        term: quantified,
+      )
+    }
+  }
+  if has_element_call {
+    let position = query_make_fresh_name(mut query.arena, mut query.fresh, label: "index")
+    let index_term = mut query.arena.symbol_term(position)
+    let index_premise = is_valid_index(mut query.arena, index_term, bound: step_count)
+    let element_at = find_element_at(
+      mut query,
+      under_binder_scope(scope.copy(), symbol: position, sort: logic.int_sort(), premise: index_premise),
+      base_head,
+      index_term,
+    )?
+    if index_sequence(
+      mut query,
+      context,
+      environment,
+      element,
+      term: before,
+      index: index_term,
+    ) is Some(visited_index)
+      && element_at is Some(element_term)
+    {
+      let valid_index = is_valid_index(mut query.arena, index_term, bound: step_count)
+      let eq = logic.equal(mut query.arena, visited_index, right: element_term)
+      let body = logic.implies(mut query.arena, valid_index, conclusion: eq)
+      let quantified = logic.make_forall(
+        mut query.arena,
+        [logic.BoundVariable(symbol: position, sort: logic.int_sort())],
+        trigger: [],
+        body: body,
+      )
+      assume_fact(
+        mut query.arena,
+        mut query.facts,
+        bound: scope.quantifiers.bound,
+        path_condition: base_head.condition,
+        term: quantified,
+      )
+    }
+    if elements is Some(elements_info) {
+      var col_state = clear_spent(base_head.copy())
+      var col_run = make_reader_run(lambdas)
+      let quiet_scope = without_obligations(scope.copy())
+      if resolve_place(mut query, context, environment, quiet_scope, mut col_state, mut col_run, elements_info.collection)? is Some(resolved_col) {
+        let collection_type = compute_resolved_place_type(scope.substitution, context.interface_table, environment.bounds, resolved_col)
+        let collection_term = read_aliased_place(
+          mut query,
+          context,
+          environment,
+          quiet_scope,
+          col_state,
+          resolved_col,
+        )?
+        if find_model_term(
+          mut query,
+          context,
+          environment,
+          value_type: collection_type,
+          term: collection_term,
+          element: element,
+        ) is Some(model_term)
+        {
+          assume_extensional(
+            mut query,
+            context,
+            environment,
+            bound: scope.quantifiers.bound,
+            path_condition: base_head.condition,
+            value_type: encoding.make_sequence_type(element),
+            left: before,
+            right: model_term,
+          )
+        }
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+type LoopIterationEntry(inside_restricted: SymbolicState, through: logic.Term)
+
+fn enter_loop_iteration(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  head_scope: SymbolicScope,
+  head: SymbolicState,
+  step_count: logic.Term,
+  count: logic.Term,
+  over_positions: Bool,
+  index: logic.Term,
+  element: types.Type,
+  before: logic.Term,
+  find_element_at: (fn(mut Query, SymbolicScope, SymbolicState, logic.Term) -> Result[Option[logic.Term], UnsupportedError] uses Panic, RunForever),
+) -> Result[LoopIterationEntry, UnsupportedError]
+  uses Panic, RunForever
+{
+  let has_more = logic.less(mut query.arena, step_count, right: count)
+  let inside_restricted = restrict_state(mut query.arena, head.copy(), has_more)
+  let appended_value = if over_positions {
+    match find_element_at(mut query, without_obligations(head_scope.copy()), inside_restricted, index)? {
+      Some(borrowed) => borrowed
+      None => arrive(mut query, head_scope.quantifiers, inside_restricted.condition, prefix: "element", value_type: element)
+    }
+  } else {
+    index
+  }
+  let through = append_element(
+    mut query,
+    context,
+    environment,
+    head_scope.quantifiers,
+    inside_restricted.condition,
+    element: element,
+    shorter: before,
+    appended: appended_value,
+  )
+  Ok(LoopIterationEntry(inside_restricted: own inside_restricted, through: through))
+}
+
+fn prove_range_loop(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  run: mut ReaderRun,
+  statement: tree.Statement,
+  loop_at: core.Origin,
+  clauses: List[tree.LoopClause],
+  element_type: types.Type,
+  elements: Option[ElementsLoopInfo],
+  low: logic.Term,
+  high: logic.Term,
+  inclusive: Bool,
+  read_count_at: (fn(mut Query, SymbolicScope, SymbolicState) -> Result[Option[logic.Term], UnsupportedError] uses Panic, RunForever),
+  bind_element: (fn(mut Query, SymbolicScope, SymbolicState, logic.Term) -> Result[SymbolicState, UnsupportedError] uses Panic, RunForever),
+  run_body: (fn(mut Query, SymbolicState, mut ReaderRun, logic.Term) -> Result[LoopBodyExits, UnsupportedError] uses Panic, RunForever),
+) -> Result[Option[SymbolicState], UnsupportedError]
+  uses Panic, RunForever
+{
+  let over_positions = elements is Some(_)
+  let element = substitute_type(
+    scope.substitution,
+    context.interface_table,
+    environment.bounds,
+    match elements {
+      Some(elements_info) => tree.extract_place_type(elements_info.element).copy()
+      None => element_type.copy()
+    },
+  )
+  let ranged = if over_positions { types.Type.Integer } else { element.copy() }
+  let has_element_call = match elements {
+    Some(elements_info) => !(elements_info.mode is Mut)
+    None => false
+  }
+  let loop_lambdas = run.lambdas.copy()
+  let find_element_at: (fn(mut Query, SymbolicScope, SymbolicState, logic.Term) -> Result[Option[logic.Term], UnsupportedError] uses Panic, RunForever) =
+    fn(elem_query: mut Query, elem_scope: SymbolicScope, at: SymbolicState, position: logic.Term) {
+      if !has_element_call {
+        return Ok(None)
+      }
+      match elements {
+        None => Ok(None)
+        Some(elements_info) => {
+          var current = clear_spent(bind_element(mut elem_query, elem_scope, at, position)?)
+          var elem_run = make_reader_run(loop_lambdas)
+          let quiet_scope = without_obligations(elem_scope.copy())
+          let Some(resolved_elem) = resolve_place(
+            mut elem_query,
+            context,
+            environment,
+            quiet_scope,
+            mut current,
+            mut elem_run,
+            elements_info.element,
+          )? else {
+            return Ok(None)
+          }
+          let term = read_aliased_place(
+            mut elem_query,
+            context,
+            environment,
+            quiet_scope,
+            current,
+            resolved_elem,
+          )?
+          Ok(Some(term))
+        }
+      }
+    }
+  let raw_count = encoding.count_values(mut query.arena, ranged, low, high, inclusive)
+  let count = logic.normalize_linear(mut query.arena, raw_count)
+  let empty_visited = make_empty_sequence(mut query, scope.quantifiers, symbolic_state.condition, element)
+  let entry_scope = with_visited(scope.copy(), empty_visited)
+  let entry = bind_element(mut query, entry_scope, symbolic_state, low)?
+  let changed = resolve_changed_parts(
+    context.interface_table,
+    environment.bounds,
+    scope.source,
+    scope.substitution,
+    symbolic_state,
+    tree.list_changed_places_in_statement(
+      statement,
+      list_modified: fn(callee, position) { list_scope_modified_parts(context, scope.substitution, callee, position) },
+    ),
+    assigned_ghosts: tree.list_assigned_ghosts_in_statement(statement),
+  )
+  check_loop_clauses(
+    mut query,
+    context,
+    environment,
+    entry_scope,
+    symbolic_state: entry,
+    clauses: clauses,
+    moment: diagnostics.Moment.OnEntry,
+  )?
+  let loop_costs = enter_loop_costs(mut query, context, environment, entry_scope, symbolic_state, entry, clauses, changed: changed)?
+  let havocked = havoc_parts(mut query, context, environment, scope, symbolic_state, changed)?
+  var start = LoopStart(costs: own loop_costs, preserved: havocked.preserved.copy())
+  var base_head = own havocked.symbolic_state
+  bind_aliased_parts(mut query, context, environment, scope, mut base_head)?
+  let step_count = declare_fresh(mut query, binders: scope.quantifiers.binders, label: "iterations", sort: logic.int_sort())
+  let non_negative = logic.less_equal(mut query.arena, logic.zero_term(), right: step_count)
+  let non_negative_count = logic.at_least_zero(mut query.arena, count)
+  let at_most_count = logic.less_equal(mut query.arena, step_count, right: non_negative_count)
+  let step_bounds = logic.and(mut query.arena, non_negative, right: at_most_count)
+  assume_fact(
+    mut query.arena,
+    mut query.facts,
+    bound: scope.quantifiers.bound,
+    path_condition: base_head.condition,
+    term: step_bounds,
+  )
+  let before = declare_visited(mut query, scope.quantifiers, base_head.condition, element: element)
+  let before_len = make_sequence_length(mut query.arena, element, term: before)
+  let len_eq = logic.equal(mut query.arena, before_len, right: step_count)
+  assume_fact(
+    mut query.arena,
+    mut query.facts,
+    bound: scope.quantifiers.bound,
+    path_condition: base_head.condition,
+    term: len_eq,
+  )
+  assume_loop_visited_elements(
+    mut query,
+    context,
+    environment,
+    scope,
+    base_head,
+    loop_lambdas,
+    ranged,
+    low,
+    step_count,
+    element,
+    before,
+    over_positions,
+    has_element_call,
+    elements,
+    find_element_at,
+  )?
+  let index = encoding.offset_value(mut query.arena, ranged, low, step_count)
+  let head_scope = with_visited(scope.copy(), before)
+  let bound_head = bind_element(mut query, head_scope, base_head, index)?
+  let iterations = Some(step_count)
+  let head = enter_loop_head_costs(mut query, context, environment, head_scope, bound_head, start.costs, iterations)?
+  assume_loop_invariants(mut query, context, environment, head_scope, symbolic_state: head, clauses: clauses)?
+  if read_count_at(mut query, without_obligations(head_scope.copy()), head)? is Some(head_count) {
+    assume_fact(
+      mut query.arena,
+      mut query.facts,
+      bound: scope.quantifiers.bound,
+      path_condition: head.condition,
+      term: logic.equal(mut query.arena, head_count, right: high),
+    )
+  }
+  let iteration_entry = enter_loop_iteration(
+    mut query,
+    context,
+    environment,
+    head_scope,
+    head,
+    step_count,
+    count,
+    over_positions,
+    index,
+    element,
+    before,
+    find_element_at,
+  )?
+  let through = iteration_entry.through
+  let through_scope = with_visited(scope.copy(), through)
+  var inside = own iteration_entry.inside_restricted
+  spend_loop_step(mut query.arena, mut inside.spent)
+  let body_exits = run_body(mut query, inside, mut run, index)?
+  let done_condition = logic.greater_equal(mut query.arena, step_count, right: count)
+  let normal_exit = Some(restrict_state(mut query.arena, head.copy(), done_condition))
+  let loop_measure = read_loop_measure(mut query, context, environment, clauses, head_scope, head, implicit: None)?
+  let most_count = logic.at_least_zero(mut query.arena, count)
+  finish_loop(
+    mut query,
+    context,
+    environment,
+    scope,
+    symbolic_state.store.locals,
+    head_scope,
+    through_scope,
+    loop_at,
+    clauses,
+    loop_measure,
+    mut start,
+    head,
+    inside.condition,
+    iterations,
+    iteration_bounds: [count],
+    most: [most_count],
+    ends: body_exits.ends,
+    breaks: body_exits.breaks,
+    normal_exit: normal_exit,
+    with_through: fn(through_query: mut Query, exit_state: SymbolicState) {
+      let next_step = logic.add(mut through_query.arena, step_count, right: logic.one_term())
+      let next_value = encoding.offset_value(mut through_query.arena, ranged, low, next_step)
+      bind_element(
+        mut through_query,
+        through_scope,
+        exit_state,
+        next_value,
+      )
+    },
+    check_end: fn(end_query: mut Query, end_state: SymbolicState) {
+      if read_count_at(mut end_query, scope, end_state)? is Some(end_count) {
+        oblige(
+          mut end_query,
+          environment.gate,
+          scope.quantifiers,
+          scope.makes_obligations,
+          scope.available,
+          scope.obligation_condition,
+          end_state.condition,
+          locate_source(scope.source, loop_at),
+          obligation: diagnostics.Obligation.ElementCountChanges,
+          goal: logic.equal(mut end_query.arena, end_count, right: high),
+        )
+      }
+      Ok(Unit)
+    },
+    finish_normal: fn(_: mut Query, exit_state: SymbolicState) {
+      Ok(Some(exit_state.copy()))
+    },
+    restore_for_scope: true,
+  )
+}

@@ -1,0 +1,399 @@
+use standard_library.well_known
+use support.path
+use type_checker.core
+use type_checker.core_walk
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.package_checks
+use type_checker.types
+
+type LookupCandidate(first: core.Local, second: core.Local, result_type: types.Type, is_element: Bool, origin: core.Origin)
+
+type LookupCollector(parameters: List[core.Local], candidates: List[LookupCandidate])
+
+type LocalUseCounter(use_counts: Map[core.Local, UInt64])
+
+impl core_walk.Visitor for LocalUseCounter {
+  fn visit_place(mut self, place: core.Place) {
+    if place is Local(local, ..) {
+      let count = match self.use_counts.get(local) {
+        Some(previous) => previous
+        None => 0
+      }
+      mut self.use_counts.insert(local.copy(), count.saturating_add(1))
+    }
+  }
+}
+
+type ReturnFinder(has_return: Bool)
+
+impl core_walk.Visitor for ReturnFinder {
+  fn visit_expression(mut self, expression: core.Expression) {
+    if expression.kind is Return(_) {
+      self.has_return = true
+    }
+  }
+}
+
+fn may_return(statement: core.Statement) -> Bool {
+  var finder = ReturnFinder(has_return: false)
+  core_walk.walk_block(mut finder, core.Block(statements: [statement.copy()], value: None))
+  finder.has_return
+}
+
+fn find_operand_local(operand: core.Operand) -> Option[core.Local] {
+  match operand {
+    Place(Local(local, ..)) => Some(local.copy())
+    Value(expression) => match expression.kind {
+      Use(Local(local, ..)) => Some(local.copy())
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn LookupCollector.find_parameter(self, operand: core.Operand) -> Option[core.Local] {
+  match find_operand_local(operand) {
+    Some(local) if self.parameters.contains(local) => Some(own local)
+    _ => None
+  }
+}
+
+fn LookupCollector.add_call(mut self, call: core.Call, expression: core.Expression) {
+  let Some(first_argument) = call.arguments.get(0) else {
+    return
+  }
+  let Some(second_argument) = call.arguments.get(1) else {
+    return
+  }
+  if call.arguments.length() != 2 || !(first_argument.mode is Read) || !(second_argument.mode is Read) {
+    return
+  }
+  let Some(first) = self.find_parameter(first_argument.value) else {
+    return
+  }
+  let Some(second) = self.find_parameter(second_argument.value) else {
+    return
+  }
+  if first != second {
+    mut self.candidates.push(
+      LookupCandidate(
+        first: own first,
+        second: own second,
+        result_type: expression.expression_type.copy(),
+        is_element: false,
+        origin: expression.origin.copy(),
+      ),
+    )
+  }
+}
+
+fn LookupCollector.collect_place(mut self, place: core.Place)
+  uses RunForever
+{
+  match place {
+    Element(base, index, value_type, origin, ..) => {
+      if base is Local(local: table, ..) && self.parameters.contains(table) && index.kind is Use(Local(local: key, ..)) {
+        if self.parameters.contains(key) && table != key {
+          mut self.candidates.push(
+            LookupCandidate(first: table.copy(), second: key.copy(), result_type: value_type.copy(), is_element: true, origin: origin.copy()),
+          )
+        }
+      }
+      mut self.collect_place(base)
+      mut self.collect_expression(index)
+    }
+    Field(base, ..) | Deref(base, ..) => mut self.collect_place(base)
+    Range(base, start, stop, ..) => {
+      mut self.collect_place(base)
+      mut self.collect_expression(start)
+      if stop is Some(stop_expression) {
+        mut self.collect_expression(stop_expression)
+      }
+    }
+    Temporary(expression) => mut self.collect_expression(expression)
+    Local(..) | Constant(..) => {}
+  }
+}
+
+fn LookupCollector.collect_operand(mut self, operand: core.Operand)
+  uses RunForever
+{
+  match operand {
+    Place(place) => mut self.collect_place(place)
+    Value(expression) => mut self.collect_expression(expression)
+  }
+}
+
+fn LookupCollector.collect_expression(mut self, expression: core.Expression)
+  uses RunForever
+{
+  match expression.kind {
+    Call(call) => {
+      mut self.add_call(call, expression)
+      for argument in call.arguments {
+        mut self.collect_operand(argument.value)
+      }
+    }
+    Use(place) => mut self.collect_place(place)
+    Copy(operand) | Matches(value: operand, ..) => mut self.collect_operand(operand)
+    Convert(value, ..) | Not(value) => mut self.collect_expression(value)
+    Operator(arguments, ..) | Tuple(elements: arguments) | CollectionLiteral(elements: arguments, ..) =>
+      for argument in arguments {
+        mut self.collect_expression(argument)
+      }
+    Compare(left, right, ..) => {
+      mut self.collect_expression(left)
+      mut self.collect_expression(right)
+    }
+    Connective(left, ..) => mut self.collect_expression(left)
+    If(condition, ..) => mut self.collect_expression(condition)
+    Match(scrutinees, ..) =>
+      for scrutinee in scrutinees {
+        mut self.collect_operand(scrutinee)
+      }
+    Construct(fields, ..) =>
+      for field in fields {
+        mut self.collect_expression(field.value)
+      }
+    MapLiteral(entries) =>
+      for entry in entries {
+        mut self.collect_expression(entry.key)
+        mut self.collect_expression(entry.value)
+      }
+    RecordUpdate(base, updates) => {
+      mut self.collect_expression(base)
+      for update in updates {
+        mut self.collect_expression(update.value)
+      }
+    }
+    Block(block) => mut self.collect_block(block)
+    _ => {}
+  }
+}
+
+fn LookupCollector.collect_statement(mut self, statement: core.Statement)
+  uses RunForever
+{
+  match statement.kind {
+    Let(value, ..) => mut self.collect_operand(value)
+    Evaluate(expression) => mut self.collect_expression(expression)
+    Assign(target, value) => {
+      mut self.collect_expression(value)
+      mut self.collect_place(target)
+    }
+    CompoundAssign(operand, value, ..) => {
+      mut self.collect_operand(operand)
+      mut self.collect_expression(value)
+    }
+    While(condition, ..) => mut self.collect_expression(condition)
+    For(iteration: IntegerRange(start, stop, ..), ..) => {
+      mut self.collect_expression(start)
+      mut self.collect_expression(stop)
+    }
+    _ => {}
+  }
+}
+
+fn LookupCollector.collect_block(mut self, block: core.Block)
+  uses RunForever
+{
+  for statement in block.statements {
+    if may_return(statement) {
+      return
+    }
+    mut self.collect_statement(statement)
+  }
+  if block.value is Some(value) {
+    mut self.collect_expression(value)
+  }
+}
+
+fn count_local_uses(form: core.Definition) -> Map[core.Local, UInt64] {
+  var counter = LocalUseCounter(use_counts: Map.with_capacity(8))
+  core_walk.walk_definition(mut counter, form)
+  own counter.use_counts
+}
+
+fn read_use_count(use_counts: Map[core.Local, UInt64], local: core.Local) -> UInt64 {
+  match use_counts.get(local) {
+    Some(count) => count
+    None => 0
+  }
+}
+
+fn find_parameter_type(parameters: List[core.Parameter], local: core.Local) -> Option[view types.Type] {
+  for parameter in parameters {
+    if parameter.local == local {
+      return Some(parameter.type)
+    }
+  }
+  None
+}
+
+type TableLookup(table: core.Local, key: core.Local, origin: core.Origin)
+
+fn classify_lookup(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  parameters: List[core.Parameter],
+  candidate: LookupCandidate,
+) -> Option[TableLookup]
+  uses Panic, RunForever
+{
+  let is_view_result = candidate.is_element
+    || interface.is_view(interface_table, bounds, candidate.result_type) is Ok(true)
+  if !is_view_result {
+    return None
+  }
+  for ordering in [[candidate.first.copy(), candidate.second.copy()], [candidate.second.copy(), candidate.first.copy()]] {
+    let Some(table) = ordering.get(0) else {
+      continue
+    }
+    let Some(key) = ordering.get(1) else {
+      continue
+    }
+    let Some(table_type) = find_parameter_type(parameters, table) else {
+      continue
+    }
+    let Some(key_type) = find_parameter_type(parameters, key) else {
+      continue
+    }
+    if !is_plain_type(interface_table, bounds, table_type)
+      && is_plain_type(interface_table, bounds, key_type)
+    {
+      return Some(TableLookup(table: table.copy(), key: key.copy(), origin: candidate.origin.copy()))
+    }
+  }
+  None
+}
+
+fn find_accessed_type(type_value: types.Type) -> types.Type
+  uses RunForever
+{
+  match types.find_viewed(type_value) {
+    Some(viewed) => find_accessed_type(viewed)
+    None => match type_value {
+      Declared(definition, arguments) if names.is_well_known(well_known.Item.Option, definition) =>
+        match arguments.get(0) {
+          Some(Type(inner)) => find_accessed_type(inner)
+          _ => type_value.copy()
+        }
+      _ => type_value.copy()
+    }
+  }
+}
+
+fn read_output_type(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  function: names.DefinitionId,
+) -> types.Type
+  uses Panic
+{
+  let signature = interface.read_signature(interface_table, declaration_table, member_table, function)
+  types.strip_mut(signature.output).copy()
+}
+
+fn show_local_name(local: core.Local) -> String {
+  match local {
+    Declared(name, ..) => name.copy()
+    TraitParameter(name, ..) => name.copy()
+    SelfLocal => "self"
+    Synthetic(_) => "a parameter"
+  }
+}
+
+fn describe_lookup(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  function: names.DefinitionId,
+  lookup: TableLookup,
+  is_key_used_elsewhere: Bool,
+) -> String
+  uses Panic
+{
+  let file_source = file_table.read_file_of(declaration_table, function).file_source
+  let shown_lookup = match file_source.slice(file_table.locate(function, node: lookup.origin.node())) {
+    Some(written) => "`${written}`"
+    None => "one lookup"
+  }
+  let shown_function = declaration_table.show(function)
+  let table = show_local_name(lookup.table)
+  let key = show_local_name(lookup.key)
+  if is_key_used_elsewhere {
+    "`${shown_function}` takes `${table}` only for ${shown_lookup}, so it can take that value in place of `${table}`"
+  } else {
+    "`${shown_function}` takes `${table}` and `${key}` only for ${shown_lookup}, so it can take that value in place of both"
+  }
+}
+
+public fn check_table_lookups(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  interface_table: interface.InterfaceTable,
+  inferences: infer.InferenceTable,
+  packages: List[path.Package],
+) -> List[Finding]
+  uses Panic, RunForever
+{
+  let function_values = package_checks.list_function_values(inferences)
+  var findings: List[Finding] = []
+  for function in list_written_definitions(declaration_table, packages) {
+    if package_checks.has_fixed_parameters(declaration_table, function_values, declaration_table.read_declaration(function)) {
+      continue
+    }
+    let Some(checked) = inferences.find_checked(function) else {
+      continue
+    }
+    let Function(parameters, body: Some(body), ..) = checked.form.kind else {
+      continue
+    }
+    var parameter_locals: List[core.Local] = []
+    for parameter in parameters {
+      if parameter.local is Declared(..) {
+        mut parameter_locals.push(parameter.local.copy())
+      }
+    }
+    var collector = LookupCollector(parameters: own parameter_locals, candidates: [])
+    mut collector.collect_block(body)
+    if collector.candidates.is_empty() {
+      continue
+    }
+    let use_counts = count_local_uses(checked.form)
+    let bounds = interface.Bounds.of_known(interface_table.read_scope(function).bounds)
+    let accessed_output_type = find_accessed_type(
+      read_output_type(interface_table, declaration_table, member_table, function),
+    )
+    var reported_tables: List[core.Local] = []
+    for candidate in collector.candidates {
+      let Some(lookup) = classify_lookup(interface_table, bounds, parameters, candidate) else {
+        continue
+      }
+      if read_use_count(use_counts, lookup.table) != 1 || reported_tables.contains(lookup.table) {
+        continue
+      }
+      if accessed_output_type == find_accessed_type(candidate.result_type) {
+        continue
+      }
+      let Declared(origin: table_origin, ..) = lookup.table else {
+        continue
+      }
+      mut reported_tables.push(lookup.table.copy())
+      let is_key_used_elsewhere = read_use_count(use_counts, lookup.key) > 1
+      mut findings.push(
+        Finding(
+          lint: Lint.TableLookupParameters,
+          source_path: read_source_path(file_table, declaration_table, function),
+          message: describe_lookup(file_table, declaration_table, function, lookup, is_key_used_elsewhere),
+          primary: Label(span: file_table.locate(function, node: table_origin), text: ""),
+          secondary: [Label(span: file_table.locate(function, node: lookup.origin.node()), text: "the only use of `${show_local_name(lookup.table)}`")],
+        ),
+      )
+    }
+  }
+  findings
+}
