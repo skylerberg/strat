@@ -1,38 +1,38 @@
-# Truss
+# Strat
 
-Truss is a statically verified programming language. This repository holds
-its compiler, which is written in Truss, its standard library, and tools
-written in Truss.
+Strat is a statically verified programming language. This repository holds
+its compiler, which is written in Strat, its standard library, and tools
+written in Strat.
 
 ## Installing the compiler
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/skylerberg/truss/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | sh
 ```
 
 `install.sh` downloads the latest release from GitHub, checks the archive
 against the release's `SHA256SUMS`, and installs the compiler as
-`~/.truss/bin/truss` and its standard library under
-`~/.truss/share/truss/standard`. Releases are built for Linux on x86-64 and
-macOS on ARM64. Put `~/.truss/bin` on `PATH`.
+`~/.strat/bin/strat` and its standard library under
+`~/.strat/share/strat/standard`. Releases are built for Linux on x86-64 and
+macOS on ARM64. Put `~/.strat/bin` on `PATH`.
 
 | Option | Variable | Default |
 |---|---|---|
-| `--version TAG` | `TRUSS_VERSION` | The latest release |
-| `--prefix DIRECTORY` | `TRUSS_HOME` | `~/.truss` |
+| `--version TAG` | `STRAT_VERSION` | The latest release |
+| `--prefix DIRECTORY` | `STRAT_HOME` | `~/.strat` |
 
 Pass an option to the piped script after `sh -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/skylerberg/truss/main/install.sh | sh -s -- --version v0.0.5
+curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | sh -s -- --version v0.0.11
 ```
 
-Run the script again to upgrade. `truss install` installs a program into the
-same `bin` directory, which `TRUSS_HOME` also moves.
+Run the script again to upgrade. `strat install` installs a program into the
+same `bin` directory, which `STRAT_HOME` also moves.
 
 The compiler builds programs with a C compiler, `clang` or `cc` on `PATH` or
-the one that `TRUSS_CC` names, and proves them with Z3 5.3.3, `z3` on `PATH`
-or the one that `TRUSS_Z3` names.
+the one that `STRAT_CC` names, and proves them with Z3 5.3.3, `z3` on `PATH`
+or the one that `STRAT_Z3` names.
 
 ## Building the compiler
 
@@ -40,29 +40,29 @@ The released compiler builds the compiler of a checkout. Run this from the
 checkout's root:
 
 ```sh
-TRUSS_STANDARD="$HOME/.truss/share/truss/standard" \
-  truss build --skip-proofs -C truss/driver
+STRAT_STANDARD="$HOME/.strat/share/strat/standard" \
+  strat build --skip-proofs -C strat/driver
 ```
 
-The compiler is written to `truss/driver/driver`. `TRUSS_STANDARD`
+The compiler is written to `strat/driver/driver`. `STRAT_STANDARD`
 gives the released compiler the standard library that it was released with.
-Without it, `truss` finds the checkout's `standard/`, which may use a feature
+Without it, `strat` finds the checkout's `standard/`, which may use a feature
 that the release lacks. `--skip-proofs` skips the proofs, which
-`truss check -C truss/driver` runs. CI builds the compiler the
+`strat check -C strat/driver` runs. CI builds the compiler the
 same way, from the latest release.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `truss/` | The compiler, one package per directory |
+| `strat/` | The compiler, one package per directory |
 | `standard/` | The standard library |
 | `smoketest/` | A program that CI tests and runs with each compiler that it builds |
-| `tools/truss-diff/` | Lists the public types and signatures that differ between two revisions |
-| `tools/truss-doc/` | Generates documentation for a project |
-| `tools/truss-format/` | Formats Truss source |
-| `tools/truss-lint/` | Reports lint findings and fixes them |
-| `tools/truss-proofs/` | Inspects the work of the prover |
+| `tools/strat-diff/` | Lists the public types and signatures that differ between two revisions |
+| `tools/strat-doc/` | Generates documentation for a project |
+| `tools/strat-format/` | Formats Strat source |
+| `tools/strat-lint/` | Reports lint findings and fixes them |
+| `tools/strat-proofs/` | Inspects the work of the prover |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
 | `install.sh` | Installs a release |
-| [GUIDE.md](GUIDE.md) | A guide to writing Truss |
+| [GUIDE.md](GUIDE.md) | A guide to writing Strat |

@@ -5,8 +5,8 @@ from pathlib import Path
 
 here = Path(__file__).resolve().parent
 repository = here.parents[1]
-library_table_path = repository / "standard" / "text" / "unicode_data" / "unicode_data.truss"
-forbidden_characters_path = repository / "truss" / "lexer" / "forbidden_characters.truss"
+library_table_path = repository / "standard" / "text" / "unicode_data" / "unicode_data.strat"
+forbidden_characters_path = repository / "strat" / "lexer" / "forbidden_characters.strat"
 
 grapheme_break_names = ["CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator", "Prepend", "SpacingMark", "L", "V", "T"]
 conjunct_break_names = ["Consonant", "Extend", "Linker"]

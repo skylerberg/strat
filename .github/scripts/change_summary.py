@@ -66,7 +66,7 @@ def run(command: list[str]) -> str:
 
 
 def is_test_code(path: str) -> bool:
-    return path.startswith("truss/probes/") or path.endswith(".tests.truss")
+    return path.startswith("strat/probes/") or path.endswith(".tests.strat")
 
 
 def find_part(path: str) -> str:
@@ -74,7 +74,7 @@ def find_part(path: str) -> str:
         return "Documents"
     if path.startswith("standard/"):
         return "Standard library tests" if is_test_code(path) else "Standard library source"
-    if path.startswith("truss/"):
+    if path.startswith("strat/"):
         return "Compiler tests" if is_test_code(path) else "Compiler source"
     return "Other"
 
@@ -113,7 +113,7 @@ def list_files_named(revision: str, file_name: str) -> list[str]:
 
 def read_packages(revision: str) -> dict[str, Package]:
     packages = {}
-    for path in list_files_named(revision, "truss.toml"):
+    for path in list_files_named(revision, "strat.toml"):
         manifest = tomllib.loads(run(["git", "show", f"{revision}:{path}"]))
         if "package" not in manifest:
             continue
@@ -297,7 +297,7 @@ def summarize(base: str, head: str) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Summarize the lines that a change adds and removes, and the source lines, not counting "
-        "tests, that it changes in each Truss package, from the merge base of BASE and HEAD to HEAD."
+        "tests, that it changes in each Strat package, from the merge base of BASE and HEAD to HEAD."
     )
     parser.add_argument("base")
     parser.add_argument("head")
