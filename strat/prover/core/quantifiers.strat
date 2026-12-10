@@ -1,0 +1,282 @@
+use prover.diagnostics
+use prover.encoding
+use prover.logic
+use prover.tree
+use support.language
+use type_checker.types
+
+type QuantifiedRange =
+  | RangeOfType(value_type: types.Type)
+  | RangeOfIntegers(low: logic.Term, high: logic.Term, inclusive: Bool, value_type: types.Type)
+
+fn quantify_over(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  quantifier: language.Quantifier,
+  range: QuantifiedRange,
+  bind_value: (fn(mut SymbolicState, logic.Term, types.Type) uses generic Granted),
+  read_body: (fn(mut Query, SymbolicScope, mut SymbolicState, logic.Term) -> Result[logic.Term, UnsupportedError] uses generic Granted),
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever, generic Granted
+{
+  let symbol = query_make_fresh_name(mut query.arena, mut query.fresh, label: "bound")
+  let inner_scope = with_bound(scope.copy(), [symbol])
+  let each = mut query.arena.symbol_term(symbol)
+  let sort = match range {
+    RangeOfType(value_type) => encoding.sort_of(mut query.arena, value_type)
+    RangeOfIntegers(..) => logic.int_sort()
+  }
+  var body_state = symbolic_state.copy()
+  match range {
+    RangeOfType(value_type) => bind_value(mut body_state, each, value_type)
+    RangeOfIntegers(value_type, ..) => bind_value(mut body_state, each, value_type)
+  }
+  let premise = match range {
+    RangeOfType(value_type) =>
+      make_validity(
+        mut query,
+        context,
+        environment,
+        inner_scope,
+        path_condition: body_state.condition,
+        assuming: true,
+        includes_ranges: true,
+        value_type: value_type,
+        term: each,
+      )?
+    RangeOfIntegers(low, high, inclusive, value_type) =>
+      encoding.make_in_values(mut query.arena, value_type, term: each, low: low, high: high, inclusive: inclusive)
+  }
+  let count = match range {
+    RangeOfType(_) => None
+    RangeOfIntegers(low, high, inclusive, value_type) =>
+      Some(encoding.count_values(mut query.arena, value_type, low, high, inclusive))
+  }
+  let mark = query_mark(query)
+  let body_scope = under_binder_scope(own inner_scope, symbol, sort, premise)
+  body_state = restrict_state(mut query.arena, own body_state, premise)
+  let spent_before = if count is Some(_) && scope.makes_obligations && !symbolic_state.spent.is_empty() {
+    body_state.spent.copy()
+  } else {
+    []
+  }
+  mut query.facts.quantifier_symbols.push(symbol)
+  let scoped = query_run_in_scope(
+    mut query,
+    [symbol],
+    run: fn(scoped_query: mut Query) modifies body_state {
+      read_body(mut scoped_query, body_scope, mut body_state, each)
+    },
+  )
+  let scope_facts = own scoped.newest_facts
+  let body_outcome = own scoped.outcome
+  let body_term = body_outcome?
+  if count is Some(count_term) && scope.makes_obligations {
+    spend_quantifier(
+      mut query,
+      scope.quantifiers,
+      symbolic_state.condition,
+      mut symbolic_state.spent,
+      count_term,
+      mark,
+      symbol,
+      spent_before: spent_before,
+      spent_after: body_state.spent,
+    )
+  }
+  let bound_vars = [logic.BoundVariable(symbol: symbol, sort: sort)]
+  let raw_term = match quantifier {
+    Forall => {
+      logic.make_forall(
+        mut query.arena,
+        own bound_vars,
+        trigger: [],
+        body: logic.implies(mut query.arena, premise, conclusion: body_term),
+      )
+    }
+    Exists => {
+      mut query.arena.exists_term(
+        variables: own bound_vars,
+        body: logic.and(mut query.arena, premise, right: body_term),
+      )
+    }
+  }
+  if is_in_home_package(context.declaration_table, environment.home, scope.source) {
+    mut query.facts.written_quantifiers.insert(raw_term)
+  }
+  Ok(query_attach_quantifier_facts(mut query.facts.quantifier_facts, raw_term, scope_facts))
+}
+
+fn translate_quantifier_expr(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: mut SymbolicState,
+  run: mut ReaderRun,
+  quantifier: language.Quantifier,
+  binder: tree.QuantifierBinder,
+  body: tree.Expr,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let range = match binder {
+    OverType(value_type, ..) => QuantifiedRange.RangeOfType(
+      value_type: substitute_type(scope.substitution, context.interface_table, environment.bounds, value_type),
+    )
+    OverRange(start, stop, is_inclusive, ..) => {
+      let Some(low) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, start)? else {
+        return Ok(None)
+      }
+      let Some(high) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, stop)? else {
+        return Ok(None)
+      }
+      QuantifiedRange.RangeOfIntegers(
+        low,
+        high,
+        inclusive: is_inclusive,
+        value_type: substitute_type(scope.substitution, context.interface_table, environment.bounds, start.expr_type),
+      )
+    }
+    OverElements(count, ..) => {
+      let Some(stop) = read_expr(mut query, context, environment, scope, mut symbolic_state, mut run, count)? else {
+        return Ok(None)
+      }
+      QuantifiedRange.RangeOfIntegers(
+        low: logic.zero_term(),
+        high: stop,
+        inclusive: false,
+        value_type: substitute_type(scope.substitution, context.interface_table, environment.bounds, count.expr_type),
+      )
+    }
+  }
+  let term = quantify_over(
+    mut query,
+    context,
+    environment,
+    scope,
+    mut symbolic_state,
+    quantifier,
+    range,
+    bind_value: fn(inner: mut SymbolicState, value: logic.Term, value_type: types.Type) {
+      if binder is OverType(local, ..) {
+        bind_local_in_place(
+          mut inner.store.types,
+          mut inner.store.locals,
+          LocalKey.CoreLocal(local: local.copy()),
+          value_type,
+          value,
+        )
+      }
+    },
+    read_body: fn(body_query: mut Query, body_scope: SymbolicScope, body_state: mut SymbolicState, each: logic.Term) {
+      var inner_run = make_reader_run(run.lambdas)
+      let matches_term = match binder {
+        OverType(..) => logic.true_term()
+        OverRange(pattern, ..) => {
+          let scrutinee_type = substitute_type(
+            body_scope.substitution,
+            context.interface_table,
+            environment.bounds,
+            pattern.pattern_type,
+          )
+          let scrutinee = MatchScrutinee(term: each, value_type: own scrutinee_type, place: None)
+          let matched = match_pattern(
+            mut body_query,
+            context,
+            environment,
+            body_scope,
+            mut body_state,
+            mut inner_run,
+            pattern,
+            scrutinee,
+          )?
+          matched.condition
+        }
+        OverElements(pattern, position, element, ..) => {
+          let position_type = substitute_type(
+            body_scope.substitution,
+            context.interface_table,
+            environment.bounds,
+            position.pattern_type,
+          )
+          let position_scrutinee = MatchScrutinee(term: each, value_type: own position_type, place: None)
+          let _ = match_pattern(
+            mut body_query,
+            context,
+            environment,
+            body_scope,
+            mut body_state,
+            mut inner_run,
+            position,
+            position_scrutinee,
+          )?
+          let Some(resolved_element) = resolve_place(
+            mut body_query,
+            context,
+            environment,
+            body_scope,
+            mut body_state,
+            mut inner_run,
+            element,
+          )? else {
+            return make_unsupported(
+              diagnostics.Location.WholeDefinition,
+              construct: diagnostics.Construct.NonreturningSpecificationCall,
+            )
+          }
+          let elem_term = read_aliased_place(
+            mut body_query,
+            context,
+            environment,
+            body_scope,
+            body_state,
+            resolved_element,
+          )?
+          let elem_type = compute_resolved_place_type(
+            body_scope.substitution,
+            context.interface_table,
+            environment.bounds,
+            resolved_element,
+          )
+          let elem_scrutinee = MatchScrutinee(
+            term: elem_term,
+            value_type: own elem_type,
+            place: Some(own resolved_element),
+          )
+          let matched = match_pattern(
+            mut body_query,
+            context,
+            environment,
+            body_scope,
+            mut body_state,
+            mut inner_run,
+            pattern,
+            elem_scrutinee,
+          )?
+          matched.condition
+        }
+      }
+      restrict_state_in_place(mut body_query.arena, mut body_state.condition, matches_term)
+      let body_term = read_value_expr(
+        mut body_query,
+        context,
+        environment,
+        body_scope,
+        mut body_state,
+        mut inner_run,
+        body,
+      )?
+      Ok(
+        match quantifier {
+          Forall => logic.implies(mut body_query.arena, matches_term, conclusion: body_term)
+          Exists => logic.and(mut body_query.arena, matches_term, right: body_term)
+        },
+      )
+    },
+  )?
+  Ok(Some(term))
+}

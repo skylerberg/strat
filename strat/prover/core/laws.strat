@@ -1,0 +1,785 @@
+use prover.tree
+use type_checker.callee
+use prover.call_edges
+use prover.encoding
+use prover.logic
+use prover.size_change
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type PendingLawAssumption(
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  trait_reference: types.TraitReference,
+  value_type: types.Type,
+  method_name: String,
+)
+
+type LawProofEntry(law_name: String, source: Source)
+
+type SourcedLaw(source: Source, law_item: tree.Law)
+
+fn list_laws(tree_table: tree.TreeTable, trait_definition: names.DefinitionId) -> List[SourcedLaw] {
+  match tree_table.find_contract_part(trait_definition) {
+    Some(trait_part) => trait_part.laws.map(fn(law_item) {
+      SourcedLaw(source: Source(definition_id: trait_definition), law_item: law_item.copy())
+    })
+    None => []
+  }
+}
+
+type LawParameterValue(parameter: tree.LawParameter, term: logic.Term)
+
+fn substitute_law_parameters(substitution: types.Substitution, law_item: tree.Law) -> List[tree.LawParameter] {
+  law_item.parameters.map(fn(parameter) {
+    let parameter_type = types.substitute_erased(substitution, parameter.type)
+    tree.LawParameter(local: parameter.local.copy(), type: own parameter_type)
+  })
+}
+
+fn bind_law_parameters(
+  scope: SymbolicScope,
+  path_condition: logic.Term,
+  source: Source,
+  substitution: types.Substitution,
+  values: List[LawParameterValue],
+) -> ScopedState {
+  var locals: Map[LocalKey, logic.Term] = [:]
+  var local_types: Map[LocalKey, types.Type] = [:]
+  for value in values {
+    let key = LocalKey.CoreLocal(local: value.parameter.local.copy())
+    mut locals.insert(key.copy(), value.term)
+    mut local_types.insert(own key, value.parameter.type.copy())
+  }
+  make_clause_state(scope, path_condition, source, own locals, own local_types, substitution: substitution)
+}
+
+fn bound_law_parameters(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  values: List[LawParameterValue],
+  below: Option[logic.Term],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let bound = match below {
+    None => return Some(logic.true_term())
+    Some(term) => term
+  }
+  var compared: List[logic.Term] = []
+  for value in values {
+    let parameter_type = value.parameter.type
+    match
+      size_change.classify_holding(
+        context.interface_table,
+        environment.termination.inductive_heads,
+        parameter_type,
+      )
+    {
+      Whole | Within => {
+        let ranked = rank_term(
+          mut query,
+          context,
+          environment,
+          types.erase_views(parameter_type),
+          value.term,
+        )
+        mut compared.push(logic.less(mut query.arena, ranked, right: bound))
+      }
+      OutOfReach(_) => return None
+      Absent | Consumed => mut compared.push(logic.true_term())
+    }
+  }
+  Some(logic.conjunction(mut query.arena, compared))
+}
+
+fn make_law_fact(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  source: Source,
+  substitution: types.Substitution,
+  law_item: tree.Law,
+  below: Option[logic.Term] = None,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let previous_assuming = query.axioms.is_assuming_law
+  query.axioms.is_assuming_law = true
+  let outcome = make_law_fact_inner(
+    mut query,
+    context,
+    environment,
+    scope,
+    symbolic_state,
+    source,
+    substitution,
+    law_item,
+    below,
+  )
+  query.axioms.is_assuming_law = previous_assuming
+  outcome
+}
+
+fn make_law_fact_inner(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  source: Source,
+  substitution: types.Substitution,
+  law_item: tree.Law,
+  below: Option[logic.Term] = None,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let parameters = substitute_law_parameters(substitution, law_item)
+  let number = query_take_fresh_number(mut query.fresh)
+  var symbols: List[logic.Symbol] = []
+  var values: List[LawParameterValue] = []
+  var bound_variables: List[logic.BoundVariable] = []
+  for index, parameter in parameters.enumerate() {
+    let symbol = logic.make_variable_symbol(mut query.arena, "law", [number, index])
+    mut symbols.push(symbol)
+    let term = mut query.arena.symbol_term(symbol)
+    mut values.push(LawParameterValue(parameter: parameter.copy(), term))
+    let sort = encoding.sort_of(mut query.arena, parameter.type)
+    mut bound_variables.push(logic.BoundVariable(symbol, sort))
+  }
+  let outside_scope = enter_top_level_scope(scope.copy(), symbols.copy())
+  let outside_state = enter_top_level_state(symbolic_state.copy())
+  let scoped = query_run_in_scope(
+    mut query,
+    symbols,
+    fn(scoped_query: mut Query) {
+      read_law_implication(
+        mut scoped_query,
+        context,
+        environment,
+        outside_scope,
+        outside_state.condition,
+        source,
+        substitution,
+        law_item,
+        values,
+        below,
+      )
+    },
+  )
+  let outcome = own scoped.outcome
+  match outcome? {
+    Some(implication) =>
+      Ok(Some(logic.make_forall(mut query.arena, own bound_variables, trigger: [], body: implication)))
+    None => Ok(None)
+  }
+}
+
+fn is_congruence_tautology(
+  arena: mut logic.Arena,
+  values: List[LawParameterValue],
+  premise: logic.Term,
+  holds: logic.Term,
+) -> Bool
+  uses Panic, RunForever
+{
+  let symbols = values.filter_map(fn(value) {
+    match arena.read_term(value.term) {
+      Symbol(name) => Some(name)
+      _ => None
+    }
+  })
+  var conjuncts = logic.list_conjuncts(arena, premise)
+  let conjunct_count = conjuncts.length()
+  var current = holds
+  var index: UInt64 = 0
+  while index < conjuncts.length()
+    invariant conjuncts.length() == conjunct_count
+    invariant index <= conjuncts.length()
+  {
+    let conjunct = conjuncts[index]
+    let matched = match arena.read_term(conjunct) {
+      Operation(operator: Equal, arguments) => match (arena.read_term(arguments[0]), arena.read_term(arguments[1])) {
+        (Symbol(left), Symbol(right)) if symbols.contains(left) && symbols.contains(right) && left != right =>
+          Some((left, right))
+        _ => None
+      }
+      _ => None
+    }
+    if matched is Some((left, right)) {
+      let left_term = mut arena.symbol_term(left)
+      let replacement = [logic.SubstitutionEntry(symbol: right, replacement: left_term)]
+      current = logic.substitute(mut arena, replacement, term: current)
+      var next_index = index + 1
+      while next_index < conjuncts.length()
+        invariant conjuncts.length() == conjunct_count
+        invariant next_index <= conjuncts.length()
+      {
+        conjuncts[next_index] = logic.substitute(mut arena, replacement, term: conjuncts[next_index])
+        next_index = next_index + 1
+      }
+    }
+    index = index + 1
+  }
+  match arena.read_term(current) {
+    Boolean(true) => true
+    Operation(operator: Equal, arguments) => arguments[0] == arguments[1]
+    _ => false
+  }
+}
+
+fn read_law_implication(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  outside_scope: SymbolicScope,
+  outside_condition: logic.Term,
+  source: Source,
+  substitution: types.Substitution,
+  law_item: tree.Law,
+  values: List[LawParameterValue],
+  below: Option[logic.Term],
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let inside = bind_law_parameters(outside_scope, outside_condition, source, substitution, values)
+  let smaller = match bound_law_parameters(mut query, context, environment, values: values, below: below) {
+    Some(smaller) => smaller
+    None => return Ok(None)
+  }
+  var premise_parts: List[logic.Term] = []
+  for req in law_item.preconditions {
+    let term = read_specification(mut query, context, environment, inside.scope, inside.symbolic_state, formula: req)?
+    mut premise_parts.push(term)
+  }
+  var valid_parts: List[logic.Term] = []
+  for value in values {
+    let parameter_type = value.parameter.type
+    let valid = make_validity(
+      mut query,
+      context,
+      environment,
+      inside.scope,
+      path_condition: inside.symbolic_state.condition,
+      assuming: true,
+      value_type: parameter_type,
+      term: value.term,
+      includes_part_predicates: true,
+    )?
+    let in_range = encoding.make_in_range(mut query.arena, parameter_type, value.term)
+    mut valid_parts.push(logic.and(mut query.arena, in_range, right: valid))
+  }
+  let states_term = read_specification(
+    mut query,
+    context,
+    environment,
+    inside.scope,
+    inside.symbolic_state,
+    formula: law_item.states,
+  )?
+  let valid_conj = logic.conjunction(mut query.arena, valid_parts)
+  let premise_conj = logic.conjunction(mut query.arena, premise_parts)
+  if is_congruence_tautology(mut query.arena, values, premise: premise_conj, holds: states_term) {
+    return Ok(None)
+  }
+  let full_premise = logic.conjunction(mut query.arena, [valid_conj, smaller, premise_conj])
+  Ok(Some(logic.implies(mut query.arena, full_premise, conclusion: states_term)))
+}
+
+fn collect_group_functions(
+  arena: logic.Arena,
+  proof_group: Set[names.DefinitionId],
+  term: logic.Term,
+  functions: mut List[logic.Symbol],
+  functions_seen: mut Set[logic.Symbol],
+)
+  uses Panic, RunForever
+{
+  match arena.read_term(term) {
+    Apply(symbol, arguments) => {
+      if arena.read_symbol(symbol) is Function(callee, ..) {
+        if proof_group.contains(callee) {
+          if mut functions_seen.insert_new(symbol) {
+            mut functions.push(symbol)
+          }
+        }
+      }
+      for argument in arguments {
+        collect_group_functions(
+          arena,
+          proof_group,
+          term: argument,
+          functions: mut functions,
+          functions_seen: mut functions_seen,
+        )
+      }
+    }
+    Operation(arguments, ..) => {
+      for argument in arguments {
+        collect_group_functions(
+          arena,
+          proof_group,
+          term: argument,
+          functions: mut functions,
+          functions_seen: mut functions_seen,
+        )
+      }
+    }
+    Is(argument, ..) => collect_group_functions(
+      arena,
+      proof_group,
+      term: argument,
+      functions: mut functions,
+      functions_seen: mut functions_seen,
+    )
+    Forall(body, ..) | Exists(body, ..) => collect_group_functions(
+      arena,
+      proof_group,
+      term: body,
+      functions: mut functions,
+      functions_seen: mut functions_seen,
+    )
+    Symbol(_) | Integer(_) | Boolean(_) | Bits(..) => {}
+  }
+}
+
+fn list_group_functions(
+  arena: logic.Arena,
+  node: names.DefinitionId,
+  proof_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+  fact: logic.Term,
+) -> List[logic.Symbol]
+  uses Panic, RunForever
+{
+  let proof_group_list = list_proof_group(proof_groups, definition: node)
+  var proof_group: Set[names.DefinitionId] = Set.with_capacity(proof_group_list.length())
+  for definition in proof_group_list {
+    mut proof_group.insert(definition)
+  }
+  var functions: List[logic.Symbol] = []
+  var functions_seen: Set[logic.Symbol] = Set.with_capacity(4)
+  collect_group_functions(
+    arena,
+    proof_group,
+    term: fact,
+    functions: mut functions,
+    functions_seen: mut functions_seen,
+  )
+  functions
+}
+
+fn make_law_facts(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  source: Source,
+  substitution: types.Substitution,
+  law_item: tree.Law,
+  below: Option[logic.Term] = None,
+) -> Result[List[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let saved_initial = own query.axioms.axiomatizing
+  query.axioms.axiomatizing = []
+  let initial_outcome = make_law_fact(
+    mut query,
+    context,
+    environment,
+    scope,
+    symbolic_state,
+    source,
+    substitution,
+    law_item,
+    below,
+  )
+  query.axioms.axiomatizing = own saved_initial
+  match initial_outcome? {
+    None => Ok([])
+    Some(fact_term) => {
+      if below is None {
+        return Ok([fact_term])
+      }
+      let functions = list_group_functions(query.arena, environment.node, context.proof_groups, fact_term)
+      if functions.is_empty() {
+        return Ok([fact_term])
+      }
+      let saved = own query.axioms.axiomatizing
+      query.axioms.axiomatizing = own functions
+      let limited_outcome = make_law_fact(
+        mut query,
+        context,
+        environment,
+        scope,
+        symbolic_state,
+        source,
+        substitution,
+        law_item,
+        below,
+      )
+      query.axioms.axiomatizing = own saved
+      match limited_outcome? {
+        Some(limited_term) => Ok([limited_term])
+        None => Ok([])
+      }
+    }
+  }
+}
+
+fn list_mentioned_trait_methods(
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  trait_definition: names.DefinitionId,
+  law_item: tree.Law,
+) -> List[String] {
+  var methods: List[String] = []
+  let visit_formula = fn(method_names: mut List[String], formula: tree.Formula) {
+    tree.iter_formula_edges(
+      formula,
+      fn(site) modifies method_names {
+        if site is CallSite(callee, ..) {
+          match callee.target {
+            TraitMethod(trait: trait_reference, method, ..) =>
+              if trait_reference.trait_definition == trait_definition {
+                mut method_names.push(declaration_table.show_name(method))
+              }
+            Function(callee: function, ..) => match member_table.find_method_member(declaration_table, function) {
+              Some(member) =>
+                if member.owner == trait_definition {
+                  mut method_names.push(member.name.copy())
+                }
+              None => {}
+            }
+            _ => {}
+          }
+        }
+      },
+    )
+  }
+  for clause in law_item.preconditions {
+    visit_formula(mut methods, clause)
+  }
+  visit_formula(mut methods, law_item.states)
+  methods
+}
+
+fn is_relevant_law(
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  trait_definition: names.DefinitionId,
+  method_name: String,
+  law_item: tree.Law,
+) -> Bool {
+  let methods = list_mentioned_trait_methods(declaration_table, member_table, trait_definition, law_item)
+  if methods.is_empty() {
+    true
+  } else {
+    methods.contains(method_name)
+  }
+}
+
+fn is_relevant_supertrait_law(
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  trait_definition: names.DefinitionId,
+  law_item: tree.Law,
+) -> Bool {
+  list_mentioned_trait_methods(declaration_table, member_table, trait_definition, law_item).is_empty()
+}
+
+type LawAssumption =
+  | Unbounded
+  | SmallerValues(bound: logic.Term)
+  | Unavailable
+
+fn classify_law_assumption(
+  definition_entry: Option[DefinitionEntry],
+  context: ProverContext,
+  environment: ProofEnvironment,
+  required: types.TraitReference,
+  value_type: types.Type,
+) -> LawAssumption
+  uses Panic, RunForever
+{
+  let table = context.interface_table
+  let impls_info = callee.list_impls_of_bounds(
+    table,
+    [types.BoundCondition(subject: value_type.copy(), bound: required.copy())],
+  )
+  let is_proven_here = match environment.proven_laws {
+    Some(proven) =>
+      proven.trait_reference == required
+        && proven.for_type == value_type
+    None => false
+  }
+  let in_cycle = impls_info.impls.any(fn(impl_definition) { is_in_proof_cycle(environment.node, context, impl_definition) })
+  if !is_proven_here && !in_cycle {
+    LawAssumption.Unbounded
+  } else if read_induction_bound(definition_entry) is Some(bound) {
+    if !makes_inductive_values(
+      environment.termination.inductive_heads,
+      context,
+      generics: [],
+      substitution: types.Substitution.default(),
+      assumptions: impls_info.assumptions,
+    ) {
+      LawAssumption.SmallerValues(bound)
+    } else {
+      LawAssumption.Unavailable
+    }
+  } else {
+    LawAssumption.Unavailable
+  }
+}
+
+fn can_assume_laws(
+  definition_entry: Option[DefinitionEntry],
+  context: ProverContext,
+  environment: ProofEnvironment,
+  trait_reference: types.TraitReference,
+  value_type: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  !list_laws(context.tree_table, trait_reference.trait_definition).is_empty()
+    && !(classify_law_assumption(definition_entry, context, environment, trait_reference, value_type) is Unavailable)
+}
+
+fn assume_laws_now(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  trait_reference: types.TraitReference,
+  value_type: types.Type,
+  method_name: String,
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  let table = context.interface_table
+  for required in interface.list_bound_closure(table, value_type, trait_reference) {
+    let required_impl = match find_impl(context.interface_table, trait_reference: required, value_type: value_type) {
+      Some(found_impl) => Some(found_impl.impl_definition)
+      None => None
+    }
+    let assumption = classify_law_assumption(
+      scope.definition_entry,
+      context,
+      environment,
+      required,
+      value_type,
+    )
+    let is_direct = required.trait_definition == trait_reference.trait_definition
+    for sourced_law in list_laws(context.tree_table, required.trait_definition) {
+      let is_relevant = if is_direct {
+        is_relevant_law(
+          context.declaration_table,
+          context.member_table,
+          required.trait_definition,
+          method_name,
+          sourced_law.law_item,
+        )
+      } else {
+        is_relevant_supertrait_law(
+          context.declaration_table,
+          context.member_table,
+          required.trait_definition,
+          sourced_law.law_item,
+        )
+      }
+      if is_relevant {
+        let value_type_id = mut query.arena.intern_type(value_type)
+        let should_run = match assumption {
+          Unbounded =>
+            mut query.stated.insert_new(
+              Stated.LawOf(
+                trait_reference: required.copy(),
+                value_type: value_type_id,
+                law_name: sourced_law.law_item.name.copy(),
+              ),
+            )
+          SmallerValues(_) =>
+            mut query.stated.insert_new(
+              Stated.LawOfSmallerValues(
+                trait_reference: required.copy(),
+                value_type: value_type_id,
+                law_name: sourced_law.law_item.name.copy(),
+              ),
+            )
+          Unavailable => false
+        }
+        if should_run {
+          let below_opt = match assumption {
+            SmallerValues(bound) => Some(bound)
+            Unbounded | Unavailable => None
+          }
+          let top_scope = enter_top_level_scope(scope.copy())
+          let top_state = enter_top_level_state(symbolic_state.copy())
+          let substitution = make_trait_substitution(context.interface_table, required, value_type)
+          let facts = make_law_facts(
+            mut query,
+            context,
+            environment,
+            top_scope,
+            top_state,
+            source: sourced_law.source,
+            substitution: substitution,
+            law_item: sourced_law.law_item,
+            below: below_opt,
+          )?
+          if !facts.is_empty() {
+            if required_impl is Some(impl_definition) {
+              for hole in list_law_holes(
+                context,
+                impl_definition,
+                law_name: sourced_law.law_item.name,
+              ) {
+                query_add_hole(mut query.holes, hole)
+              }
+            }
+            let reason = match required_impl {
+              Some(impl_definition) => TheoremReason.ProvenBy(definition: impl_definition)
+              None => TheoremReason.Hypothesis
+            }
+            for fact in facts {
+              query_add_theorem(mut query, reason, fact)
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn assume_laws(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  trait_reference: types.TraitReference,
+  value_type: types.Type,
+  method_name: String,
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  let is_inside_drain = !query.axioms.pending_laws.is_empty()
+  mut query.axioms.pending_laws.push(
+    PendingLawAssumption(
+      scope: enter_top_level_scope(scope.copy()),
+      symbolic_state: enter_top_level_state(symbolic_state.copy()),
+      trait_reference: trait_reference.copy(),
+      value_type: value_type.copy(),
+      method_name: method_name.copy(),
+    ),
+  )
+  if is_inside_drain {
+    return Ok(Unit)
+  }
+  var next: UInt64 = 0
+  while next < query.axioms.pending_laws.length() {
+    let entry = query.axioms.pending_laws[next].copy()
+    match assume_laws_now(
+      mut query,
+      context,
+      environment,
+      entry.scope,
+      entry.symbolic_state,
+      entry.trait_reference,
+      entry.value_type,
+      entry.method_name,
+    ) {
+      Ok(_) => next += 1
+      Err(abort) => {
+        query.axioms.pending_laws = []
+        return Err(own abort)
+      }
+    }
+  }
+  query.axioms.pending_laws = []
+  Ok(Unit)
+}
+
+fn list_todo_origins(tree_table: tree.TreeTable, definition_id: names.DefinitionId) -> List[core.Origin] {
+  match tree_table.find_body(definition_id) {
+    Some(code) => {
+      var origins: List[core.Origin] = []
+      tree.iter_code_exprs(
+        code,
+        fn(expr) modifies origins {
+          if expr.kind is Control(Todo) {
+            mut origins.push(expr.origin)
+          }
+        },
+      )
+      origins
+    }
+    None => []
+  }
+}
+
+fn list_law_proofs(
+  declaration_table: names.DeclarationTable,
+  impl_definition: names.DefinitionId,
+) -> List[LawProofEntry]
+  uses Panic
+{
+  call_edges.list_law_proofs(declaration_table, impl_definition).map(fn(match_entry) {
+    LawProofEntry(
+      law_name: match_entry.law_name.copy(),
+      source: Source(definition_id: match_entry.definition_id),
+    )
+  })
+}
+
+fn list_impl_holes(
+  declaration_table: names.DeclarationTable,
+  tree_table: tree.TreeTable,
+  definition_id: names.DefinitionId,
+) -> List[Hole]
+  uses Panic
+{
+  var holes: List[Hole] = []
+  for contained in declaration_table.read_declaration(definition_id).methods {
+    if declaration_table.read_declaration(contained).kind is Method {
+      for origin in list_todo_origins(tree_table, definition_id: contained) {
+        mut holes.push(Hole(definition_id: contained, origin: origin))
+      }
+    }
+  }
+  holes
+}
+
+fn has_impl_obligations(interface_table: interface.InterfaceTable, trait_definition: names.DefinitionId) -> Bool
+  uses Panic
+{
+  !interface.read_trait_interface(interface_table, trait_definition).laws.is_empty()
+}
+
+fn list_law_holes(
+  context: ProverContext,
+  impl_definition: names.DefinitionId,
+  law_name: String,
+) -> List[Hole]
+  uses Panic
+{
+  var holes = list_impl_holes(context.declaration_table, context.tree_table, impl_definition)
+  for entry in list_law_proofs(context.declaration_table, impl_definition) {
+    if entry.law_name == law_name {
+      for origin in list_todo_origins(context.tree_table, entry.source.definition_id) {
+        mut holes.push(
+          Hole(definition_id: entry.source.definition_id, origin: origin),
+        )
+      }
+    }
+  }
+  holes
+}

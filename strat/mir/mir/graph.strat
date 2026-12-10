@@ -1,0 +1,594 @@
+use standard.serialization
+use type_checker.core
+use type_checker.types
+
+public type GraphEarlyExit(resume: UInt64, returned: Option[UInt64])
+  derives Equal, Hash, serialization.Serialize, serialization.Deserialize
+
+public type GraphBranch(entry: UInt64, blocks: List[UInt64])
+  derives Equal, Hash, serialization.Serialize, serialization.Deserialize
+
+public type GraphStatementKind =
+  | Basic(basic: Basic)
+  | ProvideStart(provided: List[Provided], can_use_tasks: Bool)
+  | ProvideEnd
+  | Drop(place: Place)
+  | DropVariantStorage(place: Place, variant: types.VariantIndex)
+  derives serialization.Serialize, serialization.Deserialize
+
+public type GraphStatement(kind: GraphStatementKind, origin: core.Origin)
+  derives serialization.Serialize, serialization.Deserialize
+
+public type Resumption(winner: UInt64, exits: List[GraphEarlyExit])
+  derives serialization.Serialize, serialization.Deserialize
+
+public type LoopHead(
+  iteration: Iteration,
+  part: UInt64,
+  elements: Option[LoopElements],
+  body: UInt64,
+  blocks: List[UInt64],
+  after: UInt64,
+  resumption: Option[Resumption],
+  loop: LoopInfo,
+)
+  derives serialization.Serialize, serialization.Deserialize
+
+public type Terminator =
+  | Goto(target: UInt64)
+  | Branch(condition: Operand, yes: UInt64, no: UInt64)
+  | For(head: LoopHead)
+  | Fork(
+    fork: UInt64,
+    branches: List[GraphBranch],
+    join: Option[UInt64],
+    resumption: Option[Resumption],
+  )
+  | Join(fork: UInt64)
+  | IterationEnd(loop_block: UInt64)
+  | Return(value: Option[Operand])
+  | Cancel(
+    task: Task,
+    winner: UInt64,
+    number: UInt64,
+    returned: Option[CancelReturn],
+  )
+  | Unreachable
+  | WrittenUnreachable
+  | Todo
+  derives serialization.Serialize, serialization.Deserialize
+
+public type BasicBlock(
+  statements: List[GraphStatement],
+  terminator: Terminator,
+  terminator_origin: core.Origin,
+)
+  derives serialization.Serialize, serialization.Deserialize
+
+public type GraphBody(
+  parameters: List[UInt64],
+  captures: List[UInt64],
+  locals: List[LocalInfo],
+  blocks: List[BasicBlock],
+  modifies: List[types.Modified] = [],
+  views: Option[List[types.Viewed]] = None,
+)
+  derives serialization.Serialize
+  invariant forall i in 0..parameters.length() => parameters[i] < locals.length()
+  invariant forall i in 0..captures.length() => captures[i] < locals.length()
+
+impl serialization.Deserialize for GraphBody {
+  fn deserialize[Source: serialization.Deserializer](
+    source: mut Source,
+  ) -> Result[GraphBody, serialization.Error] {
+    mut source.begin_record()?
+    let parameters = serialization.required[List[UInt64], Source](mut source, name: "parameters")?
+    let captures = serialization.required[List[UInt64], Source](mut source, name: "captures")?
+    let locals = serialization.required[List[LocalInfo], Source](mut source, name: "locals")?
+    let blocks = serialization.required[List[BasicBlock], Source](mut source, name: "blocks")?
+    let modifies = serialization.required[List[types.Modified], Source](mut source, name: "modifies")?
+    let views = serialization.required[Option[List[types.Viewed]], Source](mut source, name: "views")?
+    mut source.end_record()
+    if !all_local_indices_in_bounds(parameters, local_count: locals.length()) {
+      return Err(source.error("a MIR graph body parameter index is out of range"))
+    }
+    if !all_local_indices_in_bounds(captures, local_count: locals.length()) {
+      return Err(source.error("a MIR graph body capture index is out of range"))
+    }
+    Ok(
+      GraphBody(
+        parameters: own parameters,
+        captures: own captures,
+        locals: own locals,
+        blocks: own blocks,
+        modifies: own modifies,
+        views: own views,
+      ),
+    )
+  }
+}
+
+public fn list_entry_locals(body: GraphBody) -> List[UInt64]
+  ensures forall i in 0..result.length() => result[i] < body.locals.length()
+{
+  var locals = body.parameters.copy()
+  mut locals.append(body.captures.copy())
+  locals
+}
+
+public type Graph(body: GraphBody, lambdas: List[GraphBody])
+  derives serialization.Serialize, serialization.Deserialize
+
+type InnermostLoop(loop_block: UInt64, size: UInt64)
+
+fn list_exits(resumption: Option[Resumption]) -> List[UInt64] {
+  match resumption {
+    Some(resumed) => resumed.exits.map(fn(exit) { exit.resume })
+    None => []
+  }
+}
+
+fn find_group(task: Task) -> UInt64 {
+  match task {
+    Branch(fork, ..) => fork
+    Iteration(loop_node) => loop_node
+  }
+}
+
+public opaque type Successors(
+  group_exits: Map[UInt64, List[UInt64]],
+  loop_successors: Map[UInt64, List[UInt64]],
+  branch_ends: Map[UInt64, UInt64],
+  chained: Map[UInt64, UInt64],
+)
+
+fn make_successors() -> Successors {
+  Successors(group_exits: [:], loop_successors: [:], branch_ends: [:], chained: [:])
+}
+
+fn Successors.add(mut self, block: UInt64, terminator: Terminator) {
+  match terminator {
+    For(head) => {
+      mut self.group_exits.insert(head.loop.node, list_exits(head.resumption))
+      var successors = [head.body, head.after]
+      mut successors.append(list_exits(head.resumption))
+      mut self.loop_successors.insert(block, own successors)
+    }
+    Fork(fork, resumption, ..) => mut self.group_exits.insert(fork, list_exits(resumption))
+    Join(fork) => mut self.branch_ends.insert(block, fork)
+    _ => {}
+  }
+}
+
+fn Successors.chain(mut self, block: UInt64, terminator: Terminator)
+  uses Panic
+{
+  match terminator {
+    Fork(fork, branches, join: Some(join_block), ..) => {
+      var previous = block
+      for branch in branches {
+        mut self.chained.insert(previous, branch.entry)
+        let end = branch.blocks.find_index(fn(inner) { self.branch_ends.get(inner) == Some(fork) })
+        previous = match end {
+          Some(index) => branch.blocks[index]
+          None => Panic.crash("compiler bug in MIR: a joined block has a branch that never ends")
+        }
+      }
+      mut self.chained.insert(previous, join_block)
+    }
+    _ => {}
+  }
+}
+
+fn Successors.list_group_successors(
+  self,
+  block: UInt64,
+  group: UInt64,
+  unchained: own List[UInt64],
+) -> List[UInt64]
+  uses Panic
+{
+  var successors = match self.chained.get(block) {
+    Some(next) => [next]
+    None => own unchained
+  }
+  match self.group_exits.get(group) {
+    Some(exits) => mut successors.append_items(exits)
+    None => Panic.crash("compiler bug in MIR: block ${block} names group ${group}, which no fork or loop opens")
+  }
+  successors
+}
+
+public fn Successors.list(self, block: UInt64, terminator: Terminator) -> List[UInt64]
+  uses Panic
+{
+  match terminator {
+    Goto(target) => [target]
+    Branch(yes, no, ..) => [yes, no]
+    For(_) | IterationEnd(_) => {
+      let loop_block = find_iteration_loop(terminator).unwrap_or(block)
+      match self.loop_successors.get(loop_block) {
+        Some(successors) => successors.copy()
+        None => Panic.crash(
+          "compiler bug in MIR: the end of an iteration names block ${loop_block}, which is no loop",
+        )
+      }
+    }
+    Fork(fork, branches, ..) => self.list_group_successors(
+      block,
+      group: fork,
+      unchained: branches.map(fn(branch) { branch.entry }),
+    )
+    Join(fork) => self.list_group_successors(block, group: fork, unchained: [])
+    Cancel(task, ..) => self.list_group_successors(block, group: find_group(task), unchained: [])
+    Return(_) | Unreachable | WrittenUnreachable | Todo => []
+  }
+}
+
+public fn make_block_successors(body: GraphBody) -> Successors
+  uses Panic
+{
+  var successors = make_successors()
+  for block, body_block in body.blocks.enumerate() {
+    mut successors.add(block, body_block.terminator)
+  }
+  for block, blocks_element in body.blocks.enumerate() {
+    mut successors.chain(block, blocks_element.terminator)
+  }
+  successors
+}
+
+fn read_closed_block(closed: List[Option[BasicBlock]], block: UInt64) -> view BasicBlock
+  uses Panic
+{
+  if block >= closed.length() {
+    Panic.crash("compiler bug in MIR: block ${block} is out of range")
+  }
+  match closed[block] {
+    Some(basic) => basic
+    None => Panic.crash("compiler bug in MIR: block ${block} is reached and was never closed")
+  }
+}
+
+fn take_closed_block(closed: mut List[Option[BasicBlock]], block: UInt64) -> BasicBlock
+  uses Panic
+{
+  if block >= closed.length() {
+    Panic.crash("compiler bug in MIR: block ${block} is out of range")
+  }
+  match mut closed[block].take() {
+    Some(basic) => own basic
+    None => Panic.crash("compiler bug in MIR: block ${block} is reached and was never closed")
+  }
+}
+
+fn visit_closed_block(
+  closed: List[Option[BasicBlock]],
+  successors: Successors,
+  visited: mut List[Bool],
+  post_order: mut List[UInt64],
+  block: UInt64,
+)
+  uses Panic, RunForever
+{
+  if block >= visited.length() {
+    Panic.crash("compiler bug in MIR: block ${block} is out of range")
+  }
+  if !visited[block] {
+    visited[block] = true
+    let successor_blocks = successors.list(block, read_closed_block(closed, block).terminator)
+    for successor in successor_blocks {
+      visit_closed_block(closed, successors, mut visited, mut post_order, successor)
+    }
+    mut post_order.push(block)
+  }
+}
+
+fn visit_closed_blocks_from(
+  closed: List[Option[BasicBlock]],
+  successors: Successors,
+  visited: mut List[Bool],
+  order: mut List[UInt64],
+  root: UInt64,
+)
+  uses Panic, RunForever
+{
+  var post_order: List[UInt64] = []
+  visit_closed_block(closed, successors, mut visited, mut post_order, root)
+  mut post_order.reverse()
+  mut order.append(own post_order)
+}
+
+fn read_renumbered_target(renumbered: List[Option[UInt64]], block: UInt64) -> UInt64
+  uses Panic
+{
+  if block >= renumbered.length() {
+    Panic.crash("compiler bug in MIR: a jump to block ${block}, which is out of range")
+  }
+  match renumbered[block] {
+    Some(index) => index
+    None => Panic.crash("compiler bug in MIR: a jump to block ${block}, which is unreachable")
+  }
+}
+
+fn renumber_blocks(renumbered: List[Option[UInt64]], blocks: List[UInt64]) -> List[UInt64]
+  uses Panic
+{
+  var result: List[UInt64] = []
+  for block in blocks {
+    if block >= renumbered.length() {
+      Panic.crash("compiler bug in MIR: block ${block} is out of range")
+    }
+    match renumbered[block] {
+      Some(target) => mut result.push(target)
+      None => {}
+    }
+  }
+  result
+}
+
+fn renumber_resumption(
+  renumbered: List[Option[UInt64]],
+  resumption: Option[Resumption],
+) -> Option[Resumption]
+  uses Panic
+{
+  match resumption {
+    Some(resumed) => {
+      var exits: List[GraphEarlyExit] = []
+      for exit in resumed.exits {
+        mut exits.push(
+          GraphEarlyExit(
+            resume: read_renumbered_target(renumbered, block: exit.resume),
+            returned: exit.returned,
+          ),
+        )
+      }
+      Some(Resumption(winner: resumed.winner, exits: own exits))
+    }
+    None => None
+  }
+}
+
+fn renumber_loop(
+  renumbered: List[Option[UInt64]],
+  innermost: Map[UInt64, InnermostLoop],
+  block: UInt64,
+) -> UInt64
+  uses Panic
+{
+  match innermost.get(block) {
+    Some(entry) => read_renumbered_target(renumbered, entry.loop_block)
+    None => Panic.crash("compiler bug in MIR: the end of an iteration outside every loop")
+  }
+}
+
+fn renumber_terminator(
+  renumbered: List[Option[UInt64]],
+  innermost: Map[UInt64, InnermostLoop],
+  block: UInt64,
+  terminator: Terminator,
+  is_joined_fork: Bool,
+) -> Terminator
+  uses Panic
+{
+  match terminator {
+    Goto(target) => Terminator.Goto(target: read_renumbered_target(renumbered, block: target))
+    Branch(condition, yes, no) => Terminator.Branch(
+      condition: condition.copy(),
+      yes: read_renumbered_target(renumbered, block: yes),
+      no: read_renumbered_target(renumbered, block: no),
+    )
+    For(head) => Terminator.For(
+      head: LoopHead(
+        iteration: head.iteration.copy(),
+        part: head.part,
+        elements: head.elements.copy(),
+        body: read_renumbered_target(renumbered, block: head.body),
+        blocks: renumber_blocks(renumbered, head.blocks),
+        after: read_renumbered_target(renumbered, block: head.after),
+        resumption: renumber_resumption(renumbered, head.resumption),
+        loop: head.loop,
+      ),
+    )
+    Fork(fork, branches, join, resumption) => {
+      var renumbered_branches: List[GraphBranch] = []
+      for branch in branches {
+        mut renumbered_branches.push(
+          GraphBranch(
+            entry: read_renumbered_target(renumbered, block: branch.entry),
+            blocks: renumber_blocks(renumbered, branch.blocks),
+          ),
+        )
+      }
+      Terminator.Fork(
+        fork: fork,
+        branches: own renumbered_branches,
+        join: match join {
+          Some(join_block) if is_joined_fork => Some(read_renumbered_target(renumbered, join_block))
+          _ => None
+        },
+        resumption: renumber_resumption(renumbered, resumption),
+      )
+    }
+    IterationEnd(_) => Terminator.IterationEnd(
+      loop_block: renumber_loop(renumbered, innermost, block),
+    )
+    Join(_) | Cancel(..) | Return(_) | Unreachable | WrittenUnreachable | Todo => terminator.copy()
+  }
+}
+
+public let entry_block: UInt64 = 0
+
+public fn canonicalize(closed: own List[Option[BasicBlock]]) -> List[BasicBlock]
+  uses Panic, RunForever
+{
+  let count = closed.length()
+  var successors = make_successors()
+  for block, closed_element in closed.enumerate() {
+    match closed_element {
+      Some(basic) => mut successors.add(block, basic.terminator)
+      None => {}
+    }
+  }
+  var visited = List.filled(false, count: count)
+  var order: List[UInt64] = []
+  visit_closed_blocks_from(closed, successors, mut visited, mut order, root: entry_block)
+  var joined_forks: Set[UInt64] = []
+  var has_joined_more = true
+  while has_joined_more {
+    has_joined_more = false
+    var joins: List[UInt64] = []
+    for block in order {
+      match read_closed_block(closed, block).terminator {
+        Fork(fork, branches, join, ..) if !joined_forks.contains(block) => {
+          let is_joined = branches.all(
+            fn(branch) {
+              branch.blocks.any(
+                fn(inner) {
+                  inner < visited.length() && visited[inner]
+                    && successors.branch_ends.get(inner) == Some(fork)
+                },
+              )
+            },
+          )
+          if is_joined {
+            mut joined_forks.insert(block)
+            has_joined_more = true
+            match join {
+              Some(join_block) => mut joins.push(join_block)
+              None => {}
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    for join_block in joins {
+      visit_closed_blocks_from(closed, successors, mut visited, mut order, root: join_block)
+    }
+  }
+  var renumbered: List[Option[UInt64]] = List.filled(None, count: count)
+  for index, block in order.enumerate() {
+    if block >= renumbered.length() {
+      Panic.crash("compiler bug in MIR: block ${block} is out of range")
+    }
+    renumbered[block] = Some(index)
+  }
+  var innermost: Map[UInt64, InnermostLoop] = [:]
+  for loop_block in order {
+    match read_closed_block(closed, loop_block).terminator {
+      For(head) => {
+        let size = head.blocks.length()
+        for inside_block in head.blocks {
+          let should_replace = match innermost.get(inside_block) {
+            Some(known) => size < known.size
+            None => true
+          }
+          if should_replace {
+            mut innermost.insert(inside_block, InnermostLoop(loop_block: loop_block, size: size))
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  var unplaced = own closed
+  var canonical: List[BasicBlock] = []
+  for block in order {
+    let basic = take_closed_block(mut unplaced, block)
+    mut canonical.push(
+      BasicBlock(
+        statements: own basic.statements,
+        terminator: renumber_terminator(
+          renumbered,
+          innermost,
+          block,
+          basic.terminator,
+          is_joined_fork: joined_forks.contains(block),
+        ),
+        terminator_origin: basic.terminator_origin,
+      ),
+    )
+  }
+  canonical
+}
+
+public fn find_iteration_loop(terminator: Terminator) -> Option[UInt64] {
+  match terminator {
+    IterationEnd(loop_block) => Some(loop_block)
+    _ => None
+  }
+}
+
+public fn read_loop_head(body: GraphBody, loop_block: UInt64) -> view LoopHead
+  uses Panic
+{
+  if loop_block >= body.blocks.length() {
+    Panic.crash("compiler bug in MIR: the end of an iteration names block ${loop_block}, which is out of range")
+  }
+  match body.blocks[loop_block].terminator {
+    For(head) => head
+    _ => Panic.crash(
+      "compiler bug in MIR: the end of an iteration names block ${loop_block}, which is no loop",
+    )
+  }
+}
+
+fn graph_body_has_todo(body: GraphBody) -> Bool {
+  body.blocks.any(fn(basic) { basic.terminator is Todo })
+}
+
+public fn graph_has_todo(graph: Graph) -> Bool {
+  graph_body_has_todo(graph.body) || graph.lambdas.any(fn(lambda) { graph_body_has_todo(lambda) })
+}
+
+public fn list_graph_changed_places(
+  body: GraphBody,
+  list_modified: (fn(Callee, UInt64) -> Option[List[types.Modified]] uses generic Granted),
+) -> List[Changed]
+  uses generic Granted
+{
+  var changed: List[Changed] = []
+  for basic in body.blocks {
+    for statement in basic.statements {
+      let origin = statement.origin
+      match statement.kind {
+        Basic(basic_statement) => note_basic_changed(mut changed, origin, basic_statement, list_modified)
+        ProvideStart(provided, ..) => {
+          for place in list_mut_provided_places(provided) {
+            mut changed.push(Changed(origin: origin, place: place.copy(), is_elements: false))
+          }
+        }
+        ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+      }
+    }
+    let origin = basic.terminator_origin
+    match basic.terminator {
+      For(head) => if head.iteration is Pull(cursor, next, ..) {
+        note_passed_changed(mut changed, origin, callee: next, position: 0, place: cursor, list_modified: list_modified)
+      }
+      Return(Some(Borrow(place, mode: Mut, ..))) =>
+        mut changed.push(Changed(origin: origin, place: place.copy(), is_elements: false))
+      Cancel(winner, returned, ..) => {
+        mut changed.push(Changed(origin: origin, place: Place(root: Root.Local(local: winner), projections: []), is_elements: false))
+        if returned is Some(cancel_return) {
+          if cancel_return.value is Borrow(place, mode: Mut, ..) {
+            mut changed.push(Changed(origin: origin, place: place.copy(), is_elements: false))
+          }
+          mut changed.push(Changed(origin: origin, place: Place(root: Root.Local(local: cancel_return.local), projections: []), is_elements: false))
+        }
+      }
+      Goto(_)
+      | Branch(..)
+      | Fork(..)
+      | Join(_)
+      | IterationEnd(_)
+      | Return(_)
+      | Unreachable
+      | WrittenUnreachable
+      | Todo => {}
+    }
+  }
+  changed
+}
