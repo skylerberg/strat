@@ -3,6 +3,7 @@ use prover.encoding
 use prover.ir
 use prover.logic
 use prover.tree
+use standard.math
 use standard_library.intrinsic
 use standard_library.well_known
 use support.language
@@ -96,6 +97,8 @@ fn verify_lambda_body(
   callback_scope: TypeScope,
   lambda_type: Option[types.FunctionType] = None,
   expected_base_valuation: Valuation = Valuation.empty(),
+  lambda_term: Option[logic.Term] = None,
+  lambda_value_type: Option[types.Type] = None,
 )
   uses Panic, RunForever
 {
@@ -103,11 +106,9 @@ fn verify_lambda_body(
   if !path.is_live() || body_index >= body_spec.tables.lambdas.length() {
     return
   }
+  let symbols_before_lambda = symbols.arena.symbol_count()
   let Some(forked_branch) = path.fork_branch() else { return }
   var branch_path = own forked_branch
-  let Some(forked_else) = path.fork_branch() else { return }
-  var else_path = own forked_else
-  let guard = mut symbols.declare_fresh("lambda.branch", sort: logic.bool_sort())
   let lambda_body = body_spec.tables.lambdas[body_index]
   let lambda_allowed = match lambda_type {
     Some(ft) => AllowedCapabilities.from_uses(ft.uses)
@@ -168,6 +169,7 @@ fn verify_lambda_body(
       own_params: own own_params,
       entry_ledger: entry_ledger.copy(),
       entry_potential: logic.zero_term(),
+      lambda_function_type: lambda_type.copy(),
     ),
     recursion: body_spec.recursion.copy(),
     tables: body_spec.tables.copy(),
@@ -177,21 +179,35 @@ fn verify_lambda_body(
     mut symbols, mut axioms, mut unit_diagnostics, mut branch_path, mut inner_lexical,
     model, tree_table, allowed: lambda_allowed, body_spec: inner_spec, active_loop: None, block: lambda_body.code,
   )
-  if branch_path.is_live() {
-    if lambda_type is Some(ft) {
-      check_function_type_costs(
-        mut symbols, path: mut branch_path, allowed: lambda_allowed,
-        source: body_spec.scope.source, origin: lambda_body.end_origin, function_type: ft, entry_ledger: entry_ledger,
-      )
+  var lambda_metric_uppers: List[(language.Metric, logic.Term)] = []
+  if branch_path.view_store() is Some(branch_store) {
+    for metric in language.Metric.all() {
+      let resource = core.Resource.Metric(metric)
+      match branch_store.ledger.read_upper(resource), entry_ledger.read_upper(resource) {
+        Some(after_upper), Some(before_upper) => {
+          let delta = logic.normalize_linear(mut symbols.arena, logic.subtract(mut symbols.arena, left: after_upper, right: before_upper))
+          if term_mentions_only_older_symbols(symbols.arena, max_symbol_count: symbols_before_lambda, term: delta) {
+            mut lambda_metric_uppers.push((metric, delta))
+          }
+        }
+        _, _ => {}
+      }
     }
+  }
+  if branch_path.is_live() {
     check_return_obligations(
       mut symbols, mut axioms, mut unit_diagnostics, mut branch_path, mut inner_lexical,
       model, tree_table, allowed: lambda_allowed, body_spec: inner_spec,
       return_value: result_value, return_origin: lambda_body.end_origin,
     )
   }
-  mut branch_path.stop()
-  mut path.join_branches(mut symbols, condition: guard, then_path: own branch_path, else_path: own else_path)
+  append_checked_commands(target: mut path, commands: branch_path.commands)
+  if lambda_term is Some(fn_term) && lambda_value_type is Some(fn_type) {
+    for entry in lambda_metric_uppers {
+      let (metric, upper) = entry
+      assume_callback_cost_upper(mut symbols, mut path, metric, fn_type, fn_term, upper_bound: upper)
+    }
+  }
 }
 
 fn evaluate_single_argument(
@@ -376,7 +392,7 @@ fn check_call_uses(
 }
 
 fn check_direct_preconditions(
-  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
   model: ProgramModel, tree_table: tree.TreeTable, scope: TypeScope, allowed: AllowedCapabilities,
   clauses: List[(names.DefinitionId, types.Substitution)], param_typed: List[encoding.TypedTerm],
   call_location: diagnostics.Location, call_diag: diagnostics.Call,
@@ -393,8 +409,21 @@ fn check_direct_preconditions(
     let call_scope = make_clause_scope(model, scope.home, clause_source, clause_sub)
     let call_val = bind_matching_locals(Valuation.empty(), contract.parameters, param_typed)
     let call_env = SpecEnv.at(scope: call_scope, valuation: call_val, ghosts: empty_ghost_scope())
-    let pre_formulas = contract.preconditions.map(fn(req) { req.clause.copy() })
-    for clause in denote_active_formulas(mut symbols, mut axioms, model, call_env, pre_formulas) {
+    var active_preconditions: List[tree.Formula] = []
+    for req in contract.preconditions {
+      if !formula_when_holds(call_scope, model.tables.interface_table, req.clause.when) {
+        continue
+      }
+      let todo_origins = list_formula_todo_origins(req.clause)
+      if !todo_origins.is_empty() {
+        for origin in todo_origins {
+          mut unit_diagnostics.add_hole(ir.Hole(definition_id: clause_source, origin))
+        }
+        continue
+      }
+      mut active_preconditions.push(req.clause.copy())
+    }
+    for clause in denote_active_formulas(mut symbols, mut axioms, model, call_env, active_preconditions) {
       let (origin, formula) = clause
       let goal = formula.emit(mut symbols, mut path)
       mut path.assert_check(
@@ -567,14 +596,17 @@ fn check_call_function_arguments(
     }
     match argument.function_argument {
       Some(LambdaExpression(body: body_index, lambda_type, ..)) => {
-        let lambda_ft = match substitute_type(body_spec.scope, model.tables.interface_table, lambda_type) {
-          Function(ft) => Some(own ft)
+        let resolved_lambda_type = substitute_type(body_spec.scope, model.tables.interface_table, lambda_type)
+        let lambda_ft = match resolved_lambda_type {
+          Function(ft) => Some(ft.copy())
           _ => None
         }
+        let arg_term_opt = if position < param_typed.length() { Some(param_typed[position].term) } else { None }
         verify_lambda_body(
           mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed,
           body_spec, body_index, expected_callback: expected_callback_opt, callback_scope: callback_scope,
           lambda_type: lambda_ft, expected_base_valuation: callee_val,
+          lambda_term: arg_term_opt, lambda_value_type: Some(own resolved_lambda_type),
         )
       }
       Some(FunctionReference(function: fn_id, origin: ref_origin)) => {
@@ -592,6 +624,23 @@ fn check_call_function_arguments(
           call_location: locate(body_spec.scope.source, ref_origin),
           expected_base_valuation: callee_val,
         )
+        if position < param_typed.length() {
+          let resolved_ref = ResolvedCall(
+            callee: fn_id,
+            substitution: supplied_sub.copy(),
+            clauses: collect_clauses(model.tables.declaration_table, model.tables.interface_table, model.member_table, body_spec.scope.bounds, entries: [(fn_id, supplied_sub.copy())]),
+            uses: types.no_capabilities(),
+            trait_method: None,
+            impl_definition: None,
+          )
+          if find_constant_allocations_bound(model, tree_table, body_spec.scope, resolved: resolved_ref) is Some(alloc_count) {
+            let bound_term = mut symbols.arena.integer(math.BigInteger.from(alloc_count))
+            assume_callback_cost_upper(
+              mut symbols, mut path, metric: language.Metric.Allocations,
+              fn_type: param_typed[position].value_type, fn_term: param_typed[position].term, upper_bound: bound_term,
+            )
+          }
+        }
       }
       None => {
         let arg_term = if position < param_typed.length() { Some(param_typed[position].term) } else { None }
@@ -623,13 +672,21 @@ fn havoc_mut_field_parts(
   uses Panic, RunForever
 {
   var current = before
-  var has_nested_part = false
   for part in parts {
     if part.field_path.is_empty() {
-      return None
-    }
-    if part.field_path.length() > 1 {
-      has_nested_part = true
+      if !part.is_elements {
+        return None
+      }
+      let fresh_collection = arrive_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, label: "call.changed", value_type: value_type)
+      if collection_model_term(mut symbols.arena, model.tables, value_type, value: current) is Some((element_type, before_seq))
+        && collection_model_term(mut symbols.arena, model.tables, value_type, value: fresh_collection) is Some((_, after_seq))
+      {
+        let before_len = sequence_length_term(mut symbols.arena, element_type, seq_term: before_seq)
+        let after_len = sequence_length_term(mut symbols.arena, element_type, seq_term: after_seq)
+        mut path.assume(logic.equal(mut symbols.arena, left: after_len, right: before_len))
+      }
+      current = fresh_collection
+      continue
     }
     let Some(target_part) = encoding.find_part_at(
       mut symbols.arena, scope.home, model.tables.declaration_table, model.tables.interface_table,
@@ -638,6 +695,15 @@ fn havoc_mut_field_parts(
       return None
     }
     let fresh_part = arrive_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, label: "call.changed", value_type: target_part.value_type)
+    if part.is_elements {
+      if collection_model_term(mut symbols.arena, model.tables, value_type: target_part.value_type, value: target_part.term) is Some((element_type, before_seq))
+        && collection_model_term(mut symbols.arena, model.tables, value_type: target_part.value_type, value: fresh_part) is Some((_, after_seq))
+      {
+        let before_len = sequence_length_term(mut symbols.arena, element_type, seq_term: before_seq)
+        let after_len = sequence_length_term(mut symbols.arena, element_type, seq_term: after_seq)
+        mut path.assume(logic.equal(mut symbols.arena, left: after_len, right: before_len))
+      }
+    }
     match encoding.replace_part[String](
       mut symbols.arena, scope.home, model.tables.declaration_table, model.tables.interface_table,
       value_type, whole: current, fields: part.field_path,
@@ -648,11 +714,7 @@ fn havoc_mut_field_parts(
     }
   }
   current = name_updated_aggregate(mut symbols, mut path, value_type, updated: current)
-  if has_nested_part {
-    assume_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type, term: current)
-  } else {
-    assume_direct_type_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type, term: current)
-  }
+  assume_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type, term: current)
   Some(current)
 }
 
@@ -796,7 +858,7 @@ fn verify_direct_call(
   let call_diag = diagnostics.Call(at: call_location, callee: Some(resolved.callee))
   check_call_arguments_valid(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, origin: call.origin, param_typed: evaluated.param_typed, call_diag: call_diag)
   check_call_uses(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, uses_set: resolved.uses, call_location: call_location, call_diag: call_diag)
-  check_direct_preconditions(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, call_location: call_location, call_diag: call_diag)
+  check_direct_preconditions(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, call_location: call_location, call_diag: call_diag)
   check_recursive_decreases(mut symbols, mut axioms, mut path, model, tree_table, allowed, body_spec, resolved, param_typed: evaluated.param_typed, call_location: call_location, call_diag: call_diag)
   check_call_function_arguments(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, clauses: resolved.clauses, call: call, param_typed: evaluated.param_typed, call_location: call_location)
   let modifies_opt = find_signature_in_interface(model.tables.interface_table, resolved.callee).map(fn(sig) { sig.modifies.copy() })
@@ -941,7 +1003,7 @@ fn storage_capacity_term(arena: mut logic.Arena, storage_type: types.Type, stora
 }
 
 fn try_verify_contracted_intrinsic(
-  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
   model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
   body_spec: BodySpec, call: tree.Call, evaluated: EvaluatedArguments,
   operation: intrinsic.Operation, type_arguments: List[types.Argument],
@@ -966,7 +1028,7 @@ fn try_verify_contracted_intrinsic(
   let resolved = ResolvedCall(callee: contract_id, substitution: own sub, clauses: own clauses, uses: types.no_capabilities(), trait_method: None, impl_definition: None)
   let call_location = locate(body_spec.scope.source, call.origin)
   let call_diag = diagnostics.Call(at: call_location, callee: Some(contract_id))
-  check_direct_preconditions(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, call_location: call_location, call_diag: call_diag)
+  check_direct_preconditions(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, clauses: resolved.clauses, param_typed: evaluated.param_typed, call_location: call_location, call_diag: call_diag)
   let post_param_typed = havoc_call_mut_arguments(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, call: call, evaluated: evaluated, modifies_opt: Some(signature.modifies.copy()))
   let result_term = arrive_valid(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, label: "intrinsic.result", value_type: resolved_result_type)
   let result_typed = encoding.TypedTerm(value_type: resolved_result_type.copy(), term: result_term)
@@ -979,7 +1041,7 @@ fn try_verify_contracted_intrinsic(
 }
 
 fn verify_buffer_intrinsic(
-  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
   model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
   body_spec: BodySpec, call: tree.Call, evaluated: EvaluatedArguments,
   buf_op: intrinsic.Buffer, type_arguments: List[types.Argument], resolved_result_type: types.Type,
@@ -1066,7 +1128,7 @@ fn verify_buffer_intrinsic(
         logic.zero_term()
       }
       charge_buffer_allocation(mut symbols, mut path, element_type: elem_type, count: count_term)
-      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut path, model, tree_table, allowed, body_spec, call, evaluated, operation, type_arguments, resolved_result_type, charge_cost: false) is Some(contracted) {
+      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, call, evaluated, operation, type_arguments, resolved_result_type, charge_cost: false) is Some(contracted) {
         return Some(own contracted)
       }
       let term = arrive_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, label: "storage.alloc", value_type: resolved_result_type)
@@ -1079,7 +1141,7 @@ fn verify_buffer_intrinsic(
       finish_call_result(mut path, resolved_result_type, term)
     }
     _ => {
-      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut path, model, tree_table, allowed, body_spec, call, evaluated, operation, type_arguments, resolved_result_type, charge_cost: true) is Some(contracted) {
+      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, call, evaluated, operation, type_arguments, resolved_result_type, charge_cost: true) is Some(contracted) {
         return Some(own contracted)
       }
       if buf_op is StorageEmpty {
@@ -1103,7 +1165,7 @@ fn verify_buffer_intrinsic(
 }
 
 fn verify_runtime_intrinsic(
-  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path,
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
   model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
   body_spec: BodySpec, call: tree.Call, evaluated: EvaluatedArguments,
   runtime_op: intrinsic.Runtime, type_arguments: List[types.Argument], resolved_result_type: types.Type,
@@ -1141,7 +1203,7 @@ fn verify_runtime_intrinsic(
       finish_call_result(mut path, resolved_result_type, mut symbols.arena.symbol_term(symbol))
     }
     _ => {
-      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut path, model, tree_table, allowed, body_spec, call, evaluated, operation, type_arguments, resolved_result_type, charge_cost: true) is Some(contracted) {
+      if try_verify_contracted_intrinsic(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, call, evaluated, operation, type_arguments, resolved_result_type, charge_cost: true) is Some(contracted) {
         return Some(own contracted)
       }
       let _ = havoc_call_mut_arguments(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, call: call, evaluated: evaluated, modifies_opt: None)
@@ -1205,8 +1267,8 @@ fn verify_call(
           )
           finish_call_result(mut path, resolved_result_type, term)
         }
-        Buffer(buf_op) => verify_buffer_intrinsic(mut symbols, mut axioms, mut path, model, tree_table, allowed, body_spec, call, evaluated, buf_op, type_arguments, resolved_result_type)
-        Runtime(runtime_op) => verify_runtime_intrinsic(mut symbols, mut axioms, mut path, model, tree_table, allowed, body_spec, call, evaluated, runtime_op, type_arguments, resolved_result_type)
+        Buffer(buf_op) => verify_buffer_intrinsic(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, call, evaluated, buf_op, type_arguments, resolved_result_type)
+        Runtime(runtime_op) => verify_runtime_intrinsic(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, call, evaluated, runtime_op, type_arguments, resolved_result_type)
       }
     }
   }

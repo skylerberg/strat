@@ -27,6 +27,35 @@ fn order_of_upper_bound(arena: mut logic.Arena, bound: logic.Term) -> logic.Term
   logic.add(mut arena, left: logic.multiply(mut arena, left: scale, right: bound), right: base)
 }
 
+fn reduce_cost_constants(arena: mut logic.Arena, cost: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  let linear = logic.linearize(mut arena, cost)
+  var factor = math.BigInteger.zero()
+  for entry in linear.terms {
+    factor = factor.greatest_common_divisor(entry.coefficient)
+  }
+  if factor <= math.BigInteger.from(1) && linear.constant.absolute() <= math.BigInteger.from(1) {
+    return cost
+  }
+  var reduced_terms: List[logic.LinearTerm] = []
+  for entry in linear.terms {
+    let divided = if factor.is_zero() {
+      entry.coefficient.copy()
+    } else {
+      entry.coefficient / factor
+    }
+    mut reduced_terms.push(logic.LinearTerm(atom: entry.atom, coefficient: own divided))
+  }
+  logic.combine_linear(
+    mut arena,
+    logic.LinearForm(
+      terms: own reduced_terms,
+      constant: math.BigInteger.from(linear.constant.sign()),
+    ),
+  )
+}
+
 fn block_bytes_term(arena: mut logic.Arena, value_type: types.Type) -> logic.Term {
   let type_id = mut arena.intern_type(value_type)
   let symbol = mut arena.intern_symbol(logic.SymbolNode.BlockBytes(value_type: type_id, variant: None))
@@ -52,15 +81,14 @@ fn charge_resource(
   if !path.is_live() {
     return
   }
-  let delta = match amount {
-    Some(known) => known
+  match amount {
+    Some(known) => mut path.add_cost(mut symbols.arena, resource, delta: known)
     None => {
       let unknown = mut symbols.declare_fresh("cost.spent", sort: logic.int_sort())
       mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: unknown))
-      unknown
+      mut path.add_unbounded_cost(mut symbols.arena, resource, delta: unknown)
     }
   }
-  mut path.add_cost(mut symbols.arena, resource, delta)
 }
 
 fn charge_bounded_resource(
@@ -79,7 +107,7 @@ fn charge_bounded_resource(
   let nonnegative = logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: bounded)
   let within_limit = logic.less_equal(mut symbols.arena, left: bounded, right: upper_bound)
   mut path.assume(logic.and(mut symbols.arena, left: nonnegative, right: within_limit))
-  charge_resource(mut symbols, mut path, resource, amount: Some(bounded))
+  mut path.add_bounded_cost(mut symbols.arena, resource, delta: bounded, upper_bound: upper_bound)
 }
 
 fn charge_atomic_operation(
@@ -537,11 +565,15 @@ fn charge_bound_kind(
   bound_term: logic.Term,
   is_recursive: Bool,
 )
-  uses Panic
+  uses Panic, RunForever
 {
   match bound {
     OrderOf(_) => {
-      let base_amount = if is_recursive { order_of_upper_bound(mut symbols.arena, bound_term) } else { bound_term }
+      let base_amount = if is_recursive {
+        order_of_upper_bound(mut symbols.arena, bound_term)
+      } else {
+        reduce_cost_constants(mut symbols.arena, bound_term)
+      }
       let nonneg = logic.at_least_zero(mut symbols.arena, base_amount)
       let amount = if is_recursive && !(resource is Metric(Time)) {
         nonneg
@@ -1027,6 +1059,84 @@ fn charge_indirect_call(
   }
 }
 
+fn assume_callback_cost_upper(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  metric: language.Metric,
+  fn_type: types.Type,
+  fn_term: logic.Term,
+  upper_bound: logic.Term,
+)
+  uses Panic
+{
+  if !path.is_live() {
+    return
+  }
+  let sort = encoding.sort_of(mut symbols.arena, fn_type)
+  let symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.CallbackCost(metric, sort))
+  let cost_term = mut symbols.arena.apply(symbol, arguments: [fn_term])
+  let least = metric_least_cost(metric)
+  mut path.assume(logic.less_equal(mut symbols.arena, left: least, right: cost_term))
+  mut path.assume(logic.less_equal(mut symbols.arena, left: cost_term, right: logic.at_least_zero(mut symbols.arena, upper_bound)))
+}
+
+fn assume_loop_head_costs(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  env: SpecEnv,
+  costs: List[tree.Cost],
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() {
+    return
+  }
+  var covered_resources: Set[core.Resource] = Set.with_capacity(costs.length())
+  for cost in costs {
+    if cost.is_expected
+      || !formula_when_holds(env.scope, model.tables.interface_table, cost.when)
+      || covered_resources.contains(cost.resource)
+    {
+      continue
+    }
+    var best_cost = cost.copy()
+    for candidate in costs {
+      if !candidate.is_expected
+        && candidate.resource == cost.resource
+        && formula_when_holds(env.scope, model.tables.interface_table, candidate.when)
+        && bound_priority(candidate.bound) < bound_priority(best_cost.bound)
+      {
+        best_cost = candidate.copy()
+      }
+    }
+    mut covered_resources.insert(cost.resource.copy())
+    let bound_term = denote_formula(mut symbols, mut axioms, model, env, formula: best_cost.bound.formula()).emit(
+      mut symbols,
+      mut path,
+    )
+    match best_cost.bound {
+      OrderOf(_) => {
+        let head_amount = order_of_upper_bound(mut symbols.arena, bound_term)
+        charge_resource(mut symbols, mut path, resource: best_cost.resource, amount: Some(head_amount))
+      }
+      AtMost(_) => charge_bounded_resource(
+        mut symbols,
+        mut path,
+        resource: best_cost.resource,
+        upper_bound: logic.at_least_zero(mut symbols.arena, bound_term),
+      )
+      Exactly(_) => charge_resource(
+        mut symbols,
+        mut path,
+        resource: best_cost.resource,
+        amount: Some(logic.at_least_zero(mut symbols.arena, bound_term)),
+      )
+    }
+  }
+}
+
 fn charge_loop_summary(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -1035,6 +1145,8 @@ fn charge_loop_summary(
   env: SpecEnv,
   costs: List[tree.Cost],
   spent_resources: List[core.Resource],
+  loop_count: Option[logic.Term] = None,
+  iter_upper_bounds: Map[core.Resource, logic.Term] = [:],
 )
   uses Panic, RunForever
 {
@@ -1076,7 +1188,13 @@ fn charge_loop_summary(
   for resource in spent_resources {
     if !covered_resources.contains(resource) {
       mut covered_resources.insert(resource.copy())
-      charge_resource(mut symbols, mut path, resource, amount: None)
+      match loop_count, iter_upper_bounds.get(resource) {
+        Some(count), Some(per_iter) => {
+          let total_upper = logic.multiply(mut symbols.arena, left: count, right: per_iter)
+          charge_bounded_resource(mut symbols, mut path, resource, upper_bound: logic.at_least_zero(mut symbols.arena, total_upper))
+        }
+        _, _ => charge_resource(mut symbols, mut path, resource, amount: None)
+      }
     }
   }
 }
@@ -1259,8 +1377,11 @@ fn build_cost_comparison_goal(
   match relation {
     OrderOfBound => {
       let order_spent = replace_block_bytes_for_order_of(mut arena, spent)
-      let lhs = logic.add(mut arena, left: order_spent, right: potential_after)
-      let rhs = logic.add(mut arena, left: order_of_upper_bound(mut arena, bound_term), right: potential_before)
+      let scale = mut arena.integer(math.BigInteger.from(1).shift_left(order_of_scale_shift))
+      let scaled_after = logic.multiply(mut arena, left: scale, right: potential_after)
+      let scaled_before = logic.multiply(mut arena, left: scale, right: potential_before)
+      let lhs = logic.add(mut arena, left: order_spent, right: scaled_after)
+      let rhs = logic.add(mut arena, left: order_of_upper_bound(mut arena, bound_term), right: scaled_before)
       logic.less_equal(mut arena, left: lhs, right: rhs)
     }
     AtMostBound => {

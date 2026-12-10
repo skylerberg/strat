@@ -344,14 +344,9 @@ fn havoc_loop_places_and_ghosts(
   uses Panic, RunForever
 {
   var whole_havoced_locals: List[core.Local] = []
-  var deep_havoced_locals: List[core.Local] = []
   for place in changed_places {
-    if place.root is Local(local, ..) {
-      if place.projections.is_empty() && !whole_havoced_locals.contains(local) {
-        mut whole_havoced_locals.push(local.copy())
-      } else if place.projections.length() > 1 && !deep_havoced_locals.contains(local) {
-        mut deep_havoced_locals.push(local.copy())
-      }
+    if place.root is Local(local, ..) && place.projections.is_empty() && !whole_havoced_locals.contains(local) {
+      mut whole_havoced_locals.push(local.copy())
     }
     havoc_place(mut symbols, mut axioms, mut path, model, tree_table, body_spec.scope, allowed, place)
   }
@@ -364,11 +359,7 @@ fn havoc_loop_places_and_ghosts(
       None => None
     }
     if bound_opt is Some(bound) {
-      if deep_havoced_locals.contains(local) {
-        assume_valid(mut symbols, mut axioms, mut path, model, tree_table, body_spec.scope, value_type: bound.value_type, term: bound.term)
-      } else {
-        assume_direct_type_valid(mut symbols, mut axioms, mut path, model, tree_table, body_spec.scope, value_type: bound.value_type, term: bound.term)
-      }
+      assume_valid(mut symbols, mut axioms, mut path, model, tree_table, body_spec.scope, value_type: bound.value_type, term: bound.term)
     }
   }
   for ghost_id in changed_ghosts {
@@ -767,9 +758,55 @@ fn setup_iteration_head(
   }
 }
 
+fn term_mentions_only_older_symbols(
+  arena: logic.Arena,
+  max_symbol_count: UInt64,
+  term: logic.Term,
+) -> Bool
+  uses Panic, RunForever
+{
+  !logic.exists_subterm(
+    arena,
+    term,
+    predicate: fn(subterm) {
+      match arena.read_term(subterm) {
+        Symbol(symbol) => symbol.index >= max_symbol_count && arena.read_symbol(symbol) is Variable(..)
+        _ => false
+      }
+    },
+  )
+}
+
+fn collect_uniform_iter_upper_bounds(
+  arena: mut logic.Arena,
+  after: CostLedger,
+  before: CostLedger,
+  max_symbol_count: UInt64,
+) -> Map[core.Resource, logic.Term]
+  uses Panic, RunForever
+{
+  var bounds: Map[core.Resource, logic.Term] = [:]
+  for resource, _ in after.spent {
+    if after.read(resource) == before.read(resource) {
+      continue
+    }
+    match after.read_upper(resource), before.read_upper(resource) {
+      Some(after_upper), Some(before_upper) => {
+        let delta = logic.normalize_linear(mut arena, logic.subtract(mut arena, left: after_upper, right: before_upper))
+        if term_mentions_only_older_symbols(arena, max_symbol_count, term: delta) {
+          mut bounds.insert(resource.copy(), value: delta)
+        }
+      }
+      _, _ => {}
+    }
+  }
+  bounds
+}
+
 fn reset_and_charge_loop_summary(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
   body_spec: BodySpec, entry_ledger: CostLedger, costs: List[tree.Cost], spent_resources: List[core.Resource],
+  loop_count: Option[logic.Term] = None, iter_upper_bounds: Map[core.Resource, logic.Term] = [:],
 )
   uses Panic, RunForever
 {
@@ -779,7 +816,7 @@ fn reset_and_charge_loop_summary(
   }
   mut path.set_ledger(entry_ledger.copy())
   let env = loop_spec_env(body_spec, valuation)
-  charge_loop_summary(mut symbols, mut axioms, mut path, model, env, costs, spent_resources)
+  charge_loop_summary(mut symbols, mut axioms, mut path, model, env, costs, spent_resources, loop_count, iter_upper_bounds)
 }
 
 fn finalize_normal_exit_path(
@@ -788,12 +825,25 @@ fn finalize_normal_exit_path(
   body_spec: BodySpec, loop_kind: LoopKind, header: HeaderState, split: SplitLoopClauses,
   changed_places: List[tree.Place], changed_ghosts: List[UInt64], entry_ledger: CostLedger, saved_depth: ScopeDepth,
   body: tree.Block, step_path_lived: Bool, spent_resources: mut List[core.Resource],
+  loop_count: Option[logic.Term], iter_upper_bounds: Map[core.Resource, logic.Term],
 )
   uses Panic, RunForever
 {
   havoc_loop_state(mut symbols, mut axioms, mut path, model, tree_table, body_spec, allowed, changed_places, changed_ghosts, reset_ledger: entry_ledger)
   let (_, _) = setup_iteration_head(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, loop_kind, header, is_exit: true, label: "visited.exit")
   assume_loop_invariants(mut symbols, mut axioms, mut path, model, body_spec, invariants: split.invariants)
+  if !step_path_lived && body_has_continue(body) {
+    for metric in language.Metric.all() {
+      let resource = core.Resource.Metric(metric)
+      if !spent_resources.contains(resource) {
+        mut spent_resources.push(own resource)
+      }
+    }
+  }
+  reset_and_charge_loop_summary(
+    mut symbols, mut axioms, mut path, model, body_spec, entry_ledger,
+    costs: split.costs, spent_resources: spent_resources, loop_count: loop_count, iter_upper_bounds: iter_upper_bounds,
+  )
   match loop_kind {
     WhileLoop(condition, ..) =>
       if verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, expr: condition) is Some(exit_cond) {
@@ -807,18 +857,6 @@ fn finalize_normal_exit_path(
     RangeLoop(..) | ElementsLoop(..) => {}
   }
   mut lexical.truncate(to_depth: saved_depth)
-  if path.view_store() is Some(exit_store) {
-    collect_spent_resources(after: exit_store.ledger, before: entry_ledger, out: mut spent_resources)
-  }
-  if !step_path_lived && body_has_continue(body) {
-    for metric in language.Metric.all() {
-      let resource = core.Resource.Metric(metric)
-      if !spent_resources.contains(resource) {
-        mut spent_resources.push(own resource)
-      }
-    }
-  }
-  reset_and_charge_loop_summary(mut symbols, mut axioms, mut path, model, body_spec, entry_ledger, costs: split.costs, spent_resources: spent_resources)
 }
 
 fn verify_inductive_loop(
@@ -829,6 +867,9 @@ fn verify_inductive_loop(
   uses Panic, RunForever
 {
   if !path.is_live() { return }
+  if loop_info.schedule is Concurrent {
+    check_concurrent_tasks_allowed(mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, origin: loop_info.origin)
+  }
   let outer_visited = match path.view_store() {
     Some(store) => store.read(LocalKey.VisitedSlot)
     None => None
@@ -882,6 +923,17 @@ fn verify_inductive_loop(
   }
   verify_loop_clause_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, invariants: split.invariants, decreases: split.decreases, costs: split.costs)
   check_loop_invariants(mut symbols, mut axioms, mut path, model, allowed, body_spec, invariants: split.invariants, moment: diagnostics.Moment.OnEntry)
+  if !split.costs.is_empty() {
+    if path.view_store() is Some(on_entry_store) {
+      let on_entry_val = on_entry_store.valuation.copy()
+      check_cost_clauses(
+        mut symbols, mut axioms, mut path, model, tree_table, allowed,
+        env: loop_spec_env(body_spec, on_entry_val), costs: split.costs,
+        kind: CostCheckKind.LoopCost(loop_origin: loop_info.origin, moment: diagnostics.Moment.OnEntry),
+        entry_ledger: entry_ledger, potential_before: logic.zero_term(), potential_after: logic.zero_term(),
+      )
+    }
+  }
   mut path.set_valuation(own entry_valuation)
 
   let changed_places = collect_changed_places(model, body_spec.scope, loop_kind, body)
@@ -912,12 +964,16 @@ fn verify_inductive_loop(
   var normal_exit_path = own forked_exit
   let saved_depth = lexical.depth()
 
+  let symbols_before_step = symbols.arena.symbol_count()
   havoc_loop_state(mut symbols, mut axioms, mut step_path, model, tree_table, body_spec, allowed, changed_places, changed_ghosts, reset_ledger: entry_ledger)
   let (step_count_opt, before_visited_opt) = setup_iteration_head(mut symbols, mut axioms, mut unit_diagnostics, mut step_path, mut lexical, model, tree_table, allowed, body_spec, loop_kind, header, is_exit: false, label: "visited.before")
   assume_loop_invariants(mut symbols, mut axioms, mut step_path, model, body_spec, invariants: split.invariants)
   let entry_valuation_opt = match step_path.view_store() {
     Some(head_store) => Some(head_store.valuation.copy())
     None => None
+  }
+  if entry_valuation_opt is Some(head_valuation) && !split.costs.is_empty() {
+    assume_loop_head_costs(mut symbols, mut axioms, mut step_path, model, env: loop_spec_env(body_spec, head_valuation), costs: split.costs)
   }
   let entry_potential = match entry_valuation_opt {
     Some(head_valuation) => sum_valuation_potential(mut symbols, mut axioms, mut step_path, model, tree_table, scope: body_spec.scope, valuation: head_valuation, locals: changed_locals)
@@ -975,6 +1031,7 @@ fn verify_inductive_loop(
   }
 
   var spent_resources: List[core.Resource] = []
+  var iter_upper_bounds: Map[core.Resource, logic.Term] = [:]
   var body_path_lived = false
   let body_branch_opt = step_path.fork_branch()
   if own body_branch_opt is Some(forked_body) {
@@ -986,6 +1043,7 @@ fn verify_inductive_loop(
     let _ = verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut body_path, mut lexical, model, tree_table, allowed, body_spec, active_loop: Some(active_loop.copy()), block: body)
     if body_path.view_store() is Some(body_store) {
       collect_spent_resources(after: body_store.ledger, before: entry_ledger, out: mut spent_resources)
+      iter_upper_bounds = collect_uniform_iter_upper_bounds(mut symbols.arena, after: body_store.ledger, before: entry_ledger, max_symbol_count: symbols_before_step)
     }
     body_path_lived = body_path.is_live()
     if body_path_lived {
@@ -1016,10 +1074,15 @@ fn verify_inductive_loop(
     }
   }
 
+  let loop_count: Option[logic.Term] = match header {
+    RangeHeader(count_term, ..) => Some(count_term)
+    ElementsHeader(count_term, ..) => Some(count_term)
+    WhileHeader | CursorHeader(..) => None
+  }
   finalize_normal_exit_path(
     mut symbols, mut axioms, mut unit_diagnostics, mut normal_exit_path, mut lexical, model, tree_table, allowed,
     body_spec, loop_kind, header, split, changed_places, changed_ghosts, entry_ledger, saved_depth,
-    body, body_path_lived, mut spent_resources,
+    body, body_path_lived, mut spent_resources, loop_count, iter_upper_bounds: iter_upper_bounds.copy(),
   )
 
   if step_path.is_live() {

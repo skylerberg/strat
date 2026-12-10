@@ -5,6 +5,7 @@ use prover.logic
 use prover.tree
 use standard.math
 use standard_library.intrinsic
+use standard_library.well_known
 use support.language
 use type_checker.core
 use type_checker.names
@@ -26,6 +27,7 @@ type ReturnSpec(
   entry_ledger: CostLedger,
   entry_potential: logic.Term,
   inherited_postconditions: List[InheritedPostcondition] = [],
+  lambda_function_type: Option[types.FunctionType] = None,
 )
 
 type RecursionSpec(
@@ -305,6 +307,13 @@ fn check_return_obligations(
     Some(definition_owner(model, source: body_spec.scope.source))
   }
   for postcondition in body_spec.returns.postconditions {
+    let todo_origins = list_formula_todo_origins(postcondition)
+    if !todo_origins.is_empty() {
+      for origin in todo_origins {
+        mut unit_diagnostics.add_hole(ir.Hole(definition_id: body_spec.scope.source, origin))
+      }
+      continue
+    }
     verify_formula_with_result(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, return_value, formula: postcondition)
     let goal = denote_formula(mut symbols, mut axioms, model, env: post_env, formula: postcondition).emit(mut symbols, mut path)
     let clause = quote(body_spec.scope.source, postcondition.origin)
@@ -314,6 +323,13 @@ fn check_return_obligations(
     )
   }
   for inherited in body_spec.returns.inherited_postconditions {
+    let todo_origins = list_formula_todo_origins(inherited.formula)
+    if !todo_origins.is_empty() {
+      for origin in todo_origins {
+        mut unit_diagnostics.add_hole(ir.Hole(definition_id: inherited.scope.source, origin))
+      }
+      continue
+    }
     let param_count = if inherited.trait_parameters.length() < inherited.body_parameters.length() {
       inherited.trait_parameters.length()
     } else {
@@ -354,6 +370,12 @@ fn check_return_obligations(
         goal: goal,
         cited: Some(clause),
       ),
+    )
+  }
+  if body_spec.returns.lambda_function_type is Some(ft) {
+    check_function_type_costs(
+      mut symbols, path: mut path, allowed: allowed,
+      source: body_spec.scope.source, origin: return_origin, function_type: ft, entry_ledger: body_spec.returns.entry_ledger,
     )
   }
   for cost_clause in body_spec.returns.costs {
@@ -426,6 +448,14 @@ fn join_typed_branches(
 {
   let then_live = then_path.is_live()
   let else_live = else_path.is_live()
+  let both_valid = match then_path.view_store(), else_path.view_store(), then_value, else_value {
+    Some(then_store), Some(else_store), Some(then_typed), Some(else_typed) => {
+      let resolved = types.erase_views(result_type)
+      then_store.is_noted_valid(resolved, then_typed.term)
+        && else_store.is_noted_valid(resolved, else_typed.term)
+    }
+    _, _, _, _ => false
+  }
   mut path.join_branches(mut symbols, condition, then_path: own then_path, else_path: own else_path)
   if !path.is_live() {
     return None
@@ -435,6 +465,9 @@ fn join_typed_branches(
       Some(then_typed), Some(else_typed) => {
         let sort = encoding.sort_of(mut symbols.arena, result_type)
         let term = bind_phi(mut symbols, mut path.commands, condition, sort, then_term: then_typed.term, else_term: else_typed.term)
+        if both_valid {
+          mut path.note_valid(types.erase_views(result_type), term)
+        }
         Some(encoding.TypedTerm(value_type: result_type.copy(), term))
       }
       Some(then_typed), None => Some(own then_typed)
@@ -774,13 +807,44 @@ fn charge_sibling_spend(
   }
 }
 
+fn check_concurrent_tasks_allowed(
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  allowed: AllowedCapabilities,
+  origin: core.Origin,
+)
+  uses Panic
+{
+  let tasks_cap = types.Capability.Capability(names.make_well_known_id(well_known.Item.Tasks))
+  if !path.is_live() || allowed.permits(tasks_cap) {
+    return
+  }
+  let location = locate(scope.source, origin)
+  mut path.assert_check(
+    allowed,
+    check: ir.Check(
+      location: location,
+      obligation: diagnostics.Obligation.UsesWhereRuledOut(
+        capability_value: tasks_cap.copy(),
+        call: diagnostics.Call(at: location, callee: None),
+        condition: find_caller_unless_quotes(model, tree_table, scope, capability: tasks_cap),
+      ),
+      goal: logic.false_term(),
+      is_refutable: false,
+    ),
+  )
+}
+
 fn verify_fork(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
-  body_spec: BodySpec, active_loop: Option[ActiveLoop], branches: List[tree.Block],
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], origin: core.Origin, branches: List[tree.Block],
 )
   uses Panic, RunForever
 {
+  check_concurrent_tasks_allowed(mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, origin: origin)
   let pre_snapshot = match path.view_store() {
     Some(store) => Some(store.copy())
     None => None
@@ -1019,7 +1083,7 @@ fn verify_statement(
     For(loop: loop_info, pattern, iteration, body) => verify_for_loop(
       mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, loop_info, pattern, iteration, body,
     )
-    Fork(branches) => verify_fork(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, branches)
+    Fork(branches) => verify_fork(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, origin: statement.origin, branches: branches)
     Proof(code) => {
       let saved_ledger_opt = match path.view_store() {
         Some(store) => Some(store.ledger.copy())
@@ -1318,9 +1382,6 @@ fn verify_aggregate_expr(
       for fact in make_array_facts(mut symbols, tables: model.tables, array_type: result_type, array_term: array_term, elements: elem_terms) {
         mut path.assume(fact)
       }
-      if collection_model_term(mut symbols.arena, model.tables, value_type: result_type, value: array_term) is Some((elem_type, _)) {
-        charge_buffer_allocation(mut symbols, mut path, element_type: elem_type, count: mut symbols.arena.integer(math.BigInteger.from(elem_terms.length())))
-      }
       array_term
     }
     Map(entries) => {
@@ -1385,15 +1446,52 @@ fn collect_pattern_locals(pattern: tree.Pattern, locals: mut Set[core.Local])
   }
 }
 
+fn note_matched_pattern_valid(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  pattern: tree.Pattern,
+  valuation: Valuation,
+)
+  uses Panic, RunForever
+{
+  var locals: Set[core.Local] = Set.with_capacity(4)
+  collect_pattern_locals(pattern, mut locals)
+  for local in locals {
+    if valuation.read_local(local) is Some(bound) {
+      let resolved = types.erase_views(bound.value_type)
+      if has_validity_predicate(model, tree_table, scope, value_type: resolved) {
+        mut path.note_valid(resolved.copy(), bound.term)
+        mut axioms.enqueue_type_valid(
+          TypeValidAxiom(home: scope.home, bounds: scope.bounds.copy(), value_type: own resolved),
+        )
+        mut path.assume(valid_predicate_term(mut symbols.arena, value_type: bound.value_type, term: bound.term))
+      }
+    }
+  }
+}
+
 fn verify_matched_arm_body(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
   lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
-  body_spec: BodySpec, active_loop: Option[ActiveLoop], arm: tree.Arm, mut_targets: List[Option[EvaluatedPlace]], pat_valuation: Valuation,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], scrutinees: List[encoding.TypedTerm], arm: tree.Arm, mut_targets: List[Option[EvaluatedPlace]], pat_valuation: Valuation,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
   let saved_depth = lexical.depth()
   mut path.set_valuation(pat_valuation.copy())
+  let pat_count = if scrutinees.length() < arm.patterns.length() { scrutinees.length() } else { arm.patterns.length() }
+  for index in 0..pat_count {
+    if is_known_valid(symbols.arena, path, value_type: scrutinees[index].value_type, term: scrutinees[index].term) {
+      note_matched_pattern_valid(
+        mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope,
+        pattern: arm.patterns[index], valuation: pat_valuation,
+      )
+    }
+  }
   for pattern in arm.patterns {
     push_pattern_open_vars(mut lexical, pattern, binding: OpenBinding.LocalVar)
   }
@@ -1437,7 +1535,7 @@ fn verify_guarded_arm(
   var taken_lexical = LexicalScope(bindings: lexical.bindings.copy())
   let taken_val = verify_matched_arm_body(
     mut symbols, mut axioms, mut unit_diagnostics, mut taken_path, mut taken_lexical, model, tree_table, allowed, body_spec, active_loop,
-    arm: arms[arm_index], mut_targets: mut_targets, pat_valuation: taken_valuation,
+    scrutinees: scrutinees, arm: arms[arm_index], mut_targets: mut_targets, pat_valuation: taken_valuation,
   )
   mut fail_path.assume(negate_condition(mut symbols.arena, guard_term))
   var pattern_locals: Set[core.Local] = Set.with_capacity(4)
@@ -1497,7 +1595,7 @@ fn verify_match_arms(
     return match arm.guard {
       None => verify_matched_arm_body(
         mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop,
-        arm: arm, mut_targets: mut_targets, pat_valuation: pat_valuation,
+        scrutinees: scrutinees, arm: arm, mut_targets: mut_targets, pat_valuation: pat_valuation,
       )
       Some(guard_expr) => verify_guarded_arm(
         mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop,
@@ -1522,7 +1620,7 @@ fn verify_match_arms(
   let taken_val = match arm.guard {
     None => verify_matched_arm_body(
       mut symbols, mut axioms, mut unit_diagnostics, mut taken_path, mut taken_lexical, model, tree_table, allowed, body_spec, active_loop,
-      arm: arm, mut_targets: mut_targets, pat_valuation: pat_valuation,
+      scrutinees: scrutinees, arm: arm, mut_targets: mut_targets, pat_valuation: pat_valuation,
     )
     Some(guard_expr) => verify_guarded_arm(
       mut symbols, mut axioms, mut unit_diagnostics, mut taken_path, mut taken_lexical, model, tree_table, allowed, body_spec, active_loop,
@@ -1652,7 +1750,7 @@ fn verify_control_expr(
       None
     }
     Todo => {
-      mut unit_diagnostics.holes.push(ir.Hole(definition_id: body_spec.scope.source, origin))
+      mut unit_diagnostics.add_hole(ir.Hole(definition_id: body_spec.scope.source, origin))
       mut path.stop()
       None
     }
@@ -1669,7 +1767,7 @@ fn verify_control_expr(
 
 fn verify_expr_list_checks(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics,
-  path: mut Path, model: ProgramModel, tree_table: tree.TreeTable, body_spec: BodySpec, exprs: List[tree.Expr],
+  path: mut Path, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities, body_spec: BodySpec, exprs: List[tree.Expr],
 )
   uses Panic, RunForever
 {
@@ -1677,7 +1775,7 @@ fn verify_expr_list_checks(
     var scratch = own forked
     var scratch_lexical = LexicalScope.empty()
     for item in exprs {
-      let _ = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: body_spec, active_loop: None, expr: item)
+      let _ = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch, mut scratch_lexical, model, tree_table, allowed: allowed, body_spec: body_spec, active_loop: None, expr: item)
     }
     append_checked_commands(target: mut path, commands: scratch.commands)
   }
@@ -1685,7 +1783,7 @@ fn verify_expr_list_checks(
 
 fn verify_quantifier_checks(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
-  model: ProgramModel, tree_table: tree.TreeTable, body_spec: BodySpec, binder: tree.QuantifierBinder, body: tree.Expr,
+  model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities, body_spec: BodySpec, binder: tree.QuantifierBinder, body: tree.Expr,
 )
   uses Panic, RunForever
 {
@@ -1710,8 +1808,8 @@ fn verify_quantifier_checks(
       mut scratch_path.bind_local(local, value_type: bound_type, term: bound_term)
     }
     OverRange(pattern, start, stop, is_inclusive) => {
-      let start_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: start)
-      let stop_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: stop)
+      let start_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: allowed, body_spec: scratch_spec, active_loop: None, expr: start)
+      let stop_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: allowed, body_spec: scratch_spec, active_loop: None, expr: stop)
       let range_type = substitute_type(body_spec.scope, model.tables.interface_table, start.expr_type)
       let bound_term = mut scratch_path.arrive(mut symbols, label: "quant", value_type: range_type)
       if start_opt is Some(s_typed) && stop_opt is Some(e_typed) {
@@ -1730,7 +1828,7 @@ fn verify_quantifier_checks(
       mut scratch_path.set_valuation(own next_val)
     }
     OverElements(pattern, count, position, element) => {
-      let count_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: count)
+      let count_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: allowed, body_spec: scratch_spec, active_loop: None, expr: count)
       let count_type = substitute_type(body_spec.scope, model.tables.interface_table, count.expr_type)
       let bound_term = mut scratch_path.arrive(mut symbols, label: "quant", value_type: count_type)
       if count_opt is Some(c_typed) {
@@ -1747,10 +1845,10 @@ fn verify_quantifier_checks(
       mut scratch_path.assume(pos_cond)
       mut scratch_path.set_valuation(own pos_val)
       let elem_opt = read_place(
-        mut symbols, mut axioms, mut scratch_path, model, scope: body_spec.scope, allowed: AllowedCapabilities.none(),
+        mut symbols, mut axioms, mut scratch_path, model, scope: body_spec.scope, allowed: allowed,
         disjoint_pairs: body_spec.tables.disjoint_pairs, entry: body_spec.entry, place: element,
         eval_expr: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, inner_path: mut Path, inner_expr: tree.Expr) modifies unit_diagnostics, scratch_lexical {
-          verify_expr(mut inner_symbols, mut inner_axioms, mut unit_diagnostics, mut inner_path, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: inner_expr)
+          verify_expr(mut inner_symbols, mut inner_axioms, mut unit_diagnostics, mut inner_path, mut scratch_lexical, model, tree_table, allowed: allowed, body_spec: scratch_spec, active_loop: None, expr: inner_expr)
         },
       )
       if elem_opt is Some(elem_typed) {
@@ -1769,7 +1867,7 @@ fn verify_quantifier_checks(
       let _ = builder.finish(logic.true_term()).emit(mut symbols, mut scratch_path)
     }
   }
-  let _ = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: body)
+  let _ = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: allowed, body_spec: scratch_spec, active_loop: None, expr: body)
   let after_spent_opt = match scratch_path.view_store() {
     Some(after_store) => Some(after_store.ledger.spent.copy())
     None => None
@@ -1786,16 +1884,16 @@ fn verify_quantifier_checks(
 
 fn verify_spec_expr(
   symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
-  model: ProgramModel, tree_table: tree.TreeTable, body_spec: BodySpec, expr_type: types.Type, spec: tree.SpecificationExpr,
+  model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities, body_spec: BodySpec, expr_type: types.Type, spec: tree.SpecificationExpr,
 ) -> Option[encoding.TypedTerm]
   uses Panic, RunForever
 {
   match spec {
     Quantified(binder, body, ..) =>
-      verify_quantifier_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, binder, body)
-    Final(borrow) => verify_expr_list_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, exprs: [borrow.copy()])
-    Identical(left, right) => verify_expr_list_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, exprs: [left.copy(), right.copy()])
-    Applied(arguments, ..) | GhostCall(arguments, ..) => verify_expr_list_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, exprs: arguments)
+      verify_quantifier_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, binder, body)
+    Final(borrow) => verify_expr_list_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, exprs: [borrow.copy()])
+    Identical(left, right) => verify_expr_list_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, exprs: [left.copy(), right.copy()])
+    Applied(arguments, ..) | GhostCall(arguments, ..) => verify_expr_list_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, exprs: arguments)
     Result | Visited | MethodCost(..) | Ghost(_) => {}
   }
   let Some(current_valuation) = (match path.view_store() {
@@ -1946,6 +2044,6 @@ fn verify_expr(
     Operator(operator) => verify_operator_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, origin: expr.origin, result_type: result_type, operator: operator)
     Aggregate(aggregate) => verify_aggregate_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, origin: expr.origin, result_type: result_type, aggregate: aggregate)
     Control(control) => verify_control_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, origin: expr.origin, result_type: result_type, control: control)
-    Specification(spec) => verify_spec_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, expr_type: expr.expr_type, spec: spec)
+    Specification(spec) => verify_spec_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, expr_type: expr.expr_type, spec: spec)
   }
 }
