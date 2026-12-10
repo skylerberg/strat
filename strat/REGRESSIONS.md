@@ -88,7 +88,6 @@ A fix makes stage1 meet the claim, adds a test of it, and removes its row.
 | "an argument without a parameter is still checked" | stage1 reports `types.positional_after_labeled` and stops checking the extra argument, omitting `types.string_addition`. |
 | "a variable named like another field of a tuple type is an error" | stage1 reports one `types.out_of_order` instead of two. |
 | "a bound goal of a clause is decided with the clause's condition" | stage1 crashes in grant checking with missing bound evidence for an accepted conditional bound goal. |
-| "a field of an index whose output is a view is not assignable" | stage1 accepts the assignment instead of reporting `types.not_assignable`. |
 | "an impl's method has its trait's bounds and parameter types under its own names" | stage1 stops at `types.signature_mismatch` instead of elaborating the method under its trait's adapted signature. |
 | "the body of an impl's method is checked under its trait's bounds" | As above. |
 | "an impl's method names its capability parameters as the trait's method does" | stage1 accepts a renamed capability parameter on an impl method instead of reporting `types.signature_mismatch`. |
