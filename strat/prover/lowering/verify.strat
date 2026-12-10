@@ -8,6 +8,7 @@ use standard_library.intrinsic
 use standard_library.well_known
 use support.language
 use type_checker.core
+use type_checker.interface
 use type_checker.names
 use type_checker.types
 
@@ -36,6 +37,7 @@ type ReturnSpec(
   inherited_postconditions: List[InheritedPostcondition] = [],
   inherited_costs: List[InheritedCost] = [],
   lambda_function_type: Option[types.FunctionType] = None,
+  modified_captures: List[(core.Local, types.Type)] = [],
 )
 
 type RecursionSpec(
@@ -50,6 +52,11 @@ type BodyTables(
   runs: Map[ir.Evaluation, ir.EvaluationRun],
 )
 
+type ActiveProvider(
+  capability: names.DefinitionId,
+  impl_uses: types.CapabilitySet,
+)
+
 type BodySpec(
   scope: TypeScope,
   entry: Valuation,
@@ -57,6 +64,7 @@ type BodySpec(
   returns: ReturnSpec,
   recursion: RecursionSpec,
   tables: BodyTables,
+  providers: List[ActiveProvider] = [],
 )
 
 type ActiveLoop(
@@ -424,6 +432,16 @@ fn check_return_obligations(
         cited: Some(clause),
       ),
     )
+  }
+  for capture_entry in body_spec.returns.modified_captures {
+    let (capture_local, capture_type) = capture_entry
+    if post_valuation.read_local(capture_local) is Some(bound) {
+      check_valid(
+        mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed,
+        origin: return_origin, value_type: capture_type, term: bound.term,
+        moment: diagnostics.InvariantMoment.LambdaModifiedCapture,
+      )
+    }
   }
   if body_spec.returns.lambda_function_type is Some(ft) {
     check_function_type_costs(
@@ -1769,6 +1787,7 @@ fn verify_control_expr(
     Block(block) => verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, block)
     Provide(provided, body) => {
       var body_allowed = allowed.copy()
+      var body_providers = body_spec.providers.copy()
       for item in provided {
         match item.value.kind {
           Read(place) | BorrowMut(place) if item.mode is Mut => {
@@ -1787,12 +1806,30 @@ fn verify_control_expr(
         }
         for prov in item.provides {
           body_allowed = body_allowed.with_added(types.Capability.Capability(definition: prov.capability))
+          let impl_interface = interface.read_impl_interface(model.tables.interface_table, prov.impl)
+          let prov_sub = combine_inherited_substitution(outer: body_spec.scope.substitution, inherited: prov.arguments)
+          let impl_uses = normalize_capabilities_in_scope(
+            model.tables.interface_table,
+            body_spec.scope.bounds,
+            prov_sub,
+            impl_interface.uses,
+          )
+          mut body_providers.push(ActiveProvider(capability: prov.capability, impl_uses: own impl_uses))
         }
       }
       for mut_place in tree.list_mut_provided_places(provided) {
         havoc_place(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, place: mut_place)
       }
-      verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed: body_allowed, body_spec: body_spec, active_loop: active_loop, block: body)
+      let provide_spec = BodySpec(
+        scope: body_spec.scope.copy(),
+        entry: body_spec.entry.copy(),
+        ghosts: body_spec.ghosts.copy(),
+        returns: body_spec.returns.copy(),
+        recursion: body_spec.recursion.copy(),
+        tables: body_spec.tables.copy(),
+        providers: own body_providers,
+      )
+      verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed: body_allowed, body_spec: provide_spec, active_loop: active_loop, block: body)
     }
     Return(returned) => {
       let ret_val = match returned {
@@ -1870,6 +1907,8 @@ fn verify_quantifier_checks(
     recursion: body_spec.recursion.copy(), tables: body_spec.tables.copy(),
   )
   var scratch_lexical = LexicalScope.empty()
+  let symbols_before_quant = symbols.arena.symbol_count()
+  var range_count: Option[logic.Term] = None
   match binder {
     OverType(local, value_type) => {
       let bound_type = substitute_type(body_spec.scope, model.tables.interface_table, value_type)
@@ -1883,6 +1922,9 @@ fn verify_quantifier_checks(
       let range_type = substitute_type(body_spec.scope, model.tables.interface_table, start.expr_type)
       let bound_term = mut scratch_path.arrive(mut symbols, label: "quant", value_type: range_type)
       if start_opt is Some(s_typed) && stop_opt is Some(e_typed) {
+        let diff = logic.subtract(mut symbols.arena, left: e_typed.term, right: s_typed.term)
+        let span = if is_inclusive { logic.add(mut symbols.arena, left: diff, right: logic.one_term()) } else { diff }
+        range_count = Some(logic.at_least_zero(mut symbols.arena, span))
         mut scratch_path.assume(encoding.make_in_values(mut symbols.arena, value_type: range_type, term: bound_term, low: s_typed.term, high: e_typed.term, inclusive: is_inclusive))
       }
       var builder = FormulaBuilder.create()
@@ -1902,6 +1944,7 @@ fn verify_quantifier_checks(
       let count_type = substitute_type(body_spec.scope, model.tables.interface_table, count.expr_type)
       let bound_term = mut scratch_path.arrive(mut symbols, label: "quant", value_type: count_type)
       if count_opt is Some(c_typed) {
+        range_count = Some(logic.at_least_zero(mut symbols.arena, c_typed.term))
         mut scratch_path.assume(encoding.make_in_values(mut symbols.arena, value_type: count_type, term: bound_term, low: logic.zero_term(), high: c_typed.term, inclusive: false))
       }
       var builder = FormulaBuilder.create()
@@ -1937,16 +1980,42 @@ fn verify_quantifier_checks(
       let _ = builder.finish(logic.true_term()).emit(mut symbols, mut scratch_path)
     }
   }
+  charge_atomic_operation(mut symbols, mut scratch_path)
   let _ = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: allowed, body_spec: scratch_spec, active_loop: None, expr: body)
-  let after_spent_opt = match scratch_path.view_store() {
-    Some(after_store) => Some(after_store.ledger.spent.copy())
+  let after_ledger_opt = match scratch_path.view_store() {
+    Some(after_store) => Some(after_store.ledger.copy())
     None => None
   }
-  if own after_spent_opt is Some(after_spent) {
-    for resource, after_amount in after_spent {
+  if own after_ledger_opt is Some(after_ledger) {
+    var spent_resources: List[core.Resource] = []
+    for resource, after_amount in after_ledger.spent {
       if after_amount != pre_ledger.read(resource) {
-        charge_resource(mut symbols, mut path, resource, amount: None)
+        mut spent_resources.push(resource.copy())
       }
+    }
+    if !spent_resources.is_empty() {
+      let uniform_uppers = collect_uniform_iter_upper_bounds(
+        mut symbols.arena,
+        after: after_ledger,
+        before: pre_ledger,
+        max_symbol_count: symbols_before_quant,
+      )
+      let current_val = match path.view_store() {
+        Some(store) => store.valuation.copy()
+        None => Valuation.empty()
+      }
+      charge_loop_summary(
+        mut symbols,
+        mut axioms,
+        mut path,
+        model,
+        runs: body_spec.tables.runs,
+        env: spec_env(body_spec, current: own current_val),
+        costs: [],
+        spent_resources: spent_resources,
+        loop_count: range_count,
+        iter_upper_bounds: uniform_uppers,
+      )
     }
   }
   append_checked_commands(target: mut path, commands: scratch_path.commands)
