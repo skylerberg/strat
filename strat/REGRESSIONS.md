@@ -128,7 +128,6 @@ A fix makes stage1 meet the claim, adds a test of it, and removes its row.
 | "a type error in a callee's body blocks no caller's proof" | stage1's frontend stops on `resolve.unknown_name` before proving unaffected callers. |
 | "a body that calls a broken signature blocks no caller's proof" | stage1's frontend stops on `types.private_in_public` before proving unaffected callers. |
 | "a broken method of a trait blocks no call of its other methods" | stage1's frontend stops on `resolve.unknown_name` before proving unaffected callers. |
-| "a proof blocked by an error in a package its package depends on is not a bug" | stage1's frontend stops on `types.no_impl` in the dependency before proving. |
 | "a branch adds nothing to the query of a quantified obligation in its other branch" | stage1 emits 1 and 2 obligations for the two assertions instead of equal counts. |
 | "a value built on each branch of an `if` poses no query after the `if`" | stage1 poses 1 obligation after the `if` instead of 0. |
 | "a state says whether its proof trusts compiled code" | stage1 records 0 ensures proof states instead of 1. |
