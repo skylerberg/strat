@@ -135,7 +135,7 @@ the tools.
 - **A test compares no golden file.** A golden file holds a whole dump of
   output, so its test fails when any part of the dump changes and never
   says which fact it meant to check.
-- **Fuzzers and benchmarks are tools, not tests.** They are in
+- **Fuzzers and benchmarks are tools, not tests.** They go in
   `stage1/tools/`, and they run by hand. Each problem that a fuzzer finds
   becomes a focused test.
 - **A test of a Truss module is in the module.** It goes in a file of the
