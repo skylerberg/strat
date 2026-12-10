@@ -1,0 +1,708 @@
+use support.diagnostic
+use support.source
+use token
+
+let maximum_nesting: UInt64 = 32
+
+let escape_forms: view String = "valid escapes are `\\n`, `\\t`, `\\r`, `\\0`, `\\\\`, `\\\"`, `\\\${`, and `\\u{...}`; use `\"\"\"...\"\"\"` for raw strings"
+
+type Parts(first: token.Text, rest: List[token.Segment], pending: token.Interpolation)
+  invariant rest.is_empty() ==> first.span.start <= pending.span.start
+  invariant !rest.is_empty() ==>
+    first.span.start <= rest[0].interpolation.span.start
+      && rest[rest.length() - 1].interpolation.span.stop <= pending.span.start
+  invariant forall i in 0..rest.length() => i + 1 < rest.length() ==>
+    rest[i].interpolation.span.stop <= rest[i + 1].interpolation.span.start
+
+type Builder(buffer: String, start: UInt64, text_start: UInt64, parts: Option[Parts])
+  invariant start <= text_start
+  invariant parts is None ==> start == text_start
+  invariant parts is Some(built) ==> built.first.span.start == start && built.pending.span.stop == text_start
+
+fn Builder.create(start: UInt64) -> Builder
+  ensures result.start == start && result.text_start == start
+{
+  Builder(buffer: "", start, text_start: start, parts: None)
+}
+
+fn Builder.add_interpolation(mut self, interpolation: token.Interpolation)
+  requires self.text_start <= interpolation.span.start
+  ensures self.start == old(self.start) && self.text_start == interpolation.span.stop
+{
+  let value = own self.buffer
+  self.buffer = ""
+  let text = token.Text(own value, span: source.make_span(self.text_start, stop: interpolation.span.start))
+  match mut self.parts {
+    Some(parts) => {
+      mut parts.rest.push(token.Segment(interpolation: parts.pending, own text))
+      parts.pending = interpolation
+    }
+    None => self.parts = Some(Parts(first: own text, rest: [], pending: interpolation))
+  }
+  self.text_start = interpolation.span.stop
+}
+
+type Finished(first: token.Text, rest: List[token.Segment], start: UInt64, stop: UInt64)
+  invariant start == first.span.start && start <= stop
+  invariant !rest.is_empty() ==>
+    start <= rest[0].interpolation.span.start && rest[rest.length() - 1].interpolation.span.stop <= stop
+  invariant forall i in 0..rest.length() => i + 1 < rest.length() ==>
+    rest[i].interpolation.span.stop <= rest[i + 1].interpolation.span.start
+
+fn Builder.finish(own self, stop: UInt64) -> Finished
+  requires self.text_start <= stop
+  ensures result.start == self.start && result.stop == stop
+{
+  let last = token.Text(value: own self.buffer, span: source.make_span(self.text_start, stop))
+  match own self.parts {
+    None => Finished(first: own last, rest: [], start: self.start, stop)
+    Some(parts) => {
+      var rest = own parts.rest
+      mut rest.push(token.Segment(interpolation: parts.pending, text: own last))
+      Finished(first: own parts.first, own rest, start: self.start, stop)
+    }
+  }
+}
+
+fn Builder.finish_line(mut self, stop: UInt64) -> Finished
+  requires self.text_start <= stop
+  ensures self.start == stop && self.text_start == stop
+  ensures result.start == old(self.start) && result.stop == stop
+{
+  let line = own self
+  self = Builder.create(stop)
+  own line.finish(stop)
+}
+
+fn Scanner.store_literal(mut self, literal: own token.StringLiteral) -> token.Kind
+  modifies self.tables
+  ensures result.is_in_bounds_of(self.tables)
+  ensures self.tables.is_at_least_as_long_as(old(self.tables))
+{
+  let index = self.tables.literals.length()
+  mut self.tables.literals.push(own literal)
+  token.Kind.String(index)
+}
+
+fn make_literal(scanner: mut Scanner, tag: own Option[token.Tag], form: token.Form, builder: own Builder, stop: UInt64) -> token.Kind
+  requires builder.text_start <= stop
+  modifies scanner.tables
+  ensures result.is_in_bounds_of(scanner.tables)
+  ensures scanner.tables.is_at_least_as_long_as(old(scanner.tables))
+{
+  let finished = own builder.finish(stop)
+  mut scanner.store_literal(token.StringLiteral(own tag, form, first: own finished.first, rest: own finished.rest))
+}
+
+let max_unicode_escape_digits: UInt64 = 6
+
+fn opens_raw_string(scanner: Scanner, index: UInt64) -> Bool {
+  let dollars = scanner.run_length(index, byte: UInt8"$")
+  scanner.run_length(index + dollars, byte: UInt8"\"") >= minimum_raw_string_quotes
+}
+
+type InterpolationState(is_finished: Bool, is_closed: Bool, has_tokens: Bool, ends_at_line_break: Bool, ending: Ending)
+
+fn make_interpolation_state(is_finished: Bool) -> InterpolationState {
+  InterpolationState(
+    is_finished,
+    is_closed: false,
+    has_tokens: false,
+    ends_at_line_break: false,
+    ending: if is_finished { Ending.Unterminated } else { Ending.Closed },
+  )
+}
+
+fn finish_input(position: UInt64, ending: Ending) -> LayoutInput
+  ensures result is Finish(..)
+{
+  LayoutInput.Finish(position, first_line_break: None, blank_line: false, ends_unterminated: ending is Unterminated)
+}
+
+fn read_interpolation_item(state: mut InterpolationState, has_open_curly: Bool, item: Item, position: UInt64) -> LayoutInput
+  ensures !(item is Lexed(_)) ==> result is Finish(..)
+  ensures result is Next(kind, ..) ==> item is Lexed(scanned) && identical(kind, scanned.kind)
+{
+  match item {
+    LineEnd(_) | End => {
+      state.is_finished = true
+      state.ends_at_line_break = true
+      state.ending = Ending.Unterminated
+      finish_input(position, state.ending)
+    }
+    Lexed(scanned) => {
+      if scanned.kind is Punctuation(Close(Curly)) && !has_open_curly {
+        state.is_finished = true
+        state.is_closed = true
+        return finish_input(scanned.span.start, state.ending)
+      }
+      state.has_tokens = true
+      if scanned.ending is Unterminated {
+        state.is_finished = true
+        state.ending = Ending.Unterminated
+      }
+      LayoutInput.Next(
+        kind: scanned.kind,
+        span: scanned.span,
+        first_line_break: None,
+        blank_line: false,
+      )
+    }
+  }
+}
+
+type InterpolationResult(interpolation: token.Interpolation, ending: Ending)
+
+type InterpolationRequest(nesting: UInt64, delimiter_length: UInt64)
+  invariant 1 <= delimiter_length
+
+fn finish_interpolation(
+  scanner: mut Scanner,
+  start: UInt64,
+  state: InterpolationState,
+  range: TokenRange,
+) -> InterpolationResult
+  modifies scanner.diagnostics
+  requires start <= scanner.position
+  ensures result.interpolation.span.start == start && result.interpolation.span.stop == scanner.position
+{
+  let interpolation_span = source.make_span(start, stop: scanner.position)
+  if state.ends_at_line_break {
+    mut scanner.report(
+      code: diagnostic.LexerCode.LineBreakInInterpolation,
+      span: interpolation_span,
+      message: "line break inside string interpolation; bind the expression in a `let` instead",
+    )
+  }
+  if state.is_closed && !state.has_tokens {
+    mut scanner.report(
+      code: diagnostic.LexerCode.EmptyInterpolation,
+      span: interpolation_span,
+      message: "empty string interpolation; add an expression inside `\${...}`",
+    )
+  }
+  InterpolationResult(
+    interpolation: token.Interpolation(first: range.first, stop: range.stop, span: interpolation_span, is_closed: state.is_closed),
+    ending: state.ending,
+  )
+}
+
+type MultiLineRawText(
+  literal_start: UInt64,
+  quotes: UInt64,
+  dollars: UInt64,
+  delimiter_stop: UInt64,
+  lines: List[Finished],
+  is_at_line_start: Bool,
+  closing: Option[Closing],
+)
+  invariant quotes <= delimiter_stop && literal_start <= delimiter_stop - quotes
+  invariant forall i in 0..lines.length() => delimiter_stop <= lines[i].start
+  invariant forall i in 0..lines.length() => i + 1 < lines.length() ==> lines[i].stop <= lines[i + 1].start
+  invariant closing is Some(end) ==> delimiter_stop <= end.delimiter_start()
+    && (!lines.is_empty() ==> lines[lines.length() - 1].stop <= end.delimiter_start())
+
+type StringScan =
+  | OrdinaryScan(closing: UInt8, literal_start: UInt64)
+  | OneLineRawScan(literal_start: UInt64, quotes: UInt64, dollars: UInt64)
+  | indirect MultiLineRawScan(text: MultiLineRawText)
+  invariant match self {
+    OrdinaryScan(closing, ..) => closing.is_ascii()
+    _ => true
+  }
+
+type StringOrigin =
+  | PlainString(start: UInt64)
+  | PrefixedString(start: UInt64, quote_start: UInt64, prefix: String)
+  | QuotedString(start: UInt64, delimiter: UInt8)
+  invariant match self {
+    PrefixedString(start, quote_start, ..) => start < quote_start
+    _ => true
+  }
+
+fn StringOrigin.start(self) -> UInt64
+  ensures result == match self {
+    PlainString(start) => start
+    PrefixedString(start, ..) => start
+    QuotedString(start, ..) => start
+  }
+{
+  let PlainString(start) | PrefixedString(start, ..) | QuotedString(start, ..) = self
+  start
+}
+
+transparent proof fn StringScan.literal_start(self) -> UInt64 {
+  match self {
+    OrdinaryScan(literal_start, ..) => literal_start
+    OneLineRawScan(literal_start, ..) => literal_start
+    MultiLineRawScan(text) => text.literal_start
+  }
+}
+
+type OpenString(
+  scan: StringScan,
+  builder: Builder,
+  tag: Option[token.Tag],
+  form: token.Form,
+  nesting: UInt64,
+  inline: Bool,
+  origin: StringOrigin,
+)
+  invariant origin.start() <= scan.literal_start() && scan.literal_start() < builder.start
+  invariant match scan {
+    MultiLineRawScan(text) => text.delimiter_stop <= builder.start
+      && (!text.lines.is_empty() ==> text.lines[text.lines.length() - 1].stop <= builder.start)
+    _ => true
+  }
+
+transparent proof fn OpenString.is_continuing(self) -> Bool {
+  match self.scan {
+    MultiLineRawScan(text) => text.closing is None
+    _ => true
+  }
+}
+
+type StringProgress = Interpolates(request: InterpolationRequest) | Ended(ending: Ending, stop: UInt64)
+
+transparent proof fn StringProgress.fits(self, text: String, position: UInt64, text_start: UInt64) -> Bool {
+  match self {
+    Interpolates(request) => position <= text.length() && request.delimiter_length <= text.length() - position
+      && text.byte(position + request.delimiter_length - 1) == UInt8"{"
+    Ended(stop, ..) => text_start <= stop && stop <= position
+  }
+}
+
+fn open_string(scanner: mut Scanner, tag: own Option[token.Tag], nesting: UInt64, inline: Bool, origin: StringOrigin) -> ItemScan
+  modifies scanner.diagnostics, scanner.position, scanner.first_line_break, scanner.blank_line, scanner.line_is_blank,
+    scanner.unterminated_at_end, scanner.semicolons, scanner.tables
+  requires scanner.is_at(scanner.position, byte: UInt8"\"") || scanner.is_at(scanner.position, byte: UInt8"$")
+  requires origin.start() <= scanner.position
+  requires tag is Some(written) ==> origin.start() <= written.span.start && written.span.stop <= scanner.position
+  ensures old(scanner.position) < scanner.position
+  ensures result.fits(scanner.source.text, scanner.position)
+  ensures result.is_in_bounds_of(scanner.tables)
+  ensures scanner.tables.is_at_least_as_long_as(old(scanner.tables))
+{
+  let start = scanner.position
+  let dollars = scanner.run_length(start, byte: UInt8"$")
+  let quotes = scanner.run_length(start + dollars, byte: UInt8"\"")
+  if dollars == 0 && quotes == 1 {
+    return open_ordinary(mut scanner, own tag, nesting, inline, origin, closing: UInt8"\"")
+  }
+  if dollars == 0 && quotes == 2 {
+    scanner.position = start + 2
+    let literal = token.StringLiteral(
+      own tag,
+      form: token.Form.Ordinary,
+      first: token.Text(value: "", span: source.make_span(start + 1, stop: start + 1)),
+      rest: [],
+    )
+    let kind = mut scanner.store_literal(own literal)
+    return ItemScan.Ready(finish_scanned(mut scanner, origin, inline, kind, ending: Ending.Closed))
+  }
+  let literal_start = match tag {
+    Some(written) => written.span.start
+    None => start
+  }
+  let delimiter_stop = start + dollars + quotes
+  let line_end = scanner.compute_end_of_line(delimiter_stop)
+  let is_multi_line = scanner.skip_spaces(delimiter_stop) == line_end
+  let form = token.Form.Raw(quotes, dollars, multi_line: is_multi_line)
+  if !is_multi_line {
+    scanner.position = delimiter_stop
+    return open_one_line_raw(mut scanner, own tag, form, nesting, inline, origin, literal_start, dollars, quotes)
+  }
+  if nesting > 0 {
+    mut scanner.report(
+      code: diagnostic.LexerCode.LineBreakInInterpolation,
+      span: source.make_span(literal_start, stop: line_end),
+      message: "multi-line raw string inside string interpolation; bind it in a `let` instead",
+    )
+    scanner.position = line_end
+    let kind = make_literal(mut scanner, own tag, form, Builder.create(delimiter_stop), delimiter_stop)
+    return ItemScan.Ready(finish_scanned(mut scanner, origin, inline, kind, ending: Ending.Unterminated))
+  }
+  scanner.position = line_end
+  if scanner.position < scanner.length {
+    let _ = mut scanner.consume_line_break()
+  }
+  let text = MultiLineRawText(
+    literal_start,
+    quotes,
+    dollars,
+    delimiter_stop,
+    lines: [],
+    is_at_line_start: true,
+    closing: None,
+  )
+  var string = OpenString(scan: StringScan.MultiLineRawScan(own text), builder: Builder.create(line_end), own tag, form, nesting, inline, origin: origin.copy())
+  match continue_string(mut scanner, mut string, interpolated: None) {
+    Interpolates(request) => ItemScan.Opened(string: own string, request)
+    Ended(ending, stop) => ItemScan.Ready(finish_string(mut scanner, own string, ending, stop))
+  }
+}
+
+fn open_ordinary(scanner: mut Scanner, tag: own Option[token.Tag], nesting: UInt64, inline: Bool, origin: StringOrigin, closing: UInt8) -> ItemScan
+  modifies scanner.diagnostics, scanner.position, scanner.first_line_break, scanner.blank_line, scanner.line_is_blank,
+    scanner.semicolons, scanner.tables
+  requires scanner.is_at(scanner.position, byte: closing) && closing.is_ascii()
+  requires origin.start() <= scanner.position
+  requires tag is Some(written) ==> origin.start() <= written.span.start && written.span.stop <= scanner.position
+  ensures old(scanner.position) < scanner.position
+  ensures result.fits(scanner.source.text, scanner.position)
+  ensures result.is_in_bounds_of(scanner.tables)
+  ensures scanner.tables.is_at_least_as_long_as(old(scanner.tables))
+{
+  let open_quote = scanner.position
+  let literal_start = match tag {
+    Some(written) => written.span.start
+    None => open_quote
+  }
+  scanner.position = open_quote + 1
+  var builder = Builder.create(scanner.position)
+  match continue_ordinary(mut scanner, mut builder, closing, literal_start, nesting) {
+    Ended(ending, stop) => ItemScan.Ready(
+      finish_text(mut scanner, own tag, form: token.Form.Ordinary, builder: own builder, stop: stop, ending: ending, origin: origin, inline: inline),
+    )
+    Interpolates(request) => ItemScan.Opened(
+      string: OpenString(scan: StringScan.OrdinaryScan(closing, literal_start), own builder, own tag, form: token.Form.Ordinary, nesting, inline, origin: origin.copy()),
+      request,
+    )
+  }
+}
+
+fn open_one_line_raw(
+  scanner: mut Scanner,
+  tag: own Option[token.Tag],
+  form: token.Form,
+  nesting: UInt64,
+  inline: Bool,
+  origin: StringOrigin,
+  literal_start: UInt64,
+  dollars: UInt64,
+  quotes: UInt64,
+) -> ItemScan
+  modifies scanner.diagnostics, scanner.position, scanner.first_line_break, scanner.blank_line, scanner.line_is_blank,
+    scanner.semicolons, scanner.tables
+  requires origin.start() <= literal_start && literal_start < scanner.position
+  ensures old(scanner.position) <= scanner.position
+  ensures result.fits(scanner.source.text, scanner.position)
+  ensures result.is_in_bounds_of(scanner.tables)
+  ensures scanner.tables.is_at_least_as_long_as(old(scanner.tables))
+{
+  var builder = Builder.create(scanner.position)
+  match continue_one_line_raw(mut scanner, mut builder, literal_start, quotes, dollars, nesting) {
+    Ended(ending, stop) => ItemScan.Ready(
+      finish_text(mut scanner, own tag, form, own builder, stop, ending, origin, inline),
+    )
+    Interpolates(request) => ItemScan.Opened(
+      string: OpenString(scan: StringScan.OneLineRawScan(literal_start, quotes, dollars), own builder, own tag, form, nesting, inline, origin: origin.copy()),
+      request,
+    )
+  }
+}
+
+fn continue_string(scanner: mut Scanner, string: mut OpenString, interpolated: Option[InterpolationResult]) -> StringProgress
+  modifies scanner.diagnostics, scanner.position
+  requires string.builder.text_start <= scanner.position && string.is_continuing()
+  requires interpolated is Some(result) ==>
+    string.builder.text_start <= result.interpolation.span.start && result.interpolation.span.stop <= scanner.position
+  ensures result.fits(scanner.source.text, scanner.position, string.builder.text_start)
+  ensures result is Interpolates(_) ==> string.is_continuing()
+  ensures string.builder.text_start <= scanner.position
+  ensures old(scanner.position) <= scanner.position
+{
+  if interpolated is Some(result) {
+    mut string.builder.add_interpolation(result.interpolation)
+    if result.ending is Unterminated && !(string.scan is MultiLineRawScan(_)) {
+      return StringProgress.Ended(ending: Ending.Unterminated, stop: scanner.position)
+    }
+  }
+  match mut string.scan {
+    OrdinaryScan(closing, literal_start) => continue_ordinary(mut scanner, mut string.builder, closing, literal_start, string.nesting)
+    OneLineRawScan(literal_start, quotes, dollars) => continue_one_line_raw(
+      mut scanner,
+      mut string.builder,
+      literal_start,
+      quotes,
+      dollars,
+      string.nesting,
+    )
+    MultiLineRawScan(text) => continue_multi_line_raw(mut scanner, mut string.builder, mut text)
+  }
+}
+
+fn finish_text(
+  scanner: mut Scanner,
+  tag: own Option[token.Tag],
+  form: token.Form,
+  builder: own Builder,
+  stop: UInt64,
+  ending: Ending,
+  origin: StringOrigin,
+  inline: Bool,
+) -> Item
+  modifies scanner.diagnostics, scanner.first_line_break, scanner.blank_line, scanner.line_is_blank, scanner.semicolons,
+    scanner.tables
+  requires builder.text_start <= stop && origin.start() < scanner.position
+  ensures result.is_in_bounds_of(scanner.tables)
+  ensures scanner.tables.is_at_least_as_long_as(old(scanner.tables))
+{
+  let kind = make_literal(mut scanner, own tag, form, own builder, stop)
+  finish_scanned(mut scanner, origin, inline, kind, ending)
+}
+
+fn complete_string(scanner: mut Scanner, string: own OpenString, request: InterpolationRequest) -> Item
+  modifies scanner.diagnostics, scanner.position, scanner.first_line_break, scanner.blank_line, scanner.line_is_blank,
+    scanner.unterminated_at_end, scanner.interned_names, scanner.previous, scanner.held,
+    scanner.semicolons, scanner.tables
+  requires string.builder.text_start <= scanner.position && string.is_continuing()
+  requires StringProgress.Interpolates(request).fits(scanner.source.text, scanner.position, string.builder.text_start)
+  ensures old(scanner.position) <= scanner.position
+  ensures result.is_in_bounds_of(scanner.tables)
+  ensures scanner.tables.is_at_least_as_long_as(old(scanner.tables))
+  decreases scanner.count_remaining(scanner.position), 2
+{
+  var open = own string
+  var next = request
+  while true
+    invariant old(scanner.position) <= scanner.position
+    invariant scanner.tables.is_at_least_as_long_as(old(scanner.tables))
+    invariant open.builder.text_start <= scanner.position && open.is_continuing()
+    invariant StringProgress.Interpolates(next).fits(scanner.source.text, scanner.position, open.builder.text_start)
+    decreases scanner.count_remaining(scanner.position)
+  {
+    match continue_string(mut scanner, mut open, Some(lex_interpolation(mut scanner, next))) {
+      Interpolates(following) => next = following
+      Ended(ending, stop) => return finish_string(mut scanner, own open, ending, stop)
+    }
+  }
+}
+
+fn lex_interpolation(scanner: mut Scanner, request: InterpolationRequest) -> InterpolationResult
+  modifies scanner.diagnostics, scanner.position, scanner.first_line_break, scanner.blank_line, scanner.line_is_blank,
+    scanner.unterminated_at_end, scanner.interned_names, scanner.previous, scanner.held,
+    scanner.semicolons, scanner.tables
+  requires request.delimiter_length <= scanner.length - scanner.position
+  requires scanner.is_at(scanner.position + request.delimiter_length - 1, byte: UInt8"{")
+  ensures old(scanner.position) < scanner.position
+  ensures result.interpolation.span.start == old(scanner.position) && result.interpolation.span.stop == scanner.position
+  ensures scanner.tables.is_at_least_as_long_as(old(scanner.tables))
+  decreases scanner.count_remaining(scanner.position), 1
+{
+  let start = scanner.position
+  let delimiter_stop = start + request.delimiter_length
+  var layout = make_code_layout(LayoutMode.InterpolationMode(make_interpolation_state(is_finished: request.nesting >= maximum_nesting)))
+  if request.nesting >= maximum_nesting {
+    mut scanner.report(
+      code: diagnostic.LexerCode.InterpolationTooDeep,
+      span: source.make_span(start, delimiter_stop),
+      message: "string interpolation nested deeper than ${maximum_nesting} levels",
+    )
+    scanner.position = scanner.compute_end_of_line(delimiter_stop)
+    let _ = lay_out(mut scanner, mut layout.run, layout.mode, finish_input(scanner.position, ending: Ending.Unterminated))
+  } else {
+    scanner.position = delimiter_stop
+    scanner.previous = None
+    lay_out_code(mut scanner, mut layout, request.nesting + 1)
+  }
+  let InterpolationMode(state) = layout.mode else {
+    unreachable
+  }
+  finish_interpolation(mut scanner, start, state, store_run(mut scanner.tables, own layout.run))
+}
+
+fn finish_string(scanner: mut Scanner, string: own OpenString, ending: Ending, stop: UInt64) -> Item
+  modifies scanner.diagnostics, scanner.first_line_break, scanner.blank_line, scanner.line_is_blank,
+    scanner.unterminated_at_end, scanner.semicolons, scanner.tables
+  requires string.builder.text_start <= stop && stop <= scanner.position
+  ensures result.is_in_bounds_of(scanner.tables)
+  ensures scanner.tables.is_at_least_as_long_as(old(scanner.tables))
+{
+  match own string.scan {
+    MultiLineRawScan(text) => {
+      let kind = finish_multi_line_raw(mut scanner, own string.tag, string.form, own text)
+      finish_scanned(mut scanner, string.origin, string.inline, kind, ending)
+    }
+    OrdinaryScan(..) | OneLineRawScan(..) => finish_text(
+      mut scanner,
+      own string.tag,
+      string.form,
+      own string.builder,
+      stop,
+      ending,
+      string.origin,
+      string.inline,
+    )
+  }
+}
+
+fn finish_scanned(scanner: mut Scanner, origin: StringOrigin, inline: Bool, kind: token.Kind, ending: Ending) -> Item
+  modifies scanner.diagnostics, scanner.first_line_break, scanner.blank_line, scanner.line_is_blank, scanner.semicolons
+  requires origin.start() < scanner.position
+  requires kind.is_in_bounds_of(scanner.tables)
+  ensures result.is_in_bounds_of(scanner.tables)
+{
+  match origin {
+    PlainString(_) => {}
+    PrefixedString(start, quote_start, prefix) => report_prefixed_string(mut scanner, start, quote_start, prefix)
+    QuotedString(start, delimiter) => report_quoted_string(mut scanner, start, delimiter)
+  }
+  lexed(mut scanner, inline, origin.start(), kind, ending)
+}
+
+type EscapeResult = ContinueString | EndOfLine
+
+fn continue_ordinary(scanner: mut Scanner, builder: mut Builder, closing: UInt8, literal_start: UInt64, nesting: UInt64) -> StringProgress
+  modifies scanner.diagnostics, scanner.position, builder.buffer
+  requires closing.is_ascii()
+  requires literal_start < builder.text_start && builder.text_start <= scanner.position
+  ensures result.fits(scanner.source.text, scanner.position, builder.text_start)
+  ensures old(scanner.position) <= scanner.position
+{
+  while true
+    invariant old(scanner.position) <= scanner.position
+    decreases scanner.count_remaining(scanner.position)
+  {
+    mut scanner.copy_plain(mut builder.buffer, Special.OrdinarySpecial(closing))
+    let position = scanner.position
+    if scanner.is_end_of_line(position) {
+      mut scanner.report(
+        code: diagnostic.LexerCode.UnterminatedString,
+        span: source.make_span(literal_start, stop: position),
+        message: "unterminated string literal; use `\"\"\"...\"\"\"` for multi-line strings",
+      )
+      return StringProgress.Ended(ending: Ending.Unterminated, stop: position)
+    }
+    if scanner.is_at(position, byte: closing) {
+      scanner.position = position + 1
+      return StringProgress.Ended(ending: Ending.Closed, stop: position)
+    }
+    if scanner.is_at(position, byte: UInt8"\\") {
+      if scan_escape(mut scanner, mut builder.buffer) is EndOfLine {
+        return StringProgress.Ended(ending: Ending.Unterminated, stop: scanner.position)
+      }
+      continue
+    }
+    if scanner.is_at(position, byte: UInt8"$") && scanner.is_at(position + 1, byte: UInt8"{") {
+      return StringProgress.Interpolates(InterpolationRequest(nesting, delimiter_length: 2))
+    }
+    if scanner.is_at(position, byte: UInt8"$") {
+      mut builder.buffer.push_byte(UInt8"$")
+      scanner.position = position + 1
+      continue
+    }
+    mut scanner.read_character(mut builder.buffer, context: Context.OrdinaryString)
+  }
+}
+
+fn scan_escape(scanner: mut Scanner, buffer: mut String) -> EscapeResult
+  modifies scanner.diagnostics, scanner.position
+  requires scanner.is_at(scanner.position, byte: UInt8"\\")
+  ensures old(scanner.position) < scanner.position
+{
+  let start = scanner.position
+  if scanner.is_end_of_line(start + 1) {
+    mut scanner.report(
+      code: diagnostic.LexerCode.InvalidEscape,
+      span: source.make_span(start, stop: start + 1),
+      message: "backslash at end of line does not continue string; use `\"\"\"...\"\"\"` for multi-line strings",
+    )
+    scanner.position = start + 1
+    return EscapeResult.EndOfLine
+  }
+  if scanner.find_malformed_run(start + 1) is Some(_) {
+    report_escape_problem(
+      mut scanner,
+      start,
+      stop: start + 2,
+      message: "invalid escape after `\\`: non-UTF-8 byte; ${escape_forms}",
+    )
+    return EscapeResult.ContinueString
+  }
+  let escaped = scanner.lookup(start + 1)
+  let simple: Option[view String] = match escaped {
+    UInt8"n" => Some("\n")
+    UInt8"t" => Some("\t")
+    UInt8"r" => Some("\r")
+    UInt8"0" => Some("\0")
+    UInt8"\\" => Some("\\")
+    UInt8"\"" => Some("\"")
+    _ => None
+  }
+  if simple is Some(value) {
+    mut buffer.push(value)
+    scanner.position = start + 2
+    return EscapeResult.ContinueString
+  }
+  if escaped == UInt8"$" && scanner.is_at(start + 2, byte: UInt8"{") {
+    mut buffer.push("\${")
+    scanner.position = start + 3
+    return EscapeResult.ContinueString
+  }
+  if escaped == UInt8"u" {
+    let form = "invalid Unicode escape; use `\\u{...}` with 1 to 6 hex digits"
+    if !scanner.is_at(start + 2, byte: UInt8"{") {
+      if scan_foreign_escape(mut scanner, mut buffer) {
+        return EscapeResult.ContinueString
+      }
+      report_escape_problem(mut scanner, start, stop: start + 2, message: form)
+      return EscapeResult.ContinueString
+    }
+    let digits_start = start + 3
+    var stop = digits_start
+    var value: UInt32 = 0
+    while stop < scanner.length && scanner.lookup(stop).to_digit(radix: 16) is Some(digit)
+      invariant digits_start <= stop && scanner.is_boundary(stop)
+      decreases scanner.count_remaining(stop)
+    {
+      value = (value << 4) | UInt32.from(digit)
+      stop += 1
+    }
+    let count = stop - digits_start
+    if !scanner.is_at(stop, byte: UInt8"}") {
+      report_escape_problem(mut scanner, start, stop, message: form)
+      return EscapeResult.ContinueString
+    }
+    if count == 0 || count > max_unicode_escape_digits {
+      report_escape_problem(mut scanner, start, stop + 1, message: form)
+      return EscapeResult.ContinueString
+    }
+    let digits = scanner.text(digits_start, stop)
+    match Character.try_from_code(value) {
+      Ok(character) => {
+        mut buffer.push_character(character)
+        scanner.position = stop + 1
+      }
+      Err(_) => {
+        report_escape_problem(
+          mut scanner,
+          start,
+          stop + 1,
+          message: "invalid Unicode scalar value `\\u{${digits}}`; must be at most `10FFFF` and not a surrogate",
+        )
+      }
+    }
+    return EscapeResult.ContinueString
+  }
+  if scan_foreign_escape(mut scanner, mut buffer) {
+    return EscapeResult.ContinueString
+  }
+  let stop = start + 1 + scanner.character_at(start + 1).utf8_length()
+  report_escape_problem(
+    mut scanner,
+    start,
+    stop,
+    message: "unknown escape `${scanner.text(start, stop)}`; ${escape_forms}",
+  )
+  EscapeResult.ContinueString
+}
+
+fn report_escape_problem(scanner: mut Scanner, start: UInt64, stop: UInt64, message: String)
+  modifies scanner.diagnostics, scanner.position
+  requires start <= stop && scanner.position <= stop && scanner.is_boundary(stop)
+  ensures scanner.position == stop
+{
+  mut scanner.report(code: diagnostic.LexerCode.InvalidEscape, span: source.make_span(start, stop), message: message)
+  scanner.position = stop
+}

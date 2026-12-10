@@ -1,0 +1,533 @@
+use standard.files
+use standard.intrinsic
+
+let sqlite_ok: Int32 = 0
+let sqlite_busy: Int32 = 5
+let sqlite_locked: Int32 = 6
+let sqlite_readonly: Int32 = 8
+let sqlite_corrupt: Int32 = 11
+let sqlite_full: Int32 = 13
+let sqlite_cantopen: Int32 = 14
+let sqlite_constraint: Int32 = 19
+let sqlite_mismatch: Int32 = 20
+let sqlite_misuse: Int32 = 21
+let sqlite_row: Int32 = 100
+let sqlite_done: Int32 = 101
+
+let sqlite_type_integer: Int32 = 1
+let sqlite_type_float: Int32 = 2
+let sqlite_type_text: Int32 = 3
+let sqlite_type_blob: Int32 = 4
+
+public type ErrorKind =
+  | Busy
+  | Locked
+  | ReadOnly
+  | Constraint
+  | Mismatch
+  | Misuse
+  | CannotOpen
+  | Corrupt
+  | Full
+  | Other
+  derives Equal, Hash, Ordered
+
+public type Error(kind: ErrorKind, code: Int32, message: String)
+  derives Equal
+
+impl Display for Error {
+  fn display(self, output: mut String) {
+    mut output.push(self.message)
+  }
+}
+
+public type ColumnType =
+  | Integer
+  | Float
+  | Text
+  | Blob
+  | Null
+  derives Equal, Hash, Ordered
+
+public type Value =
+  | Null
+  | Integer(value: Int64)
+  | Float(value: Float64)
+  | Text(value: String)
+  | Blob(value: List[UInt8])
+  derives Equal
+
+public opaque type Row(statement: UInt64, column_count: UInt64)
+  invariant column_count <= 2147483647
+
+public opaque type Database(
+  handle: UInt64,
+  statements: Map[String, UInt64],
+  in_transaction: Bool,
+)
+
+fn classify_error_code(code: Int32) -> ErrorKind {
+  let primary = code & 255
+  if primary == sqlite_busy {
+    ErrorKind.Busy
+  } else if primary == sqlite_locked {
+    ErrorKind.Locked
+  } else if primary == sqlite_readonly {
+    ErrorKind.ReadOnly
+  } else if primary == sqlite_corrupt {
+    ErrorKind.Corrupt
+  } else if primary == sqlite_full {
+    ErrorKind.Full
+  } else if primary == sqlite_cantopen {
+    ErrorKind.CannotOpen
+  } else if primary == sqlite_constraint {
+    ErrorKind.Constraint
+  } else if primary == sqlite_mismatch {
+    ErrorKind.Mismatch
+  } else if primary == sqlite_misuse {
+    ErrorKind.Misuse
+  } else {
+    ErrorKind.Other
+  }
+}
+
+fn make_error(database: UInt64, code: Int32) -> Error {
+  let bytes = intrinsic.sqlite_errmsg(database, code: code)
+  Error(
+    kind: classify_error_code(code),
+    code: code,
+    message: String.from_bytes(own bytes),
+  )
+}
+
+fn make_row(statement: UInt64) -> Row {
+  let count = intrinsic.sqlite_column_count(statement)
+  let column_count: UInt64 = if count <= 0 { 0 } else { intrinsic.convert(count) }
+  Row(statement: statement, column_count: column_count)
+}
+
+fn clamp_timeout_ms(milliseconds: UInt64) -> Int32 {
+  if milliseconds > 2147483647 {
+    2147483647
+  } else {
+    intrinsic.convert(milliseconds)
+  }
+}
+
+fn run_pragma_with_busy_retry(database: mut Database, sql: String) -> Result[Unit, Error]
+  uses RunForever
+{
+  var attempts: UInt64 = 0
+  while true {
+    let code = intrinsic.sqlite_exec(database.handle, sql: sql.storage)
+    if code == sqlite_ok {
+      return Ok(Unit)
+    }
+    if (code & 255) != sqlite_busy || attempts >= 8 {
+      return Err(make_error(database.handle, code: code))
+    }
+    attempts += 1
+  }
+}
+
+fn configure_on_disk(
+  database: mut Database,
+  busy_timeout_ms: UInt64,
+  read_only: Bool,
+) -> Result[Unit, Error]
+  uses RunForever
+{
+  let timeout_code = intrinsic.sqlite_busy_timeout(
+    database.handle,
+    milliseconds: clamp_timeout_ms(busy_timeout_ms),
+  )
+  if timeout_code != sqlite_ok {
+    return Err(make_error(database.handle, code: timeout_code))
+  }
+  if !read_only {
+    run_pragma_with_busy_retry(mut database, sql: "PRAGMA journal_mode = WAL")?
+    run_pragma_with_busy_retry(mut database, sql: "PRAGMA synchronous = NORMAL")?
+  }
+  run_pragma_with_busy_retry(mut database, sql: "PRAGMA foreign_keys = ON")
+}
+
+fn bind_arguments(
+  database: UInt64,
+  statement: UInt64,
+  arguments: List[Value],
+) -> Result[Unit, Error] {
+  if arguments.length() > 2147483646 {
+    return Err(Error(kind: ErrorKind.Misuse, code: sqlite_misuse, message: "too many SQL arguments"))
+  }
+  for index in 0..arguments.length() {
+    let parameter_index: Int32 = intrinsic.convert(index + 1)
+    let code = match arguments[index] {
+      Null => intrinsic.sqlite_bind_null(statement, index: parameter_index)
+      Integer(value) => intrinsic.sqlite_bind_int64(statement, index: parameter_index, value: value)
+      Float(value) => intrinsic.sqlite_bind_float64(statement, index: parameter_index, value: value)
+      Text(value) => intrinsic.sqlite_bind_text(statement, index: parameter_index, value: value.storage)
+      Blob(value) => intrinsic.sqlite_bind_blob(statement, index: parameter_index, value: value.storage)
+    }
+    if code != sqlite_ok {
+      return Err(make_error(database, code: code))
+    }
+  }
+  Ok(Unit)
+}
+
+public fn Row.column_count(self) -> UInt64
+  ensures result == (self.column_count)
+  cost time O(1)
+  cost allocations == 0
+{
+  self.column_count
+}
+
+public fn Row.column_type(self, column: UInt64) -> ColumnType
+  uses Panic unless column < self.column_count()
+{
+  if column >= self.column_count {
+    Panic.crash("column index out of bounds")
+  }
+  let code = intrinsic.sqlite_column_type(self.statement, index: intrinsic.convert(column))
+  if code == sqlite_type_integer {
+    ColumnType.Integer
+  } else if code == sqlite_type_float {
+    ColumnType.Float
+  } else if code == sqlite_type_text {
+    ColumnType.Text
+  } else if code == sqlite_type_blob {
+    ColumnType.Blob
+  } else {
+    ColumnType.Null
+  }
+}
+
+public fn Row.is_null(self, column: UInt64) -> Bool
+  uses Panic unless column < self.column_count()
+{
+  self.column_type(column) == ColumnType.Null
+}
+
+public fn Row.int64(self, column: UInt64) -> Int64
+  uses Panic unless column < self.column_count()
+{
+  if column >= self.column_count {
+    Panic.crash("column index out of bounds")
+  }
+  intrinsic.sqlite_column_int64(self.statement, index: intrinsic.convert(column))
+}
+
+public fn Row.float64(self, column: UInt64) -> Float64
+  uses Panic unless column < self.column_count()
+{
+  if column >= self.column_count {
+    Panic.crash("column index out of bounds")
+  }
+  intrinsic.sqlite_column_float64(self.statement, index: intrinsic.convert(column))
+}
+
+public fn Row.text(self, column: UInt64) -> String
+  uses Panic unless column < self.column_count()
+{
+  if column >= self.column_count {
+    Panic.crash("column index out of bounds")
+  }
+  let bytes = intrinsic.sqlite_column_text(self.statement, index: intrinsic.convert(column))
+  String.from_bytes(own bytes)
+}
+
+public fn Row.blob(self, column: UInt64) -> List[UInt8]
+  uses Panic unless column < self.column_count()
+{
+  if column >= self.column_count {
+    Panic.crash("column index out of bounds")
+  }
+  let bytes = intrinsic.sqlite_column_blob(self.statement, index: intrinsic.convert(column))
+  List.from_storage(own bytes)
+}
+
+public fn Row.optional_int64(self, column: UInt64) -> Option[Int64]
+  uses Panic unless column < self.column_count()
+{
+  if self.is_null(column) { None } else { Some(self.int64(column)) }
+}
+
+public fn Row.optional_float64(self, column: UInt64) -> Option[Float64]
+  uses Panic unless column < self.column_count()
+{
+  if self.is_null(column) { None } else { Some(self.float64(column)) }
+}
+
+public fn Row.optional_text(self, column: UInt64) -> Option[String]
+  uses Panic unless column < self.column_count()
+{
+  if self.is_null(column) { None } else { Some(self.text(column)) }
+}
+
+public fn Row.optional_blob(self, column: UInt64) -> Option[List[UInt8]]
+  uses Panic unless column < self.column_count()
+{
+  if self.is_null(column) { None } else { Some(self.blob(column)) }
+}
+
+public fn Row.value(self, column: UInt64) -> Value
+  uses Panic unless column < self.column_count()
+{
+  match self.column_type(column) {
+    Integer => Value.Integer(value: self.int64(column))
+    Float => Value.Float(value: self.float64(column))
+    Text => Value.Text(value: self.text(column))
+    Blob => Value.Blob(value: self.blob(column))
+    Null => Value.Null
+  }
+}
+
+public fn Database.open(path: files.Path, busy_timeout_ms: UInt64 = 5000) -> Result[Database, Error]
+  uses FileRead, FileWrite, RunForever
+{
+  var handle: UInt64 = 0
+  let code = intrinsic.sqlite_open(path.text.storage, out_handle: mut handle)
+  if code != sqlite_ok {
+    return Err(make_error(0, code: code))
+  }
+  var database = Database(
+    handle: handle,
+    statements: Map.with_capacity(16),
+    in_transaction: false,
+  )
+  match configure_on_disk(mut database, busy_timeout_ms: busy_timeout_ms, read_only: false) {
+    Ok(_) => Ok(own database)
+    Err(error) => {
+      let _ = own database.close()
+      Err(own error)
+    }
+  }
+}
+
+public fn Database.open_read_only(
+  path: files.Path,
+  busy_timeout_ms: UInt64 = 5000,
+) -> Result[Database, Error]
+  uses FileRead, RunForever
+{
+  var handle: UInt64 = 0
+  let code = intrinsic.sqlite_open_read_only(path.text.storage, out_handle: mut handle)
+  if code != sqlite_ok {
+    return Err(make_error(0, code: code))
+  }
+  var database = Database(
+    handle: handle,
+    statements: Map.with_capacity(16),
+    in_transaction: false,
+  )
+  match configure_on_disk(mut database, busy_timeout_ms: busy_timeout_ms, read_only: true) {
+    Ok(_) => Ok(own database)
+    Err(error) => {
+      let _ = own database.close()
+      Err(own error)
+    }
+  }
+}
+
+public fn Database.open_memory() -> Result[Database, Error] {
+  var handle: UInt64 = 0
+  let code = intrinsic.sqlite_open_memory(out_handle: mut handle)
+  if code != sqlite_ok {
+    return Err(make_error(0, code: code))
+  }
+  Ok(Database(
+    handle: handle,
+    statements: Map.with_capacity(16),
+    in_transaction: false,
+  ))
+}
+
+public fn Database.close(own self) -> Result[Unit, Error] {
+  for statement in self.statements.values() {
+    let _ = intrinsic.sqlite_finalize(statement)
+  }
+  let code = intrinsic.sqlite_close(self.handle)
+  if code != sqlite_ok {
+    return Err(make_error(0, code: code))
+  }
+  Ok(Unit)
+}
+
+fn Database.prepare_cached(mut self, sql: String) -> Result[UInt64, Error] {
+  match self.statements.get(sql) {
+    Some(statement) => Ok(statement)
+    None => {
+      var statement: UInt64 = 0
+      let code = intrinsic.sqlite_prepare(self.handle, sql: sql.storage, out_statement: mut statement)
+      if code != sqlite_ok {
+        return Err(make_error(self.handle, code: code))
+      }
+      mut self.statements.insert(sql.copy(), value: statement)
+      Ok(statement)
+    }
+  }
+}
+
+public fn Database.execute_script(mut self, sql: String) -> Result[Unit, Error]
+  uses RunForever
+{
+  let code = intrinsic.sqlite_exec(self.handle, sql: sql.storage)
+  if code != sqlite_ok {
+    return Err(make_error(self.handle, code: code))
+  }
+  Ok(Unit)
+}
+
+public fn Database.execute(
+  mut self,
+  sql: String,
+  arguments: List[Value] = [],
+) -> Result[UInt64, Error]
+  uses RunForever
+{
+  let statement = mut self.prepare_cached(sql)?
+  match bind_arguments(self.handle, statement: statement, arguments: arguments) {
+    Ok(_) => {}
+    Err(error) => {
+      let _ = intrinsic.sqlite_reset(statement)
+      return Err(own error)
+    }
+  }
+  var code = intrinsic.sqlite_step(statement)
+  while code == sqlite_row {
+    code = intrinsic.sqlite_step(statement)
+  }
+  if code != sqlite_done {
+    let error = make_error(self.handle, code: code)
+    let _ = intrinsic.sqlite_reset(statement)
+    return Err(own error)
+  }
+  let _ = intrinsic.sqlite_reset(statement)
+  Ok(self.changes())
+}
+
+public fn Database.query_one[Item: Storable](
+  mut self,
+  sql: String,
+  arguments: List[Value] = [],
+  read: (fn(Row) -> Item uses generic Granted),
+) -> Result[Option[Item], Error]
+  uses RunForever, generic Granted
+{
+  let statement = mut self.prepare_cached(sql)?
+  match bind_arguments(self.handle, statement: statement, arguments: arguments) {
+    Ok(_) => {}
+    Err(error) => {
+      let _ = intrinsic.sqlite_reset(statement)
+      return Err(own error)
+    }
+  }
+  let code = intrinsic.sqlite_step(statement)
+  if code == sqlite_row {
+    let row = make_row(statement)
+    let item = read(row)
+    let _ = intrinsic.sqlite_reset(statement)
+    Ok(Some(own item))
+  } else if code == sqlite_done {
+    let _ = intrinsic.sqlite_reset(statement)
+    Ok(None)
+  } else {
+    let error = make_error(self.handle, code: code)
+    let _ = intrinsic.sqlite_reset(statement)
+    Err(own error)
+  }
+}
+
+public fn Database.query_all[Item: Storable](
+  mut self,
+  sql: String,
+  arguments: List[Value] = [],
+  read: (fn(Row) -> Item uses generic Granted),
+) -> Result[List[Item], Error]
+  uses RunForever, generic Granted
+{
+  let statement = mut self.prepare_cached(sql)?
+  match bind_arguments(self.handle, statement: statement, arguments: arguments) {
+    Ok(_) => {}
+    Err(error) => {
+      let _ = intrinsic.sqlite_reset(statement)
+      return Err(own error)
+    }
+  }
+  var items: List[Item] = []
+  while true {
+    let code = intrinsic.sqlite_step(statement)
+    if code == sqlite_row {
+      let row = make_row(statement)
+      mut items.push(read(row))
+    } else if code == sqlite_done {
+      let _ = intrinsic.sqlite_reset(statement)
+      return Ok(own items)
+    } else {
+      let error = make_error(self.handle, code: code)
+      let _ = intrinsic.sqlite_reset(statement)
+      return Err(own error)
+    }
+  }
+}
+
+fn Database.run_transaction[Item: Storable](
+  mut self,
+  begin_sql: String,
+  body: (fn(mut Database) -> Result[Item, Error] uses generic Granted),
+) -> Result[Item, Error]
+  uses RunForever, generic Granted
+{
+  if self.in_transaction {
+    return Err(Error(
+      kind: ErrorKind.Misuse,
+      code: sqlite_misuse,
+      message: "already inside a transaction",
+    ))
+  }
+  mut self.execute_script(begin_sql)?
+  self.in_transaction = true
+  let outcome = body(mut self)
+  self.in_transaction = false
+  match own outcome {
+    Ok(value) => match mut self.execute_script("COMMIT") {
+      Ok(_) => Ok(own value)
+      Err(error) => {
+        let _ = mut self.execute_script("ROLLBACK")
+        Err(own error)
+      }
+    }
+    Err(error) => {
+      let _ = mut self.execute_script("ROLLBACK")
+      Err(own error)
+    }
+  }
+}
+
+public fn Database.read_transaction[Item: Storable](
+  mut self,
+  body: (fn(mut Database) -> Result[Item, Error] uses generic Granted),
+) -> Result[Item, Error]
+  uses RunForever, generic Granted
+{
+  mut self.run_transaction("BEGIN", body: body)
+}
+
+public fn Database.write_transaction[Item: Storable](
+  mut self,
+  body: (fn(mut Database) -> Result[Item, Error] uses generic Granted),
+) -> Result[Item, Error]
+  uses RunForever, generic Granted
+{
+  mut self.run_transaction("BEGIN IMMEDIATE", body: body)
+}
+
+public fn Database.last_insert_rowid(self) -> Int64 {
+  intrinsic.sqlite_last_insert_rowid(self.handle)
+}
+
+public fn Database.changes(self) -> UInt64 {
+  let count = intrinsic.sqlite_changes(self.handle)
+  if count <= 0 { 0 } else { intrinsic.convert(count) }
+}

@@ -1,0 +1,923 @@
+use support.diagnostic
+use support.source
+use syntax
+use token
+
+type ParsedForm(definition: syntax.Definition, method_positions: List[source.Positions])
+
+type ParsedDefinition(tree: syntax.Node[syntax.Definition], method_positions: List[source.Positions])
+
+type WrittenVisibility =
+  | Private
+  | Public(keyword: token.Token)
+  | PublicOpaque(public_keyword: token.Token, opaque_keyword: token.Token)
+  | Internal(keyword: token.Token)
+
+fn WrittenVisibility.visibility(self) -> Option[syntax.Visibility] {
+  match self {
+    Private => None
+    Public(_) => Some(syntax.Visibility.Public)
+    PublicOpaque(..) => Some(syntax.Visibility.PublicOpaque)
+    Internal(_) => Some(syntax.Visibility.Internal)
+  }
+}
+
+fn begins_after_internal(cursor: TokenCursor, kind: token.Kind) -> Bool
+  requires kind.is_in_bounds_of(cursor.tables)
+{
+  match kind {
+    Keyword(Fn | Let | Proof) => true
+    Lower(name_index) => {
+      let name = cursor.tables.name(name_index)
+      name is "const" | "static" || match find_contextual(name) {
+        Some(Type | Tuple | Transparent | Trait | Impl | Capability | Test | Theorem) => true
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn parse_visibility(cursor: mut TokenCursor) -> WrittenVisibility
+  ensures cursor.continues_from(old(cursor))
+{
+  if cursor.is_keyword(token.Keyword.Public) {
+    let public_keyword = mut cursor.take()
+    if cursor.is_contextual(ContextualKeyword.Opaque) {
+      let opaque_keyword = mut cursor.take()
+      return WrittenVisibility.PublicOpaque(public_keyword, opaque_keyword)
+    }
+    return WrittenVisibility.Public(keyword: public_keyword)
+  }
+  if cursor.is_contextual(ContextualKeyword.Internal) && begins_after_internal(cursor, cursor.peek_ahead(1)) {
+    return WrittenVisibility.Internal(keyword: mut cursor.take())
+  }
+  WrittenVisibility.Private
+}
+
+fn report_misplaced_visibility(cursor: mut TokenCursor, code: diagnostic.ParserCode, written: WrittenVisibility, message: String)
+  modifies cursor.diagnostics
+{
+  let span = match written {
+    Private => return
+    Public(keyword) | Internal(keyword) => keyword.span
+    PublicOpaque(public_keyword, opaque_keyword) => source.cover(public_keyword.span, second: opaque_keyword.span)
+  }
+  mut cursor.report(code, span, message)
+}
+
+fn parse_type_head(cursor: mut TokenCursor) -> Result[syntax.Node[syntax.TypeHead], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  let start = cursor.index
+  let path = parse_upper_path(mut cursor, expected: "type name")?
+  let generics = parse_generics(mut cursor)?
+  Ok(make_node(mut cursor, start, syntax.TypeHead(own path, own generics)))
+}
+
+fn parse_definition_name(cursor: mut TokenCursor) -> Result[syntax.DefinitionName, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  if cursor.peek_kind() is Upper(_) {
+    let head = parse_type_head(mut cursor)?
+    mut cursor.expect_punctuation(token.Punctuation.Dot)?
+    return Ok(syntax.DefinitionName.MemberName(own head, name: lower_name(mut cursor, expected: "method name after `.`")?))
+  }
+  Ok(syntax.DefinitionName.PlainName(lower_name(mut cursor, expected: "name")?))
+}
+
+fn parse_parameter(cursor: mut TokenCursor) -> Result[syntax.Node[syntax.Parameter], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  let start = cursor.index
+  let first = cursor.peek_kind()
+  let is_self = first is Keyword(SelfValue) || (first is Keyword(Mut | Own) && cursor.peek_ahead(1) is Keyword(SelfValue))
+  let parameter = if is_self {
+    let mode = parse_mode(mut cursor)
+    mut cursor.advance()
+    syntax.Parameter.SelfParameter(mode)
+  } else {
+    let name = lower_name(mut cursor, expected: "parameter name")?
+    mut cursor.expect_punctuation(token.Punctuation.Colon)?
+    let mode = parse_mode(mut cursor)
+    let type = parse_type_expression(mut cursor)?
+    let default = if mut cursor.accept_punctuation(token.Punctuation.Equal) {
+      Some(parse_expression(mut cursor)?)
+    } else {
+      None
+    }
+    syntax.Parameter.NamedParameter(own name, mode, own type, own default)
+  }
+  Ok(make_node(mut cursor, start, own parameter))
+}
+
+fn parse_parameters(cursor: mut TokenCursor, is_method: Bool) -> Result[List[syntax.Node[syntax.Parameter]], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  if !cursor.is_punctuation(token.Punctuation.Open(token.Bracket.Paren)) {
+    return Err(mut cursor.fail(expected: "`(` for parameter list"))
+  }
+  let parameters = parse_bracketed(mut cursor, parse_item: parse_parameter)
+  for entry in parameters.enumerate() {
+    if entry.element.syntax is SelfParameter(_) {
+      if !is_method {
+        let span = cursor.read_span(entry.element.id)
+        mut cursor.report(
+          code: diagnostic.ParserCode.MisplacedSelf,
+          span: span,
+          message: "`self` parameter is only allowed in methods",
+        )
+      } else if entry.index > 0 {
+        let span = cursor.read_span(entry.element.id)
+        mut cursor.report(code: diagnostic.ParserCode.MisplacedSelf, span: span, message: "`self` must be the first parameter")
+      }
+    }
+  }
+  Ok(own parameters)
+}
+
+fn parse_output(cursor: mut TokenCursor) -> Result[Option[syntax.Node[syntax.TypeExpression]], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  if mut cursor.accept_punctuation(token.Punctuation.Arrow) {
+    Ok(Some(parse_type_expression(mut cursor)?))
+  } else {
+    Ok(None)
+  }
+}
+
+fn skip_failed_clause(cursor: mut TokenCursor)
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  while cursor.index < cursor.region.stop
+    invariant cursor.continues_from(old(cursor))
+    decreases cursor.region.stop - cursor.index
+  {
+    let kind = cursor.peek_kind()
+    if is_clause_keyword(cursor, kind) || kind is Punctuation(Open(Curly)) | EndOfFile {
+      return
+    }
+    if kind is Newline
+      && (cursor.peek_ahead(1) is Punctuation(Open(Curly))
+        || is_clause_keyword(cursor, cursor.peek_ahead(1)))
+    {
+      return
+    }
+    mut cursor.skip_one()
+  }
+}
+
+fn parse_clauses(cursor: mut TokenCursor) -> List[syntax.Node[syntax.Clause]]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  var clauses: List[syntax.Node[syntax.Clause]] = []
+  while cursor.peek_contextual_after_optional_newline() is Some(word) && is_signature_clause(word)
+    invariant cursor.continues_from(old(cursor))
+    decreases cursor.region.stop - cursor.index
+  {
+    if cursor.peek_kind() is Newline {
+      mut cursor.advance()
+    }
+    let start = cursor.index
+    match parse_clause(mut cursor) {
+      Ok(clause) => {
+        reject_repeated_clause(mut cursor, start, clauses, clause)
+        mut clauses.push(own clause)
+      }
+      Err(_) => skip_failed_clause(mut cursor)
+    }
+  }
+  clauses
+}
+
+fn parse_optional_body(cursor: mut TokenCursor) -> Result[Option[syntax.Node[syntax.Block]], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  if opens_body(cursor) {
+    return Ok(Some(parse_body(mut cursor)?))
+  }
+  Ok(None)
+}
+
+fn parse_definition_body(cursor: mut TokenCursor) -> Result[syntax.Node[syntax.Block], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  if parse_optional_body(mut cursor)? is Some(body) {
+    return Ok(own body)
+  }
+  let stop = cursor.compute_previous_stop()
+  let ends_member = match cursor.peek_kind() {
+    Newline | EndOfFile | Punctuation(Close(Curly)) => true
+    _ => false
+  }
+  if !ends_member || cursor.is_after_inserted_closer() {
+    return Err(mut cursor.fail(expected: "`{` to start body"))
+  }
+  mut cursor.report(
+    code: diagnostic.ParserCode.MissingBody,
+    span: source.make_zero_width(stop),
+    message: "missing function body; use `{ todo }` as a placeholder",
+  )
+  Err(Failure.Failed)
+}
+
+fn parse_signature(
+  cursor: mut TokenCursor,
+  is_proof_fn: Bool,
+  is_transparent: Bool,
+  name: own syntax.DefinitionName,
+  is_method: Bool,
+) -> Result[syntax.Signature, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  let generics = parse_generics(mut cursor)?
+  let parameters = parse_parameters(mut cursor, is_method)?
+  let output = parse_output(mut cursor)?
+  let clauses = parse_clauses(mut cursor)
+  Ok(syntax.Signature(is_proof_fn, is_transparent, own name, own generics, own parameters, own output, own clauses))
+}
+
+fn collect_member_lines[Member](lines: own List[(Member, Option[source.Positions])]) -> (List[Member], List[source.Positions]) {
+  var members: List[Member] = List.with_capacity(lines.length())
+  var method_positions: List[source.Positions] = []
+  for member, positions in own lines {
+    mut members.push(own member)
+    if own positions is Some(method_position) {
+      mut method_positions.push(own method_position)
+    }
+  }
+  (own members, own method_positions)
+}
+
+fn unzip_methods[Method](lines: own List[(Method, source.Positions)]) -> (List[Method], List[source.Positions]) {
+  var methods: List[Method] = List.with_capacity(lines.length())
+  var method_positions: List[source.Positions] = List.with_capacity(lines.length())
+  for method, positions in own lines {
+    mut methods.push(own method)
+    mut method_positions.push(own positions)
+  }
+  (own methods, own method_positions)
+}
+
+fn is_proof_fn_start(cursor: TokenCursor) -> Bool {
+  cursor.is_keyword(token.Keyword.Proof) && cursor.peek_ahead(1) is Keyword(Fn)
+}
+
+fn is_transparent_proof_fn_start(cursor: TokenCursor) -> Bool {
+  cursor.contextual(cursor.peek_kind()) is Some(Transparent)
+    && cursor.peek_ahead(1) is Keyword(Proof)
+    && cursor.peek_ahead(2) is Keyword(Fn)
+}
+
+fn is_transparent_fn_start(cursor: TokenCursor) -> Bool {
+  cursor.contextual(cursor.peek_kind()) is Some(Transparent)
+    && cursor.peek_ahead(1) is Keyword(Fn)
+}
+
+fn is_function_start(cursor: TokenCursor) -> Bool {
+  cursor.is_keyword(token.Keyword.Fn) || is_proof_fn_start(cursor) || is_transparent_proof_fn_start(cursor) || is_transparent_fn_start(cursor)
+}
+
+type FunctionKeywords(is_proof_fn: Bool, transparent: Option[source.Span])
+
+fn parse_function_keywords(cursor: mut TokenCursor) -> FunctionKeywords
+  ensures cursor.continues_from(old(cursor))
+{
+  let transparent = if is_transparent_proof_fn_start(cursor) {
+    let span = cursor.peek().span
+    mut cursor.advance()
+    Some(span)
+  } else if is_transparent_fn_start(cursor) {
+    let span = cursor.peek().span
+    mut cursor.advance()
+    mut cursor.report(
+      code: diagnostic.ParserCode.MisplacedTransparent,
+      span: span,
+      message: "`transparent` is only allowed on a `proof fn`",
+    )
+    None
+  } else {
+    None
+  }
+  let is_proof_fn = mut cursor.accept_keyword(token.Keyword.Proof)
+  mut cursor.advance()
+  FunctionKeywords(is_proof_fn, transparent)
+}
+
+fn parse_trait_line(cursor: mut TokenCursor) -> Result[(syntax.Node[syntax.TraitMember], Option[source.Positions]), Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) && old(cursor.index) < cursor.region.stop ==> old(cursor.index) < cursor.index
+{
+  let start = cursor.index
+  if is_function_start(cursor) {
+    let member, positions = parse_member_piece(mut cursor, parse_member: parse_trait_method, check_member: check_trait_method)?
+    return Ok((own member, Some(own positions)))
+  }
+  let member = parse_trait_member(mut cursor)?
+  Ok((make_node(mut cursor, start, own member), None))
+}
+
+fn parse_impl_line(cursor: mut TokenCursor) -> Result[(syntax.Node[syntax.ImplMember], Option[source.Positions]), Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) && old(cursor.index) < cursor.region.stop ==> old(cursor.index) < cursor.index
+{
+  let start = cursor.index
+  if cursor.is_keyword(token.Keyword.Fn)
+    || cursor.is_keyword(token.Keyword.Proof)
+    || is_transparent_proof_fn_start(cursor)
+    || is_transparent_fn_start(cursor)
+  {
+    let member, positions = parse_member_piece(mut cursor, parse_member: parse_impl_method, check_member: check_impl_method)?
+    return Ok((own member, Some(own positions)))
+  }
+  let member = parse_impl_member(mut cursor)?
+  Ok((make_node(mut cursor, start, own member), None))
+}
+
+fn parse_capability_line(cursor: mut TokenCursor) -> Result[(syntax.Node[syntax.Signature], source.Positions), Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) && old(cursor.index) < cursor.region.stop ==> old(cursor.index) < cursor.index
+{
+  if !cursor.is_keyword(token.Keyword.Fn) {
+    return Err(mut cursor.fail(expected: "`fn` for capability method"))
+  }
+  parse_member_piece(mut cursor, parse_member: parse_capability_method, check_member: check_signature)
+}
+
+fn parse_capability_impl_line(cursor: mut TokenCursor) -> Result[(syntax.Node[syntax.FunctionDefinition], source.Positions), Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) && old(cursor.index) < cursor.region.stop ==> old(cursor.index) < cursor.index
+{
+  if !cursor.is_keyword(token.Keyword.Fn) {
+    return Err(mut cursor.fail(expected: "`fn` for capability method"))
+  }
+  parse_member_piece(mut cursor, parse_member: parse_capability_impl_method, check_member: check_function_definition)
+}
+
+fn parse_trait_member(cursor: mut TokenCursor) -> Result[syntax.TraitMember, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) ==> old(cursor.index) < cursor.index
+{
+  match cursor.contextual(cursor.peek_kind()) {
+    Some(Type) => {
+      mut cursor.advance()
+      let name = parse_upper_name(mut cursor, expected: "associated type name")?
+      let bounds = if mut cursor.accept_punctuation(token.Punctuation.Colon) { parse_bounds(mut cursor)? } else { [] }
+      Ok(syntax.TraitMember.AssociatedType(own name, own bounds))
+    }
+    Some(Capability) => {
+      mut cursor.advance()
+      Ok(syntax.TraitMember.AssociatedCapability(parse_upper_name(mut cursor, expected: "associated capability set name")?))
+    }
+    Some(Law) => {
+      mut cursor.advance()
+      let name = lower_name(mut cursor, expected: "law name")?
+      let parameters = parse_parameters(mut cursor, is_method: false)?
+      var requires: List[syntax.Node[syntax.Expression]] = []
+      while mut cursor.accept_contextual_after_optional_newline(ContextualKeyword.Requires)
+        invariant cursor.continues_from(old(cursor))
+        invariant old(cursor.index) < cursor.index
+        decreases cursor.region.stop - cursor.index
+      {
+        mut requires.push(parse_expression(mut cursor)?)
+      }
+      let body = parse_body(mut cursor)?
+      Ok(syntax.TraitMember.Law(syntax.LawDefinition(own name, own parameters, own requires, own body)))
+    }
+    _ => Err(mut cursor.fail(expected: "trait member (`fn`, `type`, `capability`, or `law`)"))
+  }
+}
+
+fn parse_impl_member(cursor: mut TokenCursor) -> Result[syntax.ImplMember, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) ==> old(cursor.index) < cursor.index
+{
+  match cursor.contextual(cursor.peek_kind()) {
+    Some(Type) => {
+      mut cursor.advance()
+      let name = parse_upper_name(mut cursor, expected: "associated type name")?
+      mut cursor.expect_punctuation(token.Punctuation.Equal)?
+      Ok(syntax.ImplMember.AssociatedDefinition(own name, definition: parse_type_expression(mut cursor)?))
+    }
+    Some(Capability) => {
+      mut cursor.advance()
+      let name = parse_upper_name(mut cursor, expected: "associated capability set name")?
+      mut cursor.expect_punctuation(token.Punctuation.Equal)?
+      Ok(syntax.ImplMember.CapabilityDefinition(own name, capabilities: parse_capability_uses(mut cursor)?))
+    }
+    _ => Err(mut cursor.fail(expected: "`impl` member (`fn`, `type`, `capability`, or `proof`)"))
+  }
+}
+
+type ParsedMethodSignature(signature: syntax.Signature, transparent: Option[source.Span])
+
+fn parse_method_signature(cursor: mut TokenCursor) -> Result[ParsedMethodSignature, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) ==> old(cursor.index) < cursor.index
+{
+  let keywords = parse_function_keywords(mut cursor)
+  let name = syntax.DefinitionName.PlainName(lower_name(mut cursor, expected: "method name")?)
+  let signature = parse_signature(
+    mut cursor,
+    keywords.is_proof_fn,
+    is_transparent: keywords.transparent.is_some(),
+    name: own name,
+    is_method: true,
+  )?
+  Ok(ParsedMethodSignature(own signature, transparent: keywords.transparent))
+}
+
+fn finish_method(cursor: mut TokenCursor) -> Result[Unit, Failure]
+  ensures cursor.continues_from(old(cursor))
+{
+  if !cursor.is_at_end() {
+    return Err(mut cursor.fail(expected: "line break or `}` after method"))
+  }
+  Ok(Unit)
+}
+
+fn parse_trait_method(cursor: mut TokenCursor) -> Result[syntax.Node[syntax.TraitMember], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) ==> old(cursor.index) < cursor.index
+{
+  let start = cursor.index
+  let parsed = parse_method_signature(mut cursor)?
+  let body = parse_optional_body(mut cursor)?
+  var signature = own parsed.signature
+  if body is None {
+    if parsed.transparent is Some(span) {
+      mut cursor.report(
+        code: diagnostic.ParserCode.MisplacedTransparent,
+        span: span,
+        message: "`transparent proof fn` requires a body",
+      )
+      signature.is_transparent = false
+    }
+  }
+  finish_method(mut cursor)?
+  Ok(make_node(mut cursor, start, syntax.TraitMember.Method(own signature, own body)))
+}
+
+fn parse_impl_method(cursor: mut TokenCursor) -> Result[syntax.Node[syntax.ImplMember], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) ==> old(cursor.index) < cursor.index
+{
+  let start = cursor.index
+  if cursor.is_keyword(token.Keyword.Proof) && !(cursor.peek_ahead(1) is Keyword(Fn)) {
+    mut cursor.advance()
+    let law = lower_name(mut cursor, expected: "law name")?
+    let body = parse_definition_body(mut cursor)?
+    finish_method(mut cursor)?
+    return Ok(make_node(mut cursor, start, syntax.ImplMember.LawProof(own law, own body)))
+  }
+  let parsed = parse_method_signature(mut cursor)?
+  let body = parse_definition_body(mut cursor)?
+  finish_method(mut cursor)?
+  Ok(make_node(mut cursor, start, syntax.ImplMember.Method(signature: own parsed.signature, body: Some(own body))))
+}
+
+fn parse_capability_impl_method(cursor: mut TokenCursor) -> Result[syntax.Node[syntax.FunctionDefinition], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) ==> old(cursor.index) < cursor.index
+{
+  let start = cursor.index
+  let parsed = parse_method_signature(mut cursor)?
+  let body = parse_definition_body(mut cursor)?
+  finish_method(mut cursor)?
+  Ok(make_node(mut cursor, start, syntax.FunctionDefinition(signature: own parsed.signature, own body)))
+}
+
+fn parse_capability_method(cursor: mut TokenCursor) -> Result[syntax.Node[syntax.Signature], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+  ensures result is Ok(_) ==> old(cursor.index) < cursor.index
+{
+  let start = cursor.index
+  let parsed = parse_method_signature(mut cursor)?
+  let signature = own parsed.signature
+  for parameter in signature.parameters {
+    if parameter.syntax is SelfParameter(_) {
+      let span = cursor.read_span(parameter.id)
+      mut cursor.report(
+        code: diagnostic.ParserCode.MisplacedSelf,
+        span: span,
+        message: "capability method cannot take `self`; only `impl capability` methods take `self`",
+      )
+    }
+  }
+  finish_method(mut cursor)?
+  Ok(make_node(mut cursor, start, own signature))
+}
+
+fn parse_field(cursor: mut TokenCursor) -> Result[syntax.Node[syntax.Field], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  let start = cursor.index
+  let name = lower_name(mut cursor, expected: "field name")?
+  mut cursor.expect_punctuation(token.Punctuation.Colon)?
+  let type = parse_type_expression(mut cursor)?
+  let default = if mut cursor.accept_punctuation(token.Punctuation.Equal) { Some(parse_expression(mut cursor)?) } else { None }
+  Ok(make_node(mut cursor, start, syntax.Field(own name, own type, own default)))
+}
+
+fn parse_fields(cursor: mut TokenCursor) -> List[syntax.Node[syntax.Field]]
+  uses Panic
+  requires cursor.peek_kind() is Punctuation(Open(_))
+  ensures cursor.continues_from(old(cursor))
+{
+  parse_bracketed(mut cursor, parse_item: parse_field)
+}
+
+fn parse_variant(cursor: mut TokenCursor) -> Result[syntax.Node[syntax.VariantDeclaration], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  let start = cursor.index
+  let is_indirect = mut cursor.accept_contextual(ContextualKeyword.Indirect)
+  let name = parse_upper_name(mut cursor, expected: "variant name")?
+  let fields = if cursor.is_punctuation(token.Punctuation.Open(token.Bracket.Paren)) { Some(parse_fields(mut cursor)) } else { None }
+  Ok(make_node(mut cursor, start, syntax.VariantDeclaration(is_indirect, own name, own fields)))
+}
+
+fn parse_variants(cursor: mut TokenCursor) -> Result[List[syntax.Node[syntax.VariantDeclaration]], Failure]
+  uses Panic
+  ensures result is Ok(variants) ==> !variants.is_empty()
+  ensures cursor.continues_from(old(cursor))
+{
+  let _ = mut cursor.accept_punctuation(token.Punctuation.Bar)
+  parse_separated(mut cursor, separator: token.Punctuation.Bar, parse_item: parse_variant)
+}
+
+fn parse_type_clauses(cursor: mut TokenCursor) -> Result[List[syntax.Node[syntax.TypeClause]], Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  var clauses: List[syntax.Node[syntax.TypeClause]] = []
+  while true
+    invariant cursor.continues_from(old(cursor))
+    decreases cursor.region.stop - cursor.index
+  {
+    let clause_word = match cursor.peek_contextual_after_optional_newline() {
+      Some(Invariant | Derives | Cost) => cursor.peek_contextual_after_optional_newline()
+      _ => break
+    }
+    if cursor.peek_kind() is Newline {
+      mut cursor.advance()
+    }
+    let start = cursor.index
+    mut cursor.advance()
+    let clause = match clause_word {
+      Some(Invariant) => syntax.TypeClause.TypeInvariant(parse_expression(mut cursor)?)
+      Some(Derives) => syntax.TypeClause.Derives(parse_path_type_list(mut cursor)?)
+      _ => {
+        let _ = expect_contextual(
+          mut cursor,
+          accepted: [ContextualKeyword.Potential],
+          category: "type cost clause",
+          expected: "`potential` in type cost clause",
+        )?
+        syntax.TypeClause.Potential(parse_expression(mut cursor)?)
+      }
+    }
+    mut clauses.push(make_node(mut cursor, start, own clause))
+  }
+  Ok(own clauses)
+}
+
+fn parse_type_definition_form(cursor: mut TokenCursor, written: WrittenVisibility, tuple: Option[source.Span]) -> Result[ParsedForm, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  mut cursor.advance()
+  let name = parse_upper_name(mut cursor, expected: "type name")?
+  let generics = parse_generics(mut cursor)?
+  let body = if cursor.is_punctuation(token.Punctuation.Open(token.Bracket.Paren)) {
+    syntax.TypeBody.Fields(parse_fields(mut cursor))
+  } else if mut cursor.accept_punctuation(token.Punctuation.Equal) {
+    if mut cursor.accept_keyword(token.Keyword.Todo) {
+      syntax.TypeBody.TypeTodo
+    } else {
+      syntax.TypeBody.Variants(parse_variants(mut cursor)?)
+    }
+  } else {
+    return Err(mut cursor.fail(expected: "`(` for fields or `=` for variants"))
+  }
+  let is_tuple = match tuple {
+    None => false
+    Some(word) => match body {
+      Fields(fields) if fields.length() >= 2 => true
+      _ => {
+        mut cursor.report(
+          code: diagnostic.ParserCode.MisplacedTuple,
+          span: word,
+          message: "`tuple type` requires a record with at least two fields",
+        )
+        false
+      }
+    }
+  }
+  let clauses = parse_type_clauses(mut cursor)?
+  finish_definition(mut cursor, written, allows_opaque: true)?
+  Ok(
+    ParsedForm(
+      definition: syntax.Definition.TypeDefinition(visibility: written.visibility(), is_tuple, own name, own generics, own body, own clauses),
+      method_positions: [],
+    ),
+  )
+}
+
+fn parse_trait_form(cursor: mut TokenCursor, written: WrittenVisibility) -> Result[ParsedForm, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  mut cursor.advance()
+  let name = parse_upper_name(mut cursor, expected: "trait name")?
+  let generics = parse_generics(mut cursor)?
+  let supertraits = if mut cursor.accept_punctuation(token.Punctuation.Colon) { parse_bounds(mut cursor)? } else { [] }
+  expect_body_opening(mut cursor)?
+  let lines = parse_lines(mut cursor, parse_item: parse_trait_line)
+  let members, method_positions = collect_member_lines(own lines)
+  finish_definition(mut cursor, written, allows_opaque: false)?
+  Ok(
+    ParsedForm(
+      definition: syntax.Definition.Trait(visibility: written.visibility(), own name, own generics, own supertraits, own members),
+      own method_positions,
+    ),
+  )
+}
+
+fn parse_impl(cursor: mut TokenCursor) -> Result[ParsedForm, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  mut cursor.advance()
+  if cursor.is_contextual(ContextualKeyword.Capability)
+    && !(cursor.peek_ahead(1) is Punctuation(Dot))
+  {
+    mut cursor.advance()
+    let capability = parse_path_type(mut cursor)?
+    mut cursor.expect_keyword(token.Keyword.For)?
+    let type = parse_type_head(mut cursor)?
+    let uses = if mut cursor.accept_contextual_after_optional_newline(ContextualKeyword.Uses) { parse_capability_list(mut cursor)? } else { [] }
+    expect_body_opening(mut cursor)?
+    let methods, method_positions = unzip_methods(parse_lines(mut cursor, parse_item: parse_capability_impl_line))
+    return Ok(
+      ParsedForm(
+        definition: syntax.Definition.CapabilityImpl(own capability, own type, own uses, own methods),
+        own method_positions,
+      ),
+    )
+  }
+  let closer = if cursor.is_punctuation(token.Punctuation.Less) { cursor.find_angle_closer() } else { None }
+  if closer is Some(closer_index) {
+    let opening = cursor.peek()
+    report_impl_parameters(mut cursor, opening)
+    mut cursor.skip_to(closer_index + 1)
+  }
+  let trait = parse_path_type(mut cursor)?
+  mut cursor.expect_keyword(token.Keyword.For)?
+  let type = parse_type_head(mut cursor)?
+  expect_body_opening(mut cursor)?
+  let lines = parse_lines(mut cursor, parse_item: parse_impl_line)
+  let members, method_positions = collect_member_lines(own lines)
+  Ok(
+    ParsedForm(
+      definition: syntax.Definition.Impl(own trait, own type, own members),
+      own method_positions,
+    ),
+  )
+}
+
+fn parse_capability_form(cursor: mut TokenCursor, written: WrittenVisibility) -> Result[ParsedForm, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  mut cursor.advance()
+  let name = parse_upper_name(mut cursor, expected: "capability name")?
+  expect_body_opening(mut cursor)?
+  let methods, method_positions = unzip_methods(parse_lines(mut cursor, parse_item: parse_capability_line))
+  finish_definition(mut cursor, written, allows_opaque: false)?
+  Ok(
+    ParsedForm(
+      definition: syntax.Definition.Capability(visibility: written.visibility(), own name, own methods),
+      own method_positions,
+    ),
+  )
+}
+
+fn parse_constant_form(cursor: mut TokenCursor, written: WrittenVisibility) -> Result[ParsedForm, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  let name = parse_definition_name(mut cursor)?
+  mut cursor.expect_punctuation(token.Punctuation.Colon)?
+  let type = parse_type_expression(mut cursor)?
+  mut cursor.expect_punctuation(token.Punctuation.Equal)?
+  let value = parse_expression(mut cursor)?
+  finish_definition(mut cursor, written, allows_opaque: false)?
+  Ok(
+    ParsedForm(
+      definition: syntax.Definition.Constant(visibility: written.visibility(), own name, own type, own value),
+      method_positions: [],
+    ),
+  )
+}
+
+fn parse_test(cursor: mut TokenCursor) -> Result[syntax.Definition, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  mut cursor.advance()
+  if mut cursor.accept_keyword(token.Keyword.Provide) {
+    let provided = parse_capability_list(mut cursor)?
+    mut cursor.expect_punctuation(token.Punctuation.Open(token.Bracket.Paren))?
+    let runner = lower_name(mut cursor, expected: "test runner parameter name")?
+    mut cursor.expect_punctuation(token.Punctuation.Close(token.Bracket.Paren))?
+    let uses = if mut cursor.accept_contextual_after_optional_newline(ContextualKeyword.Uses) { parse_capability_list(mut cursor)? } else { [] }
+    return Ok(syntax.Definition.TestProvide(own provided, own runner, own uses, body: parse_body(mut cursor)?))
+  }
+  let name = match cursor.peek_kind() {
+    String(literal) => {
+      if cursor.tables.literal(literal).tag.is_some() {
+        return Err(mut cursor.fail(expected: "untagged string literal for test name"))
+      }
+      if !cursor.tables.literal(literal).rest.is_empty() {
+        let span = cursor.peek().span
+        mut cursor.report(code: diagnostic.ParserCode.InterpolationNotAllowed, span: span, message: "string interpolation not allowed in test name")
+        return Err(Failure.Failed)
+      }
+      let start = cursor.index
+      make_plain_string_literal(mut cursor, start, modules: [], literal_index: literal)?
+    }
+    _ => return Err(mut cursor.fail(expected: "string literal for test name"))
+  }
+  let uses = if mut cursor.accept_contextual_after_optional_newline(ContextualKeyword.Uses) { parse_capability_list(mut cursor)? } else { [] }
+  Ok(syntax.Definition.Test(own name, own uses, body: parse_body(mut cursor)?))
+}
+
+fn parse_theorem_form(cursor: mut TokenCursor, written: WrittenVisibility) -> Result[ParsedForm, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  mut cursor.advance()
+  let name = lower_name(mut cursor, expected: "theorem name")?
+  let generics = parse_generics(mut cursor)?
+  let parameters = parse_parameters(mut cursor, is_method: false)?
+  let clauses = parse_clauses(mut cursor)
+  let body = parse_body(mut cursor)?
+  finish_definition(mut cursor, written, allows_opaque: false)?
+  Ok(
+    ParsedForm(
+      definition: syntax.Definition.Theorem(visibility: written.visibility(), own name, own generics, own parameters, own clauses, own body),
+      method_positions: [],
+    ),
+  )
+}
+
+fn parse_function_form(cursor: mut TokenCursor, written: WrittenVisibility, is_proof_fn: Bool, is_transparent: Bool) -> Result[ParsedForm, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  let name = parse_definition_name(mut cursor)?
+  let is_method = name is MemberName(..)
+  let signature = parse_signature(mut cursor, is_proof_fn, is_transparent, own name, is_method)?
+  let body = parse_definition_body(mut cursor)?
+  finish_definition(mut cursor, written, allows_opaque: false)?
+  Ok(
+    ParsedForm(
+      definition: syntax.Definition.Function(
+        visibility: written.visibility(),
+        definition: syntax.FunctionDefinition(own signature, own body),
+      ),
+      method_positions: [],
+    ),
+  )
+}
+
+fn finish_definition(cursor: mut TokenCursor, written: WrittenVisibility, allows_opaque: Bool) -> Result[Unit, Failure]
+  ensures cursor.continues_from(old(cursor))
+{
+  if written is PublicOpaque(opaque_keyword, ..) && !allows_opaque {
+    mut cursor.report(
+      code: diagnostic.ParserCode.MisplacedOpaque,
+      span: opaque_keyword.span,
+      message: "`opaque` is only allowed on type definitions",
+    )
+  }
+  if !cursor.is_at_end() {
+    return Err(mut cursor.fail(expected: "line break after definition"))
+  }
+  Ok(Unit)
+}
+
+fn parse_top_level_form(cursor: mut TokenCursor, written: WrittenVisibility) -> Result[ParsedForm, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  if is_function_start(cursor) {
+    let keywords = parse_function_keywords(mut cursor)
+    return parse_function_form(mut cursor, written, keywords.is_proof_fn, is_transparent: keywords.transparent.is_some())
+  }
+  if cursor.is_keyword(token.Keyword.Let) {
+    mut cursor.advance()
+    return parse_constant_form(mut cursor, written)
+  }
+  let kind = cursor.peek_kind()
+  let next = cursor.peek_ahead(1)
+  let has_name_following = !(written is Private) || next is Upper(_) | Lower(_)
+  match cursor.contextual(kind) {
+    Some(Tuple) if cursor.contextual(next) is Some(Type) => {
+      return parse_type_definition_form(mut cursor, written, tuple: Some(mut cursor.take().span))
+    }
+    Some(Type) if has_name_following => return parse_type_definition_form(mut cursor, written, tuple: None)
+    Some(Trait) if has_name_following => return parse_trait_form(mut cursor, written)
+    Some(Capability) if has_name_following => return parse_capability_form(mut cursor, written)
+    Some(Impl) if has_name_following || next is Punctuation(Less) => {
+      report_misplaced_visibility(
+        mut cursor,
+        code: diagnostic.ParserCode.MisplacedVisibility,
+        written: written,
+        message: "`impl` cannot have a visibility modifier",
+      )
+      let parsed_impl = parse_impl(mut cursor)?
+      finish_definition(mut cursor, written, allows_opaque: true)?
+      return Ok(own parsed_impl)
+    }
+    Some(Test) if !(written is Private) || next is String(_) | Keyword(Provide) => {
+      report_misplaced_visibility(
+        mut cursor,
+        code: diagnostic.ParserCode.MisplacedVisibility,
+        written: written,
+        message: "`test` cannot have a visibility modifier",
+      )
+      let test_definition = parse_test(mut cursor)?
+      finish_definition(mut cursor, written, allows_opaque: true)?
+      return Ok(ParsedForm(definition: own test_definition, method_positions: []))
+    }
+    Some(Theorem) if has_name_following => return parse_theorem_form(mut cursor, written)
+    _ => {}
+  }
+  if kind is Lower(name_index) {
+    let word = cursor.tables.name(name_index).copy()
+    if (word is "const" | "static") && has_name_following {
+      let written_token = cursor.peek()
+      report_constant_keyword(mut cursor, written_token, word)
+      mut cursor.advance()
+      return parse_constant_form(mut cursor, written)
+    }
+    if cursor.contextual(next) is Some(Type)
+      && !(cursor.peek_ahead(2) is Punctuation(Dot))
+    {
+      mut cursor.report(
+        code: diagnostic.ParserCode.MisplacedTuple,
+        span: mut cursor.take().span,
+        message: "unexpected `${word}` before `type`; only `tuple` is allowed here",
+      )
+      return parse_type_definition_form(mut cursor, written, tuple: None)
+    }
+  }
+  if written is Private && begins_statement(kind) && (!(kind is Keyword(Proof)) || next is Punctuation(Open(Curly))) {
+    let span = cursor.peek().span
+    mut cursor.report(
+      code: diagnostic.ParserCode.StatementAtTopLevel,
+      span: span,
+      message: "statement not allowed at top level; move it into a function or `test`",
+    )
+    return Err(Failure.Failed)
+  }
+  Err(
+    mut cursor.fail(
+      expected: "definition (`fn`, `type`, `trait`, `impl`, `capability`, `let`, `test`, `theorem`, or `proof`)",
+    ),
+  )
+}
+
+fn parse_definition(cursor: mut TokenCursor) -> Result[ParsedDefinition, Failure]
+  uses Panic
+  ensures cursor.continues_from(old(cursor))
+{
+  let start = cursor.index
+  let form = parse_top_level_form(mut cursor, parse_visibility(mut cursor))?
+  Ok(ParsedDefinition(tree: make_node(mut cursor, start, own form.definition), method_positions: own form.method_positions))
+}

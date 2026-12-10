@@ -1,0 +1,483 @@
+use prover.tree
+use prover.diagnostics
+use prover.encoding
+use prover.logic
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type TypedParameter(variable: logic.BoundVariable, parameter_type: types.Type)
+
+type AssumedPostconditions(are_valid: logic.Term, postconditions: List[logic.Term])
+
+fn check_calls_earlier(index: UInt64, ghost_function: tree.GhostFunction)
+  uses Panic
+{
+  for callee in tree.list_ghost_calls(ghost_function) {
+    if callee >= index {
+      Panic.crash(
+        "Prover: ghost function ${index} calls ghost function ${callee}, which is not declared before it",
+      )
+    }
+  }
+}
+
+fn read_ghost_function_formula(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  formula: tree.Formula,
+  arguments: List[logic.Term],
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  if formula.parameters.length() != arguments.length() {
+    Panic.crash(
+      "Prover: a ghost function's formula takes ${formula.parameters.length()} parameters, and the call gives ${arguments.length()}",
+    )
+  }
+  read_specification(mut query, context, environment, scope, symbolic_state, formula, arguments: arguments)
+}
+
+fn read_ghost_postconditions(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  postconditions: List[tree.Formula],
+  arguments: List[logic.Term],
+  result_term: logic.Term,
+) -> Result[List[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let with_result_term = with_result(symbolic_state.copy(), Some(result_term))
+  var ensured: List[logic.Term] = []
+  for postcondition in postconditions {
+    let ensured_term = read_ghost_function_formula(mut query, context, environment, scope, with_result_term, postcondition, arguments)?
+    mut ensured.push(ensured_term)
+  }
+  Ok(own ensured)
+}
+
+fn make_ghost_parameters(
+  arena: mut logic.Arena,
+  fresh: mut UInt64,
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  substitution: types.Substitution,
+  parameter_types: List[types.Type],
+) -> List[TypedParameter]
+  uses Panic, RunForever
+{
+  var parameters: List[TypedParameter] = []
+  for written_type in parameter_types {
+    let parameter_type = substitute_type(substitution, interface_table, bounds, written_type)
+    let symbol = query_make_fresh_name(mut arena, mut fresh, label: "ghost_parameter")
+    let sort = encoding.sort_of(mut arena, parameter_type)
+    mut parameters.push(
+      TypedParameter(
+        variable: logic.BoundVariable(symbol, sort),
+        parameter_type: own parameter_type,
+      ),
+    )
+  }
+  parameters
+}
+
+fn list_parameter_variables(parameters: List[TypedParameter]) -> List[logic.BoundVariable] {
+  parameters.map(fn(parameter) { parameter.variable })
+}
+
+fn list_parameter_symbols(parameters: List[TypedParameter]) -> List[logic.Symbol] {
+  parameters.map(fn(parameter) { parameter.variable.symbol })
+}
+
+fn list_parameter_terms(arena: mut logic.Arena, parameters: List[TypedParameter]) -> List[logic.Term] {
+  var terms: List[logic.Term] = []
+  for parameter in parameters {
+    mut terms.push(mut arena.symbol_term(parameter.variable.symbol))
+  }
+  terms
+}
+
+fn list_parameter_sorts(parameters: List[TypedParameter]) -> List[logic.Sort] {
+  parameters.map(fn(parameter) { parameter.variable.sort })
+}
+
+fn reject_fresh_values(
+  query: Query,
+  source: Source,
+  mark: QueryMark,
+  origin: core.Origin,
+  term: logic.Term,
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  if query_mentions_fresh_since(query, since: mark, term: term) {
+    return make_unsupported(
+      locate_source(source, origin),
+      construct: diagnostics.Construct.GhostFunctionDefinition,
+    )
+  }
+  Ok(Unit)
+}
+
+fn define_ghost_function(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  symbol: logic.Symbol,
+  parameters: List[TypedParameter],
+  result_sort: logic.Sort,
+  body: tree.Formula,
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  let symbols = list_parameter_symbols(parameters)
+  let inputs = list_parameter_terms(mut query.arena, parameters)
+  let mark = query_mark(query)
+  let inside_scope = enter_top_level_scope(scope.copy(), bound: symbols.copy())
+  let inside_state = enter_top_level_state(symbolic_state.copy())
+  let scoped = query_run_in_scope(
+    mut query,
+    symbols,
+    run: fn(scoped_query: mut Query) {
+      read_ghost_function_formula(mut scoped_query, context, environment, inside_scope, inside_state, body, inputs)
+    },
+  )
+  let facts = own scoped.newest_facts
+  let outcome = own scoped.outcome
+  let defined = outcome?
+  reject_fresh_values(query, scope.source, mark, body.origin, defined)?
+  if facts.is_empty() {
+    query_declare(mut query.declarations, mut query.declared, mut query.definitions,
+      logic.Declaration.Definition(
+        symbol: symbol,
+        parameters: list_parameter_variables(parameters),
+        result: result_sort,
+        body: defined,
+      ),
+    )
+  } else {
+    let applied = mut query.arena.apply(symbol, arguments: own inputs)
+    query_declare(mut query.declarations, mut query.declared, mut query.definitions,
+      logic.Declaration.Function(symbol: symbol, inputs: list_parameter_sorts(parameters), output: result_sort),
+    )
+    let premise = logic.conjunction(mut query.arena, facts)
+    let conclusion = logic.equal(mut query.arena, applied, right: defined)
+    let body_term = logic.implies(mut query.arena, premise, conclusion)
+    let forall_term = logic.make_forall(
+      mut query.arena,
+      list_parameter_variables(parameters),
+      trigger: [applied],
+      body: body_term,
+    )
+    add_theorem(
+      mut query,
+      scope.quantifiers.bound,
+      because: TheoremReason.Lemma,
+      theorem_term: forall_term,
+    )
+  }
+  Ok(Unit)
+}
+
+fn oblige_ghost_witness(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  parameters: List[TypedParameter],
+  postconditions: List[tree.Formula],
+  witness: tree.Formula,
+  reason: tree.GhostReason,
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  var arguments: List[logic.Term] = []
+  for parameter in parameters {
+    let argument = arrive(mut query, scope.quantifiers, symbolic_state.condition, prefix: "witnessed", value_type: parameter.parameter_type)
+    assume_valid(mut query, context, environment, scope, path_condition: symbolic_state.condition, value_type: parameter.parameter_type, term: argument)?
+    mut arguments.push(argument)
+  }
+  let witnessed = read_ghost_function_formula(mut query, context, environment, scope, symbolic_state, witness, arguments)?
+  let ensured = read_ghost_postconditions(
+    mut query,
+    context,
+    environment,
+    scope,
+    symbolic_state,
+    postconditions,
+    arguments,
+    result_term: witnessed,
+  )?
+  let goal = logic.conjunction(mut query.arena, ensured)
+  oblige_ghost_check(
+    mut query,
+    environment.gate,
+    scope,
+    symbolic_state.condition,
+    reason,
+    written_check: LocatedObligation(
+      origin: witness.origin,
+      obligation: diagnostics.Obligation.AssertionMayFail(clause: quote_origin(scope.source, witness.origin)),
+    ),
+    goal: goal,
+  )
+  Ok(Unit)
+}
+
+fn assume_ghost_postconditions(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  symbol: logic.Symbol,
+  parameters: List[TypedParameter],
+  result_sort: logic.Sort,
+  postconditions: List[tree.Formula],
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  let symbols = list_parameter_symbols(parameters)
+  let inputs = list_parameter_terms(mut query.arena, parameters)
+  let applied = mut query.arena.apply(symbol, arguments: inputs.copy())
+  query_declare(mut query.declarations, mut query.declared, mut query.definitions,
+    logic.Declaration.Function(symbol: symbol, inputs: list_parameter_sorts(parameters), output: result_sort),
+  )
+  let mark = query_mark(query)
+  let inside_scope = enter_top_level_scope(scope.copy(), bound: symbols.copy())
+  let inside_state = enter_top_level_state(symbolic_state.copy())
+  let scoped = query_run_in_scope(
+    mut query,
+    symbols,
+    run: fn(scoped_query: mut Query) {
+      var validity: List[logic.Term] = []
+      for parameter in parameters {
+        mut validity.push(
+          make_validity(
+            mut scoped_query,
+            context,
+            environment,
+            inside_scope,
+            path_condition: inside_state.condition,
+            assuming: true,
+            value_type: parameter.parameter_type,
+            term: mut scoped_query.arena.symbol_term(parameter.variable.symbol),
+            includes_ranges: true,
+          )?,
+        )
+      }
+      let ensured = read_ghost_postconditions(
+        mut scoped_query,
+        context,
+        environment,
+        inside_scope,
+        inside_state,
+        postconditions,
+        inputs,
+        result_term: applied,
+      )?
+      let are_valid = logic.conjunction(mut scoped_query.arena, validity)
+      Ok(AssumedPostconditions(are_valid, postconditions: own ensured))
+    },
+  )
+  let facts = own scoped.newest_facts
+  let outcome = own scoped.outcome
+  let assumed = outcome?
+  for index, assumed_postcondition in assumed.postconditions.enumerate() {
+    if postconditions.get(index) is Some(postcondition) {
+      reject_fresh_values(query, scope.source, mark, postcondition.origin, assumed_postcondition)?
+    }
+  }
+  var premises = [assumed.are_valid]
+  mut premises.append(own facts)
+  let premise = logic.conjunction(mut query.arena, premises)
+  let conclusion = logic.conjunction(mut query.arena, assumed.postconditions)
+  let body_term = logic.implies(mut query.arena, premise, conclusion)
+  let forall_term = logic.make_forall(
+    mut query.arena,
+    list_parameter_variables(parameters),
+    trigger: [applied],
+    body: body_term,
+  )
+  add_theorem(
+    mut query,
+    scope.quantifiers.bound,
+    because: TheoremReason.Lemma,
+    theorem_term: forall_term,
+  )
+  Ok(Unit)
+}
+
+fn enter_ghost_state(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  tree: tree.Tree,
+  obliges_witnesses: Bool,
+) -> Result[ScopedState, UnsupportedError]
+  uses Panic, RunForever
+{
+  var symbols: List[logic.Symbol] = []
+  for _ in tree.ghost_functions {
+    mut symbols.push(query_make_fresh_name(mut query.arena, mut query.fresh, label: "ghost_function"))
+  }
+  let inside_scope = with_ghost_functions(scope.copy(), symbols.copy())
+  for index, ghost_function in tree.ghost_functions.enumerate() {
+    check_calls_earlier(index, ghost_function)
+    if symbols.get(index) is Some(symbol) {
+      let parameters = make_ghost_parameters(
+        mut query.arena,
+        mut query.fresh,
+        context.interface_table,
+        environment.bounds,
+        inside_scope.substitution,
+        ghost_function.parameters,
+      )
+      let result_sort = encoding.sort_of(
+        mut query.arena,
+        substitute_type(
+          inside_scope.substitution,
+          context.interface_table,
+          environment.bounds,
+          ghost_function.result_type,
+        ),
+      )
+      match ghost_function.definition {
+        Defined(body) =>
+          define_ghost_function(mut query, context, environment, inside_scope, symbolic_state, symbol, parameters, result_sort, body)?
+        Abstract(postconditions, witness, reason) => {
+          if obliges_witnesses {
+            oblige_ghost_witness(mut query, context, environment, inside_scope, symbolic_state, parameters, postconditions, witness, reason)?
+          }
+          assume_ghost_postconditions(
+            mut query,
+            context,
+            environment,
+            inside_scope,
+            symbolic_state,
+            symbol,
+            parameters,
+            result_sort,
+            postconditions,
+          )?
+        }
+      }
+    }
+  }
+  var bound_state = symbolic_state.copy()
+  for index, declaration in tree.ghosts.enumerate() {
+    let initial = read_specification(mut query, context, environment, inside_scope, bound_state, formula: declaration.initial)?
+    let ghost_type = substitute_type(inside_scope.substitution, context.interface_table, environment.bounds, declaration.type)
+    bound_state = bind_local(own bound_state, LocalKey.Ghost(ghost: index), ghost_type, initial)
+  }
+  Ok(ScopedState(scope: own inside_scope, symbolic_state: own bound_state))
+}
+
+fn run_ghost_body(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  body: tree.Body,
+  lambdas: List[tree.Body],
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  let saved = own query.unfinished
+  query.unfinished = []
+  var body_state = symbolic_state.copy()
+  let outcome = run_lambda_body(
+    mut query,
+    context,
+    environment,
+    scope,
+    mut body_state,
+    lambdas,
+    body,
+    value_type: types.unit_type(),
+    is_ghost: Some(true),
+  )
+  let collected = own query.unfinished
+  query.unfinished = own saved
+  let _ = outcome?
+  Ok(logic.disjunction(mut query.arena, collected))
+}
+
+fn run_ghost_code(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  code: tree.NestedTree,
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  run_ghost_body(mut query, context, environment, scope, symbolic_state, code.body, code.lambdas)
+}
+
+fn run_proof_definition(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  symbolic_state: SymbolicState,
+  code: tree.Tree,
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  let entered = enter_ghost_state(mut query, context, environment, scope, symbolic_state, code, obliges_witnesses: true)?
+  run_ghost_body(mut query, context, environment, entered.scope, entered.symbolic_state, code.body, code.lambdas)
+}
+
+fn find_ghost_type(local_types: Map[LocalKey, types.Type], ghost: UInt64) -> types.Type
+  uses Panic
+{
+  match local_types.get(LocalKey.Ghost(ghost: ghost)) {
+    Some(ghost_type) => ghost_type.copy()
+    None => Panic.crash(
+      "Prover: a tree names ghost ${ghost}, which it does not declare",
+    )
+  }
+}
+
+fn read_ghost(locals: Map[LocalKey, logic.Term], ghost: UInt64) -> logic.Term
+  uses Panic
+{
+  match locals.get(LocalKey.Ghost(ghost: ghost)) {
+    Some(term) => term
+    None => Panic.crash(
+      "Prover: a tree reads ghost ${ghost}, which it does not declare",
+    )
+  }
+}
+
+fn bind_ghost(
+  local_types: mut Map[LocalKey, types.Type],
+  locals: mut Map[LocalKey, logic.Term],
+  ghost: UInt64,
+  term: logic.Term,
+)
+  uses Panic
+{
+  let ghost_type = find_ghost_type(local_types, ghost)
+  bind_local_in_place(
+    mut local_types,
+    mut locals,
+    LocalKey.Ghost(ghost: ghost),
+    ghost_type,
+    term,
+  )
+}

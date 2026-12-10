@@ -1,0 +1,1732 @@
+use prover.tree
+use prover.diagnostics
+use prover.encoding
+use prover.logic
+use standard.math
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type CapabilityReach =
+  | NotReached
+  | ReachedDirectly
+  | ReachedThroughProviders
+  derives Equal, Hash, Ordered
+
+type ProviderWithOuter(
+  provider: core.Provided,
+  outer: List[List[tree.Provided]],
+)
+
+type MatchingCosts(scoped: ScopedState, cost_items: List[tree.Cost])
+
+fn is_plain_type(
+  bounds: interface.Bounds,
+  interface_table: interface.InterfaceTable,
+  value_type: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  interface.is_plain(
+    interface_table,
+    bounds,
+    value_type,
+  ).unwrap_or(false)
+}
+
+fn declare_bounded_amount(
+  query: mut Query,
+  quantifiers: QuantifierScope,
+  path_condition: logic.Term,
+  bound_limit: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let amount = declare_fresh(mut query, quantifiers.binders, label: "spent", sort: logic.int_sort())
+  let nonneg = logic.less_equal(mut query.arena, logic.zero_term(), right: amount)
+  let within = logic.less_equal(mut query.arena, amount, right: bound_limit)
+  let fact = logic.and(mut query.arena, nonneg, right: within)
+  assume_fact(
+    mut query.arena,
+    mut query.facts,
+    quantifiers.bound,
+    path_condition,
+    fact,
+  )
+  amount
+}
+
+fn compute_amount_within(
+  query: mut Query,
+  quantifiers: QuantifierScope,
+  path_condition: logic.Term,
+  counter: CostCounter,
+  limit: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  match counter.counting {
+    Units => limit
+    AtMost | Exactly => declare_bounded_amount(mut query, quantifiers, path_condition, bound_limit: limit)
+  }
+}
+
+fn compute_promised_amount(
+  query: mut Query,
+  quantifiers: QuantifierScope,
+  path_condition: logic.Term,
+  counter: CostCounter,
+  promised_bound: tree.Bound,
+  evaluate: (fn(mut Query, tree.Formula) -> Result[logic.Term, UnsupportedError] uses generic Granted),
+  is_recursive_call: Bool,
+  exact_target: Bool,
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever, generic Granted
+{
+  match promised_bound {
+    OrderOf(formula) => match counter.counting {
+      Units => {
+        let amount = evaluate(mut query, formula)?
+        if is_recursive_call {
+          let hypothesis = logic.at_least_zero(mut query.arena, cost_bound(mut query.arena, amount))
+          if counter.resource is MetricResource(Time) {
+            Ok(logic.add(mut query.arena, hypothesis, right: logic.one_term()))
+          } else {
+            Ok(hypothesis)
+          }
+        } else {
+          let reduced = reduce_cost_constants(mut query, amount)
+          Ok(cost_units(mut query.arena, reduced))
+        }
+      }
+      AtMost | Exactly => Ok(declare_unknown_amount(mut query, quantifiers, path_condition, counter))
+    }
+    AtMost(formula) => {
+      let amount = evaluate(mut query, formula)?
+      match counter.counting {
+        Units => Ok(logic.at_least_zero(mut query.arena, amount))
+        AtMost | Exactly => Ok(declare_bounded_amount(mut query, quantifiers, path_condition, bound_limit: amount))
+      }
+    }
+    Exactly(formula) => {
+      let amount = evaluate(mut query, formula)?
+      match counter.counting {
+        Units => Ok(logic.at_least_zero(mut query.arena, amount))
+        AtMost | Exactly =>
+          if exact_target {
+            Ok(amount)
+          } else {
+            Ok(declare_bounded_amount(mut query, quantifiers, path_condition, bound_limit: amount))
+          }
+      }
+    }
+  }
+}
+
+fn make_may_be_target(
+  arena: mut logic.Arena,
+  call_targets: List[CallTargetEntry],
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  substitution: types.Substitution,
+  local_types: Map[LocalKey, types.Type],
+  term: logic.Term,
+  value_type: types.Type,
+  target: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  if term == target {
+    return logic.true_term()
+  }
+  match find_call_target(call_targets, target) {
+    Some(local) => match find_local_type(
+      substitution,
+      local_types,
+      interface_table,
+      bounds,
+      LocalKey.CoreLocal(local: own local),
+    ) {
+      Some(target_type) =>
+        if value_type is Function(_) && encoding.sort_of(mut arena, value_type) == encoding.sort_of(mut arena, target_type) {
+          logic.equal(mut arena, term, right: target)
+        } else {
+          logic.false_term()
+        }
+      None => logic.false_term()
+    }
+    None => logic.false_term()
+  }
+}
+
+fn lambda_captures_target(
+  call_targets: List[CallTargetEntry],
+  lambdas: Map[logic.Term, LambdaRecord],
+  lambda: logic.Term,
+  target: logic.Term,
+) -> Bool {
+  match find_lambda_captures(lambdas, lambda) {
+    Some(captured) => match find_call_target(call_targets, target) {
+      Some(local) => captured.contains(local)
+      None => false
+    }
+    None => false
+  }
+}
+
+fn make_reach_formula(
+  arena: mut logic.Arena,
+  call_targets: List[CallTargetEntry],
+  lambdas: Map[logic.Term, LambdaRecord],
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  substitution: types.Substitution,
+  local_types: Map[LocalKey, types.Type],
+  values: List[Passed],
+  term: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  var clauses: List[logic.Term] = []
+  for passed in values {
+    if lambda_captures_target(call_targets, lambdas, passed.term, target: term) {
+      mut clauses.push(logic.true_term())
+    } else {
+      mut clauses.push(
+        make_may_be_target(
+          mut arena,
+          call_targets,
+          interface_table,
+          bounds,
+          substitution,
+          local_types,
+          passed.term,
+          passed.value_type,
+          target: term,
+        ),
+      )
+    }
+  }
+  logic.disjunction(mut arena, clauses)
+}
+
+fn join_reach(first: CapabilityReach, second: CapabilityReach) -> CapabilityReach {
+  match first {
+    ReachedThroughProviders => CapabilityReach.ReachedThroughProviders
+    ReachedDirectly => match second {
+      ReachedThroughProviders => CapabilityReach.ReachedThroughProviders
+      _ => CapabilityReach.ReachedDirectly
+    }
+    NotReached => second
+  }
+}
+
+fn list_providers(enclosing: List[List[tree.Provided]]) -> List[ProviderWithOuter] {
+  var result: List[ProviderWithOuter] = []
+  for index in 0..enclosing.length() {
+    var outer: List[List[tree.Provided]] = []
+    for next_index in (index + 1)..enclosing.length() {
+      mut outer.push(enclosing[next_index].copy())
+    }
+    for provided in enclosing[index] {
+      for provider in provided.provides {
+        mut result.push(ProviderWithOuter(provider: provider.copy(), outer: outer.copy()))
+      }
+    }
+  }
+  result
+}
+
+fn reach_capability_through(
+  interface_table: interface.InterfaceTable,
+  enclosing: List[List[tree.Provided]],
+  uses_set: types.CapabilitySet,
+  capability_definition: names.DefinitionId,
+) -> CapabilityReach
+  uses Panic, RunForever
+{
+  let providers = list_providers(enclosing)
+  var reached = CapabilityReach.NotReached
+  for item in types.list_uses(uses_set) {
+    let used = item.base
+    let step = match used {
+      BuiltIn(_) =>
+        if used == types.make_capability(capability_definition) {
+          CapabilityReach.ReachedDirectly
+        } else {
+          CapabilityReach.NotReached
+        }
+      Capability(definition: used_definition) => {
+        let found_provider = providers.find(fn(entry) { entry.provider.capability == used_definition }).copy()
+        match found_provider {
+          Some(entry) => {
+            let impl_interface = interface.read_impl_interface(
+              interface_table,
+              entry.provider.impl,
+            )
+            let inner_reach = reach_capability_through(
+              interface_table,
+              enclosing: entry.outer,
+              uses_set: types.substitute_capabilities(
+                entry.provider.arguments,
+                impl_interface.uses,
+              ),
+              capability_definition: capability_definition,
+            )
+            if inner_reach is NotReached {
+              CapabilityReach.NotReached
+            } else {
+              CapabilityReach.ReachedThroughProviders
+            }
+          }
+          None =>
+            if used_definition == capability_definition {
+              CapabilityReach.ReachedDirectly
+            } else {
+              CapabilityReach.NotReached
+            }
+        }
+      }
+      CapabilityParameter(_) | CapabilityProjection(..) | CapabilityVariable(_) => {
+        let has_provider_for_target = providers.any(fn(entry) { entry.provider.capability == capability_definition })
+        var current = if has_provider_for_target {
+          CapabilityReach.NotReached
+        } else {
+          CapabilityReach.ReachedDirectly
+        }
+        for entry in providers {
+          let impl_interface = interface.read_impl_interface(
+            interface_table,
+            entry.provider.impl,
+          )
+          let inner_reach = reach_capability_through(
+            interface_table,
+            enclosing: entry.outer,
+            uses_set: types.substitute_capabilities(
+              entry.provider.arguments,
+              impl_interface.uses,
+            ),
+            capability_definition: capability_definition,
+          )
+          if !(inner_reach is NotReached) {
+            current = join_reach(current, second: CapabilityReach.ReachedThroughProviders)
+          }
+        }
+        current
+      }
+    }
+    reached = join_reach(reached, second: step)
+  }
+  reached
+}
+
+fn compute_capability_amount(
+  query: mut Query,
+  interface_table: interface.InterfaceTable,
+  quantifiers: QuantifierScope,
+  provided: List[List[tree.Provided]],
+  path_condition: logic.Term,
+  uses_set: types.CapabilitySet,
+  capability_definition: names.DefinitionId,
+  counter: CostCounter,
+  direct: (fn(mut Query) -> Result[logic.Term, UnsupportedError] uses generic Granted),
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever, generic Granted
+{
+  match reach_capability_through(interface_table, provided, uses_set, capability_definition) {
+    NotReached => Ok(logic.zero_term())
+    ReachedThroughProviders => Ok(declare_unknown_amount(mut query, quantifiers, path_condition, counter))
+    ReachedDirectly => direct(mut query)
+  }
+}
+
+fn passes_lambda_assuming_recursive_costs(lambdas: Map[logic.Term, LambdaRecord], values: List[Passed]) -> Bool {
+  values.any(fn(passed) { lambda_assumes_recursive_costs(lambdas, passed.term) })
+}
+
+fn compute_callee_amount(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  after: SymbolicState,
+  uses_set: types.CapabilitySet,
+  values: List[Passed],
+  counter: CostCounter,
+  method_cost_trait_method: Option[TraitMethodInfo],
+  capability_method: Option[CapabilityMethodInfo],
+  is_recursive: Bool,
+  clause_sets: List[view Clauses],
+  bind_state: (fn(Clauses) -> ScopedState uses Panic, RunForever),
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  if capability_method is Some(cap_method) {
+    match counter.resource {
+      CallsResource(CapabilityTarget(capability_definition: counted) | CapabilityMethodTarget(capability_definition: counted, ..)) => {
+        return compute_capability_amount(
+          mut query,
+          context.interface_table,
+          scope.quantifiers,
+          scope.provided,
+          path_condition: after.condition,
+          uses_set: uses_set,
+          capability_definition: counted,
+          counter: counter,
+          direct: fn(inner_query: mut Query) {
+            if counted != cap_method.capability_definition {
+              return Ok(declare_unknown_amount(mut inner_query, scope.quantifiers, after.condition, counter: counter))
+            }
+            match counter.resource {
+              CallsResource(CapabilityMethodTarget(method, ..)) =>
+                if method != cap_method.method {
+                  Ok(logic.zero_term())
+                } else {
+                  Ok(logic.one_term())
+                }
+              _ => Ok(logic.one_term())
+            }
+          },
+        )
+      }
+      CallsResource(Through(_)) => return Ok(logic.zero_term())
+      MetricResource(_) => {}
+    }
+  }
+  if is_recursive && counter.counting is Units {
+    note_recursive_cost_assumed(mut query.costs.recursive_costs_assumed)
+  }
+  let is_recursive_call =
+    is_recursive && counter.counting is Units && query.costs.bounded_counters.contains(counter)
+  if counter.counting is Units
+    && !is_recursive_call
+    && passes_lambda_assuming_recursive_costs(query.lambdas, values)
+  {
+    return Ok(declare_unknown_amount(mut query, scope.quantifiers, after.condition, counter: counter))
+  }
+  var first_matching: Option[MatchingCosts] = None
+  for clauses in clause_sets {
+    if first_matching is None {
+      let bound_scoped = bind_state(clauses)
+      var matching = clauses.costs.filter(fn(cost_item) {
+        is_same_cost_resource(cost_item.resource, bound_scoped.symbolic_state.store.locals, counter)
+      })
+      if counter.counting is Units {
+        mut matching.append(clauses.expected_costs.filter(fn(cost_item) {
+          is_same_cost_resource(cost_item.resource, bound_scoped.symbolic_state.store.locals, counter)
+        }))
+      }
+      if !matching.is_empty() {
+        first_matching = Some(MatchingCosts(scoped: own bound_scoped, cost_items: own matching))
+      }
+    }
+  }
+  match counter.resource {
+    CallsResource(CapabilityTarget(capability_definition) | CapabilityMethodTarget(capability_definition, ..)) => {
+      compute_capability_amount(
+        mut query,
+        context.interface_table,
+        scope.quantifiers,
+        scope.provided,
+        path_condition: after.condition,
+        uses_set: uses_set,
+        capability_definition: capability_definition,
+        counter: counter,
+        direct: fn(inner_query: mut Query) {
+          match first_matching {
+            Some(matched) =>
+              if !matched.cost_items.is_empty() {
+                compute_matching_cost_amount(
+                  mut inner_query,
+                  context,
+                  environment,
+                  scope.quantifiers,
+                  after.condition,
+                  counter,
+                  matching_scope: matched.scoped.scope,
+                  matching_state: matched.scoped.symbolic_state,
+                  cost_item: matched.cost_items[0],
+                  is_recursive_call: is_recursive_call,
+                )
+              } else {
+                Ok(declare_unknown_amount(mut inner_query, scope.quantifiers, after.condition, counter: counter))
+              }
+            None => Ok(declare_unknown_amount(mut inner_query, scope.quantifiers, after.condition, counter: counter))
+          }
+        },
+      )
+    }
+    CallsResource(Through(term)) => {
+      let reaches = make_reach_formula(
+        mut query.arena,
+        query.costs.call_targets,
+        query.lambdas,
+        context.interface_table,
+        environment.bounds,
+        substitution: scope.substitution,
+        local_types: after.store.types,
+        values: values,
+        term: term,
+      )
+      if reaches == logic.false_term() {
+        Ok(logic.zero_term())
+      } else {
+        let receiving_count = values.count_where(fn(passed) { passed.term == term })
+        let captured = values.any(fn(passed) {
+          lambda_captures_target(query.costs.call_targets, query.lambdas, passed.term, target: term)
+        })
+        match first_matching {
+          Some(matched) =>
+            if !captured && matched.cost_items.length() >= receiving_count && receiving_count > 0 {
+              var total = logic.zero_term()
+              for cost_item in matched.cost_items {
+                let amount = compute_matching_cost_amount(
+                  mut query,
+                  context,
+                  environment,
+                  scope.quantifiers,
+                  after.condition,
+                  counter,
+                  matching_scope: matched.scoped.scope,
+                  matching_state: matched.scoped.symbolic_state,
+                  cost_item: cost_item,
+                  is_recursive_call: is_recursive_call,
+                )?
+                total = logic.add(mut query.arena, total, right: amount)
+              }
+              Ok(total)
+            } else {
+              let unknown = declare_unknown_amount(mut query, scope.quantifiers, after.condition, counter: counter)
+              Ok(make_conditional_amount(mut query.arena, reaches, unknown))
+            }
+          None => {
+            let unknown = declare_unknown_amount(mut query, scope.quantifiers, after.condition, counter: counter)
+            Ok(make_conditional_amount(mut query.arena, reaches, unknown))
+          }
+        }
+      }
+    }
+    MetricResource(metric) => match first_matching {
+      Some(matched) =>
+        if !matched.cost_items.is_empty() {
+          var least = compute_matching_cost_amount(
+            mut query,
+            context,
+            environment,
+            scope.quantifiers,
+            after.condition,
+            counter,
+            matching_scope: matched.scoped.scope,
+            matching_state: matched.scoped.symbolic_state,
+            cost_item: matched.cost_items[0],
+            is_recursive_call: is_recursive_call,
+          )?
+          for cost_item in matched.cost_items[1..] {
+            let amount = compute_matching_cost_amount(
+              mut query,
+              context,
+              environment,
+              scope.quantifiers,
+              after.condition,
+              counter,
+              matching_scope: matched.scoped.scope,
+              matching_state: matched.scoped.symbolic_state,
+              cost_item: cost_item,
+              is_recursive_call: is_recursive_call,
+            )?
+            least = logic.smaller(mut query.arena, least, right: amount)
+          }
+          Ok(least)
+        } else {
+          compute_fallback_metric_amount(mut query, context, environment, scope, after.condition, counter, metric, method_cost_trait_method)
+        }
+      None => compute_fallback_metric_amount(
+        mut query,
+        context,
+        environment,
+        scope,
+        after.condition,
+        counter,
+        metric,
+        method_cost_trait_method,
+      )
+    }
+  }
+}
+
+fn compute_matching_cost_amount(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  quantifiers: QuantifierScope,
+  after_condition: logic.Term,
+  counter: CostCounter,
+  matching_scope: SymbolicScope,
+  matching_state: SymbolicState,
+  cost_item: tree.Cost,
+  is_recursive_call: Bool,
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  let exact_target = match cost_item.resource {
+    Calls(Capability(_)) => !(counter.resource is CallsResource(CapabilityMethodTarget(..)))
+    _ => true
+  }
+  compute_promised_amount(
+    mut query,
+    quantifiers,
+    path_condition: after_condition,
+    counter: counter,
+    promised_bound: cost_item.bound,
+    evaluate: fn(inner_query: mut Query, formula: tree.Formula) {
+      read_specification(mut inner_query, context, environment, scope: matching_scope, symbolic_state: matching_state, formula: formula)
+    },
+    is_recursive_call: is_recursive_call,
+    exact_target: exact_target,
+  )
+}
+
+fn compute_fallback_metric_amount(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  after_condition: logic.Term,
+  counter: CostCounter,
+  metric: language.Metric,
+  method_cost_trait_method: Option[TraitMethodInfo],
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  match method_cost_trait_method {
+    Some(method_info) => match metric {
+      Time =>
+        if counter.counting is Units {
+          let cost_item = compute_trait_method_cost(
+            mut query,
+            context,
+            environment,
+            scope,
+            metric: language.Metric.Time,
+            method_info: method_info,
+          )?
+          Ok(logic.add(mut query.arena, cost_item, right: logic.one_term()))
+        } else {
+          Ok(declare_unknown_amount(mut query, scope.quantifiers, after_condition, counter: counter))
+        }
+      Allocations | AllocatedBytes => {
+        let cost_item = compute_trait_method_cost(
+          mut query,
+          context,
+          environment,
+          scope,
+          metric: metric,
+          method_info: method_info,
+        )?
+        Ok(compute_amount_within(mut query, scope.quantifiers, after_condition, counter: counter, limit: cost_item))
+      }
+    }
+    None =>
+      Ok(declare_unknown_amount(mut query, scope.quantifiers, after_condition, counter: counter))
+  }
+}
+
+fn compute_intrinsic_amount(
+  query: mut Query,
+  quantifiers: QuantifierScope,
+  path_condition: logic.Term,
+  operation: intrinsic.Operation,
+  values: List[Passed],
+  counter: CostCounter,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let cost_item = intrinsic.classify_cost(operation)
+  match counter.resource {
+    MetricResource(Time) => match cost_item.time {
+      ConstantTime => logic.zero_term()
+      LinearIn(position) =>
+        if counter.counting is Units {
+          for passed in values {
+            if passed.position == position {
+              if encoding.find_storage_element(passed.value_type) is Some(element) {
+                let model = make_buffer_model(mut query.arena, element, passed.term)
+                return make_sequence_length(mut query.arena, element, model)
+              }
+            }
+          }
+          declare_unknown_amount(mut query, quantifiers, path_condition, counter)
+        } else {
+          declare_unknown_amount(mut query, quantifiers, path_condition, counter)
+        }
+      UnboundedTime =>
+        declare_unknown_amount(mut query, quantifiers, path_condition, counter)
+    }
+    MetricResource(Allocations | AllocatedBytes) => match cost_item.allocations {
+      NoAllocations => logic.zero_term()
+      UnknownAllocations =>
+        declare_unknown_amount(mut query, quantifiers, path_condition, counter)
+    }
+    CallsResource(_) => logic.zero_term()
+  }
+}
+
+fn make_callback_cost(
+  query: mut Query,
+  context: ProverContext,
+  bound: List[logic.Symbol],
+  metric: language.Metric,
+  value_type: types.Type,
+  term: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  if value_type is Function(function_type) {
+    if find_stated_operand_cost(mut query.arena, function_type.costs, metric) is Some(stated) {
+      return stated
+    }
+  }
+  let sort = encoding.sort_of(mut query.arena, value_type)
+  let symbol = mut query.arena.intern_symbol(logic.SymbolNode.CallbackCost(metric: metric, sort: sort))
+  let cost_item = mut query.arena.apply(symbol: symbol, arguments: [term])
+  let least = least_cost_amount(CostResource.MetricResource(metric: metric))
+  let callee_opt = match query.arena.read_term(term) {
+    Symbol(sym) => match query.arena.read_symbol(sym) {
+      ForCallee(kind: FunctionValue, callee, ..) => Some(callee)
+      _ => None
+    }
+    _ => None
+  }
+  let stated_by_sig = match callee_opt {
+    Some(callee) => {
+      let signature = read_callee_signature(
+        mut query.callees,
+        context,
+        callee,
+      )
+      find_stated_operand_cost(mut query.arena, signature.costs, metric)
+    }
+    None => None
+  }
+  let known_cost = match stated_by_sig {
+    Some(stated) => Some(stated)
+    None => read_lambda_cost(mut query.lambdas, mut query.obligations, term, metric)
+  }
+  match known_cost {
+    None => {
+      add_theorem(
+        mut query,
+        bound,
+        TheoremReason.Specifies(subject: cost_item),
+        logic.less_equal(mut query.arena, least, right: cost_item),
+      )
+    }
+    Some(value) => {
+      define_term(
+        mut query,
+        bound,
+        defined: cost_item,
+        value: logic.larger(mut query.arena, least, right: value),
+      )
+    }
+  }
+  cost_item
+}
+
+fn compute_function_value_amount(
+  query: mut Query,
+  context: ProverContext,
+  bounds: interface.Bounds,
+  gate: ObligationGate,
+  scope: SymbolicScope,
+  path_condition: logic.Term,
+  local_types: Map[LocalKey, types.Type],
+  location: diagnostics.Location,
+  function_type: types.FunctionType,
+  callee_term: logic.Term,
+  values: List[Passed],
+  counter: CostCounter,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  if counter.counting is Units && passes_lambda_assuming_recursive_costs(query.lambdas, values) {
+    return declare_unknown_amount(mut query, scope.quantifiers, path_condition, counter)
+  }
+  match counter.resource {
+    MetricResource(metric) => {
+      let stated_bounds = list_stated_cost_bounds(function_type.costs, metric)
+      if !stated_bounds.is_empty() {
+        if stated_bounds[0] is OrderOf && counter.counting is Units {
+          return logic.one_term()
+        }
+        if stated_bounds[0] is ExactlyCost(limit) && !(counter.counting is Units) {
+          return mut query.arena.integer(limit.copy())
+        }
+      }
+      let cost_item = make_callback_cost(
+        mut query,
+        context,
+        scope.quantifiers.bound,
+        metric,
+        types.Type.Function(function_type: function_type.copy()),
+        callee_term,
+      )
+      match counter.counting {
+        Units | AtMost =>
+          compute_amount_within(mut query, scope.quantifiers, path_condition, counter, limit: cost_item)
+        Exactly => {
+          if cost_item != logic.zero_term() {
+            oblige(
+              mut query,
+              gate,
+              scope.quantifiers,
+              scope.makes_obligations,
+              scope.available,
+              scope.obligation_condition,
+              path_condition,
+              location,
+              diagnostics.Obligation.UpperBoundInExactCost(
+                metric: metric,
+                call: diagnostics.Call(at: location, callee: None),
+              ),
+              logic.equal(mut query.arena, cost_item, right: logic.zero_term()),
+              holds_when: Some(read_counter_condition(
+                gate.condition,
+                scope.conditional_counters,
+                counter,
+              )),
+            )
+          }
+          cost_item
+        }
+      }
+    }
+    CallsResource(Through(term)) => {
+      if lambda_captures_target(query.costs.call_targets, query.lambdas, callee_term, target: term) {
+        declare_unknown_amount(mut query, scope.quantifiers, path_condition, counter)
+      } else {
+        let may_be = make_may_be_target(
+          mut query.arena,
+          query.costs.call_targets,
+          context.interface_table,
+          bounds,
+          scope.substitution,
+          local_types,
+          callee_term,
+          types.Type.Function(function_type: function_type.copy()),
+          target: term,
+        )
+        make_conditional_amount(mut query.arena, may_be, logic.one_term())
+      }
+    }
+    CallsResource(CapabilityTarget(capability_definition) | CapabilityMethodTarget(capability_definition, ..)) => {
+      match
+        reach_capability_through(context.interface_table, scope.provided, function_type.uses, capability_definition)
+      {
+        NotReached => logic.zero_term()
+        ReachedThroughProviders | ReachedDirectly => declare_unknown_amount(mut query, scope.quantifiers, path_condition, counter)
+      }
+    }
+  }
+}
+
+fn is_indirect_variant(
+  interface_table: interface.InterfaceTable,
+  value_type: types.Type,
+  variant: Option[types.VariantIndex],
+) -> Bool
+  uses Panic
+{
+  match value_type, variant {
+    Declared(definition, ..), Some(variant_index) =>
+      match interface.read_type_interface(interface_table, definition).shape {
+        Sum(variants) => {
+          if variant_index.index >= variants.length() {
+            Panic.crash("Prover: variant ${variant_index.index} of ${variants.length()} in ${definition}")
+          }
+          variants[variant_index.index].is_indirect
+        }
+        _ => Panic.crash("Prover: a variant of ${definition}, which is not a sum type")
+      }
+    _, _ => false
+  }
+}
+
+fn compute_construction_amount(
+  arena: mut logic.Arena,
+  interface_table: interface.InterfaceTable,
+  value_type: types.Type,
+  variant: Option[types.VariantIndex],
+  counter: CostCounter,
+) -> logic.Term
+  uses Panic
+{
+  match counter.resource {
+    MetricResource(Allocations | AllocatedBytes) => {
+      if !is_indirect_variant(interface_table, value_type, variant) {
+        return logic.zero_term()
+      }
+      match counter.resource {
+        MetricResource(Allocations) => logic.one_term()
+        MetricResource(AllocatedBytes) =>
+          if counter.counting is Units {
+            logic.one_term()
+          } else {
+            let type_id = mut arena.intern_type(value_type)
+            let symbol = mut arena.intern_symbol(
+              logic.SymbolNode.BlockBytes(
+                value_type: type_id,
+                variant: variant,
+              ),
+            )
+            mut arena.symbol_term(symbol)
+          }
+        _ => logic.zero_term()
+      }
+    }
+    MetricResource(Time) | CallsResource(_) => logic.zero_term()
+  }
+}
+
+fn make_static_state(scope: SymbolicScope, source: Source, substitution: types.Substitution) -> ScopedState {
+  make_clause_state(
+    enter_top_level_scope(scope.copy()),
+    condition: logic.true_term(),
+    source: source,
+    substitution: substitution,
+  )
+}
+
+fn is_static_amount(has_own_generics: Bool, amount: tree.Formula) -> Bool {
+  if has_own_generics {
+    return find_integer_literal(amount.value) is Some(_)
+  }
+  var depends_on_state = false
+  tree.iter_formula_places(
+    amount,
+    fn(_, place) modifies depends_on_state {
+      match place.root {
+        Local(local, ..) => {
+          for parameter in amount.parameters {
+            if parameter.local == local {
+              depends_on_state = true
+            }
+          }
+        }
+        Entry(..) => depends_on_state = true
+        Constant(..) | Literal(..) | Value(_) => {}
+      }
+    },
+  )
+  if depends_on_state {
+    return false
+  }
+  tree.iter_formula_exprs(
+    amount,
+    fn(expr) modifies depends_on_state {
+      match expr.kind {
+        Specification(Result | Visited | Final(_) | Ghost(_)) => depends_on_state = true
+        _ => {}
+      }
+    },
+  )
+  !depends_on_state
+}
+
+fn find_static_bound(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  metric: language.Metric,
+  clauses: Clauses,
+  has_own_generics: Bool,
+  substitution: types.Substitution,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let counter = make_operand_counter(metric)
+  let combined_sub = types.combine_substitutions(substitution, right: clauses.bindings)
+  var all_costs = clauses.costs.copy()
+  if counter.counting is Units {
+    mut all_costs.append_items(clauses.expected_costs)
+  }
+  for cost_item in all_costs {
+    if is_same_cost_resource(cost_item.resource, locals: [:], counter: counter)
+      && condition_holds_here(
+        mut query.undecided,
+        context,
+        environment.gate.condition,
+        environment.current,
+        cost_item.when,
+        substitution: combined_sub,
+      )
+    {
+      let amount_opt = match counter.counting {
+        Units => match cost_item.bound {
+          OrderOf(amount) => Some(amount.copy())
+          _ => None
+        }
+        AtMost | Exactly => match cost_item.bound {
+          AtMost(amount) | Exactly(amount) => Some(amount.copy())
+          OrderOf(_) => None
+        }
+      }
+      if amount_opt is Some(amount) && is_static_amount(has_own_generics, amount) {
+        let static_scoped = make_static_state(scope, source: clauses.callee, substitution: combined_sub)
+        let evaluated = read_specification(mut query, context, environment, scope: static_scoped.scope, symbolic_state: static_scoped.symbolic_state, formula: amount)?
+        if !fact_list_mentions_hidden_field(query.arena, query.facts.entries, term: evaluated) {
+          let bound = match counter.counting {
+            Units => reduce_cost_constants(mut query, evaluated)
+            AtMost | Exactly => evaluated
+          }
+          return Ok(Some(bound))
+        }
+      }
+    }
+  }
+  Ok(None)
+}
+
+fn drop_parameter_branches(
+  arena: mut logic.Arena,
+  parameter_symbols: List[logic.Symbol],
+  term: logic.Term,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  if !logic.mentions(arena, parameter_symbols, term) {
+    return Some(term)
+  }
+  let node = arena.read_term(term).copy()
+  match node {
+    Operation(operator, arguments) => match operator {
+      Add | Subtract | Multiply | Negate => {
+        var bounded: List[logic.Term] = []
+        for index in 0..arguments.length()
+          invariant bounded.length() == index
+        {
+          match drop_parameter_branches(mut arena, parameter_symbols, term: arguments[index]) {
+            Some(dropped) => mut bounded.push(dropped)
+            None => return None
+          }
+        }
+        Some(mut arena.operation(operator: operator, arguments: own bounded))
+      }
+      Ite => match drop_parameter_branches(mut arena, parameter_symbols, arguments[1]) {
+        Some(left) => match drop_parameter_branches(mut arena, parameter_symbols, arguments[2]) {
+          Some(right) => Some(logic.larger(mut arena, left, right))
+          None => None
+        }
+        None => None
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn find_body_cost(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  metric: language.Metric,
+  definition: names.DefinitionId,
+  signature: types.Signature,
+  substitution: types.Substitution,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let has_mut_receiver = match signature.receiver {
+    Some(receiver) => receiver.mode is Mut
+    None => false
+  }
+  let has_mut_parameter = has_mut_receiver || signature.parameters.any(fn(parameter) { parameter.mode is Mut })
+  if has_mut_parameter || !list_recursion_group(context.recursion_groups, definition).is_empty() {
+    return Ok(None)
+  }
+  let declared_output = signature.output.copy()
+  let definition_id = match interface.find_form_source(
+    context.interface_table,
+    context.declaration_table,
+    context.member_table,
+    definition,
+  ) {
+    Some(found) => found
+    None => return Ok(None)
+  }
+  match context.tree_table.find_body(definition_id) {
+    Some(code) => {
+      let counter = make_operand_counter(metric)
+      let base = make_static_state(scope, Source(definition_id), substitution)
+      let result_type = types.substitute_erased(substitution, type_value: declared_output)
+      let start_scope = own base.scope
+      var start = own base.symbolic_state
+      var parameter_symbols: List[logic.Symbol] = []
+      for parameter in code.body.parameters {
+        if !(parameter.local is Synthetic(_)) {
+          let param_type = types.substitute_erased(substitution, parameter.local_type)
+          let term = arrive(mut query, start_scope.quantifiers, start.condition, prefix: "parameter", value_type: param_type)
+          assume_valid(mut query, context, environment, scope: start_scope, path_condition: start.condition, value_type: param_type, term: term)?
+          if query.arena.read_term(term) is Symbol(sym) {
+            mut parameter_symbols.push(sym)
+          }
+          start = bind_local(own start, LocalKey.CoreLocal(local: parameter.local.copy()), param_type, term)
+        }
+      }
+      let counted_scope = with_conditional_counters(snapshot_entry(own start_scope, start.store.locals), [])
+      var counted_start = with_spent(
+        own start,
+        [SpentEntry(counter: counter, amount: logic.zero_term())],
+      )
+      match run_tree(mut query, context, environment, scope: counted_scope, symbolic_state: mut counted_start, tree: code, value_type: result_type, obliges_witnesses: false)? {
+        Some(_) => {
+          match find_spent_amount(counted_start.spent, counter) {
+            Some(spent) => match drop_parameter_branches(mut query.arena, parameter_symbols, term: spent) {
+              Some(bound) if fact_list_mentions_hidden_field(query.arena, query.facts.entries, term: bound) => Ok(None)
+              Some(bound) =>
+                Ok(
+                  Some(
+                    match counter.counting {
+                      Units => reduce_cost_constants(mut query, bound)
+                      AtMost | Exactly => bound
+                    },
+                  ),
+                )
+              None => Ok(None)
+            }
+            None => Ok(None)
+          }
+        }
+        None => Ok(None)
+      }
+    }
+    None => Ok(None)
+  }
+}
+
+fn find_method_cost_bound(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  metric: language.Metric,
+  method: names.DefinitionId,
+  trait_arguments: List[types.Argument],
+  self_type: types.Type,
+) -> Result[Option[logic.Term], UnsupportedError]
+  uses Panic, RunForever
+{
+  let declaration_table = context.declaration_table
+  let member_table = context.member_table
+  match member_table.find_method_member(declaration_table, method) {
+    Some(member) => {
+      let trait_definition = member.owner
+      let name = member.name
+      if names.is_well_known(well_known.Item.Copyable, trait_definition) {
+        if is_plain_type(environment.bounds, context.interface_table, self_type) {
+          return Ok(Some(least_cost_amount(CostResource.MetricResource(metric: metric))))
+        }
+        return Ok(None)
+      }
+      let reference = types.TraitReference(
+        trait_definition,
+        trait_arguments: trait_arguments.copy(),
+        associated: [],
+      )
+      match find_impl(context.interface_table, reference, self_type) {
+        Some(found_impl) => {
+          let Some(impl_method) = member_table.find_method(found_impl.impl_definition, name) else {
+            return Ok(None)
+          }
+          let signature = read_callee_signature(mut query.callees, context, impl_method).copy()
+          let impl_generics = interface.read_impl_interface(
+            context.interface_table,
+            found_impl.impl_definition,
+          ).impl_generics
+          let has_own_generics = !signature.capability_parameters.is_empty() || signature.generics.any(fn(generic) {
+            !impl_generics.any(fn(impl_generic) { impl_generic.generic == generic.generic })
+          })
+          var stated_bound: Option[logic.Term] = None
+          let contract = read_method_contract(
+            mut query.callees,
+            context,
+            reference,
+            name,
+            types.Evidence.Impl(
+              impl: found_impl.impl_definition,
+              substitution: found_impl.substitution.copy(),
+            ),
+          )
+          for clauses in list_clause_sets(contract) {
+            if stated_bound is None {
+              let clause_substitution = if clauses.inherited {
+                make_trait_substitution(context.interface_table, reference, self_type)
+              } else {
+                found_impl.substitution.copy()
+              }
+              stated_bound = find_static_bound(
+                mut query,
+                context,
+                environment,
+                scope,
+                metric,
+                clauses,
+                has_own_generics,
+                substitution: clause_substitution,
+              )?
+            }
+          }
+          match own stated_bound {
+            Some(bound) => Ok(Some(bound))
+            None =>
+              if !has_own_generics
+                && (names.is_well_known(well_known.Item.Equal, trait_definition)
+                  || names.is_well_known(well_known.Item.Hash, trait_definition)
+                  || names.is_well_known(well_known.Item.Ordered, trait_definition)
+                  || names.is_well_known(well_known.Item.Default, trait_definition))
+              {
+                find_body_cost(
+                  mut query,
+                  context,
+                  environment,
+                  scope,
+                  metric,
+                  impl_method,
+                  signature,
+                  found_impl.substitution,
+                )
+              } else {
+                Ok(None)
+              }
+          }
+        }
+        None => Ok(None)
+      }
+    }
+    None => Ok(None)
+  }
+}
+
+fn make_method_cost(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  metric: language.Metric,
+  method: names.DefinitionId,
+  trait_arguments: List[types.Argument],
+  self_type: types.Type,
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  let interned_args = mut query.arena.intern_arguments(trait_arguments)
+  let self_type_id = mut query.arena.intern_type(self_type)
+  let symbol = mut query.arena.intern_symbol(
+    logic.SymbolNode.MethodCost(
+      metric: metric,
+      method,
+      trait_arguments: own interned_args,
+      self_type: self_type_id,
+    ),
+  )
+  let symbol_term = mut query.arena.symbol_term(symbol)
+  if mut query.stated.insert_new(Stated.MethodCostBound(symbol: symbol)) {
+    let top_scope = enter_top_level_scope(scope.copy())
+    let least = least_cost_amount(CostResource.MetricResource(metric: metric))
+    query_add_theorem(
+      mut query,
+      TheoremReason.Specifies(subject: symbol_term),
+      logic.less_equal(mut query.arena, least, right: symbol_term),
+    )
+    match find_method_cost_bound(mut query, context, environment, scope: top_scope, metric: metric, method: method, trait_arguments: trait_arguments, self_type: self_type)? {
+      Some(bound) => {
+        let upper = logic.larger(mut query.arena, bound, right: least)
+        let upper_fact = logic.less_equal(mut query.arena, symbol_term, right: upper)
+        query_add_theorem(
+          mut query,
+          because: TheoremReason.GeneralizesAnExecution,
+          theorem_term: upper_fact,
+        )
+      }
+      None => note_unbounded_method_cost(mut query.costs.unbounded_method_costs, symbol, method, self_type)
+    }
+  }
+  Ok(symbol_term)
+}
+
+fn compute_trait_method_cost(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  metric: language.Metric,
+  method_info: TraitMethodInfo,
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  make_method_cost(
+    mut query,
+    context,
+    environment,
+    scope,
+    metric,
+    method_info.method,
+    method_info.trait_reference.trait_arguments,
+    method_info.self_type,
+  )
+}
+
+fn compute_method_cost(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  metric: language.Metric,
+  callee: Callee,
+) -> Result[logic.Term, UnsupportedError]
+  uses Panic, RunForever
+{
+  match callee.target {
+    DefinitionTarget(definition) => match definition.trait_method {
+      Some(method_info) =>
+        compute_trait_method_cost(mut query, context, environment, scope, metric, method_info)
+      None =>
+        make_unsupported(
+          location: diagnostics.Location.WholeDefinition,
+          construct: diagnostics.Construct.MetricOfNonTraitMethod(metric: metric),
+        )
+    }
+    FunctionValueTarget | IntrinsicTarget(..) =>
+      make_unsupported(
+        location: diagnostics.Location.WholeDefinition,
+        construct: diagnostics.Construct.MetricOfNonTraitMethod(metric: metric),
+      )
+  }
+}
+
+fn definition_has_method_cost(
+  callees: mut CalleeCache,
+  context: ProverContext,
+  callee: names.DefinitionId,
+  trait_method: Option[TraitMethodInfo],
+) -> Bool
+  uses Panic, RunForever
+{
+  match trait_method {
+    Some(method_info) => match method_info.evidence {
+      Bound | DerivedForTuple(..) => true
+      Impl(..) | DerivedForView(..) =>
+        types.terminates(read_callee_signature(mut callees, context, callee).uses)
+    }
+    None => false
+  }
+}
+
+type SequenceModel(element: types.Type, model: logic.Term)
+
+fn find_copy_sequence_model(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  value_type: types.Type,
+  term: logic.Term,
+) -> Option[SequenceModel]
+  uses Panic, RunForever
+{
+  if encoding.find_storage_element(value_type) is Some(element) {
+    let model = make_buffer_model(mut query.arena, element, term)
+    return Some(SequenceModel(element: element.copy(), model: model))
+  }
+  if value_type is Array(element, ..) {
+    match find_model_term(mut query, context, environment, value_type, term, element) {
+      Some(model) => return Some(SequenceModel(element: element.copy(), model: model))
+      None => return None
+    }
+  }
+  match
+    encoding.find_storage_wrapper(
+      environment.current,
+      context.declaration_table,
+      context.interface_table,
+      value_type,
+    )
+  {
+    Some(wrapper) => match find_model_term(mut query, context, environment, value_type, term, wrapper.element) {
+      Some(model) => Some(SequenceModel(element: wrapper.element.copy(), model: model))
+      None => None
+    }
+    None => None
+  }
+}
+
+fn find_declared_element(declared: types.Type, erased: types.Type) -> types.Type {
+  match declared {
+    Array(element: declared_element, ..) | Storage(element: declared_element) | Shared(element: declared_element) =>
+      if types.erase_views(declared_element) == erased {
+        declared_element.copy()
+      } else {
+        erased.copy()
+      }
+    Declared(arguments, ..) if !arguments.is_empty() => match arguments[0] {
+      Type(declared_element) if types.erase_views(declared_element) == erased => declared_element.copy()
+      _ => erased.copy()
+    }
+    _ => erased.copy()
+  }
+}
+
+fn spend_copy(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  path_condition: logic.Term,
+  spent: mut List[SpentEntry],
+  declared: types.Type,
+  term: logic.Term,
+  literal: Option[language.Literal] = None,
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  if spent.is_empty() {
+    return Ok(Unit)
+  }
+  let erased = types.erase_views(declared)
+  let effective_literal = match literal {
+    Some(Elements(_)) => match erased {
+      Array(element, ..) | Storage(element) =>
+        if !is_plain_type(environment.bounds, context.interface_table, element) {
+          None
+        } else {
+          literal.copy()
+        }
+      Declared(arguments, ..) =>
+        if arguments.length() == 1 && arguments[0] is Type(element) {
+          if !is_plain_type(environment.bounds, context.interface_table, element) {
+            None
+          } else {
+            literal.copy()
+          }
+        } else {
+          literal.copy()
+        }
+      _ => literal.copy()
+    }
+    _ => literal.copy()
+  }
+  if is_plain_type(environment.bounds, context.interface_table, erased) {
+    return Ok(Unit)
+  }
+  let copy_method = names.make_well_known_method_id(well_known.Method.CopyableCopy)
+  spent = spend_operation_core(
+    mut query,
+    spent,
+    note_amount: fn(_: mut Query, _: CostCounter, _: logic.Term) {},
+    charge_of: fn(inner_query: mut Query, counter: CostCounter) {
+      match effective_literal {
+        Some(lit) => match counter.resource {
+          MetricResource(Time) =>
+            if counter.counting is Units {
+              Ok(logic.one_term())
+            } else {
+              Ok(declare_unknown_amount(mut inner_query, scope.quantifiers, path_condition, counter))
+            }
+          MetricResource(Allocations) => {
+            let count = match lit {
+              Text(text) => if text.is_empty() { 0 } else { 1 }
+              Elements(items) => if items.is_empty() { 0 } else { 1 }
+            }
+            Ok(logic.int(mut inner_query.arena, count))
+          }
+          MetricResource(AllocatedBytes) =>
+            if counter.counting is Units {
+              let count = match lit {
+                Text(text) => if text.is_empty() { 0 } else { 1 }
+                Elements(items) => if items.is_empty() { 0 } else { 1 }
+              }
+              Ok(logic.int(mut inner_query.arena, count))
+            } else {
+              match lit {
+                Text(text) =>
+                  Ok(mut inner_query.arena.integer(math.BigInteger.from(text.length())))
+                Elements(_) =>
+                  Ok(declare_unknown_amount(mut inner_query, scope.quantifiers, path_condition, counter))
+              }
+            }
+          CallsResource(_) => Ok(logic.zero_term())
+        }
+        None => match counter.resource {
+          MetricResource(Time) =>
+            if counter.counting is Units {
+              match find_copy_sequence_model(mut inner_query, context, environment, value_type: erased, term: term) {
+                Some(seq_model) => {
+                  let per_element = if is_plain_type(
+                    environment.bounds,
+                    context.interface_table,
+                    find_declared_element(types.strip_view(declared), erased: seq_model.element),
+                  ) {
+                    least_cost_amount(CostResource.MetricResource(metric: language.Metric.Time))
+                  } else {
+                    make_method_cost(
+                      mut inner_query,
+                      context,
+                      environment,
+                      scope,
+                      metric: language.Metric.Time,
+                      method: copy_method,
+                      trait_arguments: [],
+                      self_type: seq_model.element,
+                    )?
+                  }
+                  let len = make_sequence_length(mut inner_query.arena, seq_model.element, seq_model.model)
+                  let elem_cost = logic.multiply(mut inner_query.arena, len, right: per_element)
+                  Ok(logic.add(mut inner_query.arena, elem_cost, right: logic.one_term()))
+                }
+                None => {
+                  let copy_cost = make_method_cost(
+                    mut inner_query,
+                    context,
+                    environment,
+                    scope,
+                    metric: language.Metric.Time,
+                    method: copy_method,
+                    trait_arguments: [],
+                    self_type: erased,
+                  )?
+                  Ok(logic.add(mut inner_query.arena, copy_cost, right: logic.one_term()))
+                }
+              }
+            } else {
+              Ok(declare_unknown_amount(mut inner_query, scope.quantifiers, path_condition, counter))
+            }
+          MetricResource(Allocations) => {
+            let cost_item = match find_copy_sequence_model(mut inner_query, context, environment, value_type: erased, term: term) {
+              Some(seq_model) => {
+                let per_element = if is_plain_type(
+                  environment.bounds,
+                  context.interface_table,
+                  find_declared_element(types.strip_view(declared), erased: seq_model.element),
+                ) {
+                  least_cost_amount(CostResource.MetricResource(metric: language.Metric.Allocations))
+                } else {
+                  make_method_cost(
+                    mut inner_query,
+                    context,
+                    environment,
+                    scope,
+                    metric: language.Metric.Allocations,
+                    method: copy_method,
+                    trait_arguments: [],
+                    self_type: seq_model.element,
+                  )?
+                }
+                let len = make_sequence_length(mut inner_query.arena, seq_model.element, seq_model.model)
+                let elem_cost = logic.multiply(mut inner_query.arena, len, right: per_element)
+                logic.add(mut inner_query.arena, elem_cost, right: logic.one_term())
+              }
+              None =>
+                make_method_cost(
+                  mut inner_query,
+                  context,
+                  environment,
+                  scope,
+                  metric: language.Metric.Allocations,
+                  method: copy_method,
+                  trait_arguments: [],
+                  self_type: erased,
+                )?
+            }
+            Ok(compute_amount_within(mut inner_query, scope.quantifiers, path_condition, counter, limit: cost_item))
+          }
+          MetricResource(AllocatedBytes) => {
+            let cost_item = make_method_cost(
+              mut inner_query,
+              context,
+              environment,
+              scope,
+              metric: language.Metric.AllocatedBytes,
+              method: copy_method,
+              trait_arguments: [],
+              self_type: erased,
+            )?
+            Ok(compute_amount_within(mut inner_query, scope.quantifiers, path_condition, counter, limit: cost_item))
+          }
+          CallsResource(_) =>
+            Ok(declare_unknown_amount(mut inner_query, scope.quantifiers, path_condition, counter))
+        }
+      }
+    },
+  )?
+  Ok(Unit)
+}
+
+fn spend_wait_for_tasks(
+  query: mut Query,
+  quantifiers: QuantifierScope,
+  path_condition: logic.Term,
+  spent: mut List[SpentEntry],
+)
+  uses Panic, RunForever
+{
+  for entry in mut spent {
+    let added = match entry.counter.resource {
+      MetricResource(Time) => declare_unknown_amount(mut query, quantifiers, path_condition, entry.counter)
+      MetricResource(Allocations | AllocatedBytes) | CallsResource(_) => logic.zero_term()
+    }
+    entry.amount = logic.add(mut query.arena, entry.amount, right: added)
+  }
+}
+
+fn spend_contract_call(
+  query: mut Query,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  scope: SymbolicScope,
+  after: mut SymbolicState,
+  site: InvocationSite,
+  callee: Callee,
+  definition: CalleeDefinition,
+  values: List[Passed],
+  result_term: logic.Term,
+  is_recursive: Bool,
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  if after.spent.is_empty() {
+    return Ok(Unit)
+  }
+  let clause_sets = list_clause_sets(definition.contract)
+  let has_method_cost = definition_has_method_cost(
+    mut query.callees,
+    context,
+    definition.callee,
+    definition.trait_method,
+  )
+  let method_cost_trait_method = if has_method_cost { definition.trait_method.copy() } else { None }
+  after.spent = spend_operation_core(
+    mut query,
+    spent: after.spent,
+    note_amount: fn(inner_query: mut Query, counter: CostCounter, amount: logic.Term) {
+      if counter.resource is MetricResource(metric) && is_home(environment.home, scope.source) {
+        let has_metric_cost = clause_sets.any(fn(clauses) {
+          clauses.costs.any(fn(cost_item) { cost_item.resource is Metric(cost_metric) && cost_metric == metric })
+            || clauses.expected_costs.any(fn(cost_item) { cost_item.resource is Metric(cost_metric) && cost_metric == metric })
+        })
+        mut inner_query.costs.call_amounts.push(
+          CallAmount(
+            call: quote_origin(scope.source, site.origin),
+            callee: definition.callee,
+            states_cost: has_method_cost || has_metric_cost,
+            counter: counter,
+            amount: amount,
+          ),
+        )
+      }
+    },
+    charge_of: fn(inner_query: mut Query, counter: CostCounter) {
+      compute_callee_amount(
+        mut inner_query,
+        context,
+        environment,
+        scope,
+        after,
+        callee.uses_capabilities,
+        values,
+        counter,
+        method_cost_trait_method,
+        definition.capability_method,
+        is_recursive,
+        clause_sets,
+        bind_state: fn(clauses: Clauses) {
+          let entry = read_entry_state_for_call(definition.substitutions, values, scope, after.condition, clauses)
+          ScopedState(
+            scope: own entry.scope,
+            symbolic_state: with_result(own entry.symbolic_state, Some(result_term)),
+          )
+        },
+      )
+    },
+  )?
+  Ok(Unit)
+}
+
+fn spend_indirect_call(
+  query: mut Query,
+  context: ProverContext,
+  bounds: interface.Bounds,
+  gate: ObligationGate,
+  scope: SymbolicScope,
+  after: mut SymbolicState,
+  location: diagnostics.Location,
+  function_type: types.FunctionType,
+  called: logic.Term,
+  values: List[Passed],
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  if after.spent.is_empty() {
+    return Ok(Unit)
+  }
+  after.spent = spend_operation_core(
+    mut query,
+    spent: after.spent,
+    note_amount: fn(_: mut Query, _: CostCounter, _: logic.Term) {},
+    charge_of: fn(inner_query: mut Query, counter: CostCounter) {
+      Ok(
+        compute_function_value_amount(
+          mut inner_query,
+          context,
+          bounds,
+          gate,
+          scope,
+          path_condition: after.condition,
+          local_types: after.store.types,
+          location: location,
+          function_type: function_type,
+          callee_term: called,
+          values: values,
+          counter: counter,
+        ),
+      )
+    },
+  )?
+  Ok(Unit)
+}
+
+fn spend_intrinsic(
+  query: mut Query,
+  quantifiers: QuantifierScope,
+  path_condition: logic.Term,
+  spent: mut List[SpentEntry],
+  operation: intrinsic.Operation,
+  values: List[Passed],
+) -> Result[Unit, UnsupportedError]
+  uses Panic, RunForever
+{
+  if spent.is_empty() {
+    return Ok(Unit)
+  }
+  spent = spend_operation_core(
+    mut query,
+    spent,
+    note_amount: fn(_: mut Query, _: CostCounter, _: logic.Term) {},
+    charge_of: fn(inner_query: mut Query, counter: CostCounter) {
+      Ok(compute_intrinsic_amount(mut inner_query, quantifiers, path_condition, operation, values, counter))
+    },
+  )?
+  Ok(Unit)
+}
+
+fn find_integer_literal(value: tree.Expr) -> Option[math.BigInteger] {
+  if value.kind is Constant(Integer(number)) {
+    Some(number.copy())
+  } else {
+    None
+  }
+}
