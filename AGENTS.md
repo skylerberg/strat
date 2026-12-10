@@ -178,11 +178,13 @@ the tools.
   inference. These tests load the standard library from disk, which needs
   `FileRead` and `Environment` granted to `packages`, and `probes` keeps
   that grant out of every other package.
-- **A probe loads only the standard library that it needs.** Where a few
-  small files of the `standard` package serve the claim, the probe gives
-  the package those files alone. Loading the whole library from disk costs
-  far more, most of it in declaring, resolving, and elaborating the
-  library.
+- **A probe adds no file to the `standard` package.** A probe is a
+  program in a package of its own that depends on the prebuilt standard
+  library. A rule that only code in `standard` can reach, such as the
+  obligation of a call of an intrinsic, is a unit test of the pass that
+  enforces it, as in `strat/prover/core/intrinsics.tests.strat`. A file
+  added to `standard` makes the whole library the checked package, so the
+  probe declares the library and loads its MIR and prover trees again.
 - **A probe runs the pipeline once for each source.** Every run parses
   and declares the standard library again (reusing its resolutions,
   interfaces, and MIR from the shared probe database). A test that
@@ -217,8 +219,10 @@ the tools.
 CI is the full gate. It builds the compiler of the pull request merged
 with `main` from the latest release. With that compiler it proves the
 standard library and the compiler, and runs the tests of the standard
-library, the compiler, the probes, and the tools. Do not repeat it on the
-development machine, which every session shares.
+library, the compiler, the probes, and the tools. It checks, proves, and
+tests each `strat` block of the Markdown documents at the root of the
+repository as a package of its own. Do not repeat it on the development
+machine, which every session shares.
 
 Before you push, run only these, with the installed release of `strat`:
 
@@ -235,6 +239,12 @@ Before you push, run only these, with the installed release of `strat`:
    tests.
 3. For a change to a tool, `strat test` of the tool:
    `strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
+4. For a change to a `strat` block of a document, from the root of the
+   repository, `strat run -C tools/strat-doctest -- *.md` and then
+   `strat test -C _build/doctest`. The first writes each block as the
+   `main.strat` of a package named after its document and the line of its
+   opening fence. A diagnostic at line N of `guide_line_129/main.strat` is
+   at line 129 + N of GUIDE.md.
 
 If the change needs a feature that the release lacks, build the compiler
 as [README.md](README.md) describes and run its tests with that compiler.
@@ -242,7 +252,10 @@ as [README.md](README.md) describes and run its tests with that compiler.
 Then push. If CI reports a failure, fix it and push again.
 
 - Do not run the proofs of the whole standard library.
-- A change to documents alone needs no local check.
+- A change to documents that edits no `strat` block needs no local check.
+- Each `strat` block must check, prove, and pass its tests as a package by
+  itself. Show part of a program, or code that the compiler rejects, in a
+  `text` block.
 - Do not run the tests of `strat/probes` unless the user asks
   for them, even for a change that edits them. At present they take too
   long to run on the development machine.
