@@ -1,0 +1,363 @@
+use mir.mir
+use packages.project
+use pipeline
+use support.path
+use support.source
+use syntax
+use syntax.walk
+use type_checker.core
+use type_checker.core_walk
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type WrittenCopy(call: source.NodeId, base: source.NodeId, name: source.NodeId)
+
+type WrittenCopyCollector(copies: List[WrittenCopy])
+
+impl walk.Visitor for WrittenCopyCollector {
+  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression]) {
+    if expression.syntax is Call(callee, arguments)
+      && arguments.is_empty()
+      && callee.syntax is Member(base, name)
+      && name.syntax.text == "copy"
+    {
+      mut self.copies.push(WrittenCopy(call: expression.id, base: base.id, name: name.id))
+    }
+  }
+}
+
+type CopySite(origin: UInt64, operand_type: types.Type, is_temporary: Bool)
+
+type ArgumentCopy(origin: UInt64, operand_type: types.Type, result_type: types.Type, callee: Option[names.DefinitionId])
+
+type BoundCopy(origin: UInt64, operand_type: types.Type, binding: source.NodeId, name: String)
+
+type CopyCollector(sites: List[CopySite], arguments: List[ArgumentCopy], bindings: List[BoundCopy])
+
+type CollectedCopies(findings: List[Finding], candidates: List[CopyCandidate])
+
+fn find_written_origin(expression: core.Expression) -> Option[UInt64] {
+  match expression.origin {
+    Written(node_id) => Some(node_id.number())
+    Desugared(..) => None
+  }
+}
+
+fn find_operand_type(operand: core.Operand) -> types.Type {
+  match operand {
+    Place(place) => core_walk.compute_place_type(place)
+    Value(expression) => expression.expression_type.copy()
+  }
+}
+
+fn is_owned_value(expression: core.Expression) -> Bool {
+  match expression.kind {
+    Call(_) | Construct(..) | CollectionLiteral(..) | MapLiteral(_) | RecordUpdate(..) => true
+    _ => false
+  }
+}
+
+fn is_owned_temporary(operand: core.Operand) -> Bool {
+  match operand {
+    Value(expression) | Place(Temporary(expression)) => is_owned_value(expression)
+    _ => false
+  }
+}
+
+fn find_copied_operand(argument: core.Argument) -> Option[view core.Expression] {
+  if !(argument.mode is Read) {
+    return None
+  }
+  match argument.value {
+    Value(expression) if expression.kind is Copy(_) => Some(expression)
+    Place(Temporary(expression)) if expression.kind is Copy(_) => Some(expression)
+    _ => None
+  }
+}
+
+fn is_only_reader(call: core.Call, copy_index: UInt64) -> Bool {
+  for index, argument in call.arguments.enumerate() {
+    if index != copy_index {
+      if !(argument.mode is Read) || types.may_modify_captures(find_operand_type(argument.value)) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn find_callee_definition(target: core.Target[core.Operand]) -> Option[names.DefinitionId] {
+  match target {
+    Function(callee, ..) => Some(callee)
+    TraitMethod(method, ..) | CapabilityMethod(method, ..) => Some(method)
+    Intrinsic(..) | Indirect(_) => None
+  }
+}
+
+fn find_bound_copy(statement: core.Statement) -> Option[BoundCopy] {
+  let Let(pattern, value: Value(expression), else_branch: None) = statement.kind else {
+    return None
+  }
+  let Bind(local: Declared(origin: binding, name), is_var: false, ..) = pattern.kind else {
+    return None
+  }
+  let Copy(operand: Place(place)) = expression.kind else {
+    return None
+  }
+  if place is Temporary(_) | Deref(..) {
+    return None
+  }
+  let Some(origin) = find_written_origin(expression) else {
+    return None
+  }
+  Some(BoundCopy(origin, operand_type: core_walk.compute_place_type(place), binding, name: name.copy()))
+}
+
+impl core_walk.Visitor for CopyCollector {
+  fn visit_statement(mut self, statement: core.Statement) {
+    if find_bound_copy(statement) is Some(bound_copy) {
+      mut self.bindings.push(own bound_copy)
+    }
+  }
+
+  fn visit_expression(mut self, expression: core.Expression) {
+    match expression.kind {
+      Copy(operand) =>
+        if find_written_origin(expression) is Some(origin) {
+          mut self.sites.push(CopySite(origin, operand_type: find_operand_type(operand), is_temporary: is_owned_temporary(operand)))
+        }
+      Call(call) =>
+        for index, argument in call.arguments.enumerate() {
+          if find_copied_operand(argument) is Some(copy_expression) && is_only_reader(call, copy_index: index) {
+            if find_written_origin(copy_expression) is Some(origin) && copy_expression.kind is Copy(operand) {
+              mut self.arguments.push(
+                ArgumentCopy(
+                  origin,
+                  operand_type: find_operand_type(operand),
+                  result_type: expression.expression_type.copy(),
+                  callee: find_callee_definition(call.callee.target),
+                ),
+              )
+            }
+          }
+        }
+      _ => {}
+    }
+  }
+}
+
+fn find_written_copy(copies: List[WrittenCopy], origin: UInt64) -> Option[view WrittenCopy] {
+  for written_copy in copies {
+    if written_copy.call.number() == origin {
+      return Some(written_copy)
+    }
+  }
+  None
+}
+
+fn make_copy_finding(
+  file_table: names.FileTable,
+  definition: names.DefinitionId,
+  source_path: String,
+  message: own String,
+  written_copy: WrittenCopy,
+  secondary: List[Label] = [],
+) -> Finding
+  uses Panic
+{
+  let base_span = file_table.locate(definition, node: written_copy.base)
+  let call_span = file_table.locate(definition, node: written_copy.call)
+  Finding(
+    lint: Lint.NeedlessCopy,
+    source_path: source_path.copy(),
+    message: own message,
+    primary: Label(span: file_table.locate(definition, node: written_copy.name), text: ""),
+    secondary: secondary.copy(),
+    edits: [Edit(span: source.make_span(base_span.stop, stop: call_span.stop), replacement: "")],
+  )
+}
+
+fn holds_no_view(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  type_value: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  interface.is_view(interface_table, bounds, type_value)
+    is Ok(false)
+}
+
+fn is_plain_type(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  type_value: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  interface.is_plain(interface_table, bounds, type_value)
+    is Ok(true)
+}
+
+fn describe_argument_copy(declaration_table: names.DeclarationTable, callee: Option[names.DefinitionId]) -> String {
+  match callee {
+    Some(definition) => "the copy passed to `${declaration_table.show(definition)}` is only read"
+    None => "the copy passed to this call is only read"
+  }
+}
+
+fn describe_bound_copy(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  definition: names.DefinitionId,
+  bound_copy: BoundCopy,
+  written_copy: WrittenCopy,
+) -> String
+  uses Panic
+{
+  let file_source = file_table.read_file_of(declaration_table, definition).file_source
+  let copied = match file_source.slice(file_table.locate(definition, node: written_copy.base)) {
+    Some(written) => "`${written}`"
+    None => "the copied place"
+  }
+  let name = bound_copy.name
+  "`${name}` can view ${copied} instead of copying it: `${name}` is only read, and ${copied} does not change while `${name}` is in use"
+}
+
+fn describe_call_result_copy(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  definition: names.DefinitionId,
+  written_copy: WrittenCopy,
+) -> String
+  uses Panic
+{
+  let file_source = file_table.read_file_of(declaration_table, definition).file_source
+  match file_source.slice(file_table.locate(definition, node: written_copy.base)) {
+    Some(written) => "the copy of what `${written}` returns is only read"
+    None => "the copy of what this call returns is only read"
+  }
+}
+
+fn collect_copies(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  inferences: infer.InferenceTable,
+  packages: List[path.Package],
+) -> CollectedCopies
+  uses Panic, RunForever
+{
+  var candidates: List[CopyCandidate] = []
+  var findings: List[Finding] = []
+  for definition in list_written_definitions(declaration_table, packages) {
+    let Some(checked) = inferences.find_checked(definition) else {
+      continue
+    }
+    var written = WrittenCopyCollector(copies: [])
+    walk.walk_definition(mut written, file_table.read_definition(definition))
+    if written.copies.is_empty() {
+      continue
+    }
+    var collector = CopyCollector(sites: [], arguments: [], bindings: [])
+    core_walk.walk_definition(mut collector, checked.form)
+    let bounds = interface.Bounds.of_known(interface_table.read_scope(definition).bounds)
+    let source_path = read_source_path(file_table, declaration_table, definition)
+    var reported: Set[UInt64] = Set.with_capacity(4)
+    for site in collector.sites {
+      let Some(written_copy) = find_written_copy(written.copies, site.origin) else {
+        continue
+      }
+      if !holds_no_view(interface_table, bounds, site.operand_type) {
+        if site.is_temporary && types.find_viewed(site.operand_type) is None {
+          mut reported.insert(site.origin)
+          let finding = make_copy_finding(
+            file_table,
+            definition,
+            source_path,
+            describe_call_result_copy(file_table, declaration_table, definition, written_copy),
+            written_copy,
+          )
+          mut candidates.push(CopyCandidate(definition, own finding))
+        }
+        continue
+      }
+      let message = if is_plain_type(interface_table, bounds, site.operand_type) {
+        "`${types.show(declaration_table, site.operand_type)}` is `Plain`, so the value copies without `.copy()`"
+      } else if site.is_temporary {
+        "`.copy()` copies a temporary value, which is already owned".copy()
+      } else {
+        continue
+      }
+      mut reported.insert(site.origin)
+      mut findings.push(make_copy_finding(file_table, definition, source_path, own message, written_copy))
+    }
+    for argument_copy in collector.arguments {
+      if reported.contains(argument_copy.origin) {
+        continue
+      }
+      let Some(written_copy) = find_written_copy(written.copies, argument_copy.origin) else {
+        continue
+      }
+      let accepted_type = types.strip_view(argument_copy.operand_type)
+      let is_needless = holds_no_view(interface_table, bounds, argument_copy.result_type)
+        && holds_no_view(interface_table, bounds, accepted_type)
+      if is_needless {
+        mut reported.insert(argument_copy.origin)
+        mut findings.push(
+          make_copy_finding(
+            file_table,
+            definition,
+            source_path,
+            describe_argument_copy(declaration_table, argument_copy.callee),
+            written_copy,
+          ),
+        )
+      }
+    }
+    for bound_copy in collector.bindings {
+      if reported.contains(bound_copy.origin) {
+        continue
+      }
+      let Some(written_copy) = find_written_copy(written.copies, bound_copy.origin) else {
+        continue
+      }
+      if is_plain_type(interface_table, bounds, bound_copy.operand_type) {
+        continue
+      }
+      let finding = make_copy_finding(
+        file_table,
+        definition,
+        source_path,
+        describe_bound_copy(file_table, declaration_table, definition, bound_copy, written_copy),
+        written_copy,
+        secondary: [Label(span: file_table.locate(definition, node: bound_copy.binding), text: "only read")],
+      )
+      mut candidates.push(CopyCandidate(definition, own finding))
+    }
+  }
+  CollectedCopies(own findings, own candidates)
+}
+
+public fn check_copies(
+  frontend: pipeline.FrontendOutput,
+  mir_table: mut mir.MirTable,
+  packages: List[project.Package],
+  target_packages: List[path.Package],
+  report_progress: (fn(pipeline.Progress) uses generic Granted),
+) -> List[Finding]
+  uses Panic, RunForever, generic Granted
+{
+  let collected = collect_copies(
+    frontend.file_table,
+    frontend.declaration_table,
+    frontend.interface_table,
+    frontend.inferences,
+    target_packages,
+  )
+  var findings = own collected.findings
+  mut findings.append(confirm_copies(frontend, mut mir_table, packages, target_packages, collected.candidates, report_progress))
+  findings
+}
