@@ -1,0 +1,1079 @@
+use prover.diagnostics
+use prover.encoding
+use prover.ir
+use prover.logic
+use prover.tree
+use standard.math
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type LoopKind =
+  | WhileLoop(condition: tree.Expr, has_implicit_measure: Bool)
+  | RangeLoop(start: tree.Expr, stop: tree.Expr, is_inclusive: Bool, pattern: tree.Pattern)
+  | ElementsLoop(count: tree.Expr, position: tree.Pattern, element: tree.Place, collection: tree.Place, mode: language.Mode, pattern: tree.Pattern)
+  | CursorLoop(cursor: tree.Place, next: tree.Callee, next_origin: core.Origin, pattern: tree.Pattern)
+
+type SplitLoopClauses(invariants: List[(tree.Formula, tree.GhostReason)], decreases: List[tree.Formula], costs: List[tree.Cost])
+
+type HeaderState =
+  | WhileHeader
+  | RangeHeader(start_typed: encoding.TypedTerm, count_term: logic.Term, ranged_type: types.Type, element_type: types.Type)
+  | ElementsHeader(entry_count: logic.Term, count_term: logic.Term, element_type: types.Type)
+  | CursorHeader(cursor_type: types.Type, element_type: types.Type, option_type: types.Type, entry_model: Option[logic.Term])
+
+fn loop_spec_env(body_spec: BodySpec, valuation: Valuation) -> SpecEnv {
+  SpecEnv(scope: body_spec.scope.copy(), entry: body_spec.entry.copy(), current: valuation.copy(), ghosts: body_spec.ghosts.copy())
+}
+
+fn split_loop_clauses(scope: TypeScope, interface_table: interface.InterfaceTable, clauses: List[tree.LoopClause]) -> SplitLoopClauses
+  uses Panic, RunForever
+{
+  var invariants: List[(tree.Formula, tree.GhostReason)] = []
+  var decreases: List[tree.Formula] = []
+  var costs: List[tree.Cost] = []
+  for clause in clauses {
+    match clause {
+      Invariant(clause: formula, reason) =>
+        if formula_when_holds(scope, interface_table, formula.when) { mut invariants.push((formula.copy(), reason.copy())) }
+      Decreases(measures) => for measure in measures {
+        if formula_when_holds(scope, interface_table, measure.when) { mut decreases.push(measure.copy()) }
+      }
+      Cost(cost) => if formula_when_holds(scope, interface_table, cost.when) { mut costs.push(cost.copy()) }
+    }
+  }
+  SplitLoopClauses(invariants: own invariants, decreases: own decreases, costs: own costs)
+}
+
+fn find_while_comparison_expr(expr: tree.Expr) -> Option[(language.Comparison, tree.Expr, tree.Expr)] {
+  match expr.kind {
+    Operator(Compare(comparison, left, right)) => Some((comparison, left.copy(), right.copy()))
+    Operator(Connective(connective: And, left, ..)) => find_while_comparison_expr(left)
+    _ => None
+  }
+}
+
+fn make_integer_op(origin: core.Origin, operation: intrinsic.Scalar, arguments: List[tree.Expr]) -> tree.Expr {
+  tree.Expr(
+    origin, expr_type: types.Type.Integer,
+    kind: tree.ExprKind.Operator(operator: tree.OperatorExpr.Operation(operation, arguments: arguments.copy(), type_arguments: [types.Argument.Type(value: types.Type.Integer)])),
+  )
+}
+
+fn make_implicit_while_measure(loop_origin: core.Origin, condition: tree.Expr) -> Option[tree.Formula] {
+  let Some((comparison, left, right)) = find_while_comparison_expr(condition) else { return None }
+  let to_int = fn(value: tree.Expr) {
+    tree.Expr(origin: loop_origin, expr_type: types.Type.Integer, kind: tree.ExprKind.Operator(operator: tree.OperatorExpr.Convert(conversion: core.Conversion.ToInteger, value: value.copy(), converts_function_expression: false)))
+  }
+  let (left_int, right_int) = (to_int(left), to_int(right))
+  let one_expr = tree.Expr(origin: loop_origin, expr_type: types.Type.Integer, kind: tree.ExprKind.Constant(constant: tree.ScalarConstant.Integer(value: math.BigInteger.from(1))))
+  let distance = match comparison {
+    Less => make_integer_op(loop_origin, intrinsic.Scalar.Subtract, [own right_int, own left_int])
+    LessEqual => make_integer_op(loop_origin, intrinsic.Scalar.Add, [make_integer_op(loop_origin, intrinsic.Scalar.Subtract, [own right_int, own left_int]), own one_expr])
+    Greater => make_integer_op(loop_origin, intrinsic.Scalar.Subtract, [own left_int, own right_int])
+    GreaterEqual => make_integer_op(loop_origin, intrinsic.Scalar.Add, [make_integer_op(loop_origin, intrinsic.Scalar.Subtract, [own left_int, own right_int]), own one_expr])
+    Equal | NotEqual => return None
+  }
+  Some(tree.Formula(parameters: [], value: own distance, formula_type: types.Type.Integer, origin: loop_origin, lambdas: [], when: []))
+}
+
+fn make_finite_cursor_measure(model: ProgramModel, scope: TypeScope, loop_origin: core.Origin, cursor: tree.Place, cursor_type: types.Type) -> Option[tree.Formula]
+  uses Panic, RunForever
+{
+  let trait_ref = types.make_trait_reference(names.make_well_known_id(well_known.Item.FiniteCursor), arguments: [])
+  let evidence = match interface.find_evidence(model.tables.interface_table, bounds: scope.bounds, type_value: cursor_type, wanted: trait_ref) {
+    Ok(Some(Evidence(resolved_evidence))) => own resolved_evidence
+    _ => return None
+  }
+  let callee = tree.Callee(
+    target: core.Target.TraitMethod(trait: trait_ref.copy(), method: names.make_well_known_method_id(well_known.Method.FiniteCursorRemaining), self_type: cursor_type.copy(), instantiation: types.Instantiation.default(), evidence: own evidence),
+    uses: types.make_capability_set([]),
+  )
+  let uint64_type = types.make_primitive(language.Primitive.UInt64)
+  let cursor_expr = tree.Expr(origin: loop_origin, expr_type: cursor_type.copy(), kind: tree.ExprKind.Read(place: cursor.copy()))
+  let call_expr = tree.Expr(
+    origin: loop_origin, expr_type: uint64_type.copy(),
+    kind: tree.ExprKind.Call(call: tree.Call(callee: own callee, arguments: [tree.Argument(mode: language.Mode.Read, value: own cursor_expr, function_argument: None, is_borrowed_capture: false)], evaluation_order: [0], origin: loop_origin)),
+  )
+  Some(tree.Formula(parameters: [], value: own call_expr, formula_type: own uint64_type, origin: loop_origin, lambdas: [], when: []))
+}
+
+fn verify_loop_clause_checks(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  model: ProgramModel, tree_table: tree.TreeTable, body_spec: BodySpec,
+  invariants: List[(tree.Formula, tree.GhostReason)], decreases: List[tree.Formula], costs: List[tree.Cost],
+)
+  uses Panic, RunForever
+{
+  for entry in invariants {
+    let (formula, _) = entry
+    verify_formula_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, scope: body_spec.scope, entry: body_spec.entry, ghosts: body_spec.ghosts, body_tables: body_spec.tables, formula: formula)
+  }
+  for measure in decreases {
+    verify_formula_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, scope: body_spec.scope, entry: body_spec.entry, ghosts: body_spec.ghosts, body_tables: body_spec.tables, formula: measure)
+  }
+  for cost in costs {
+    verify_formula_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, scope: body_spec.scope, entry: body_spec.entry, ghosts: body_spec.ghosts, body_tables: body_spec.tables, formula: cost.bound.formula())
+  }
+}
+
+fn check_loop_invariants(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
+  allowed: AllowedCapabilities, body_spec: BodySpec, invariants: List[(tree.Formula, tree.GhostReason)], moment: diagnostics.Moment,
+)
+  uses Panic, RunForever
+{
+  let valuation = match path.view_store() {
+    Some(store) => store.valuation.copy()
+    None => return
+  }
+  let env = loop_spec_env(body_spec, valuation)
+  for entry in invariants {
+    let (formula, reason) = entry
+    let goal = denote_formula(mut symbols, mut axioms, model, env, formula).emit(mut symbols, mut path)
+    let check = match reason {
+      Written => ir.Check(location: locate(body_spec.scope.source, formula.origin), obligation: diagnostics.Obligation.LoopInvariant(clause: quote(body_spec.scope.source, formula.origin), moment: moment), goal: goal)
+      Generated(origin, check: generated_check) => ir.Check(location: locate(body_spec.scope.source, origin), obligation: diagnostics.Obligation.GeneratedCheckMayFail(check: generated_check, moment: Some(moment)), goal: goal)
+    }
+    mut path.assert_check(allowed, check: own check)
+  }
+}
+
+fn check_preserved_local_invariants(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, tree_table: tree.TreeTable,
+  allowed: AllowedCapabilities, body_spec: BodySpec, loop_origin: core.Origin, changed_locals: List[core.Local],
+)
+  uses Panic, RunForever
+{
+  for local in changed_locals {
+    let bound_opt = match path.view_store() {
+      Some(store) => store.read_local(local)
+      None => return
+    }
+    if bound_opt is Some(bound) && has_type_invariants(model, tree_table, body_spec.scope, value_type: bound.value_type) {
+      check_preserved_valid(
+        mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed,
+        origin: loop_origin,
+        obligation: diagnostics.Obligation.PreservedInvariant(type_value: bound.value_type.copy(), value: describe_open_var(local)),
+        value_type: bound.value_type, term: bound.term,
+      )
+    }
+  }
+}
+
+fn denote_loop_measures(symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, body_spec: BodySpec, decreases: List[tree.Formula]) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let valuation = match path.view_store() {
+    Some(store) => store.valuation.copy()
+    None => return []
+  }
+  let env = loop_spec_env(body_spec, valuation)
+  var terms: List[logic.Term] = List.with_capacity(decreases.length())
+  for measure in decreases {
+    mut terms.push(denote_formula(mut symbols, mut axioms, model, env, formula: measure).emit(mut symbols, mut path))
+  }
+  terms
+}
+
+fn check_loop_iteration_end(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities, body_spec: BodySpec,
+  active_loop: ActiveLoop, moment: diagnostics.Moment,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() { return }
+  if !(moment is OnEntry) {
+    check_preserved_local_invariants(mut symbols, mut axioms, mut path, model, tree_table, allowed, body_spec, loop_origin: active_loop.origin, changed_locals: active_loop.changed_locals)
+  }
+  verify_loop_clause_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, invariants: active_loop.invariants, decreases: active_loop.decreases, costs: active_loop.costs)
+  check_loop_invariants(mut symbols, mut axioms, mut path, model, allowed, body_spec, invariants: active_loop.invariants, moment: moment)
+  if !active_loop.decreases.is_empty() && !active_loop.entry_measures.is_empty() {
+    let post_measures = denote_loop_measures(mut symbols, mut axioms, mut path, model, body_spec, decreases: active_loop.decreases)
+    if post_measures.length() == active_loop.entry_measures.length() {
+      let goal = logic.decreases_lexicographically(mut symbols.arena, before: active_loop.entry_measures, after: post_measures)
+      mut path.assert_check(allowed, check: ir.Check(location: locate(body_spec.scope.source, active_loop.origin), obligation: diagnostics.Obligation.LoopMeasureMayNotDecrease, goal: goal))
+    }
+  }
+  let valuation = match path.view_store() {
+    Some(store) => store.valuation.copy()
+    None => return
+  }
+  let potential_after = sum_valuation_potential(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, valuation: valuation, locals: active_loop.changed_locals)
+  check_cost_clauses(mut symbols, mut axioms, mut path, model, tree_table, allowed, env: loop_spec_env(body_spec, valuation), costs: active_loop.costs, kind: CostCheckKind.LoopCost(loop_origin: active_loop.origin, moment: moment), entry_ledger: active_loop.entry_ledger, potential_before: active_loop.entry_potential, potential_after: potential_after)
+}
+
+fn find_callee_modified_parts(model: ProgramModel, scope: TypeScope, callee: tree.Callee, position: UInt64) -> Option[List[types.Modified]]
+  uses Panic, RunForever
+{
+  if callee.target is Indirect(callee_expr) {
+    if substitute_type(scope, model.tables.interface_table, callee_expr.expr_type) is Function(function_type) {
+      return types.list_modified_parts(function_type.modifies, position)
+    }
+    return None
+  }
+  let resolved = resolve_call(model.tables, model.member_table, scope, callee)?
+  let signature = interface.find_signature(model.tables.interface_table, model.tables.declaration_table, model.member_table, resolved.callee)?
+  types.list_modified_parts(signature.modifies, position)
+}
+
+fn extend_place_with_fields(model: ProgramModel, scope: TypeScope, place: tree.Place, extra_fields: List[types.FieldIndex]) -> tree.Place
+  uses Panic, RunForever
+{
+  if extra_fields.is_empty() { return place.copy() }
+  var projections = place.projections.copy()
+  var current_type = substitute_type(scope, model.tables.interface_table, tree.extract_place_type(place))
+  for field in extra_fields {
+    let Some(field_type) = encoding.find_field_type(scope.home, model.tables.declaration_table, model.tables.interface_table, value_type: types.erase_views(current_type), variant: None, field: field) else { return place.copy() }
+    mut projections.push(tree.Projection.Field(field, value_type: field_type.copy()))
+    current_type = own field_type
+  }
+  tree.Place(root: place.root.copy(), projections: own projections)
+}
+
+fn projection_matches(left: tree.Projection, right: tree.Projection) -> Bool {
+  match left {
+    Field(field: left_field, ..) => match right {
+      Field(field: right_field, ..) => left_field == right_field
+      _ => false
+    }
+    TupleElement(index: left_index, ..) => match right {
+      TupleElement(index: right_index, ..) => left_index == right_index
+      _ => false
+    }
+    VariantField(variant: left_variant, field: left_field, ..) => match right {
+      VariantField(variant: right_variant, field: right_field, ..) =>
+        left_variant == right_variant && left_field == right_field
+      _ => false
+    }
+    Deref(_) => right is Deref(_)
+    Element(..) | Range(..) => false
+  }
+}
+
+fn place_covers(broader: tree.Place, narrower: tree.Place) -> Bool {
+  let Local(local: broader_local, ..) = broader.root else {
+    return false
+  }
+  let Local(local: narrower_local, ..) = narrower.root else {
+    return false
+  }
+  if broader_local != narrower_local || broader.projections.length() > narrower.projections.length() {
+    return false
+  }
+  for index in 0..broader.projections.length() {
+    if !projection_matches(broader.projections[index], narrower.projections[index]) {
+      return false
+    }
+  }
+  true
+}
+
+fn deduplicate_changed_places(places: List[tree.Place]) -> List[tree.Place] {
+  var result: List[tree.Place] = []
+  for place in places {
+    var covered = false
+    for existing in result {
+      if place_covers(broader: existing, narrower: place) {
+        covered = true
+        break
+      }
+    }
+    if covered {
+      continue
+    }
+    var retained: List[tree.Place] = []
+    for existing in result {
+      if !place_covers(broader: place, narrower: existing) {
+        mut retained.push(existing.copy())
+      }
+    }
+    mut retained.push(place.copy())
+    result = own retained
+  }
+  result
+}
+
+fn collect_changed_places(model: ProgramModel, scope: TypeScope, loop_kind: LoopKind, body: tree.Block) -> List[tree.Place]
+  uses Panic, RunForever
+{
+  var blocks: List[tree.Block] = [body.copy()]
+  if loop_kind is WhileLoop(condition, ..) { mut blocks.push(tree.Block(statements: [], value: Some(condition.copy()))) }
+  let raw_changed = tree.list_changed_places(blocks, list_modified: fn(callee, position) { find_callee_modified_parts(model, scope, callee, position) })
+  var places: List[tree.Place] = []
+  for entry in raw_changed { mut places.push(extend_place_with_fields(model, scope, entry.place, entry.extra_fields)) }
+  match loop_kind {
+    CursorLoop(cursor, next, ..) => match find_callee_modified_parts(model, scope, callee: next, position: 0) {
+      Some(parts) => for part in parts { mut places.push(extend_place_with_fields(model, scope, cursor, part.field_path)) }
+      None => mut places.push(cursor.copy())
+    }
+    ElementsLoop(collection, mode: Mut, ..) => mut places.push(collection.copy())
+    WhileLoop(..) | RangeLoop(..) | ElementsLoop(..) => {}
+  }
+  deduplicate_changed_places(places)
+}
+
+fn collect_changed_ghosts(body: tree.Block) -> List[UInt64] {
+  var ghosts: List[UInt64] = []
+  tree.iter_run_block(body, fn(statement) modifies ghosts {
+    match statement.kind {
+      GhostAssign(ghost, ..) | GhostChoose(ghost, ..) => if !ghosts.contains(ghost) { mut ghosts.push(ghost) }
+      _ => {}
+    }
+  })
+  ghosts
+}
+
+fn collect_changed_locals(places: List[tree.Place]) -> List[core.Local] {
+  var locals: List[core.Local] = []
+  for place in places {
+    if place.root is Local(local, ..) && !locals.contains(local) { mut locals.push(local.copy()) }
+  }
+  locals
+}
+
+fn havoc_loop_places_and_ghosts(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, tree_table: tree.TreeTable,
+  body_spec: BodySpec, allowed: AllowedCapabilities, changed_places: List[tree.Place], changed_ghosts: List[UInt64],
+)
+  uses Panic, RunForever
+{
+  var whole_havoced_locals: List[core.Local] = []
+  var deep_havoced_locals: List[core.Local] = []
+  for place in changed_places {
+    if place.root is Local(local, ..) {
+      if place.projections.is_empty() && !whole_havoced_locals.contains(local) {
+        mut whole_havoced_locals.push(local.copy())
+      } else if place.projections.length() > 1 && !deep_havoced_locals.contains(local) {
+        mut deep_havoced_locals.push(local.copy())
+      }
+    }
+    havoc_place(mut symbols, mut axioms, mut path, model, tree_table, body_spec.scope, allowed, place)
+  }
+  for local in collect_changed_locals(changed_places) {
+    if whole_havoced_locals.contains(local) {
+      continue
+    }
+    let bound_opt = match path.view_store() {
+      Some(store) => store.read_local(local)
+      None => None
+    }
+    if bound_opt is Some(bound) {
+      if deep_havoced_locals.contains(local) {
+        assume_valid(mut symbols, mut axioms, mut path, model, tree_table, body_spec.scope, value_type: bound.value_type, term: bound.term)
+      } else {
+        assume_direct_type_valid(mut symbols, mut axioms, mut path, model, tree_table, body_spec.scope, value_type: bound.value_type, term: bound.term)
+      }
+    }
+  }
+  for ghost_id in changed_ghosts {
+    if ghost_id < body_spec.ghosts.types.length() {
+      let ghost_type = body_spec.ghosts.types[ghost_id]
+      let fresh = mut path.arrive(mut symbols, label: "havoc.ghost", value_type: ghost_type)
+      assume_valid(mut symbols, mut axioms, mut path, model, tree_table, body_spec.scope, value_type: ghost_type, term: fresh)
+      mut path.set_ghost(ghost: ghost_id, value: encoding.TypedTerm(value_type: ghost_type.copy(), term: fresh))
+    }
+  }
+}
+
+fn havoc_loop_state(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, tree_table: tree.TreeTable,
+  body_spec: BodySpec, allowed: AllowedCapabilities, changed_places: List[tree.Place], changed_ghosts: List[UInt64], reset_ledger: CostLedger,
+)
+  uses Panic, RunForever
+{
+  havoc_loop_places_and_ghosts(mut symbols, mut axioms, mut path, model, tree_table, body_spec, allowed, changed_places, changed_ghosts)
+  mut path.set_ledger(reset_ledger.copy())
+}
+
+fn assume_loop_invariants(symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, body_spec: BodySpec, invariants: List[(tree.Formula, tree.GhostReason)])
+  uses Panic, RunForever
+{
+  let valuation = match path.view_store() {
+    Some(store) => store.valuation.copy()
+    None => return
+  }
+  let env = loop_spec_env(body_spec, valuation)
+  for entry in invariants {
+    let (formula, _) = entry
+    mut path.assume(denote_formula(mut symbols, mut axioms, model, env, formula).emit(mut symbols, mut path))
+  }
+}
+
+fn match_pattern_on_path(symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, body_spec: BodySpec, scrutinee: encoding.TypedTerm, pattern: tree.Pattern)
+  uses Panic, RunForever
+{
+  let valuation = match path.view_store() {
+    Some(store) => store.valuation.copy()
+    None => return
+  }
+  var builder = FormulaBuilder.create()
+  let (condition, next_valuation) = match_pattern(mut symbols, mut axioms, mut builder, model, env: loop_spec_env(body_spec, valuation), scrutinee: scrutinee, pattern: pattern)
+  let cond_term = builder.finish(condition).emit(mut symbols, mut path)
+  mut path.assume(cond_term)
+  mut path.set_valuation(own next_valuation)
+}
+
+fn make_index_in_bounds(arena: mut logic.Arena, index: logic.Term, bound: logic.Term) -> logic.Term
+  uses Panic
+{
+  logic.and(mut arena, left: logic.less_equal(mut arena, left: logic.zero_term(), right: index), right: logic.less(mut arena, left: index, right: bound))
+}
+
+fn arrive_sequence_with_length(symbols: mut SymbolTable, path: mut Path, label: String, element_type: types.Type, length: logic.Term) -> encoding.TypedTerm
+  uses Panic
+{
+  let seq_type = encoding.make_sequence_type(element_type)
+  let seq_term = mut path.arrive(mut symbols, label, value_type: seq_type)
+  mut path.assume(logic.equal(mut symbols.arena, left: sequence_length_term(mut symbols.arena, element_type, seq_term), right: length))
+  encoding.TypedTerm(value_type: own seq_type, term: seq_term)
+}
+
+fn assume_bounded_forall(
+  symbols: mut SymbolTable, path: mut Path, label: String, bound: logic.Term,
+  make_conclusion: (fn(mut SymbolTable, logic.Term) -> logic.Term uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  let idx_symbol = mut symbols.make_fresh_symbol(label)
+  let idx_term = mut symbols.arena.symbol_term(idx_symbol)
+  let conclusion = make_conclusion(mut symbols, idx_term)
+  let body = logic.implies(mut symbols.arena, premise: make_index_in_bounds(mut symbols.arena, idx_term, bound), conclusion: conclusion)
+  mut path.assume(logic.make_forall(mut symbols.arena, [logic.BoundVariable(symbol: idx_symbol, sort: logic.int_sort())], body))
+}
+
+fn append_sequence_element(symbols: mut SymbolTable, path: mut Path, element_type: types.Type, prefix: encoding.TypedTerm, prefix_len: logic.Term, appended: logic.Term) -> encoding.TypedTerm
+  uses Panic
+{
+  let extended = arrive_sequence_with_length(mut symbols, mut path, label: "visited.next", element_type: element_type, length: logic.add(mut symbols.arena, left: prefix_len, right: logic.one_term()))
+  let last_elem = sequence_get_term(mut symbols, element_type, seq_term: extended.term, index_term: prefix_len)
+  mut path.assume(logic.equal(mut symbols.arena, left: last_elem, right: appended))
+  assume_bounded_forall(mut symbols, mut path, label: "visited.idx", bound: prefix_len, make_conclusion: fn(inner_symbols: mut SymbolTable, idx_term: logic.Term) {
+    logic.equal(mut inner_symbols.arena, left: sequence_get_term(mut inner_symbols, element_type, seq_term: extended.term, index_term: idx_term), right: sequence_get_term(mut inner_symbols, element_type, seq_term: prefix.term, index_term: idx_term))
+  })
+  extended
+}
+
+fn assume_visited_range(symbols: mut SymbolTable, path: mut Path, ranged_type: types.Type, element_type: types.Type, start_term: logic.Term, visited: logic.Term, bound: logic.Term)
+  uses Panic
+{
+  assume_bounded_forall(mut symbols, mut path, label: "visited.range", bound: bound, make_conclusion: fn(inner_symbols: mut SymbolTable, idx_term: logic.Term) {
+    let offset = encoding.offset_value(mut inner_symbols.arena, value_type: ranged_type, low: start_term, offset: idx_term)
+    logic.equal(mut inner_symbols.arena, left: sequence_get_term(mut inner_symbols, element_type, seq_term: visited, index_term: idx_term), right: offset)
+  })
+}
+
+fn assume_visited_elements(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel, body_spec: BodySpec,
+  position: tree.Pattern, element: tree.Place, collection: tree.Place, element_type: types.Type, visited: encoding.TypedTerm, bound: logic.Term,
+)
+  uses Panic, RunForever
+{
+  let valuation = match path.view_store() {
+    Some(store) => store.valuation.copy()
+    None => return
+  }
+  let idx_symbol = mut symbols.make_fresh_symbol("visited.elem")
+  let idx_term = mut symbols.arena.symbol_term(idx_symbol)
+  let in_bounds = make_index_in_bounds(mut symbols.arena, idx_term, bound)
+  var builder = FormulaBuilder.create()
+  let pos_type = substitute_type(body_spec.scope, model.tables.interface_table, position.pattern_type)
+  let base_env = loop_spec_env(body_spec, valuation)
+  let (pos_cond, pos_valuation) = match_pattern(mut symbols, mut axioms, mut builder, model, env: base_env, scrutinee: encoding.TypedTerm(value_type: own pos_type, term: idx_term), pattern: position)
+  if denote_place(mut symbols, mut axioms, mut builder, model, env: base_env.with_current(pos_valuation), place: element) is Some(elem_typed) {
+    let closed = builder.finish(logic.implies(mut symbols.arena, premise: logic.and(mut symbols.arena, left: in_bounds, right: pos_cond), conclusion: logic.equal(mut symbols.arena, left: sequence_get_term(mut symbols, element_type, seq_term: visited.term, index_term: idx_term), right: elem_typed.term))).close(mut symbols.arena)
+    mut path.assume(logic.make_forall(mut symbols.arena, [logic.BoundVariable(symbol: idx_symbol, sort: logic.int_sort())], body: closed.term))
+  }
+  var ext_builder = FormulaBuilder.create()
+  if denote_place(mut symbols, mut axioms, mut ext_builder, model, env: base_env, place: collection) is Some(col_typed) {
+    if collection_model_term(mut symbols.arena, model.tables, value_type: col_typed.value_type, value: col_typed.term) is Some((_, col_model)) {
+      assume_extensional_equality(mut symbols, mut ext_builder, value_type: visited.value_type, left: visited.term, right: col_model)
+      let _ = ext_builder.finish(logic.true_term()).emit(mut symbols, mut path)
+    }
+  }
+}
+
+fn assume_visited_prefix(symbols: mut SymbolTable, path: mut Path, element_type: types.Type, visited: encoding.TypedTerm, entry_model: logic.Term, head_model: logic.Term)
+  uses Panic
+{
+  let visited_len = sequence_length_term(mut symbols.arena, element_type, seq_term: visited.term)
+  let head_len = sequence_length_term(mut symbols.arena, element_type, seq_term: head_model)
+  let entry_len = sequence_length_term(mut symbols.arena, element_type, seq_term: entry_model)
+  mut path.assume(logic.equal(mut symbols.arena, left: logic.add(mut symbols.arena, left: visited_len, right: head_len), right: entry_len))
+  assume_bounded_forall(mut symbols, mut path, label: "visited.prefix", bound: visited_len, make_conclusion: fn(inner_symbols: mut SymbolTable, idx_term: logic.Term) {
+    logic.equal(mut inner_symbols.arena, left: sequence_get_term(mut inner_symbols, element_type, seq_term: visited.term, index_term: idx_term), right: sequence_get_term(mut inner_symbols, element_type, seq_term: entry_model, index_term: idx_term))
+  })
+  assume_bounded_forall(mut symbols, mut path, label: "visited.tail", bound: head_len, make_conclusion: fn(inner_symbols: mut SymbolTable, idx_term: logic.Term) {
+    let shifted_idx = logic.add(mut inner_symbols.arena, left: visited_len, right: idx_term)
+    logic.equal(mut inner_symbols.arena, left: sequence_get_term(mut inner_symbols, element_type, seq_term: head_model, index_term: idx_term), right: sequence_get_term(mut inner_symbols, element_type, seq_term: entry_model, index_term: shifted_idx))
+  })
+  var ext_builder = FormulaBuilder.create()
+  assume_extensional_equality(mut symbols, mut ext_builder, value_type: visited.value_type, left: visited.term, right: entry_model)
+  let _ = ext_builder.finish(logic.true_term()).emit(mut symbols, mut path)
+}
+
+fn check_visited_in_order(
+  symbols: mut SymbolTable, path: mut Path, allowed: AllowedCapabilities, source: names.DefinitionId, loop_origin: core.Origin,
+  element_type: types.Type, has_next: logic.Term, pulled_item: logic.Term, model_before: logic.Term, model_after: logic.Term,
+)
+  uses Panic
+{
+  let idx_symbol = mut symbols.make_fresh_symbol("visited.order")
+  let idx_term = mut symbols.arena.symbol_term(idx_symbol)
+  let len_before = sequence_length_term(mut symbols.arena, element_type, seq_term: model_before)
+  let len_after = sequence_length_term(mut symbols.arena, element_type, seq_term: model_after)
+  let next_at = sequence_get_term(mut symbols, element_type, seq_term: model_before, index_term: logic.add(mut symbols.arena, left: idx_term, right: logic.one_term()))
+  let shifted = logic.make_forall(mut symbols.arena, variables: [logic.BoundVariable(symbol: idx_symbol, sort: logic.int_sort())], body: logic.implies(mut symbols.arena, premise: make_index_in_bounds(mut symbols.arena, idx_term, bound: len_after), conclusion: logic.equal(mut symbols.arena, left: sequence_get_term(mut symbols, element_type, seq_term: model_after, index_term: idx_term), right: next_at)))
+  let step_ok = logic.conjunction(mut symbols.arena, [
+    logic.greater(mut symbols.arena, left: len_before, right: logic.zero_term()),
+    logic.equal(mut symbols.arena, left: pulled_item, right: sequence_get_term(mut symbols, element_type, seq_term: model_before, index_term: logic.zero_term())),
+    logic.equal(mut symbols.arena, left: logic.add(mut symbols.arena, left: len_after, right: logic.one_term()), right: len_before),
+    shifted,
+  ])
+  let goal = logic.and(
+    mut symbols.arena,
+    left: logic.implies(mut symbols.arena, premise: has_next, conclusion: step_ok),
+    right: logic.implies(mut symbols.arena, premise: negate_condition(mut symbols.arena, has_next), conclusion: logic.equal(mut symbols.arena, left: len_before, right: logic.zero_term())),
+  )
+  mut path.assert_check(allowed, check: ir.Check(location: locate(source, loop_origin), obligation: diagnostics.Obligation.VisitedOutOfOrder, goal: goal))
+}
+
+fn formula_mentions_visited(formula: tree.Formula) -> Bool {
+  var mentions = false
+  tree.iter_formula_exprs(formula, fn(expr) modifies mentions {
+    if expr.kind is Specification(Visited) { mentions = true }
+  })
+  mentions
+}
+
+fn clauses_mention_visited(clauses: List[tree.LoopClause]) -> Bool {
+  for clause in clauses {
+    match clause {
+      Invariant(clause: formula, ..) => if formula_mentions_visited(formula) { return true }
+      Decreases(measures) => for measure in measures { if formula_mentions_visited(measure) { return true } }
+      Cost(cost) => if formula_mentions_visited(cost.bound.formula()) { return true }
+    }
+  }
+  false
+}
+
+fn collect_spent_resources(after: CostLedger, before: CostLedger, out: mut List[core.Resource]) {
+  for resource, amount in after.spent {
+    if amount != before.read(resource) && !out.contains(resource) {
+      mut out.push(resource.copy())
+    }
+  }
+}
+
+fn place_has_continue(place: tree.Place) -> Bool
+  uses RunForever
+{
+  for projection in place.projections {
+    match projection {
+      Element(index, ..) => if expr_has_continue(index) { return true }
+      Range(start, stop, ..) => if expr_has_continue(start) || (stop is Some(stop_expr) && expr_has_continue(stop_expr)) { return true }
+      Field(..) | TupleElement(..) | VariantField(..) | Deref(_) => {}
+    }
+  }
+  match place.root {
+    Value(expr) => expr_has_continue(expr)
+    Local(..) | Entry(..) | Constant(..) | Literal(..) => false
+  }
+}
+
+fn expr_has_continue(expr: tree.Expr) -> Bool
+  uses RunForever
+{
+  match expr.kind {
+    Constant(_) | FunctionValue(..) | ValueParameter(_) | Lambda(..) | CurrentTarget | Specification(_) => false
+    Read(place) | BorrowMut(place) => place_has_continue(place)
+    Copy(value) => expr_has_continue(value)
+    Call(call) => (call.callee.target is Indirect(callee_expr) && expr_has_continue(callee_expr)) || call.arguments.any(fn(arg) { expr_has_continue(arg.value) })
+    Operator(op) => match op {
+      Operation(arguments, ..) => arguments.any(fn(arg) { expr_has_continue(arg) })
+      Compare(left, right, ..) | Connective(left, right, ..) => expr_has_continue(left) || expr_has_continue(right)
+      Not(value) | Matches(value, ..) | Convert(value, ..) => expr_has_continue(value)
+    }
+    Aggregate(agg) => match agg {
+      Construct(fields, ..) => fields.any(fn(field) { expr_has_continue(field.value) })
+      Tuple(elements) | Array(elements) => elements.any(fn(elem) { expr_has_continue(elem) })
+      Map(entries) => entries.any(fn(entry) { expr_has_continue(entry.key) || expr_has_continue(entry.value) })
+      RecordUpdate(base, updates) => expr_has_continue(base) || updates.any(fn(upd) { expr_has_continue(upd.value) })
+    }
+    Control(ctrl) => match ctrl {
+      If(condition, then_branch, else_branch) => expr_has_continue(condition) || body_has_continue(then_branch) || (else_branch is Some(eb) && body_has_continue(eb))
+      Match(scrutinees, arms) => scrutinees.any(fn(scrutinee) { expr_has_continue(scrutinee) }) || arms.any(fn(arm) { (arm.guard is Some(guard) && expr_has_continue(guard)) || body_has_continue(arm.body) })
+      Block(inner) => body_has_continue(inner)
+      Provide(provided, body) => provided.any(fn(item) { expr_has_continue(item.value) }) || body_has_continue(body)
+      Continue => true
+      Return(returned) => returned is Some(val) && expr_has_continue(val)
+      Break | Todo | Unreachable => false
+    }
+  }
+}
+
+fn statement_has_continue(statement: tree.Statement) -> Bool
+  uses RunForever
+{
+  match statement.kind {
+    Let(value, else_branch, ..) => expr_has_continue(value) || (else_branch is Some(eb) && body_has_continue(eb))
+    Evaluate(expr) => expr_has_continue(expr)
+    Assign(target, value) => place_has_continue(target) || expr_has_continue(value)
+    CompoundAssign(target, operand, value, ..) => place_has_continue(target) || expr_has_continue(operand) || expr_has_continue(value)
+    While(..) | For(..) => false
+    Fork(branches) => branches.any(fn(branch) { body_has_continue(branch) })
+    Proof(_) | Assert(..) | AssertByBitVector(..) | EvaluatedAssert(_) | GhostAssert(..) | GhostAssign(..) | GhostChoose(..) => false
+  }
+}
+
+fn body_has_continue(body: tree.Block) -> Bool
+  uses RunForever
+{
+  body.statements.any(fn(statement) { statement_has_continue(statement) }) || (body.value is Some(val) && expr_has_continue(val))
+}
+
+fn charge_concurrent_return_spend(symbols: mut SymbolTable, path: mut Path, body_spec: BodySpec, body: tree.Block)
+  uses Panic
+{
+  var may_allocate = false
+  var may_spend_any = false
+  collect_block_potential_metrics(body, mut may_allocate, mut may_spend_any)
+  if may_allocate {
+    charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Allocations), amount: None)
+    charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.AllocatedBytes), amount: None)
+  }
+  if may_spend_any {
+    for cost_clause in body_spec.returns.costs {
+      let already_charged = may_allocate && (cost_clause.resource == core.Resource.Metric(metric: language.Metric.Allocations) || cost_clause.resource == core.Resource.Metric(metric: language.Metric.AllocatedBytes))
+      if !already_charged {
+        charge_resource(mut symbols, mut path, resource: cost_clause.resource, amount: None)
+      }
+    }
+  }
+}
+
+fn access_loop_place(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, place: tree.Place,
+) -> Option[AccessedPlace]
+  uses Panic, RunForever
+{
+  access_place(
+    mut symbols, mut axioms, mut path, model, body_spec.scope, allowed, body_spec.tables.disjoint_pairs, body_spec.entry, place,
+    eval_expr: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, inner_path: mut Path, expr: tree.Expr) modifies unit_diagnostics, lexical {
+      verify_expr(mut inner_symbols, mut inner_axioms, mut unit_diagnostics, mut inner_path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, expr: expr)
+    },
+  )
+}
+
+fn read_cursor_model(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, cursor: tree.Place, cursor_type: types.Type,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let cursor_accessed = access_loop_place(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, place: cursor)?
+  match collection_model_term(mut symbols.arena, model.tables, value_type: cursor_type, value: cursor_accessed.value.term) {
+    Some((_, model_term)) => Some(model_term)
+    None => None
+  }
+}
+
+fn pull_cursor_next(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, cursor: tree.Place, cursor_type: types.Type, next: tree.Callee, next_origin: core.Origin, option_type: types.Type,
+) -> Option[(logic.Term, logic.Term)]
+  uses Panic, RunForever
+{
+  let borrow_expr = tree.Expr(origin: next_origin, expr_type: cursor_type.copy(), kind: tree.ExprKind.BorrowMut(place: cursor.copy()))
+  let next_call = tree.Expr(
+    origin: next_origin, expr_type: option_type.copy(),
+    kind: tree.ExprKind.Call(call: tree.Call(callee: next.copy(), arguments: [tree.Argument(mode: language.Mode.Mut, value: own borrow_expr, function_argument: None, is_borrowed_capture: false)], evaluation_order: [0], origin: next_origin)),
+  )
+  let pulled = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, expr: next_call)?
+  if !path.is_live() { return None }
+  let some_variant = types.well_known_variant_index(well_known.Variant.OptionSome)
+  let some_field = types.well_known_field_index(well_known.Field.OptionSomeValue)
+  let has_next = encoding.test_variant(mut symbols.arena, current: body_spec.scope.home, declaration_table: model.tables.declaration_table, interface_table: model.tables.interface_table, value_type: option_type, variant: some_variant, term: pulled.term).term
+  let item_term = encoding.select_field(mut symbols.arena, current: body_spec.scope.home, declaration_table: model.tables.declaration_table, interface_table: model.tables.interface_table, value_type: option_type, variant: Some(some_variant), field: some_field, term: pulled.term)
+  Some((has_next, item_term))
+}
+
+fn assume_exit_negation(arena: mut logic.Arena, path: mut Path, guard: logic.Term) {
+  if guard == logic.true_term() { mut path.stop() } else { mut path.assume(negate_condition(mut arena, guard)) }
+}
+
+fn arrive_loop_step(symbols: mut SymbolTable, target_path: mut Path, count_term: logic.Term, is_exit: Bool) -> logic.Term
+  uses Panic
+{
+  if is_exit { return count_term }
+  let arrived = mut target_path.arrive(mut symbols, label: "loop.step", value_type: types.Type.Integer)
+  mut target_path.assume(logic.and(mut symbols.arena, left: logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: arrived), right: logic.less_equal(mut symbols.arena, left: arrived, right: count_term)))
+  arrived
+}
+
+fn setup_iteration_head(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, loop_kind: LoopKind, header: HeaderState, is_exit: Bool, label: String,
+) -> (Option[logic.Term], Option[encoding.TypedTerm])
+  uses Panic, RunForever
+{
+  match header {
+    WhileHeader => (None, None)
+    RangeHeader(start_typed, count_term, ranged_type, element_type) => if loop_kind is RangeLoop(pattern, ..) {
+      let step_count = arrive_loop_step(mut symbols, target_path: mut path, count_term: count_term, is_exit: is_exit)
+      let visited = arrive_sequence_with_length(mut symbols, mut path, label: label, element_type: element_type, length: step_count)
+      assume_visited_range(mut symbols, mut path, ranged_type, element_type, start_typed.term, visited: visited.term, bound: step_count)
+      mut path.set_visited(Some(visited.copy()))
+      let index_term = encoding.offset_value(mut symbols.arena, value_type: ranged_type, low: start_typed.term, offset: step_count)
+      match_pattern_on_path(mut symbols, mut axioms, mut path, model, body_spec, scrutinee: encoding.TypedTerm(value_type: element_type.copy(), term: index_term), pattern: pattern)
+      (Some(step_count), Some(own visited))
+    } else { (None, None) }
+    ElementsHeader(entry_count, count_term, element_type) => if loop_kind is ElementsLoop(count, position, element, collection, mode, ..) {
+      let step_count = arrive_loop_step(mut symbols, target_path: mut path, count_term: count_term, is_exit: is_exit)
+      let visited = arrive_sequence_with_length(mut symbols, mut path, label: label, element_type: element_type, length: step_count)
+      if !(mode is Mut) { assume_visited_elements(mut symbols, mut axioms, mut path, model, body_spec, position, element, collection, element_type, visited, bound: step_count) }
+      mut path.set_visited(Some(visited.copy()))
+      let pos_type = substitute_type(body_spec.scope, model.tables.interface_table, position.pattern_type)
+      match_pattern_on_path(mut symbols, mut axioms, mut path, model, body_spec, scrutinee: encoding.TypedTerm(value_type: own pos_type, term: step_count), pattern: position)
+      if mode is Mut {
+        if verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, expr: count) is Some(current_count) {
+          mut path.assume(logic.equal(mut symbols.arena, left: current_count.term, right: entry_count))
+        }
+      }
+      (Some(step_count), Some(own visited))
+    } else { (None, None) }
+    CursorHeader(cursor_type, element_type, entry_model, ..) => if loop_kind is CursorLoop(cursor, ..) {
+      let seq_type = encoding.make_sequence_type(element_type)
+      let visited = encoding.TypedTerm(value_type: seq_type.copy(), term: mut path.arrive(mut symbols, label, value_type: seq_type))
+      mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: sequence_length_term(mut symbols.arena, element_type, seq_term: visited.term)))
+      if entry_model is Some(entry_model_term) {
+        if read_cursor_model(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, cursor, cursor_type) is Some(head_model_term) {
+          assume_visited_prefix(mut symbols, mut path, element_type, visited, entry_model: entry_model_term, head_model: head_model_term)
+        }
+      }
+      mut path.set_visited(Some(visited.copy()))
+      (None, Some(own visited))
+    } else { (None, None) }
+  }
+}
+
+fn reset_and_charge_loop_summary(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
+  body_spec: BodySpec, entry_ledger: CostLedger, costs: List[tree.Cost], spent_resources: List[core.Resource],
+)
+  uses Panic, RunForever
+{
+  let valuation = match path.view_store() {
+    Some(store) => store.valuation.copy()
+    None => return
+  }
+  mut path.set_ledger(entry_ledger.copy())
+  let env = loop_spec_env(body_spec, valuation)
+  charge_loop_summary(mut symbols, mut axioms, mut path, model, env, costs, spent_resources)
+}
+
+fn finalize_normal_exit_path(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, loop_kind: LoopKind, header: HeaderState, split: SplitLoopClauses,
+  changed_places: List[tree.Place], changed_ghosts: List[UInt64], entry_ledger: CostLedger, saved_depth: ScopeDepth,
+  body: tree.Block, step_path_lived: Bool, spent_resources: mut List[core.Resource],
+)
+  uses Panic, RunForever
+{
+  havoc_loop_state(mut symbols, mut axioms, mut path, model, tree_table, body_spec, allowed, changed_places, changed_ghosts, reset_ledger: entry_ledger)
+  let (_, _) = setup_iteration_head(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, loop_kind, header, is_exit: true, label: "visited.exit")
+  assume_loop_invariants(mut symbols, mut axioms, mut path, model, body_spec, invariants: split.invariants)
+  match loop_kind {
+    WhileLoop(condition, ..) =>
+      if verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, expr: condition) is Some(exit_cond) {
+        assume_exit_negation(mut symbols.arena, mut path, guard: exit_cond.term)
+      }
+    CursorLoop(cursor, next, next_origin, ..) => if header is CursorHeader(cursor_type, option_type, ..) {
+      if pull_cursor_next(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, cursor, cursor_type, next, next_origin, option_type) is Some((has_next_exit, _)) {
+        assume_exit_negation(mut symbols.arena, mut path, guard: has_next_exit)
+      }
+    }
+    RangeLoop(..) | ElementsLoop(..) => {}
+  }
+  mut lexical.truncate(to_depth: saved_depth)
+  if path.view_store() is Some(exit_store) {
+    collect_spent_resources(after: exit_store.ledger, before: entry_ledger, out: mut spent_resources)
+  }
+  if !step_path_lived && body_has_continue(body) {
+    for metric in language.Metric.all() {
+      let resource = core.Resource.Metric(metric)
+      if !spent_resources.contains(resource) {
+        mut spent_resources.push(own resource)
+      }
+    }
+  }
+  reset_and_charge_loop_summary(mut symbols, mut axioms, mut path, model, body_spec, entry_ledger, costs: split.costs, spent_resources: spent_resources)
+}
+
+fn verify_inductive_loop(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, loop_info: tree.Loop, loop_kind: LoopKind, body: tree.Block,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() { return }
+  let outer_visited = match path.view_store() {
+    Some(store) => store.read(LocalKey.VisitedSlot)
+    None => None
+  }
+  let split = split_loop_clauses(body_spec.scope, model.tables.interface_table, loop_info.clauses)
+  let header = match loop_kind {
+    WhileLoop(..) => HeaderState.WhileHeader
+    RangeLoop(start, stop, is_inclusive, pattern) => {
+      let Some(start_typed) = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, expr: start) else { return }
+      let Some(stop_typed) = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, expr: stop) else { return }
+      if !path.is_live() { return }
+      let ranged_type = substitute_type(body_spec.scope, model.tables.interface_table, start.expr_type)
+      let element_type = substitute_type(body_spec.scope, model.tables.interface_table, pattern.pattern_type)
+      let count_term = logic.at_least_zero(mut symbols.arena, logic.normalize_linear(mut symbols.arena, encoding.count_values(mut symbols.arena, value_type: ranged_type, low: start_typed.term, high: stop_typed.term, inclusive: is_inclusive)))
+      HeaderState.RangeHeader(start_typed: own start_typed, count_term: count_term, ranged_type: own ranged_type, element_type: own element_type)
+    }
+    ElementsLoop(count, element, ..) => {
+      let Some(count_typed) = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, expr: count) else { return }
+      if !path.is_live() { return }
+      HeaderState.ElementsHeader(entry_count: count_typed.term, count_term: logic.at_least_zero(mut symbols.arena, count_typed.term), element_type: substitute_type(body_spec.scope, model.tables.interface_table, tree.extract_place_type(element)))
+    }
+    CursorLoop(cursor, pattern, ..) => {
+      let Some(cursor_accessed) = access_loop_place(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, place: cursor) else { return }
+      if !path.is_live() { return }
+      let cursor_type = cursor_accessed.value.value_type.copy()
+      let element_type = substitute_type(body_spec.scope, model.tables.interface_table, pattern.pattern_type)
+      let option_type = types.make_declared(names.make_well_known_id(well_known.Item.Option), [element_type.copy()])
+      let entry_model = match collection_model_term(mut symbols.arena, model.tables, value_type: cursor_type, value: cursor_accessed.value.term) {
+        Some((_, model_term)) => Some(model_term)
+        None => None
+      }
+      HeaderState.CursorHeader(cursor_type: own cursor_type, element_type: own element_type, option_type: own option_type, entry_model: entry_model)
+    }
+  }
+  let (entry_valuation, entry_ledger) = match path.view_store() {
+    Some(store) => (store.valuation.copy(), store.ledger.copy())
+    None => return
+  }
+  match header {
+    WhileHeader => {}
+    RangeHeader(start_typed, element_type, ..) => if loop_kind is RangeLoop(pattern, ..) {
+      mut path.set_visited(Some(arrive_sequence_with_length(mut symbols, mut path, label: "visited.empty", element_type: element_type, length: logic.zero_term())))
+      match_pattern_on_path(mut symbols, mut axioms, mut path, model, body_spec, scrutinee: start_typed, pattern: pattern)
+    }
+    ElementsHeader(element_type, ..) => if loop_kind is ElementsLoop(position, ..) {
+      mut path.set_visited(Some(arrive_sequence_with_length(mut symbols, mut path, label: "visited.empty", element_type: element_type, length: logic.zero_term())))
+      let pos_type = substitute_type(body_spec.scope, model.tables.interface_table, position.pattern_type)
+      match_pattern_on_path(mut symbols, mut axioms, mut path, model, body_spec, scrutinee: encoding.TypedTerm(value_type: own pos_type, term: logic.zero_term()), pattern: position)
+    }
+    CursorHeader(element_type, ..) => mut path.set_visited(Some(arrive_sequence_with_length(mut symbols, mut path, label: "visited.empty", element_type: element_type, length: logic.zero_term())))
+  }
+  verify_loop_clause_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, invariants: split.invariants, decreases: split.decreases, costs: split.costs)
+  check_loop_invariants(mut symbols, mut axioms, mut path, model, allowed, body_spec, invariants: split.invariants, moment: diagnostics.Moment.OnEntry)
+  mut path.set_valuation(own entry_valuation)
+
+  let changed_places = collect_changed_places(model, body_spec.scope, loop_kind, body)
+  let changed_ghosts = collect_changed_ghosts(body)
+  let changed_locals = collect_changed_locals(changed_places)
+  let measures = if !split.decreases.is_empty() {
+    split.decreases.copy()
+  } else {
+    match loop_kind {
+      WhileLoop(condition, has_implicit_measure: true) => match make_implicit_while_measure(loop_info.origin, condition) {
+        Some(measure) => [own measure]
+        None => []
+      }
+      CursorLoop(cursor, ..) => match header {
+        CursorHeader(cursor_type, ..) => match make_finite_cursor_measure(model, body_spec.scope, loop_info.origin, cursor, cursor_type) {
+          Some(measure) => [own measure]
+          None => []
+        }
+        _ => []
+      }
+      _ => []
+    }
+  }
+
+  let Some(forked_step) = path.fork_branch() else { return }
+  var step_path = own forked_step
+  let Some(forked_exit) = path.fork_branch() else { return }
+  var normal_exit_path = own forked_exit
+  let saved_depth = lexical.depth()
+
+  havoc_loop_state(mut symbols, mut axioms, mut step_path, model, tree_table, body_spec, allowed, changed_places, changed_ghosts, reset_ledger: entry_ledger)
+  let (step_count_opt, before_visited_opt) = setup_iteration_head(mut symbols, mut axioms, mut unit_diagnostics, mut step_path, mut lexical, model, tree_table, allowed, body_spec, loop_kind, header, is_exit: false, label: "visited.before")
+  assume_loop_invariants(mut symbols, mut axioms, mut step_path, model, body_spec, invariants: split.invariants)
+  let entry_valuation_opt = match step_path.view_store() {
+    Some(head_store) => Some(head_store.valuation.copy())
+    None => None
+  }
+  let entry_potential = match entry_valuation_opt {
+    Some(head_valuation) => sum_valuation_potential(mut symbols, mut axioms, mut step_path, model, tree_table, scope: body_spec.scope, valuation: head_valuation, locals: changed_locals)
+    None => logic.zero_term()
+  }
+  let entry_measures = denote_loop_measures(mut symbols, mut axioms, mut step_path, model, body_spec, decreases: measures)
+  let active_loop = ActiveLoop(origin: loop_info.origin, invariants: split.invariants.copy(), decreases: measures.copy(), entry_measures: own entry_measures, costs: split.costs.copy(), entry_ledger: entry_ledger.copy(), entry_potential: entry_potential, changed_locals: changed_locals.copy())
+
+  var elem_access_opt: Option[AccessedPlace] = None
+  var mut_bindings: List[MutPatternBinding] = []
+  match loop_kind {
+    WhileLoop(condition, ..) =>
+      if verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut step_path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, expr: condition) is Some(cond_typed) && step_path.is_live() {
+        mut step_path.assume(cond_typed.term)
+      } else { mut step_path.stop() }
+    RangeLoop(..) => if header is RangeHeader(start_typed, count_term, ranged_type, element_type) && step_count_opt is Some(step_count) && before_visited_opt is Some(before_visited) {
+      mut step_path.assume(logic.less(mut symbols.arena, left: step_count, right: count_term))
+      let index_term = encoding.offset_value(mut symbols.arena, value_type: ranged_type, low: start_typed.term, offset: step_count)
+      mut step_path.set_visited(Some(append_sequence_element(mut symbols, mut step_path, element_type, prefix: before_visited, prefix_len: step_count, appended: index_term)))
+    }
+    ElementsLoop(element, mode, pattern, ..) => if header is ElementsHeader(count_term, element_type, ..) && step_count_opt is Some(step_count) && before_visited_opt is Some(before_visited) {
+      mut step_path.assume(logic.less(mut symbols.arena, left: step_count, right: count_term))
+      let accessed_opt = access_loop_place(mut symbols, mut axioms, mut unit_diagnostics, mut step_path, mut lexical, model, tree_table, allowed, body_spec, place: element)
+      match own accessed_opt {
+        Some(accessed) if step_path.is_live() => {
+          mut step_path.set_visited(Some(append_sequence_element(mut symbols, mut step_path, element_type, prefix: before_visited, prefix_len: step_count, appended: accessed.value.term)))
+          if mode is Mut {
+            var prefix: List[EvaluatedProjection] = []
+            collect_mut_pattern_bindings(model.tables.interface_table, body_spec.scope, pattern, mut prefix, mut mut_bindings)
+          }
+          match_pattern_on_path(mut symbols, mut axioms, mut step_path, model, body_spec, scrutinee: accessed.value, pattern: pattern)
+          elem_access_opt = Some(own accessed)
+        }
+        _ => mut step_path.stop()
+      }
+    }
+    CursorLoop(cursor, next, next_origin, pattern) => if header is CursorHeader(cursor_type, element_type, option_type, entry_model) {
+      let model_before = if clauses_mention_visited(loop_info.clauses) && entry_model is Some(_) {
+        read_cursor_model(mut symbols, mut axioms, mut unit_diagnostics, mut step_path, mut lexical, model, tree_table, allowed, body_spec, cursor, cursor_type)
+      } else { None }
+      let pulled_opt = pull_cursor_next(mut symbols, mut axioms, mut unit_diagnostics, mut step_path, mut lexical, model, tree_table, allowed, body_spec, cursor, cursor_type, next, next_origin, option_type)
+      if pulled_opt is Some((has_next, item_term)) && before_visited_opt is Some(before_visited) {
+        if model_before is Some(before_model) {
+          if read_cursor_model(mut symbols, mut axioms, mut unit_diagnostics, mut step_path, mut lexical, model, tree_table, allowed, body_spec, cursor, cursor_type) is Some(after_model) {
+            check_visited_in_order(mut symbols, mut step_path, allowed, body_spec.scope.source, loop_info.origin, element_type, has_next, pulled_item: item_term, model_before: before_model, model_after: after_model)
+          }
+        }
+        mut step_path.assume(has_next)
+        assume_valid(mut symbols, mut axioms, mut step_path, model, tree_table, body_spec.scope, value_type: element_type, term: item_term)
+        let visited_len = sequence_length_term(mut symbols.arena, element_type, seq_term: before_visited.term)
+        mut step_path.set_visited(Some(append_sequence_element(mut symbols, mut step_path, element_type, prefix: before_visited, prefix_len: visited_len, appended: item_term)))
+        match_pattern_on_path(mut symbols, mut axioms, mut step_path, model, body_spec, scrutinee: encoding.TypedTerm(value_type: element_type.copy(), term: item_term), pattern: pattern)
+      } else { mut step_path.stop() }
+    }
+  }
+
+  var spent_resources: List[core.Resource] = []
+  var body_path_lived = false
+  let body_branch_opt = step_path.fork_branch()
+  if own body_branch_opt is Some(forked_body) {
+    var body_path = own forked_body
+    charge_atomic_operation(mut symbols, mut body_path)
+    if loop_info.schedule is Concurrent && block_may_return(body) {
+      charge_concurrent_return_spend(mut symbols, path: mut body_path, body_spec: body_spec, body: body)
+    }
+    let _ = verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut body_path, mut lexical, model, tree_table, allowed, body_spec, active_loop: Some(active_loop.copy()), block: body)
+    if body_path.view_store() is Some(body_store) {
+      collect_spent_resources(after: body_store.ledger, before: entry_ledger, out: mut spent_resources)
+    }
+    body_path_lived = body_path.is_live()
+    if body_path_lived {
+      exit_scope(mut symbols, mut axioms, mut body_path, mut lexical, to_depth: saved_depth, model: model, tree_table: tree_table, scope: body_spec.scope, allowed: allowed)
+      match loop_kind {
+        RangeLoop(pattern, ..) => if header is RangeHeader(start_typed, ranged_type, element_type, ..) && step_count_opt is Some(step_count) {
+          let next_index = encoding.offset_value(mut symbols.arena, value_type: ranged_type, low: start_typed.term, offset: logic.add(mut symbols.arena, left: step_count, right: logic.one_term()))
+          match_pattern_on_path(mut symbols, mut axioms, mut body_path, model, body_spec, scrutinee: encoding.TypedTerm(value_type: element_type.copy(), term: next_index), pattern: pattern)
+        }
+        ElementsLoop(count, mode: Mut, ..) => if header is ElementsHeader(entry_count, ..) {
+          if elem_access_opt is Some(elem_access) {
+            write_back_mut_bindings(mut symbols, mut axioms, mut body_path, model, tree_table, body_spec.scope, allowed, target: elem_access.evaluated, bindings: mut_bindings)
+          }
+          if verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut body_path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, expr: count) is Some(end_count) {
+            mut body_path.assert_check(allowed, check: ir.Check(location: locate(body_spec.scope.source, loop_info.origin), obligation: diagnostics.Obligation.ElementCountChanges, goal: logic.equal(mut symbols.arena, left: end_count.term, right: entry_count)))
+          }
+        }
+        WhileLoop(..) | ElementsLoop(..) | CursorLoop(..) => {}
+      }
+      check_loop_iteration_end(mut symbols, mut axioms, mut unit_diagnostics, mut body_path, model, tree_table, allowed, body_spec, active_loop: active_loop.copy(), moment: diagnostics.Moment.AfterIteration)
+      mut body_path.stop()
+    } else {
+      mut lexical.truncate(to_depth: saved_depth)
+    }
+    let break_exits = mut step_path.catch_break_body(own body_path)
+    if break_exits is Some(break_exit) {
+      collect_spent_resources(after: break_exit.store.ledger, before: entry_ledger, out: mut spent_resources)
+    }
+  }
+
+  finalize_normal_exit_path(
+    mut symbols, mut axioms, mut unit_diagnostics, mut normal_exit_path, mut lexical, model, tree_table, allowed,
+    body_spec, loop_kind, header, split, changed_places, changed_ghosts, entry_ledger, saved_depth,
+    body, body_path_lived, mut spent_resources,
+  )
+
+  if step_path.is_live() {
+    if loop_info.schedule is Concurrent {
+      havoc_loop_places_and_ghosts(mut symbols, mut axioms, mut step_path, model, tree_table, body_spec, allowed, changed_places, changed_ghosts)
+    }
+    for local in changed_locals {
+      let bound_opt = match step_path.view_store() {
+        Some(store) => store.read_local(local)
+        None => None
+      }
+      if bound_opt is Some(bound) {
+        assume_valid(mut symbols, mut axioms, mut step_path, model, tree_table, body_spec.scope, value_type: bound.value_type, term: bound.term)
+      }
+    }
+    if !split.costs.is_empty() {
+      let break_valuation_opt = match step_path.view_store() {
+        Some(store) => Some(store.valuation.copy())
+        None => None
+      }
+      if break_valuation_opt is Some(break_valuation) {
+        let break_potential_after = sum_valuation_potential(mut symbols, mut axioms, mut step_path, model, tree_table, scope: body_spec.scope, valuation: break_valuation, locals: changed_locals)
+        check_cost_clauses(mut symbols, mut axioms, mut step_path, model, tree_table, allowed, env: loop_spec_env(body_spec, break_valuation), costs: split.costs, kind: CostCheckKind.LoopCost(loop_origin: loop_info.origin, moment: diagnostics.Moment.WhereLeft), entry_ledger: entry_ledger, potential_before: entry_potential, potential_after: break_potential_after)
+      }
+    }
+    reset_and_charge_loop_summary(mut symbols, mut axioms, mut step_path, model, body_spec, entry_ledger, costs: split.costs, spent_resources: spent_resources)
+  }
+
+  let step_guard = mut symbols.declare_fresh("loop.step", sort: logic.bool_sort())
+  mut path.join_branches(mut symbols, condition: step_guard, then_path: own step_path, else_path: own normal_exit_path)
+  mut path.set_visited(outer_visited)
+}
+
+fn verify_while_loop(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, loop_info: tree.Loop, condition: tree.Expr, body: tree.Block, has_implicit_measure: Bool,
+)
+  uses Panic, RunForever
+{
+  verify_inductive_loop(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, loop_info, loop_kind: LoopKind.WhileLoop(condition: condition.copy(), has_implicit_measure: has_implicit_measure), body: body)
+}
+
+fn verify_for_loop(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, loop_info: tree.Loop, pattern: tree.Pattern, iteration: tree.Iteration, body: tree.Block,
+)
+  uses Panic, RunForever
+{
+  let loop_kind = match iteration {
+    IntegerRange(start, stop, is_inclusive) => LoopKind.RangeLoop(start: start.copy(), stop: stop.copy(), is_inclusive: is_inclusive, pattern: pattern.copy())
+    Elements(count, position, element, collection, mode) => LoopKind.ElementsLoop(count: count.copy(), position: position.copy(), element: element.copy(), collection: collection.copy(), mode: mode, pattern: pattern.copy())
+    Cursor(cursor, next, next_origin) => LoopKind.CursorLoop(cursor: cursor.copy(), next: next.copy(), next_origin: next_origin, pattern: pattern.copy())
+  }
+  verify_inductive_loop(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, loop_info, loop_kind: loop_kind, body: body)
+}

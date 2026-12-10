@@ -1,0 +1,2427 @@
+use prover.encoding
+use prover.logic
+use prover.tree
+use standard.math
+use standard_library.well_known
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type SpecEnv(
+  scope: TypeScope,
+  entry: Valuation,
+  current: Valuation,
+  ghosts: GhostScope,
+)
+
+fn SpecEnv.at(
+  scope: TypeScope,
+  valuation: Valuation,
+  ghosts: GhostScope = empty_ghost_scope(),
+) -> SpecEnv {
+  SpecEnv(scope: scope.copy(), entry: valuation.copy(), current: valuation.copy(), ghosts: ghosts.copy())
+}
+
+fn SpecEnv.with_current(self, current: Valuation) -> SpecEnv {
+  SpecEnv(scope: self.scope.copy(), entry: self.entry.copy(), current: current.copy(), ghosts: self.ghosts.copy())
+}
+
+fn formula_when_holds(
+  scope: TypeScope,
+  interface_table: interface.InterfaceTable,
+  conditions: List[types.BoundCondition],
+) -> Bool
+  uses Panic, RunForever
+{
+  if conditions.is_empty() {
+    return true
+  }
+  let substituted = types.substitute_condition(scope.substitution, conditions)
+  match interface.decide_condition(interface_table, scope.bounds, condition: substituted) {
+    Ok(Some(remaining)) => remaining.is_empty()
+    Ok(None) | Err(_) => false
+  }
+}
+
+fn denote_constant_root(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  scope: TypeScope,
+  constant: names.DefinitionId,
+  substitution: types.Substitution,
+  value_type: types.Type,
+) -> encoding.TypedTerm
+  uses Panic, RunForever
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let combined_substitution = types.substitute_substitution(scope.substitution, inner: substitution)
+  let type_arguments = types.list_arguments(combined_substitution).map(fn(binding) { binding.argument.copy() })
+  let resolved_type = substitute_type(scope, model.tables.interface_table, value_type)
+  let interned_arguments = mut symbols.arena.intern_arguments(type_arguments)
+  let symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.Constant(constant, type_arguments: own interned_arguments),
+  )
+  let sort = encoding.sort_of(mut symbols.arena, resolved_type)
+  mut symbols.declare_constant(symbol, sort)
+  mut axioms.enqueue_constant(
+    arguments: type_arguments,
+    axiom: ConstantAxiom(
+      symbol,
+      home: scope.home,
+      bounds: scope.bounds.copy(),
+      constant,
+      substitution: own combined_substitution,
+      value_type: resolved_type.copy(),
+    ),
+  )
+  encoding.TypedTerm(value_type: own resolved_type, term: mut symbols.arena.symbol_term(symbol))
+}
+
+fn extract_call_type_arguments(
+  interface_table: interface.InterfaceTable,
+  callee: names.DefinitionId,
+  substitution: types.Substitution,
+) -> List[types.Argument] {
+  match find_signature_in_interface(interface_table, callee) {
+    Some(signature) => {
+      var arguments: List[types.Argument] = []
+      for generic in signature.generics {
+        if types.find_argument(generic.generic, substitution) is Some(argument) {
+          mut arguments.push(argument.copy())
+        }
+      }
+      arguments
+    }
+    None => types.list_arguments(substitution).map(fn(binding) { binding.argument.copy() })
+  }
+}
+
+fn resolve_pure_call_symbol(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  scope: TypeScope,
+  resolved: ResolvedCall,
+  arg_types: List[types.Type],
+  result_type: types.Type,
+) -> logic.Symbol
+  uses Panic, RunForever
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let is_sequence_index = match resolved.trait_method {
+    Some((method_id, _)) =>
+      names.is_well_known_method(well_known.Method.IndexAt, method_id)
+        && arg_types.length() == 2
+        && types.is_well_known(well_known.Item.Sequence, types.erase_views(arg_types[0]))
+    None => false
+  }
+  let (callee_id, type_arguments) = if is_sequence_index {
+    (
+      names.make_well_known_method_id(well_known.Method.IndexAt),
+      [types.Argument.Type(value: types.erase_views(arg_types[0]))],
+    )
+  } else {
+    (
+      resolved.callee,
+      extract_call_type_arguments(model.tables.interface_table, resolved.callee, resolved.substitution),
+    )
+  }
+  let interned_arguments = mut symbols.arena.intern_arguments(type_arguments)
+  let symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.Function(callee: callee_id, type_arguments: own interned_arguments),
+  )
+  if encoding.find_symbol_signature(mut symbols.arena, symbol) is None {
+    var input_sorts: List[logic.Sort] = List.with_capacity(arg_types.length())
+    for arg_type in arg_types {
+      mut input_sorts.push(encoding.sort_of(mut symbols.arena, arg_type))
+    }
+    let output_sort = encoding.sort_of(mut symbols.arena, result_type)
+    mut symbols.declare_function(symbol, inputs: input_sorts, output: output_sort)
+  }
+  if may_emit_callee_axiom(model.tables.declaration_table, model.recursion, home: scope.home, callee: resolved.callee) {
+    mut axioms.enqueue_callee(
+      CalleeAxiom(
+        symbol,
+        home: scope.home,
+        bounds: scope.bounds.copy(),
+        clauses: resolved.clauses.copy(),
+        arg_types: arg_types.copy(),
+        result_type: result_type.copy(),
+      ),
+    )
+  }
+  if resolved.impl_definition is Some(impl_definition) {
+    let impl_interface = interface.read_impl_interface(model.tables.interface_table, impl_definition)
+    let impl_scope = TypeScope(
+      home: scope.home,
+      source: scope.source,
+      substitution: resolved.substitution.copy(),
+      bounds: scope.bounds.copy(),
+    )
+    let trait_reference = substitute_trait_in_scope(impl_scope, model.tables.interface_table, impl_interface.trait)
+    let value_type = substitute_type(impl_scope, model.tables.interface_table, impl_interface.for_type)
+    mut axioms.enqueue_trait_laws(
+      TraitLawAxiom(
+        home: scope.home,
+        bounds: scope.bounds.copy(),
+        impl_definition: Some(impl_definition),
+        trait_reference: own trait_reference,
+        value_type: own value_type,
+      ),
+    )
+  }
+  symbol
+}
+
+fn find_string_model_term(
+  symbols: mut SymbolTable,
+  model: ProgramModel,
+  string_type: types.Type,
+  value: logic.Term,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let resolved = types.erase_views(string_type)
+  if !types.is_well_known(well_known.Item.String, resolved) {
+    return None
+  }
+  let model_trait = types.make_trait_reference(names.make_well_known_id(well_known.Item.Model), arguments: [])
+  let evidence = match interface.resolve_evidence(
+    model.tables.interface_table,
+    types.Substitution.default(),
+    resolved,
+    model_trait,
+    evidence: types.Evidence.Bound,
+  ) {
+    Ok(resolved_evidence) => own resolved_evidence
+    Err(_) => return None
+  }
+  let impl_definition = match evidence {
+    Impl(impl: impl_id, ..) | DerivedForView(viewed_impl: impl_id, ..) => impl_id
+    Bound | DerivedForTuple(..) => return None
+  }
+  let method_id = model.member_table.read_impl_method(impl_definition, trait_method: well_known.Method.ModelModel)
+  let type_arguments = mut symbols.arena.intern_arguments(
+    extract_call_type_arguments(model.tables.interface_table, callee: method_id, substitution: types.Substitution.default()),
+  )
+  let symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.Function(callee: method_id, type_arguments: own type_arguments),
+  )
+  let byte_type = types.make_primitive(language.Primitive.UInt8)
+  let input_sort = encoding.sort_of(mut symbols.arena, resolved)
+  let output_sort = encoding.sort_of(mut symbols.arena, encoding.make_sequence_type(byte_type))
+  mut symbols.declare_function(symbol, inputs: [input_sort], output: output_sort)
+  Some(mut symbols.arena.apply(symbol, arguments: [value]))
+}
+
+fn assume_literal_facts(
+  symbols: mut SymbolTable,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  value_type: types.Type,
+  literal: language.Literal,
+  term: logic.Term,
+)
+  uses Panic, RunForever
+{
+  let resolved = types.erase_views(value_type)
+  match literal {
+    Text(text) => {
+      if !types.is_well_known(well_known.Item.String, resolved) {
+        return
+      }
+      if find_string_model_term(mut symbols, model, string_type: resolved, value: term) is Some(model_term) {
+        let byte_type = types.make_primitive(language.Primitive.UInt8)
+        let len_term = sequence_length_term(mut symbols.arena, element_type: byte_type, seq_term: model_term)
+        let text_len = mut symbols.arena.integer(math.BigInteger.from(text.length()))
+        mut builder.assume(logic.equal(mut symbols.arena, left: len_term, right: text_len))
+        let max_expanded: UInt64 = 256
+        if text.length() <= max_expanded {
+          for index in 0..text.length() {
+            let index_term = mut symbols.arena.integer(math.BigInteger.from(index))
+            let at_index = sequence_get_term(mut symbols, element_type: byte_type, seq_term: model_term, index_term: index_term)
+            let byte_term = mut symbols.arena.integer(math.BigInteger.from(text.byte(index)))
+            mut builder.assume(logic.equal(mut symbols.arena, left: at_index, right: byte_term))
+          }
+        }
+      }
+    }
+    Elements(items) => {
+      if collection_model_term(mut symbols.arena, model.tables, value_type: resolved, value: term)
+        is Some((element_type, model_term))
+      {
+        let len_term = sequence_length_term(mut symbols.arena, element_type, seq_term: model_term)
+        let items_len = mut symbols.arena.integer(math.BigInteger.from(items.length()))
+        mut builder.assume(logic.equal(mut symbols.arena, left: len_term, right: items_len))
+        for index, item in items.enumerate() {
+          let index_term = mut symbols.arena.integer(math.BigInteger.from(index))
+          let at_index = sequence_get_term(mut symbols, element_type, seq_term: model_term, index_term: index_term)
+          let item_term = eval_literal(mut symbols.arena, literal: item, value_type: element_type)
+          assume_literal_facts(mut symbols, mut builder, model, value_type: element_type, literal: item, term: item_term)
+          mut builder.assume(logic.equal(mut symbols.arena, left: at_index, right: item_term))
+        }
+      }
+    }
+  }
+}
+
+fn match_text_constant(
+  symbols: mut SymbolTable,
+  model: ProgramModel,
+  value_type: types.Type,
+  term: logic.Term,
+  text: String,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let resolved = types.erase_views(value_type)
+  let byte_type = types.make_primitive(language.Primitive.UInt8)
+  let model_opt = if types.is_well_known(well_known.Item.String, resolved) {
+    find_string_model_term(mut symbols, model, string_type: resolved, value: term)
+  } else {
+    match collection_model_term(mut symbols.arena, model.tables, value_type: resolved, value: term) {
+      Some((_, model_term)) => Some(model_term)
+      None => None
+    }
+  }
+  let Some(model_term) = model_opt else {
+    return None
+  }
+  let model_len = sequence_length_term(mut symbols.arena, element_type: byte_type, seq_term: model_term)
+  let text_len = mut symbols.arena.integer(math.BigInteger.from(text.length()))
+  var conjuncts: List[logic.Term] = [logic.equal(mut symbols.arena, left: model_len, right: text_len)]
+  for index in 0..text.length() {
+    let index_term = mut symbols.arena.integer(math.BigInteger.from(index))
+    let at_index = sequence_get_term(mut symbols, element_type: byte_type, seq_term: model_term, index_term: index_term)
+    let byte_term = mut symbols.arena.integer(math.BigInteger.from(text.byte(index)))
+    mut conjuncts.push(logic.equal(mut symbols.arena, left: at_index, right: byte_term))
+  }
+  Some(logic.conjunction(mut symbols.arena, conjuncts))
+}
+
+fn denote_pattern_constant(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  scope: TypeScope,
+  value_type: types.Type,
+  constant: tree.PatternConstant,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  match constant {
+    BooleanConstant(value) => logic.boolean(value)
+    IntegerConstant(value) => mut symbols.arena.integer(value.copy())
+    StringConstant(text) => {
+      let literal = language.Literal.Text(text: text.copy())
+      let term = eval_literal(mut symbols.arena, literal: literal.copy(), value_type: value_type)
+      assume_literal_facts(mut symbols, mut builder, model, value_type, literal, term)
+      term
+    }
+    NamedConstant(definition) => denote_constant_root(
+      mut symbols, mut axioms, model, scope, constant: definition, substitution: types.Substitution.default(), value_type: value_type,
+    ).term
+  }
+}
+
+fn denote_range_bound(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  scope: TypeScope,
+  value_type: types.Type,
+  bound: tree.RangeBound,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  match bound {
+    IntegerBound(value) => mut symbols.arena.integer(value.copy())
+    ConstantBound(constant) => denote_constant_root(
+      mut symbols, mut axioms, model, scope, constant, substitution: types.Substitution.default(), value_type: value_type,
+    ).term
+  }
+}
+
+fn dereference_pattern_scrutinee(
+  symbols: mut SymbolTable,
+  model: ProgramModel,
+  scope: TypeScope,
+  pattern: tree.Pattern,
+  scrutinee: encoding.TypedTerm,
+) -> encoding.TypedTerm
+  uses Panic, RunForever
+{
+  match pattern.kind {
+    Variant(..) | Record(_) | Tuple(_) | Literal(_) | Range(..) | EqualTo(..) if types.is_mut(scrutinee.value_type) => {
+      let inner_type = types.strip_mut(scrutinee.value_type).copy()
+      read_projection(
+        mut symbols,
+        current: scope.home,
+        tables: model.tables,
+        base: scrutinee,
+        projection: EvaluatedProjection.Deref(value_type: own inner_type),
+      )
+    }
+    _ => scrutinee.copy()
+  }
+}
+
+fn match_projected_pattern(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  base: encoding.TypedTerm,
+  projection: EvaluatedProjection,
+  sub_pattern: tree.Pattern,
+  condition: mut logic.Term,
+  valuation: mut Valuation,
+)
+  uses Panic, RunForever
+{
+  let projected = read_projection(mut symbols, current: env.scope.home, tables: model.tables, base: base, projection: projection)
+  let (sub_condition, sub_valuation) = match_pattern(
+    mut symbols, mut axioms, mut builder, model, env: env.with_current(valuation), scrutinee: projected, pattern: sub_pattern,
+  )
+  condition = logic.and(mut symbols.arena, left: condition, right: sub_condition)
+  valuation = own sub_valuation
+}
+
+fn match_pattern(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  scrutinee: encoding.TypedTerm,
+  pattern: tree.Pattern,
+) -> (logic.Term, Valuation)
+  uses Panic, RunForever
+{
+  let matched = dereference_pattern_scrutinee(mut symbols, model, env.scope, pattern, scrutinee)
+  match pattern.kind {
+    Wildcard => (logic.true_term(), env.current.copy())
+    Bind(local, ..) => {
+      let bound_type = substitute_type(env.scope, model.tables.interface_table, pattern.pattern_type)
+      var next_valuation = env.current.copy()
+      mut next_valuation.bind_local(local, value_type: bound_type, term: matched.term)
+      (logic.true_term(), own next_valuation)
+    }
+    Variant(variant, fields) => {
+      let tested = encoding.test_variant(
+        mut symbols.arena,
+        current: env.scope.home,
+        declaration_table: model.tables.declaration_table,
+        interface_table: model.tables.interface_table,
+        value_type: matched.value_type,
+        variant: variant,
+        term: matched.term,
+      )
+      if tested.term == logic.false_term() {
+        return (logic.false_term(), env.current.copy())
+      }
+      var condition = tested.term
+      var next_valuation = env.current.copy()
+      for field_pattern in fields {
+        let field_type = substitute_type(env.scope, model.tables.interface_table, field_pattern.pattern.pattern_type)
+        match_projected_pattern(
+          mut symbols, mut axioms, mut builder, model, env, base: matched, projection: EvaluatedProjection.VariantField(variant, field: field_pattern.field, value_type: own field_type), sub_pattern: field_pattern.pattern, condition: mut condition, valuation: mut next_valuation,
+        )
+      }
+      (condition, own next_valuation)
+    }
+    Record(fields) => {
+      var condition = logic.true_term()
+      var next_valuation = env.current.copy()
+      for field_pattern in fields {
+        let field_type = substitute_type(env.scope, model.tables.interface_table, field_pattern.pattern.pattern_type)
+        match_projected_pattern(
+          mut symbols, mut axioms, mut builder, model, env, base: matched, projection: EvaluatedProjection.Field(field: field_pattern.field, value_type: own field_type), sub_pattern: field_pattern.pattern, condition: mut condition, valuation: mut next_valuation,
+        )
+      }
+      (condition, own next_valuation)
+    }
+    Tuple(elements) => {
+      var condition = logic.true_term()
+      var next_valuation = env.current.copy()
+      for index, element_pattern in elements.enumerate() {
+        let element_type = substitute_type(env.scope, model.tables.interface_table, element_pattern.pattern_type)
+        match_projected_pattern(
+          mut symbols, mut axioms, mut builder, model, env, base: matched, projection: EvaluatedProjection.TupleElement(index, value_type: own element_type), sub_pattern: element_pattern, condition: mut condition, valuation: mut next_valuation,
+        )
+      }
+      (condition, own next_valuation)
+    }
+    Literal(constant) => {
+      let constant_term = denote_pattern_constant(
+        mut symbols, mut axioms, mut builder, model, env.scope, value_type: matched.value_type, constant: constant,
+      )
+      let eq_term = eval_comparison(
+        mut symbols.arena, comparison: language.Comparison.Equal, operand_type: matched.value_type, left: matched.term, right: constant_term,
+      )
+      (eq_term, env.current.copy())
+    }
+    Range(start, stop, is_inclusive) => {
+      let low_term = denote_range_bound(mut symbols, mut axioms, model, env.scope, value_type: matched.value_type, bound: start)
+      let high_term = denote_range_bound(mut symbols, mut axioms, model, env.scope, value_type: matched.value_type, bound: stop)
+      let low_check = eval_comparison(
+        mut symbols.arena, comparison: language.Comparison.GreaterEqual, operand_type: matched.value_type, left: matched.term, right: low_term,
+      )
+      let high_cmp = if is_inclusive { language.Comparison.LessEqual } else { language.Comparison.Less }
+      let high_check = eval_comparison(
+        mut symbols.arena, comparison: high_cmp, operand_type: matched.value_type, left: matched.term, right: high_term,
+      )
+      (logic.and(mut symbols.arena, left: low_check, right: high_check), env.current.copy())
+    }
+    EqualTo(value, equal) => {
+      if value is StringConstant(text) && equal.target is TraitMethod(method, ..) {
+        if names.is_well_known_method(well_known.Method.EqualEqual, method) {
+          if match_text_constant(mut symbols, model, value_type: matched.value_type, term: matched.term, text: text) is Some(text_matched) {
+            return (text_matched, env.current.copy())
+          }
+        }
+      }
+      let constant_term = denote_pattern_constant(
+        mut symbols, mut axioms, mut builder, model, env.scope, value_type: matched.value_type, constant: value,
+      )
+      let eq_term = match resolve_call(model.tables, model.member_table, env.scope, callee: equal) {
+        Some(resolved) => {
+          let symbol = resolve_pure_call_symbol(
+            mut symbols, mut axioms, model, env.scope, resolved, arg_types: [matched.value_type.copy(), matched.value_type.copy()], result_type: types.bool_type(),
+          )
+          mut symbols.arena.apply(symbol, arguments: [matched.term, constant_term])
+        }
+        None => mut builder.fresh_value(mut symbols, label: "equal", value_type: types.bool_type())
+      }
+      (eq_term, env.current.copy())
+    }
+    Alternatives(patterns) => {
+      if patterns.is_empty() {
+        return (logic.false_term(), env.current.copy())
+      }
+      var overall_condition = logic.false_term()
+      var prior_failed = logic.true_term()
+      var branch_guards: List[logic.Term] = []
+      var branch_valuations: List[Valuation] = []
+      for alternative in patterns
+        invariant branch_guards.length() == branch_valuations.length()
+      {
+        if prior_failed == logic.false_term() {
+          break
+        }
+        let (alt_condition, alt_valuation) = match_pattern(
+          mut symbols, mut axioms, mut builder, model, env, scrutinee: matched, pattern: alternative,
+        )
+        let taken_condition = logic.and(mut symbols.arena, left: prior_failed, right: alt_condition)
+        overall_condition = logic.or(mut symbols.arena, left: overall_condition, right: alt_condition)
+        if taken_condition != logic.false_term() {
+          mut branch_guards.push(taken_condition)
+          mut branch_valuations.push(own alt_valuation)
+        }
+        prior_failed = logic.and(mut symbols.arena, left: prior_failed, right: logic.not(mut symbols.arena, alt_condition))
+      }
+      let merged_valuation = if branch_valuations.is_empty() {
+        env.current.copy()
+      } else if branch_valuations.length() == 1 {
+        branch_valuations[0].copy()
+      } else {
+        var accumulator = branch_valuations[branch_valuations.length() - 1].copy()
+        var index = branch_valuations.length() - 1
+        while index > 0
+          invariant index <= branch_valuations.length() - 1
+          decreases index
+        {
+          index -= 1
+          accumulator = merge_valuations(
+            mut symbols.arena,
+            condition: branch_guards[index],
+            then_valuation: branch_valuations[index],
+            else_valuation: accumulator,
+          )
+        }
+        own accumulator
+      }
+      (overall_condition, own merged_valuation)
+    }
+  }
+}
+
+fn find_collection_element(interface_table: interface.InterfaceTable, resolved: types.Type) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  if types.find_specification_sequence_element(resolved) is Some(element) {
+    return Some(element.copy())
+  }
+  match resolved {
+    Array(element, ..) | Storage(element) => Some(element.copy())
+    Declared(definition, arguments) if arguments.length() == 1 => match arguments[0] {
+      Type(element) =>
+        if implements_sequence_model(interface_table, resolved, definition, element) {
+          Some(element.copy())
+        } else {
+          None
+        }
+      Value(_) => None
+    }
+    _ => None
+  }
+}
+
+fn has_direct_type_invariants(
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  resolved: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  let is_hidden = encoding.is_hidden_type(
+    current: scope.home,
+    declaration_table: model.tables.declaration_table,
+    interface_table: model.tables.interface_table,
+    value_type: resolved,
+  )
+  if !is_hidden && resolved is Declared(definition, arguments) {
+    if tree_table.find_source_type_clauses(
+      model.tables.interface_table, model.tables.declaration_table, model.member_table, type_definition: definition,
+    ) is Some(clauses) {
+      let type_interface = interface.read_type_interface(model.tables.interface_table, definition)
+      let type_scope = TypeScope(
+        home: scope.home,
+        source: scope.source,
+        substitution: types.make_substitution(type_interface.type_generics, arguments),
+        bounds: callee_bounds_of(model.tables.interface_table, definition),
+      )
+      for requirement in clauses.invariants {
+        if formula_when_holds(type_scope, model.tables.interface_table, requirement.clause.when) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fn has_type_invariants_walk(
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  visited: Set[types.Type],
+  value_type: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  let resolved = types.erase_views(substitute_type(scope, model.tables.interface_table, value_type))
+  if visited.contains(resolved) {
+    return false
+  }
+  var next_visited = visited.copy()
+  mut next_visited.insert(resolved.copy())
+  if has_direct_type_invariants(model, tree_table, scope, resolved: resolved) {
+    return true
+  }
+  if find_collection_element(model.tables.interface_table, resolved) is Some(element_type) {
+    if has_type_invariants_walk(model, tree_table, scope, visited: next_visited, value_type: element_type) {
+      return true
+    }
+  }
+  if encoding.find_constructors(scope.home, model.tables.declaration_table, model.tables.interface_table, value_type: resolved)
+    is Some(shapes)
+  {
+    for shape in shapes {
+      for field in shape.fields {
+        if has_type_invariants_walk(model, tree_table, scope, visited: next_visited, value_type: field.field_type) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fn has_type_invariants(
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  value_type: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  has_type_invariants_walk(model, tree_table, scope, visited: Set.with_capacity(4), value_type: value_type)
+}
+
+fn make_validity_formula_walk(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  visited: Set[types.Type],
+  value_type: types.Type,
+  term: logic.Term,
+  is_goal: Bool,
+  include_ranges: Bool,
+) -> Option[Formula]
+  uses Panic, RunForever
+{
+  let resolved = types.erase_views(substitute_type(scope, model.tables.interface_table, value_type))
+  if visited.contains(resolved) {
+    return None
+  }
+  var next_visited = visited.copy()
+  mut next_visited.insert(resolved.copy())
+  var builder = FormulaBuilder.create()
+  var conjuncts: List[logic.Term] = []
+  if include_ranges {
+    let range_fact = encoding.make_in_range(mut symbols.arena, resolved, term)
+    if range_fact != logic.true_term() {
+      mut conjuncts.push(range_fact)
+    }
+  }
+  let is_hidden = encoding.is_hidden_type(
+    current: scope.home,
+    declaration_table: model.tables.declaration_table,
+    interface_table: model.tables.interface_table,
+    value_type: resolved,
+  )
+  if !is_hidden && resolved is Declared(definition, arguments) {
+    if tree_table.find_source_type_clauses(
+      model.tables.interface_table, model.tables.declaration_table, model.member_table, type_definition: definition,
+    ) is Some(clauses) {
+      let type_interface = interface.read_type_interface(model.tables.interface_table, definition)
+      let type_source = interface.find_form_source(
+        model.tables.interface_table, model.tables.declaration_table, model.member_table, definition,
+      ).unwrap_or(definition)
+      let type_scope = TypeScope(
+        home: scope.home,
+        source: type_source,
+        substitution: types.make_substitution(type_interface.type_generics, arguments),
+        bounds: callee_bounds_of(model.tables.interface_table, definition),
+      )
+      var self_valuation = Valuation.empty()
+      mut self_valuation.bind_local(core.Local.SelfLocal, value_type: resolved.copy(), term: term)
+      let type_env = SpecEnv.at(scope: type_scope, valuation: self_valuation)
+      for requirement in clauses.invariants {
+        if formula_when_holds(type_env.scope, model.tables.interface_table, requirement.clause.when) {
+          let denoted = denote_formula(mut symbols, mut axioms, model, env: type_env, formula: requirement.clause)
+          if denoted.term != logic.true_term() {
+            let inv_term = mut builder.absorb(own denoted)
+            mut conjuncts.push(inv_term)
+          }
+        }
+      }
+    }
+  }
+  if collection_model_term(mut symbols.arena, model.tables, value_type: resolved, value: term)
+    is Some((element_type, model_term))
+  {
+    let elem_include_ranges = include_ranges && encoding.find_bounds(types.erase_views(element_type)) is Some(_)
+    if elem_include_ranges || has_type_invariants(model, tree_table, scope, value_type: element_type) {
+      let index_symbol = mut symbols.make_fresh_symbol("valid.index")
+      let index_term = mut symbols.arena.symbol_term(index_symbol)
+      let element_term = sequence_get_term(mut symbols, element_type, seq_term: model_term, index_term: index_term)
+      if make_validity_formula_walk(
+        mut symbols,
+        mut axioms,
+        model,
+        tree_table,
+        scope,
+        visited: next_visited,
+        value_type: element_type,
+        term: element_term,
+        is_goal: is_goal,
+        include_ranges: elem_include_ranges,
+      ) is Some(element_valid) {
+        let closed_element = if is_goal {
+          element_valid.close_as_goal(mut symbols.arena)
+        } else {
+          element_valid.close(mut symbols.arena)
+        }
+        let element_conclusion = if !is_goal && has_type_invariants(model, tree_table, scope, value_type: element_type) {
+          let elem_atom = valid_predicate_term(mut symbols.arena, value_type: element_type, term: element_term)
+          logic.and(mut symbols.arena, left: elem_atom, right: closed_element.term)
+        } else {
+          closed_element.term
+        }
+        let length_term = sequence_length_term(mut symbols.arena, element_type, seq_term: model_term)
+        let lower = logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: index_term)
+        let upper = logic.less(mut symbols.arena, left: index_term, right: length_term)
+        let in_bounds = logic.and(mut symbols.arena, left: lower, right: upper)
+        let body = logic.implies(mut symbols.arena, premise: in_bounds, conclusion: element_conclusion)
+        let bound_var = logic.BoundVariable(symbol: index_symbol, sort: logic.int_sort())
+        mut conjuncts.push(logic.make_forall(mut symbols.arena, variables: [bound_var], body: body, trigger: [element_term]))
+      } else if !is_goal && has_type_invariants(model, tree_table, scope, value_type: element_type) {
+        let elem_atom = valid_predicate_term(mut symbols.arena, value_type: element_type, term: element_term)
+        let length_term = sequence_length_term(mut symbols.arena, element_type, seq_term: model_term)
+        let lower = logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: index_term)
+        let upper = logic.less(mut symbols.arena, left: index_term, right: length_term)
+        let in_bounds = logic.and(mut symbols.arena, left: lower, right: upper)
+        let body = logic.implies(mut symbols.arena, premise: in_bounds, conclusion: elem_atom)
+        let bound_var = logic.BoundVariable(symbol: index_symbol, sort: logic.int_sort())
+        mut conjuncts.push(logic.make_forall(mut symbols.arena, variables: [bound_var], body: body, trigger: [element_term]))
+      }
+    }
+  }
+  if encoding.find_constructors(scope.home, model.tables.declaration_table, model.tables.interface_table, value_type: resolved)
+    is Some(shapes)
+  {
+    for shape in shapes {
+      let guard = match shape.variant {
+        Some(variant_index) => encoding.test_variant(
+          mut symbols.arena,
+          current: scope.home,
+          declaration_table: model.tables.declaration_table,
+          interface_table: model.tables.interface_table,
+          value_type: resolved,
+          variant: variant_index,
+          term: term,
+        ).term
+        None => logic.true_term()
+      }
+      if guard == logic.false_term() {
+        continue
+      }
+      for field in shape.fields {
+        if !include_ranges && !has_type_invariants(model, tree_table, scope, value_type: field.field_type) {
+          continue
+        }
+        let selected = encoding.select_field(
+          mut symbols.arena,
+          current: scope.home,
+          declaration_table: model.tables.declaration_table,
+          interface_table: model.tables.interface_table,
+          value_type: resolved,
+          variant: shape.variant,
+          field: field.field,
+          term: term,
+        )
+        if make_validity_formula_walk(
+          mut symbols,
+          mut axioms,
+          model,
+          tree_table,
+          scope,
+          visited: next_visited,
+          value_type: field.field_type,
+          term: selected,
+          is_goal: is_goal,
+          include_ranges: include_ranges,
+        ) is Some(field_valid) {
+          if guard == logic.true_term() {
+            let field_term = mut builder.absorb(own field_valid)
+            mut conjuncts.push(field_term)
+          } else {
+            let field_term = field_valid.term
+            absorb_guarded(mut symbols, mut builder, guard: guard, branch: own field_valid)
+            mut conjuncts.push(logic.implies(mut symbols.arena, premise: guard, conclusion: field_term))
+          }
+        }
+      }
+    }
+  }
+  if conjuncts.is_empty() {
+    None
+  } else {
+    Some(builder.finish(logic.conjunction(mut symbols.arena, conjuncts)))
+  }
+}
+
+fn valid_predicate_term(arena: mut logic.Arena, value_type: types.Type, term: logic.Term) -> logic.Term {
+  let type_id = mut arena.intern_type(types.erase_views(value_type))
+  let symbol = mut arena.intern_symbol(logic.SymbolNode.ForType(kind: logic.TypeSymbolKind.Valid, value_type: type_id))
+  mut arena.apply(symbol, arguments: [term])
+}
+
+fn make_validity_formula(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  value_type: types.Type,
+  term: logic.Term,
+) -> Option[Formula]
+  uses Panic, RunForever
+{
+  make_validity_formula_walk(
+    mut symbols,
+    mut axioms,
+    model,
+    tree_table,
+    scope,
+    visited: Set.with_capacity(4),
+    value_type: value_type,
+    term: term,
+    is_goal: false,
+    include_ranges: true,
+  )
+}
+
+fn make_invariant_formula(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  value_type: types.Type,
+  term: logic.Term,
+) -> Option[Formula]
+  uses Panic, RunForever
+{
+  make_validity_formula_walk(
+    mut symbols,
+    mut axioms,
+    model,
+    tree_table,
+    scope,
+    visited: Set.with_capacity(4),
+    value_type: value_type,
+    term: term,
+    is_goal: true,
+    include_ranges: false,
+  )
+}
+
+fn make_validity_term(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  value_type: types.Type,
+  term: logic.Term,
+) -> Option[ClosedTerm]
+  uses Panic, RunForever
+{
+  match make_validity_formula(
+    mut symbols,
+    mut axioms,
+    model,
+    tree_table,
+    scope,
+    value_type: value_type,
+    term: term,
+  ) {
+    Some(formula) => Some(formula.close(mut symbols.arena))
+    None => None
+  }
+}
+
+fn declare_finite_method(
+  symbols: mut SymbolTable,
+  method_kind: well_known.Method,
+  type_arguments: List[types.Argument],
+  receiver_type: types.Type,
+  key_type: types.Type,
+  output_sort: logic.Sort,
+  receiver: logic.Term,
+  key: logic.Term,
+) -> logic.Term
+  uses Panic
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let interned_arguments = mut symbols.arena.intern_arguments(type_arguments)
+  let symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.Function(callee: names.make_well_known_method_id(method_kind), type_arguments: own interned_arguments),
+  )
+  let receiver_sort = encoding.sort_of(mut symbols.arena, receiver_type)
+  let key_sort = encoding.sort_of(mut symbols.arena, key_type)
+  mut symbols.declare_function(symbol, inputs: [receiver_sort, key_sort], output: output_sort)
+  mut symbols.arena.apply(symbol, arguments: [receiver, key])
+}
+
+fn assume_extensional_equality(
+  symbols: mut SymbolTable,
+  builder: mut FormulaBuilder,
+  value_type: types.Type,
+  left: logic.Term,
+  right: logic.Term,
+)
+  uses Panic
+{
+  let resolved = types.erase_views(value_type)
+  let Declared(definition, arguments) = resolved else {
+    return
+  }
+  if definition == encoding.sequence_definition() && arguments.length() == 1 {
+    if arguments[0] is Type(element_type) {
+      let index_symbol = mut symbols.make_fresh_symbol("ext.index")
+      let index_term = mut symbols.arena.symbol_term(index_symbol)
+      let left_len = sequence_length_term(mut symbols.arena, element_type, seq_term: left)
+      let right_len = sequence_length_term(mut symbols.arena, element_type, seq_term: right)
+      let same_len = logic.equal(mut symbols.arena, left: left_len, right: right_len)
+      let left_at = sequence_get_term(mut symbols, element_type, seq_term: left, index_term: index_term)
+      let right_at = sequence_get_term(mut symbols, element_type, seq_term: right, index_term: index_term)
+      let in_bounds = logic.and(
+        mut symbols.arena,
+        left: logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: index_term),
+        right: logic.less(mut symbols.arena, left: index_term, right: left_len),
+      )
+      let bound_var = logic.BoundVariable(symbol: index_symbol, sort: logic.int_sort())
+      let same_elements = logic.make_forall(
+        mut symbols.arena,
+        variables: [bound_var],
+        body: logic.implies(mut symbols.arena, premise: in_bounds, conclusion: logic.equal(mut symbols.arena, left: left_at, right: right_at)),
+      )
+      mut builder.assume(
+        logic.implies(
+          mut symbols.arena,
+          premise: logic.and(mut symbols.arena, left: same_len, right: same_elements),
+          conclusion: logic.equal(mut symbols.arena, left, right),
+        ),
+      )
+    }
+    return
+  }
+  let is_finite_map = names.is_well_known(well_known.Item.FiniteMap, definition)
+  let is_finite_set = names.is_well_known(well_known.Item.FiniteSet, definition)
+  if (is_finite_map || is_finite_set) && !arguments.is_empty() && arguments[0] is Type(key_type) {
+    let key_symbol = mut symbols.make_fresh_symbol("ext.key")
+    let key_term = mut symbols.arena.symbol_term(key_symbol)
+    let key_sort = encoding.sort_of(mut symbols.arena, key_type)
+    let contains_method = if is_finite_map {
+      well_known.Method.FiniteMapContainsKey
+    } else {
+      well_known.Method.FiniteSetContains
+    }
+    let has_left = declare_finite_method(
+      mut symbols, method_kind: contains_method, type_arguments: arguments, receiver_type: resolved, key_type: key_type, output_sort: logic.bool_sort(), receiver: left, key: key_term,
+    )
+    let has_right = declare_finite_method(
+      mut symbols, method_kind: contains_method, type_arguments: arguments, receiver_type: resolved, key_type: key_type, output_sort: logic.bool_sort(), receiver: right, key: key_term,
+    )
+    let same_contains = logic.equal(mut symbols.arena, left: has_left, right: has_right)
+    let same_entry = if is_finite_map && arguments.length() == 2 && arguments[1] is Type(entry_type) {
+      let entry_sort = encoding.sort_of(mut symbols.arena, entry_type)
+      let get_left = declare_finite_method(
+        mut symbols, method_kind: well_known.Method.FiniteMapGet, type_arguments: arguments, receiver_type: resolved, key_type: key_type, output_sort: entry_sort, receiver: left, key: key_term,
+      )
+      let get_right = declare_finite_method(
+        mut symbols, method_kind: well_known.Method.FiniteMapGet, type_arguments: arguments, receiver_type: resolved, key_type: key_type, output_sort: entry_sort, receiver: right, key: key_term,
+      )
+      logic.and(
+        mut symbols.arena,
+        left: same_contains,
+        right: logic.implies(mut symbols.arena, premise: has_left, conclusion: logic.equal(mut symbols.arena, left: get_left, right: get_right)),
+      )
+    } else {
+      same_contains
+    }
+    let in_range = encoding.make_in_range(mut symbols.arena, key_type, term: key_term)
+    let bound_var = logic.BoundVariable(symbol: key_symbol, sort: key_sort)
+    let all_same = logic.make_forall(
+      mut symbols.arena,
+      variables: [bound_var],
+      body: logic.implies(mut symbols.arena, premise: in_range, conclusion: same_entry),
+    )
+    mut builder.assume(
+      logic.implies(mut symbols.arena, premise: all_same, conclusion: logic.equal(mut symbols.arena, left, right)),
+    )
+  }
+}
+
+fn eval_applied_spec_function(
+  symbols: mut SymbolTable,
+  builder: mut FormulaBuilder,
+  spec_function: core.SpecificationFunction,
+  arg_terms: List[logic.Term],
+  arg_types: List[types.Type],
+  unconverted_types: List[types.Type],
+) -> Option[logic.Term]
+  uses Panic
+{
+  match spec_function {
+    Log => {
+      if arg_terms.length() != 1 {
+        return None
+      }
+      let arg_term = arg_terms[0]
+      if symbols.arena.read_term(arg_term) is Integer(value) {
+        let bits = if value.sign() <= 0 { 0 } else { value.bit_length() }
+        return Some(mut symbols.arena.integer(math.BigInteger.from(bits)))
+      }
+      let log_term = mut symbols.arena.apply(symbol: logic.integer_log_symbol(), arguments: [arg_term])
+      mut builder.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: log_term))
+      mut builder.assume(
+        logic.implies(
+          mut symbols.arena,
+          premise: logic.less_equal(mut symbols.arena, left: arg_term, right: logic.zero_term()),
+          conclusion: logic.equal(mut symbols.arena, left: log_term, right: logic.zero_term()),
+        ),
+      )
+      mut builder.assume(
+        logic.implies(
+          mut symbols.arena,
+          premise: logic.greater_equal(mut symbols.arena, left: arg_term, right: logic.zero_term()),
+          conclusion: logic.less_equal(mut symbols.arena, left: log_term, right: arg_term),
+        ),
+      )
+      if unconverted_types.length() == 1 {
+        if encoding.find_bounds(unconverted_types[0]) is Some(bounds) {
+          let high_term = mut symbols.arena.integer(bounds.high.copy())
+          let bits_term = mut symbols.arena.integer(math.BigInteger.from(bounds.high.bit_length()))
+          mut builder.assume(
+            logic.implies(
+              mut symbols.arena,
+              premise: logic.less_equal(mut symbols.arena, left: arg_term, right: high_term),
+              conclusion: logic.less_equal(mut symbols.arena, left: log_term, right: bits_term),
+            ),
+          )
+        }
+      }
+      Some(log_term)
+    }
+    Power => {
+      if arg_terms.length() != 2 {
+        return None
+      }
+      let (base_term, exp_term) = (arg_terms[0], arg_terms[1])
+      if symbols.arena.read_term(base_term).copy() is Integer(base_value)
+        && symbols.arena.read_term(exp_term).copy() is Integer(exp_value)
+      {
+        let max_folded: UInt64 = 256
+        if exp_value.sign() >= 0 && exp_value <= math.BigInteger.from(max_folded) {
+          if UInt64.try_from(own exp_value) is Ok(small_exp) {
+            return Some(mut symbols.arena.integer(base_value.power(UInt32.from_integer(small_exp))))
+          }
+        }
+      }
+      Some(mut symbols.arena.apply(symbol: logic.integer_power_symbol(), arguments: [base_term, exp_term]))
+    }
+    CallbackCost(metric) => {
+      if arg_terms.length() != 1 || arg_types.length() != 1 {
+        return None
+      }
+      let sort = encoding.sort_of(mut symbols.arena, arg_types[0])
+      let symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.CallbackCost(metric, sort))
+      let cost_term = mut symbols.arena.apply(symbol, arguments: [arg_terms[0]])
+      let minimum = if metric is Time { logic.one_term() } else { logic.zero_term() }
+      mut builder.assume(logic.less_equal(mut symbols.arena, left: minimum, right: cost_term))
+      Some(cost_term)
+    }
+    CallbackEnsures => {
+      if arg_types.is_empty() {
+        return None
+      }
+      let Function(function_type) = types.erase_views(arg_types[0]) else {
+        return None
+      }
+      var sorts: List[logic.Sort] = [
+        encoding.sort_of(mut symbols.arena, types.Type.Function(function_type: function_type.copy())),
+      ]
+      for parameter in function_type.parameters {
+        let param_sort = encoding.sort_of(mut symbols.arena, parameter.type)
+        mut sorts.push(param_sort)
+        if parameter.mode is Mut {
+          mut sorts.push(param_sort)
+        }
+      }
+      if function_type.return_type != types.unit_type() {
+        mut sorts.push(encoding.sort_of(mut symbols.arena, function_type.return_type))
+      }
+      if arg_terms.length() != sorts.length() {
+        return None
+      }
+      let symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.CallbackEnsures(sorts: own sorts))
+      Some(mut symbols.arena.apply(symbol, arguments: arg_terms.copy()))
+    }
+    Calls => None
+  }
+}
+
+fn close_quantifier_body(
+  symbols: mut SymbolTable,
+  outer_builder: mut FormulaBuilder,
+  inner_builder: own FormulaBuilder,
+  quantifier: language.Quantifier,
+  bound_symbol: logic.Symbol,
+  bound_sort: logic.Sort,
+  premise: logic.Term,
+  body_term: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  var local_existentials = own inner_builder.existentials
+  var local_facts: List[logic.Term] = []
+  var existential_symbols: List[logic.Symbol] = List.with_capacity(local_existentials.length())
+  for existential in local_existentials {
+    mut existential_symbols.push(existential.symbol)
+  }
+  for fact in own inner_builder.facts {
+    let mentions_bound = logic.mentions(symbols.arena, [bound_symbol], term: fact)
+    let mentions_existential = !existential_symbols.is_empty()
+      && logic.mentions(symbols.arena, existential_symbols, term: fact)
+    if !mentions_bound && !mentions_existential {
+      mut outer_builder.assume(fact)
+    } else {
+      mut local_facts.push(fact)
+    }
+  }
+  let bound_var = logic.BoundVariable(symbol: bound_symbol, sort: bound_sort)
+  match quantifier {
+    Forall =>
+      if local_existentials.is_empty() {
+        let full_premise = if local_facts.is_empty() {
+          premise
+        } else {
+          logic.and(mut symbols.arena, left: premise, right: logic.conjunction(mut symbols.arena, local_facts))
+        }
+        logic.make_forall(
+          mut symbols.arena,
+          variables: [bound_var],
+          body: logic.implies(mut symbols.arena, premise: full_premise, conclusion: body_term),
+        )
+      } else {
+        let closed = Formula(term: body_term, existentials: own local_existentials, facts: own local_facts).close(
+          mut symbols.arena,
+        )
+        logic.make_forall(
+          mut symbols.arena,
+          variables: [bound_var],
+          body: logic.implies(mut symbols.arena, premise, conclusion: closed.term),
+        )
+      }
+    Exists => {
+      let closed = Formula(term: body_term, existentials: own local_existentials, facts: own local_facts).close(
+        mut symbols.arena,
+      )
+      mut symbols.arena.exists_term(
+        variables: [bound_var],
+        body: logic.and(mut symbols.arena, left: premise, right: closed.term),
+      )
+    }
+  }
+}
+
+fn eval_quantified_spec(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  quantifier: language.Quantifier,
+  binder: tree.QuantifierBinder,
+  body: tree.Expr,
+  lambdas: List[tree.Body] = [],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let bound_symbol = mut symbols.make_fresh_symbol("quant")
+  let bound_term = mut symbols.arena.symbol_term(bound_symbol)
+  var inner_builder = FormulaBuilder.create()
+  let (bound_sort, premise, inner_valuation) = match binder {
+    OverType(local, value_type) => {
+      let bound_type = substitute_type(env.scope, model.tables.interface_table, value_type)
+      let bound_sort = encoding.sort_of(mut symbols.arena, bound_type)
+      var premises: List[logic.Term] = []
+      let in_range = encoding.make_in_range(mut symbols.arena, bound_type, bound_term)
+      if in_range != logic.true_term() {
+        mut premises.push(in_range)
+      }
+      if has_type_invariants(model, model.tree_table, env.scope, value_type: bound_type) {
+        mut premises.push(valid_predicate_term(mut symbols.arena, value_type: bound_type, term: bound_term))
+      }
+      let range_premise = logic.conjunction(mut symbols.arena, premises)
+      var next_valuation = env.current.copy()
+      mut next_valuation.bind_local(local, value_type: bound_type, term: bound_term)
+      (bound_sort, range_premise, own next_valuation)
+    }
+    OverRange(pattern, start, stop, is_inclusive) => {
+      let Some(start_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: start, lambdas: lambdas) else {
+        return None
+      }
+      let Some(stop_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: stop, lambdas: lambdas) else {
+        return None
+      }
+      let range_type = substitute_type(env.scope, model.tables.interface_table, start.expr_type)
+      let range_premise = encoding.make_in_values(
+        mut symbols.arena, value_type: range_type, term: bound_term, low: start_typed.term, high: stop_typed.term, inclusive: is_inclusive,
+      )
+      let pattern_type = substitute_type(env.scope, model.tables.interface_table, pattern.pattern_type)
+      let (pattern_condition, next_valuation) = match_pattern(
+        mut symbols, mut axioms, mut inner_builder, model, env, scrutinee: encoding.TypedTerm(value_type: own pattern_type, term: bound_term), pattern: pattern,
+      )
+      (logic.int_sort(), logic.and(mut symbols.arena, left: range_premise, right: pattern_condition), own next_valuation)
+    }
+    OverElements(pattern, count, position, element) => {
+      let Some(count_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: count, lambdas: lambdas) else {
+        return None
+      }
+      let count_type = substitute_type(env.scope, model.tables.interface_table, count.expr_type)
+      let range_premise = encoding.make_in_values(
+        mut symbols.arena, value_type: count_type, term: bound_term, low: logic.zero_term(), high: count_typed.term, inclusive: false,
+      )
+      let position_type = substitute_type(env.scope, model.tables.interface_table, position.pattern_type)
+      let (position_condition, position_valuation) = match_pattern(
+        mut symbols, mut axioms, mut inner_builder, model, env, scrutinee: encoding.TypedTerm(value_type: own position_type, term: bound_term), pattern: position,
+      )
+      let position_env = env.with_current(position_valuation)
+      let Some(element_typed) = denote_place(mut symbols, mut axioms, mut inner_builder, model, env: position_env, place: element, lambdas: lambdas) else {
+        return None
+      }
+      let (element_condition, element_valuation) = match_pattern(
+        mut symbols, mut axioms, mut inner_builder, model, env: position_env, scrutinee: element_typed, pattern: pattern,
+      )
+      (
+        logic.int_sort(),
+        logic.conjunction(mut symbols.arena, [range_premise, position_condition, element_condition]),
+        own element_valuation,
+      )
+    }
+  }
+  let body_env = env.with_current(inner_valuation)
+  let body_term = match denote_expr(mut symbols, mut axioms, mut inner_builder, model, env: body_env, expr: body, lambdas: lambdas) {
+    Some(body_typed) => body_typed.term
+    None => mut inner_builder.fresh_value(mut symbols, label: "unknown", value_type: types.bool_type())
+  }
+  Some(
+    close_quantifier_body(
+      mut symbols, mut builder, own inner_builder, quantifier, bound_symbol, bound_sort, premise, body_term,
+    ),
+  )
+}
+
+fn eval_spec_expr_pure(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  expr_type: types.Type,
+  spec: tree.SpecificationExpr,
+  lambdas: List[tree.Body] = [],
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  let resolved_type = substitute_type(env.scope, model.tables.interface_table, expr_type)
+  match spec {
+    Result => env.current.read(LocalKey.ResultSlot)
+    Visited => env.current.read(LocalKey.VisitedSlot)
+    Final(borrow) => {
+      let Some(borrow_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: borrow, lambdas: lambdas) else {
+        return None
+      }
+      let final_typed = read_mut_final(mut symbols.arena, current: env.scope.home, tables: model.tables, borrow: borrow_typed)
+      Some(encoding.TypedTerm(value_type: own resolved_type, term: final_typed.term))
+    }
+    Identical(left, right) => {
+      let Some(left_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: left, lambdas: lambdas) else {
+        return None
+      }
+      let Some(right_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: right, lambdas: lambdas) else {
+        return None
+      }
+      assume_extensional_equality(mut symbols, mut builder, value_type: left_typed.value_type, left: left_typed.term, right: right_typed.term)
+      Some(
+        encoding.TypedTerm(
+          value_type: own resolved_type,
+          term: logic.equal(mut symbols.arena, left: left_typed.term, right: right_typed.term),
+        ),
+      )
+    }
+    Applied(specification_function, arguments, unconverted) => {
+      var arg_terms: List[logic.Term] = List.with_capacity(arguments.length())
+      var arg_types: List[types.Type] = List.with_capacity(arguments.length())
+      for argument in arguments {
+        let Some(arg_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: argument, lambdas: lambdas) else {
+          return None
+        }
+        mut arg_terms.push(arg_typed.term)
+        mut arg_types.push(own arg_typed.value_type)
+      }
+      let unconverted_types = unconverted.map(fn(raw_type) {
+        substitute_type(env.scope, model.tables.interface_table, raw_type)
+      })
+      let applied_term = eval_applied_spec_function(
+        mut symbols, mut builder, spec_function: specification_function, arg_terms: arg_terms, arg_types: arg_types, unconverted_types: unconverted_types,
+      )?
+      Some(encoding.TypedTerm(value_type: own resolved_type, term: applied_term))
+    }
+    MethodCost(metric, method_target) => match method_target.target {
+      TraitMethod(trait: trait_reference, method, self_type, ..) => {
+        let substituted_trait = substitute_trait_in_scope(env.scope, model.tables.interface_table, trait_reference)
+        let substituted_self = substitute_type(env.scope, model.tables.interface_table, self_type)
+        let trait_args = mut symbols.arena.intern_arguments(substituted_trait.trait_arguments)
+        let self_type_id = mut symbols.arena.intern_type(substituted_self)
+        let symbol = mut symbols.arena.intern_symbol(
+          logic.SymbolNode.MethodCost(metric, method, trait_arguments: own trait_args, self_type: self_type_id),
+        )
+        let cost_term = mut symbols.arena.symbol_term(symbol)
+        let minimum = if metric is Time { logic.one_term() } else { logic.zero_term() }
+        mut builder.assume(logic.less_equal(mut symbols.arena, left: minimum, right: cost_term))
+        Some(encoding.TypedTerm(value_type: own resolved_type, term: cost_term))
+      }
+      _ => None
+    }
+    Quantified(quantifier, binder, body) => {
+      let quant_term = eval_quantified_spec(
+        mut symbols, mut axioms, mut builder, model, env, quantifier, binder, body, lambdas,
+      )?
+      Some(encoding.TypedTerm(value_type: own resolved_type, term: quant_term))
+    }
+    GhostCall(function, arguments) => {
+      if function >= env.ghosts.functions.length() {
+        return None
+      }
+      let symbol = env.ghosts.functions[function]
+      var arg_terms: List[logic.Term] = List.with_capacity(arguments.length())
+      for argument in arguments {
+        let Some(arg_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: argument, lambdas: lambdas) else {
+          return None
+        }
+        mut arg_terms.push(arg_typed.term)
+      }
+      Some(encoding.TypedTerm(value_type: own resolved_type, term: mut symbols.arena.apply(symbol, arguments: own arg_terms)))
+    }
+    Ghost(ghost) => env.current.read_ghost(ghost)
+  }
+}
+
+fn denote_place(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  place: tree.Place,
+  lambdas: List[tree.Body] = [],
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  var current = match place.root {
+    Local(local, ..) => match env.current.read_local(local) {
+      Some(bound) => own bound
+      None => return None
+    }
+    Entry(local, ..) => match env.entry.read_local(local) {
+      Some(bound) => own bound
+      None => return None
+    }
+    Constant(constant, substitution, value_type, ..) =>
+      denote_constant_root(mut symbols, mut axioms, model, env.scope, constant, substitution, value_type)
+    Literal(value: literal, literal_type, ..) => {
+      let resolved = substitute_type(env.scope, model.tables.interface_table, literal_type)
+      let term = eval_literal(mut symbols.arena, literal, value_type: resolved)
+      assume_literal_facts(mut symbols, mut builder, model, value_type: resolved, literal: literal, term: term)
+      encoding.TypedTerm(value_type: own resolved, term: term)
+    }
+    Value(expression) => match denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: expression, lambdas: lambdas) {
+      Some(evaluated) => own evaluated
+      None => return None
+    }
+  }
+  for projection in place.projections {
+    let evaluated_projection = match projection {
+      Field(field, value_type) =>
+        EvaluatedProjection.Field(field, value_type: substitute_type(env.scope, model.tables.interface_table, value_type))
+      TupleElement(index, value_type) =>
+        EvaluatedProjection.TupleElement(index, value_type: substitute_type(env.scope, model.tables.interface_table, value_type))
+      VariantField(variant, field, value_type) =>
+        EvaluatedProjection.VariantField(variant, field, value_type: substitute_type(env.scope, model.tables.interface_table, value_type))
+      Deref(value_type) =>
+        EvaluatedProjection.Deref(value_type: substitute_type(env.scope, model.tables.interface_table, value_type))
+      Element(node, index, value_type, origin) => {
+        let Some(index_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: index, lambdas: lambdas) else {
+          return None
+        }
+        EvaluatedProjection.Element(
+          node, index: index_typed.term, value_type: substitute_type(env.scope, model.tables.interface_table, value_type), origin: origin,
+        )
+      }
+      Range(node, start, stop, value_type, origin) => {
+        let Some(start_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: start, lambdas: lambdas) else {
+          return None
+        }
+        let stop_term = match stop {
+          Some(stop_expr) =>
+            match denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: stop_expr, lambdas: lambdas) {
+              Some(stop_typed) => Some(stop_typed.term)
+              None => return None
+            }
+          None => None
+        }
+        EvaluatedProjection.Range(
+          node, start: start_typed.term, stop: stop_term, value_type: substitute_type(env.scope, model.tables.interface_table, value_type), origin: origin,
+        )
+      }
+    }
+    current = read_projection(
+      mut symbols, current: env.scope.home, tables: model.tables, base: current, projection: evaluated_projection,
+    )
+  }
+  Some(own current)
+}
+
+fn denote_value_parameter(
+  arena: mut logic.Arena,
+  substitution: types.Substitution,
+  parameter: names.GenericParameter,
+  visited: mut List[names.GenericParameter],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  if !visited.contains(parameter) {
+    if types.find_argument(parameter, substitution) is Some(Value(replacement)) {
+      mut visited.push(parameter)
+      return match replacement {
+        Known(number) => mut arena.integer(number.copy())
+        ValueParameter(next_param) => denote_value_parameter(mut arena, substitution, next_param, mut visited)
+        ValueVariable(_) => Panic.crash("Prover: undecided value variable")
+      }
+    }
+  }
+  mut arena.symbol_term(mut arena.intern_symbol(logic.SymbolNode.GenericValue(parameter)))
+}
+
+fn absorb_guarded(symbols: mut SymbolTable, target: mut FormulaBuilder, guard: logic.Term, branch: own Formula) {
+  mut target.existentials.append(own branch.existentials)
+  for fact in own branch.facts {
+    mut target.assume(logic.implies(mut symbols.arena, premise: guard, conclusion: fact))
+  }
+}
+
+fn denote_call_expr(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  call: tree.Call,
+  result_type: types.Type,
+  lambdas: List[tree.Body] = [],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let param_args = tree.list_parameter_arguments(call)
+  var arg_terms: List[logic.Term] = List.with_capacity(param_args.length())
+  var arg_types: List[types.Type] = List.with_capacity(param_args.length())
+  for argument in param_args
+    invariant arg_types.length() == arg_terms.length()
+  {
+    let Some(arg_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: argument.value, lambdas: lambdas) else {
+      return None
+    }
+    mut arg_terms.push(arg_typed.term)
+    mut arg_types.push(own arg_typed.value_type)
+  }
+  match call.callee.target {
+    Indirect(callee_expr) => {
+      let Some(callee_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: callee_expr, lambdas: lambdas) else {
+        return None
+      }
+      match types.erase_views(callee_typed.value_type) {
+        Function(function_type) => {
+          let applied = apply_function_value(
+            mut symbols.arena, function_type, callee: callee_typed.term, arguments: arg_terms,
+          )
+          mut builder.assume(encoding.make_in_range(mut symbols.arena, result_type, term: applied))
+          Some(applied)
+        }
+        _ => None
+      }
+    }
+    Intrinsic(operation, type_arguments) => {
+      var explicit_types: List[types.Type] = []
+      for type_argument in type_arguments {
+        if type_argument is Type(raw_type) {
+          mut explicit_types.push(substitute_type(env.scope, model.tables.interface_table, raw_type))
+        }
+      }
+      let op_types = if explicit_types.is_empty() { arg_types.copy() } else { own explicit_types }
+      match operation {
+        Scalar(scalar_op) => Some(
+          eval_scalar_operation(mut symbols, operation: scalar_op, arg_types: op_types, args: arg_terms, result_type: result_type),
+        )
+        Buffer(StorageLength) if arg_terms.length() == 1 =>
+          match collection_model_term(mut symbols.arena, model.tables, value_type: arg_types[0], value: arg_terms[0]) {
+            Some((element_type, model_term)) => Some(sequence_length_term(mut symbols.arena, element_type, seq_term: model_term))
+            None => None
+          }
+        Buffer(StorageModel | ArrayModel) if arg_terms.length() == 1 =>
+          match collection_model_term(mut symbols.arena, model.tables, value_type: arg_types[0], value: arg_terms[0]) {
+            Some((_, model_term)) => Some(model_term)
+            None => None
+          }
+        Buffer(StorageAt) if arg_terms.length() == 2 =>
+          match collection_model_term(mut symbols.arena, model.tables, value_type: arg_types[0], value: arg_terms[0]) {
+            Some((element_type, model_term)) =>
+              Some(sequence_get_term(mut symbols, element_type, seq_term: model_term, index_term: arg_terms[1]))
+            None => None
+          }
+        Buffer(_) | Runtime(_) => None
+      }
+    }
+    Function(..) | TraitMethod(..) | CapabilityMethod(..) => {
+      let Some(resolved) = resolve_call(model.tables, model.member_table, env.scope, callee: call.callee) else {
+        return None
+      }
+      if resolved.trait_method is Some((method_id, _))
+        && names.is_well_known_method(well_known.Method.EqualEqual, method_id)
+        && arg_terms.length() == 2
+        && arg_types.length() == 2
+        && interface.is_structural_equal(model.tables.interface_table, types.erase_views(arg_types[0]))
+      {
+        return Some(
+          logic.equal(mut symbols.arena, left: arg_terms[0], right: arg_terms[1]),
+        )
+      }
+      if resolved.trait_method is Some((method_id, _))
+        && names.is_well_known_method(well_known.Method.ModelModel, method_id)
+        && arg_terms.length() == 1
+        && arg_types.length() == 1
+      {
+        if collection_model_term(mut symbols.arena, model.tables, value_type: arg_types[0], value: arg_terms[0])
+          is Some((_, model_term))
+        {
+          return Some(model_term)
+        }
+      }
+      let symbol = resolve_pure_call_symbol(
+        mut symbols, mut axioms, model, env.scope, resolved, arg_types, result_type,
+      )
+      let applied = mut symbols.arena.apply(symbol, arguments: own arg_terms)
+      mut builder.assume(encoding.make_in_range(mut symbols.arena, result_type, term: applied))
+      Some(applied)
+    }
+  }
+}
+
+fn make_map_literal_facts(
+  symbols: mut SymbolTable,
+  result_type: types.Type,
+  map_term: logic.Term,
+  key_terms: List[logic.Term],
+  value_terms: List[logic.Term],
+) -> List[logic.Term]
+  uses Panic
+  requires key_terms.length() == value_terms.length()
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let Declared(definition, arguments) = result_type else {
+    return []
+  }
+  if !names.is_well_known(well_known.Item.FiniteMap, definition) || arguments.length() != 2 {
+    return []
+  }
+  let Type(key_type) = arguments[0] else {
+    return []
+  }
+  let Type(entry_type) = arguments[1] else {
+    return []
+  }
+  let entry_sort = encoding.sort_of(mut symbols.arena, entry_type)
+  var facts: List[logic.Term] = []
+  let saved_fresh = symbols.next_fresh
+  for index in 0..key_terms.length()
+    invariant symbols.next_fresh == saved_fresh
+  {
+    let has_key = declare_finite_method(
+      mut symbols,
+      method_kind: well_known.Method.FiniteMapContainsKey,
+      type_arguments: arguments,
+      receiver_type: result_type,
+      key_type: key_type,
+      output_sort: logic.bool_sort(),
+      receiver: map_term,
+      key: key_terms[index],
+    )
+    mut facts.push(has_key)
+    var later_keys_differ = logic.true_term()
+    var later = index + 1
+    while later < key_terms.length()
+      invariant later <= key_terms.length()
+      decreases key_terms.length() - later
+    {
+      let same_key = logic.equal(mut symbols.arena, left: key_terms[index], right: key_terms[later])
+      let diff_key = logic.not(mut symbols.arena, same_key)
+      later_keys_differ = logic.and(mut symbols.arena, left: later_keys_differ, right: diff_key)
+      later += 1
+    }
+    if later_keys_differ != logic.false_term() {
+      let got_val = declare_finite_method(
+        mut symbols,
+        method_kind: well_known.Method.FiniteMapGet,
+        type_arguments: arguments,
+        receiver_type: result_type,
+        key_type: key_type,
+        output_sort: entry_sort,
+        receiver: map_term,
+        key: key_terms[index],
+      )
+      let eq_val = logic.equal(mut symbols.arena, left: got_val, right: value_terms[index])
+      let guarded_eq = if later_keys_differ == logic.true_term() {
+        eq_val
+      } else {
+        logic.implies(mut symbols.arena, premise: later_keys_differ, conclusion: eq_val)
+      }
+      mut facts.push(guarded_eq)
+    }
+  }
+  own facts
+}
+
+fn denote_map_aggregate(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  result_type: types.Type,
+  entries: List[tree.MapEntry],
+  lambdas: List[tree.Body] = [],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let Declared(definition, arguments) = result_type else {
+    return None
+  }
+  if !names.is_well_known(well_known.Item.FiniteMap, definition) || arguments.length() != 2 {
+    return None
+  }
+  if !(arguments[0] is Type(_)) || !(arguments[1] is Type(_)) {
+    return None
+  }
+  var key_terms: List[logic.Term] = List.with_capacity(entries.length())
+  var value_terms: List[logic.Term] = List.with_capacity(entries.length())
+  for entry in entries
+    invariant key_terms.length() == value_terms.length()
+  {
+    let Some(key_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: entry.key, lambdas: lambdas) else {
+      return None
+    }
+    let Some(val_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: entry.value, lambdas: lambdas) else {
+      return None
+    }
+    mut key_terms.push(key_typed.term)
+    mut value_terms.push(val_typed.term)
+  }
+  let map_term = mut builder.fresh_value(mut symbols, label: "map", value_type: result_type)
+  for fact in make_map_literal_facts(mut symbols, result_type, map_term, key_terms, value_terms) {
+    mut builder.assume(fact)
+  }
+  Some(map_term)
+}
+
+fn denote_match_expr(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  scrutinees: List[tree.Expr],
+  arms: List[tree.Arm],
+  lambdas: List[tree.Body] = [],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  if arms.is_empty() {
+    return None
+  }
+  var evaluated_scrutinees: List[encoding.TypedTerm] = List.with_capacity(scrutinees.length())
+  for scrutinee in scrutinees {
+    let Some(scrutinee_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: scrutinee, lambdas: lambdas) else {
+      return None
+    }
+    mut evaluated_scrutinees.push(own scrutinee_typed)
+  }
+  var prior_failed = logic.true_term()
+  var arm_guards: List[logic.Term] = []
+  var arm_terms: List[logic.Term] = []
+  for arm in arms
+    invariant arm_guards.length() == arm_terms.length()
+  {
+    if prior_failed == logic.false_term() {
+      break
+    }
+    var arm_builder = FormulaBuilder.create()
+    var arm_env = env.copy()
+    var arm_condition = logic.true_term()
+    let pattern_count = if evaluated_scrutinees.length() < arm.patterns.length() {
+      evaluated_scrutinees.length()
+    } else {
+      arm.patterns.length()
+    }
+    for index in 0..pattern_count {
+      let (pat_condition, next_valuation) = match_pattern(
+        mut symbols, mut axioms, mut arm_builder, model, env: arm_env, scrutinee: evaluated_scrutinees[index], pattern: arm.patterns[index],
+      )
+      arm_condition = logic.and(mut symbols.arena, left: arm_condition, right: pat_condition)
+      arm_env = arm_env.with_current(next_valuation)
+    }
+    if arm.guard is Some(guard_expr) {
+      let Some(guard_typed) = denote_expr(mut symbols, mut axioms, mut arm_builder, model, env: arm_env, expr: guard_expr, lambdas: lambdas) else {
+        return None
+      }
+      arm_condition = logic.and(mut symbols.arena, left: arm_condition, right: guard_typed.term)
+    }
+    let taken_condition = logic.and(mut symbols.arena, left: prior_failed, right: arm_condition)
+    if taken_condition != logic.false_term() {
+      let Some(body_formula) = denote_block(mut symbols, mut axioms, model, env: arm_env, block: arm.body, lambdas: lambdas) else {
+        return None
+      }
+      absorb_guarded(mut symbols, mut builder, guard: taken_condition, branch: arm_builder.finish(logic.true_term()))
+      let body_term = body_formula.term
+      absorb_guarded(mut symbols, mut builder, guard: taken_condition, branch: own body_formula)
+      mut arm_guards.push(taken_condition)
+      mut arm_terms.push(body_term)
+    }
+    prior_failed = logic.and(mut symbols.arena, left: prior_failed, right: logic.not(mut symbols.arena, arm_condition))
+  }
+  if arm_terms.is_empty() {
+    return None
+  }
+  var result_term = arm_terms[arm_terms.length() - 1]
+  var index = arm_terms.length() - 1
+  while index > 0
+    invariant index <= arm_terms.length() - 1
+    decreases index
+  {
+    index -= 1
+    result_term = logic.ite(mut symbols.arena, condition: arm_guards[index], then_branch: arm_terms[index], else_branch: result_term)
+  }
+  Some(result_term)
+}
+
+fn denote_expr_list(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  exprs: List[tree.Expr],
+  lambdas: List[tree.Body] = [],
+) -> Option[List[logic.Term]]
+  uses Panic, RunForever
+{
+  var terms: List[logic.Term] = List.with_capacity(exprs.length())
+  for expr in exprs {
+    let Some(typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr, lambdas) else {
+      return None
+    }
+    mut terms.push(typed.term)
+  }
+  Some(own terms)
+}
+
+fn assume_functional_lambda(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  fn_type: types.Type,
+  fn_term: logic.Term,
+  lambda_body: tree.Body,
+  lambdas: List[tree.Body],
+)
+  uses Panic, RunForever
+{
+  let Function(function_type) = types.erase_views(fn_type) else {
+    return
+  }
+  if lambda_body.parameters.length() != function_type.parameters.length() {
+    return
+  }
+  var bound_vars: List[logic.BoundVariable] = List.with_capacity(lambda_body.parameters.length())
+  var arg_terms: List[logic.Term] = List.with_capacity(lambda_body.parameters.length())
+  var param_premises: List[logic.Term] = []
+  var body_valuation = env.current.copy()
+  for parameter in lambda_body.parameters {
+    let param_type = substitute_type(env.scope, model.tables.interface_table, parameter.local_type)
+    let param_sort = encoding.sort_of(mut symbols.arena, param_type)
+    let param_symbol = mut symbols.make_fresh_symbol("lambda_arg")
+    let param_term = mut symbols.arena.symbol_term(param_symbol)
+    mut bound_vars.push(logic.BoundVariable(symbol: param_symbol, sort: param_sort))
+    mut arg_terms.push(param_term)
+    mut body_valuation.bind_local(parameter.local, value_type: param_type, term: param_term)
+    let in_range = encoding.make_in_range(mut symbols.arena, value_type: param_type, term: param_term)
+    if in_range != logic.true_term() {
+      mut param_premises.push(in_range)
+    }
+  }
+  let Some(body_formula) = denote_block(
+    mut symbols, mut axioms, model, env: env.with_current(body_valuation), block: lambda_body.code, lambdas: lambdas,
+  ) else {
+    return
+  }
+  let return_type = substitute_type(env.scope, model.tables.interface_table, function_type.return_type)
+  let applied = apply_function_value(mut symbols.arena, function_type, callee: fn_term, arguments: arg_terms)
+  let is_bool_return = types.erase_views(return_type) == types.bool_type()
+  let eq_closed = if is_bool_return {
+    let closed = body_formula.close(mut symbols.arena)
+    logic.equal(mut symbols.arena, left: applied, right: closed.term)
+  } else {
+    let eq_term = logic.equal(mut symbols.arena, left: applied, right: body_formula.term)
+    let closed = Formula(
+      term: eq_term, existentials: body_formula.existentials.copy(), facts: body_formula.facts.copy(),
+    ).close(mut symbols.arena)
+    closed.term
+  }
+  if bound_vars.is_empty() {
+    mut builder.assume(eq_closed)
+  } else {
+    let quantified_body = if param_premises.is_empty() {
+      eq_closed
+    } else {
+      logic.implies(
+        mut symbols.arena, premise: logic.conjunction(mut symbols.arena, param_premises), conclusion: eq_closed,
+      )
+    }
+    mut builder.assume(
+      logic.make_forall(mut symbols.arena, variables: bound_vars.copy(), body: quantified_body, trigger: [applied]),
+    )
+  }
+  if !function_type.parameters.any(fn(param) { param.mode is Mut })
+    && types.erase_views(function_type.return_type) != types.unit_type()
+  {
+    var cb_sorts: List[logic.Sort] = [
+      encoding.sort_of(mut symbols.arena, types.Type.Function(function_type: function_type.copy())),
+    ]
+    for parameter in function_type.parameters {
+      mut cb_sorts.push(encoding.sort_of(mut symbols.arena, parameter.type))
+    }
+    let res_sort = encoding.sort_of(mut symbols.arena, function_type.return_type)
+    mut cb_sorts.push(res_sort)
+    let cb_symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.CallbackEnsures(sorts: own cb_sorts))
+    let res_symbol = mut symbols.make_fresh_symbol("lambda.result")
+    let res_term = mut symbols.arena.symbol_term(res_symbol)
+    var cb_args: List[logic.Term] = [fn_term]
+    mut cb_args.append_items(arg_terms)
+    mut cb_args.push(res_term)
+    let cb_applied = mut symbols.arena.apply(symbol: cb_symbol, arguments: own cb_args)
+    var cb_vars = bound_vars.copy()
+    mut cb_vars.push(logic.BoundVariable(symbol: res_symbol, sort: res_sort))
+    let cb_eq_closed = if is_bool_return {
+      let closed = body_formula.close(mut symbols.arena)
+      logic.equal(mut symbols.arena, left: res_term, right: closed.term)
+    } else {
+      let cb_eq = logic.equal(mut symbols.arena, left: res_term, right: body_formula.term)
+      Formula(
+        term: cb_eq, existentials: body_formula.existentials.copy(), facts: body_formula.facts.copy(),
+      ).close(mut symbols.arena).term
+    }
+    var cb_premises = param_premises.copy()
+    mut cb_premises.push(cb_applied)
+    let cb_premise = logic.conjunction(mut symbols.arena, cb_premises)
+    mut builder.assume(
+      logic.make_forall(
+        mut symbols.arena,
+        variables: own cb_vars,
+        body: logic.implies(mut symbols.arena, premise: cb_premise, conclusion: cb_eq_closed),
+        trigger: [cb_applied],
+      ),
+    )
+  }
+}
+
+fn denote_condition(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  expr: tree.Expr,
+  lambdas: List[tree.Body] = [],
+) -> Option[(logic.Term, SpecEnv)]
+  uses Panic, RunForever
+{
+  match expr.kind {
+    Operator(operator) => match operator {
+      Matches(value, pattern) => {
+        let Some(value_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: value, lambdas: lambdas) else {
+          return None
+        }
+        let (matched_cond, next_valuation) = match_pattern(
+          mut symbols, mut axioms, mut builder, model, env, scrutinee: value_typed, pattern: pattern,
+        )
+        return Some((matched_cond, env.with_current(next_valuation)))
+      }
+      Connective(connective: And, left: left, right: right) => {
+        let Some((left_term, left_env)) = denote_condition(
+          mut symbols, mut axioms, mut builder, model, env, expr: left, lambdas: lambdas,
+        ) else {
+          return None
+        }
+        if left_term == logic.false_term() {
+          return Some((logic.false_term(), env.copy()))
+        }
+        var right_builder = FormulaBuilder.create()
+        let Some((right_term, right_env)) = denote_condition(
+          mut symbols, mut axioms, mut right_builder, model, env: left_env, expr: right, lambdas: lambdas,
+        ) else {
+          return None
+        }
+        absorb_guarded(mut symbols, mut builder, guard: left_term, branch: right_builder.finish(right_term))
+        return Some((logic.and(mut symbols.arena, left: left_term, right: right_term), own right_env))
+      }
+      _ => {}
+    }
+    _ => {}
+  }
+  match denote_expr(mut symbols, mut axioms, mut builder, model, env, expr, lambdas) {
+    Some(typed) => Some((typed.term, env.copy()))
+    None => None
+  }
+}
+
+fn denote_expr(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  expr: tree.Expr,
+  lambdas: List[tree.Body] = [],
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  let result_type = substitute_type(env.scope, model.tables.interface_table, expr.expr_type)
+  let term_opt = match expr.kind {
+    Constant(constant) => match constant {
+      Literal(literal) => {
+        let lit_term = eval_literal(mut symbols.arena, literal, value_type: result_type)
+        assume_literal_facts(mut symbols, mut builder, model, value_type: result_type, literal: literal, term: lit_term)
+        Some(lit_term)
+      }
+      _ => Some(eval_scalar_constant(mut symbols.arena, constant, value_type: result_type))
+    }
+    Read(place) | BorrowMut(place) => return denote_place(mut symbols, mut axioms, mut builder, model, env, place, lambdas)
+    Copy(value) => return denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: value, lambdas: lambdas)
+    FunctionValue(function, instantiation, ..) => {
+      let substituted_inst = substitute_instantiation_in_scope(env.scope, model.tables.interface_table, instantiation)
+      let interned_args = mut symbols.arena.intern_arguments(substituted_inst.type_arguments)
+      let symbol = mut symbols.arena.intern_symbol(
+        logic.SymbolNode.ForCallee(kind: logic.CalleeSymbolKind.FunctionValue, callee: function, type_arguments: own interned_args),
+      )
+      let sort = encoding.sort_of(mut symbols.arena, result_type)
+      mut symbols.declare_constant(symbol, sort)
+      Some(mut symbols.arena.symbol_term(symbol))
+    }
+    ValueParameter(parameter) => {
+      var visited: List[names.GenericParameter] = []
+      Some(denote_value_parameter(mut symbols.arena, env.scope.substitution, parameter, mut visited))
+    }
+    Lambda(body: body_index, ..) => {
+      let fn_term = mut builder.fresh_value(mut symbols, label: "lambda", value_type: result_type)
+      if body_index < lambdas.length() && lambdas[body_index].is_functional {
+        assume_functional_lambda(
+          mut symbols, mut axioms, mut builder, model, env, fn_type: result_type, fn_term: fn_term, lambda_body: lambdas[body_index], lambdas: lambdas,
+        )
+      }
+      Some(fn_term)
+    }
+    Call(call) => denote_call_expr(mut symbols, mut axioms, mut builder, model, env, call, result_type, lambdas)
+    CurrentTarget => return env.current.read_compound_target()
+    Operator(operator) => match operator {
+      Operation(operation, arguments, type_arguments) => {
+        let arg_terms = denote_expr_list(mut symbols, mut axioms, mut builder, model, env, exprs: arguments, lambdas: lambdas)?
+        var arg_types: List[types.Type] = []
+        for type_argument in type_arguments {
+          if type_argument is Type(raw_type) {
+            mut arg_types.push(substitute_type(env.scope, model.tables.interface_table, raw_type))
+          }
+        }
+        if arg_types.is_empty() {
+          mut arg_types.push(result_type.copy())
+        }
+        Some(eval_scalar_operation(mut symbols, operation, arg_types, args: arg_terms, result_type: result_type))
+      }
+      Compare(comparison, left, right) => {
+        let Some(left_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: left, lambdas: lambdas) else {
+          return None
+        }
+        let Some(right_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: right, lambdas: lambdas) else {
+          return None
+        }
+        Some(
+          eval_comparison(
+            mut symbols.arena, comparison, operand_type: left_typed.value_type, left: left_typed.term, right: right_typed.term,
+          ),
+        )
+      }
+      Not(value) => {
+        let Some(value_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: value, lambdas: lambdas) else {
+          return None
+        }
+        Some(logic.not(mut symbols.arena, value_typed.term))
+      }
+      Connective(connective: And, ..) => {
+        let Some((term, _)) = denote_condition(mut symbols, mut axioms, mut builder, model, env, expr, lambdas) else {
+          return None
+        }
+        Some(term)
+      }
+      Connective(connective: Implies, left: left, right: right) => {
+        let Some((left_term, left_env)) = denote_condition(
+          mut symbols, mut axioms, mut builder, model, env, expr: left, lambdas: lambdas,
+        ) else {
+          return None
+        }
+        if left_term == logic.false_term() {
+          Some(logic.true_term())
+        } else {
+          var right_builder = FormulaBuilder.create()
+          let Some(right_typed) = denote_expr(
+            mut symbols, mut axioms, mut right_builder, model, env: left_env, expr: right, lambdas: lambdas,
+          ) else {
+            return None
+          }
+          let right_term = right_typed.term
+          absorb_guarded(mut symbols, mut builder, guard: left_term, branch: right_builder.finish(right_term))
+          Some(logic.implies(mut symbols.arena, premise: left_term, conclusion: right_term))
+        }
+      }
+      Connective(connective: Or, left: left, right: right) => {
+        let Some(left_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: left, lambdas: lambdas) else {
+          return None
+        }
+        let left_term = left_typed.term
+        if left_term == logic.true_term() {
+          Some(logic.true_term())
+        } else {
+          var right_builder = FormulaBuilder.create()
+          let Some(right_typed) = denote_expr(
+            mut symbols, mut axioms, mut right_builder, model, env, expr: right, lambdas: lambdas,
+          ) else {
+            return None
+          }
+          let right_guard = logic.not(mut symbols.arena, left_term)
+          let right_term = right_typed.term
+          absorb_guarded(mut symbols, mut builder, guard: right_guard, branch: right_builder.finish(right_term))
+          Some(logic.or(mut symbols.arena, left: left_term, right: right_term))
+        }
+      }
+      Matches(value, pattern) => {
+        let Some(value_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: value, lambdas: lambdas) else {
+          return None
+        }
+        let (matched_cond, _) = match_pattern(mut symbols, mut axioms, mut builder, model, env, scrutinee: value_typed, pattern: pattern)
+        Some(matched_cond)
+      }
+      Convert(conversion, value, ..) => {
+        let Some(value_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: value, lambdas: lambdas) else {
+          return None
+        }
+        Some(eval_conversion(mut symbols, conversion, target_type: result_type, value: value_typed.term))
+      }
+    }
+    Aggregate(aggregate) => match aggregate {
+      Construct(variant, fields) => {
+        let resolved_result = types.erase_views(result_type)
+        let is_hidden = encoding.is_hidden_type(
+          current: env.scope.home,
+          declaration_table: model.tables.declaration_table,
+          interface_table: model.tables.interface_table,
+          value_type: resolved_result,
+        )
+        let emits_wrapper_validity = !is_hidden
+          && has_type_invariants(model, model.tree_table, env.scope, value_type: resolved_result)
+          && !has_direct_type_invariants(model, model.tree_table, env.scope, resolved: resolved_result)
+        var field_pairs: List[(types.FieldIndex, logic.Term)] = List.with_capacity(fields.length())
+        var field_valid_terms: List[logic.Term] = []
+        for field in fields {
+          let Some(field_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: field.value, lambdas: lambdas) else {
+            return None
+          }
+          mut field_pairs.push((field.field, field_typed.term))
+          if emits_wrapper_validity
+            && has_type_invariants(model, model.tree_table, env.scope, value_type: field_typed.value_type)
+          {
+            mut field_valid_terms.push(
+              valid_predicate_term(mut symbols.arena, value_type: field_typed.value_type, term: field_typed.term),
+            )
+          }
+        }
+        let constructed = eval_construct(
+          mut symbols.arena, current: env.scope.home, tables: model.tables, target_type: result_type, variant: variant, fields: field_pairs,
+        )
+        if emits_wrapper_validity {
+          let result_valid = valid_predicate_term(mut symbols.arena, value_type: resolved_result, term: constructed)
+          let conclusion_fact = if field_valid_terms.is_empty() {
+            result_valid
+          } else {
+            logic.implies(
+              mut symbols.arena,
+              premise: logic.conjunction(mut symbols.arena, field_valid_terms),
+              conclusion: result_valid,
+            )
+          }
+          mut builder.assume(conclusion_fact)
+        }
+        Some(constructed)
+      }
+      Tuple(elements) => {
+        let elem_terms = denote_expr_list(mut symbols, mut axioms, mut builder, model, env, exprs: elements, lambdas: lambdas)?
+        Some(eval_tuple(mut symbols.arena, tuple_type: result_type, elements: elem_terms))
+      }
+      Array(elements) => {
+        let elem_terms = denote_expr_list(mut symbols, mut axioms, mut builder, model, env, exprs: elements, lambdas: lambdas)?
+        let array_term = mut builder.fresh_value(mut symbols, label: "array", value_type: result_type)
+        for fact in make_array_facts(mut symbols, tables: model.tables, array_type: result_type, array_term: array_term, elements: elem_terms) {
+          mut builder.assume(fact)
+        }
+        Some(array_term)
+      }
+      Map(entries) => denote_map_aggregate(mut symbols, mut axioms, mut builder, model, env, result_type, entries, lambdas)
+      RecordUpdate(base, updates) => {
+        let Some(base_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: base, lambdas: lambdas) else {
+          return None
+        }
+        var update_pairs: List[(List[types.FieldIndex], logic.Term)] = List.with_capacity(updates.length())
+        for update in updates {
+          let Some(update_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: update.value, lambdas: lambdas) else {
+            return None
+          }
+          mut update_pairs.push((update.field_path.copy(), update_typed.term))
+        }
+        Some(
+          eval_record_update(
+            mut symbols.arena, current: env.scope.home, tables: model.tables, target_type: result_type, base: base_typed.term, updates: update_pairs,
+          ),
+        )
+      }
+    }
+    Control(control) => match control {
+      If(condition, then_branch, else_branch) => {
+        let Some((cond_term, then_env)) = denote_condition(
+          mut symbols, mut axioms, mut builder, model, env, expr: condition, lambdas: lambdas,
+        ) else {
+          return None
+        }
+        if cond_term == logic.true_term() {
+          let Some(then_formula) = denote_block(mut symbols, mut axioms, model, env: then_env, block: then_branch, lambdas: lambdas) else {
+            return None
+          }
+          Some(mut builder.absorb(own then_formula))
+        } else if cond_term == logic.false_term() {
+          match else_branch {
+            Some(else_block) => {
+              let Some(else_formula) = denote_block(mut symbols, mut axioms, model, env, block: else_block, lambdas: lambdas) else {
+                return None
+              }
+              Some(mut builder.absorb(own else_formula))
+            }
+            None => Some(mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: []))
+          }
+        } else {
+          let Some(then_formula) = denote_block(mut symbols, mut axioms, model, env: then_env, block: then_branch, lambdas: lambdas) else {
+            return None
+          }
+          let else_formula = match else_branch {
+            Some(else_block) => match denote_block(mut symbols, mut axioms, model, env, block: else_block, lambdas: lambdas) {
+              Some(formula) => own formula
+              None => return None
+            }
+            None => Formula.pure(mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: []))
+          }
+          let (then_term, else_term) = (then_formula.term, else_formula.term)
+          absorb_guarded(mut symbols, mut builder, guard: cond_term, branch: own then_formula)
+          absorb_guarded(mut symbols, mut builder, guard: logic.not(mut symbols.arena, cond_term), branch: own else_formula)
+          Some(logic.ite(mut symbols.arena, condition: cond_term, then_branch: then_term, else_branch: else_term))
+        }
+      }
+      Match(scrutinees, arms) => denote_match_expr(mut symbols, mut axioms, mut builder, model, env, scrutinees, arms, lambdas)
+      Block(block) => match denote_block(mut symbols, mut axioms, model, env, block, lambdas) {
+        Some(block_formula) => Some(mut builder.absorb(own block_formula))
+        None => None
+      }
+      Provide(body, ..) => match denote_block(mut symbols, mut axioms, model, env, block: body, lambdas: lambdas) {
+        Some(body_formula) => Some(mut builder.absorb(own body_formula))
+        None => None
+      }
+      Return(_) | Break | Continue | Todo | Unreachable => None
+    }
+    Specification(spec) =>
+      return eval_spec_expr_pure(mut symbols, mut axioms, mut builder, model, env, expr_type: expr.expr_type, spec: spec, lambdas: lambdas)
+  }
+  term_opt.map(fn(term) { encoding.TypedTerm(value_type: result_type.copy(), term: term) })
+}
+
+fn write_pure_place(
+  symbols: mut SymbolTable,
+  model: ProgramModel,
+  env: mut SpecEnv,
+  place: tree.Place,
+  value: logic.Term,
+) -> Bool
+  uses Panic, RunForever
+{
+  let Local(local, local_type, ..) = place.root else {
+    return false
+  }
+  if place.projections.is_empty() {
+    let resolved_local_type = substitute_type(env.scope, model.tables.interface_table, local_type)
+    mut env.current.bind_local(local, value_type: resolved_local_type, term: value)
+    return true
+  }
+  var field_path: List[types.FieldIndex] = List.with_capacity(place.projections.length())
+  for projection in place.projections {
+    match projection {
+      Field(field, ..) => mut field_path.push(field)
+      TupleElement(index, ..) => mut field_path.push(types.FieldIndex(index))
+      VariantField(..) | Deref(_) | Element(..) | Range(..) => return false
+    }
+  }
+  let Some(existing) = env.current.read_local(local) else {
+    return false
+  }
+  let updated = eval_record_update(
+    mut symbols.arena, current: env.scope.home, tables: model.tables, target_type: existing.value_type, base: existing.term, updates: [(own field_path, value)],
+  )
+  mut env.current.bind_local(local, value_type: existing.value_type, term: updated)
+  true
+}
+
+fn denote_block(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  env: SpecEnv,
+  block: tree.Block,
+  lambdas: List[tree.Body] = [],
+) -> Option[Formula]
+  uses Panic, RunForever
+{
+  var builder = FormulaBuilder.create()
+  var local_env = env.copy()
+  for statement in block.statements {
+    match statement.kind {
+      Let(pattern, value, else_branch) => {
+        let Some(rhs) = denote_expr(mut symbols, mut axioms, mut builder, model, env: local_env, expr: value, lambdas: lambdas) else {
+          return None
+        }
+        let (matched_condition, next_valuation) = match_pattern(
+          mut symbols, mut axioms, mut builder, model, env: local_env, scrutinee: rhs, pattern: pattern,
+        )
+        if else_branch is Some(_) && matched_condition != logic.true_term() {
+          return None
+        }
+        mut builder.assume(matched_condition)
+        local_env = local_env.with_current(next_valuation)
+      }
+      Evaluate(expression) => {
+        let Some(_) = denote_expr(mut symbols, mut axioms, mut builder, model, env: local_env, expr: expression, lambdas: lambdas) else {
+          return None
+        }
+      }
+      Assign(target, value) => {
+        let Some(rhs) = denote_expr(mut symbols, mut axioms, mut builder, model, env: local_env, expr: value, lambdas: lambdas) else {
+          return None
+        }
+        if !write_pure_place(mut symbols, model, mut local_env, place: target, value: rhs.term) {
+          return None
+        }
+      }
+      CompoundAssign(target, operand, bound, value) => {
+        let Some(operand_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env: local_env, expr: operand, lambdas: lambdas) else {
+          return None
+        }
+        let saved_bound = local_env.current.read_local(bound)
+        let saved_target = local_env.current.read_compound_target()
+        mut local_env.current.bind_local(bound, value_type: operand_typed.value_type, term: operand_typed.term)
+        let Some(target_typed) = denote_place(mut symbols, mut axioms, mut builder, model, env: local_env, place: target, lambdas: lambdas) else {
+          return None
+        }
+        mut local_env.current.set_compound_target(Some(own target_typed))
+        let Some(rhs) = denote_expr(mut symbols, mut axioms, mut builder, model, env: local_env, expr: value, lambdas: lambdas) else {
+          return None
+        }
+        mut local_env.current.set_slot(LocalKey.Program(local: bound.copy()), value: saved_bound)
+        mut local_env.current.set_compound_target(saved_target)
+        if !write_pure_place(mut symbols, model, mut local_env, place: target, value: rhs.term) {
+          return None
+        }
+      }
+      Proof(code) => {
+        let Some(proof_formula) = denote_block(mut symbols, mut axioms, model, env: local_env, block: code.body.code, lambdas: code.lambdas) else {
+          return None
+        }
+        let _ = mut builder.absorb(own proof_formula)
+      }
+      Assert(condition) | AssertByBitVector(condition, ..) => {
+        let Some(_) = denote_expr(mut symbols, mut axioms, mut builder, model, env: local_env, expr: condition, lambdas: lambdas) else {
+          return None
+        }
+      }
+      GhostAssert(condition, ..) => {
+        let _ = denote_formula(mut symbols, mut axioms, model, env: local_env, formula: condition)
+      }
+      GhostAssign(ghost, value) => {
+        let value_formula = denote_formula(mut symbols, mut axioms, model, env: local_env, formula: value)
+        let value_type = substitute_type(local_env.scope, model.tables.interface_table, value.formula_type)
+        let value_term = mut builder.absorb(own value_formula)
+        mut local_env.current.set_ghost(ghost, value: encoding.TypedTerm(value_type: own value_type, term: value_term))
+      }
+      While(..) | For(..) | Fork(..) | EvaluatedAssert(_) | GhostChoose(..) => return None
+    }
+  }
+  match block.value {
+    Some(value_expr) => {
+      let Some(result_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env: local_env, expr: value_expr, lambdas: lambdas) else {
+        return None
+      }
+      Some(builder.finish(result_typed.term))
+    }
+    None => Some(builder.finish(mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
+  }
+}
+
+fn denote_formula(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  env: SpecEnv,
+  formula: tree.Formula,
+) -> Formula
+  uses Panic, RunForever
+{
+  var builder = FormulaBuilder.create()
+  let resolved_type = substitute_type(env.scope, model.tables.interface_table, formula.formula_type)
+  let term = match denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: formula.value, lambdas: formula.lambdas) {
+    Some(result_typed) => result_typed.term
+    None => mut builder.fresh_value(mut symbols, label: "unknown", value_type: resolved_type)
+  }
+  builder.finish(term)
+}
+
+fn denote_active_formulas(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  env: SpecEnv,
+  clauses: List[tree.Formula],
+) -> List[(core.Origin, Formula)]
+  uses Panic, RunForever
+{
+  var active: List[(core.Origin, Formula)] = []
+  for clause in clauses {
+    if formula_when_holds(env.scope, model.tables.interface_table, clause.when) {
+      let denoted = denote_formula(mut symbols, mut axioms, model, env, formula: clause)
+      mut active.push((clause.origin, own denoted))
+    }
+  }
+  active
+}
+
+fn denote_active_clauses(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  env: SpecEnv,
+  clauses: List[tree.Formula],
+) -> List[(core.Origin, ClosedTerm)]
+  uses Panic, RunForever
+{
+  var active: List[(core.Origin, ClosedTerm)] = []
+  for entry in denote_active_formulas(mut symbols, mut axioms, model, env, clauses) {
+    let (origin, formula) = entry
+    mut active.push((origin, formula.close(mut symbols.arena)))
+  }
+  active
+}

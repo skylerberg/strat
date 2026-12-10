@@ -1,0 +1,893 @@
+use prover.encoding
+use prover.logic
+use prover.tree
+use standard.math
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type EvaluatedProjection =
+  | Field(field: types.FieldIndex, value_type: types.Type)
+  | TupleElement(index: UInt64, value_type: types.Type)
+  | VariantField(variant: types.VariantIndex, field: types.FieldIndex, value_type: types.Type)
+  | Deref(value_type: types.Type)
+  | Element(node: UInt64, index: logic.Term, value_type: types.Type, origin: core.Origin)
+  | Range(node: UInt64, start: logic.Term, stop: Option[logic.Term], value_type: types.Type, origin: core.Origin)
+
+type EvaluatedPlace(root: tree.Root, projections: List[EvaluatedProjection])
+
+fn extract_evaluated_projection_type(projection: view EvaluatedProjection) -> view types.Type {
+  match projection {
+    Field(value_type, ..)
+    | TupleElement(value_type, ..)
+    | VariantField(value_type, ..)
+    | Deref(value_type)
+    | Element(value_type, ..)
+    | Range(value_type, ..) => value_type
+  }
+}
+
+fn sequence_length_term(arena: mut logic.Arena, element_type: types.Type, seq_term: logic.Term) -> logic.Term {
+  let type_arguments = mut arena.intern_arguments([types.Argument.Type(value: element_type.copy())])
+  let symbol = mut arena.intern_symbol(
+    logic.SymbolNode.Function(
+      callee: names.make_well_known_method_id(well_known.Method.SequenceLength),
+      type_arguments: own type_arguments,
+    ),
+  )
+  mut arena.apply(symbol, arguments: [seq_term])
+}
+
+fn sequence_get_term(
+  symbols: mut SymbolTable,
+  element_type: types.Type,
+  seq_term: logic.Term,
+  index_term: logic.Term,
+) -> logic.Term
+  uses Panic
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let sequence_type = encoding.make_sequence_type(element_type)
+  let type_arguments = mut symbols.arena.intern_arguments([types.Argument.Type(value: sequence_type.copy())])
+  let symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.Function(
+      callee: names.make_well_known_method_id(well_known.Method.IndexAt),
+      type_arguments: own type_arguments,
+    ),
+  )
+  let sequence_sort = encoding.sort_of(mut symbols.arena, sequence_type)
+  let element_sort = encoding.sort_of(mut symbols.arena, element_type)
+  mut symbols.declare_function(symbol, inputs: [sequence_sort, logic.int_sort()], output: element_sort)
+  mut symbols.arena.apply(symbol, arguments: [seq_term, index_term])
+}
+
+fn implements_sequence_model(
+  interface_table: interface.InterfaceTable,
+  value_type: types.Type,
+  definition: names.DefinitionId,
+  element_type: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  let has_model_impl = interface_table.list_impls_of_head(definition).any(fn(indexed) {
+    names.is_well_known(well_known.Item.Model, indexed.trait_definition)
+  })
+  if !has_model_impl {
+    return false
+  }
+  let model_trait = types.make_trait_reference(names.make_well_known_id(well_known.Item.Model), arguments: [])
+  let projection = types.Type.Projection(
+    base: value_type.copy(),
+    trait: own model_trait,
+    name: well_known.show_associated(well_known.Associated.ModelValue),
+  )
+  match interface.normalize(interface_table, bounds: interface.Bounds.none(), type_value: projection) {
+    Ok(normalized) =>
+      match types.find_specification_sequence_element(types.erase_views(normalized)) {
+        Some(model_element) => model_element == types.erase_views(element_type)
+        None => false
+      }
+    Err(_) => false
+  }
+}
+
+fn collection_model_term(
+  arena: mut logic.Arena,
+  tables: TypeTables,
+  value_type: types.Type,
+  value: logic.Term,
+) -> Option[(types.Type, logic.Term)]
+  uses Panic, RunForever
+{
+  let resolved = types.erase_views(value_type)
+  if types.find_specification_sequence_element(resolved) is Some(element) {
+    return Some((element.copy(), value))
+  }
+  let element_type = match resolved {
+    Array(element, ..) | Storage(element) => Some(element.copy())
+    Declared(definition, arguments) if arguments.length() == 1 => match arguments[0] {
+      Type(element) =>
+        if implements_sequence_model(tables.interface_table, resolved, definition, element) {
+          Some(element.copy())
+        } else {
+          None
+        }
+      Value(_) => None
+    }
+    _ => None
+  }
+  match own element_type {
+    Some(element) => {
+      let type_id = mut arena.intern_type(resolved)
+      let model_symbol = mut arena.intern_symbol(
+        logic.SymbolNode.ForType(kind: logic.TypeSymbolKind.Model, value_type: type_id),
+      )
+      Some((own element, mut arena.apply(symbol: model_symbol, arguments: [value])))
+    }
+    None => None
+  }
+}
+
+fn extract_bit_slice(bits: UInt64, start: UInt64, width: UInt64) -> math.BigInteger {
+  let mask = math.BigInteger.from(1).shift_left(width) - math.BigInteger.from(1)
+  math.BigInteger.from(bits).shift_right(start).bit_and(mask)
+}
+
+fn make_float_literal(arena: mut logic.Arena, format: logic.FloatFormat, value: Float64) -> logic.Term {
+  let (bits, exponent_width, fraction_width): (UInt64, UInt64, UInt64) = match format {
+    Float32 => (UInt64.from(value.to_float32().to_bits()), 8, 23)
+    Float64 => (value.to_bits(), 11, 52)
+  }
+  let sign_bits = mut arena.bits(width: 1, value: extract_bit_slice(bits, start: exponent_width + fraction_width, width: 1))
+  let exponent_bits = mut arena.bits(width: exponent_width, value: extract_bit_slice(bits, start: fraction_width, width: exponent_width))
+  let fraction_bits = mut arena.bits(width: fraction_width, value: extract_bit_slice(bits, start: 0, width: fraction_width))
+  mut arena.operation(operator: logic.Operator.Fp, arguments: [sign_bits, exponent_bits, fraction_bits])
+}
+
+fn eval_literal(arena: mut logic.Arena, literal: language.Literal, value_type: types.Type) -> logic.Term {
+  let resolved = types.erase_views(value_type)
+  if literal is Text(text) {
+    if types.find_primitive(resolved) is Some(primitive) {
+      if primitive.find_scalar_literal(text) is Some(scalar_code) {
+        return mut arena.integer(math.BigInteger.from(UInt64.from(scalar_code)))
+      }
+    }
+  }
+  let type_id = mut arena.intern_type(resolved)
+  let symbol = mut arena.intern_symbol(logic.SymbolNode.Literal(value_type: type_id, value: literal.copy()))
+  mut arena.symbol_term(symbol)
+}
+
+fn eval_scalar_constant(arena: mut logic.Arena, constant: tree.ScalarConstant, value_type: types.Type) -> logic.Term
+  uses Panic
+{
+  match constant {
+    Unit => mut arena.apply(symbol: logic.unit_symbol(), arguments: [])
+    Integer(value) => mut arena.integer(value.copy())
+    Float(value) => match encoding.find_float_format(types.erase_views(value_type)) {
+      Some(format) => make_float_literal(mut arena, format, value)
+      None => Panic.crash("Prover: float constant of non-float type `${types.show_unnamed(value_type)}`")
+    }
+    Boolean(value) => logic.boolean(value)
+    Literal(literal) => eval_literal(mut arena, literal, value_type)
+  }
+}
+
+fn make_float_of_integer(
+  arena: mut logic.Arena,
+  format: logic.FloatFormat,
+  rounding_mode: logic.RoundingMode,
+  integer: logic.Term,
+) -> logic.Term {
+  let real = mut arena.operation(operator: logic.Operator.ToReal, arguments: [integer])
+  mut arena.operation(operator: logic.Operator.ToFp(format, rounding_mode: Some(rounding_mode)), arguments: [real])
+}
+
+fn make_float_fits_integer(
+  arena: mut logic.Arena,
+  source_type: types.Type,
+  target_type: types.Type,
+  term: logic.Term,
+) -> logic.Term
+  uses Panic
+{
+  let Some(format) = encoding.find_float_format(types.erase_views(source_type)) else {
+    Panic.crash("Prover: float bounds check on non-float `${types.show_unnamed(source_type)}`")
+  }
+  let Some(bounds) = encoding.find_bounds(types.erase_views(target_type)) else {
+    Panic.crash("Prover: float bounds check for unbounded target `${types.show_unnamed(target_type)}`")
+  }
+  let truncated = mut arena.operation(
+    operator: logic.Operator.FpRoundToIntegral(rounding_mode: logic.RoundingMode.TowardZero),
+    arguments: [term],
+  )
+  let low_float = make_float_of_integer(mut arena, format, rounding_mode: logic.RoundingMode.TowardPositive, integer: mut arena.integer(bounds.low.copy()))
+  let high_float = make_float_of_integer(mut arena, format, rounding_mode: logic.RoundingMode.TowardNegative, integer: mut arena.integer(bounds.high.copy()))
+  let low_ok = mut arena.operation(operator: logic.Operator.FpLeq, arguments: [low_float, truncated])
+  let high_ok = mut arena.operation(operator: logic.Operator.FpLeq, arguments: [truncated, high_float])
+  logic.and(mut arena, low_ok, right: high_ok)
+}
+
+fn make_wrapping_integer(arena: mut logic.Arena, integer_type: types.Type, term: logic.Term) -> logic.Term
+  uses Panic
+{
+  let resolved = types.erase_views(integer_type)
+  match encoding.find_bounds(resolved) {
+    Some(bounds) => {
+      let modulus = bounds.high - bounds.low + math.BigInteger.from(1)
+      let low_term = mut arena.integer(bounds.low.copy())
+      let offset = logic.subtract(mut arena, term, right: low_term)
+      let modulus_term = mut arena.integer(own modulus)
+      let remainder = mut arena.operation(operator: logic.Operator.Mod, arguments: [offset, modulus_term])
+      logic.add(mut arena, low_term, right: remainder)
+    }
+    None =>
+      if resolved is Integer {
+        term
+      } else {
+        Panic.crash("Prover: wrapping integer operation on `${types.show_unnamed(resolved)}`")
+      }
+  }
+}
+
+fn eval_conversion(
+  symbols: mut SymbolTable,
+  conversion: core.Conversion,
+  target_type: types.Type,
+  value: logic.Term,
+) -> logic.Term
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  match conversion {
+    Widen | ToInteger | ToView => value
+    FromInteger => match encoding.find_float_format(types.erase_views(target_type)) {
+      Some(format) =>
+        make_float_of_integer(mut symbols.arena, format, rounding_mode: logic.RoundingMode.NearestTiesToEven, integer: value)
+      None => value
+    }
+  }
+}
+
+fn make_float_equal(arena: mut logic.Arena, left: logic.Term, right: logic.Term) -> logic.Term {
+  let fp_eq = mut arena.operation(operator: logic.Operator.FpEq, arguments: [left, right])
+  let left_nan = mut arena.operation(operator: logic.Operator.FpIsNan, arguments: [left])
+  let right_nan = mut arena.operation(operator: logic.Operator.FpIsNan, arguments: [right])
+  let both_nan = logic.and(mut arena, left_nan, right: right_nan)
+  logic.or(mut arena, fp_eq, right: both_nan)
+}
+
+fn make_float_less(arena: mut logic.Arena, left: logic.Term, right: logic.Term) -> logic.Term
+  uses Panic
+{
+  let left_nan = mut arena.operation(operator: logic.Operator.FpIsNan, arguments: [left])
+  let not_left_nan = logic.not(mut arena, left_nan)
+  let right_nan = mut arena.operation(operator: logic.Operator.FpIsNan, arguments: [right])
+  let nan_less = logic.and(mut arena, not_left_nan, right: right_nan)
+  let fp_lt = mut arena.operation(operator: logic.Operator.FpLt, arguments: [left, right])
+  logic.or(mut arena, nan_less, right: fp_lt)
+}
+
+fn collect_input_sorts(
+  arena: mut logic.Arena,
+  arg_types: List[types.Type],
+  arg_count: UInt64,
+  fallback_type: types.Type,
+) -> List[logic.Sort]
+  ensures result.length() == arg_count
+{
+  var sorts: List[logic.Sort] = List.with_capacity(arg_count)
+  for index in 0..arg_count
+    invariant sorts.length() == index
+  {
+    if index < arg_types.length() {
+      mut sorts.push(encoding.sort_of(mut arena, arg_types[index]))
+    } else if !arg_types.is_empty() {
+      mut sorts.push(encoding.sort_of(mut arena, arg_types[0]))
+    } else {
+      mut sorts.push(encoding.sort_of(mut arena, fallback_type))
+    }
+  }
+  sorts
+}
+
+fn make_opaque_operation(
+  symbols: mut SymbolTable,
+  operation: intrinsic.Scalar,
+  arg_types: List[types.Type],
+  args: List[logic.Term],
+  result_type: types.Type,
+) -> logic.Term
+  uses Panic
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let resolved_result = types.erase_views(result_type)
+  let symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.OpaqueOperation(
+      operation,
+      value_type: mut symbols.arena.intern_type(resolved_result),
+      integer: types.find_integer_bits(resolved_result),
+    ),
+  )
+  let input_sorts = collect_input_sorts(mut symbols.arena, arg_types, args.length(), fallback_type: resolved_result)
+  let output_sort = encoding.sort_of(mut symbols.arena, resolved_result)
+  mut symbols.declare_function(symbol, inputs: input_sorts, output: output_sort)
+  mut symbols.arena.apply(symbol, arguments: args.copy())
+}
+
+fn find_literal_shift(
+  arena: logic.Arena,
+  operation: intrinsic.Scalar,
+  value_type: types.Type,
+  left: logic.Term,
+  right: logic.Term,
+) -> Option[math.BigInteger]
+  uses Panic
+{
+  let resolved = types.erase_views(value_type)
+  let Some(bounds) = encoding.find_bounds(resolved) else {
+    return None
+  }
+  let Some(integer_bits) = types.find_integer_bits(resolved) else {
+    return None
+  }
+  let value = match arena.read_term(left) {
+    Integer(literal) => literal.copy()
+    _ => return None
+  }
+  let amount_value = match arena.read_term(right) {
+    Integer(literal) => literal.copy()
+    _ => return None
+  }
+  if value.is_negative() {
+    return None
+  }
+  for amount in 0..integer_bits.bits() {
+    if math.BigInteger.from(amount) == amount_value {
+      let shifted = match operation {
+        ShiftLeft => value.shift_left(amount)
+        _ => value.shift_right(amount)
+      }
+      if shifted <= bounds.high {
+        return Some(own shifted)
+      }
+      return None
+    }
+  }
+  None
+}
+
+fn eval_float_operation(
+  symbols: mut SymbolTable,
+  operation: intrinsic.Scalar,
+  arg_types: List[types.Type],
+  args: List[logic.Term],
+  result_type: types.Type,
+) -> logic.Term
+  uses Panic
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let operand_type = if !arg_types.is_empty() { types.erase_views(arg_types[0]) } else { types.erase_views(result_type) }
+  let resolved_result = types.erase_views(result_type)
+  match operation {
+    Add if args.length() == 2 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpAdd(rounding_mode: logic.RoundingMode.NearestTiesToEven), arguments: [args[0], args[1]])
+    Subtract if args.length() == 2 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpSub(rounding_mode: logic.RoundingMode.NearestTiesToEven), arguments: [args[0], args[1]])
+    Multiply if args.length() == 2 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpMul(rounding_mode: logic.RoundingMode.NearestTiesToEven), arguments: [args[0], args[1]])
+    Divide if args.length() == 2 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpDiv(rounding_mode: logic.RoundingMode.NearestTiesToEven), arguments: [args[0], args[1]])
+    Negate if args.length() == 1 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpNeg, arguments: [args[0]])
+    Equal if args.length() == 2 =>
+      make_float_equal(mut symbols.arena, args[0], right: args[1])
+    Less if args.length() == 2 =>
+      make_float_less(mut symbols.arena, args[0], right: args[1])
+    IeeeEqual if args.length() == 2 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpEq, arguments: [args[0], args[1]])
+    IeeeLess if args.length() == 2 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpLt, arguments: [args[0], args[1]])
+    SquareRoot if args.length() == 1 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpSqrt(rounding_mode: logic.RoundingMode.NearestTiesToEven), arguments: [args[0]])
+    FusedMultiplyAdd if args.length() == 3 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpFma(rounding_mode: logic.RoundingMode.NearestTiesToEven), arguments: [args[0], args[1], args[2]])
+    Floor if args.length() == 1 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpRoundToIntegral(rounding_mode: logic.RoundingMode.TowardNegative), arguments: [args[0]])
+    Ceiling if args.length() == 1 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpRoundToIntegral(rounding_mode: logic.RoundingMode.TowardPositive), arguments: [args[0]])
+    Truncate if args.length() == 1 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpRoundToIntegral(rounding_mode: logic.RoundingMode.TowardZero), arguments: [args[0]])
+    RoundToEven if args.length() == 1 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpRoundToIntegral(rounding_mode: logic.RoundingMode.NearestTiesToEven), arguments: [args[0]])
+    IsNan if args.length() == 1 =>
+      mut symbols.arena.operation(operator: logic.Operator.FpIsNan, arguments: [args[0]])
+    Fits if args.length() == 1 => {
+      let target_type = if arg_types.length() >= 2 { types.erase_views(arg_types[1]) } else { resolved_result.copy() }
+      if encoding.find_bounds(target_type) is Some(_) {
+        make_float_fits_integer(mut symbols.arena, source_type: operand_type, target_type: target_type, term: args[0])
+      } else {
+        make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+      }
+    }
+    Convert if args.length() == 1 =>
+      if encoding.find_float_format(resolved_result) is Some(target_format) {
+        mut symbols.arena.operation(
+          operator: logic.Operator.ToFp(format: target_format, rounding_mode: Some(logic.RoundingMode.NearestTiesToEven)),
+          arguments: [args[0]],
+        )
+      } else if types.find_integer_bits(resolved_result) is Some(bits_info) {
+        let bv_op = if bits_info.is_signed {
+          logic.Operator.FpToSbv(width: bits_info.bits(), rounding_mode: logic.RoundingMode.TowardZero)
+        } else {
+          logic.Operator.FpToUbv(width: bits_info.bits(), rounding_mode: logic.RoundingMode.TowardZero)
+        }
+        let bits_term = mut symbols.arena.operation(operator: bv_op, arguments: [args[0]])
+        logic.integer_of_bits(mut symbols.arena, is_signed: bits_info.is_signed, width: bits_info.bits(), bits: bits_term)
+      } else {
+        make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+      }
+    _ => make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+  }
+}
+
+fn eval_bitvector_operation(
+  symbols: mut SymbolTable,
+  operation: intrinsic.Scalar,
+  arg_types: List[types.Type],
+  args: List[logic.Term],
+  result_type: types.Type,
+) -> logic.Term
+  uses Panic
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let operand_type = if !arg_types.is_empty() { types.erase_views(arg_types[0]) } else { types.erase_views(result_type) }
+  let resolved_result = types.erase_views(result_type)
+  match operation {
+    LeadingZeros | TrailingZeros | CountOnes if args.length() == 1 =>
+      match types.find_integer_bits(operand_type) {
+        Some(bits_info) => {
+          let symbol = mut symbols.arena.intern_symbol(
+            logic.SymbolNode.BitCount(count: operation, width: bits_info.bits()),
+          )
+          mut symbols.arena.apply(symbol, arguments: [args[0]])
+        }
+        None => make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+      }
+    MultiplyHigh if args.length() == 2 =>
+      match types.find_integer_bits(operand_type) {
+        Some(bits_info) => {
+          let product = logic.multiply(mut symbols.arena, left: args[0], right: args[1])
+          let divisor = mut symbols.arena.integer(math.BigInteger.from(1).shift_left(bits_info.bits()))
+          mut symbols.arena.operation(operator: logic.Operator.Div, arguments: [product, divisor])
+        }
+        None => make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+      }
+    ShiftLeft | ShiftRight if args.length() == 2 =>
+      match find_literal_shift(symbols.arena, operation, value_type: operand_type, left: args[0], right: args[1]) {
+        Some(shifted) => mut symbols.arena.integer(own shifted)
+        None => make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+      }
+    FromBits if args.length() == 1 =>
+      match encoding.find_float_format(resolved_result), types.find_integer_bits(operand_type) {
+        Some(format), Some(bits_info) => {
+          let bits_term = mut symbols.arena.operation(
+            operator: logic.Operator.Int2bv(width: bits_info.bits()),
+            arguments: [args[0]],
+          )
+          mut symbols.arena.operation(operator: logic.Operator.ToFp(format, rounding_mode: None), arguments: [bits_term])
+        }
+        _, _ => make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+      }
+    _ => make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+  }
+}
+
+fn eval_scalar_operation(
+  symbols: mut SymbolTable,
+  operation: intrinsic.Scalar,
+  arg_types: List[types.Type],
+  args: List[logic.Term],
+  result_type: types.Type,
+) -> logic.Term
+  uses Panic
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let operand_type = if !arg_types.is_empty() { types.erase_views(arg_types[0]) } else { types.erase_views(result_type) }
+  let resolved_result = types.erase_views(result_type)
+  if encoding.find_float_format(operand_type) is Some(_) {
+    return eval_float_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+  }
+  match operation {
+    BitAnd | BitOr | BitXor | Complement | ShiftLeft | ShiftRight
+    | RotateLeft | RotateRight | SwapBytes | LeadingZeros | TrailingZeros
+    | CountOnes | MultiplyHigh | FromBits =>
+      eval_bitvector_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+    Add if args.length() == 2 => logic.add(mut symbols.arena, left: args[0], right: args[1])
+    Subtract if args.length() == 2 => logic.subtract(mut symbols.arena, left: args[0], right: args[1])
+    Multiply if args.length() == 2 => logic.multiply(mut symbols.arena, left: args[0], right: args[1])
+    Divide if args.length() == 2 => logic.truncated_divide(mut symbols.arena, left: args[0], right: args[1])
+    Remainder if args.length() == 2 => logic.truncated_remainder(mut symbols.arena, left: args[0], right: args[1])
+    Negate if args.length() == 1 => logic.negate(mut symbols.arena, value: args[0])
+    WrappingAdd if args.length() == 2 =>
+      make_wrapping_integer(mut symbols.arena, resolved_result, logic.add(mut symbols.arena, left: args[0], right: args[1]))
+    WrappingSubtract if args.length() == 2 =>
+      make_wrapping_integer(mut symbols.arena, resolved_result, logic.subtract(mut symbols.arena, left: args[0], right: args[1]))
+    WrappingMultiply if args.length() == 2 =>
+      make_wrapping_integer(mut symbols.arena, resolved_result, logic.multiply(mut symbols.arena, left: args[0], right: args[1]))
+    AddOverflows if args.length() == 2 =>
+      logic.not(mut symbols.arena, encoding.make_in_range(mut symbols.arena, operand_type, logic.add(mut symbols.arena, left: args[0], right: args[1])))
+    SubtractOverflows if args.length() == 2 =>
+      logic.not(mut symbols.arena, encoding.make_in_range(mut symbols.arena, operand_type, logic.subtract(mut symbols.arena, left: args[0], right: args[1])))
+    MultiplyOverflows if args.length() == 2 =>
+      logic.not(mut symbols.arena, encoding.make_in_range(mut symbols.arena, operand_type, logic.multiply(mut symbols.arena, left: args[0], right: args[1])))
+    Equal if args.length() == 2 => logic.equal(mut symbols.arena, left: args[0], right: args[1])
+    Less if args.length() == 2 => logic.less(mut symbols.arena, left: args[0], right: args[1])
+    Fits if args.length() == 1 => {
+      let target_type = if arg_types.length() >= 2 { types.erase_views(arg_types[1]) } else { resolved_result.copy() }
+      if encoding.find_bounds(target_type) is Some(_) {
+        encoding.make_in_range(mut symbols.arena, target_type, args[0])
+      } else if target_type is Integer {
+        logic.true_term()
+      } else {
+        make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+      }
+    }
+    Convert if args.length() == 1 =>
+      if encoding.find_float_format(resolved_result) is Some(target_format) {
+        make_float_of_integer(mut symbols.arena, target_format, rounding_mode: logic.RoundingMode.NearestTiesToEven, integer: args[0])
+      } else if types.is_builtin(language.BuiltinType.Character, resolved_result) || resolved_result is Integer {
+        args[0]
+      } else if encoding.find_bounds(operand_type) is Some(_) && encoding.find_bounds(resolved_result) is Some(_) {
+        let in_range = encoding.make_in_range(mut symbols.arena, resolved_result, args[0])
+        if in_range == logic.true_term() {
+          args[0]
+        } else {
+          let opaque = make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+          logic.ite(mut symbols.arena, condition: in_range, then_branch: args[0], else_branch: opaque)
+        }
+      } else {
+        make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+      }
+    Discriminant if args.length() == 1 => {
+      let type_id = mut symbols.arena.intern_type(operand_type)
+      let disc_symbol = mut symbols.arena.intern_symbol(
+        logic.SymbolNode.ForType(kind: logic.TypeSymbolKind.Discriminant, value_type: type_id),
+      )
+      mut symbols.arena.apply(symbol: disc_symbol, arguments: [args[0]])
+    }
+    _ => make_opaque_operation(mut symbols, operation, arg_types, args, result_type: resolved_result)
+  }
+}
+
+fn eval_equality(arena: mut logic.Arena, operand_type: types.Type, left: logic.Term, right: logic.Term) -> logic.Term
+  uses Panic
+{
+  let resolved = types.erase_views(operand_type)
+  if encoding.is_equality_identity(resolved) {
+    logic.equal(mut arena, left, right)
+  } else if encoding.find_float_format(resolved) is Some(_) {
+    make_float_equal(mut arena, left, right)
+  } else {
+    let type_id = mut arena.intern_type(resolved)
+    let equal_symbol = mut arena.intern_symbol(logic.SymbolNode.Equal(value_type: type_id))
+    mut arena.apply(symbol: equal_symbol, arguments: [left, right])
+  }
+}
+
+fn eval_comparison(
+  arena: mut logic.Arena,
+  comparison: language.Comparison,
+  operand_type: types.Type,
+  left: logic.Term,
+  right: logic.Term,
+) -> logic.Term
+  uses Panic
+{
+  if encoding.find_float_format(types.erase_views(operand_type)) is Some(_) {
+    match comparison {
+      Equal => make_float_equal(mut arena, left, right)
+      NotEqual => logic.not(mut arena, make_float_equal(mut arena, left, right))
+      Less => make_float_less(mut arena, left, right)
+      LessEqual => logic.or(mut arena, make_float_less(mut arena, left, right), right: make_float_equal(mut arena, left, right))
+      Greater => make_float_less(mut arena, right, right: left)
+      GreaterEqual => logic.or(mut arena, make_float_less(mut arena, right, right: left), right: make_float_equal(mut arena, left, right))
+    }
+  } else {
+    match comparison {
+      Equal => eval_equality(mut arena, operand_type, left, right)
+      NotEqual => logic.not(mut arena, eval_equality(mut arena, operand_type, left, right))
+      Less => logic.less(mut arena, left, right)
+      LessEqual => logic.less_equal(mut arena, left, right)
+      Greater => logic.greater(mut arena, left, right)
+      GreaterEqual => logic.greater_equal(mut arena, left, right)
+    }
+  }
+}
+
+fn find_field_term(fields: List[(types.FieldIndex, logic.Term)], target: types.FieldIndex) -> Option[logic.Term] {
+  for entry in fields {
+    let (field_index, term) = entry
+    if field_index == target {
+      return Some(term)
+    }
+  }
+  None
+}
+
+fn eval_construct(
+  arena: mut logic.Arena,
+  current: names.DefinitionId,
+  tables: TypeTables,
+  target_type: types.Type,
+  variant: Option[types.VariantIndex],
+  fields: List[(types.FieldIndex, logic.Term)],
+) -> logic.Term
+  uses Panic
+{
+  let resolved = types.erase_views(target_type)
+  let Some(shapes) = encoding.find_constructors(
+    current,
+    tables.declaration_table,
+    tables.interface_table,
+    value_type: resolved,
+  ) else {
+    Panic.crash("Prover: constructing `${types.show(tables.declaration_table, resolved)}`, which has no visible constructors")
+  }
+  let Some(expected_fields) = encoding.find_variant_fields(shapes, variant) else {
+    Panic.crash("Prover: missing variant when constructing `${types.show(tables.declaration_table, resolved)}`")
+  }
+  var ordered_args: List[logic.Term] = List.with_capacity(expected_fields.length())
+  for expected in expected_fields {
+    let Some(term) = find_field_term(fields, target: expected.field) else {
+      Panic.crash("Prover: missing ${expected.field} when constructing `${types.show(tables.declaration_table, resolved)}`")
+    }
+    mut ordered_args.push(term)
+  }
+  let ctor = encoding.make_constructor_symbol(mut arena, value_type: resolved, variant: variant)
+  mut arena.apply(symbol: ctor, arguments: own ordered_args)
+}
+
+fn eval_tuple(arena: mut logic.Arena, tuple_type: types.Type, elements: List[logic.Term]) -> logic.Term {
+  let resolved = types.erase_views(tuple_type)
+  if resolved == types.unit_type() && elements.is_empty() {
+    return mut arena.apply(symbol: logic.unit_symbol(), arguments: [])
+  }
+  let ctor = encoding.make_constructor_symbol(mut arena, value_type: resolved, variant: None)
+  mut arena.apply(symbol: ctor, arguments: elements.copy())
+}
+
+fn make_array_facts(
+  symbols: mut SymbolTable,
+  tables: TypeTables,
+  array_type: types.Type,
+  array_term: logic.Term,
+  elements: List[logic.Term],
+) -> List[logic.Term]
+  uses Panic, RunForever
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let Some((element_type, model_term)) = collection_model_term(
+    mut symbols.arena,
+    tables,
+    value_type: array_type,
+    value: array_term,
+  ) else {
+    Panic.crash("Prover: array literal of `${types.show(tables.declaration_table, array_type)}`, which has no sequence model")
+  }
+  let seq_length = sequence_length_term(mut symbols.arena, element_type, seq_term: model_term)
+  let count_term = mut symbols.arena.integer(math.BigInteger.from(elements.length()))
+  var facts: List[logic.Term] = [logic.equal(mut symbols.arena, seq_length, right: count_term)]
+  let saved_fresh = symbols.next_fresh
+  for index, element_term in elements.enumerate()
+    invariant symbols.next_fresh == saved_fresh
+  {
+    let index_term = mut symbols.arena.integer(math.BigInteger.from(index))
+    let at_index = sequence_get_term(mut symbols, element_type, seq_term: model_term, index_term: index_term)
+    mut facts.push(logic.equal(mut symbols.arena, at_index, right: element_term))
+  }
+  facts
+}
+
+fn eval_record_update(
+  arena: mut logic.Arena,
+  current: names.DefinitionId,
+  tables: TypeTables,
+  target_type: types.Type,
+  base: logic.Term,
+  updates: List[(List[types.FieldIndex], logic.Term)],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let resolved = types.erase_views(target_type)
+  var updated = base
+  for update in updates {
+    let (field_path, new_value) = update
+    let outcome: Result[Option[logic.Term], Unit] = encoding.replace_part[Unit](
+      mut arena,
+      current,
+      tables.declaration_table,
+      tables.interface_table,
+      value_type: resolved,
+      whole: updated,
+      fields: field_path,
+      make_part: fn(_: mut logic.Arena, _: types.Type, _: logic.Term) { Ok(new_value) },
+    )
+    match outcome {
+      Ok(Some(replaced)) => updated = replaced
+      Ok(None) | Err(_) =>
+        Panic.crash("Prover: invalid record update path on `${types.show(tables.declaration_table, resolved)}`")
+    }
+  }
+  updated
+}
+
+fn select_projected_field(
+  arena: mut logic.Arena,
+  current: names.DefinitionId,
+  tables: TypeTables,
+  base: encoding.TypedTerm,
+  variant: Option[types.VariantIndex],
+  field: types.FieldIndex,
+  field_type: types.Type,
+) -> encoding.TypedTerm
+  uses Panic
+  ensures result.value_type == types.erase_views(field_type)
+{
+  let resolved_base = types.erase_views(base.value_type)
+  let resolved_field = types.erase_views(field_type)
+  let selected = encoding.select_field(
+    mut arena,
+    current,
+    tables.declaration_table,
+    tables.interface_table,
+    value_type: resolved_base,
+    variant: variant,
+    field: field,
+    term: base.term,
+  )
+  encoding.TypedTerm(value_type: own resolved_field, term: selected)
+}
+
+fn read_mut_final(
+  arena: mut logic.Arena,
+  current: names.DefinitionId,
+  tables: TypeTables,
+  borrow: encoding.TypedTerm,
+) -> encoding.TypedTerm
+  uses Panic
+{
+  let inner_type = types.strip_mut(types.erase_views(borrow.value_type)).copy()
+  select_projected_field(
+    mut arena,
+    current,
+    tables,
+    base: borrow,
+    variant: None,
+    field: encoding.mut_final_field,
+    field_type: inner_type,
+  )
+}
+
+fn read_range_projection(
+  symbols: mut SymbolTable,
+  tables: TypeTables,
+  base: encoding.TypedTerm,
+  start: logic.Term,
+  stop: Option[logic.Term],
+  result_type: types.Type,
+) -> encoding.TypedTerm
+  uses Panic, RunForever
+  ensures result.value_type == types.erase_views(result_type)
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let resolved_base = types.erase_views(base.value_type)
+  let resolved_result = types.erase_views(result_type)
+  if types.find_specification_sequence_element(resolved_base) is Some(element_type) {
+    if stop is None && symbols.arena.read_term(start) is Integer(offset) && offset.is_zero() {
+      return encoding.TypedTerm(value_type: own resolved_result, term: base.term)
+    }
+    let resolved_stop = match stop {
+      Some(stop_term) => stop_term
+      None => sequence_length_term(mut symbols.arena, element_type, seq_term: base.term)
+    }
+    let type_arguments = mut symbols.arena.intern_arguments([types.Argument.Type(value: element_type.copy())])
+    let symbol = mut symbols.arena.intern_symbol(
+      logic.SymbolNode.Function(
+        callee: names.make_well_known_method_id(well_known.Method.SequenceRange),
+        type_arguments: own type_arguments,
+      ),
+    )
+    let seq_sort = encoding.sort_of(mut symbols.arena, resolved_base)
+    mut symbols.declare_function(symbol, inputs: [seq_sort, logic.int_sort(), logic.int_sort()], output: seq_sort)
+    let sliced = mut symbols.arena.apply(symbol, arguments: [base.term, start, resolved_stop])
+    return encoding.TypedTerm(value_type: own resolved_result, term: sliced)
+  }
+  let resolved_stop = match stop {
+    Some(stop_term) => stop_term
+    None => match collection_model_term(mut symbols.arena, tables, value_type: resolved_base, value: base.term) {
+      Some((element_type, model_term)) => sequence_length_term(mut symbols.arena, element_type, seq_term: model_term)
+      None =>
+        Panic.crash("Prover: slicing `${types.show(tables.declaration_table, resolved_base)}`, which has no sequence model")
+    }
+  }
+  let base_type_id = mut symbols.arena.intern_type(resolved_base)
+  let symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.ForType(kind: logic.TypeSymbolKind.RangeOf, value_type: base_type_id),
+  )
+  let base_sort = encoding.sort_of(mut symbols.arena, resolved_base)
+  let result_sort = encoding.sort_of(mut symbols.arena, resolved_result)
+  mut symbols.declare_function(symbol, inputs: [base_sort, logic.int_sort(), logic.int_sort()], output: result_sort)
+  let sliced = mut symbols.arena.apply(symbol, arguments: [base.term, start, resolved_stop])
+  encoding.TypedTerm(value_type: own resolved_result, term: sliced)
+}
+
+fn read_projection(
+  symbols: mut SymbolTable,
+  current: names.DefinitionId,
+  tables: TypeTables,
+  base: encoding.TypedTerm,
+  projection: EvaluatedProjection,
+) -> encoding.TypedTerm
+  uses Panic, RunForever
+  ensures result.value_type == types.erase_views(extract_evaluated_projection_type(projection))
+  ensures symbols.next_fresh == old(symbols.next_fresh)
+{
+  let target_type = extract_evaluated_projection_type(projection)
+  match projection {
+    Field(field, ..) =>
+      select_projected_field(mut symbols.arena, current, tables, base, variant: None, field: field, field_type: target_type)
+    TupleElement(index, ..) =>
+      select_projected_field(mut symbols.arena, current, tables, base, variant: None, field: types.FieldIndex(index), field_type: target_type)
+    VariantField(variant, field, ..) =>
+      select_projected_field(mut symbols.arena, current, tables, base, variant: Some(variant), field: field, field_type: target_type)
+    Deref(_) =>
+      select_projected_field(mut symbols.arena, current, tables, base, variant: None, field: encoding.mut_current_field, field_type: target_type)
+    Element(node, index, origin, ..) => {
+      let _ = node
+      let _ = origin
+      let Some((element_type, model_term)) = collection_model_term(
+        mut symbols.arena,
+        tables,
+        value_type: base.value_type,
+        value: base.term,
+      ) else {
+        Panic.crash("Prover: indexing `${types.show(tables.declaration_table, base.value_type)}`, which has no sequence model")
+      }
+      let elem_term = sequence_get_term(mut symbols, element_type, seq_term: model_term, index_term: index)
+      encoding.TypedTerm(value_type: types.erase_views(target_type), term: elem_term)
+    }
+    Range(node, start, stop, origin, ..) => {
+      let _ = node
+      let _ = origin
+      read_range_projection(mut symbols, tables, base, start, stop, result_type: target_type)
+    }
+  }
+}
+
+fn apply_function_value(
+  arena: mut logic.Arena,
+  function_type: types.FunctionType,
+  callee: logic.Term,
+  arguments: List[logic.Term],
+) -> logic.Term
+  uses Panic
+{
+  if arguments.length() != function_type.parameters.length() {
+    Panic.crash("Prover: applying function value to ${arguments.length()} arguments, expected ${function_type.parameters.length()}")
+  }
+  var sorts: List[logic.Sort] = List.with_capacity(function_type.parameters.length() + 2)
+  mut sorts.push(encoding.sort_of(mut arena, types.Type.Function(function_type: function_type.copy())))
+  for parameter in function_type.parameters {
+    mut sorts.push(encoding.sort_of(mut arena, parameter.type))
+  }
+  mut sorts.push(encoding.sort_of(mut arena, function_type.return_type))
+  var all_args: List[logic.Term] = List.with_capacity(arguments.length() + 1)
+  mut all_args.push(callee)
+  mut all_args.append_items(arguments)
+  let symbol = mut arena.intern_symbol(logic.SymbolNode.Apply(sorts: own sorts))
+  mut arena.apply(symbol, arguments: own all_args)
+}

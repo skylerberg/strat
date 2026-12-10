@@ -2,7 +2,7 @@ use database
 use mir.mir
 use packages.manifest
 use packages.project
-use prover.core
+use prover.lowering
 use prover.solver
 use prover.tree
 use standard.files
@@ -24,7 +24,7 @@ type MirCheckResult(
 type FullDatabaseCheckResult(
   frontend: FrontendOutput,
   mir_table: mir.MirTable,
-  disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
+  disjoint_pairs: Map[names.DefinitionId, List[lowering.DisjointPair]],
   proof_graph: ProofGraph,
   frontend_stats: DatabaseStats,
   mir_stats: MirDatabaseStats,
@@ -161,7 +161,7 @@ fn run_full_database_check(
 fn encode_mir_snapshot(
   mir_table: mir.MirTable,
   tree_table: tree.TreeTable,
-  disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]],
+  disjoint_pairs: Map[names.DefinitionId, List[lowering.DisjointPair]],
   declaration_table: names.DeclarationTable,
   session: DatabaseSession,
   definition_ids: List[names.DefinitionId],
@@ -232,7 +232,7 @@ test "cold to warm MIR and ownership loads identical MIR table and disjoint pair
   assert first.mir_stats == MirDatabaseStats(mir_loaded: 0, mir_computed: checked_count)
   testing.expect_no_diagnostics(list_package_diagnostics(first.lowered.diagnostics, package: "app"))
   let swap_id_first = find_definition_by_path(first.frontend, shown: "app.swap_elements")
-  let first_pairs: List[core.DisjointPair] = match first.lowered.disjoint_pairs.get(swap_id_first) {
+  let first_pairs: List[lowering.DisjointPair] = match first.lowered.disjoint_pairs.get(swap_id_first) {
     Some(entries) => entries.copy()
     None => []
   }
@@ -242,7 +242,7 @@ test "cold to warm MIR and ownership loads identical MIR table and disjoint pair
   assert second.mir_stats == MirDatabaseStats(mir_loaded: checked_count, mir_computed: 0)
   testing.expect_no_diagnostics(list_package_diagnostics(second.lowered.diagnostics, package: "app"))
   let swap_id_second = find_definition_by_path(second.frontend, shown: "app.swap_elements")
-  let second_pairs: List[core.DisjointPair] = match second.lowered.disjoint_pairs.get(swap_id_second) {
+  let second_pairs: List[lowering.DisjointPair] = match second.lowered.disjoint_pairs.get(swap_id_second) {
     Some(entries) => entries.copy()
     None => []
   }
@@ -2204,4 +2204,246 @@ test "prepare_proof skips graph MIR and unrelated dependency tree bodies and pos
   assert prepared.file_table.find_positions(unused_id) is None
 
   let _ = own store.close()
+}
+
+fn expect_app_prover_codes(
+  workspace_name: String,
+  app_source: String,
+  expected: List[diagnostic.Code],
+  standard_core_source: Option[String] = None,
+)
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  var store = open_memory_store()
+  let standard_package = match standard_core_source {
+    Some(text) => make_standard_core_package(text)
+    None => make_minimal_runnable_standard_package()
+  }
+  let packages = [
+    own standard_package,
+    make_source_package("app", text: app_source),
+  ]
+  let checked = run_full_database_check(
+    mut store,
+    packages,
+    target: "app",
+    database_context: make_database_context(workspace_root: "/workspace/${workspace_name}"),
+  )
+  testing.expect_codes(
+    list_package_diagnostics(checked.reported, package: "app"),
+    expected: expected,
+  )
+  let _ = own store.close()
+}
+
+test "when-gated postcondition is not assumed when trait bound is absent"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let standard_core_source = """
+    public trait Marker {}
+
+    """
+  let app_source = """
+    use standard.core
+
+    public fn tagged[Value](value: Value) -> Int64
+      ensures result == 1 when Value: core.Marker
+    {
+      let _ = value
+      1
+    }
+
+    public fn caller[Value](value: Value) -> Int64
+      ensures result == 1
+    {
+      tagged(value)
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-when-postcondition",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+    standard_core_source: Some(standard_core_source),
+  )
+}
+
+test "allocating loop is rejected under zero-allocation cost promise"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn allocate_one() -> Int64
+      cost allocations == 1
+    {
+      todo
+    }
+
+    public fn bad_loop(count: Int64) -> Int64
+      requires count >= 0
+      cost allocations == 0
+    {
+      var index: Int64 = 0
+      while index < count
+        invariant 0 <= index && index <= count
+        decreases count - index
+      {
+        let _ = allocate_one()
+        index = index + 1
+      }
+      index
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-allocating-loop",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Cost)],
+  )
+}
+
+test "mutable borrow mutation invalidates previous value of borrowed local"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn mutate(slot: mut Int64)
+      ensures slot == 1
+    {
+      slot = 1
+    }
+
+    public fn bad_borrow() {
+      var x: Int64 = 0
+      let r = mut x
+      mutate(mut r)
+      proof {
+        assert x == 0
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-borrow-mut",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Assertion)],
+  )
+}
+
+test "lambda passed to parameter without callback contract is still proved"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn run(callback: fn(Int64) -> Int64) -> Int64 {
+      callback(0)
+    }
+
+    public fn bad_lambda_arg() -> Int64 {
+      run(fn(x) {
+        proof {
+          assert x > 0
+        }
+        x
+      })
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-unchecked-lambda-arg",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Assertion)],
+  )
+}
+
+test "lambda return verifies callback postcondition"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn need_positive(callback: (fn(x: Int64) -> Int64 ensures result > 0)) -> Int64 {
+      callback(0)
+    }
+
+    public fn bad_lambda_postcondition() -> Int64 {
+      need_positive(fn(_) { 0 })
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-lambda-postcondition",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Ensures)],
+  )
+}
+
+test "named function with precondition cannot escape as unconstrained function value"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn positive_only(x: Int64) -> Int64
+      requires x > 0
+    {
+      x
+    }
+
+    public fn bad_function_value() -> Int64 {
+      let f: fn(Int64) -> Int64 = positive_only
+      f(0)
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-escaping-fn-value",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Requires)],
+  )
+}
+
+test "may-abort callee does not make subsequent assertions unreachable"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn may_divide(flag: Bool) -> Int64
+      uses Panic
+    {
+      if flag {
+        Panic.crash("boom")
+      } else {
+        1
+      }
+    }
+
+    public fn bad_after_may_abort()
+      uses Panic
+    {
+      let _ = may_divide(false)
+      proof {
+        assert 1 == 2
+      }
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-may-abort-not-dead",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.Assertion)],
+  )
+}
+
+test "conditional uses rejects panic when unless condition holds"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let app_source = """
+    public fn bad_conditional_panic(x: Int64) -> Int64
+      uses Panic unless x > 0
+    {
+      if x >= 0 {
+        Panic.crash("boom")
+      }
+      x
+    }
+
+    """
+  expect_app_prover_codes(
+    "soundness-conditional-uses",
+    app_source,
+    expected: [diagnostic.Code.Prover(diagnostic.ProverCode.CapabilityCondition)],
+  )
 }

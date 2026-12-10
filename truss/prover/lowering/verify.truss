@@ -1,0 +1,1951 @@
+use prover.diagnostics
+use prover.encoding
+use prover.ir
+use prover.logic
+use prover.tree
+use standard.math
+use standard_library.intrinsic
+use support.language
+use type_checker.core
+use type_checker.names
+use type_checker.types
+
+type InheritedPostcondition(
+  scope: TypeScope,
+  trait_parameters: List[tree.Parameter],
+  body_parameters: List[core.Local],
+  formula: tree.Formula,
+)
+
+type ReturnSpec(
+  return_type: types.Type,
+  postconditions: List[tree.Formula],
+  costs: List[tree.Cost],
+  mut_params: List[core.Local],
+  own_params: List[core.Local],
+  entry_ledger: CostLedger,
+  entry_potential: logic.Term,
+  inherited_postconditions: List[InheritedPostcondition] = [],
+)
+
+type RecursionSpec(
+  home: names.DefinitionId,
+  entry_measures: List[(core.Origin, logic.Term)],
+)
+
+type BodyTables(
+  lambdas: List[tree.Body],
+  callbacks: Map[core.Local, tree.Callback],
+  disjoint_pairs: List[DisjointPair],
+  runs: Map[ir.Evaluation, ir.EvaluationRun],
+)
+
+type BodySpec(
+  scope: TypeScope,
+  entry: Valuation,
+  ghosts: GhostScope,
+  returns: ReturnSpec,
+  recursion: RecursionSpec,
+  tables: BodyTables,
+)
+
+type ActiveLoop(
+  origin: core.Origin,
+  invariants: List[(tree.Formula, tree.GhostReason)],
+  decreases: List[tree.Formula],
+  entry_measures: List[logic.Term],
+  costs: List[tree.Cost],
+  entry_ledger: CostLedger,
+  entry_potential: logic.Term,
+  changed_locals: List[core.Local],
+)
+
+fn spec_env(body_spec: BodySpec, current: own Valuation) -> SpecEnv {
+  SpecEnv(scope: body_spec.scope.copy(), entry: body_spec.entry.copy(), current: own current, ghosts: body_spec.ghosts.copy())
+}
+
+fn emit_scalar_check(
+  path: mut Path, scope: TypeScope, allowed: AllowedCapabilities, origin: core.Origin,
+  obligation: own diagnostics.Obligation, goal: logic.Term,
+) {
+  if goal != logic.true_term() {
+    mut path.assert_check(allowed, check: ir.Check(location: locate(scope.source, origin), obligation: own obligation, goal))
+  }
+}
+
+fn verify_scalar_intrinsic(
+  symbols: mut SymbolTable, path: mut Path, scope: TypeScope, allowed: AllowedCapabilities,
+  origin: core.Origin, operation: intrinsic.Scalar, arg_types: List[types.Type], args: List[logic.Term], result_type: types.Type,
+) -> logic.Term
+  uses Panic
+{
+  let operand_type = if !arg_types.is_empty() { types.erase_views(arg_types[0]) } else { types.erase_views(result_type) }
+  let resolved_result = types.erase_views(result_type)
+  let quoted = quote(scope.source, origin)
+  if encoding.find_float_format(operand_type) is Some(_) {
+    if operation is Convert && args.length() == 1 && encoding.find_bounds(resolved_result) is Some(_) {
+      let fits = make_float_fits_integer(mut symbols.arena, source_type: operand_type, target_type: resolved_result, term: args[0])
+      emit_scalar_check(mut path, scope, allowed, origin, obligation: diagnostics.Obligation.OutOfRange(at: quoted, type_value: resolved_result.copy()), goal: fits)
+    }
+    return eval_scalar_operation(mut symbols, operation, arg_types, args, result_type)
+  }
+  match operation {
+    Divide | Remainder if args.length() == 2 => {
+      let nonzero = logic.not(mut symbols.arena, logic.equal(mut symbols.arena, left: args[1], right: logic.zero_term()))
+      emit_scalar_check(mut path, scope, allowed, origin, obligation: diagnostics.Obligation.DivisorMayBeZero(at: quoted), goal: nonzero)
+      if operation is Divide {
+        if types.find_integer_bits(operand_type) is Some(bits_info) && bits_info.is_signed {
+          if encoding.find_bounds(operand_type) is Some(bounds) {
+            let min_term = mut symbols.arena.integer(bounds.low.copy())
+            let neg_one = mut symbols.arena.integer(math.BigInteger.from(-1))
+            let is_min_neg_one = logic.and(
+              mut symbols.arena,
+              left: logic.equal(mut symbols.arena, left: args[0], right: min_term),
+              right: logic.equal(mut symbols.arena, left: args[1], right: neg_one),
+            )
+            emit_scalar_check(
+              mut path, scope, allowed, origin,
+              obligation: diagnostics.Obligation.DivisionOverflow(at: quoted, type_value: operand_type.copy()),
+              goal: logic.not(mut symbols.arena, is_min_neg_one),
+            )
+          }
+        }
+      }
+    }
+    Add | Subtract | Multiply if args.length() == 2 && encoding.find_bounds(operand_type) is Some(_) => {
+      let raw = match operation {
+        Add => logic.add(mut symbols.arena, left: args[0], right: args[1])
+        Subtract => logic.subtract(mut symbols.arena, left: args[0], right: args[1])
+        _ => logic.multiply(mut symbols.arena, left: args[0], right: args[1])
+      }
+      let in_range = encoding.make_in_range(mut symbols.arena, operand_type, term: raw)
+      emit_scalar_check(mut path, scope, allowed, origin, obligation: diagnostics.Obligation.Overflow(at: quoted, type_value: operand_type.copy()), goal: in_range)
+    }
+    Negate if args.length() == 1 && encoding.find_bounds(operand_type) is Some(_) => {
+      let in_range = encoding.make_in_range(mut symbols.arena, operand_type, term: logic.negate(mut symbols.arena, value: args[0]))
+      emit_scalar_check(mut path, scope, allowed, origin, obligation: diagnostics.Obligation.Overflow(at: quoted, type_value: operand_type.copy()), goal: in_range)
+    }
+    ShiftLeft | ShiftRight if args.length() == 2 => {
+      if types.find_integer_bits(operand_type) is Some(bits_info) {
+        let nonneg = logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: args[1])
+        let below = logic.less(mut symbols.arena, left: args[1], right: mut symbols.arena.integer(math.BigInteger.from(bits_info.bits())))
+        emit_scalar_check(
+          mut path, scope, allowed, origin,
+          obligation: diagnostics.Obligation.ShiftAmount(amount: quoted, is_operand: false, bits: bits_info.bits()),
+          goal: logic.and(mut symbols.arena, left: nonneg, right: below),
+        )
+      }
+    }
+    Convert if args.length() == 1 && encoding.find_float_format(resolved_result) is None => {
+      let in_range = encoding.make_in_range(mut symbols.arena, resolved_result, term: args[0])
+      emit_scalar_check(mut path, scope, allowed, origin, obligation: diagnostics.Obligation.OutOfRange(at: quoted, type_value: resolved_result.copy()), goal: in_range)
+    }
+    _ => {}
+  }
+  eval_scalar_operation(mut symbols, operation, arg_types, args, result_type)
+}
+
+fn commands_contain_assert(commands: List[ir.Command]) -> Bool
+  uses RunForever
+{
+  for command in commands {
+    match command {
+      Assert(_) | IsolatedAssert(..) => return true
+      Branch(then_branch, else_branch, ..) => if commands_contain_assert(then_branch) || commands_contain_assert(else_branch) { return true }
+      Scope(body) | CatchBreak(body) => if commands_contain_assert(body) { return true }
+      Assume(_) | Define(..) | Specify(..) | Break | Stop => {}
+    }
+  }
+  false
+}
+
+fn append_checked_commands(target: mut Path, commands: List[ir.Command])
+  uses RunForever
+{
+  if !target.is_live() || !commands_contain_assert(commands) {
+    return
+  }
+  mut target.commands.push(ir.Command.Scope(body: commands.copy()))
+}
+
+fn bind_missing_formula_parameters(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, path: mut Path, model: ProgramModel,
+  tree_table: tree.TreeTable, scope: TypeScope, parameters: List[tree.LocalBinding],
+)
+  uses Panic, RunForever
+{
+  for parameter in parameters {
+    let is_bound = match path.view_store() {
+      Some(store) => store.read_local(parameter.local) is Some(_)
+      None => return
+    }
+    if !is_bound {
+      let param_type = substitute_type(scope, model.tables.interface_table, parameter.local_type)
+      let label = tree.find_local_name(parameter.local).unwrap_or("formula.param")
+      let term = mut path.arrive(mut symbols, label, value_type: param_type)
+      assume_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type: param_type, term: term)
+      mut path.bind_local(parameter.local, value_type: param_type, term: term)
+    }
+  }
+}
+
+fn verify_formula_checks_on_scratch(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics,
+  path: mut Path, scratch_path: mut Path, model: ProgramModel, tree_table: tree.TreeTable,
+  scope: TypeScope, entry: Valuation, ghosts: GhostScope, body_tables: BodyTables, formula: tree.Formula,
+)
+  uses Panic, RunForever
+{
+  bind_missing_formula_parameters(mut symbols, mut axioms, mut scratch_path, model, tree_table, scope, formula.parameters)
+  let formula_type = substitute_type(scope, model.tables.interface_table, formula.formula_type)
+  let scratch_spec = BodySpec(
+    scope: scope.copy(), entry: entry.copy(), ghosts: ghosts.copy(),
+    returns: ReturnSpec(
+      return_type: own formula_type, postconditions: [], costs: [], mut_params: [], own_params: [],
+      entry_ledger: CostLedger.empty(), entry_potential: logic.zero_term(),
+    ),
+    recursion: RecursionSpec(home: scope.home, entry_measures: []),
+    tables: BodyTables(
+      lambdas: formula.lambdas.copy(), callbacks: body_tables.callbacks.copy(),
+      disjoint_pairs: body_tables.disjoint_pairs.copy(), runs: body_tables.runs.copy(),
+    ),
+  )
+  var scratch_lexical = LexicalScope.empty()
+  let _ = verify_expr(
+    mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table,
+    allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: formula.value,
+  )
+  append_checked_commands(target: mut path, commands: scratch_path.commands)
+}
+
+fn verify_formula_checks(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  model: ProgramModel, tree_table: tree.TreeTable, scope: TypeScope, entry: Valuation,
+  ghosts: GhostScope, body_tables: BodyTables, formula: tree.Formula,
+)
+  uses Panic, RunForever
+{
+  let Some(forked_scratch) = path.fork_branch() else { return }
+  var scratch_path = own forked_scratch
+  verify_formula_checks_on_scratch(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut scratch_path, model, tree_table, scope, entry, ghosts, body_tables, formula)
+}
+
+fn return_mut_param_moment(local: core.Local) -> diagnostics.InvariantMoment {
+  match local {
+    SelfLocal => diagnostics.InvariantMoment.SelfAtReturn
+    _ => match tree.find_local_name(local) {
+      Some(name) => diagnostics.InvariantMoment.MutParameterAtReturn(name.copy())
+      None => diagnostics.InvariantMoment.WhenBorrowEnds
+    }
+  }
+}
+
+fn verify_formula_with_result(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  model: ProgramModel, tree_table: tree.TreeTable, body_spec: BodySpec, return_value: Option[encoding.TypedTerm], formula: tree.Formula,
+)
+  uses Panic, RunForever
+{
+  let Some(forked_scratch) = path.fork_branch() else { return }
+  var scratch_path = own forked_scratch
+  mut scratch_path.set_result(return_value)
+  verify_formula_checks_on_scratch(
+    mut symbols, mut axioms, mut unit_diagnostics, mut path, mut scratch_path, model, tree_table,
+    scope: body_spec.scope, entry: body_spec.entry, ghosts: body_spec.ghosts, body_tables: body_spec.tables, formula: formula,
+  )
+}
+
+fn definition_owner(model: ProgramModel, source: names.DefinitionId) -> names.DefinitionId {
+  match model.member_table.find_method_member(model.tables.declaration_table, source) {
+    Some(member) => member.owner
+    None => source
+  }
+}
+
+fn check_return_obligations(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, return_value: Option[encoding.TypedTerm], return_origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() {
+    return
+  }
+  exit_scope(mut symbols, mut axioms, mut path, mut lexical, to_depth: ScopeDepth(depth: 0), model: model, tree_table: tree_table, scope: body_spec.scope, allowed: allowed)
+  for mut_param in body_spec.returns.mut_params {
+    let bound_opt = match path.view_store() {
+      Some(store) => store.read_local(mut_param)
+      None => return
+    }
+    if bound_opt is Some(bound) {
+      check_valid(
+        mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed,
+        origin: return_origin, value_type: bound.value_type, term: bound.term, moment: return_mut_param_moment(mut_param),
+      )
+    }
+  }
+  if return_value is Some(ret_typed) {
+    check_valid(
+      mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed,
+      origin: return_origin, value_type: ret_typed.value_type, term: ret_typed.term, moment: diagnostics.InvariantMoment.ReturnedValue,
+    )
+  }
+  let post_valuation_opt = match path.view_store() {
+    Some(store) => Some(store.valuation.copy())
+    None => None
+  }
+  let Some(post_val_init) = own post_valuation_opt else { return }
+  var post_valuation = own post_val_init
+  mut post_valuation.set_result(return_value.copy())
+  let post_env = spec_env(body_spec, current: post_valuation.copy())
+  let promiser = if body_spec.scope.source == body_spec.recursion.home {
+    None
+  } else {
+    Some(definition_owner(model, source: body_spec.scope.source))
+  }
+  for postcondition in body_spec.returns.postconditions {
+    verify_formula_with_result(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, return_value, formula: postcondition)
+    let goal = denote_formula(mut symbols, mut axioms, model, env: post_env, formula: postcondition).emit(mut symbols, mut path)
+    let clause = quote(body_spec.scope.source, postcondition.origin)
+    mut path.assert_check(
+      allowed,
+      check: ir.Check(location: locate(body_spec.scope.source, postcondition.origin), obligation: diagnostics.Obligation.Postcondition(clause, promiser), goal, cited: Some(clause)),
+    )
+  }
+  for inherited in body_spec.returns.inherited_postconditions {
+    let param_count = if inherited.trait_parameters.length() < inherited.body_parameters.length() {
+      inherited.trait_parameters.length()
+    } else {
+      inherited.body_parameters.length()
+    }
+    var inherited_entry = Valuation.empty()
+    var inherited_curr = Valuation.empty()
+    for index in 0..param_count {
+      let trait_local = inherited.trait_parameters[index].local
+      let body_local = inherited.body_parameters[index]
+      if body_spec.entry.read_local(body_local) is Some(entry_bound) {
+        mut inherited_entry.bind_local(trait_local, value_type: entry_bound.value_type, term: entry_bound.term)
+      }
+      if post_valuation.read_local(body_local) is Some(curr_bound) {
+        mut inherited_curr.bind_local(trait_local, value_type: curr_bound.value_type, term: curr_bound.term)
+      }
+    }
+    mut inherited_curr.set_result(return_value.copy())
+    if path.fork_branch() is Some(forked_scratch) {
+      var scratch_path = own forked_scratch
+      mut scratch_path.set_valuation(inherited_curr.copy())
+      verify_formula_checks_on_scratch(
+        mut symbols, mut axioms, mut unit_diagnostics, mut path, mut scratch_path, model, tree_table,
+        scope: inherited.scope, entry: inherited_entry, ghosts: empty_ghost_scope(), body_tables: body_spec.tables, formula: inherited.formula,
+      )
+    }
+    let inherited_env = SpecEnv(
+      scope: inherited.scope.copy(), entry: own inherited_entry, current: own inherited_curr, ghosts: empty_ghost_scope(),
+    )
+    let goal = denote_formula(mut symbols, mut axioms, model, env: inherited_env, formula: inherited.formula).emit(mut symbols, mut path)
+    let clause = quote(inherited.scope.source, inherited.formula.origin)
+    let inherited_promiser = Some(definition_owner(model, source: inherited.scope.source))
+    mut path.assert_check(
+      allowed,
+      check: ir.Check(
+        location: locate(body_spec.scope.source, return_origin),
+        obligation: diagnostics.Obligation.Postcondition(clause, promiser: inherited_promiser),
+        goal: goal,
+        cited: Some(clause),
+      ),
+    )
+  }
+  for cost_clause in body_spec.returns.costs {
+    verify_formula_with_result(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, return_value, formula: cost_clause.bound.formula())
+  }
+  let mut_potential = sum_valuation_potential(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, valuation: post_valuation, locals: body_spec.returns.mut_params)
+  let ret_potential = match return_value {
+    Some(ret_typed) if ret_typed.value_type != types.unit_type() => {
+      let (pot_type, pot_term) = if types.is_mut(ret_typed.value_type) {
+        let inner = types.strip_mut(ret_typed.value_type).copy()
+        let current = encoding.select_field(
+          mut symbols.arena, body_spec.scope.source, model.tables.declaration_table, model.tables.interface_table,
+          value_type: ret_typed.value_type, variant: None, field: encoding.mut_current_field, term: ret_typed.term,
+        )
+        (own inner, current)
+      } else {
+        (ret_typed.value_type.copy(), ret_typed.term)
+      }
+      eval_potential(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, value_type: pot_type, term: pot_term)
+    }
+    _ => logic.zero_term()
+  }
+  let potential_after = logic.add(mut symbols.arena, left: mut_potential, right: ret_potential)
+  check_cost_clauses(
+    mut symbols, mut axioms, mut path, model, tree_table, allowed, env: post_env, costs: body_spec.returns.costs,
+    kind: CostCheckKind.ReturnCost, entry_ledger: body_spec.returns.entry_ledger, potential_before: body_spec.returns.entry_potential, potential_after: potential_after,
+  )
+  mut path.stop()
+}
+
+fn verify_body_block(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, block: tree.Block, end_origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  let result_value = verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop: None, block: block)
+  if path.is_live() {
+    check_return_obligations(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, return_value: result_value, return_origin: end_origin)
+  }
+}
+
+fn push_pattern_open_vars(lexical: mut LexicalScope, pattern: tree.Pattern, binding: OpenBinding)
+  uses RunForever
+{
+  match pattern.kind {
+    Wildcard | Literal(_) | Range(..) | EqualTo(..) => {}
+    Bind(local, ..) => mut lexical.push(
+      OpenVar(local: local.copy(), value_type: pattern.pattern_type.copy(), origin: pattern.origin, binding: binding.copy()),
+    )
+    Variant(fields, ..) | Record(fields) => for field in fields {
+      push_pattern_open_vars(mut lexical, pattern: field.pattern, binding: OpenBinding.LocalVar)
+    }
+    Tuple(elements) => for element in elements {
+      push_pattern_open_vars(mut lexical, pattern: element, binding: OpenBinding.LocalVar)
+    }
+    Alternatives(patterns) => if !patterns.is_empty() {
+      push_pattern_open_vars(mut lexical, pattern: patterns[0], binding: OpenBinding.LocalVar)
+    }
+  }
+}
+
+fn join_typed_branches(
+  symbols: mut SymbolTable, path: mut Path, condition: logic.Term,
+  then_path: own Path, then_value: own Option[encoding.TypedTerm],
+  else_path: own Path, else_value: own Option[encoding.TypedTerm], result_type: types.Type,
+) -> Option[encoding.TypedTerm]
+  uses Panic
+{
+  let then_live = then_path.is_live()
+  let else_live = else_path.is_live()
+  mut path.join_branches(mut symbols, condition, then_path: own then_path, else_path: own else_path)
+  if !path.is_live() {
+    return None
+  }
+  if then_live && else_live {
+    match own then_value, own else_value {
+      Some(then_typed), Some(else_typed) => {
+        let sort = encoding.sort_of(mut symbols.arena, result_type)
+        let term = bind_phi(mut symbols, mut path.commands, condition, sort, then_term: then_typed.term, else_term: else_typed.term)
+        Some(encoding.TypedTerm(value_type: result_type.copy(), term))
+      }
+      Some(then_typed), None => Some(own then_typed)
+      None, Some(else_typed) => Some(own else_typed)
+      None, None => None
+    }
+  } else if then_live {
+    own then_value
+  } else {
+    own else_value
+  }
+}
+
+fn bv_of_int(arena: mut logic.Arena, width: UInt64, term: logic.Term) -> logic.Term {
+  mut arena.operation(operator: logic.Operator.Int2bv(width), arguments: [term])
+}
+
+fn eval_bv_scalar(
+  symbols: mut SymbolTable, operation: intrinsic.Scalar, operand_type: types.Type,
+  arg_types: List[types.Type], args: List[logic.Term], result_type: types.Type,
+) -> logic.Term
+  uses Panic
+{
+  if types.find_integer_bits(operand_type) is Some(bits_info) {
+    let width = bits_info.bits()
+    let bv_op: Option[(logic.Operator, List[logic.Term])] = match operation {
+      BitAnd if args.length() == 2 => Some((logic.Operator.Bvand, [bv_of_int(mut symbols.arena, width, args[0]), bv_of_int(mut symbols.arena, width, args[1])]))
+      BitOr if args.length() == 2 => Some((logic.Operator.Bvor, [bv_of_int(mut symbols.arena, width, args[0]), bv_of_int(mut symbols.arena, width, args[1])]))
+      BitXor if args.length() == 2 => Some((logic.Operator.Bvxor, [bv_of_int(mut symbols.arena, width, args[0]), bv_of_int(mut symbols.arena, width, args[1])]))
+      Complement if args.length() == 1 => Some((logic.Operator.Bvnot, [bv_of_int(mut symbols.arena, width, args[0])]))
+      ShiftLeft if args.length() == 2 => Some((logic.Operator.Bvshl, [bv_of_int(mut symbols.arena, width, args[0]), bv_of_int(mut symbols.arena, width, args[1])]))
+      ShiftRight if args.length() == 2 => {
+        let shift_op = if bits_info.is_signed { logic.Operator.Bvashr } else { logic.Operator.Bvlshr }
+        Some((shift_op, [bv_of_int(mut symbols.arena, width, args[0]), bv_of_int(mut symbols.arena, width, args[1])]))
+      }
+      _ => None
+    }
+    if own bv_op is Some((op, bv_args)) {
+      let bv = mut symbols.arena.operation(operator: op, arguments: own bv_args)
+      return logic.integer_of_bits(mut symbols.arena, is_signed: bits_info.is_signed, width: width, bits: bv)
+    }
+  }
+  eval_scalar_operation(mut symbols, operation, arg_types, args, result_type)
+}
+
+fn declare_isolated_symbol(declarations: mut List[logic.Declaration], declared: mut Set[logic.Symbol], symbol: logic.Symbol, signature: logic.Signature) {
+  if mut declared.insert_new(symbol) {
+    if signature.inputs.is_empty() {
+      mut declarations.push(logic.Declaration.Constant(symbol, sort: signature.output))
+    } else {
+      mut declarations.push(logic.Declaration.Function(symbol, inputs: signature.inputs.copy(), output: signature.output))
+    }
+  }
+}
+
+fn collect_bv_expr(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, model: ProgramModel, tree_table: tree.TreeTable, env: SpecEnv,
+  local_symbols: mut Map[core.Local, logic.Term], declarations: mut List[logic.Declaration],
+  declared: mut Set[logic.Symbol], facts: mut List[logic.Term], expr: tree.Expr,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  let result_type = substitute_type(env.scope, model.tables.interface_table, expr.expr_type)
+  let term_opt = match expr.kind {
+    Constant(constant) => Some(eval_scalar_constant(mut symbols.arena, constant, value_type: result_type))
+    Read(place) if place.projections.is_empty() => match place.root {
+      Local(local, ..) | Entry(local, ..) => {
+        let term = match local_symbols.get(local) {
+          Some(existing) => existing
+          None => {
+            let sort = encoding.sort_of(mut symbols.arena, result_type)
+            let fresh_sym = mut symbols.make_fresh_symbol(tree.find_local_name(local).unwrap_or("bv"))
+            let fresh_term = mut symbols.arena.symbol_term(fresh_sym)
+            declare_isolated_symbol(mut declarations, mut declared, symbol: fresh_sym, signature: logic.Signature(inputs: [], output: sort))
+            mut facts.push(encoding.make_in_range(mut symbols.arena, result_type, term: fresh_term))
+            mut local_symbols.insert(local.copy(), value: fresh_term)
+            fresh_term
+          }
+        }
+        Some(term)
+      }
+      Constant(constant, substitution, value_type, ..) => {
+        let const_typed = denote_constant_root(mut symbols, mut axioms, model, env.scope, constant, substitution, value_type)
+        if symbols.arena.read_term(const_typed.term) is Symbol(const_sym) {
+          let sort = encoding.sort_of(mut symbols.arena, const_typed.value_type)
+          declare_isolated_symbol(mut declarations, mut declared, symbol: const_sym, signature: logic.Signature(inputs: [], output: sort))
+          mut facts.push(encoding.make_in_range(mut symbols.arena, const_typed.value_type, term: const_typed.term))
+          if tree_table.find_body_part(constant) is Some(Initializer(init_tree)) {
+            let init_scope = TypeScope(home: env.scope.home, source: constant, substitution: substitution.copy(), bounds: env.scope.bounds.copy())
+            let init_env = SpecEnv.at(scope: init_scope, valuation: Valuation.empty(), ghosts: empty_ghost_scope())
+            if denote_block(mut symbols, mut axioms, model, init_env, block: init_tree.body.code) is Some(formula) {
+              var init_commands: List[ir.Command] = []
+              let init_term = formula.emit_commands(mut symbols, commands: mut init_commands)
+              for command in init_commands {
+                if command is Assume(fact) {
+                  mut facts.push(fact)
+                }
+              }
+              mut facts.push(logic.equal(mut symbols.arena, left: const_typed.term, right: init_term))
+            }
+          }
+        }
+        Some(const_typed.term)
+      }
+      _ => None
+    }
+    Operator(operator) => match operator {
+      Operation(operation, arguments, type_arguments) => {
+        var arg_terms: List[logic.Term] = List.with_capacity(arguments.length())
+        var arg_types: List[types.Type] = List.with_capacity(arguments.length())
+        for argument in arguments {
+          let arg_typed = collect_bv_expr(mut symbols, mut axioms, model, tree_table, env, mut local_symbols, mut declarations, mut declared, mut facts, expr: argument)?
+          mut arg_terms.push(arg_typed.term)
+          mut arg_types.push(own arg_typed.value_type)
+        }
+        var explicit_types: List[types.Type] = []
+        for type_argument in type_arguments {
+          if type_argument is Type(raw_type) {
+            mut explicit_types.push(substitute_type(env.scope, model.tables.interface_table, raw_type))
+          }
+        }
+        let op_types = if explicit_types.is_empty() { arg_types.copy() } else { own explicit_types }
+        let operand_type = if !op_types.is_empty() { types.erase_views(op_types[0]) } else { types.erase_views(result_type) }
+        Some(eval_bv_scalar(mut symbols, operation, operand_type, arg_types: op_types, args: arg_terms, result_type: result_type))
+      }
+      Compare(comparison, left, right) => {
+        let left_typed = collect_bv_expr(mut symbols, mut axioms, model, tree_table, env, mut local_symbols, mut declarations, mut declared, mut facts, expr: left)?
+        let right_typed = collect_bv_expr(mut symbols, mut axioms, model, tree_table, env, mut local_symbols, mut declarations, mut declared, mut facts, expr: right)?
+        Some(eval_comparison(mut symbols.arena, comparison, operand_type: left_typed.value_type, left: left_typed.term, right: right_typed.term))
+      }
+      Not(value) => {
+        let val_typed = collect_bv_expr(mut symbols, mut axioms, model, tree_table, env, mut local_symbols, mut declarations, mut declared, mut facts, expr: value)?
+        Some(logic.not(mut symbols.arena, val_typed.term))
+      }
+      Connective(connective, left, right) => {
+        let left_typed = collect_bv_expr(mut symbols, mut axioms, model, tree_table, env, mut local_symbols, mut declarations, mut declared, mut facts, expr: left)?
+        let right_typed = collect_bv_expr(mut symbols, mut axioms, model, tree_table, env, mut local_symbols, mut declarations, mut declared, mut facts, expr: right)?
+        Some(match connective {
+          And => logic.and(mut symbols.arena, left: left_typed.term, right: right_typed.term)
+          Or => logic.or(mut symbols.arena, left: left_typed.term, right: right_typed.term)
+          Implies => logic.implies(mut symbols.arena, premise: left_typed.term, conclusion: right_typed.term)
+        })
+      }
+      Convert(conversion, value, ..) => {
+        let val_typed = collect_bv_expr(mut symbols, mut axioms, model, tree_table, env, mut local_symbols, mut declarations, mut declared, mut facts, expr: value)?
+        Some(eval_conversion(mut symbols, conversion, target_type: result_type, value: val_typed.term))
+      }
+      Matches(..) => None
+    }
+    Call(call) => {
+      let param_args = tree.list_parameter_arguments(call)
+      var arg_terms: List[logic.Term] = List.with_capacity(param_args.length())
+      var arg_types: List[types.Type] = List.with_capacity(param_args.length())
+      for argument in param_args {
+        let arg_typed = collect_bv_expr(mut symbols, mut axioms, model, tree_table, env, mut local_symbols, mut declarations, mut declared, mut facts, expr: argument.value)?
+        mut arg_terms.push(arg_typed.term)
+        mut arg_types.push(own arg_typed.value_type)
+      }
+      match call.callee.target {
+        Intrinsic(operation: Scalar(scalar_op), type_arguments) => {
+          var explicit_types: List[types.Type] = []
+          for type_argument in type_arguments {
+            if type_argument is Type(raw_type) {
+              mut explicit_types.push(substitute_type(env.scope, model.tables.interface_table, raw_type))
+            }
+          }
+          let op_types = if explicit_types.is_empty() { arg_types.copy() } else { own explicit_types }
+          let operand_type = if !op_types.is_empty() { types.erase_views(op_types[0]) } else { types.erase_views(result_type) }
+          Some(eval_bv_scalar(mut symbols, scalar_op, operand_type, arg_types: op_types, args: arg_terms, result_type: result_type))
+        }
+        Function(..) | TraitMethod(..) | CapabilityMethod(..) => match resolve_call(model.tables, model.member_table, env.scope, callee: call.callee) {
+          Some(resolved) => {
+            let fn_symbol = resolve_pure_call_symbol(mut symbols, mut axioms, model, env.scope, resolved, arg_types, result_type)
+            var input_sorts: List[logic.Sort] = List.with_capacity(arg_types.length())
+            for arg_type in arg_types {
+              mut input_sorts.push(encoding.sort_of(mut symbols.arena, arg_type))
+            }
+            let output_sort = encoding.sort_of(mut symbols.arena, result_type)
+            declare_isolated_symbol(mut declarations, mut declared, symbol: fn_symbol, signature: logic.Signature(inputs: own input_sorts, output: output_sort))
+            let applied = mut symbols.arena.apply(symbol: fn_symbol, arguments: own arg_terms)
+            mut facts.push(encoding.make_in_range(mut symbols.arena, result_type, term: applied))
+            Some(applied)
+          }
+          None => None
+        }
+        Intrinsic(..) | Indirect(_) => None
+      }
+    }
+    _ => None
+  }
+  term_opt.map(fn(term) { encoding.TypedTerm(value_type: result_type.copy(), term) })
+}
+
+fn verify_bitvector_assertion(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, body_spec: BodySpec,
+  active_loop: Option[ActiveLoop], origin: core.Origin, condition: tree.Expr,
+)
+  uses Panic, RunForever
+{
+  let saved_ledger_opt = match path.view_store() {
+    Some(store) => Some(store.ledger.copy())
+    None => None
+  }
+  let Some(saved_ledger) = own saved_ledger_opt else { return }
+  let normal_opt = verify_expr(
+    mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table,
+    allowed: AllowedCapabilities.none(), body_spec: body_spec, active_loop: active_loop, expr: condition,
+  )
+  mut path.set_ledger(own saved_ledger)
+  let valuation_opt = match path.view_store() {
+    Some(store) => Some(store.valuation.copy())
+    None => None
+  }
+  let Some(current_valuation) = own valuation_opt else { return }
+  var local_symbols: Map[core.Local, logic.Term] = [:]
+  var declarations: List[logic.Declaration] = []
+  var declared: Set[logic.Symbol] = Set.with_capacity(8)
+  var facts: List[logic.Term] = []
+  let env = spec_env(body_spec, current: own current_valuation)
+  let bv_goal = match collect_bv_expr(mut symbols, mut axioms, model, tree_table, env, mut local_symbols, mut declarations, mut declared, mut facts, expr: condition) {
+    Some(bv_typed) => bv_typed.term
+    None => match normal_opt {
+      Some(normal_typed) => normal_typed.term
+      None => mut path.arrive(mut symbols, label: "bv.unknown", value_type: types.bool_type())
+    }
+  }
+  mut path.commands.push(
+    ir.Command.IsolatedAssert(
+      check: ir.Check(location: locate(body_spec.scope.source, origin), obligation: diagnostics.Obligation.BitVectorAssertionMayFail(clause: quote(body_spec.scope.source, origin)), goal: bv_goal),
+      declarations: own declarations,
+      facts: own facts,
+    ),
+  )
+  if normal_opt is Some(normal_typed) {
+    mut path.assume(normal_typed.term)
+  }
+}
+
+fn collect_branch_changed_locals(model: ProgramModel, scope: TypeScope, block: tree.Block) -> (List[tree.Changed], Set[core.Local])
+  uses Panic, RunForever
+{
+  let changed_places = tree.list_changed_places(
+    [block.copy()],
+    list_modified: fn(callee, position) {
+      let resolved = resolve_call(model.tables, model.member_table, scope, callee)?
+      let signature = find_signature_in_interface(model.tables.interface_table, resolved.callee)?
+      var matched: List[types.Modified] = []
+      for mod_entry in signature.modifies {
+        if mod_entry.position == position {
+          mut matched.push(mod_entry.copy())
+        }
+      }
+      if matched.is_empty() { None } else { Some(own matched) }
+    },
+  )
+  var locals: Set[core.Local] = Set.with_capacity(changed_places.length())
+  for entry in changed_places {
+    if entry.place.root is Local(local, ..) {
+      mut locals.insert(local.copy())
+    }
+  }
+  (own changed_places, own locals)
+}
+
+fn block_may_return(block: tree.Block) -> Bool {
+  var has_return = false
+  tree.iter_run_block_exprs(block, fn(expr) modifies has_return {
+    if expr.kind is Control(Return(_)) {
+      has_return = true
+    }
+  })
+  has_return
+}
+
+fn collect_block_potential_metrics(block: tree.Block, may_allocate: mut Bool, may_spend_any: mut Bool) {
+  tree.iter_run_block(block, fn(statement) modifies may_allocate, may_spend_any {
+    if statement.kind is While(..) | For(..) | Fork(..) {
+      may_allocate = true
+      may_spend_any = true
+    }
+  })
+  tree.iter_run_block_exprs(block, fn(expr) modifies may_allocate, may_spend_any {
+    match expr.kind {
+      Copy(_) => may_spend_any = true
+      Call(_) => {
+        may_allocate = true
+        may_spend_any = true
+      }
+      Aggregate(Construct(variant: Some(_), ..)) => may_allocate = true
+      Aggregate(Array(elements)) if !elements.is_empty() => may_allocate = true
+      Aggregate(Map(entries)) if !entries.is_empty() => may_allocate = true
+      _ => {}
+    }
+  })
+}
+
+fn charge_sibling_spend(
+  symbols: mut SymbolTable, target_path: mut Path, body_spec: BodySpec, pre_ledger: CostLedger,
+  sibling_dry_ledgers: List[Option[CostLedger]], branches: List[tree.Block], self_index: UInt64,
+)
+  uses Panic
+  requires sibling_dry_ledgers.length() == branches.length()
+{
+  for other_index in 0..branches.length() {
+    if other_index == self_index {
+      continue
+    }
+    match sibling_dry_ledgers[other_index] {
+      Some(dry_ledger) => {
+        for resource, spent_amount in dry_ledger.spent {
+          let pre_amount = pre_ledger.read(resource)
+          if spent_amount != pre_amount {
+            if pre_amount == logic.zero_term() && symbols.arena.read_term(spent_amount) is Integer(_) {
+              charge_resource(mut symbols, mut target_path, resource, amount: Some(spent_amount))
+            } else {
+              charge_resource(mut symbols, mut target_path, resource, amount: None)
+            }
+          }
+        }
+      }
+      None => {
+        var may_allocate = false
+        var may_spend_any = false
+        collect_block_potential_metrics(branches[other_index], mut may_allocate, mut may_spend_any)
+        if may_allocate {
+          charge_resource(mut symbols, mut target_path, resource: core.Resource.Metric(metric: language.Metric.Allocations), amount: None)
+          charge_resource(mut symbols, mut target_path, resource: core.Resource.Metric(metric: language.Metric.AllocatedBytes), amount: None)
+        }
+        if may_spend_any {
+          for cost_clause in body_spec.returns.costs {
+            charge_resource(mut symbols, mut target_path, resource: cost_clause.resource, amount: None)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn verify_fork(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], branches: List[tree.Block],
+)
+  uses Panic, RunForever
+{
+  let pre_snapshot = match path.view_store() {
+    Some(store) => Some(store.copy())
+    None => None
+  }
+  let Some(pre_store) = own pre_snapshot else { return }
+  if branches.is_empty() {
+    return
+  }
+  var branch_changed_places: List[List[tree.Changed]] = List.with_capacity(branches.length())
+  var branch_changed_locals: List[Set[core.Local]] = List.with_capacity(branches.length())
+  var branch_may_returns: List[Bool] = List.with_capacity(branches.length())
+  var any_branch_may_return = false
+  for branch_index in 0..branches.length()
+    invariant branch_changed_places.length() == branch_index
+    invariant branch_changed_locals.length() == branch_index
+    invariant branch_may_returns.length() == branch_index
+  {
+    let branch = branches[branch_index]
+    let (changed_places, changed_locals) = collect_branch_changed_locals(model, body_spec.scope, branch)
+    mut branch_changed_places.push(own changed_places)
+    mut branch_changed_locals.push(own changed_locals)
+    let may_ret = block_may_return(branch)
+    mut branch_may_returns.push(may_ret)
+    if may_ret {
+      any_branch_may_return = true
+    }
+  }
+  var sibling_dry_ledgers: List[Option[CostLedger]] = List.with_capacity(branches.length())
+  if any_branch_may_return {
+    for dry_index in 0..branches.length()
+      invariant sibling_dry_ledgers.length() == dry_index
+    {
+      var dry_path = Path.create(pre_store.copy())
+      for other_index in 0..branches.length() {
+        if other_index != dry_index {
+          for changed_entry in branch_changed_places[other_index] {
+            havoc_place(mut symbols, mut axioms, mut dry_path, model, tree_table, scope: body_spec.scope, allowed: allowed, place: changed_entry.place)
+          }
+        }
+      }
+      var dry_lexical = LexicalScope(bindings: lexical.bindings.copy())
+      var scratch_diags = UnitDiagnostics.create()
+      let _ = verify_block(mut symbols, mut axioms, mut scratch_diags, mut dry_path, mut dry_lexical, model, tree_table, allowed, body_spec, active_loop, block: branches[dry_index])
+      let dry_ledger = match dry_path.view_store() {
+        Some(post_store) => Some(post_store.ledger.copy())
+        None => None
+      }
+      mut sibling_dry_ledgers.push(own dry_ledger)
+    }
+  }
+  var accumulated_noted = pre_store.noted_places.copy()
+  var branch_guards: List[logic.Term] = List.with_capacity(branches.length())
+  var branch_base_ledgers: List[CostLedger] = List.with_capacity(branches.length())
+  var branch_post_ledgers: List[CostLedger] = []
+  var branch_valuations: List[Valuation] = []
+  var all_live = true
+  var branch_breaks = mut path.breaks.take()
+  for branch_index in 0..branches.length() {
+    var branch_start = pre_store.copy()
+    branch_start.noted_places = accumulated_noted.copy()
+    var branch_path = Path.create(own branch_start)
+    if branch_may_returns[branch_index] && sibling_dry_ledgers.length() == branches.length() {
+      charge_sibling_spend(mut symbols, target_path: mut branch_path, body_spec: body_spec, pre_ledger: pre_store.ledger, sibling_dry_ledgers: sibling_dry_ledgers, branches: branches, self_index: branch_index)
+    }
+    let base_ledger = match branch_path.view_store() {
+      Some(base_store) => base_store.ledger.copy()
+      None => pre_store.ledger.copy()
+    }
+    mut branch_base_ledgers.push(own base_ledger)
+    for other_index in 0..branches.length() {
+      if other_index != branch_index {
+        for changed_entry in branch_changed_places[other_index] {
+          havoc_place(mut symbols, mut axioms, mut branch_path, model, tree_table, scope: body_spec.scope, allowed: allowed, place: changed_entry.place)
+        }
+      }
+    }
+    var branch_lexical = LexicalScope(bindings: lexical.bindings.copy())
+    let _ = verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut branch_path, mut branch_lexical, model, tree_table, allowed, body_spec, active_loop, block: branches[branch_index])
+    let branch_guard = mut symbols.declare_fresh("fork.branch", sort: logic.bool_sort())
+    mut branch_guards.push(branch_guard)
+    mut path.commands.push(ir.Command.Branch(condition: branch_guard, then_branch: own branch_path.commands, else_branch: []))
+    if branch_path.breaks is Some(exit) {
+      let guarded_exit = BreakExit(condition: logic.and(mut symbols.arena, left: branch_guard, right: exit.condition), store: exit.store.copy())
+      branch_breaks = combine_sequential_breaks(mut symbols.arena, earlier: own branch_breaks, later: Some(own guarded_exit))
+    }
+    match branch_path.state {
+      Live(post_store) => {
+        for noted_key, noted_val in post_store.noted_places {
+          mut accumulated_noted.insert(noted_key.copy(), value: noted_val.copy())
+        }
+        mut branch_valuations.push(post_store.valuation.copy())
+        mut branch_post_ledgers.push(post_store.ledger.copy())
+      }
+      Dead => all_live = false
+    }
+  }
+  path.breaks = own branch_breaks
+  if !all_live {
+    mut path.stop()
+    return
+  }
+  for guard in branch_guards {
+    mut path.assume(guard)
+  }
+  var merged_valuation = pre_store.valuation.copy()
+  var merged_ledger = pre_store.ledger.copy()
+  for branch_index in 0..branch_valuations.length() {
+    if branch_index < branch_changed_locals.length() {
+      for key, bound in branch_valuations[branch_index].bindings {
+        let is_own_change = match key {
+          Program(local) => branch_changed_locals[branch_index].contains(local) || pre_store.valuation.read_local(local) is None
+          GhostSlot(_) => match pre_store.valuation.read(key) {
+            Some(prior) => prior.term != bound.term
+            None => true
+          }
+          ResultSlot | VisitedSlot | CompoundTargetSlot => false
+        }
+        if is_own_change {
+          mut merged_valuation.bind(key, value: bound)
+        }
+      }
+    }
+    if branch_index < branch_post_ledgers.length() && branch_index < branch_base_ledgers.length() {
+      for resource, spent_amount in branch_post_ledgers[branch_index].spent {
+        let delta = logic.subtract(mut symbols.arena, left: spent_amount, right: branch_base_ledgers[branch_index].read(resource))
+        mut merged_ledger.add(mut symbols.arena, resource, delta)
+      }
+    }
+  }
+  mut path.set_valuation(own merged_valuation)
+  mut path.set_ledger(own merged_ledger)
+  for noted_key, noted_val in accumulated_noted {
+    mut path.note_place(noted_key.copy(), noted: noted_val.copy())
+  }
+}
+
+fn verify_statement(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], statement: tree.Statement,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() {
+    return
+  }
+  match statement.kind {
+    Let(pattern, value, else_branch) => {
+      let (rhs, binding) = match value.kind {
+        BorrowMut(place) => {
+          let result_type = substitute_type(body_spec.scope, model.tables.interface_table, value.expr_type)
+          let Some((borrow_typed, evaluated_place)) = verify_borrow_mut(
+            mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop,
+            result_type: own result_type, origin: value.origin, place: place,
+          ) else { return }
+          (own borrow_typed, OpenBinding.MutBorrow(place: own evaluated_place))
+        }
+        _ => {
+          let Some(evaluated_rhs) = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: value) else { return }
+          (own evaluated_rhs, OpenBinding.LocalVar)
+        }
+      }
+      let valuation_opt = match path.view_store() {
+        Some(store) => Some(store.valuation.copy())
+        None => None
+      }
+      let Some(current_valuation) = own valuation_opt else { return }
+      var builder = FormulaBuilder.create()
+      let env = spec_env(body_spec, current: own current_valuation)
+      let (matched_cond, next_valuation) = match_pattern(mut symbols, mut axioms, mut builder, model, env, scrutinee: rhs, pattern: pattern)
+      let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
+      match else_branch {
+        Some(else_block) => {
+          let Some(forked_match) = path.fork_branch() else { return }
+          var match_path = own forked_match
+          let Some(forked_else) = path.fork_branch() else { return }
+          var else_path = own forked_else
+          mut match_path.assume(matched_cond)
+          mut match_path.set_valuation(own next_valuation)
+          mut else_path.assume(negate_condition(mut symbols.arena, matched_cond))
+          var else_lexical = LexicalScope(bindings: lexical.bindings.copy())
+          let _ = verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut else_path, mut else_lexical, model, tree_table, allowed, body_spec, active_loop, block: else_block)
+          mut path.join_branches(mut symbols, condition: matched_cond, then_path: own match_path, else_path: own else_path)
+        }
+        None => {
+          mut path.assume(matched_cond)
+          mut path.set_valuation(own next_valuation)
+        }
+      }
+      if path.is_live() {
+        push_pattern_open_vars(mut lexical, pattern, binding)
+      }
+    }
+    Evaluate(expression) => {
+      let _ = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: expression)
+    }
+    Assign(target, value) => {
+      let Some(rhs) = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: value) else { return }
+      if !path.is_live() {
+        return
+      }
+      write_place(
+        mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed,
+        disjoint_pairs: body_spec.tables.disjoint_pairs, entry: body_spec.entry, place: target, new_value: rhs.term,
+        eval_expr: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, inner_path: mut Path, inner_expr: tree.Expr) modifies unit_diagnostics, lexical {
+          verify_expr(mut inner_symbols, mut inner_axioms, mut unit_diagnostics, mut inner_path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: inner_expr)
+        },
+      )
+    }
+    CompoundAssign(target, operand, bound, value) => {
+      let Some(operand_typed) = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: operand) else { return }
+      let Some(accessed) = access_place(
+        mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed,
+        disjoint_pairs: body_spec.tables.disjoint_pairs, entry: body_spec.entry, place: target,
+        eval_expr: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, inner_path: mut Path, inner_expr: tree.Expr) modifies unit_diagnostics, lexical {
+          verify_expr(mut inner_symbols, mut inner_axioms, mut unit_diagnostics, mut inner_path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: inner_expr)
+        },
+      ) else { return }
+      let saved_slots = match path.view_store() {
+        Some(store) => Some((store.read_local(bound), store.read_compound_target()))
+        None => None
+      }
+      let Some((saved_bound, saved_target)) = own saved_slots else { return }
+      mut path.bind_local(bound, value_type: operand_typed.value_type, term: operand_typed.term)
+      mut path.set_compound_target(Some(accessed.value.copy()))
+      let rhs_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: value)
+      mut path.set_slot(LocalKey.Program(local: bound.copy()), value: saved_bound)
+      mut path.set_compound_target(saved_target)
+      if rhs_opt is Some(rhs) && path.is_live() {
+        write_evaluated_place(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, place: accessed.evaluated, new_value: rhs.term)
+      }
+    }
+    While(loop: loop_info, condition, body, has_implicit_measure) => verify_while_loop(
+      mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, loop_info, condition, body, has_implicit_measure,
+    )
+    For(loop: loop_info, pattern, iteration, body) => verify_for_loop(
+      mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, loop_info, pattern, iteration, body,
+    )
+    Fork(branches) => verify_fork(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, branches)
+    Proof(code) => {
+      let saved_ledger_opt = match path.view_store() {
+        Some(store) => Some(store.ledger.copy())
+        None => None
+      }
+      let Some(saved_ledger) = own saved_ledger_opt else { return }
+      let proof_spec = BodySpec(
+        scope: body_spec.scope.copy(), entry: body_spec.entry.copy(), ghosts: body_spec.ghosts.copy(),
+        returns: ReturnSpec(return_type: types.unit_type(), postconditions: [], costs: [], mut_params: [], own_params: [], entry_ledger: CostLedger.empty(), entry_potential: logic.zero_term()),
+        recursion: body_spec.recursion.copy(),
+        tables: BodyTables(lambdas: code.lambdas.copy(), callbacks: body_spec.tables.callbacks.copy(), disjoint_pairs: body_spec.tables.disjoint_pairs.copy(), runs: body_spec.tables.runs.copy()),
+      )
+      let _ = verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: proof_spec, active_loop: None, block: code.body.code)
+      mut path.set_ledger(own saved_ledger)
+    }
+    Assert(condition) => {
+      let saved_ledger_opt = match path.view_store() {
+        Some(store) => Some(store.ledger.copy())
+        None => None
+      }
+      let Some(saved_ledger) = own saved_ledger_opt else { return }
+      let cond_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed: allowed, body_spec: body_spec, active_loop: active_loop, expr: condition)
+      mut path.set_ledger(own saved_ledger)
+      if cond_opt is Some(cond_typed) && path.is_live() {
+        if model.tables.declaration_table.find_kind(body_spec.scope.home) is Some(Test | TestProvide) {
+          mut path.assume(cond_typed.term)
+        } else {
+          let clause = quote(body_spec.scope.source, statement.origin)
+          mut path.assert_check(
+            AllowedCapabilities.none(),
+            check: ir.Check(location: locate(body_spec.scope.source, statement.origin), obligation: diagnostics.Obligation.AssertionMayFail(clause), goal: cond_typed.term),
+          )
+        }
+      }
+    }
+    AssertByBitVector(condition, ..) => verify_bitvector_assertion(
+      mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, body_spec, active_loop, origin: statement.origin, condition: condition,
+    )
+    EvaluatedAssert(code) => {
+      let evaluation = ir.Evaluation.Assertion(definition: body_spec.scope.source, condition: statement.origin.node())
+      let eval_symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.EvaluatedAssertion(definition: body_spec.scope.source, condition: statement.origin.node()))
+      mut symbols.declare_constant(eval_symbol, sort: logic.bool_sort())
+      let eval_term = mut symbols.arena.symbol_term(eval_symbol)
+      let clause = quote(body_spec.scope.source, statement.origin)
+      mut path.assert_check(
+        AllowedCapabilities.none(),
+        check: ir.Check(location: locate(body_spec.scope.source, statement.origin), obligation: diagnostics.Obligation.AssertionMayFail(clause), goal: eval_term, is_proven_by_evaluation: true),
+      )
+      if body_spec.tables.runs.get(evaluation) is Some(Evaluated(BooleanValue(true))) {
+        let eval_env = SpecEnv.at(scope: body_spec.scope, valuation: Valuation.empty(), ghosts: body_spec.ghosts)
+        if denote_block(mut symbols, mut axioms, model, env: eval_env, block: code.body.code) is Some(formula) {
+          mut path.assume(formula.emit(mut symbols, mut path))
+        }
+      }
+    }
+    GhostAssert(condition, is_by_bit_vector, reason) => {
+      if is_by_bit_vector {
+        verify_bitvector_assertion(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, body_spec, active_loop, origin: condition.origin, condition: condition.value)
+        return
+      }
+      verify_formula_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, scope: body_spec.scope, entry: body_spec.entry, ghosts: body_spec.ghosts, body_tables: body_spec.tables, formula: condition)
+      let valuation_opt = match path.view_store() {
+        Some(store) => Some(store.valuation.copy())
+        None => None
+      }
+      let Some(current_valuation) = own valuation_opt else { return }
+      let env = spec_env(body_spec, current: own current_valuation)
+      let goal = denote_formula(mut symbols, mut axioms, model, env, formula: condition).emit(mut symbols, mut path)
+      mut path.assert_check(AllowedCapabilities.none(), check: make_ghost_reason_check(body_spec.scope.source, condition.origin, reason, goal))
+    }
+    GhostAssign(ghost, value) => {
+      verify_formula_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, scope: body_spec.scope, entry: body_spec.entry, ghosts: body_spec.ghosts, body_tables: body_spec.tables, formula: value)
+      let valuation_opt = match path.view_store() {
+        Some(store) => Some(store.valuation.copy())
+        None => None
+      }
+      let Some(current_valuation) = own valuation_opt else { return }
+      let env = spec_env(body_spec, current: own current_valuation)
+      let term = denote_formula(mut symbols, mut axioms, model, env, formula: value).emit(mut symbols, mut path)
+      let value_type = substitute_type(body_spec.scope, model.tables.interface_table, value.formula_type)
+      mut path.set_ghost(ghost, value: encoding.TypedTerm(value_type: own value_type, term))
+    }
+    GhostChoose(ghost, condition, witness, reason) => {
+      verify_formula_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, scope: body_spec.scope, entry: body_spec.entry, ghosts: body_spec.ghosts, body_tables: body_spec.tables, formula: witness)
+      let valuation_opt = match path.view_store() {
+        Some(store) => Some(store.valuation.copy())
+        None => None
+      }
+      let Some(current_valuation) = own valuation_opt else { return }
+      let ghost_type = if ghost < body_spec.ghosts.types.length() { body_spec.ghosts.types[ghost].copy() } else { substitute_type(body_spec.scope, model.tables.interface_table, witness.formula_type) }
+      let witness_env = spec_env(body_spec, current: current_valuation.copy())
+      let witness_term = denote_formula(mut symbols, mut axioms, model, env: witness_env, formula: witness).emit(mut symbols, mut path)
+      var check_valuation = own current_valuation
+      mut check_valuation.set_ghost(ghost, value: encoding.TypedTerm(value_type: ghost_type.copy(), term: witness_term))
+      let check_env = spec_env(body_spec, current: own check_valuation)
+      let witness_goal = denote_formula(mut symbols, mut axioms, model, env: check_env, formula: condition).emit(mut symbols, mut path)
+      mut path.assert_check(AllowedCapabilities.none(), check: make_ghost_reason_check(body_spec.scope.source, condition.origin, reason, goal: witness_goal))
+      let chosen_term = mut path.arrive(mut symbols, label: "ghost.chosen", value_type: ghost_type)
+      assume_valid(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, value_type: ghost_type, term: chosen_term)
+      mut path.set_ghost(ghost, value: encoding.TypedTerm(value_type: own ghost_type, term: chosen_term))
+      let chosen_valuation_opt = match path.view_store() {
+        Some(store) => Some(store.valuation.copy())
+        None => None
+      }
+      if own chosen_valuation_opt is Some(chosen_valuation) {
+        let chosen_env = spec_env(body_spec, current: own chosen_valuation)
+        let chosen_fact = denote_formula(mut symbols, mut axioms, model, env: chosen_env, formula: condition).emit(mut symbols, mut path)
+        mut path.assume(chosen_fact)
+      }
+    }
+  }
+}
+
+fn verify_block(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], block: tree.Block,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  let saved_depth = lexical.depth()
+  for statement in block.statements {
+    if !path.is_live() {
+      break
+    }
+    verify_statement(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, statement)
+  }
+  let result = match block.value {
+    Some(value_expr) if path.is_live() => verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: value_expr)
+    _ => None
+  }
+  exit_scope(mut symbols, mut axioms, mut path, mut lexical, to_depth: saved_depth, model: model, tree_table: tree_table, scope: body_spec.scope, allowed: allowed)
+  if path.is_live() { own result } else { None }
+}
+
+fn verify_operator_expr(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], origin: core.Origin, result_type: types.Type, operator: tree.OperatorExpr,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  let term_opt = match operator {
+    Operation(operation, arguments, type_arguments) => {
+      var arg_terms: List[logic.Term] = List.with_capacity(arguments.length())
+      var inferred_types: List[types.Type] = List.with_capacity(arguments.length())
+      for argument in arguments {
+        let arg_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: argument)?
+        mut arg_terms.push(arg_typed.term)
+        mut inferred_types.push(own arg_typed.value_type)
+      }
+      var explicit_types: List[types.Type] = []
+      for type_argument in type_arguments {
+        if type_argument is Type(raw_type) {
+          mut explicit_types.push(substitute_type(body_spec.scope, model.tables.interface_table, raw_type))
+        }
+      }
+      let arg_types = if explicit_types.is_empty() { own inferred_types } else { own explicit_types }
+      Some(verify_scalar_intrinsic(mut symbols, mut path, scope: body_spec.scope, allowed: allowed, origin: origin, operation: operation, arg_types: arg_types, args: arg_terms, result_type: result_type))
+    }
+    Compare(comparison, left, right) => {
+      let left_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: left)?
+      let right_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: right)?
+      Some(eval_comparison(mut symbols.arena, comparison, operand_type: left_typed.value_type, left: left_typed.term, right: right_typed.term))
+    }
+    Not(value) => {
+      let val_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: value)?
+      Some(logic.not(mut symbols.arena, val_typed.term))
+    }
+    Connective(connective, left, right) => {
+      let left_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: left)?
+      let left_term = left_typed.term
+      match connective {
+        And if left_term == logic.false_term() => Some(logic.false_term())
+        Or if left_term == logic.true_term() => Some(logic.true_term())
+        Implies if left_term == logic.false_term() => Some(logic.true_term())
+        _ => {
+          let eval_cond = match connective {
+            And | Implies => left_term
+            Or => negate_condition(mut symbols.arena, left_term)
+          }
+          let Some(forked_eval) = path.fork_branch() else { return None }
+          var eval_path = own forked_eval
+          let Some(forked_skip) = path.fork_branch() else { return None }
+          var skip_path = own forked_skip
+          mut eval_path.assume(eval_cond)
+          var eval_lexical = LexicalScope(bindings: lexical.bindings.copy())
+          let right_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut eval_path, mut eval_lexical, model, tree_table, allowed, body_spec, active_loop, expr: right)
+          mut skip_path.assume(negate_condition(mut symbols.arena, eval_cond))
+          let eval_live = eval_path.is_live()
+          var pattern_bindings: List[(LocalKey, encoding.TypedTerm)] = []
+          if connective is And && eval_live {
+            if eval_path.view_store() is Some(eval_store) && skip_path.view_store() is Some(skip_store) {
+              for key, typed in eval_store.valuation.bindings {
+                if key is Program(_) && !skip_store.valuation.bindings.contains(key) {
+                  mut pattern_bindings.push((key.copy(), typed.copy()))
+                }
+              }
+            }
+          }
+          mut path.join_branches(mut symbols, condition: eval_cond, then_path: own eval_path, else_path: own skip_path)
+          if !path.is_live() {
+            return None
+          }
+          for binding in pattern_bindings {
+            let (key, typed) = binding
+            mut path.set_slot(key, value: Some(typed.copy()))
+          }
+          Some(match right_opt {
+            Some(right_typed) if eval_live => match connective {
+              And => logic.and(mut symbols.arena, left: left_term, right: right_typed.term)
+              Or => logic.or(mut symbols.arena, left: left_term, right: right_typed.term)
+              Implies => logic.implies(mut symbols.arena, premise: left_term, conclusion: right_typed.term)
+            }
+            _ => match connective {
+              And => logic.false_term()
+              Or | Implies => logic.true_term()
+            }
+          })
+        }
+      }
+    }
+    Matches(value, pattern) => {
+      let val_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: value)?
+      let valuation_opt = match path.view_store() {
+        Some(store) => Some(store.valuation.copy())
+        None => None
+      }
+      let Some(current_valuation) = own valuation_opt else { return None }
+      var builder = FormulaBuilder.create()
+      let env = spec_env(body_spec, current: own current_valuation)
+      let (matched_cond, next_valuation) = match_pattern(mut symbols, mut axioms, mut builder, model, env, scrutinee: val_typed, pattern: pattern)
+      let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
+      mut path.set_valuation(own next_valuation)
+      Some(matched_cond)
+    }
+    Convert(conversion, value, converts_function_expression) => {
+      let val_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: value)?
+      if conversion is FromInteger && encoding.find_float_format(result_type) is None {
+        let in_range = encoding.make_in_range(mut symbols.arena, result_type, term: val_typed.term)
+        emit_scalar_check(mut path, body_spec.scope, allowed, origin, obligation: diagnostics.Obligation.OutOfRange(at: quote(body_spec.scope.source, origin), type_value: result_type.copy()), goal: in_range)
+      }
+      if converts_function_expression && value.kind is FunctionValue(function: fn_id, is_argument: true, ..) {
+        let expected_cb = make_empty_callback_for_type(model, body_spec.scope, expr_type: result_type)
+        let supplied_sub = find_function_value_substitution(model, body_spec.scope, fn_id, expr: value)
+        check_callback_requires_implication(
+          mut symbols, mut axioms, mut path, model, tree_table, caller_scope: body_spec.scope, allowed: allowed,
+          expected_scope: body_spec.scope, expected_callback: expected_cb, supplied_function: fn_id, supplied_substitution: supplied_sub,
+          function_value_desc: diagnostics.FunctionValue.NamedFunction(function: fn_id),
+          use_kind: diagnostics.FunctionUse.UsedAsValue(type_value: result_type.copy()),
+          call_location: locate(body_spec.scope.source, origin),
+        )
+      }
+      Some(eval_conversion(mut symbols, conversion, target_type: result_type, value: val_typed.term))
+    }
+  }
+  term_opt.map(fn(term) { encoding.TypedTerm(value_type: result_type.copy(), term) })
+}
+
+fn verify_aggregate_expr(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], origin: core.Origin, result_type: types.Type, aggregate: tree.AggregateExpr,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  let term = match aggregate {
+    Construct(variant, fields) => {
+      var field_pairs: List[(types.FieldIndex, logic.Term)] = List.with_capacity(fields.length())
+      for field in fields {
+        let field_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: field.value)?
+        mut field_pairs.push((field.field, field_typed.term))
+      }
+      let constructed = eval_construct(mut symbols.arena, current: body_spec.scope.home, tables: model.tables, target_type: result_type, variant: variant, fields: field_pairs)
+      if variant is Some(variant_index) && is_indirect_variant(model.tables, result_type, variant_index) {
+        charge_indirect_variant_allocation(mut symbols, mut path, value_type: result_type)
+      }
+      check_valid(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, origin: origin, value_type: result_type, term: constructed, moment: diagnostics.InvariantMoment.BuiltHere)
+      constructed
+    }
+    Tuple(elements) => {
+      var elem_terms: List[logic.Term] = List.with_capacity(elements.length())
+      for element in elements {
+        let elem_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: element)?
+        mut elem_terms.push(elem_typed.term)
+      }
+      eval_tuple(mut symbols.arena, tuple_type: result_type, elements: elem_terms)
+    }
+    Array(elements) => {
+      var elem_terms: List[logic.Term] = List.with_capacity(elements.length())
+      for element in elements {
+        let elem_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: element)?
+        mut elem_terms.push(elem_typed.term)
+      }
+      let array_term = mut path.arrive(mut symbols, label: "array", value_type: result_type)
+      for fact in make_array_facts(mut symbols, tables: model.tables, array_type: result_type, array_term: array_term, elements: elem_terms) {
+        mut path.assume(fact)
+      }
+      if collection_model_term(mut symbols.arena, model.tables, value_type: result_type, value: array_term) is Some((elem_type, _)) {
+        charge_buffer_allocation(mut symbols, mut path, element_type: elem_type, count: mut symbols.arena.integer(math.BigInteger.from(elem_terms.length())))
+      }
+      array_term
+    }
+    Map(entries) => {
+      var key_terms: List[logic.Term] = List.with_capacity(entries.length())
+      var val_terms: List[logic.Term] = List.with_capacity(entries.length())
+      for entry in entries
+        invariant key_terms.length() == val_terms.length()
+      {
+        let key_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: entry.key)?
+        let val_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: entry.value)?
+        for prior_term in key_terms {
+          let distinct = logic.not(mut symbols.arena, logic.equal(mut symbols.arena, left: prior_term, right: key_typed.term))
+          mut path.assert_check(
+            allowed,
+            check: ir.Check(location: locate(body_spec.scope.source, entry.key.origin), obligation: diagnostics.Obligation.DuplicateKey(key: Some(quote(body_spec.scope.source, entry.key.origin))), goal: distinct),
+          )
+        }
+        mut key_terms.push(key_typed.term)
+        mut val_terms.push(val_typed.term)
+      }
+      let map_term = mut path.arrive(mut symbols, label: "map", value_type: result_type)
+      for fact in make_map_literal_facts(mut symbols, result_type, map_term, key_terms, value_terms: val_terms) {
+        mut path.assume(fact)
+      }
+      if !entries.is_empty() {
+        charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Allocations), amount: Some(logic.one_term()))
+      }
+      map_term
+    }
+    RecordUpdate(base, updates) => {
+      let base_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: base)?
+      var update_pairs: List[(List[types.FieldIndex], logic.Term)] = List.with_capacity(updates.length())
+      for update in updates {
+        let update_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: update.value)?
+        mut update_pairs.push((update.field_path.copy(), update_typed.term))
+      }
+      let updated = eval_record_update(mut symbols.arena, current: body_spec.scope.home, tables: model.tables, target_type: result_type, base: base_typed.term, updates: update_pairs)
+      check_valid(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, origin: origin, value_type: result_type, term: updated, moment: diagnostics.InvariantMoment.BuiltHere)
+      updated
+    }
+  }
+  Some(encoding.TypedTerm(value_type: result_type.copy(), term))
+}
+
+fn collect_pattern_locals(pattern: tree.Pattern, locals: mut Set[core.Local])
+  uses RunForever
+{
+  match pattern.kind {
+    Wildcard | Literal(_) | Range(..) | EqualTo(..) => {}
+    Bind(local, ..) => {
+      let _ = mut locals.insert(local.copy())
+    }
+    Variant(fields, ..) | Record(fields) => for field in fields {
+      collect_pattern_locals(field.pattern, mut locals)
+    }
+    Tuple(elements) => for element in elements {
+      collect_pattern_locals(element, mut locals)
+    }
+    Alternatives(patterns) => for pat in patterns {
+      collect_pattern_locals(pat, mut locals)
+    }
+  }
+}
+
+fn verify_matched_arm_body(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], arm: tree.Arm, mut_targets: List[Option[EvaluatedPlace]], pat_valuation: Valuation,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  let saved_depth = lexical.depth()
+  mut path.set_valuation(pat_valuation.copy())
+  for pattern in arm.patterns {
+    push_pattern_open_vars(mut lexical, pattern, binding: OpenBinding.LocalVar)
+  }
+  let body_val = verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, block: arm.body)
+  if path.is_live() {
+    let limit = if mut_targets.length() < arm.patterns.length() { mut_targets.length() } else { arm.patterns.length() }
+    for index in 0..limit {
+      if mut_targets[index] is Some(target_place) {
+        var prefix: List[EvaluatedProjection] = []
+        var bindings: List[MutPatternBinding] = []
+        collect_mut_pattern_bindings(model.tables.interface_table, body_spec.scope, arm.patterns[index], mut prefix, mut bindings)
+        write_back_mut_bindings(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, target: target_place, bindings: bindings)
+      }
+    }
+  }
+  exit_scope(mut symbols, mut axioms, mut path, mut lexical, to_depth: saved_depth, model: model, tree_table: tree_table, scope: body_spec.scope, allowed: allowed)
+  if path.is_live() { own body_val } else { None }
+}
+
+fn verify_guarded_arm(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], scrutinees: List[encoding.TypedTerm], mut_targets: List[Option[EvaluatedPlace]],
+  arms: List[tree.Arm], arm_index: UInt64, pre_valuation: Valuation, pat_valuation: Valuation, guard_expr: tree.Expr, result_type: types.Type,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+  requires arm_index < arms.length()
+{
+  mut path.set_valuation(pat_valuation.copy())
+  let guard_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: guard_expr)?
+  let guard_term = guard_typed.term
+  let Some(forked_taken) = path.fork_branch() else { return None }
+  var taken_path = own forked_taken
+  let Some(forked_fail) = path.fork_branch() else { return None }
+  var fail_path = own forked_fail
+  mut taken_path.assume(guard_term)
+  let taken_valuation = match taken_path.view_store() {
+    Some(store) => store.valuation.copy()
+    None => pat_valuation.copy()
+  }
+  var taken_lexical = LexicalScope(bindings: lexical.bindings.copy())
+  let taken_val = verify_matched_arm_body(
+    mut symbols, mut axioms, mut unit_diagnostics, mut taken_path, mut taken_lexical, model, tree_table, allowed, body_spec, active_loop,
+    arm: arms[arm_index], mut_targets: mut_targets, pat_valuation: taken_valuation,
+  )
+  mut fail_path.assume(negate_condition(mut symbols.arena, guard_term))
+  var pattern_locals: Set[core.Local] = Set.with_capacity(4)
+  for pat in arms[arm_index].patterns {
+    collect_pattern_locals(pat, mut pattern_locals)
+  }
+  for local in pattern_locals {
+    mut fail_path.set_slot(LocalKey.Program(local: local.copy()), value: pre_valuation.read_local(local))
+  }
+  var fail_lexical = LexicalScope(bindings: lexical.bindings.copy())
+  let fail_val = verify_match_arms(
+    mut symbols, mut axioms, mut unit_diagnostics, mut fail_path, mut fail_lexical, model, tree_table, allowed, body_spec, active_loop,
+    scrutinees, mut_targets, arms, arm_index: arm_index + 1, result_type: result_type.copy(),
+  )
+  join_typed_branches(mut symbols, mut path, condition: guard_term, then_path: own taken_path, then_value: own taken_val, else_path: own fail_path, else_value: own fail_val, result_type: result_type)
+}
+
+fn verify_match_arms(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], scrutinees: List[encoding.TypedTerm], mut_targets: List[Option[EvaluatedPlace]],
+  arms: List[tree.Arm], arm_index: UInt64, result_type: types.Type,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  if !path.is_live() {
+    return None
+  }
+  if arm_index >= arms.length() {
+    mut path.stop()
+    return None
+  }
+  let arm = arms[arm_index]
+  let pre_valuation_opt = match path.view_store() {
+    Some(store) => Some(store.valuation.copy())
+    None => None
+  }
+  let Some(pre_valuation) = own pre_valuation_opt else { return None }
+  var builder = FormulaBuilder.create()
+  var pat_valuation = pre_valuation.copy()
+  var pat_cond = logic.true_term()
+  let pat_count = if scrutinees.length() < arm.patterns.length() { scrutinees.length() } else { arm.patterns.length() }
+  for index in 0..pat_count {
+    let env = spec_env(body_spec, current: own pat_valuation)
+    let (step_cond, next_val) = match_pattern(mut symbols, mut axioms, mut builder, model, env, scrutinee: scrutinees[index], pattern: arm.patterns[index])
+    pat_cond = logic.and(mut symbols.arena, left: pat_cond, right: step_cond)
+    pat_valuation = own next_val
+  }
+  let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
+  if pat_cond == logic.false_term() {
+    return verify_match_arms(
+      mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop,
+      scrutinees, mut_targets, arms, arm_index: arm_index + 1, result_type: result_type,
+    )
+  }
+  if pat_cond == logic.true_term() {
+    return match arm.guard {
+      None => verify_matched_arm_body(
+        mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop,
+        arm: arm, mut_targets: mut_targets, pat_valuation: pat_valuation,
+      )
+      Some(guard_expr) => verify_guarded_arm(
+        mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop,
+        scrutinees: scrutinees, mut_targets: mut_targets, arms: arms, arm_index: arm_index, pre_valuation: pre_valuation, pat_valuation: pat_valuation, guard_expr: guard_expr, result_type: result_type,
+      )
+    }
+  }
+  let branch_cond = match symbols.arena.read_term(pat_cond) {
+    Symbol(_) | Is(..) => pat_cond
+    _ => {
+      let named = mut symbols.declare_fresh("match.arm", sort: logic.bool_sort())
+      mut path.assume(logic.equal(mut symbols.arena, left: named, right: pat_cond))
+      named
+    }
+  }
+  let Some(forked_taken) = path.fork_branch() else { return None }
+  var taken_path = own forked_taken
+  let Some(forked_else) = path.fork_branch() else { return None }
+  var else_path = own forked_else
+  mut taken_path.assume(branch_cond)
+  var taken_lexical = LexicalScope(bindings: lexical.bindings.copy())
+  let taken_val = match arm.guard {
+    None => verify_matched_arm_body(
+      mut symbols, mut axioms, mut unit_diagnostics, mut taken_path, mut taken_lexical, model, tree_table, allowed, body_spec, active_loop,
+      arm: arm, mut_targets: mut_targets, pat_valuation: pat_valuation,
+    )
+    Some(guard_expr) => verify_guarded_arm(
+      mut symbols, mut axioms, mut unit_diagnostics, mut taken_path, mut taken_lexical, model, tree_table, allowed, body_spec, active_loop,
+      scrutinees: scrutinees, mut_targets: mut_targets, arms: arms, arm_index: arm_index, pre_valuation: pre_valuation, pat_valuation: pat_valuation, guard_expr: guard_expr, result_type: result_type.copy(),
+    )
+  }
+  mut else_path.assume(negate_condition(mut symbols.arena, branch_cond))
+  var else_lexical = LexicalScope(bindings: lexical.bindings.copy())
+  let else_val = verify_match_arms(
+    mut symbols, mut axioms, mut unit_diagnostics, mut else_path, mut else_lexical, model, tree_table, allowed, body_spec, active_loop,
+    scrutinees, mut_targets, arms, arm_index: arm_index + 1, result_type: result_type.copy(),
+  )
+  join_typed_branches(mut symbols, mut path, condition: branch_cond, then_path: own taken_path, then_value: own taken_val, else_path: own else_path, else_value: own else_val, result_type: result_type)
+}
+
+fn verify_control_expr(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], origin: core.Origin, result_type: types.Type, control: tree.ControlExpr,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  match control {
+    If(condition, then_branch, else_branch) => {
+      let cond_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: condition)?
+      let cond_term = cond_typed.term
+      if cond_term == logic.true_term() {
+        return verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, block: then_branch)
+      }
+      if cond_term == logic.false_term() {
+        return match else_branch {
+          Some(else_block) => verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, block: else_block)
+          None => Some(encoding.TypedTerm(value_type: result_type.copy(), term: mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
+        }
+      }
+      let Some(forked_then) = path.fork_branch() else { return None }
+      var then_path = own forked_then
+      let Some(forked_else) = path.fork_branch() else { return None }
+      var else_path = own forked_else
+      mut then_path.assume(cond_term)
+      var then_lexical = LexicalScope(bindings: lexical.bindings.copy())
+      let then_val = verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut then_path, mut then_lexical, model, tree_table, allowed, body_spec, active_loop, block: then_branch)
+      mut else_path.assume(negate_condition(mut symbols.arena, cond_term))
+      var else_lexical = LexicalScope(bindings: lexical.bindings.copy())
+      let else_val = match else_branch {
+        Some(else_block) => verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut else_path, mut else_lexical, model, tree_table, allowed, body_spec, active_loop, block: else_block)
+        None => Some(encoding.TypedTerm(value_type: result_type.copy(), term: mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
+      }
+      join_typed_branches(mut symbols, mut path, condition: cond_term, then_path: own then_path, then_value: own then_val, else_path: own else_path, else_value: own else_val, result_type: result_type)
+    }
+    Match(scrutinees, arms) => {
+      var evaluated: List[encoding.TypedTerm] = List.with_capacity(scrutinees.length())
+      var mut_targets: List[Option[EvaluatedPlace]] = List.with_capacity(scrutinees.length())
+      for scrutinee in scrutinees {
+        match scrutinee.kind {
+          Read(place) | BorrowMut(place) => {
+            let accessed = access_place(
+              mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed,
+              disjoint_pairs: body_spec.tables.disjoint_pairs, entry: body_spec.entry, place: place,
+              eval_expr: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, inner_path: mut Path, inner_expr: tree.Expr) modifies unit_diagnostics, lexical {
+                verify_expr(mut inner_symbols, mut inner_axioms, mut unit_diagnostics, mut inner_path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: inner_expr)
+              },
+            )?
+            mut evaluated.push(own accessed.value)
+            mut mut_targets.push(Some(own accessed.evaluated))
+          }
+          _ => {
+            let scrutinee_typed = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: scrutinee)?
+            mut evaluated.push(own scrutinee_typed)
+            mut mut_targets.push(None)
+          }
+        }
+      }
+      verify_match_arms(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, scrutinees: evaluated, mut_targets: mut_targets, arms: arms, arm_index: 0, result_type: result_type)
+    }
+    Block(block) => verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, block)
+    Provide(provided, body) => {
+      var body_allowed = allowed.copy()
+      for item in provided {
+        match item.value.kind {
+          Read(place) | BorrowMut(place) if item.mode is Mut => {
+            let accessed = access_place(
+              mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed,
+              disjoint_pairs: body_spec.tables.disjoint_pairs, entry: body_spec.entry, place: place,
+              eval_expr: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, inner_path: mut Path, inner_expr: tree.Expr) modifies unit_diagnostics, lexical {
+                verify_expr(mut inner_symbols, mut inner_axioms, mut unit_diagnostics, mut inner_path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: inner_expr)
+              },
+            )?
+            check_valid(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, origin: item.origin, value_type: accessed.value.value_type, term: accessed.value.term, moment: diagnostics.InvariantMoment.PartBorrowed)
+          }
+          _ => {
+            let _ = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: item.value)?
+          }
+        }
+        for prov in item.provides {
+          body_allowed = body_allowed.with_added(types.Capability.Capability(definition: prov.capability))
+        }
+      }
+      for mut_place in tree.list_mut_provided_places(provided) {
+        havoc_place(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, place: mut_place)
+      }
+      verify_block(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed: body_allowed, body_spec: body_spec, active_loop: active_loop, block: body)
+    }
+    Return(returned) => {
+      let ret_val = match returned {
+        Some(val_expr) => {
+          let val = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: val_expr)
+          if !path.is_live() {
+            return None
+          }
+          val
+        }
+        None => Some(encoding.TypedTerm(value_type: types.unit_type(), term: mut symbols.arena.apply(symbol: logic.unit_symbol(), arguments: [])))
+      }
+      check_return_obligations(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, return_value: ret_val, return_origin: origin)
+      None
+    }
+    Break => {
+      mut path.record_break(mut symbols.arena)
+      None
+    }
+    Continue => {
+      if active_loop is Some(loop_state) {
+        check_loop_iteration_end(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed, body_spec, active_loop: loop_state, moment: diagnostics.Moment.AfterIteration)
+      }
+      mut path.stop()
+      None
+    }
+    Todo => {
+      mut unit_diagnostics.holes.push(ir.Hole(definition_id: body_spec.scope.source, origin))
+      mut path.stop()
+      None
+    }
+    Unreachable => {
+      mut path.assert_check(
+        allowed,
+        check: ir.Check(location: locate(body_spec.scope.source, origin), obligation: diagnostics.Obligation.UnreachableReached, goal: logic.false_term(), is_refutable: false),
+      )
+      mut path.stop()
+      None
+    }
+  }
+}
+
+fn verify_expr_list_checks(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics,
+  path: mut Path, model: ProgramModel, tree_table: tree.TreeTable, body_spec: BodySpec, exprs: List[tree.Expr],
+)
+  uses Panic, RunForever
+{
+  if path.fork_branch() is Some(forked) {
+    var scratch = own forked
+    var scratch_lexical = LexicalScope.empty()
+    for item in exprs {
+      let _ = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: body_spec, active_loop: None, expr: item)
+    }
+    append_checked_commands(target: mut path, commands: scratch.commands)
+  }
+}
+
+fn verify_quantifier_checks(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  model: ProgramModel, tree_table: tree.TreeTable, body_spec: BodySpec, binder: tree.QuantifierBinder, body: tree.Expr,
+)
+  uses Panic, RunForever
+{
+  let pre_ledger_opt = match path.view_store() {
+    Some(store) => Some(store.ledger.copy())
+    None => None
+  }
+  let Some(pre_ledger) = own pre_ledger_opt else { return }
+  let Some(forked_scratch) = path.fork_branch() else { return }
+  var scratch_path = own forked_scratch
+  let scratch_spec = BodySpec(
+    scope: body_spec.scope.copy(), entry: body_spec.entry.copy(), ghosts: body_spec.ghosts.copy(),
+    returns: ReturnSpec(return_type: types.bool_type(), postconditions: [], costs: [], mut_params: [], own_params: [], entry_ledger: CostLedger.empty(), entry_potential: logic.zero_term()),
+    recursion: body_spec.recursion.copy(), tables: body_spec.tables.copy(),
+  )
+  var scratch_lexical = LexicalScope.empty()
+  match binder {
+    OverType(local, value_type) => {
+      let bound_type = substitute_type(body_spec.scope, model.tables.interface_table, value_type)
+      let bound_term = mut scratch_path.arrive(mut symbols, label: "quant", value_type: bound_type)
+      assume_valid(mut symbols, mut axioms, mut scratch_path, model, tree_table, scope: body_spec.scope, value_type: bound_type, term: bound_term)
+      mut scratch_path.bind_local(local, value_type: bound_type, term: bound_term)
+    }
+    OverRange(pattern, start, stop, is_inclusive) => {
+      let start_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: start)
+      let stop_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: stop)
+      let range_type = substitute_type(body_spec.scope, model.tables.interface_table, start.expr_type)
+      let bound_term = mut scratch_path.arrive(mut symbols, label: "quant", value_type: range_type)
+      if start_opt is Some(s_typed) && stop_opt is Some(e_typed) {
+        mut scratch_path.assume(encoding.make_in_values(mut symbols.arena, value_type: range_type, term: bound_term, low: s_typed.term, high: e_typed.term, inclusive: is_inclusive))
+      }
+      var builder = FormulaBuilder.create()
+      let Some(pat_valuation) = (match scratch_path.view_store() {
+        Some(store) => Some(store.valuation.copy())
+        None => None
+      }) else { return }
+      let pat_env = spec_env(body_spec, current: own pat_valuation)
+      let pat_type = substitute_type(body_spec.scope, model.tables.interface_table, pattern.pattern_type)
+      let (pat_cond, next_val) = match_pattern(mut symbols, mut axioms, mut builder, model, env: pat_env, scrutinee: encoding.TypedTerm(value_type: own pat_type, term: bound_term), pattern: pattern)
+      let _ = builder.finish(logic.true_term()).emit(mut symbols, mut scratch_path)
+      mut scratch_path.assume(pat_cond)
+      mut scratch_path.set_valuation(own next_val)
+    }
+    OverElements(pattern, count, position, element) => {
+      let count_opt = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: count)
+      let count_type = substitute_type(body_spec.scope, model.tables.interface_table, count.expr_type)
+      let bound_term = mut scratch_path.arrive(mut symbols, label: "quant", value_type: count_type)
+      if count_opt is Some(c_typed) {
+        mut scratch_path.assume(encoding.make_in_values(mut symbols.arena, value_type: count_type, term: bound_term, low: logic.zero_term(), high: c_typed.term, inclusive: false))
+      }
+      var builder = FormulaBuilder.create()
+      let pos_type = substitute_type(body_spec.scope, model.tables.interface_table, position.pattern_type)
+      let Some(pos_valuation) = (match scratch_path.view_store() {
+        Some(store) => Some(store.valuation.copy())
+        None => None
+      }) else { return }
+      let pos_env = spec_env(body_spec, current: own pos_valuation)
+      let (pos_cond, pos_val) = match_pattern(mut symbols, mut axioms, mut builder, model, env: pos_env, scrutinee: encoding.TypedTerm(value_type: own pos_type, term: bound_term), pattern: position)
+      mut scratch_path.assume(pos_cond)
+      mut scratch_path.set_valuation(own pos_val)
+      let elem_opt = read_place(
+        mut symbols, mut axioms, mut scratch_path, model, scope: body_spec.scope, allowed: AllowedCapabilities.none(),
+        disjoint_pairs: body_spec.tables.disjoint_pairs, entry: body_spec.entry, place: element,
+        eval_expr: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, inner_path: mut Path, inner_expr: tree.Expr) modifies unit_diagnostics, scratch_lexical {
+          verify_expr(mut inner_symbols, mut inner_axioms, mut unit_diagnostics, mut inner_path, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: inner_expr)
+        },
+      )
+      if elem_opt is Some(elem_typed) {
+        let Some(elem_valuation) = (match scratch_path.view_store() {
+          Some(store) => Some(store.valuation.copy())
+          None => None
+        }) else {
+          append_checked_commands(target: mut path, commands: scratch_path.commands)
+          return
+        }
+        let elem_env = spec_env(body_spec, current: own elem_valuation)
+        let (elem_cond, elem_val) = match_pattern(mut symbols, mut axioms, mut builder, model, env: elem_env, scrutinee: elem_typed, pattern: pattern)
+        mut scratch_path.assume(elem_cond)
+        mut scratch_path.set_valuation(own elem_val)
+      }
+      let _ = builder.finish(logic.true_term()).emit(mut symbols, mut scratch_path)
+    }
+  }
+  let _ = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut scratch_path, mut scratch_lexical, model, tree_table, allowed: AllowedCapabilities.none(), body_spec: scratch_spec, active_loop: None, expr: body)
+  let after_spent_opt = match scratch_path.view_store() {
+    Some(after_store) => Some(after_store.ledger.spent.copy())
+    None => None
+  }
+  if own after_spent_opt is Some(after_spent) {
+    for resource, after_amount in after_spent {
+      if after_amount != pre_ledger.read(resource) {
+        charge_resource(mut symbols, mut path, resource, amount: None)
+      }
+    }
+  }
+  append_checked_commands(target: mut path, commands: scratch_path.commands)
+}
+
+fn verify_spec_expr(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  model: ProgramModel, tree_table: tree.TreeTable, body_spec: BodySpec, expr_type: types.Type, spec: tree.SpecificationExpr,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  match spec {
+    Quantified(binder, body, ..) =>
+      verify_quantifier_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, binder, body)
+    Final(borrow) => verify_expr_list_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, exprs: [borrow.copy()])
+    Identical(left, right) => verify_expr_list_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, exprs: [left.copy(), right.copy()])
+    Applied(arguments, ..) | GhostCall(arguments, ..) => verify_expr_list_checks(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, exprs: arguments)
+    Result | Visited | MethodCost(..) | Ghost(_) => {}
+  }
+  let Some(current_valuation) = (match path.view_store() {
+    Some(store) => Some(store.valuation.copy())
+    None => None
+  }) else { return None }
+  var builder = FormulaBuilder.create()
+  let env = spec_env(body_spec, current: own current_valuation)
+  let result = eval_spec_expr_pure(mut symbols, mut axioms, mut builder, model, env, expr_type, spec, lambdas: body_spec.tables.lambdas)
+  let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
+  if spec is Quantified(..) && result is Some(quant_typed) {
+    mut unit_diagnostics.written_quantifiers.push(quant_typed.term)
+  }
+  result
+}
+
+fn verify_borrow_mut(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], result_type: own types.Type, origin: core.Origin, place: tree.Place,
+) -> Option[(encoding.TypedTerm, EvaluatedPlace)]
+  uses Panic, RunForever
+{
+  let accessed = access_place(
+    mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed,
+    disjoint_pairs: body_spec.tables.disjoint_pairs, entry: body_spec.entry, place: place,
+    eval_expr: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, inner_path: mut Path, inner_expr: tree.Expr) modifies unit_diagnostics, lexical {
+      verify_expr(mut inner_symbols, mut inner_axioms, mut unit_diagnostics, mut inner_path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: inner_expr)
+    },
+  )?
+  check_valid(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, origin: origin, value_type: accessed.value.value_type, term: accessed.value.term, moment: diagnostics.InvariantMoment.PartBorrowed)
+  let final_term = mut path.arrive(mut symbols, label: "mut.final", value_type: accessed.value.value_type)
+  write_evaluated_place(mut symbols, mut axioms, mut path, model, tree_table, scope: body_spec.scope, allowed: allowed, place: accessed.evaluated, new_value: final_term)
+  let mut_ctor = encoding.make_constructor_symbol(mut symbols.arena, value_type: result_type, variant: None)
+  let borrow_term = mut symbols.arena.apply(symbol: mut_ctor, arguments: [accessed.value.term, final_term])
+  Some((encoding.TypedTerm(value_type: own result_type, term: borrow_term), own accessed.evaluated))
+}
+
+fn verify_expr(
+  symbols: mut SymbolTable, axioms: mut AxiomQueue, unit_diagnostics: mut UnitDiagnostics, path: mut Path,
+  lexical: mut LexicalScope, model: ProgramModel, tree_table: tree.TreeTable, allowed: AllowedCapabilities,
+  body_spec: BodySpec, active_loop: Option[ActiveLoop], expr: tree.Expr,
+) -> Option[encoding.TypedTerm]
+  uses Panic, RunForever
+{
+  if !path.is_live() {
+    return None
+  }
+  let result_type = substitute_type(body_spec.scope, model.tables.interface_table, expr.expr_type)
+  match expr.kind {
+    Constant(constant) => {
+      let term = eval_scalar_constant(mut symbols.arena, constant, value_type: result_type)
+      if constant is Literal(literal) {
+        var builder = FormulaBuilder.create()
+        assume_literal_facts(mut symbols, mut builder, model, value_type: result_type, literal: literal, term: term)
+        let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
+      }
+      Some(encoding.TypedTerm(value_type: own result_type, term))
+    }
+    Read(place) => {
+      let read_opt = read_place(
+        mut symbols, mut axioms, mut path, model, scope: body_spec.scope, allowed: allowed,
+        disjoint_pairs: body_spec.tables.disjoint_pairs, entry: body_spec.entry, place: place,
+        eval_expr: fn(inner_symbols: mut SymbolTable, inner_axioms: mut AxiomQueue, inner_path: mut Path, inner_expr: tree.Expr) modifies unit_diagnostics, lexical {
+          verify_expr(mut inner_symbols, mut inner_axioms, mut unit_diagnostics, mut inner_path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: inner_expr)
+        },
+      )
+      if place.root is Literal(value: literal, ..) && read_opt is Some(read_typed) {
+        var builder = FormulaBuilder.create()
+        assume_literal_facts(mut symbols, mut builder, model, value_type: read_typed.value_type, literal: literal, term: read_typed.term)
+        let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
+      }
+      own read_opt
+    }
+    BorrowMut(place) => match verify_borrow_mut(
+      mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop,
+      result_type: own result_type, origin: expr.origin, place: place,
+    ) {
+      Some((borrow_typed, _)) => Some(own borrow_typed)
+      None => None
+    }
+    Copy(value) => {
+      let copied = verify_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, expr: value)?
+      charge_copy(mut symbols, mut path, model, tree_table, scope: body_spec.scope, value_type: copied.value_type, value: copied.term)
+      Some(own copied)
+    }
+    FunctionValue(function, instantiation, is_argument) => {
+      let substituted_inst = substitute_instantiation_in_scope(body_spec.scope, model.tables.interface_table, instantiation)
+      let interned_args = mut symbols.arena.intern_arguments(substituted_inst.type_arguments)
+      let symbol = mut symbols.arena.intern_symbol(
+        logic.SymbolNode.ForCallee(kind: logic.CalleeSymbolKind.FunctionValue, callee: function, type_arguments: own interned_args),
+      )
+      mut symbols.declare_constant(symbol, sort: encoding.sort_of(mut symbols.arena, result_type))
+      if !is_argument {
+        let expected_cb = make_empty_callback_for_type(model, body_spec.scope, expr_type: result_type)
+        let supplied_sub = if find_signature_in_interface(model.tables.interface_table, function) is Some(_) {
+          bind_callee_substitution(model.tables.interface_table, callee: function, instantiation: substituted_inst)
+        } else {
+          types.Substitution.default()
+        }
+        check_callback_requires_implication(
+          mut symbols, mut axioms, mut path, model, tree_table, caller_scope: body_spec.scope, allowed: allowed,
+          expected_scope: body_spec.scope, expected_callback: expected_cb, supplied_function: function, supplied_substitution: supplied_sub,
+          function_value_desc: diagnostics.FunctionValue.NamedFunction(function: function),
+          use_kind: diagnostics.FunctionUse.UsedAsValue(type_value: result_type.copy()),
+          call_location: locate(body_spec.scope.source, expr.origin),
+        )
+      }
+      Some(encoding.TypedTerm(value_type: own result_type, term: mut symbols.arena.symbol_term(symbol)))
+    }
+    ValueParameter(parameter) => {
+      var visited: List[names.GenericParameter] = []
+      Some(encoding.TypedTerm(value_type: own result_type, term: denote_value_parameter(mut symbols.arena, body_spec.scope.substitution, parameter, mut visited)))
+    }
+    Lambda(body, is_argument, ..) => {
+      if !is_argument {
+        let lambda_type = match result_type {
+          Function(function_type) => Some(function_type.copy())
+          _ => None
+        }
+        verify_lambda_body(
+          mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, allowed,
+          body_spec, body_index: body, expected_callback: None, callback_scope: body_spec.scope, lambda_type: lambda_type,
+        )
+      }
+      let lambda_term = mut path.arrive(mut symbols, label: "lambda", value_type: result_type)
+      if body < body_spec.tables.lambdas.length() && body_spec.tables.lambdas[body].is_functional {
+        let current_val_opt = match path.view_store() {
+          Some(store) => Some(store.valuation.copy())
+          None => None
+        }
+        if own current_val_opt is Some(current_val) {
+          var builder = FormulaBuilder.create()
+          assume_functional_lambda(
+            mut symbols, mut axioms, mut builder, model, env: spec_env(body_spec, current: own current_val),
+            fn_type: result_type, fn_term: lambda_term, lambda_body: body_spec.tables.lambdas[body], lambdas: body_spec.tables.lambdas,
+          )
+          let _ = builder.finish(logic.true_term()).emit(mut symbols, mut path)
+        }
+      }
+      Some(encoding.TypedTerm(value_type: own result_type, term: lambda_term))
+    }
+    Call(call) => verify_call(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, call, result_type)
+    CurrentTarget => match path.view_store() {
+      Some(store) => store.read_compound_target()
+      None => None
+    }
+    Operator(operator) => verify_operator_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, origin: expr.origin, result_type: result_type, operator: operator)
+    Aggregate(aggregate) => verify_aggregate_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, origin: expr.origin, result_type: result_type, aggregate: aggregate)
+    Control(control) => verify_control_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, mut lexical, model, tree_table, allowed, body_spec, active_loop, origin: expr.origin, result_type: result_type, control: control)
+    Specification(spec) => verify_spec_expr(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, body_spec, expr_type: expr.expr_type, spec: spec)
+  }
+}
