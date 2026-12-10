@@ -6,6 +6,7 @@ use prover.logic
 use prover.reachable
 use prover.size_change
 use prover.tree
+use standard.math
 use type_checker.core
 use type_checker.interface
 use type_checker.names
@@ -1138,12 +1139,134 @@ fn find_effective_precondition_clause(
   None
 }
 
+type RecursionGuard(
+  home: names.DefinitionId,
+  entry_measures: List[logic.Term],
+  ranking: List[size_change.FunctionRanking],
+  home_ranking_terms: List[logic.Term],
+)
+
+fn find_function_ranking(
+  rankings: List[size_change.FunctionRanking],
+  definition: names.DefinitionId,
+) -> Option[size_change.FunctionRanking] {
+  for entry in rankings {
+    if entry.definition == definition {
+      return Some(entry.copy())
+    }
+  }
+  None
+}
+
+fn eval_ranking_components(
+  arena: mut logic.Arena,
+  components: List[size_change.Component],
+  param_terms: List[encoding.TypedTerm],
+) -> Option[List[logic.Term]]
+  uses Panic
+{
+  var evaluated: List[logic.Term] = List.with_capacity(components.length())
+  for component in components {
+    match component {
+      Level(level) => mut evaluated.push(mut arena.integer(math.BigInteger.from(level)))
+      LargestRank(positions) => {
+        if positions.is_empty() {
+          return None
+        }
+        var ranks: List[logic.Term] = []
+        for position in positions {
+          if position >= param_terms.length() {
+            return None
+          }
+          let param = param_terms[position]
+          mut ranks.push(rank_term(mut arena, param.value_type, param.term))
+        }
+        if ranks.is_empty() {
+          return None
+        }
+        var largest = ranks[0]
+        for rank in ranks[1..] {
+          largest = logic.larger(mut arena, left: largest, right: rank)
+        }
+        mut evaluated.push(largest)
+      }
+    }
+  }
+  Some(own evaluated)
+}
+
+fn build_callee_recursion_guard(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  axiom: CalleeAxiom,
+  param_terms: List[encoding.TypedTerm],
+  recursion_guard: Option[RecursionGuard],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let Some(guard) = recursion_guard else {
+    return None
+  }
+  if !guard.entry_measures.is_empty() {
+    var callee_measures: List[logic.Term] = []
+    for entry in axiom.clauses {
+      let (clause_source, clause_sub) = entry
+      let Some(part) = tree_table.find_contract_part(clause_source) else { continue }
+      let Some(contract) = part.contract else { continue }
+      if contract.decreases.is_empty() {
+        continue
+      }
+      let dec_scope = TypeScope(home: axiom.home, source: clause_source, substitution: clause_sub.copy(), bounds: axiom.bounds.copy())
+      let dec_val = bind_matching_locals(Valuation.empty(), contract.parameters, param_terms)
+      let dec_env = SpecEnv.at(scope: dec_scope, valuation: dec_val, ghosts: empty_ghost_scope())
+      for measure in contract.decreases {
+        if formula_when_holds(dec_scope, model.tables.interface_table, measure.when) {
+          let closed = denote_formula(mut symbols, mut axioms, model, dec_env, formula: measure).close_as_goal(mut symbols.arena)
+          mut callee_measures.push(closed.term)
+        }
+      }
+      break
+    }
+    let prefix_len = if guard.entry_measures.length() < callee_measures.length() {
+      guard.entry_measures.length()
+    } else {
+      callee_measures.length()
+    }
+    if prefix_len > 0 {
+      return Some(
+        logic.decreases_lexicographically(
+          mut symbols.arena,
+          before: guard.entry_measures[..prefix_len].copy(),
+          after: callee_measures[..prefix_len].copy(),
+        ),
+      )
+    }
+  }
+  if !guard.home_ranking_terms.is_empty()
+    && find_function_ranking(guard.ranking, definition: axiom.callee) is Some(callee_ranking)
+    && eval_ranking_components(mut symbols.arena, callee_ranking.components, param_terms) is Some(callee_terms)
+    && callee_terms.length() == guard.home_ranking_terms.length()
+  {
+    return Some(
+      logic.decreases_lexicographically(
+        mut symbols.arena,
+        before: guard.home_ranking_terms,
+        after: callee_terms,
+      ),
+    )
+  }
+  None
+}
+
 fn emit_callee_axiom(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
   model: ProgramModel,
   tree_table: tree.TreeTable,
   axiom: CalleeAxiom,
+  recursion_guard: Option[RecursionGuard],
   commands: mut List[ir.Command],
 )
   uses Panic, RunForever
@@ -1174,6 +1297,20 @@ fn emit_callee_axiom(
   let param_raw_terms = param_terms.map(fn(typed) { typed.term })
   let call_term = mut symbols.arena.apply(symbol: axiom.symbol, arguments: param_raw_terms.copy())
   var required_terms: List[logic.Term] = arg_premises.copy()
+  if is_in_same_recursion_group(model.recursion, first: axiom.home, second: axiom.callee) {
+    let Some(decrease_term) = build_callee_recursion_guard(
+      mut symbols,
+      mut axioms,
+      model,
+      tree_table,
+      axiom,
+      param_terms,
+      recursion_guard,
+    ) else {
+      return
+    }
+    mut required_terms.push(decrease_term)
+  }
   if find_effective_precondition_clause(tree_table, axiom.clauses) is Some(pre_entry) {
     let (pre_source, pre_sub) = pre_entry
     if tree_table.find_contract_part(pre_source) is Some(part) && part.contract is Some(contract) {
@@ -1999,6 +2136,7 @@ fn drain_axiom_queue(
   tree_table: tree.TreeTable,
   graph: reachable.DependencyGraph,
   proven_law: Option[ProvenLawContext] = None,
+  recursion_guard: Option[RecursionGuard] = None,
 ) -> List[ir.Command]
   uses Panic, RunForever
 {
@@ -2008,7 +2146,7 @@ fn drain_axiom_queue(
     axioms.pending = []
     for request in own batch {
       match own request {
-        Callee(axiom) => emit_callee_axiom(mut symbols, mut axioms, model, tree_table, axiom, mut commands)
+        Callee(axiom) => emit_callee_axiom(mut symbols, mut axioms, model, tree_table, axiom, recursion_guard, mut commands)
         Constant(axiom) => emit_constant_axiom(mut symbols, mut axioms, model, default_table, tree_table, axiom, mut commands)
         TraitLaws(axiom) => emit_trait_laws_axiom(mut symbols, mut axioms, mut unit_diagnostics, model, tree_table, graph, proven_law, axiom, mut commands)
         TypeValid(axiom) => emit_type_valid_axiom(mut symbols, mut axioms, model, tree_table, axiom, mut commands)
@@ -2267,7 +2405,7 @@ fn build_law_task(
         tree_value: law_tree,
         path: mut path,
       )
-      enqueue_bound_trait_laws(mut local_axioms, model, graph, scope: proof_scope)
+      enqueue_bound_trait_laws(mut local_axioms, model, scope: proof_scope)
       var lexical = LexicalScope.empty()
       let body_spec = simple_body_spec(
         scope: proof_scope,
@@ -2277,6 +2415,7 @@ fn build_law_task(
         tree_value: law_tree,
         entry_valuation: entry_valuation,
         ghosts: ghosts,
+        is_erased: true,
       )
       let _ = verify_block(
         mut symbols,
@@ -2304,7 +2443,7 @@ fn build_law_task(
       )
     }
     _, _ => {
-      enqueue_bound_trait_laws(mut local_axioms, model, graph, scope: law_scope)
+      enqueue_bound_trait_laws(mut local_axioms, model, scope: law_scope)
     }
   }
   let command_count_before = path.commands.length()
@@ -2381,8 +2520,7 @@ fn build_impl_tasks(
     value_type: impl_interface.for_type,
     bounds: bounds,
   )
-  let proof_groups = reachable.list_cyclic_groups(graph.nodes, graph.proof_dependencies)
-  let inductive_heads = list_inductive_heads(model, proof_groups, definition_id: impl_definition)
+  let inductive_heads = list_inductive_heads(model, model.recursion.proof_groups, definition_id: impl_definition)
   var tasks: List[ir.Task] = []
   for law in trait_part.laws {
     var proof_definition: Option[names.DefinitionId] = None
