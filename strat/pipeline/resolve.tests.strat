@@ -1,0 +1,2647 @@
+use database
+use packages.manifest
+use packages.project
+use support.diagnostic
+use support.grant
+use support.path
+use support.source
+use support.testing
+use syntax
+use syntax.walk
+use type_checker.names
+use type_checker.resolve
+
+type ProbeFile(name: String, text: String)
+
+type ProbeDependency(dependent: String, dependency: String, capabilities: List[grant.Capability] = [])
+
+type Probe(files: List[ProbeFile], dependencies: List[ProbeDependency] = [])
+
+fn parse_probe_module(text: String) -> path.ModulePath
+  uses Panic
+{
+  let Some(names) = path.parse_names(text.replace("~", replacement: ".")) else {
+    Panic.crash("${text.quoted()} is not a module path")
+  }
+  let package_length = text.split("~").length()
+  if package_length == 0 || names.length() < package_length {
+    Panic.crash("${text.quoted()} is not a module path")
+  }
+  path.ModulePath(
+    package: path.Package(parts: names[..package_length].copy()),
+    modules: names[package_length..].copy(),
+  )
+}
+
+fn parse_probe_package(text: String) -> path.Package
+  uses Panic
+{
+  parse_probe_module(text).package.copy()
+}
+
+fn parse_probe_file(text: String) -> path.FilePath
+  uses Panic
+{
+  match text.split_once("/") {
+    Some(parts) => path.FilePath(module_path: parse_probe_module(parts.first), name: parts.second.copy())
+    None => {
+      let module_path = parse_probe_module(text)
+      let name = match module_path.modules.last() {
+        Some(last) => last.copy()
+        None => "main".copy()
+      }
+      path.FilePath(own module_path, own name)
+    }
+  }
+}
+
+fn make_probe_packages(probe: Probe) -> List[project.Package]
+  uses Panic
+{
+  var probe_packages = probe.files.map(fn(file) { parse_probe_file(file.name).module_path.package })
+  mut probe_packages.sort_unique()
+  var packages: List[project.Package] = []
+  for package in probe_packages {
+    var dependencies: List[manifest.Dependency] = []
+    for entry in probe.dependencies {
+      if parse_probe_package(entry.dependent) == package {
+        mut dependencies.push(
+          manifest.Dependency(
+            package: parse_probe_package(entry.dependency),
+            capabilities: entry.capabilities.copy(),
+          ),
+        )
+      }
+    }
+    var package_files: List[project.PackageFile] = []
+    for file in probe.files {
+      let file_path = parse_probe_file(file.name)
+      if file_path.module_path.package == package {
+        let shown = path.show_file(file_path)
+        mut package_files.push(project.PackageFile(file: own file_path, path: own shown, bytes: file.text.bytes().copy()))
+      }
+    }
+    mut packages.push(
+      project.Package(
+        name: package.copy(),
+        directory: path.show_package_directory(package),
+        manifest: manifest.Package(
+          name: package.copy(),
+          strat: Some(manifest.strat_version().copy()),
+          dependencies: dependencies.copy(),
+        ),
+        dependencies: own dependencies,
+        files: own package_files,
+      ),
+    )
+  }
+  packages
+}
+
+fn list_probe_targets(packages: List[project.Package]) -> List[path.Package] {
+  var targets: List[path.Package] = []
+  for package in packages {
+    if package.name != path.standard_package() {
+      mut targets.push(package.name.copy())
+    }
+  }
+  targets
+}
+
+fn select_diagnostics(reported: List[Reported], passes: List[Pass]) -> List[diagnostic.Diagnostic[source.Span]] {
+  var selected: List[diagnostic.Diagnostic[source.Span]] = []
+  for item in reported {
+    if passes.contains(item.pass) {
+      mut selected.push(item.diagnostic.copy())
+    }
+  }
+  selected
+}
+
+fn select_file_diagnostics(
+  reported: List[Reported],
+  file: String,
+  passes: List[Pass],
+) -> List[diagnostic.Diagnostic[source.Span]]
+  uses Panic
+{
+  let file_path = parse_probe_file(file)
+  var selected: List[diagnostic.Diagnostic[source.Span]] = []
+  for item in reported {
+    if item.file == file_path && passes.contains(item.pass) {
+      mut selected.push(item.diagnostic.copy())
+    }
+  }
+  selected
+}
+
+type ResolvedProbe(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  resolutions: resolve.ResolutionTable,
+)
+
+fn run_probe_frontend_alone(probe: Probe) -> Result[FrontendOutput, FrontendErrors]
+  uses Panic, RunForever
+{
+  let packages = make_probe_packages(probe)
+  var store = database.Store.open_memory().expect("open memory store")
+  let outcome = check_frontend(
+    packages,
+    list_probe_targets(packages),
+    mut store,
+    make_test_database_context(),
+    report_progress: fn(_) {},
+  )
+  let _ = own store.close()
+  match own outcome {
+    Checked(output, ..) => Ok(own output)
+    Failed(errors) => Err(own errors)
+    StoreError(error) => Panic.crash("unexpected store error: ${error}")
+    EncodeError(error) => Panic.crash("unexpected encode error: ${error}")
+  }
+}
+
+fn check_probe_frontend_alone(probe: Probe) -> ResolvedProbe
+  uses Panic, RunForever
+{
+  let packages = make_probe_packages(probe)
+  let package_graph = make_package_graph(packages)
+  let parsed = parse_packages(packages, reports_errors: true, report_progress: fn(_) {})
+  let syntax_diagnostics = select_diagnostics(
+    parsed.syntax_errors.diagnostics,
+    passes: [Pass.Lexing, Pass.Parsing],
+  )
+  if !syntax_diagnostics.is_empty() {
+    Panic.crash("the test input does not parse: ${testing.show_diagnostics(syntax_diagnostics)}")
+  }
+  let declared = declare_parsed(own parsed, packages, package_graph, reports_errors: true, report_progress: fn(_) {})
+  var resolutions = resolve.ResolutionTable.empty()
+  var used_imports: Map[names.DefinitionId, List[String]] = Map.with_capacity(0)
+  let resolved = resolve.resolve_into(
+    mut resolutions,
+    mut used_imports,
+    declared.symbol_table,
+    package_graph,
+    declared.file_table,
+    declared.declaration_table,
+    declared.file_table.list_ids(),
+    report_progress: fn(_, _, _) {},
+  )
+  if resolved is Err(_) {
+    Panic.crash("the test input failed resolution")
+  }
+  ResolvedProbe(
+    file_table: own declared.file_table,
+    declaration_table: own declared.declaration_table,
+    own resolutions,
+  )
+}
+
+fn list_located_spans(file_table: names.FileTable, definition_id: names.DefinitionId) -> List[source.Span]
+  uses Panic
+{
+  let positions = file_table.read_positions(definition_id)
+  positions.list_ids().map(fn(node_id) { positions.locate(node_id) })
+}
+
+let standard_core: String = """
+  public trait Equal {
+    fn equal(self, other: Self) -> Bool
+  }
+
+  public trait From[Source] {
+    fn from(value: own Source) -> Self
+  }
+
+  public type Ordering = Less | Equal | Greater
+
+  """
+
+let resolve_passes: List[Pass] = [Pass.Resolution, Pass.Imports]
+
+fn make_resolve_probe(files: List[ProbeFile], dependencies: List[ProbeDependency] = []) -> Probe {
+  var all_files = [
+    ProbeFile(name: "standard.option", text: "public type Option[Value] = Some(value: Value) | None\n"),
+    ProbeFile(name: "standard.result", text: "public type Result[Value, Error] = Ok(value: Value) | Err(error: Error)\n"),
+    ProbeFile(name: "standard.core", text: standard_core.copy()),
+    ProbeFile(name: "standard.list", text: "public opaque type List[Element](length: UInt64)\n"),
+    ProbeFile(name: "standard.text", text: "public opaque type String(length: UInt64)\n"),
+  ]
+  mut all_files.append(files.copy())
+  Probe(files: own all_files, dependencies: dependencies.copy())
+}
+
+fn list_resolve_reported(files: List[ProbeFile], dependencies: List[ProbeDependency] = []) -> List[Reported]
+  uses Panic, RunForever
+{
+  match run_probe_frontend_alone(make_resolve_probe(files, dependencies: dependencies)) {
+    Ok(frontend) => own frontend.diagnostics
+    Err(frontend_errors) => {
+      let syntax_diagnostics = select_diagnostics(
+        frontend_errors.diagnostics,
+        passes: [Pass.Lexing, Pass.Parsing],
+      )
+      if !syntax_diagnostics.is_empty() {
+        Panic.crash("the test input does not parse: ${testing.show_diagnostics(syntax_diagnostics)}")
+      }
+      own frontend_errors.diagnostics
+    }
+  }
+}
+
+fn list_resolve_diagnostics(files: List[ProbeFile]) -> List[diagnostic.Diagnostic[source.Span]]
+  uses Panic, RunForever
+{
+  select_file_diagnostics(list_resolve_reported(files), file: "app.main", passes: resolve_passes)
+}
+
+fn expect_one_resolve_diagnostic(
+  text: String,
+  code: diagnostic.Code,
+  at: Option[String] = None,
+  occurrence: UInt64 = 1,
+  says: Option[String] = None,
+  others: List[ProbeFile] = [],
+)
+  uses Panic, RunForever
+{
+  var files = [ProbeFile(name: "app.main", text: text.copy())]
+  mut files.append(others.copy())
+  testing.expect_diagnostic(list_resolve_diagnostics(files), text, code: code, at: at, occurrence: occurrence, says: says)
+}
+
+fn expect_no_resolve_diagnostics(files: List[ProbeFile])
+  uses Panic, RunForever
+{
+  let reported = list_resolve_reported(files)
+  for file in files {
+    testing.expect_no_diagnostics(select_file_diagnostics(reported, file: file.name, passes: resolve_passes))
+  }
+}
+
+type NameFinder(spans: List[source.Span], offset: UInt64, found: Option[UInt64])
+
+impl walk.Visitor for NameFinder {
+  capability Uses = RunForever
+
+  fn visit_name(mut self, name: syntax.Node[syntax.Name])
+    uses RunForever
+  {
+    if self.found is None && self.spans.get(name.id.number()) is Some(span) && span.start == self.offset {
+      self.found = Some(name.id.number())
+    }
+  }
+}
+
+fn describe_target(
+  declaration_table: names.DeclarationTable,
+  spans: List[source.Span],
+  target: Option[resolve.Target],
+) -> String
+  uses Panic
+{
+  match target {
+    None => "nothing".copy()
+    Some(Binding) => "binding".copy()
+    Some(Local(node_id)) => "local at ${testing.element(spans, index: node_id.number()).start}"
+    Some(LawParameter(index)) => "law parameter ${index}"
+    Some(TypeParameter(parameter)) | Some(CapabilityParameter(parameter)) | Some(ValueParameter(parameter)) =>
+      "generic ${declaration_table.show_generic_parameter(parameter)} of ${declaration_table.show(parameter.owner)}"
+    Some(Definition(definition, ..)) => declaration_table.show(definition)
+    Some(Variant(type_definition, variant)) => "variant ${variant} of ${declaration_table.show(type_definition)}"
+    Some(Module(module_path)) => "module ${path.show_module(module_path)}"
+    Some(Field(name)) => "field ${name}"
+    Some(ResultValue) => "result".copy()
+    Some(Old) => "old".copy()
+    Some(Identical) => "identical".copy()
+    Some(Visited) => "visited".copy()
+    Some(Final) => "final".copy()
+    Some(SpecificationFunction(..)) => "specification function".copy()
+  }
+}
+
+fn describe_reference(
+  text: String,
+  written: String,
+  occurrence: UInt64,
+  others: List[ProbeFile] = [],
+  dependencies: List[ProbeDependency] = [],
+) -> String
+  uses Panic, RunForever
+{
+  var files = [ProbeFile(name: "app.main", text: text.copy())]
+  mut files.append(others.copy())
+  let frontend = check_probe_frontend_alone(make_resolve_probe(files, dependencies: dependencies))
+  let offset = testing.locate_occurrence(text, written: written, occurrence: occurrence)
+  let app_package = path.Package(parts: ["app"])
+  for definition_id in frontend.declaration_table.list_package_definitions(app_package) {
+    if frontend.file_table.read_file_of(
+      frontend.declaration_table,
+      definition_id,
+    ).file_path != parse_probe_file("app.main") {
+      continue
+    }
+    var finder = NameFinder(
+      spans: list_located_spans(frontend.file_table, definition_id),
+      offset: offset,
+      found: None,
+    )
+    walk.walk_definition(mut finder, frontend.file_table.read_definition(definition_id))
+    if finder.found is Some(name_id) {
+      let resolved = frontend.resolutions.read_resolved(definition_id)
+      let target = match resolved.names.get(name_id) {
+        Some(resolved_target) => resolved_target.copy()
+        None => None
+      }
+      return describe_target(frontend.declaration_table, finder.spans, target)
+    }
+  }
+  Panic.crash("no name at ${written.quoted()}")
+}
+
+fn expect_reference(
+  text: String,
+  name: String,
+  expected: String,
+  occurrence: UInt64 = 1,
+  others: List[ProbeFile] = [],
+  dependencies: List[ProbeDependency] = [],
+)
+  uses Panic, RunForever
+{
+  let actual = describe_reference(text, written: name, occurrence: occurrence, others: others, dependencies: dependencies)
+  if actual != expected {
+    Panic.crash("`${name}` #${occurrence} is ${actual}, not ${expected}")
+  }
+}
+
+fn expect_binding_reference(text: String, use_name: String, use_occurrence: UInt64, binding_name: String, binding_occurrence: UInt64)
+  uses Panic, RunForever
+{
+  let binding_offset = testing.locate_occurrence(text, written: binding_name, occurrence: binding_occurrence)
+  expect_reference(text, name: use_name, expected: "local at ${binding_offset}", occurrence: use_occurrence)
+}
+
+type BracketFinder(spans: List[source.Span], offset: UInt64, found: Option[UInt64])
+
+impl walk.Visitor for BracketFinder {
+  capability Uses = RunForever
+
+  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression])
+    uses RunForever
+  {
+    if self.found is None && expression.syntax is Bracket(..) && self.spans.get(expression.id.number()) is Some(span) && span.start == self.offset {
+      self.found = Some(expression.id.number())
+    }
+  }
+}
+
+fn find_bracket(text: String, written: String) -> Option[resolve.Bracket]
+  uses Panic, RunForever
+{
+  let frontend = check_probe_frontend_alone(make_resolve_probe([ProbeFile(name: "app.main", text: text.copy())]))
+  let offset = testing.locate_occurrence(text, written: written, occurrence: 1)
+  for definition_id in frontend.declaration_table.list_package_definitions(path.Package(parts: ["app"])) {
+    var finder = BracketFinder(
+      spans: list_located_spans(frontend.file_table, definition_id),
+      offset: offset,
+      found: None,
+    )
+    walk.walk_definition(mut finder, frontend.file_table.read_definition(definition_id))
+    if finder.found is Some(expression_id) {
+      let resolved = frontend.resolutions.read_resolved(definition_id)
+      return match resolved.brackets.get(expression_id) {
+        Some(decision) => decision
+        None => None
+      }
+    }
+  }
+  Panic.crash("no bracket at ${written.quoted()}")
+}
+
+test "brackets after a generic function give type arguments" uses Panic, RunForever {
+  let brackets_after_a_generic_function = """
+    fn parse[Value](text: Int64) -> Option[Value] { todo }
+
+    fn f() {
+      let _ = parse[Int64](1)
+    }
+
+    """
+  if !(find_bracket(brackets_after_a_generic_function, written: "parse[Int64]") is Some(TypeArguments)) {
+    Panic.crash("not type arguments")
+  }
+}
+
+test "brackets after a local index it" uses Panic, RunForever {
+  let brackets_after_a_local = """
+    fn f(items: List[Int64]) -> Int64 {
+      items[0]
+    }
+
+    """
+  if !(find_bracket(brackets_after_a_local, written: "items[0]") is Some(Index)) {
+    Panic.crash("not an index")
+  }
+}
+
+test "brackets after a method are left to type checking" uses Panic, RunForever {
+  let brackets_after_a_method = """
+    fn f(items: List[Int64]) {
+      let _ = items.map[Int64]
+    }
+
+    """
+  if !(find_bracket(brackets_after_a_method, written: "items.map[Int64]") is Some(MethodBracket)) {
+    Panic.crash("decided")
+  }
+}
+
+fn list_unparsed_resolve_codes(files: List[ProbeFile], file: String = "app.main", dependencies: List[ProbeDependency] = []) -> List[String]
+  uses Panic, RunForever
+{
+  let checked = run_probe_frontend_alone(make_resolve_probe(files, dependencies: dependencies))
+  let Err(frontend_errors) = own checked else {
+    Panic.crash("parsed")
+  }
+  let syntax_diagnostics = select_diagnostics(
+    frontend_errors.diagnostics,
+    passes: [Pass.Lexing, Pass.Parsing],
+  )
+  if syntax_diagnostics.is_empty() {
+    Panic.crash("parsed")
+  }
+  testing.list_code_names(select_file_diagnostics(frontend_errors.diagnostics, file: file, passes: resolve_passes))
+}
+
+fn list_file_resolve_codes(files: List[ProbeFile], file: String = "app.main", dependencies: List[ProbeDependency] = []) -> List[String]
+  uses Panic, RunForever
+{
+  let reported = list_resolve_reported(files, dependencies: dependencies)
+  testing.list_code_names(select_file_diagnostics(reported, file: file, passes: resolve_passes))
+}
+
+fn expect_no_codes(codes: List[String])
+  uses Panic
+{
+  if !codes.is_empty() {
+    Panic.crash("found [${codes.join("; ")}]")
+  }
+}
+
+test "an import used only in an interpolation is used" uses Panic, RunForever {
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_no_resolve_diagnostics([
+    ProbeFile(name: "app.shapes", text: others_shapes.copy()),
+    ProbeFile(name: "app.main", text: "use app.shapes\n\nfn f() {\n  let text = \"\${shapes.area()}\"\n}\n"),
+  ])
+}
+
+tuple type ExpectedMessage(text: String, message: String)
+
+test "a missing module in an import says only that it is missing" uses Panic, RunForever {
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  for case in [
+    ExpectedMessage("use app.missing\n\nfn f() {}\n", "unknown module `app.missing`"),
+  ] {
+    let diagnostics = list_resolve_diagnostics([
+      ProbeFile(name: "app.main", text: case.text.copy()),
+      ProbeFile(name: "app.shapes", text: others_shapes.copy()),
+    ])
+    if diagnostics.length() != 1 {
+      Panic.crash("found [${testing.list_code_names(diagnostics).join("; ")}]")
+    }
+    if diagnostics[0].message != case.message {
+      Panic.crash("expected ${case.message.quoted()}, got ${(diagnostics[0].message).quoted()}")
+    }
+  }
+}
+
+test "two imports with one last name are an error at the second" uses Panic, RunForever {
+  let two_imports_ending_in_shapes = """
+    use app.shapes
+    use other.shapes
+
+    fn f() -> Int64 {
+      shapes.area()
+    }
+
+    """
+  let codes = list_file_resolve_codes(
+    [
+      ProbeFile(name: "app.main", text: two_imports_ending_in_shapes.copy()),
+      ProbeFile(name: "app.shapes", text: "public fn area() -> Int64 { 0 }\n"),
+      ProbeFile(name: "other.shapes", text: "public fn area() -> Int64 { 0 }\n"),
+    ],
+    dependencies: [ProbeDependency(dependent: "app", dependency: "other")],
+  )
+  if codes != ["resolve.duplicate_import"] {
+    Panic.crash("found [${codes.join("; ")}]")
+  }
+}
+
+fn list_app_item_paths(files: List[ProbeFile]) -> List[path.ItemPath]
+  uses Panic
+{
+  let declared = declare_program(make_probe_packages(make_resolve_probe(files)), report_progress: fn(_) {})
+  declared.declaration_table.list_package_definitions(path.Package(parts: ["app"])).map(fn(definition_id) {
+    declared.declaration_table.read_declaration(definition_id).item_path.copy()
+  })
+}
+
+fn expect_counter_get(files: List[ProbeFile])
+  uses Panic
+{
+  let owner = path.ItemPath.Top(module_path: parse_probe_module("app.main"), name: "Counter")
+  if !list_app_item_paths(files).contains(path.ItemPath.Method(owner: own owner, name: "get")) {
+    Panic.crash("method `Counter.get` not found")
+  }
+}
+
+test "a method's type head names its type" uses Panic {
+  let counter_method = """
+    type Counter(count: Int64)
+
+    fn Counter.get(self) -> Int64 {
+      self.count
+    }
+
+    """
+  expect_counter_get([ProbeFile(name: "app.main", text: counter_method.copy())])
+}
+
+test "a method can be written in another file of its type's module" uses Panic {
+  let counter_method_in_another_file = """
+    fn Counter.get(self) -> Int64 {
+      self.count
+    }
+
+    """
+  expect_counter_get([
+    ProbeFile(name: "app.main", text: "public type Counter(count: Int64)\n"),
+    ProbeFile(name: "app.main/extra", text: counter_method_in_another_file.copy()),
+  ])
+}
+
+test "a body the parser could not read is not resolved" uses Panic, RunForever {
+  let body_with_a_broken_let = """
+    fn f() -> Int64 {
+      let = missing
+    }
+
+    """
+  expect_no_codes(list_unparsed_resolve_codes([ProbeFile(name: "app.main", text: body_with_a_broken_let.copy())]))
+}
+
+test "a file with a syntax error reports no unused import" uses Panic, RunForever {
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_no_codes(
+    list_unparsed_resolve_codes([
+      ProbeFile(name: "app.shapes", text: others_shapes.copy()),
+      ProbeFile(name: "app.main", text: "use app.shapes\n\nfn f() -> Int64 {\n  let = shapes.area()\n}\n"),
+    ]),
+  )
+}
+
+test "an import used only in a part the parser could not read is not unused" uses Panic, RunForever {
+  let import_used_only_in_a_broken_let = """
+    use app.shapes
+
+    fn f() -> Int64 {
+      let = shapes.area()
+    }
+
+    """
+  expect_no_codes(
+    list_unparsed_resolve_codes([
+      ProbeFile(name: "app.shapes", text: "public fn area() -> Int64 { 0 }\n"),
+      ProbeFile(name: "app.main", text: import_used_only_in_a_broken_let.copy()),
+    ]),
+  )
+}
+
+test "a method in another file of its type's module is resolved" uses Panic, RunForever {
+  let counter_method_in_another_file_reading_missing = """
+    fn Counter.get(self) -> Int64 {
+      missing
+    }
+
+    """
+  let codes = list_file_resolve_codes(
+    [
+      ProbeFile(name: "app.main", text: "public type Counter(count: Int64)\n"),
+      ProbeFile(name: "app.main/extra", text: counter_method_in_another_file_reading_missing.copy()),
+    ],
+    file: "app.main/extra",
+  )
+  if codes != ["resolve.unknown_name"] {
+    Panic.crash("found [${codes.join("; ")}]")
+  }
+}
+
+test "a trait whose header did not parse is not resolved" uses Panic, RunForever {
+  let trait_with_a_broken_header = """
+    trait T[Element: ] {
+      fn f(self) -> Element
+    }
+
+    """
+  expect_no_codes(list_unparsed_resolve_codes([ProbeFile(name: "app.main", text: trait_with_a_broken_header.copy())]))
+}
+
+fn make_vector_file(package: String) -> ProbeFile {
+  let vector_length = """
+    public fn length(value: Int64) -> Int64 {
+      value
+    }
+
+    """
+  ProbeFile(name: "${package}.vector", text: vector_length.copy())
+}
+
+fn make_vector_files(text: String, package: String) -> List[ProbeFile] {
+  [ProbeFile(name: "app.main", text: text.copy()), make_vector_file(package)]
+}
+
+fn expect_vector_resolved(text: String, package: String, shown_package: String, vector_occurrence: UInt64 = 2)
+  uses Panic, RunForever
+{
+  let dependencies = [ProbeDependency(dependent: "app", dependency: package.copy())]
+  expect_no_codes(list_file_resolve_codes(make_vector_files(text, package: package), dependencies: dependencies))
+  let others = [make_vector_file(package)]
+  expect_reference(text, name: "vector", expected: "module ${shown_package}.vector", occurrence: vector_occurrence, others: others, dependencies: dependencies)
+  expect_reference(text, name: "length", expected: "${shown_package}.vector.length", occurrence: 1, others: others, dependencies: dependencies)
+}
+
+fn uses_a_package_of_two_parts() -> String {
+  """
+    use acme.geometry.vector
+
+    fn f() -> Int64 {
+      vector.length(1)
+    }
+
+    """
+}
+
+test "a path into a package of two parts starts with both parts" uses Panic, RunForever {
+  expect_vector_resolved(uses_a_package_of_two_parts(), package: "acme~geometry", shown_package: "acme.geometry")
+}
+
+test "a package name of three parts resolves through a use and an aliased use" uses Panic, RunForever {
+  let uses_a_package_of_three_parts = """
+    use acme.graphics.geometry.vector
+    use acme.graphics.geometry.vector as short
+
+    fn f() -> Int64 {
+      vector.length(1) + short.length(2)
+    }
+
+    """
+  expect_vector_resolved(uses_a_package_of_three_parts, package: "acme~graphics~geometry", shown_package: "acme.graphics.geometry", vector_occurrence: 3)
+  let dependencies = [ProbeDependency(dependent: "app", dependency: "acme~graphics~geometry")]
+  let others = [make_vector_file("acme~graphics~geometry")]
+  expect_reference(uses_a_package_of_three_parts, name: "short", expected: "module acme.graphics.geometry.vector", occurrence: 2, others: others, dependencies: dependencies)
+}
+
+fn expect_unknown_module_first(codes: List[String])
+  uses Panic
+{
+  if codes.get(0) != Some("resolve.unknown_module") {
+    Panic.crash("found [${codes.join("; ")}]")
+  }
+}
+
+test "a package of two parts that the manifest does not list cannot be named" uses Panic, RunForever {
+  expect_unknown_module_first(list_file_resolve_codes(make_vector_files(uses_a_package_of_two_parts(), package: "acme~geometry")))
+}
+
+test "a prefix of a package's name names no package" uses Panic, RunForever {
+  let import_through_a_prefix_of_a_package_name = """
+    use acme.vector
+
+    fn f() -> Int64 {
+      vector.length(1)
+    }
+
+    """
+  expect_unknown_module_first(list_file_resolve_codes(
+    make_vector_files(import_through_a_prefix_of_a_package_name, package: "acme~geometry"),
+    dependencies: [ProbeDependency(dependent: "app", dependency: "acme~geometry")],
+  ))
+}
+
+test "a definition named like a package name's first part is not ambiguous with member access" uses Panic, RunForever {
+  let definition_named_like_the_first_part_of_a_package = """
+    type Point(x: Int64, y: Int64)
+
+    let acme: Point = Point(x: 0, y: 0)
+
+    fn f() -> Int64 {
+      acme.x
+    }
+
+    """
+  let codes = list_file_resolve_codes(
+    make_vector_files(definition_named_like_the_first_part_of_a_package, package: "acme~geometry"),
+    dependencies: [ProbeDependency(dependent: "app", dependency: "acme~geometry")],
+  )
+  testing.expect_strings("codes", expected: [], actual: codes)
+}
+
+test "a type head through standard.intrinsic outside the standard package names no type" uses Panic, RunForever {
+  let method_of_standard_intrinsic_outside_standard = """
+    use standard.intrinsic
+
+    trait Show {}
+
+    impl Show for intrinsic.Int64 {}
+
+    """
+  let files = [ProbeFile(name: "app.main", text: method_of_standard_intrinsic_outside_standard.copy())]
+  let item_paths = list_app_item_paths(files)
+  if item_paths.length() != 2 || !(item_paths[1] is Impl(for_type, ..) && !path.is_resolved(for_type)) {
+    let shown = item_paths.map(fn(item_path) { path.show(item_path) })
+    Panic.crash("declared [${shown.join("; ")}]")
+  }
+  let codes = list_file_resolve_codes(files)
+  if codes != ["resolve.intrinsic_import"] {
+    Panic.crash("reported [${codes.join("; ")}]")
+  }
+}
+
+test "impls rejected for different function type arguments are not duplicates" uses Panic, RunForever {
+  let impls_rejected_for_different_function_type_arguments = """
+    trait Wraps[Source] {
+      fn wrap(source: Source) -> Int64
+    }
+
+    type Box(size: Int64)
+
+    impl Wraps[fn(Int64) -> Int64] for Box {
+      fn wrap(source: fn(Int64) -> Int64) -> Int64 {
+        1
+      }
+    }
+
+    impl Wraps[fn(Bool) -> Int64] for Box {
+      fn wrap(source: fn(Bool) -> Int64) -> Int64 {
+        2
+      }
+    }
+
+    """
+  expect_no_codes(list_unparsed_resolve_codes([ProbeFile(name: "app.main", text: impls_rejected_for_different_function_type_arguments.copy())]))
+}
+
+test "a local refers to the let that binds it" uses Panic, RunForever {
+  let let_then_read = """
+    fn f() -> Int64 {
+      let count = 1
+      count
+    }
+
+    """
+  expect_binding_reference(
+    let_then_read,
+    use_name: "count",
+    use_occurrence: 2,
+    binding_name: "count",
+    binding_occurrence: 1,
+  )
+}
+
+test "a parameter is a local of the body" uses Panic, RunForever {
+  let parameter_returned = """
+    fn f(count: Int64) -> Int64 {
+      count
+    }
+
+    """
+  expect_binding_reference(
+    parameter_returned,
+    use_name: "count",
+    use_occurrence: 2,
+    binding_name: "count",
+    binding_occurrence: 1,
+  )
+}
+
+test "a function type's input is the binding its requires refers to" uses Panic, RunForever {
+  expect_binding_reference(
+    "fn f(visit: (fn(index: UInt64) requires index < 3)) {}\n",
+    use_name: "index",
+    use_occurrence: 2,
+    binding_name: "index",
+    binding_occurrence: 1,
+  )
+}
+
+test "a name bound by is is in scope in the if's block" uses Panic, RunForever {
+  let is_binding_read_in_the_if_block = """
+    fn f(present: Option[Int64]) -> Int64 {
+      if present is Some(value) { value } else { 0 }
+    }
+
+    """
+  expect_binding_reference(
+    is_binding_read_in_the_if_block,
+    use_name: "value",
+    use_occurrence: 2,
+    binding_name: "value",
+    binding_occurrence: 1,
+  )
+}
+
+test "a name bound by is is in scope in the rest of its && chain" uses Panic, RunForever {
+  let is_binding_read_after_and = """
+    fn f(present: Option[Int64]) -> Bool {
+      present is Some(value) && value > 0
+    }
+
+    """
+  expect_binding_reference(
+    is_binding_read_after_and,
+    use_name: "value",
+    use_occurrence: 2,
+    binding_name: "value",
+    binding_occurrence: 1,
+  )
+}
+
+test "a name bound by is is not in scope in the else" uses Panic, RunForever {
+  let is_binding_read_in_the_else = """
+    fn f(present: Option[Int64]) -> Int64 {
+      if present is Some(value) { 0 } else { value }
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    is_binding_read_in_the_else,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+  )
+}
+
+test "a name bound by is is not in scope after ||" uses Panic, RunForever {
+  let is_binding_read_after_or = """
+    fn f(present: Option[Int64], other: Bool) -> Bool {
+      present is Some(value) || value > 0
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    is_binding_read_after_or,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+  )
+}
+
+test "a name bound by is is in scope on the right of ==>" uses Panic, RunForever {
+  let text = """
+    fn f(a: Option[Int64]) -> Bool {
+      a is Some(value) ==> value > 0
+    }
+
+    """
+  let text_2 = """
+    fn f(a: Option[Int64]) -> Bool {
+      (a is Some(value)) ==> value > 0
+    }
+
+    """
+  let text_3 = """
+    fn f(a: Option[Int64]) -> Option[Int64]
+      ensures result is Some(value) ==> value > 0
+    {
+      a
+    }
+
+    """
+  expect_binding_reference(
+    text,
+    use_name: "value",
+    use_occurrence: 2,
+    binding_name: "value",
+    binding_occurrence: 1,
+  )
+  expect_binding_reference(
+    text_2,
+    use_name: "value",
+    use_occurrence: 2,
+    binding_name: "value",
+    binding_occurrence: 1,
+  )
+  expect_binding_reference(
+    text_3,
+    use_name: "value",
+    use_occurrence: 2,
+    binding_name: "value",
+    binding_occurrence: 1,
+  )
+}
+
+test "names bound by is in an && chain on the left of ==> are in scope on the right" uses Panic, RunForever {
+  let text = """
+    fn f(a: Option[Int64], b: Option[Int64]) -> Bool {
+      a is Some(left) && b is Some(right) ==> left < right
+    }
+
+    """
+  let text_2 = """
+    fn f(a: Option[Int64], b: Option[Int64]) -> Bool {
+      a is Some(left) && b is Some(right) ==> left < right
+    }
+
+    """
+  expect_binding_reference(
+    text,
+    use_name: "left",
+    use_occurrence: 2,
+    binding_name: "left",
+    binding_occurrence: 1,
+  )
+  expect_binding_reference(
+    text_2,
+    use_name: "right",
+    use_occurrence: 2,
+    binding_name: "right",
+    binding_occurrence: 1,
+  )
+}
+
+test "a name bound by is on the left of ==> is in scope in a nested ==>" uses Panic, RunForever {
+  let text = """
+    fn f(a: Option[Option[Int64]]) -> Bool {
+      a is Some(inner) ==> (inner is Some(value) ==> value > 0)
+    }
+
+    """
+  let text_2 = """
+    fn f(a: Option[Option[Int64]]) -> Bool {
+      a is Some(inner) ==> (inner is Some(value) ==> value > 0)
+    }
+
+    """
+  expect_binding_reference(
+    text,
+    use_name: "inner",
+    use_occurrence: 2,
+    binding_name: "inner",
+    binding_occurrence: 1,
+  )
+  expect_binding_reference(
+    text_2,
+    use_name: "value",
+    use_occurrence: 2,
+    binding_name: "value",
+    binding_occurrence: 1,
+  )
+}
+
+test "a name bound by is in ==> does not escape past ==>" uses Panic, RunForever {
+  let text = """
+    fn f(a: Option[Int64]) -> Int64 {
+      if a is Some(value) ==> value > 0 {
+        value
+      } else {
+        0
+      }
+    }
+
+    """
+  let text_2 = """
+    fn f(a: Option[Int64], b: Option[Int64]) -> Int64 {
+      if a is Some(left) ==> b is Some(right) {
+        right
+      } else {
+        0
+      }
+    }
+
+    """
+  let text_3 = """
+    fn f(a: Option[Int64]) -> Bool {
+      (a is Some(value) ==> value > 0) && value > 0
+    }
+
+    """
+  let text_4 = """
+    fn f(a: Option[Int64], b: Option[Int64]) -> Bool {
+      (a is Some(value) ==> value > 0) && (b is Some(value) ==> value < 10)
+    }
+
+    """
+  expect_one_resolve_diagnostic(text, code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName))
+  expect_one_resolve_diagnostic(text_2, code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName))
+  expect_one_resolve_diagnostic(text_3, code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName))
+  expect_no_resolve_diagnostics([ProbeFile(name: "app.main", text: text_4.copy())])
+}
+
+test "a name bound by is inside || on the left of ==> is not in scope on the right" uses Panic, RunForever {
+  let text = """
+    fn f(a: Option[Int64], b: Option[Int64]) -> Bool {
+      (a is Some(value) || b is Some(other)) ==> value > 0
+    }
+
+    """
+  expect_one_resolve_diagnostic(text, code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName))
+}
+
+test "a name bound by let else is in scope after it" uses Panic, RunForever {
+  let let_else_binding_read_after_it = """
+    fn f(present: Option[Int64]) -> Int64 {
+      let Some(value) = present else {
+        return 0
+      }
+      value
+    }
+
+    """
+  expect_binding_reference(
+    let_else_binding_read_after_it,
+    use_name: "value",
+    use_occurrence: 2,
+    binding_name: "value",
+    binding_occurrence: 1,
+  )
+}
+
+test "a name bound in a match arm is in scope in its guard and body" uses Panic, RunForever {
+  let arm_binding_read_in_its_guard = """
+    fn f(present: Option[Int64]) -> Int64 {
+      match present {
+        Some(value) if value > 0 => value
+        _ => 0
+      }
+    }
+
+    """
+  expect_binding_reference(
+    arm_binding_read_in_its_guard,
+    use_name: "value",
+    use_occurrence: 3,
+    binding_name: "value",
+    binding_occurrence: 1,
+  )
+}
+
+test "a let in a concurrent branch is in scope after the block, and in no other branch" uses Panic, RunForever {
+  let concurrent_lets_read_after_the_block = """
+    fn f() -> Int64 {
+      concurrent {
+        let left = 1
+        let right = 2
+      }
+      left
+    }
+
+    """
+  let concurrent_let_read_by_a_sibling = """
+    fn f() -> Int64 {
+      concurrent {
+        let left = 1
+        let right = left
+      }
+      right
+    }
+
+    """
+  expect_binding_reference(
+    concurrent_lets_read_after_the_block,
+    use_name: "left",
+    use_occurrence: 2,
+    binding_name: "left",
+    binding_occurrence: 1,
+  )
+  expect_one_resolve_diagnostic(
+    concurrent_let_read_by_a_sibling,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+  )
+}
+
+test "a lambda's parameter is in scope in its body" uses Panic, RunForever {
+  let lambda_returning_its_parameter = """
+    fn f() -> fn(Int64) -> Int64 {
+      fn(item) { item }
+    }
+
+    """
+  expect_binding_reference(
+    lambda_returning_its_parameter,
+    use_name: "item",
+    use_occurrence: 2,
+    binding_name: "item",
+    binding_occurrence: 1,
+  )
+}
+
+test "a range loop's index is in scope in its clauses" uses Panic, RunForever {
+  let range_loop_invariant_naming_its_index = """
+    fn f(count: UInt64) {
+      for index in 0..count
+        invariant index <= count
+      {
+      }
+    }
+
+    """
+  expect_binding_reference(
+    range_loop_invariant_naming_its_index,
+    use_name: "index",
+    use_occurrence: 2,
+    binding_name: "index",
+    binding_occurrence: 1,
+  )
+}
+
+test "a loop's element is not in scope in its clauses" uses Panic, RunForever {
+  let for_loop_invariant_naming_its_element = """
+    fn f(items: List[Int64]) {
+      for item in items
+        invariant item > 0
+      {
+      }
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    for_loop_invariant_naming_its_element,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+  )
+}
+
+test "a local is not in scope after its block" uses Panic, RunForever {
+  let local_read_after_its_block = """
+    fn f() -> Int64 {
+      {
+        let inner = 1
+      }
+      inner
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    local_read_after_its_block,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+  )
+}
+
+test "a local cannot shadow a local of an enclosing block" uses Panic, RunForever {
+  let let_shadowing_an_enclosing_let = """
+    fn f() {
+      let count = 1
+      {
+        let count = 2
+      }
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    let_shadowing_an_enclosing_let,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.ShadowedName),
+  )
+}
+
+test "a local cannot shadow a parameter" uses Panic, RunForever {
+  let let_shadowing_a_parameter = """
+    fn f(name: Int64) {
+      let name = 2
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    let_shadowing_a_parameter,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.ShadowedName),
+  )
+}
+
+test "a local may shadow a function of its module, and its uses are the local" uses Panic, RunForever {
+  let let_named_like_a_function = """
+    fn total() -> Int64 { 0 }
+
+    fn f() -> Int64 {
+      let total = 2
+      total
+    }
+
+    """
+  expect_binding_reference(
+    let_named_like_a_function,
+    use_name: "total",
+    use_occurrence: 3,
+    binding_name: "total",
+    binding_occurrence: 2,
+  )
+}
+
+test "a local may shadow a definition in another file of its module" uses Panic, RunForever {
+  let text = """
+    fn f() -> Int64 {
+      let total = 2
+      total
+    }
+
+    """
+  expect_no_resolve_diagnostics(
+    [ProbeFile(name: "app.main", text: text.copy()), ProbeFile(name: "app.main/sums", text: "fn total() -> Int64 { 0 }\n")],
+  )
+}
+
+test "a let binds the name of a constant of its module, which its uses then name" uses Panic, RunForever {
+  let let_named_like_a_constant = """
+    let limit: Int64 = 3
+
+    fn f(value: Int64) -> Int64 {
+      let limit = value + 1
+      limit
+    }
+
+    """
+  expect_binding_reference(
+    let_named_like_a_constant,
+    use_name: "limit",
+    use_occurrence: 3,
+    binding_name: "limit",
+    binding_occurrence: 2,
+  )
+}
+
+test "a generic parameter cannot shadow a type of its module" uses Panic, RunForever {
+  let generic_named_like_a_type_of_its_module = """
+    type Cell(index: UInt64)
+
+    fn count[Cell](items: List[Cell]) -> UInt64 {
+      items.length()
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    generic_named_like_a_type_of_its_module,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.ShadowedName),
+    says: Some("a type in this module"),
+  )
+}
+
+test "a generic parameter cannot shadow a prelude type" uses Panic, RunForever {
+  expect_one_resolve_diagnostic(
+    "fn f[Option](value: Option) {}\n",
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.ShadowedName),
+  )
+}
+
+test "a trait cannot take the name of a prelude trait" uses Panic, RunForever {
+  expect_one_resolve_diagnostic(
+    "trait Equal {}\n",
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.ShadowedName),
+  )
+}
+
+test "a module defines the names of the syntax traits, `Range`, and `Path`" uses Panic, RunForever {
+  let text = """
+    trait Index {}
+
+    trait Cursor {}
+
+    trait Template {}
+
+    type Range(low: Int64, high: Int64)
+
+    type Path(steps: List[UInt64])
+
+    """
+  expect_no_resolve_diagnostics([ProbeFile(name: "app.main", text: text.copy())])
+}
+
+test "a trait declares each method once in each mode" uses Panic, RunForever {
+  let text = """
+    trait Measure {
+      fn size(self) -> Int64
+      fn size(self) -> Int64
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateDefinition),
+  )
+}
+
+test "an impl writes each method once" uses Panic, RunForever {
+  let text = """
+    trait Measure {
+      fn size(self) -> Int64
+    }
+
+    type Point(x: Int64)
+
+    impl Measure for Point {
+      fn size(self) -> Int64 { 1 }
+      fn size(self) -> Int64 { 2 }
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateDefinition),
+  )
+}
+
+test "an associated type is named through a generic parameter, not through a trait" uses Panic, RunForever {
+  let text = """
+    trait Get {
+      type Value
+    }
+
+    fn read(value: Get.Value) {}
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.NotAGenericParameter),
+  )
+}
+
+test "locals in sibling blocks may share a name" uses Panic, RunForever {
+  let lets_of_one_name_in_sibling_blocks = """
+    fn f() {
+      {
+        let count = 1
+      }
+      {
+        let count = 2
+      }
+    }
+
+    """
+  expect_no_resolve_diagnostics(
+    [ProbeFile(name: "app.main", text: lets_of_one_name_in_sibling_blocks.copy())],
+  )
+}
+
+test "a file names a private definition of another file of its module without a module" uses Panic, RunForever {
+  let text = """
+    fn f() -> Int64 {
+      size()
+    }
+
+    """
+  expect_reference(
+    text,
+    name: "size",
+    expected: "app.main.size",
+    others: [ProbeFile(name: "app.main/grid", text: "fn size() -> Int64 { 9 }\n")],
+  )
+}
+
+test "two files of a module that define one name make a duplicate" uses Panic, RunForever {
+  expect_one_resolve_diagnostic(
+    "fn size() -> Int64 { 9 }\n",
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateDefinition),
+    others: [ProbeFile(name: "app.main/grid", text: "fn size() -> Int64 { 3 }\n")],
+    says: Some("first defined in app/main/grid.strat"),
+  )
+}
+
+test "impls in two files that spell one trait the same but import different modules are two" uses Panic, RunForever {
+  let text = """
+    public trait Marker {
+    }
+
+    """
+  let text_2 = """
+    public trait Marker {
+    }
+
+    """
+  let text_3 = """
+    use app.one.codec
+
+    public type Point(x: Int64)
+
+    impl codec.Marker for Point {
+    }
+
+    """
+  let text_4 = """
+    use app.two.codec
+
+    impl codec.Marker for Point {
+    }
+
+    """
+  expect_no_resolve_diagnostics(
+    [ProbeFile(name: "app.one.codec", text: text.copy()), ProbeFile(name: "app.two.codec", text: text_2.copy()), ProbeFile(name: "app.main", text: text_3.copy()), ProbeFile(name: "app.main/second", text: text_4.copy())],
+  )
+}
+
+test "one impl written with two aliases of its trait is a duplicate" uses Panic, RunForever {
+  let text = """
+    use app.one.codec
+    use app.one.codec as other_codec
+
+    public type Point(x: Int64)
+
+    impl codec.Marker for Point {
+    }
+
+    impl other_codec.Marker for Point {
+    }
+
+    """
+  let text_2 = """
+    public trait Marker {
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateDefinition),
+    others: [ProbeFile(name: "app.one.codec", text: text_2.copy())],
+    says: Some("first defined in this file"),
+  )
+}
+
+test "one impl whose view argument is written with two spacings is a duplicate" uses Panic, RunForever {
+  let text = """
+    public type Word(text: String)
+
+    impl From[view String] for Word {
+    }
+
+    impl From[view  String] for Word {
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateDefinition),
+    says: Some("first defined in this file"),
+  )
+}
+
+test "a file names a module only through its own imports" uses Panic, RunForever {
+  let area_call_without_an_import = """
+    fn f() -> Int64 {
+      shapes.area()
+    }
+
+    """
+  let second_file_importing_shapes = """
+    use app.shapes
+
+    fn g() -> Int64 {
+      shapes.area()
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    area_call_without_an_import,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownModule),
+    others: [ProbeFile(name: "app.shapes", text: "internal fn area() -> Int64 { 0 }\n"), ProbeFile(name: "app.main/other", text: second_file_importing_shapes.copy())],
+  )
+}
+
+test "a bare name in a pattern binds where a constant has its name" uses Panic, RunForever {
+  let bare_name_arm_named_like_a_constant = """
+    let limit: Int64 = 10
+
+    fn f(value: Int64) -> Bool {
+      match value {
+        limit => true
+        _ => false
+      }
+    }
+
+    """
+  expect_reference(bare_name_arm_named_like_a_constant, name: "limit", expected: "binding", occurrence: 2)
+}
+
+test "a constant of its own module in a pattern is written through an import of its module" uses Panic, RunForever {
+  let qualified_constant_arm = """
+    use app.main
+
+    let limit: Int64 = 10
+
+    fn f(value: Int64) -> Bool {
+      match value {
+        main.limit => true
+        _ => false
+      }
+    }
+
+    """
+  expect_reference(qualified_constant_arm, name: "limit", expected: "app.main.limit", occurrence: 2)
+}
+
+test "the alternatives of a pattern must bind the same names" uses Panic, RunForever {
+  let or_pattern_binding_different_names = """
+    fn f(present: Result[Int64, Int64]) -> Int64 {
+      match present {
+        Ok(value) | Err(error) => 0
+      }
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    or_pattern_binding_different_names,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.AlternativeBindings),
+  )
+}
+
+test "an alternative's name refers to the first alternative's binding" uses Panic, RunForever {
+  let or_pattern_binding_value_in_both = """
+    fn f(present: Result[Int64, Int64]) -> Int64 {
+      match present {
+        Ok(value) | Err(value) => value
+      }
+    }
+
+    """
+  expect_binding_reference(
+    or_pattern_binding_value_in_both,
+    use_name: "value",
+    use_occurrence: 3,
+    binding_name: "value",
+    binding_occurrence: 1,
+  )
+}
+
+test "an unknown name is an error" uses Panic, RunForever {
+  let misspelled_parameter = """
+    fn f(count: Int64) -> Int64 {
+      cuont
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    misspelled_parameter,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+  )
+}
+
+test "null is an error" uses Panic, RunForever {
+  let null_literal = """
+    fn f() -> Option[Int64] {
+      null
+    }
+
+    """
+  expect_one_resolve_diagnostic(null_literal, code: diagnostic.Code.Resolve(diagnostic.ResolveCode.Null))
+}
+
+test "an unknown type is an error" uses Panic, RunForever {
+  expect_one_resolve_diagnostic(
+    "fn f(value: Optin[Int64]) {}\n",
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+  )
+}
+
+test "a prelude type is the standard library's" uses Panic, RunForever {
+  expect_reference("fn f(value: Option[Int64]) {}\n", name: "Option", expected: "standard.option.Option")
+}
+
+test "a built-in type is the intrinsic module's" uses Panic, RunForever {
+  expect_reference("fn f(value: Int64) {}\n", name: "Int64", expected: "standard.intrinsic.Int64")
+}
+
+test "a prelude variant is written bare" uses Panic, RunForever {
+  let bare_some = """
+    fn f() -> Option[Int64] {
+      Some(1)
+    }
+
+    """
+  expect_reference(bare_some, name: "Some", expected: "variant Some of standard.option.Option")
+}
+
+test "brackets after a function without generic parameters are an error" uses Panic, RunForever {
+  let brackets_after_a_plain_function = """
+    fn count() -> Int64 { 0 }
+
+    fn f() -> Int64 {
+      count[0]
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    brackets_after_a_plain_function,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.NotGeneric),
+  )
+}
+
+test "brackets after a function with only a capability parameter are an error" uses Panic, RunForever {
+  let brackets_after_a_function_with_only_a_capability_parameter = """
+    fn apply(visit: (fn(Int64) uses generic Granted))
+      uses generic Granted
+    {
+      visit(1)
+    }
+
+    fn ignore(value: Int64) {}
+
+    fn f() {
+      apply[Int64](ignore)
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    brackets_after_a_function_with_only_a_capability_parameter,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.NotGeneric),
+  )
+}
+
+test "a capability parameter named only in its function's own uses is an error" uses Panic, RunForever {
+  let capability_parameter_named_only_in_uses = """
+    fn f(visit: (fn() uses generic Grant))
+      uses generic Granted
+    {
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    capability_parameter_named_only_in_uses,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnconstrainedCapabilityParameter),
+    says: Some("unconstrained capability parameter `generic Granted`; reference it in a parameter type such as `fn() uses generic Granted`"),
+  )
+}
+
+test "a body names only the capability parameters of its signature" uses Panic, RunForever {
+  let body_naming_a_capability_parameter_of_no_signature = """
+    fn f(visit: (fn() uses generic Granted))
+      uses generic Granted
+    {
+      let held: (fn() uses generic Other) = visit
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    body_naming_a_capability_parameter_of_no_signature,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+  )
+}
+
+test "a body can name a capability parameter of its signature" uses Panic, RunForever {
+  let body_naming_its_capability_parameter = """
+    fn f(visit: (fn() uses generic Granted))
+      uses generic Granted
+    {
+      let held: (fn() uses generic Granted) = visit
+      held()
+    }
+
+    """
+  expect_no_resolve_diagnostics(
+    [ProbeFile(name: "app.main", text: body_naming_its_capability_parameter.copy())],
+  )
+}
+
+test "a capability parameter without `generic` is an error" uses Panic, RunForever {
+  let capability_parameter_without_its_marker = """
+    fn f(visit: (fn() uses generic Granted))
+      uses Granted
+    {
+      visit()
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    capability_parameter_without_its_marker,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+  )
+}
+
+test "a capability parameter cannot share its name with a type parameter" uses Panic, RunForever {
+  expect_one_resolve_diagnostic(
+    "fn f[Grant](value: Grant, visit: (fn(Grant) uses generic Grant)) {}\n",
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.ShadowedName),
+  )
+}
+
+test "a capability parameter cannot shadow a capability" uses Panic, RunForever {
+  expect_one_resolve_diagnostic(
+    "fn f(visit: (fn() uses generic Console)) {}\n",
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.ShadowedName),
+  )
+}
+
+test "result in ensures is the return value" uses Panic, RunForever {
+  let ensures_reading_result = """
+    fn f() -> Int64
+      ensures result > 0
+    {
+      1
+    }
+
+    """
+  expect_reference(ensures_reading_result, name: "result", expected: "result")
+}
+
+test "result outside a specification is an ordinary name" uses Panic, RunForever {
+  let body_reading_result = """
+    fn f() -> Int64 {
+      result
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    body_reading_result,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+  )
+}
+
+test "old in a specification is the value on entry" uses Panic, RunForever {
+  let ensures_reading_old = """
+    fn f(items: mut List[Int64])
+      ensures old(items) == items
+    {
+    }
+
+    """
+  expect_reference(ensures_reading_old, name: "old", expected: "old")
+}
+
+test "log in a cost bound is the specification function" uses Panic, RunForever {
+  let cost_logarithmic_in_a_count = """
+    fn f(count: UInt64)
+      cost time O(log(count))
+    {
+    }
+
+    """
+  expect_reference(cost_logarithmic_in_a_count, name: "log", expected: "specification function")
+}
+
+test "a call of log in a cost bound is the specification function despite a local" uses Panic, RunForever {
+  let cost_calling_log_on_a_parameter_named_log = """
+    fn f(log: UInt64)
+      cost time O(log(log))
+    {
+    }
+
+    """
+  let cost_calling_log_on_a_parameter_named_log_2 = """
+    fn f(log: UInt64)
+      cost time O(log(log))
+    {
+    }
+
+    """
+  expect_reference(
+    cost_calling_log_on_a_parameter_named_log,
+    name: "log",
+    expected: "specification function",
+    occurrence: 2,
+  )
+  expect_binding_reference(
+    cost_calling_log_on_a_parameter_named_log_2,
+    use_name: "log",
+    use_occurrence: 3,
+    binding_name: "log",
+    binding_occurrence: 1,
+  )
+}
+
+test "a cost function's name in a cost bound is a local where it is not called" uses Panic, RunForever {
+  let cost_bound_reading_a_parameter_named_time = """
+    fn f(time: UInt64)
+      cost time O(time)
+    {
+    }
+
+    """
+  expect_binding_reference(
+    cost_bound_reading_a_parameter_named_time,
+    use_name: "time",
+    use_occurrence: 3,
+    binding_name: "time",
+    binding_occurrence: 1,
+  )
+}
+
+test "a local named log takes precedence over log in a specification" uses Panic, RunForever {
+  let requires_calling_a_parameter_named_log = """
+    fn f(log: fn(Int64) -> Int64)
+      requires log(1) > 0
+    {
+    }
+
+    """
+  expect_binding_reference(
+    requires_calling_a_parameter_named_log,
+    use_name: "log",
+    use_occurrence: 2,
+    binding_name: "log",
+    binding_occurrence: 1,
+  )
+}
+
+test "a function of the module named log takes precedence over log in a specification" uses Panic, RunForever {
+  let requires_calling_a_function_named_log = """
+    fn log(value: Int64) -> Int64 {
+      value
+    }
+
+    fn f(count: Int64)
+      requires log(count) > 0
+    {
+    }
+
+    """
+  expect_reference(
+    requires_calling_a_function_named_log,
+    name: "log",
+    expected: "app.main.log",
+    occurrence: 2,
+  )
+}
+
+test "log in a specification is the specification function where it is not called" uses Panic, RunForever {
+  let requires_naming_log_without_arguments = """
+    fn f(count: UInt64)
+      requires log > count
+    {
+    }
+
+    """
+  expect_reference(requires_naming_log_without_arguments, name: "log", expected: "specification function")
+}
+
+test "visited in a for loop's clauses is the values of the iterations before" uses Panic, RunForever {
+  let loop_clause_reading_visited = """
+    fn f(items: List[Int64]) {
+      for item in items
+        invariant visited.length() >= 0
+      {
+      }
+    }
+
+    """
+  expect_reference(loop_clause_reading_visited, name: "visited", expected: "visited")
+}
+
+test "a local named visited shadows the word in a for loop's clauses" uses Panic, RunForever {
+  let loop_clause_reading_a_local_named_visited = """
+    fn f(items: List[Int64]) {
+      let visited = 0
+      for item in items
+        invariant visited >= 0
+      {
+      }
+    }
+
+    """
+  expect_binding_reference(
+    loop_clause_reading_a_local_named_visited,
+    use_name: "visited",
+    use_occurrence: 2,
+    binding_name: "visited",
+    binding_occurrence: 1,
+  )
+}
+
+test "a quantifier's binding named result shadows the return value in ensures" uses Panic, RunForever {
+  let ensures_binding_result_in_a_quantifier = """
+    fn f(items: List[Int64]) -> Int64
+      ensures forall result in items => result > 0
+    {
+      1
+    }
+
+    """
+  expect_binding_reference(
+    ensures_binding_result_in_a_quantifier,
+    use_name: "result",
+    use_occurrence: 2,
+    binding_name: "result",
+    binding_occurrence: 1,
+  )
+}
+
+test "a loop's cost clause does not name the return value" uses Panic, RunForever {
+  let loop_cost_naming_result = """
+    fn f(n: UInt64) -> UInt64 {
+      for i in 0..n
+        cost allocations <= result
+      {
+        let _ = i
+      }
+      n
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    loop_cost_naming_result,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+    at: Some("result"),
+  )
+}
+
+test "a function type's requires in an ensures does not name the return value" uses Panic, RunForever {
+  let function_type_requires_naming_result_in_an_ensures = """
+    fn f() -> Int64
+      ensures forall check: (fn(value: Int64) -> Int64 requires result > 0) => result > 0
+    {
+      1
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    function_type_requires_naming_result_in_an_ensures,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+    at: Some("result"),
+  )
+}
+
+test "a function type's requires in a loop invariant does not name visited" uses Panic, RunForever {
+  let function_type_requires_naming_visited_in_a_loop_invariant = """
+    fn f(items: List[Int64]) {
+      for item in items
+        invariant forall check: (fn(value: Int64) requires visited.length() > 0) => true
+      {
+      }
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    function_type_requires_naming_visited_in_a_loop_invariant,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+    at: Some("visited"),
+  )
+}
+
+test "a function type's input named log shadows log in its requires in a cost bound" uses Panic, RunForever {
+  let function_type_requires_calling_its_input_log_in_a_cost_bound = """
+    fn f(count: UInt64)
+      cost time O(forall check: (fn(log: fn(Int64) -> Int64) requires log(1) > 0) => true)
+    {
+    }
+
+    """
+  expect_binding_reference(
+    function_type_requires_calling_its_input_log_in_a_cost_bound,
+    use_name: "log",
+    use_occurrence: 2,
+    binding_name: "log",
+    binding_occurrence: 1,
+  )
+}
+
+test "a record's fields are in scope in its invariant" uses Panic, RunForever {
+  let text = """
+    type Range(low: Int64, high: Int64)
+      invariant low <= high
+
+    """
+  expect_reference(text, name: "low", expected: "field low", occurrence: 2)
+}
+
+test "a function type with modifies may reuse an enclosing parameter name" uses Panic, RunForever {
+  let text = """
+    type TokenCursor(index: UInt64)
+
+    fn walk(cursor: mut TokenCursor, step: (fn(cursor: mut TokenCursor) modifies cursor.index)) {}
+
+    """
+  let text_2 = """
+    type TokenCursor(index: UInt64)
+
+    fn walk(cursor: mut TokenCursor, step: (fn(cursor: mut TokenCursor) modifies cursor.index)) {}
+
+    """
+  let text_3 = """
+    type TokenCursor(index: UInt64)
+
+    fn walk(step: (fn(cursor: mut TokenCursor, cursor: mut TokenCursor) modifies cursor.index)) {}
+
+    """
+  expect_no_resolve_diagnostics([ProbeFile(name: "app.main", text: text.copy())])
+  expect_binding_reference(
+    text_2,
+    use_name: "cursor",
+    use_occurrence: 3,
+    binding_name: "cursor",
+    binding_occurrence: 2,
+  )
+  expect_one_resolve_diagnostic(
+    text_3,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.ShadowedName),
+    at: Some("cursor"),
+    occurrence: 2,
+  )
+}
+
+test "a name after an imported module is that module's" uses Panic, RunForever {
+  let area_call_with_an_import = """
+    use app.shapes
+
+    fn f() -> Int64 {
+      shapes.area()
+    }
+
+    """
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_reference(
+    area_call_with_an_import,
+    name: "area",
+    expected: "app.shapes.area",
+    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
+  )
+}
+
+test "an unimported full path is rejected with a use suggestion" uses Panic, RunForever {
+  let area_call_through_a_full_path = """
+    fn f() -> Int64 {
+      app.shapes.area()
+    }
+
+    """
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_one_resolve_diagnostic(
+    area_call_through_a_full_path,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownModule),
+    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
+    says: Some("unknown module `app.shapes`; import it with `use app.shapes`"),
+  )
+}
+
+test "aliased imports disambiguate colliding module names and definitions" uses Panic, RunForever {
+  let text = """
+    use app.one.shapes as one_shapes
+    use app.two.shapes as two_shapes
+
+    fn shapes() -> Int64 {
+      one_shapes.area() + two_shapes.area()
+    }
+
+    """
+  expect_no_resolve_diagnostics([
+    ProbeFile(name: "app.one.shapes", text: "public fn area() -> Int64 { 1 }\n"),
+    ProbeFile(name: "app.two.shapes", text: "public fn area() -> Int64 { 2 }\n"),
+    ProbeFile(name: "app.main", text: text.copy()),
+  ])
+  expect_reference(
+    text,
+    name: "area",
+    expected: "app.one.shapes.area",
+    others: [
+      ProbeFile(name: "app.one.shapes", text: "public fn area() -> Int64 { 1 }\n"),
+      ProbeFile(name: "app.two.shapes", text: "public fn area() -> Int64 { 2 }\n"),
+    ],
+  )
+  expect_reference(
+    text,
+    name: "area",
+    expected: "app.two.shapes.area",
+    occurrence: 2,
+    others: [
+      ProbeFile(name: "app.one.shapes", text: "public fn area() -> Int64 { 1 }\n"),
+      ProbeFile(name: "app.two.shapes", text: "public fn area() -> Int64 { 2 }\n"),
+    ],
+  )
+}
+
+test "two imports with the same alias are a duplicate import error" uses Panic, RunForever {
+  let text = """
+    use app.one.shapes as s
+    use app.two.shapes as s
+
+    fn f() -> Int64 {
+      s.area()
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateImport),
+    others: [
+      ProbeFile(name: "app.one.shapes", text: "public fn area() -> Int64 { 1 }\n"),
+      ProbeFile(name: "app.two.shapes", text: "public fn area() -> Int64 { 2 }\n"),
+    ],
+    says: Some("duplicate import `s`; alias one of them with `as`"),
+  )
+}
+
+test "an unused aliased import is reported as unused" uses Panic, RunForever {
+  let text = """
+    use app.shapes as s
+
+    fn f() {}
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnusedImport),
+    others: [ProbeFile(name: "app.shapes", text: "public fn area() -> Int64 { 0 }\n")],
+  )
+}
+
+test "a type and variant resolve through an aliased import" uses Panic, RunForever {
+  let text = """
+    use app.shapes as s
+
+    fn make() -> s.Kind {
+      s.Kind.Circle
+    }
+
+    """
+  let shapes_text = """
+    public type Kind = Circle | Square
+
+    """
+  expect_no_resolve_diagnostics([
+    ProbeFile(name: "app.shapes", text: shapes_text.copy()),
+    ProbeFile(name: "app.main", text: text.copy()),
+  ])
+  expect_reference(
+    text,
+    name: "Kind",
+    expected: "app.shapes.Kind",
+    others: [ProbeFile(name: "app.shapes", text: shapes_text.copy())],
+  )
+}
+
+test "a local named like an imported module is the local in its scope" uses Panic, RunForever {
+  let text = """
+    use app.shapes
+
+    fn f(shapes: Int64) -> Int64 {
+      shapes.abs()
+    }
+
+    fn g() -> Int64 {
+      shapes.area()
+    }
+
+    """
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  let text_2 = """
+    use app.shapes
+
+    fn f(shapes: Int64) -> Int64 {
+      shapes.abs()
+    }
+
+    fn g() -> Int64 {
+      shapes.area()
+    }
+
+    """
+  let others_shapes_2 = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  let text_3 = """
+    use app.shapes
+
+    fn f(shapes: Int64) -> Int64 {
+      shapes.abs()
+    }
+
+    fn g() -> Int64 {
+      shapes.area()
+    }
+
+    """
+  let others_shapes_3 = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_reference(
+    text,
+    name: "abs",
+    expected: "nothing",
+    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
+  )
+  expect_reference(
+    text_2,
+    name: "shapes",
+    expected: "module app.shapes",
+    occurrence: 4,
+    others: [ProbeFile(name: "app.shapes", text: others_shapes_2.copy())],
+  )
+  expect_reference(
+    text_3,
+    name: "area",
+    expected: "app.shapes.area",
+    others: [ProbeFile(name: "app.shapes", text: others_shapes_3.copy())],
+  )
+}
+
+test "a local that shadows an imported module at every use leaves the import unused" uses Panic, RunForever {
+  let text = """
+    use app.shapes
+
+    fn f(shapes: Int64) -> Int64 {
+      shapes.abs()
+    }
+
+    """
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnusedImport),
+    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
+  )
+}
+
+test "a file cannot import a module named like a definition of its module" uses Panic, RunForever {
+  let text = """
+    use app.shapes
+
+    fn shapes() -> Int64 {
+      0
+    }
+
+    fn f() -> Int64 {
+      shapes.area() + shapes()
+    }
+
+    """
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  let text_2 = """
+    use app.shapes
+
+    fn shapes() -> Int64 {
+      0
+    }
+
+    fn f() -> Int64 {
+      shapes.area() + shapes()
+    }
+
+    """
+  let others_shapes_2 = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateImport),
+    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
+  )
+  expect_reference(
+    text_2,
+    name: "area",
+    expected: "app.shapes.area",
+    others: [ProbeFile(name: "app.shapes", text: others_shapes_2.copy())],
+  )
+}
+
+test "a definition named like a package root is not ambiguous with member access" uses Panic, RunForever {
+  let text = """
+    type Point(x: Int64, y: Int64)
+
+    let app: Point = Point(x: 0, y: 0)
+
+    fn f() -> Int64 {
+      app.x
+    }
+
+    """
+  expect_no_resolve_diagnostics([ProbeFile(name: "app.main", text: text.copy())])
+}
+
+test "a definition may have the first name of a package's path" uses Panic, RunForever {
+  let text = """
+    fn app() -> Int64 {
+      0
+    }
+
+    fn f() -> Int64 {
+      app()
+    }
+
+    """
+  expect_no_resolve_diagnostics([ProbeFile(name: "app.main", text: text.copy())])
+}
+
+test "a submodule requires its own import rather than navigating through its parent import" uses Panic, RunForever {
+  let text = """
+    use app.shapes
+
+    fn f() -> Int64 {
+      shapes.round.area()
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+    others: [
+      ProbeFile(name: "app.shapes", text: "internal fn corners() -> Int64 { 4 }\n"),
+      ProbeFile(name: "app.shapes.round", text: "internal fn area() -> Int64 { 0 }\n"),
+    ],
+    says: Some("cannot find `round` in `app.shapes`"),
+  )
+}
+
+test "a definition may share the name of a submodule of its module" uses Panic, RunForever {
+  let text = """
+    fn limits() -> Int64 {
+      2
+    }
+
+    """
+  expect_no_resolve_diagnostics([
+    ProbeFile(name: "app.main", text: "let limits: Int64 = 2\n"),
+    ProbeFile(name: "app.main.limits", text: "internal let max: Int64 = 1\n"),
+  ])
+  expect_no_resolve_diagnostics([
+    ProbeFile(name: "app.main", text: text.copy()),
+    ProbeFile(name: "app.main.limits", text: "internal let max: Int64 = 1\n"),
+  ])
+}
+
+test "a private definition of another file is not visible" uses Panic, RunForever {
+  let call_of_another_files_private_function = """
+    use app.shapes
+
+    fn f() -> Int64 {
+      shapes.hidden()
+    }
+
+    """
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_one_resolve_diagnostic(
+    call_of_another_files_private_function,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.NotVisible),
+    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
+  )
+}
+
+test "an import nothing uses is a warning" uses Panic, RunForever {
+  let unused_import = """
+    use app.shapes
+
+    fn f() {}
+
+    """
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_one_resolve_diagnostic(
+    unused_import,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnusedImport),
+    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
+  )
+}
+
+test "a name missing from an imported module is that path's only error" uses Panic, RunForever {
+  let text = """
+    use app.shapes
+
+    fn f() -> Int64 {
+      shapes.missing.area()
+    }
+
+    """
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
+    says: Some("cannot find `missing` in `app.shapes`"),
+  )
+}
+
+test "an import of a module that does not exist is an error" uses Panic, RunForever {
+  let import_of_a_missing_module = """
+    use app.missing
+
+    fn f() {}
+
+    """
+  expect_one_resolve_diagnostic(
+    import_of_a_missing_module,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownModule),
+  )
+}
+
+test "a path that starts with an unimported module of the file's package suggests use" uses Panic, RunForever {
+  let text = """
+    fn f() -> Int64 {
+      main.lucky
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownModule),
+    says: Some("unknown module `main`; import it with `use app.main`"),
+  )
+}
+
+test "a type's path that starts with an unimported module of the file's package suggests use" uses Panic, RunForever {
+  let others_shapes = """
+    public fn area() -> Int64 { 0 }
+
+    fn hidden() -> Int64 { 0 }
+
+    """
+  expect_one_resolve_diagnostic(
+    "fn f(shape: shapes.Shape) {}\n",
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownModule),
+    others: [ProbeFile(name: "app.shapes", text: others_shapes.copy())],
+    says: Some("unknown module `shapes`; import it with `use app.shapes`"),
+  )
+}
+
+test "a type's path that starts with no module says only that it is missing" uses Panic, RunForever {
+  expect_one_resolve_diagnostic(
+    "fn f(value: jsn.Value) {}\n",
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownModule),
+    says: Some("unknown module `jsn`"),
+  )
+}
+
+test "an import that starts with no package names the file's module" uses Panic, RunForever {
+  let text = """
+    use shapes
+
+    fn f() {}
+
+    """
+  expect_one_resolve_diagnostic(
+    text,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownModule),
+    says: Some("unknown module `shapes`; paths start with a package name (this file is in `app.main`)"),
+  )
+}
+
+test "only the standard package can import standard.intrinsic" uses Panic, RunForever {
+  let import_of_standard_intrinsic = """
+    use standard.intrinsic
+
+    fn f() {}
+
+    """
+  expect_one_resolve_diagnostic(
+    import_of_standard_intrinsic,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.IntrinsicImport),
+  )
+}
+
+test "a second definition with one name is an error" uses Panic, RunForever {
+  let two_functions_of_one_name = """
+    fn f() {}
+
+    fn f() {}
+
+    """
+  expect_one_resolve_diagnostic(
+    two_functions_of_one_name,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateDefinition),
+  )
+}
+
+test "an element of a field is a place" uses Panic, RunForever {
+  let mut_element_of_a_field = """
+    type Box(items: List[Int64])
+
+    fn g(item: mut Int64) {}
+
+    fn f(box: mut Box) {
+      g(mut box.items[0])
+    }
+
+    """
+  expect_no_resolve_diagnostics([ProbeFile(name: "app.main", text: mut_element_of_a_field.copy())])
+}
+
+test "two concurrent branches cannot bind one name" uses Panic, RunForever {
+  let concurrent_lets_of_one_name = """
+    fn f() -> Int64 {
+      concurrent {
+        let a = 1
+        let a = 2
+      }
+      a
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    concurrent_lets_of_one_name,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.ShadowedName),
+  )
+}
+
+test "a generic parameter cannot take a prelude variant's name" uses Panic, RunForever {
+  expect_one_resolve_diagnostic(
+    "fn f[Some](value: Some) {}\n",
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.ShadowedName),
+  )
+}
+
+test "a name used through an import of standard.intrinsic is not an error of its own" uses Panic, RunForever {
+  let call_through_standard_intrinsic = """
+    use standard.intrinsic
+
+    fn f(left: Int64) -> Int64 {
+      intrinsic.add(left, left)
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    call_through_standard_intrinsic,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.IntrinsicImport),
+  )
+}
+
+test "a bare variant in an expression names its type" uses Panic, RunForever {
+  let bare_variant_in_an_expression = """
+    type Chain =
+      | End
+      | indirect Link(value: Int64, rest: Chain)
+
+    fn start() -> Chain {
+      End
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    bare_variant_in_an_expression,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+    says: Some("unqualified variant `End` of `Chain`"),
+  )
+}
+
+test "a bare variant of two types names both" uses Panic, RunForever {
+  let bare_variant_of_two_types = """
+    type Box =
+      | Empty
+      | Full(value: Int64)
+
+    type Bag =
+      | Empty
+      | Holding(count: UInt64)
+
+    fn start() -> Box {
+      Empty
+    }
+
+    """
+  expect_one_resolve_diagnostic(
+    bare_variant_of_two_types,
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.UnknownName),
+    says: Some("unqualified variant `Empty` of `Box` or `Bag`"),
+  )
+}
