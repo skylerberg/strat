@@ -182,7 +182,7 @@ the tools.
   program in a package of its own that depends on the prebuilt standard
   library. A rule that only code in `standard` can reach, such as the
   obligation of a call of an intrinsic, is a unit test of the pass that
-  enforces it, as in `strat/prover/core/intrinsics.tests.strat`. A file
+  enforces it, as in `strat/prover/lowering/intrinsics.tests.strat`. A file
   added to `standard` makes the whole library the checked package, so the
   probe declares the library and loads its MIR and prover trees again.
 - **A probe runs the pipeline once for each source.** Every run parses
