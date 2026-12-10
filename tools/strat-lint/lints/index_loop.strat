@@ -23,11 +23,14 @@ type BranchGuard(condition: syntax.Node[syntax.Expression], scope: source.NodeId
 
 type NonEmptyGuard(list: syntax.Node[syntax.Expression], statement: source.NodeId, block: source.NodeId, exit: source.NodeId)
 
+type CallGuard(call: syntax.Node[syntax.Expression], result: Option[PlacePath], statement: source.NodeId, block: source.NodeId)
+
 type IndexLoopCollector(
   loops: List[IndexLoop],
   exit_guards: List[ExitGuard],
   branch_guards: List[BranchGuard],
   non_empty_guards: List[NonEmptyGuard],
+  call_guards: List[CallGuard],
 )
 
 fn match_index_loop(statement: syntax.Node[syntax.Statement]) -> Option[IndexLoop] {
@@ -114,6 +117,20 @@ fn find_non_empty_guard(statement: syntax.Node[syntax.Statement], block: source.
   Some(NonEmptyGuard(list: list.copy(), statement: statement.id, block, exit: exit.id))
 }
 
+fn find_call_guard(statement: syntax.Node[syntax.Statement], block: source.NodeId) -> Option[CallGuard] {
+  match statement.syntax {
+    Expression(value) if value.syntax is Call(..) => Some(CallGuard(call: value.copy(), result: None, statement: statement.id, block))
+    Let(pattern, value, else_block: None, ..) if value.syntax is Call(..) => {
+      let Binding(name) = pattern.syntax else {
+        return None
+      }
+      let result = PlacePath(root: PlaceRoot.BindingRoot(binding: name.id, name: name.syntax.text.copy()), fields: [])
+      Some(CallGuard(call: value.copy(), result: Some(own result), statement: statement.id, block))
+    }
+    _ => None
+  }
+}
+
 impl BlockVisitor for IndexLoopCollector {
   fn visit_block(mut self, block: syntax.Node[syntax.Block], role: BlockRole) {
     for statement in block.syntax.statements {
@@ -122,6 +139,9 @@ impl BlockVisitor for IndexLoopCollector {
       }
       if find_non_empty_guard(statement, block: block.id) is Some(non_empty_guard) {
         mut self.non_empty_guards.push(own non_empty_guard)
+      }
+      if find_call_guard(statement, block: block.id) is Some(call_guard) {
+        mut self.call_guards.push(own call_guard)
       }
       if match_index_loop(statement) is Some(index_loop) {
         mut self.loops.push(own index_loop)
@@ -156,7 +176,7 @@ impl walk.Visitor for IndexLoopCollector {
 }
 
 fn collect_index_loops(definition: syntax.Node[syntax.Definition]) -> IndexLoopCollector {
-  var collector = IndexLoopCollector(loops: [], exit_guards: [], branch_guards: [], non_empty_guards: [])
+  var collector = IndexLoopCollector(loops: [], exit_guards: [], branch_guards: [], non_empty_guards: [], call_guards: [])
   visit_definition_body(mut collector, definition)
   walk.walk_definition(mut collector, definition)
   own collector
@@ -276,12 +296,57 @@ fn group_subscripts(tables: infer.PublishedTables, subscripts: List[Subscript]) 
   Some(own lists)
 }
 
-fn find_list_query(tables: infer.PublishedTables, expression: syntax.Node[syntax.Expression], query: String) -> Option[PlacePath] {
-  let receiver = find_nullary_call(expression, name: query)?
-  if find_list_element(read_node_type(tables, receiver.id)?) is None {
+type TermSource =
+  | WrittenHere
+  | CalleeContract(parameters: List[syntax.Node[syntax.Parameter]], arguments: List[syntax.Argument], result: Option[PlacePath])
+
+fn find_argument(
+  parameters: List[syntax.Node[syntax.Parameter]],
+  arguments: List[syntax.Argument],
+  parameter: syntax.Node[syntax.Expression],
+) -> Option[view syntax.Node[syntax.Expression]] {
+  let ValueName(written) = parameter.syntax else {
     return None
   }
-  read_place_path(receiver)
+  let parameter_name = written.syntax.text
+  for position, declared in parameters.enumerate() {
+    if declared.syntax is NamedParameter(name, ..) && name.syntax.text == parameter_name {
+      for argument in arguments {
+        if argument.label is Some(label) && label.syntax.text == parameter_name {
+          return Some(argument.value)
+        }
+      }
+      let positional = arguments.get(position)?
+      if positional.label is Some(_) {
+        return None
+      }
+      return Some(positional.value)
+    }
+  }
+  None
+}
+
+fn read_written_list_place(tables: infer.PublishedTables, list: syntax.Node[syntax.Expression]) -> Option[PlacePath] {
+  if find_list_element(read_node_type(tables, list.id)?) is None {
+    return None
+  }
+  read_place_path(list)
+}
+
+fn read_list_place(tables: infer.PublishedTables, term_source: TermSource, list: syntax.Node[syntax.Expression]) -> Option[PlacePath] {
+  match term_source {
+    WrittenHere => read_written_list_place(tables, list)
+    CalleeContract(parameters, arguments, result) =>
+      if is_named(list, "result") {
+        result.copy()
+      } else {
+        read_written_list_place(tables, find_argument(parameters, arguments, parameter: list)?)
+      }
+  }
+}
+
+fn find_list_query(tables: infer.PublishedTables, expression: syntax.Node[syntax.Expression], query: String) -> Option[PlacePath] {
+  read_written_list_place(tables, find_nullary_call(expression, name: query)?)
 }
 
 type LengthFact =
@@ -324,11 +389,24 @@ fn find_minimum_length(comparison: language.Comparison, value: UInt64) -> Option
   }
 }
 
-fn read_length_term(tables: infer.PublishedTables, expression: syntax.Node[syntax.Expression]) -> Option[LengthTerm] {
+fn read_length_term(tables: infer.PublishedTables, term_source: TermSource, expression: syntax.Node[syntax.Expression]) -> Option[LengthTerm] {
   match expression.syntax {
     Integer(digits) => Some(LengthTerm.Constant(value: UInt64.parse(digits).ok()?))
-    Parenthesized(inner) => read_length_term(tables, inner)
-    _ => Some(LengthTerm.LengthOf(list: find_list_query(tables, expression, query: "length")?))
+    Parenthesized(inner) => read_length_term(tables, term_source, inner)
+    _ => match find_nullary_call(expression, name: "length") {
+      Some(list) => Some(LengthTerm.LengthOf(list: read_list_place(tables, term_source, list)?))
+      None => match term_source {
+        WrittenHere => None
+        CalleeContract(parameters, arguments, ..) => read_argument_length(tables, find_argument(parameters, arguments, parameter: expression)?)
+      }
+    }
+  }
+}
+
+fn read_argument_length(tables: infer.PublishedTables, argument: syntax.Node[syntax.Expression]) -> Option[LengthTerm] {
+  match argument.syntax {
+    Integer(digits) => Some(LengthTerm.Constant(value: UInt64.parse(digits).ok()?))
+    _ => Some(LengthTerm.LengthOf(list: find_list_query(tables, argument, query: "length")?))
   }
 }
 
@@ -357,10 +435,15 @@ fn compare_length_terms(left: LengthTerm, right: LengthTerm, comparison: languag
   }
 }
 
-fn list_length_facts(tables: infer.PublishedTables, condition: syntax.Node[syntax.Expression], is_holding: Bool) -> List[LengthFact] {
+fn list_length_facts(
+  tables: infer.PublishedTables,
+  term_source: TermSource,
+  condition: syntax.Node[syntax.Expression],
+  is_holding: Bool,
+) -> List[LengthFact] {
   match condition.syntax {
-    Parenthesized(inner) => list_length_facts(tables, inner, is_holding)
-    Prefix(operator: Not, operand) => list_length_facts(tables, operand, is_holding: !is_holding)
+    Parenthesized(inner) => list_length_facts(tables, term_source, inner, is_holding)
+    Prefix(operator: Not, operand) => list_length_facts(tables, term_source, operand, is_holding: !is_holding)
     Binary(operator: Connective(connective), left, right) => {
       let is_conjunction = if is_holding {
         connective is And
@@ -370,15 +453,15 @@ fn list_length_facts(tables: infer.PublishedTables, condition: syntax.Node[synta
       if !is_conjunction {
         return []
       }
-      var facts = list_length_facts(tables, left, is_holding)
-      mut facts.append(list_length_facts(tables, right, is_holding))
+      var facts = list_length_facts(tables, term_source, left, is_holding)
+      mut facts.append(list_length_facts(tables, term_source, right, is_holding))
       facts
     }
     Binary(operator: Comparison(comparison), left, right) => {
-      let Some(left_term) = read_length_term(tables, left) else {
+      let Some(left_term) = read_length_term(tables, term_source, left) else {
         return []
       }
-      let Some(right_term) = read_length_term(tables, right) else {
+      let Some(right_term) = read_length_term(tables, term_source, right) else {
         return []
       }
       let holding_comparison = if is_holding {
@@ -388,17 +471,46 @@ fn list_length_facts(tables: infer.PublishedTables, condition: syntax.Node[synta
       }
       compare_length_terms(left_term, right_term, comparison: holding_comparison)
     }
-    _ =>
-      if !is_holding && find_list_query(tables, condition, query: "is_empty") is Some(list) {
-        [LengthFact.AtLeast(list: list.copy(), minimum: 1)]
-      } else {
-        []
+    _ => match find_nullary_call(condition, name: "is_empty") {
+      Some(list) if !is_holding => match read_list_place(tables, term_source, list) {
+        Some(place) => [LengthFact.AtLeast(list: own place, minimum: 1)]
+        None => []
       }
+      _ => []
+    }
   }
+}
+
+fn list_postcondition_facts(file_table: names.FileTable, tables: infer.PublishedTables, call_guard: CallGuard) -> List[LengthFact] {
+  let Call(arguments, ..) = call_guard.call.syntax else {
+    return []
+  }
+  let Some(Some(callee)) = tables.callees.get(call_guard.call.id.number()) else {
+    return []
+  }
+  let Some(written_callee) = file_table.find_definition(callee) else {
+    return []
+  }
+  let Function(definition: callee_definition, ..) = written_callee.syntax else {
+    return []
+  }
+  let signature = callee_definition.signature
+  if signature.parameters.any(fn(parameter) { parameter.syntax is SelfParameter(_) }) {
+    return []
+  }
+  let term_source = TermSource.CalleeContract(parameters: signature.parameters.copy(), arguments: arguments.copy(), result: call_guard.result.copy())
+  var facts: List[LengthFact] = []
+  for clause in signature.clauses {
+    if clause.syntax is Ensures(value, condition) && condition.is_empty() {
+      mut facts.append(list_length_facts(tables, term_source, value, is_holding: true))
+    }
+  }
+  facts
 }
 
 fn list_scoped_facts(
   code: WrittenCode,
+  file_table: names.FileTable,
   tables: infer.PublishedTables,
   definition: syntax.Node[syntax.Definition],
   collector: IndexLoopCollector,
@@ -410,7 +522,9 @@ fn list_scoped_facts(
     let body_span = code.locate(function_definition.body.id)
     for clause in function_definition.signature.clauses {
       if clause.syntax is Requires(value, ..) {
-        mut scoped_facts.push(ScopedFacts(facts: list_length_facts(tables, value, is_holding: true), holds_from: body_span.start, scope: body_span))
+        mut scoped_facts.push(
+          ScopedFacts(facts: list_length_facts(tables, TermSource.WrittenHere, value, is_holding: true), holds_from: body_span.start, scope: body_span),
+        )
       }
     }
   }
@@ -418,7 +532,7 @@ fn list_scoped_facts(
     if read_node_type(tables, exit_guard.exit) is Some(Never) {
       mut scoped_facts.push(
         ScopedFacts(
-          facts: list_length_facts(tables, exit_guard.condition, is_holding: false),
+          facts: list_length_facts(tables, TermSource.WrittenHere, exit_guard.condition, is_holding: false),
           holds_from: code.locate(exit_guard.statement).stop,
           scope: code.locate(exit_guard.block),
         ),
@@ -427,9 +541,15 @@ fn list_scoped_facts(
   }
   for branch_guard in collector.branch_guards {
     let scope = code.locate(branch_guard.scope)
-    let facts = list_length_facts(tables, branch_guard.condition, is_holding: branch_guard.is_holding)
+    let facts = list_length_facts(tables, TermSource.WrittenHere, branch_guard.condition, is_holding: branch_guard.is_holding)
     if !facts.is_empty() {
       mut scoped_facts.push(ScopedFacts(own facts, holds_from: scope.start, scope))
+    }
+  }
+  for call_guard in collector.call_guards {
+    let facts = list_postcondition_facts(file_table, tables, call_guard)
+    if !facts.is_empty() {
+      mut scoped_facts.push(ScopedFacts(own facts, holds_from: code.locate(call_guard.statement).stop, scope: code.locate(call_guard.block)))
     }
   }
   for non_empty_guard in collector.non_empty_guards {
@@ -558,7 +678,7 @@ fn PlacePath.last_name(self) -> String {
     Some(field) => field.copy()
     None => match self.root {
       SelfRoot(..) => "self"
-      LocalRoot(name, ..) => name.copy()
+      LocalRoot(name, ..) | BindingRoot(name, ..) => name.copy()
     }
   }
 }
@@ -572,7 +692,7 @@ fn PlacePath.qualifier_name(self) -> Option[String] {
     Some(parent) => Some(parent.copy())
     None => match self.root {
       SelfRoot(..) => None
-      LocalRoot(name, ..) => Some(name.copy())
+      LocalRoot(name, ..) | BindingRoot(name, ..) => Some(name.copy())
     }
   }
 }
@@ -798,7 +918,7 @@ fn report_index_loop(
       let reads = "`${header}` reads only `${read_subscript(code, list)?}`: iterate `${slice}`"
       let is_evident = facts.any(fn(fact) { fact is AtLeast(list: known, minimum) && minimum >= start && is_same_place(tables, known, list.place) })
       if !is_evident {
-        let message = "${reads}, which requires `${list_text}.length() >= ${index_loop.start_digits}`; nothing before the loop establishes that, so there is no fix"
+        let message = "${reads}, which requires `${list_text}.length() >= ${index_loop.start_digits}`; strat-lint finds no guard or postcondition before the loop that establishes that, so there is no fix"
         return Some(ShapeFinding(span, own message, edits: []))
       }
       let edits = rewrite_index_loop(
@@ -836,7 +956,13 @@ fn report_index_loop(
         if facts.any(fn(fact) { is_at_most_pair(tables, shorter: first.place, longer: second.place, fact: fact) }) {
           return None
         }
-        return Some(ShapeFinding(span, message: "${reads}, which crashes unless the two lengths are equal; nothing before the loop establishes that they are, so there is no fix", edits: []))
+        return Some(
+          ShapeFinding(
+            span,
+            message: "${reads}, which crashes unless the two lengths are equal; strat-lint finds no guard or postcondition before the loop that establishes that they are, so there is no fix",
+            edits: [],
+          ),
+        )
       }
       let edits = rewrite_index_loop(
         code,
@@ -886,6 +1012,20 @@ fn analyze_index_loop(
   Some(AnalyzedIndexLoop(own scan, own lists, own bound, start))
 }
 
+fn mentions_list(tables: infer.PublishedTables, fact: LengthFact, list: PlacePath) -> Bool {
+  match fact {
+    SameLength(first, second) => is_same_place(tables, first, list) || is_same_place(tables, second, list)
+    AtMost(shorter, longer) => is_same_place(tables, shorter, list) || is_same_place(tables, longer, list)
+    AtLeast(list: known, ..) => is_same_place(tables, known, list)
+  }
+}
+
+fn is_length_tested_in(tables: infer.PublishedTables, scoped_facts: List[ScopedFacts], span: source.Span, list: PlacePath) -> Bool {
+  scoped_facts.any(fn(scoped) {
+    is_span_inside(scoped.scope, outer: span) && scoped.facts.any(fn(fact) { mentions_list(tables, fact, list) })
+  })
+}
+
 fn check_index_loop(
   code: WrittenCode,
   tables: infer.PublishedTables,
@@ -898,6 +1038,12 @@ fn check_index_loop(
 {
   let analyzed = analyze_index_loop(code, tables, mutations, index_loop)?
   let shape = classify_index_loop(tables, analyzed.scan, analyzed.lists, analyzed.bound, analyzed.start)?
+  if shape is ZippedLists(first, second) {
+    let body_span = code.locate(index_loop.body.id)
+    if is_length_tested_in(tables, scoped_facts, body_span, first.place) || is_length_tested_in(tables, scoped_facts, body_span, second.place) {
+      return None
+    }
+  }
   let facts = list_facts_at(code, tables, mutations, scoped_facts, loop_span: code.locate(index_loop.loop_id))
   report_index_loop(code, tables, facts, mut names_in_scope, index_loop, shape)
 }
@@ -925,7 +1071,7 @@ public fn check_index_loops(
       positions: file_table.read_positions(definition).copy(),
     )
     let mutations = list_mutations(written_definition)
-    let scoped_facts = list_scoped_facts(code, checked.tables, written_definition, collector)
+    let scoped_facts = list_scoped_facts(code, file_table, checked.tables, written_definition, collector)
     var names_in_scope = list_names_in_scope(written_definition)
     for index_loop in collector.loops {
       if check_index_loop(code, checked.tables, mutations, scoped_facts, mut names_in_scope, index_loop) is Some(reported) {
