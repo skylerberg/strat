@@ -1,0 +1,510 @@
+use prover.tree
+use prover.logic
+use standard_library.intrinsic
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type FoundCallback(source: Source, scoped: ScopedState, callback: tree.Callback)
+
+fn substitute_call_arguments(
+  substitution: types.Substitution,
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  arguments: List[types.Argument],
+) -> List[types.Argument]
+  uses Panic, RunForever
+{
+  arguments.map(fn(argument) {
+    match types.substitute_argument_erased(substitution, argument) {
+      Type(value_type) => types.Argument.Type(value: substitute_type(substitution, interface_table, bounds, value_type))
+      Value(value) => types.Argument.Value(value: own value)
+    }
+  })
+}
+
+fn bind_callee_generics(
+  callees: mut CalleeCache,
+  context: ProverContext,
+  callee: names.DefinitionId,
+  instantiation: types.Instantiation,
+  fixed: types.Substitution,
+) -> types.Substitution
+  uses Panic, RunForever
+{
+  let signature = read_callee_signature(mut callees, context, callee)
+  var generics: List[names.GenericParameter] = []
+  for generic in signature.generics {
+    mut generics.push(generic.generic)
+  }
+  let capability_parameters = signature.capability_parameters.copy()
+  var remaining: List[names.GenericParameter] = []
+  for parameter in own generics {
+    if types.find_argument(parameter, fixed) is None {
+      mut remaining.push(parameter)
+    }
+  }
+  var bound = fixed.copy()
+  if remaining.length() != instantiation.type_arguments.length() {
+    Panic.crash("Prover: ${instantiation.type_arguments.length()} type arguments for ${remaining.length()} unbound generics")
+  }
+  for parameter, argument in remaining.zip(instantiation.type_arguments) {
+    bound = types.bind_argument(parameter, argument, substitution: own bound)
+  }
+  if capability_parameters.length() != instantiation.capability_arguments.length() {
+    Panic.crash(
+      "Prover: ${instantiation.capability_arguments.length()} capability arguments for ${capability_parameters.length()} capability parameters",
+    )
+  }
+  types.combine_substitutions(
+    bound,
+    right: types.make_capability_substitution(
+      capability_parameters,
+      instantiation.capability_arguments,
+    ),
+  )
+}
+
+fn add_restated_clauses(
+  callees: mut CalleeCache,
+  context: ProverContext,
+  bounds: interface.Bounds,
+  proven_definition: names.DefinitionId,
+  method_info: TraitMethodInfo,
+  instantiation: types.Instantiation,
+  contract: own Contract,
+) -> Contract
+  uses Panic, RunForever
+{
+  var restated: List[Clauses] = []
+  let method_name = context.declaration_table.show_name(method_info.method)
+  for entry in list_restated_clauses(
+    mut callees,
+    context,
+    bounds,
+    list_impl_packages(context.declaration_table, proven_definition, method_info.self_type),
+    method_info.self_type,
+    method_info.trait_reference,
+    method_name,
+  ) {
+    let bindings = bind_callee_generics(
+      mut callees,
+      context,
+      context.member_table.read_method(entry.subtrait.trait_definition, method_name),
+      instantiation,
+      make_trait_substitution(context.interface_table, entry.subtrait, method_info.self_type),
+    )
+    mut restated.push(own entry.clauses with (own bindings))
+  }
+  own contract with (restated_clauses: own restated)
+}
+
+fn substitute_instantiation(
+  substitution: types.Substitution,
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  instantiation: types.Instantiation,
+) -> types.Instantiation
+  uses Panic, RunForever
+{
+  let capability_arguments = instantiation.capability_arguments.map(fn(capability_argument) {
+    types.substitute_capabilities(substitution, capability_argument)
+  })
+  types.Instantiation(
+    type_arguments: substitute_call_arguments(substitution, interface_table, bounds, instantiation.type_arguments),
+    capability_arguments: own capability_arguments,
+  )
+}
+
+fn resolve_callee_target(
+  callees: mut CalleeCache,
+  context: ProverContext,
+  bounds: interface.Bounds,
+  current: names.DefinitionId,
+  substitution: types.Substitution,
+  written: core.Target[tree.Expr],
+) -> CalleeTarget
+  uses Panic, RunForever
+{
+  match written {
+    Function(callee, instantiation) => {
+      let substituted = substitute_instantiation(
+        substitution,
+        context.interface_table,
+        bounds,
+        instantiation,
+      )
+      let callee_substitution = bind_callee_generics(
+        mut callees,
+        context,
+        callee,
+        instantiation: substituted,
+        fixed: types.Substitution.default(),
+      )
+      CalleeTarget.DefinitionTarget(
+        definition: CalleeDefinition(
+          callee,
+          contract: read_function_contract(mut callees, context, callee),
+          substitutions: ClauseSubstitutions(
+            own_substitution: callee_substitution.copy(),
+            inherited_substitution: callee_substitution.copy(),
+          ),
+          type_arguments: substituted.type_arguments.copy(),
+          declaration: callee,
+          declaration_substitution: own callee_substitution,
+          trait_method: None,
+          capability_method: None,
+        ),
+      )
+    }
+    TraitMethod(trait: trait_reference, method, evidence, self_type, instantiation) => {
+      let substituted = substitute_instantiation(
+        substitution,
+        context.interface_table,
+        bounds,
+        instantiation,
+      )
+      let resolved_evidence = match
+        interface.resolve_evidence(
+          context.interface_table,
+          substitution,
+          self_type,
+          trait_reference,
+          evidence,
+        )
+      {
+        Ok(resolved) => own resolved
+        Err(_) => Panic.crash(
+          "Prover: resolving the evidence that ${types.show_unnamed(self_type)} implements ${types.show_trait_unnamed(trait_reference)} failed after type checking",
+        )
+      }
+      let method_trait = types.TraitReference(
+        trait_definition: trait_reference.trait_definition,
+        trait_arguments: substitute_call_arguments(
+          substitution,
+          context.interface_table,
+          bounds,
+          trait_reference.trait_arguments,
+        ),
+        associated: trait_reference.associated.copy(),
+      )
+      let method_self_type = substitute_type(substitution, context.interface_table, bounds, self_type)
+      let method_info = TraitMethodInfo(
+        trait_reference: method_trait.copy(),
+        method,
+        self_type: method_self_type.copy(),
+        evidence: resolved_evidence.copy(),
+      )
+      let method_name = context.declaration_table.show_name(method)
+      let declaration_substitution = bind_callee_generics(
+        mut callees,
+        context,
+        callee: method,
+        instantiation: substituted,
+        fixed: make_trait_substitution(context.interface_table, method_trait, method_self_type),
+      )
+      let resolved_callee = match resolved_evidence {
+        Impl(impl: impl_definition, ..) | DerivedForView(viewed_impl: impl_definition, ..) =>
+          context.member_table.read_method_of_impl(impl_definition, method)
+        Bound | DerivedForTuple(..) => method
+      }
+      let own_substitution = match resolved_evidence {
+        Impl(substitution: impl_sub, ..) | DerivedForView(substitution: impl_sub, ..) =>
+          bind_callee_generics(
+            mut callees,
+            context,
+            resolved_callee,
+            instantiation: substituted,
+            fixed: impl_sub,
+          )
+        Bound | DerivedForTuple(..) => declaration_substitution.copy()
+      }
+      let base_contract = read_method_contract(
+        mut callees,
+        context,
+        method_trait,
+        method_name,
+        resolved_evidence,
+      )
+      let contract = add_restated_clauses(
+        mut callees,
+        context,
+        bounds,
+        current,
+        method_info,
+        instantiation: substituted,
+        contract: own base_contract,
+      )
+      CalleeTarget.DefinitionTarget(
+        definition: CalleeDefinition(
+          callee: resolved_callee,
+          contract: own contract,
+          substitutions: ClauseSubstitutions(
+            own_substitution: own own_substitution,
+            inherited_substitution: declaration_substitution.copy(),
+          ),
+          type_arguments: list_method_type_arguments(
+            method_trait,
+            method_self_type,
+            substituted.type_arguments,
+          ),
+          declaration: method,
+          declaration_substitution: own declaration_substitution,
+          trait_method: Some(own method_info),
+          capability_method: None,
+        ),
+      )
+    }
+    CapabilityMethod(capability: capability_definition, method, ..) => {
+      let method_name = context.declaration_table.show_name(method)
+      CalleeTarget.DefinitionTarget(
+        definition: CalleeDefinition(
+          callee: method,
+          contract: read_capability_contract(mut callees, context, capability_definition, method_name),
+          substitutions: ClauseSubstitutions(
+            own_substitution: types.Substitution.default(),
+            inherited_substitution: types.Substitution.default(),
+          ),
+          type_arguments: [],
+          declaration: method,
+          declaration_substitution: types.Substitution.default(),
+          trait_method: None,
+          capability_method: Some(CapabilityMethodInfo(capability_definition, method)),
+        ),
+      )
+    }
+    Indirect(_) => CalleeTarget.FunctionValueTarget
+    Intrinsic(operation, type_arguments) => {
+      if intrinsic.has_contract(operation) {
+        let contract = match context.declaration_table.find_intrinsic_contract(operation) {
+          Some(found_contract) => found_contract
+          None => Panic.crash(
+            "Prover: `${intrinsic.show_operation(operation)}` has no contract in `standard.intrinsic_contracts`",
+          )
+        }
+        resolve_callee_target(
+          mut callees,
+          context,
+          bounds,
+          current,
+          substitution,
+          core.Target.Function(
+            callee: contract,
+            instantiation: types.Instantiation(
+              type_arguments: type_arguments.copy(),
+              capability_arguments: [],
+            ),
+          ),
+        )
+      } else {
+        CalleeTarget.IntrinsicTarget(
+          operation: operation,
+          type_arguments: type_arguments.copy(),
+        )
+      }
+    }
+  }
+}
+
+fn keep_holding_definition_clauses(
+  undecided_conditions: mut UndecidedConditions,
+  context: ProverContext,
+  bound_conditions: List[types.BoundCondition],
+  current: names.DefinitionId,
+  definition: own CalleeDefinition,
+) -> CalleeDefinition
+  uses Panic, RunForever
+{
+  let contract = definition.contract
+  let callee_clauses = keep_holding_clauses(
+    mut undecided_conditions,
+    context,
+    bound_conditions,
+    current,
+    apply_clause_substitution(
+      definition.substitutions,
+      contract.callee_clauses.inherited,
+      contract.callee_clauses.bindings,
+    ),
+    contract.callee_clauses,
+  )
+  let trait_clauses = match contract.trait_clauses {
+    Some(clauses) =>
+      Some(
+        keep_holding_clauses(
+          mut undecided_conditions,
+          context,
+          bound_conditions,
+          current,
+          apply_clause_substitution(definition.substitutions, clauses.inherited, clauses.bindings),
+          clauses,
+        ),
+      )
+    None => None
+  }
+  var restated_clauses: List[Clauses] = []
+  for clauses in contract.restated_clauses {
+    mut restated_clauses.push(
+      keep_holding_clauses(
+        mut undecided_conditions,
+        context,
+        bound_conditions,
+        current,
+        apply_clause_substitution(definition.substitutions, clauses.inherited, clauses.bindings),
+        clauses,
+      ),
+    )
+  }
+  let is_logic_function = contract.is_logic_function
+  own definition with (
+    contract: Contract(
+      callee_clauses: own callee_clauses,
+      trait_clauses: own trait_clauses,
+      restated_clauses: own restated_clauses,
+      is_logic_function,
+    ),
+  )
+}
+
+fn resolve_callee(
+  callees: mut CalleeCache,
+  undecided_conditions: mut UndecidedConditions,
+  context: ProverContext,
+  environment: ProofEnvironment,
+  substitution: types.Substitution,
+  written: core.Target[tree.Expr],
+  uses_capabilities: types.CapabilitySet,
+) -> Callee
+  uses Panic, RunForever
+{
+  let target = match resolve_callee_target(mut callees, context, environment.bounds, environment.current, substitution, written) {
+    DefinitionTarget(definition) =>
+      CalleeTarget.DefinitionTarget(
+        definition: keep_holding_definition_clauses(
+          mut undecided_conditions,
+          context,
+          environment.gate.condition,
+          environment.current,
+          own definition,
+        ),
+      )
+    other => own other
+  }
+  Callee(
+    target: own target,
+    group_member: find_group_member(substitution, context, environment.node, target: written),
+    uses_capabilities: uses_capabilities.copy(),
+  )
+}
+
+fn callee_may_abort(
+  callees: mut CalleeCache,
+  context: ProverContext,
+  definition: CalleeDefinition,
+) -> Bool
+  uses Panic, RunForever
+{
+  if context.aborting_definitions.contains(definition.callee) {
+    return true
+  }
+  if definition.trait_method is Some(_) && definition.callee == definition.declaration {
+    let signature = read_callee_signature(mut callees, context, callee: definition.declaration)
+    !(signature.is_proof_only || types.states_no_allocation(signature.costs))
+  } else {
+    false
+  }
+}
+
+fn find_callee_parameter_type(
+  callees: mut CalleeCache,
+  context: ProverContext,
+  callee: Callee,
+  index: UInt64,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  match callee.target {
+    DefinitionTarget(definition) => {
+      let signature = read_callee_signature(mut callees, context, callee: definition.declaration)
+      var param_types: List[types.Type] = []
+      if signature.receiver is Some(receiver) {
+        mut param_types.push(receiver.type.copy())
+      }
+      for info in signature.parameters {
+        mut param_types.push(info.type.copy())
+      }
+      if index < param_types.length() {
+        Some(types.substitute_erased(definition.declaration_substitution, param_types[index]))
+      } else {
+        None
+      }
+    }
+    FunctionValueTarget | IntrinsicTarget(..) => None
+  }
+}
+
+fn find_callback_entry(entries: List[tree.CallbackEntry], position: UInt64) -> Option[tree.Callback] {
+  for entry in entries {
+    if entry.position == position {
+      return Some(entry.callback.copy())
+    }
+  }
+  None
+}
+
+fn find_callee_callback(
+  callees: mut CalleeCache,
+  context: ProverContext,
+  scope: SymbolicScope,
+  condition: logic.Term,
+  callee: Callee,
+  position: UInt64,
+  known: List[PositionTerm],
+) -> Option[FoundCallback]
+  uses Panic, RunForever
+{
+  match callee.target {
+    DefinitionTarget(definition) => {
+      let clauses = read_callee_clauses(mut callees, context, callee: definition.declaration)
+      if find_callback_entry(clauses.callbacks, position) is Some(callback) {
+        return Some(
+          FoundCallback(
+            source: clauses.callee,
+            scoped: make_entry_state(
+              scope,
+              condition,
+              clauses,
+              arguments: known,
+              substitution: definition.declaration_substitution,
+            ),
+            callback: own callback,
+          ),
+        )
+      }
+      if find_inherited_clauses(mut callees, context, callee: definition.declaration) is Some(inherited) {
+        if find_callback_entry(inherited.clauses.callbacks, position) is Some(callback) {
+          let combined_sub = types.combine_substitutions(
+            types.substitute_substitution(definition.declaration_substitution, inner: inherited.substitution),
+            right: definition.declaration_substitution,
+          )
+          return Some(
+            FoundCallback(
+              source: inherited.clauses.callee,
+              scoped: make_entry_state(
+                scope,
+                condition,
+                inherited.clauses,
+                arguments: known,
+                substitution: combined_sub,
+              ),
+              callback: own callback,
+            ),
+          )
+        }
+      }
+      None
+    }
+    FunctionValueTarget | IntrinsicTarget(..) => None
+  }
+}
