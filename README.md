@@ -65,5 +65,3 @@ same way, from the latest release.
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
 | `install.sh` | Installs a release |
 | [GUIDE.md](GUIDE.md) | A guide to writing Truss |
-| [SPECIFICATION.md](SPECIFICATION.md) | The language's specification |
-| [DESIGN.md](DESIGN.md) | The reasons for the language's design |

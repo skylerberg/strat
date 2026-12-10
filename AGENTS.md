@@ -8,8 +8,7 @@ error messages, documents, commit messages, and pull request descriptions.
 Do not write comments, in code or in any other tracked file. Nothing
 checks a comment against the code, so a comment goes stale. State a
 reason, an invariant, or a pitfall in a name, in code that cannot be
-misused, or in a test named after the failure it prevents. A rule of the
-language belongs in [SPECIFICATION.md](SPECIFICATION.md).
+misused, or in a test named after the failure it prevents.
 
 The reader is a compiler engineer, human or agent. Write what you would say
 to one aloud. Clear writing here means precise terms and direct sentences.
@@ -44,7 +43,7 @@ It does not mean everyday vocabulary.
    failure. When a sentence needs one, find the term it stands for.
 
 2. **Keep Truss's own terms.** `view`, `own`, `mut`, `uses`,
-   `provide`, capability, and cursor mean what SPECIFICATION.md
+   `provide`, capability, and cursor mean what GUIDE.md
    defines. Do not coin more terms. If a new concept needs a name,
    define the name once, where the concept is introduced.
 
