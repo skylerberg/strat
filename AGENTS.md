@@ -222,6 +222,14 @@ tests each `strat` block of the Markdown documents at the root of the
 repository as a package of its own. Do not repeat it on the development
 machine, which every session shares.
 
+Each workflow runs only for a change to the paths that it depends on:
+
+| Workflow | Checks | Runs for a change that edits |
+|---|---|---|
+| `ci.yml` | The compiler and the standard library | Any file but Markdown files and files under `tools/` |
+| `documents.yml` | The `strat` blocks of the documents | A Markdown file at the root, `strat/`, `standard/`, or `tools/strat-doctest/` |
+| `tools.yml` | The tools | A file under `tools/` |
+
 Before you push, run only these, with the installed release of `strat`:
 
 1. For a change under `standard/`, `strat test --standard --skip-proofs`
