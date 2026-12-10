@@ -1,0 +1,229 @@
+use prover.diagnostics
+use prover.ir
+use prover.logic
+
+type TaskState(
+  facts: FactList,
+  declarations: List[logic.Declaration],
+  declared: Set[logic.Symbol],
+  definitions: Set[logic.Symbol],
+  defined_terms: Map[logic.Term, logic.Term],
+  specified_terms: Set[logic.Term],
+  obligations: List[PendingObligation],
+  fresh_path_id: UInt64,
+)
+
+fn task_state_create(
+  unit_declarations: List[logic.Declaration],
+  task_declarations: List[logic.Declaration],
+  hidden_types: List[logic.TypeId],
+) -> TaskState
+  uses Panic
+{
+  var state = TaskState(
+    facts: fact_list_create(hidden_types),
+    declarations: [],
+    declared: Set.with_capacity(unit_declarations.length() + task_declarations.length()),
+    definitions: Set.with_capacity(16),
+    defined_terms: [:],
+    specified_terms: Set.with_capacity(16),
+    obligations: [],
+    fresh_path_id: 0,
+  )
+  for declaration in unit_declarations {
+    declare_symbol(mut state, declaration)
+  }
+  for declaration in task_declarations {
+    declare_symbol(mut state, declaration)
+  }
+  state
+}
+
+fn declare_symbol(state: mut TaskState, declaration: logic.Declaration)
+  uses Panic
+{
+  match declaration {
+    Constant(symbol, ..) | Function(symbol, ..) => {
+      if mut state.declared.insert_new(symbol) {
+        mut state.declarations.push(declaration.copy())
+      }
+    }
+    Definition(symbol, ..) => {
+      if mut state.definitions.insert_new(symbol) {
+        mut state.declarations.push(declaration.copy())
+      }
+    }
+    Datatype(..) => Panic.crash("Prover: a datatype is derived from its sort")
+  }
+}
+
+fn assume_under(
+  arena: mut logic.Arena,
+  facts: mut FactList,
+  path_condition: logic.Term,
+  term: logic.Term,
+)
+  uses Panic, RunForever
+{
+  if path_condition == logic.false_term() || term == logic.true_term() {
+    return
+  }
+  let guarded = logic.implies(mut arena, path_condition, conclusion: term)
+  fact_list_add(arena, mut facts, guarded)
+}
+
+fn define_equality(
+  arena: mut logic.Arena,
+  state: mut TaskState,
+  defined: logic.Term,
+  value: logic.Term,
+)
+  uses Panic, RunForever
+{
+  let equality = logic.equal(mut arena, defined, right: value)
+  if fact_list_mentions_hidden_field(arena, state.facts, term: equality) {
+    return
+  }
+  if state.specified_terms.contains(defined) {
+    Panic.crash("Prover: term ${defined.index} is defined after a fact about it was stated, which may contradict it")
+  }
+  match state.defined_terms.get(defined) {
+    Some(earlier) => {
+      if earlier != equality {
+        Panic.crash("Prover: term ${defined.index} is defined twice with distinct terms")
+      }
+    }
+    None => {
+      mut state.defined_terms.insert(defined, value: equality)
+      fact_list_add(arena, mut state.facts, equality)
+    }
+  }
+}
+
+fn specify_fact(
+  arena: logic.Arena,
+  state: mut TaskState,
+  subject: logic.Term,
+  fact: logic.Term,
+)
+  uses Panic, RunForever
+{
+  if fact == logic.true_term() || fact_list_mentions_hidden_field(arena, state.facts, term: fact) {
+    return
+  }
+  if !state.defined_terms.contains(subject) {
+    mut state.specified_terms.insert(subject)
+    fact_list_add(arena, mut state.facts, fact)
+  }
+}
+
+fn name_joined_path(
+  arena: mut logic.Arena,
+  state: mut TaskState,
+  parent: logic.Term,
+  joined: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  state.fresh_path_id += 1
+  let symbol = logic.make_variable_symbol(mut arena, label: "path", numbers: [state.fresh_path_id])
+  declare_symbol(mut state, logic.Declaration.Constant(symbol, sort: logic.bool_sort()))
+  let path_term = mut arena.symbol_term(symbol)
+  define_equality(mut arena, mut state, defined: path_term, value: joined)
+  fact_list_note_path_parent(mut state.facts, child: path_term, parent: parent)
+  path_term
+}
+
+fn execute_commands(
+  arena: mut logic.Arena,
+  context: ObligationContext,
+  instance: diagnostics.Instance,
+  state: mut TaskState,
+  path_condition: logic.Term,
+  commands: List[ir.Command],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  var current = path_condition
+  for command in commands {
+    if current == logic.false_term() {
+      return logic.false_term()
+    }
+    match command {
+      Assume(term) => assume_under(mut arena, mut state.facts, current, term)
+      Define(defined, value) => define_equality(mut arena, mut state, defined, value)
+      Specify(subject, fact) => specify_fact(arena, mut state, subject, fact)
+      Assert(check) => {
+        if check.goal == logic.true_term() {
+          continue
+        }
+        if check.goal != logic.false_term()
+          && !check.is_proven_by_evaluation
+          && fact_list_holds(arena, state.facts, under: current, goal: check.goal)
+        {
+          assume_under(mut arena, mut state.facts, current, check.goal)
+          continue
+        }
+        mut state.obligations.push(
+          PendingObligation.Deferred(
+            fact_count: fact_list_count(state.facts),
+            condition: current,
+            instance: instance.copy(),
+            check: check.copy(),
+          ),
+        )
+        if check.is_refutable {
+          assume_under(mut arena, mut state.facts, current, check.goal)
+        }
+      }
+      IsolatedAssert(check, declarations, facts) => {
+        if check.goal == logic.true_term() {
+          continue
+        }
+        let obligation = build_obligation(
+          mut arena,
+          context,
+          declarations: declarations.copy(),
+          facts_before: facts.copy(),
+          condition: logic.true_term(),
+          instance: instance,
+          check: check,
+        )
+        mut state.obligations.push(PendingObligation.Ready(own obligation))
+      }
+      Branch(condition, then_branch, else_branch) => {
+        let then_start = logic.conjoin_condition(mut arena, current, condition)
+        let negated = logic.not(mut arena, condition)
+        let else_start = logic.conjoin_condition(mut arena, current, negated)
+        let then_end = execute_commands(mut arena, context, instance, mut state, then_start, then_branch)
+        let else_end = execute_commands(mut arena, context, instance, mut state, else_start, else_branch)
+        if then_end == logic.false_term() {
+          current = else_end
+        } else if else_end == logic.false_term() {
+          current = then_end
+        } else if then_end == then_start && else_end == else_start {
+          current = current
+        } else {
+          let joined = logic.or(mut arena, then_end, right: else_end)
+          current = name_joined_path(mut arena, mut state, parent: current, joined: joined)
+        }
+      }
+      Stop => return logic.false_term()
+    }
+  }
+  current
+}
+
+fn execute_task(
+  arena: mut logic.Arena,
+  context: ObligationContext,
+  unit_declarations: List[logic.Declaration],
+  hidden_types: List[logic.TypeId],
+  task: ir.Task,
+) -> List[Obligation]
+  uses Panic, RunForever
+{
+  var state = task_state_create(unit_declarations, task.declarations, hidden_types)
+  let _ = execute_commands(mut arena, context, task.instance, mut state, logic.true_term(), task.commands)
+  finalize_obligations(mut arena, context, state.facts, state.declarations, own state.obligations)
+}
