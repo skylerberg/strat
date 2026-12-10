@@ -115,7 +115,7 @@ Before you commit, reread what you wrote against rules 1 to 7.
 
 ## The compiler
 
-The compiler is written in Truss, in `stage1/toolchain/`, and compiles
+The compiler is written in Truss, in `truss/`, and compiles
 itself. `install.sh` installs its latest release, and
 [README.md](README.md) says how the release builds the compiler of a
 checkout.
@@ -140,7 +140,7 @@ the tools.
 - **A test of a Truss module is in the module.** It goes in a file of the
   module's directory whose name ends in `.tests.truss`, such as
   `standard/http/hpack/hpack.tests.truss` or
-  `stage1/toolchain/lexer/lexer.tests.truss`. A test file is a file of its
+  `truss/lexer/lexer.tests.truss`. A test file is a file of its
   module, so its tests can call the module's private definitions, and the
   module exports no definition only for its tests.
 - **A test file shares its module's namespace.** A helper's name must not
@@ -200,10 +200,10 @@ the tools.
   `Pass.PackageUsage`, which `fragment_passes` leaves out and
   `package_passes` includes.
 - **A check of a package checks its dependencies' test files.**
-  `truss check -C stage1/toolchain/driver` checks the tests of every
+  `truss check -C truss/driver` checks the tests of every
   package that the driver reaches, but not those of `probes`, which no
   package depends on.
-- **A fix of a known regression adds its test.** `stage1/REGRESSIONS.md`
+- **A fix of a known regression adds its test.** `truss/REGRESSIONS.md`
   lists the claims of the retired OCaml compiler's tests that the compiler
   does not meet. A fix adds a test of the claim and removes its entry.
 - **A test of a span checks the compiler's representation.** The compiler
@@ -228,9 +228,9 @@ Before you push, run only these, with the installed release of `truss`:
    `standard/json`. It checks the standard library and runs the tests of
    those modules. The compiler proves the standard library only as a
    whole, so CI proves it.
-2. For a change under `stage1/toolchain`, `truss test` of each package
+2. For a change under `truss/`, `truss test` of each package
    that the change edits, other than `probes`:
-   `truss test -C stage1/toolchain/lexer` for a change in the lexer.
+   `truss test -C truss/lexer` for a change in the lexer.
    `truss test` checks and proves the package, then builds and runs its
    tests.
 3. For a change to a tool, `truss test` of the tool:
@@ -243,7 +243,7 @@ Then push. If CI reports a failure, fix it and push again.
 
 - Do not run the proofs of the whole standard library.
 - A change to documents alone needs no local check.
-- Do not run the tests of `stage1/toolchain/probes` unless the user asks
+- Do not run the tests of `truss/probes` unless the user asks
   for them, even for a change that edits them. At present they take too
   long to run on the development machine.
 - CI runs on Linux only. Run a changed sequence of system calls in a loop

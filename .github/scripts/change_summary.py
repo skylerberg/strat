@@ -13,8 +13,8 @@ SECTION = "change summary"
 PARTS = [
     "Standard library source",
     "Standard library tests",
-    "Stage 1 source",
-    "Stage 1 tests",
+    "Compiler source",
+    "Compiler tests",
     "Documents",
     "Other",
 ]
@@ -66,7 +66,7 @@ def run(command: list[str]) -> str:
 
 
 def is_test_code(path: str) -> bool:
-    return path.startswith("stage1/toolchain/probes/") or path.endswith(".tests.truss")
+    return path.startswith("truss/probes/") or path.endswith(".tests.truss")
 
 
 def find_part(path: str) -> str:
@@ -74,8 +74,8 @@ def find_part(path: str) -> str:
         return "Documents"
     if path.startswith("standard/"):
         return "Standard library tests" if is_test_code(path) else "Standard library source"
-    if path.startswith("stage1/"):
-        return "Stage 1 tests" if is_test_code(path) else "Stage 1 source"
+    if path.startswith("truss/"):
+        return "Compiler tests" if is_test_code(path) else "Compiler source"
     return "Other"
 
 

@@ -41,22 +41,23 @@ checkout's root:
 
 ```sh
 TRUSS_STANDARD="$HOME/.truss/share/truss/standard" \
-  truss build --skip-proofs -C stage1/toolchain/driver
+  truss build --skip-proofs -C truss/driver
 ```
 
-The compiler is written to `stage1/toolchain/driver/driver`. `TRUSS_STANDARD`
+The compiler is written to `truss/driver/driver`. `TRUSS_STANDARD`
 gives the released compiler the standard library that it was released with.
 Without it, `truss` finds the checkout's `standard/`, which may use a feature
 that the release lacks. `--skip-proofs` skips the proofs, which
-`truss check -C stage1/toolchain/driver` runs. CI builds the compiler the
+`truss check -C truss/driver` runs. CI builds the compiler the
 same way, from the latest release.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `stage1/toolchain/` | The compiler, one package per directory |
+| `truss/` | The compiler, one package per directory |
 | `standard/` | The standard library |
+| `smoketest/` | A program that CI tests and runs with each compiler that it builds |
 | `tools/truss-diff/` | Lists the public types and signatures that differ between two revisions |
 | `tools/truss-doc/` | Generates documentation for a project |
 | `tools/truss-format/` | Formats Truss source |
