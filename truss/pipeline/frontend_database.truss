@@ -15,6 +15,7 @@ use support.path
 use support.source
 use syntax
 use syntax.printer
+use syntax.walk
 use type_checker.front_diagnostics
 use type_checker.interface
 use type_checker.names
@@ -1500,6 +1501,535 @@ fn collect_inference_interface_seeds(
   }
 }
 
+fn is_builtin_db_id(session: DatabaseSession, target_id: UInt64) -> Bool {
+  match session.db_to_local_def.get(target_id) {
+    Some(local_id) => names.find_builtin_type(local_id) is Some(_)
+    None => false
+  }
+}
+
+type BuiltinTypeCollector(
+  builtins: Set[language.BuiltinType],
+)
+
+fn BuiltinTypeCollector.new() -> BuiltinTypeCollector {
+  BuiltinTypeCollector(builtins: Set.with_capacity(4))
+}
+
+impl types.TypeVisitor for BuiltinTypeCollector {
+  fn visit_type(mut self, type_value: types.Type) -> types.Descent {
+    if types.find_builtin(type_value) is Some(builtin) {
+      mut self.builtins.insert(builtin)
+    } else if type_value is Declared(definition, ..) && names.find_builtin_type(definition) is Some(builtin) {
+      mut self.builtins.insert(builtin)
+    }
+    types.Descent.VisitParts
+  }
+}
+
+fn BuiltinTypeCollector.collect_type(mut self, type_value: types.Type) {
+  types.walk_type(mut self, type_value)
+}
+
+fn BuiltinTypeCollector.collect_trait_reference(mut self, trait_reference: types.TraitReference) {
+  types.walk_trait_reference(mut self, trait_reference)
+}
+
+fn BuiltinTypeCollector.collect_generics(mut self, generics: List[types.Generic]) {
+  for generic in generics {
+    if generic.kind is TypeGeneric(bounds) {
+      for bound in bounds {
+        mut self.collect_trait_reference(bound)
+      }
+    }
+  }
+}
+
+fn BuiltinTypeCollector.collect_signature(mut self, signature: types.Signature) {
+  mut self.collect_generics(signature.generics)
+  if signature.receiver is Some(receiver) {
+    mut self.collect_type(receiver.type)
+  }
+  for parameter in signature.parameters {
+    mut self.collect_type(parameter.type)
+  }
+  mut self.collect_type(signature.output)
+}
+
+fn BuiltinTypeCollector.collect_scope(mut self, scope: interface.Scope) {
+  if scope.self_type is Some(self_type) {
+    mut self.collect_type(self_type)
+  }
+  if scope.self_trait is Some(self_trait) {
+    mut self.collect_trait_reference(self_trait)
+  }
+  for binding in scope.self_associated {
+    mut self.collect_type(binding.value)
+  }
+  for parameter_bounds in scope.bounds {
+    for bound in parameter_bounds.bounds {
+      mut self.collect_trait_reference(bound)
+    }
+  }
+}
+
+fn BuiltinTypeCollector.collect_interface(mut self, definition_interface: interface.Interface) {
+  match definition_interface {
+    FunctionInterface(signature)
+    | TestInterface(signature)
+    | TestProvideInterface(signature, ..)
+    | TheoremInterface(signature) => mut self.collect_signature(signature)
+    TypeInterface(type_interface) => {
+      mut self.collect_generics(type_interface.type_generics)
+      match type_interface.shape {
+        Record(fields) => for field in fields {
+          mut self.collect_type(field.type)
+        }
+        Sum(variants) => for variant in variants {
+          if variant.fields is Some(fields) {
+            for field in fields {
+              mut self.collect_type(field.type)
+            }
+          }
+        }
+        TodoType => {}
+      }
+    }
+    TraitInterface(trait_interface) => {
+      mut self.collect_generics(trait_interface.trait_generics)
+      for bound in trait_interface.requires {
+        mut self.collect_trait_reference(bound)
+      }
+      for bound in trait_interface.supertraits {
+        mut self.collect_trait_reference(bound)
+      }
+      for associated in trait_interface.associated_types {
+        for bound in associated.associated_bounds {
+          mut self.collect_trait_reference(bound)
+        }
+      }
+      for law in trait_interface.laws {
+        for parameter in law.parameters {
+          mut self.collect_type(parameter.type)
+        }
+      }
+    }
+    ImplInterface(impl_interface) => {
+      mut self.collect_generics(impl_interface.impl_generics)
+      mut self.collect_trait_reference(impl_interface.trait)
+      mut self.collect_type(impl_interface.for_type)
+    }
+    ConstantInterface(constant_interface) => mut self.collect_type(constant_interface.type)
+    LawProofInterface(generics, trait: trait_reference, for_type, ..) => {
+      mut self.collect_generics(generics)
+      mut self.collect_trait_reference(trait_reference)
+      mut self.collect_type(for_type)
+    }
+  }
+}
+
+fn BuiltinTypeCollector.collect_stored_interface(mut self, stored: StoredInterfaceView) {
+  if stored.header is Some(header) {
+    match header.container {
+      TraitParts(trait_generics, requires, associated_types, laws, ..) => {
+        mut self.collect_generics(trait_generics)
+        for bound in requires {
+          mut self.collect_trait_reference(bound)
+        }
+        for associated in associated_types {
+          for bound in associated.associated_bounds {
+            mut self.collect_trait_reference(bound)
+          }
+        }
+        for law in laws {
+          for parameter in law.parameters {
+            mut self.collect_type(parameter.type)
+          }
+        }
+      }
+      ImplParts(impl_generics, trait: trait_reference, for_type, ..) => {
+        mut self.collect_generics(impl_generics)
+        mut self.collect_trait_reference(trait_reference)
+        mut self.collect_type(for_type)
+      }
+      CapabilityParts => {}
+    }
+    mut self.collect_scope(header.container_scope)
+  }
+  mut self.collect_interface(stored.elaborated.interface)
+  mut self.collect_scope(stored.elaborated.scope)
+  for written_type in stored.elaborated.written_types.values() {
+    mut self.collect_type(written_type)
+  }
+  if stored.merged_signature is Some(signature) {
+    mut self.collect_signature(signature)
+  }
+}
+
+fn BuiltinTypeCollector.add_to_targets(self, session: DatabaseSession, targets: mut Set[UInt64]) {
+  for builtin in self.builtins {
+    let builtin_id = names.make_builtin_type_id(builtin)
+    if session.local_to_db_def.get(builtin_id) is Some(builtin_db_id) {
+      mut targets.insert(builtin_db_id)
+    }
+  }
+}
+
+type SynthesizedSeedCollector(
+  items: Set[well_known.Item],
+  builtins: Set[language.BuiltinType],
+)
+
+fn SynthesizedSeedCollector.new() -> SynthesizedSeedCollector {
+  var items: Set[well_known.Item] = Set.with_capacity(16)
+  mut items.insert(well_known.Item.Copyable)
+  mut items.insert(well_known.Item.Plain)
+  mut items.insert(well_known.Item.Storable)
+  mut items.insert(well_known.Item.ViewByValue)
+  var builtins: Set[language.BuiltinType] = Set.with_capacity(8)
+  mut builtins.insert(language.BuiltinType.Unit)
+  SynthesizedSeedCollector(own items, own builtins)
+}
+
+fn SynthesizedSeedCollector.add_specification_seeds(mut self) {
+  mut self.items.insert(well_known.Item.Model)
+  mut self.items.insert(well_known.Item.Sequence)
+  mut self.items.insert(well_known.Item.FiniteSet)
+  mut self.items.insert(well_known.Item.FiniteMap)
+  mut self.items.insert(well_known.Item.Index)
+  mut self.builtins.insert(language.BuiltinType.Bool)
+  mut self.builtins.insert(language.BuiltinType.Integer)
+}
+
+fn SynthesizedSeedCollector.add_operation_seeds(mut self, operation: syntax.Operation) {
+  match operation {
+    Arithmetic(Add) => mut self.items.insert(well_known.Item.Add)
+    Arithmetic(Subtract) => mut self.items.insert(well_known.Item.Subtract)
+    Arithmetic(Multiply) => mut self.items.insert(well_known.Item.Multiply)
+    Arithmetic(Divide) => mut self.items.insert(well_known.Item.Divide)
+    Arithmetic(Remainder) => mut self.items.insert(well_known.Item.Remainder)
+    Bitwise(_) | Shift(_) => {
+      mut self.items.insert(well_known.Item.FixedWidthInteger)
+      mut self.items.insert(well_known.Item.SignedInteger)
+      mut self.items.insert(well_known.Item.UnsignedInteger)
+    }
+  }
+}
+
+fn SynthesizedSeedCollector.add_string_literal_seeds(mut self, literal: syntax.StringLiteral) {
+  mut self.items.insert(well_known.Item.String)
+  mut self.items.insert(well_known.Item.Literal)
+  if literal.tag is Some(_) || !literal.rest.is_empty() {
+    mut self.items.insert(well_known.Item.Template)
+    mut self.items.insert(well_known.Item.FromTemplate)
+    mut self.items.insert(well_known.Item.List)
+    mut self.items.insert(well_known.Item.Display)
+  }
+}
+
+fn SynthesizedSeedCollector.add_member_name_seeds(mut self, member_name: String) {
+  match member_name {
+    "from" => mut self.items.insert(well_known.Item.From)
+    "try_from" => mut self.items.insert(well_known.Item.TryFrom)
+    "default" => mut self.items.insert(well_known.Item.Default)
+    "display" => mut self.items.insert(well_known.Item.Display)
+    "hash" => mut self.items.insert(well_known.Item.Hash)
+    "encode" => mut self.items.insert(well_known.Item.Encode)
+    "equal" => mut self.items.insert(well_known.Item.Equal)
+    "compare" => {
+      mut self.items.insert(well_known.Item.Ordered)
+      mut self.items.insert(well_known.Item.Ordering)
+    }
+    "model" => mut self.items.insert(well_known.Item.Model)
+    "cursor" => {
+      mut self.items.insert(well_known.Item.IntoCursor)
+      mut self.items.insert(well_known.Item.Cursor)
+    }
+    "next" => {
+      mut self.items.insert(well_known.Item.Cursor)
+      mut self.items.insert(well_known.Item.FiniteCursor)
+    }
+    _ => {}
+  }
+}
+
+fn SynthesizedSeedCollector.collect_signature(mut self, signature: syntax.Signature) {
+  if signature.is_proof_fn {
+    mut self.add_specification_seeds()
+  }
+  for parameter in signature.parameters {
+    if parameter.syntax is NamedParameter(default: Some(_), ..) {
+      mut self.items.insert(well_known.Item.Default)
+    }
+  }
+  for clause in signature.clauses {
+    match clause.syntax {
+      Requires(..) | Ensures(..) | Decreases(..) | Cost(..) => mut self.add_specification_seeds()
+      Uses(capabilities) => {
+        for capability_use in capabilities {
+          if !capability_use.unless_values.is_empty() {
+            mut self.builtins.insert(language.BuiltinType.Bool)
+          }
+        }
+      }
+      Modifies(..) | Views(..) => {}
+    }
+  }
+}
+
+fn SynthesizedSeedCollector.collect_definition(mut self, definition: syntax.Node[syntax.Definition]) {
+  match definition.syntax {
+    Function(definition: function_definition, ..) => {
+      let signature = function_definition.signature
+      if signature.name is PlainName(name) && name.syntax.text == "main" {
+        mut self.items.insert(well_known.Item.ExitCode)
+        mut self.items.insert(well_known.Item.Result)
+        mut self.items.insert(well_known.Item.List)
+        mut self.items.insert(well_known.Item.String)
+      }
+      mut self.collect_signature(signature)
+    }
+    MethodDeclaration(signature) => mut self.collect_signature(signature)
+    TypeDefinition(body, clauses, ..) => {
+      match body {
+        Fields(fields) => for field in fields {
+          if field.syntax.default is Some(_) {
+            mut self.items.insert(well_known.Item.Default)
+          }
+        }
+        Variants(variants) => for variant in variants {
+          if variant.syntax.fields is Some(fields) {
+            for field in fields {
+              if field.syntax.default is Some(_) {
+                mut self.items.insert(well_known.Item.Default)
+              }
+            }
+          }
+        }
+        TypeTodo => {}
+      }
+      for clause in clauses {
+        if clause.syntax is TypeInvariant(_) | Potential(_) {
+          mut self.add_specification_seeds()
+        }
+      }
+    }
+    Trait(members, ..) => {
+      for member in members {
+        match member.syntax {
+          Law(_) => mut self.add_specification_seeds()
+          Method(signature, ..) => mut self.collect_signature(signature)
+          AssociatedType(..) | AssociatedCapability(_) => {}
+        }
+      }
+    }
+    Impl(members, ..) => {
+      for member in members {
+        match member.syntax {
+          Method(signature, ..) => mut self.collect_signature(signature)
+          LawProof(..) => mut self.add_specification_seeds()
+          AssociatedDefinition(..) | CapabilityDefinition(..) => {}
+        }
+      }
+    }
+    Capability(methods, ..) => {
+      for method_signature in methods {
+        mut self.collect_signature(method_signature.syntax)
+      }
+    }
+    CapabilityImpl(methods, ..) => {
+      for method in methods {
+        mut self.collect_signature(method.syntax.signature)
+      }
+    }
+    Theorem(..) | LawProof(..) => mut self.add_specification_seeds()
+    Test(name, ..) => mut self.add_string_literal_seeds(name.syntax)
+    Constant(..) | TestProvide(..) => {}
+  }
+  walk.walk_definition(mut self, definition)
+}
+
+impl walk.Visitor for SynthesizedSeedCollector {
+  fn visit_statement(mut self, statement: syntax.Node[syntax.Statement]) {
+    match statement.syntax {
+      Assignment(operator: Compound(operation), ..) => mut self.add_operation_seeds(operation)
+      For(clauses, ..) => {
+        mut self.items.insert(well_known.Item.Iterable)
+        mut self.items.insert(well_known.Item.IterableMut)
+        mut self.items.insert(well_known.Item.Cursor)
+        mut self.items.insert(well_known.Item.FiniteCursor)
+        mut self.items.insert(well_known.Item.IntoCursor)
+        mut self.items.insert(well_known.Item.Range)
+        mut self.items.insert(well_known.Item.Option)
+        mut self.items.insert(well_known.Item.ListCursor)
+        mut self.items.insert(well_known.Item.Index)
+        mut self.builtins.insert(language.BuiltinType.Bool)
+        mut self.builtins.insert(language.BuiltinType.UInt64)
+        mut self.builtins.insert(language.BuiltinType.Int64)
+        if !clauses.is_empty() {
+          mut self.add_specification_seeds()
+        }
+      }
+      While(clauses, ..) => {
+        mut self.builtins.insert(language.BuiltinType.Bool)
+        if !clauses.is_empty() {
+          mut self.add_specification_seeds()
+        }
+      }
+      Concurrent(..) => mut self.items.insert(well_known.Item.Tasks)
+      Proof(..) => mut self.add_specification_seeds()
+      Assert(..) => {
+        mut self.builtins.insert(language.BuiltinType.Bool)
+        mut self.add_specification_seeds()
+      }
+      Let(else_block: Some(_), ..) => mut self.builtins.insert(language.BuiltinType.Bool)
+      Let(..) | Expression(_) | Assignment(operator: Assign, ..) => {}
+    }
+  }
+
+  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression]) {
+    match expression.syntax {
+      Integer(_) => {
+        mut self.items.insert(well_known.Item.FixedWidthInteger)
+        mut self.items.insert(well_known.Item.SignedInteger)
+        mut self.items.insert(well_known.Item.UnsignedInteger)
+        mut self.builtins.insert(language.BuiltinType.Int64)
+        mut self.builtins.insert(language.BuiltinType.Integer)
+      }
+      Float(_) => {
+        mut self.items.insert(well_known.Item.FloatingPoint)
+        mut self.builtins.insert(language.BuiltinType.Float64)
+      }
+      String(literal) => mut self.add_string_literal_seeds(literal.syntax)
+      True | False | Is(..) | If(..) => mut self.builtins.insert(language.BuiltinType.Bool)
+      Member(name, ..) | TypeMember(name, ..) => mut self.add_member_name_seeds(name.syntax.text)
+      Bracket(..) => {
+        mut self.items.insert(well_known.Item.Index)
+        mut self.items.insert(well_known.Item.IndexMut)
+        mut self.items.insert(well_known.Item.IndexAssign)
+        mut self.items.insert(well_known.Item.Range)
+        mut self.items.insert(well_known.Item.List)
+        mut self.builtins.insert(language.BuiltinType.UInt64)
+      }
+      Try(_) => {
+        mut self.items.insert(well_known.Item.Option)
+        mut self.items.insert(well_known.Item.Result)
+        mut self.items.insert(well_known.Item.From)
+        mut self.items.insert(well_known.Item.TryFrom)
+      }
+      Prefix(operator: Negate, ..) => {
+        mut self.items.insert(well_known.Item.Negate)
+        mut self.items.insert(well_known.Item.SignedInteger)
+        mut self.items.insert(well_known.Item.FloatingPoint)
+        mut self.builtins.insert(language.BuiltinType.Integer)
+      }
+      Prefix(operator: Not, ..) => mut self.builtins.insert(language.BuiltinType.Bool)
+      Prefix(operator: Complement, ..) => {
+        mut self.items.insert(well_known.Item.FixedWidthInteger)
+        mut self.items.insert(well_known.Item.SignedInteger)
+        mut self.items.insert(well_known.Item.UnsignedInteger)
+      }
+      Binary(operator: Operation(operation), ..) => mut self.add_operation_seeds(operation)
+      Binary(operator: Comparison(Equal | NotEqual), ..) => {
+        mut self.items.insert(well_known.Item.Equal)
+        mut self.builtins.insert(language.BuiltinType.Bool)
+      }
+      Binary(operator: Comparison(Less | LessEqual | Greater | GreaterEqual), ..) => {
+        mut self.items.insert(well_known.Item.Ordered)
+        mut self.items.insert(well_known.Item.Ordering)
+        mut self.builtins.insert(language.BuiltinType.Bool)
+      }
+      Binary(operator: Connective(_), ..) => mut self.builtins.insert(language.BuiltinType.Bool)
+      Range(..) => {
+        mut self.items.insert(well_known.Item.Range)
+        mut self.builtins.insert(language.BuiltinType.UInt64)
+        mut self.builtins.insert(language.BuiltinType.Int64)
+      }
+      Quantified(binder, ..) => {
+        mut self.add_specification_seeds()
+        if binder is BinderIn(..) {
+          mut self.items.insert(well_known.Item.Iterable)
+          mut self.items.insert(well_known.Item.Range)
+          mut self.builtins.insert(language.BuiltinType.UInt64)
+        }
+      }
+      Echo(_) => {
+        mut self.items.insert(well_known.Item.Display)
+        mut self.items.insert(well_known.Item.String)
+      }
+      List(_) => {
+        mut self.items.insert(well_known.Item.List)
+        mut self.items.insert(well_known.Item.FromElements)
+        mut self.builtins.insert(language.BuiltinType.UInt64)
+      }
+      Map(_) => {
+        mut self.items.insert(well_known.Item.Map)
+        mut self.items.insert(well_known.Item.Entry)
+        mut self.items.insert(well_known.Item.FromEntries)
+        mut self.items.insert(well_known.Item.Equal)
+        mut self.items.insert(well_known.Item.Hash)
+      }
+      Match(arms, ..) => {
+        for arm in arms {
+          if arm.syntax.guard is Some(_) {
+            mut self.builtins.insert(language.BuiltinType.Bool)
+          }
+        }
+      }
+      Todo
+      | Unreachable
+      | Break
+      | Continue
+      | SelfValue
+      | SelfTypeValue
+      | ValueName(_)
+      | TypeName(_)
+      | ItemReference(..)
+      | TypeItemReference(..)
+      | Call(..)
+      | With(..)
+      | Mode(..)
+      | Return(_)
+      | Parenthesized(_)
+      | Tuple(_)
+      | Lambda(..)
+      | Provide(..)
+      | Block(_) => {}
+    }
+  }
+
+  fn visit_pattern(mut self, pattern: syntax.Node[syntax.Pattern]) {
+    match pattern.syntax {
+      Literal(LiteralInteger(_)) => {
+        mut self.items.insert(well_known.Item.FixedWidthInteger)
+        mut self.items.insert(well_known.Item.SignedInteger)
+        mut self.items.insert(well_known.Item.UnsignedInteger)
+        mut self.items.insert(well_known.Item.Equal)
+        mut self.builtins.insert(language.BuiltinType.Int64)
+        mut self.builtins.insert(language.BuiltinType.Integer)
+      }
+      Literal(LiteralTrue | LiteralFalse) => mut self.builtins.insert(language.BuiltinType.Bool)
+      Literal(LiteralString(literal)) => {
+        mut self.add_string_literal_seeds(literal.syntax)
+        mut self.items.insert(well_known.Item.Equal)
+      }
+      PatternRange(..) => {
+        mut self.items.insert(well_known.Item.FixedWidthInteger)
+        mut self.items.insert(well_known.Item.SignedInteger)
+        mut self.items.insert(well_known.Item.UnsignedInteger)
+        mut self.items.insert(well_known.Item.Ordered)
+        mut self.items.insert(well_known.Item.Ordering)
+        mut self.items.insert(well_known.Item.Equal)
+        mut self.items.insert(well_known.Item.Range)
+        mut self.builtins.insert(language.BuiltinType.Int64)
+        mut self.builtins.insert(language.BuiltinType.Bool)
+      }
+      QualifiedConstant(_) => mut self.items.insert(well_known.Item.Equal)
+      Wildcard | Binding(_) | Variant(..) | Record(_) | Tuple(_) | Alternatives(_) => {}
+    }
+  }
+}
+
 fn collect_frontend_interface_seeds(
   symbol_table: names.SymbolTable,
   package_graph: names.PackageGraph,
@@ -1512,8 +2042,8 @@ fn collect_frontend_interface_seeds(
 ) -> List[names.DefinitionId]
   uses Panic
 {
-  var seeds: List[names.DefinitionId] = List.with_capacity(checked_ids.length() + dirty_ids.length() + 128)
-  var seen_seeds: Set[names.DefinitionId] = Set.with_capacity(checked_ids.length() + dirty_ids.length() + 128)
+  var seeds: List[names.DefinitionId] = List.with_capacity(checked_ids.length() + dirty_ids.length() + 32)
+  var seen_seeds: Set[names.DefinitionId] = Set.with_capacity(checked_ids.length() + dirty_ids.length() + 32)
 
   var root_ids: List[names.DefinitionId] = List.with_capacity(checked_ids.length() + dirty_ids.length())
   for definition_id in checked_ids {
@@ -1553,16 +2083,19 @@ fn collect_frontend_interface_seeds(
     }
   }
 
-  for item in well_known.list_items() {
-    if item.may_be_synthesized() {
-      let item_id = names.make_well_known_id(item)
-      if mut seen_seeds.insert_new(item_id) {
-        mut seeds.push(item_id)
-      }
+  var synthesized = SynthesizedSeedCollector.new()
+  for definition_id in root_ids {
+    if file_table.find_definition(definition_id) is Some(definition) {
+      mut synthesized.collect_definition(definition)
     }
   }
-
-  for builtin in language.BuiltinType.all() {
+  for item in synthesized.items {
+    let item_id = names.make_well_known_id(item)
+    if mut seen_seeds.insert_new(item_id) {
+      mut seeds.push(item_id)
+    }
+  }
+  for builtin in synthesized.builtins {
     let builtin_id = names.make_builtin_type_id(builtin)
     if mut seen_seeds.insert_new(builtin_id) {
       mut seeds.push(builtin_id)
@@ -2147,15 +2680,22 @@ fn persist_computed_definitions(
         + encoded_interface.referenced_definitions.length(),
     )
     for target_id in encoded_resolution.referenced_definitions {
-      if target_id != db_id && session.real_db_declarations.contains(target_id) {
+      if target_id != db_id
+        && (session.real_db_declarations.contains(target_id) || is_builtin_db_id(session, target_id))
+      {
         mut dependency_targets.insert(target_id)
       }
     }
     for target_id in encoded_interface.referenced_definitions {
-      if target_id != db_id && session.real_db_declarations.contains(target_id) {
+      if target_id != db_id
+        && (session.real_db_declarations.contains(target_id) || is_builtin_db_id(session, target_id))
+      {
         mut dependency_targets.insert(target_id)
       }
     }
+    var builtin_collector = BuiltinTypeCollector.new()
+    mut builtin_collector.collect_stored_interface(stored_interface)
+    builtin_collector.add_to_targets(session, mut dependency_targets)
     let declaration = declaration_table.read_declaration(definition_id)
     if declaration.container is Some(container_id) {
       if lookup_real_db_id(session, container_id) is Some(container_db) && container_db != db_id {
@@ -2249,6 +2789,7 @@ fn run_resolve_and_interfaces_in_database(
   checked_ids: List[names.DefinitionId],
   reported: mut List[Reported],
   report_progress: (fn(Progress) uses generic Granted),
+  loads_full_stored: Bool = false,
 ) -> DatabaseStagesOutcome
   uses Panic, RunForever, generic Granted
 {
@@ -2369,42 +2910,50 @@ fn run_resolve_and_interfaces_in_database(
     }
   }
 
-  let interface_seeds = collect_frontend_interface_seeds(
-    symbol_table,
-    package_graph,
-    file_table,
-    declaration_table,
-    package_grants,
-    resolutions,
-    checked_ids,
-    dirty_ids,
-  )
-  let interface_seed_db_ids = collect_closure_seed_db_ids(
-    session,
-    member_table,
-    default_table,
-    interface_seeds,
-  )
-  let reached_interface_db_ids = match load_declaration_closure_into_session(
-    mut store,
-    mut session,
-    mut symbol_table,
-    mut file_table,
-    mut declaration_table,
-    mut member_table,
-    mut default_table,
-    mut impl_table,
-    seed_db_ids: interface_seed_db_ids,
-    includes_body_edges: false,
-  ) {
-    Ok(reached) => own reached
-    Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
+  let interface_db_ids = if loads_full_stored {
+    var all_db_ids: List[UInt64] = List.with_capacity(session.real_db_declarations.length())
+    for db_id in session.real_db_declarations {
+      mut all_db_ids.push(db_id)
+    }
+    own all_db_ids
+  } else {
+    let interface_seeds = collect_frontend_interface_seeds(
+      symbol_table,
+      package_graph,
+      file_table,
+      declaration_table,
+      package_grants,
+      resolutions,
+      checked_ids,
+      dirty_ids,
+    )
+    let interface_seed_db_ids = collect_closure_seed_db_ids(
+      session,
+      member_table,
+      default_table,
+      interface_seeds,
+    )
+    match load_declaration_closure_into_session(
+      mut store,
+      mut session,
+      mut symbol_table,
+      mut file_table,
+      mut declaration_table,
+      mut member_table,
+      mut default_table,
+      mut impl_table,
+      seed_db_ids: interface_seed_db_ids,
+      includes_body_edges: false,
+    ) {
+      Ok(reached) => own reached
+      Err(error) => return DatabaseStagesOutcome.StageStoreError(own error)
+    }
   }
   let loaded_interfaces = match load_missing_interfaces_for_db_ids(
     mut store,
     session,
     dirty_set,
-    declaration_ids: reached_interface_db_ids,
+    declaration_ids: interface_db_ids,
     interface_table: mut interface_table,
   ) {
     Ok(outcome) => own outcome
