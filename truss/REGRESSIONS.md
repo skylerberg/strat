@@ -1,9 +1,10 @@
 # Known regressions
 
-stage1's tests were ported from the suites of stage0, the compiler in OCaml
-that this repository held until commit `6ee77d4c9`. Each row names a stage0
-test whose claim stage1 does not meet: stage1 rejects valid code, accepts
-invalid code, crashes, or reports less or worse than stage0 did.
+The tests of stage1, the compiler in this directory, were ported from the
+suites of stage0, the compiler in OCaml that this repository held until
+commit `6ee77d4c9`. Each row names a stage0 test whose claim stage1 does
+not meet: stage1 rejects valid code, accepts invalid code, crashes, or
+reports less or worse than stage0 did.
 `git grep -F 'TEST NAME' 6ee77d4c9 -- stage0/test` finds the test.
 
 A fix makes stage1 meet the claim, adds a test of it, and removes its row.

@@ -1,12 +1,11 @@
-# Stage 1
+# The compiler
 
-This directory holds stage1, the Truss toolchain written in Truss.
+This directory is a Truss project: the compiler, written in Truss, one
+package per directory.
 
 | Path | Contents |
 |---|---|
-| `toolchain/` | A Truss project: the toolchain, one package per directory |
-| `smoketest/` | A program that CI tests and runs with each compiler that it builds |
-| `REGRESSIONS.md` | The claims of the retired OCaml compiler's tests that stage1 does not meet |
+| `REGRESSIONS.md` | The claims of the retired OCaml compiler's tests that the compiler does not meet |
 | `GHOST_STATE.md` | The design of ghost state in MIR |
 
 ## Updating state
