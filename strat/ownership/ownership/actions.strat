@@ -1,0 +1,3089 @@
+use mir.callee
+use mir.mir
+use mir.moves
+use ownership.diagnostics
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.interface_diagnostics
+use type_checker.names
+use type_checker.types
+
+type View =
+  | BorrowOf(place: TrackedPlace)
+  | CopyOfViewIn(place: TrackedPlace)
+  | CaptureOf(local: core.Local)
+  derives Equal, Hash
+
+fn extract_viewed_place(view_value: View) -> TrackedPlace {
+  match view_value {
+    BorrowOf(place) | CopyOfViewIn(place) => place.copy()
+    CaptureOf(local) => TrackedPlace(root: PlaceRoot.Local(local: local.copy()), steps: [])
+  }
+}
+
+type MutBorrow(borrowed: TrackedPlace, is_exact: Bool)
+  derives Equal, Hash
+
+type MutBorrowSource =
+  | Reborrow(borrow: MutBorrow)
+  | InheritOf(root: PlaceRoot)
+  derives Equal, Hash
+
+type MutOperand(sources: List[MutBorrowSource], origin: core.Origin)
+
+type ActiveLoan(borrowed: TrackedPlace, mode: language.Mode, lender: diagnostics.Lender)
+  derives Equal, Hash
+
+public type ArgumentAccess =
+  | Passed(mode: language.Mode)
+  | ListedByLambda
+  | ModifyingFunction
+
+type BorrowedArgument(
+  place: TrackedPlace,
+  modified: List[TrackedPlace],
+  access: ArgumentAccess,
+  origin: core.Origin,
+  position: UInt64,
+)
+
+type ViewArgument(position: UInt64, views: List[View], origin: core.Origin)
+
+type ScopeEnd(root: PlaceRoot, origin: core.Origin)
+
+type Action =
+  | Read(place: TrackedPlace)
+  | Move(
+      place: TrackedPlace,
+      move_type: types.Type,
+      is_returned: Bool,
+      is_captured: Bool,
+      is_inside_view: Bool,
+    )
+  | MoveOutOfBorrow
+  | Mutate(place: TrackedPlace, modified: List[TrackedPlace])
+  | CallModifyingFunction(place: TrackedPlace)
+  | Assign(place: TrackedPlace)
+  | Bind(local: core.Local)
+  | BindViews(locals: List[core.Local], views: List[View])
+  | BindMutBorrows(holder: PlaceRoot, sources: List[MutBorrowSource])
+  | Store(place: TrackedPlace, views: List[View], replaces_root: Bool)
+  | ReturnView(views: List[View])
+  | ReturnMutBorrow(sources: List[MutBorrowSource])
+  | EndScopes(ended: List[ScopeEnd])
+  | PassOwnedFunction(views: List[View])
+  | StartLoan(loan: UInt64, loans: List[ActiveLoan])
+  | EndLoans(loans: List[UInt64])
+  | MutOperands(operands: List[MutOperand])
+  | Arguments(borrowed_arguments: List[BorrowedArgument], view_arguments: List[ViewArgument])
+
+type Position(block: UInt64, index: UInt64)
+  derives Equal, Hash
+
+type ActionStep(action: Action, origin: core.Origin)
+
+type ForkJoinBlock(branches: List[List[Position]])
+
+type ForkJoinLoop(
+  body: List[Position],
+  pattern_locals: List[core.Local],
+  temporaries: List[UInt64],
+)
+
+type BodyActions(
+  steps: List[List[List[ActionStep]]],
+  fork_join_blocks: List[ForkJoinBlock],
+  fork_join_loops: List[ForkJoinLoop],
+)
+
+type Held(views: List[View], mut_sources: List[MutBorrowSource] = [])
+
+type Reach =
+  | PlaceOf(view_value: View)
+  | Views(views: List[View])
+
+fn list_reach_views(reach: Reach) -> List[View] {
+  match reach {
+    PlaceOf(view_value) => [view_value.copy()]
+    Views(views) => views.copy()
+  }
+}
+
+type ViewableArgument(position: UInt64, mode: language.Mode, value: mir.Operand)
+
+type HeldLocals(values: Map[UInt64, Held], aliases: Map[UInt64, mir.Place])
+
+type ActionsBuilder(
+  body: view mir.GraphBody,
+  captured: List[core.Local],
+  modifying_functions: List[core.Local],
+  held: HeldLocals,
+  carried_sources: Map[UInt64, List[View]],
+  returned_temporaries: Set[UInt64],
+  loop_body_starts: Map[UInt64, UInt64],
+  unassigned_locals: List[UInt64],
+  position: Position,
+  written: List[ActionStep],
+)
+
+fn emit_action(written: mut List[ActionStep], action: own Action, origin: core.Origin) {
+  mut written.push(ActionStep(action: own action, origin: origin))
+}
+
+fn lookup_local_info(body: mir.GraphBody, local: UInt64) -> view mir.LocalInfo
+  uses Panic
+{
+  if local >= body.locals.length() {
+    Panic.crash("compiler bug in Ownership: local ${local} is out of range")
+  }
+  body.locals[local]
+}
+
+fn find_core_local(body: mir.GraphBody, local: UInt64) -> Option[core.Local]
+  uses Panic
+{
+  match lookup_local_info(body, local).kind {
+    Source(local: core_local, ..) => Some(core_local.copy())
+    Temporary | Alias => None
+  }
+}
+
+fn resolve_alias(aliases: Map[UInt64, mir.Place], place: mir.Place) -> mir.Place
+  uses RunForever
+{
+  match place.root {
+    Local(local) => match aliases.get(local) {
+      Some(aliased) => {
+        let resolved = resolve_alias(aliases, place: aliased)
+        var projections = own resolved.projections
+        mut projections.append_items(place.projections)
+        mir.Place(root: own resolved.root, projections: own projections)
+      }
+      None => place.copy()
+    }
+    Constant(..) | Literal(..) => place.copy()
+  }
+}
+
+fn hold_place(held: mut HeldLocals, place: mir.Place, value: own Held) {
+  match place.root {
+    Local(local) if place.projections.is_empty() => match mut held.values.get_mut(local) {
+      Some(known) => {
+        mut known.views.append(own value.views)
+        known.views = known.views.distinct()
+        mut known.mut_sources.append(own value.mut_sources)
+        known.mut_sources = known.mut_sources.distinct()
+      }
+      None => mut held.values.insert(local, own value)
+    }
+    _ => {}
+  }
+}
+
+fn make_tracked_place(root: own PlaceRoot, projections: List[mir.Projection]) -> TrackedPlace {
+  var steps: List[PlaceStep] = []
+  for projection in projections {
+    match projection {
+      Field(field) => mut steps.push(PlaceStep.Field(field: field))
+      TupleElement(index) => mut steps.push(PlaceStep.TupleElement(index: index))
+      VariantField(variant, field) =>
+        mut steps.push(PlaceStep.VariantField(variant: variant, field: field))
+      Deref => {}
+      Element(node, ..) => mut steps.push(PlaceStep.Element(node: node))
+      Range(node, ..) => mut steps.push(PlaceStep.Range(node: node))
+    }
+  }
+  TrackedPlace(root: own root, steps: own steps)
+}
+
+fn track_place(
+  aliases: Map[UInt64, mir.Place],
+  body: mir.GraphBody,
+  place: mir.Place,
+) -> Option[TrackedPlace]
+  uses Panic, RunForever
+{
+  let resolved = resolve_alias(aliases, place)
+  let root = match resolved.root {
+    Constant(constant, ..) => PlaceRoot.Constant(constant)
+    Literal(..) => return None
+    Local(local) => match find_core_local(body, local) {
+      Some(core_local) => PlaceRoot.Local(local: own core_local)
+      None if mir.is_in_sequence(resolved) && lookup_local_info(body, local).kind is Temporary =>
+        PlaceRoot.Temporary(local: local)
+      None => return None
+    }
+  }
+  Some(make_tracked_place(own root, resolved.projections))
+}
+
+fn is_temporary_place(
+  aliases: Map[UInt64, mir.Place],
+  body: mir.GraphBody,
+  place: mir.Place,
+) -> Bool
+  uses Panic, RunForever
+{
+  match resolve_alias(aliases, place).root {
+    Local(local) => lookup_local_info(body, local).kind is Temporary
+    Constant(..) | Literal(..) => false
+  }
+}
+
+fn normalize_for_actions(
+  list_bounds: interface.Bounds,
+  recursion_error: mut Option[interface_diagnostics.InterfaceDiagnostic],
+  interface_table: interface.InterfaceTable,
+  type_value: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  match interface.normalize(
+    interface_table,
+    list_bounds,
+    type_value,
+  ) {
+    Ok(normalized) => normalized
+    Err(diagnostic_item) => {
+      note_recursion_error(mut recursion_error, diagnostic_item)
+      type_value.copy()
+    }
+  }
+}
+
+type ModifiedPart(place: TrackedPlace, part_type: types.Type)
+
+fn borrows_nothing(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  type_value: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  is_plain(mut context, interface_table, type_value)
+    && !holds_array(mut context.decided_types, interface_table, type_value)
+}
+
+fn find_callee_signature(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  callee: mir.Callee,
+) -> Option[view types.Signature]
+  uses Panic
+  views interface_table
+{
+  match callee.target {
+    Function(callee: definition, ..) | TraitMethod(method: definition, ..) | CapabilityMethod(method: definition, ..) =>
+      Some(interface.read_signature(
+        interface_table,
+        declaration_table,
+        member_table,
+        definition,
+      ))
+    Intrinsic(..) | Indirect(..) => None
+  }
+}
+
+fn is_valid_parameter_position(signature: types.Signature, position: UInt64) -> Bool {
+  match signature.receiver {
+    Some(_) => position == 0 || position - 1 < signature.parameters.length()
+    None => position < signature.parameters.length()
+  }
+}
+
+fn stores_function(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  callee: mir.Callee,
+  position: UInt64,
+) -> Bool
+  uses Panic
+{
+  match callee.target {
+    Indirect(..) => true
+    _ => match find_callee_signature(
+      interface_table,
+      declaration_table,
+      member_table,
+      callee,
+    ) {
+      None => false
+      Some(signature) => {
+        if (signature.receiver is Some(_) && position == 0)
+          || !is_valid_parameter_position(signature, position)
+        {
+          false
+        } else {
+          let parameter_info = types.read_parameter_at(signature.receiver, signature.parameters, position)
+          signature.capture_free_parameters.contains(parameter_info.name)
+        }
+      }
+    }
+  }
+}
+
+fn can_callee_store_argument(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  callee: mir.Callee,
+  position: UInt64,
+) -> Bool
+  uses Panic, RunForever
+{
+  match find_callee_signature(interface_table, declaration_table, member_table, callee) {
+    None => true
+    Some(signature) => {
+      if !is_valid_parameter_position(signature, position) {
+        return true
+      }
+      let parameter_info = types.read_parameter_at(signature.receiver, signature.parameters, position)
+      let callee_bounds = interface.Bounds.close(interface_table, signature.generics)
+      let param_may_view = match interface.may_be_view(interface_table, callee_bounds, parameter_info.type) {
+        Ok(flag) => flag
+        Err(_) => true
+      }
+      if !param_may_view {
+        false
+      } else {
+        match callee.target {
+          Function(..) if !(parameter_info.mode is Own) => {
+            let normalized = match interface.normalize(interface_table, callee_bounds, parameter_info.type) {
+              Ok(resolved) => resolved
+              Err(_) => parameter_info.type.copy()
+            }
+            match normalized {
+              GenericParameter(_) => match interface.is_copyable(interface_table, callee_bounds, parameter_info.type) {
+                Ok(flag) => flag
+                Err(_) => true
+              }
+              _ => true
+            }
+          }
+          _ => true
+        }
+      }
+    }
+  }
+}
+
+fn is_read_only_self_parameter(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  callee: mir.Callee,
+  position: UInt64,
+) -> Bool
+  uses Panic
+{
+  if position != 0 {
+    return false
+  }
+  match find_callee_signature(interface_table, declaration_table, member_table, callee) {
+    Some(signature) => match signature.receiver {
+      Some(receiver) if receiver.mode is Read => match receiver.type {
+        GenericParameter(parameter) => types.is_self_parameter(parameter)
+        _ => false
+      }
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn list_modified_parts(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  target_callee: mir.Callee,
+  position: UInt64,
+  argument_type: types.Type,
+  place: TrackedPlace,
+) -> Option[List[ModifiedPart]]
+  uses Panic, RunForever
+{
+  match
+    callee.list_callee_modified_parts(
+      interface_table,
+      declaration_table,
+      member_table,
+      instance: types.Substitution.default(),
+      called: target_callee,
+      position: position,
+    )
+  {
+    None => None
+    Some(parts) => {
+      if parts.any(fn(part) { part.field_path.is_empty() }) {
+        return None
+      }
+      let normalized_type = match
+        interface.normalize(
+          interface_table,
+          context.list_bounds,
+          argument_type,
+        )
+      {
+        Ok(normalized) => normalized
+        Err(diagnostic_item) => {
+          note_recursion_error(mut context.recursion_error, diagnostic_item)
+          argument_type.copy()
+        }
+      }
+      var resolved: List[ModifiedPart] = []
+      for part in parts {
+        match
+          interface.find_indexed_field_path_type(
+            interface_table,
+            declaration_table,
+            context.package,
+            normalized_type,
+            part.field_path,
+          )
+        {
+          Ok(part_type) => {
+            var steps = place.steps.copy()
+            for field in part.field_path {
+              mut steps.push(PlaceStep.Field(field: field))
+            }
+            mut resolved.push(
+              ModifiedPart(
+                place: TrackedPlace(root: place.root.copy(), steps: own steps),
+                part_type: own part_type,
+              ),
+            )
+          }
+          Err(_) => return None
+        }
+      }
+      Some(own resolved)
+    }
+  }
+}
+
+fn find_callee_views(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  target_callee: mir.Callee,
+) -> Option[List[types.Viewed]]
+  uses Panic, RunForever
+{
+  callee.list_callee_viewed_parts(
+    interface_table,
+    declaration_table,
+    member_table,
+    instance: types.Substitution.default(),
+    called: target_callee,
+  )
+}
+
+fn resolve_viewed_field(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  argument_type: types.Type,
+  field_path: List[types.FieldIndex],
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  let normalized = match interface.normalize(interface_table, context.list_bounds, argument_type) {
+    Ok(resolved) => resolved
+    Err(diagnostic_item) => {
+      note_recursion_error(mut context.recursion_error, diagnostic_item)
+      argument_type.copy()
+    }
+  }
+  interface.find_indexed_field_path_type(
+    interface_table,
+    declaration_table,
+    context.package,
+    normalized,
+    field_path,
+  ).ok()
+}
+
+fn is_inside_view(
+  list_bounds: interface.Bounds,
+  recursion_error: mut Option[interface_diagnostics.InterfaceDiagnostic],
+  interface_table: interface.InterfaceTable,
+  body: mir.GraphBody,
+  place: mir.Place,
+) -> Bool
+  uses Panic, RunForever
+{
+  var current = match place.root {
+    Local(local) => lookup_local_info(body, local).local_type.copy()
+    Constant(..) | Literal(..) => return false
+  }
+  for projection in place.projections {
+    current = normalize_for_actions(
+      list_bounds,
+      mut recursion_error,
+      interface_table,
+      current,
+    )
+    if types.is_view(current) {
+      return true
+    }
+    let projected = match projection {
+      Field(field) => find_projected_field_type(interface_table, current, variant: None, field: field)
+      TupleElement(index) => match types.strip_view(current) {
+        AnonymousTuple(elements) if index < elements.length() => Some(elements[index].copy())
+        _ => None
+      }
+      VariantField(variant, field) =>
+        find_projected_field_type(interface_table, current, variant: Some(variant), field: field)
+      Deref => Some(types.strip_mut(current).copy())
+      Element(sequence, ..) => {
+        if types.is_view(sequence) {
+          return true
+        }
+        types.find_sequence_element(
+          types.strip_view(normalize_for_actions(
+            list_bounds,
+            mut recursion_error,
+            interface_table,
+            sequence,
+          )),
+        ).copy()
+      }
+      Range(sequence, ..) => {
+        if types.is_view(sequence) {
+          return true
+        }
+        Some(sequence.copy())
+      }
+    }
+    match own projected {
+      Some(projected_type) => current = own projected_type
+      None => Panic.crash("compiler bug in Ownership: a projection of ${types.show_unnamed(current)} that its type does not have")
+    }
+  }
+  types.is_view(normalize_for_actions(
+    list_bounds,
+    mut recursion_error,
+    interface_table,
+    current,
+  ))
+}
+
+fn access_place(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  place: mir.Place,
+  borrowed_as: Option[types.Type],
+) -> Reach
+  uses Panic, RunForever
+{
+  let resolved = resolve_alias(held.aliases, place)
+  let ranges_an_owner = match resolved.projections.last() {
+    Some(Range(sequence, ..)) => !types.is_view(sequence)
+    Some(_) | None => false
+  }
+  match track_place(held.aliases, body, resolved), borrowed_as {
+    Some(tracked), None if ranges_an_owner => Reach.Views(views: [View.BorrowOf(place: own tracked)])
+    Some(tracked), None => Reach.Views(views: [View.CopyOfViewIn(place: own tracked)])
+    Some(tracked), Some(type_value) => {
+      if is_inside_view(
+        context.list_bounds,
+        mut context.recursion_error,
+        interface_table,
+        body,
+        place: resolved,
+      )
+        || (borrows_nothing(
+          mut context,
+          interface_table,
+          type_value,
+        ) && !ranges_an_owner)
+      {
+        Reach.PlaceOf(view_value: View.CopyOfViewIn(place: own tracked))
+      } else {
+        Reach.PlaceOf(view_value: View.BorrowOf(place: own tracked))
+      }
+    }
+    None, _ => match resolved.root {
+      Constant(..) | Literal(..) => Reach.Views(views: [])
+      Local(local) => {
+        let local_info = lookup_local_info(body, local)
+        let is_owned_temporary =
+          local_info.kind is Temporary
+            && !types.is_mut(local_info.local_type)
+            && !is_inside_view(
+              context.list_bounds,
+              mut context.recursion_error,
+              interface_table,
+              body,
+              place: resolved,
+            )
+            && match borrowed_as {
+              Some(type_value) =>
+                !borrows_nothing(mut context, interface_table, type_value)
+                  && !is_view(mut context, interface_table, type_value)
+              None => false
+            }
+        if is_owned_temporary {
+          Reach.Views(
+            views: [View.BorrowOf(place: TrackedPlace(root: PlaceRoot.Temporary(local: local), steps: []))],
+          )
+        } else {
+          match held.values.get(local) {
+            Some(entry) => Reach.Views(views: entry.views.copy())
+            None => Reach.Views(views: [])
+          }
+        }
+      }
+    }
+  }
+}
+
+fn list_copy_views(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  place: mir.Place,
+) -> List[View]
+  uses Panic, RunForever
+{
+  list_reach_views(access_place(
+    mut context,
+    interface_table,
+    held,
+    body,
+    place,
+    borrowed_as: None,
+  ))
+}
+
+fn list_operand_carried_views(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  carried_sources: Map[UInt64, List[View]],
+  body: mir.GraphBody,
+  operand: mir.Operand,
+) -> List[View]
+  uses Panic, RunForever
+{
+  match operand {
+    Borrow(place, ..) | Use(place, ..) | Take(place, ..) => {
+      let resolved = resolve_alias(held.aliases, place)
+      if resolved.root is Local(local) {
+        if carried_sources.get(local) is Some(sources) {
+          return sources.copy()
+        }
+      }
+      match track_place(held.aliases, body, resolved) {
+        Some(tracked) => [View.CopyOfViewIn(place: own tracked)]
+        None => list_copy_views(mut context, interface_table, held, body, place: resolved)
+      }
+    }
+    Immediate(..) => []
+  }
+}
+
+fn access_operand(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  is_use_by_reference: Bool,
+  operand: mir.Operand,
+) -> Reach
+  uses Panic, RunForever
+{
+  match operand {
+    Borrow(place, operand_type, ..) =>
+      access_place(
+        mut context,
+        interface_table,
+        held,
+        body,
+        place,
+        Some(operand_type.copy()),
+      )
+    Use(place, operand_type, ..) => {
+      let borrowed_as = if is_use_by_reference { Some(operand_type.copy()) } else { None }
+      access_place(
+        mut context,
+        interface_table,
+        held,
+        body,
+        place,
+        borrowed_as,
+      )
+    }
+    Take(place, ..) => access_place(
+      mut context,
+      interface_table,
+      held,
+      body,
+      place,
+      borrowed_as: None,
+    )
+    Immediate(..) => Reach.Views(views: [])
+  }
+}
+
+fn access_value(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  operand: mir.Operand,
+) -> Reach
+  uses Panic, RunForever
+{
+  access_operand(
+    mut context,
+    interface_table,
+    held,
+    body,
+    is_use_by_reference: false,
+    operand: operand,
+  )
+}
+
+fn access_argument(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  mode: language.Mode,
+  operand: mir.Operand,
+) -> Reach
+  uses Panic, RunForever
+{
+  access_operand(
+    mut context,
+    interface_table,
+    held,
+    body,
+    is_use_by_reference: !(mode is Own),
+    operand: operand,
+  )
+}
+
+fn find_reached_place(reach: Reach) -> Option[TrackedPlace] {
+  match reach {
+    PlaceOf(view_value) => Some(extract_viewed_place(view_value))
+    Views(_) => None
+  }
+}
+
+fn find_operand_type(operand: mir.Operand) -> Option[view types.Type] {
+  match operand {
+    Use(operand_type, ..) | Borrow(operand_type, ..) | Take(operand_type, ..) =>
+      Some(operand_type)
+    Immediate(..) => None
+  }
+}
+
+fn find_operand_origin(operand: mir.Operand) -> Option[core.Origin] {
+  match operand {
+    Use(origin, ..) | Borrow(origin, ..) | Take(origin, ..) => Some(origin)
+    Immediate(..) => None
+  }
+}
+
+fn is_view_operand(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  operand: mir.Operand,
+) -> Bool
+  uses Panic, RunForever
+{
+  match find_operand_type(operand) {
+    Some(type_value) => may_be_view(mut context, interface_table, type_value)
+    None => false
+  }
+}
+
+fn list_operand_views(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  operand: mir.Operand,
+) -> List[View]
+  uses Panic, RunForever
+{
+  list_reach_views(access_value(
+    mut context,
+    interface_table,
+    held,
+    body,
+    operand,
+  ))
+}
+
+fn list_argument_views(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  mode: language.Mode,
+  operand: mir.Operand,
+) -> List[View]
+  uses Panic, RunForever
+{
+  list_reach_views(access_argument(
+    mut context,
+    interface_table,
+    held,
+    body,
+    mode,
+    operand,
+  ))
+}
+
+fn list_given_views(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  operand: mir.Operand,
+) -> List[View]
+  uses Panic, RunForever
+{
+  match operand {
+    Use(..) | Take(..) if !is_view_operand(
+      mut context,
+      interface_table,
+      operand,
+    ) => []
+    Use(..) | Take(..) | Borrow(..) | Immediate(..) =>
+      list_operand_views(mut context, interface_table, held, body, operand)
+  }
+}
+
+fn find_borrowed_place(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  mode: language.Mode,
+  operand: mir.Operand,
+) -> Option[TrackedPlace]
+  uses Panic, RunForever
+{
+  find_reached_place(access_argument(
+    mut context,
+    interface_table,
+    held,
+    body,
+    mode,
+    operand,
+  ))
+}
+
+fn list_borrow_mut_sources(
+  aliases: Map[UInt64, mir.Place],
+  body: mir.GraphBody,
+  place: mir.Place,
+) -> List[MutBorrowSource]
+  uses Panic, RunForever
+{
+  let resolved = resolve_alias(aliases, place)
+  match track_place(aliases, body, resolved) {
+    Some(tracked) => [MutBorrowSource.Reborrow(borrow: MutBorrow(borrowed: own tracked, is_exact: true))]
+    None => match resolved.root {
+      Local(local) if lookup_local_info(body, local).kind is Temporary => {
+        if types.is_mut(lookup_local_info(body, local).local_type) {
+          [MutBorrowSource.InheritOf(root: PlaceRoot.Temporary(local: local))]
+        } else {
+          [
+            MutBorrowSource.Reborrow(
+              borrow: MutBorrow(
+                borrowed: make_tracked_place(PlaceRoot.Temporary(local: local), resolved.projections),
+                is_exact: true,
+              ),
+            ),
+          ]
+        }
+      }
+      Local(_) | Constant(..) | Literal(..) => []
+    }
+  }
+}
+
+fn list_operand_mut_sources(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  aliases: Map[UInt64, mir.Place],
+  body: mir.GraphBody,
+  operand: mir.Operand,
+) -> List[MutBorrowSource]
+  uses Panic, RunForever
+{
+  match operand {
+    Borrow(place, mode: Mut, operand_type, ..) if types.is_mut(operand_type) =>
+      list_borrow_mut_sources(aliases, body, place)
+    Use(place, operand_type, ..) | Take(place, operand_type, ..) if holds_mut(
+      mut context,
+      interface_table,
+      operand_type,
+    ) => {
+      let resolved = resolve_alias(aliases, place)
+      match track_place(aliases, body, resolved) {
+        Some(tracked) => [MutBorrowSource.InheritOf(root: own tracked.root)]
+        None => match resolved.root {
+          Local(local) if lookup_local_info(body, local).kind is Temporary =>
+            [MutBorrowSource.InheritOf(root: PlaceRoot.Temporary(local: local))]
+          Local(_) | Constant(..) | Literal(..) => []
+        }
+      }
+    }
+    Use(..) | Borrow(..) | Take(..) | Immediate(..) => []
+  }
+}
+
+fn result_may_view(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  mode: language.Mode,
+  type_value: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  (!(mode is Own) && !borrows_nothing(
+    mut context,
+    interface_table,
+    type_value,
+  ))
+    || may_be_view(mut context, interface_table, type_value)
+}
+
+fn find_viewable_argument(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  position: UInt64,
+  argument: mir.Argument,
+) -> Option[ViewableArgument]
+  uses Panic, RunForever
+{
+  match find_operand_type(argument.value) {
+    Some(type_value) if result_may_view(
+      mut context,
+      interface_table,
+      argument.mode,
+      type_value,
+    ) =>
+      Some(
+        ViewableArgument(
+          position: position,
+          mode: argument.mode,
+          value: argument.value.copy(),
+        ),
+      )
+    _ => None
+  }
+}
+
+fn list_viewable_arguments(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  call: mir.Call,
+) -> List[ViewableArgument]
+  uses Panic, RunForever
+{
+  var viewable: List[ViewableArgument] = []
+  let arguments = mir.list_parameter_arguments(call)
+  for position, argument in arguments.enumerate() {
+    match find_viewable_argument(
+      mut context,
+      interface_table,
+      position,
+      argument,
+    ) {
+      Some(entry) => mut viewable.push(own entry)
+      None => {}
+    }
+  }
+  viewable
+}
+
+fn is_captured_place(captured: List[core.Local], place: TrackedPlace) -> Bool {
+  match place.root {
+    Local(local) => captured.contains(local)
+    Temporary(_) | Constant(_) | Environment => false
+  }
+}
+
+fn evaluate_use(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  moves_analysis: moves.Analysis,
+  builder: mut ActionsBuilder,
+  is_returned: Bool,
+  use_entry: moves.Use,
+)
+  uses Panic, RunForever
+{
+  match use_entry.operand {
+    Some(Use(place, operand_type, origin) | Borrow(place, operand_type, origin, ..) | Take(place, operand_type, origin)) if use_entry.moves => {
+      let resolved = resolve_alias(builder.held.aliases, place)
+      let moves_through_non_borrowed_deref = resolved.projections.any(fn(proj) { proj is Deref })
+        && match resolved.root {
+          Local(local) => !moves.is_borrowed_mut(moves_analysis, local)
+          Constant(..) | Literal(..) => false
+        }
+      if moves_through_non_borrowed_deref {
+        emit_action(mut builder.written, Action.MoveOutOfBorrow, origin)
+        return
+      }
+      let is_moved_inside_view = is_inside_view(
+        context.list_bounds,
+        mut context.recursion_error,
+        interface_table,
+        builder.body,
+        place: resolved,
+      )
+      let moved = match track_place(builder.held.aliases, builder.body, resolved), resolved.root {
+        Some(tracked), _ => Some(own tracked)
+        None, Local(local) if is_moved_inside_view && lookup_local_info(
+          builder.body,
+          local,
+        ).kind is Temporary =>
+          Some(make_tracked_place(PlaceRoot.Temporary(local: local), resolved.projections))
+        None, _ => None
+      }
+      if own moved is Some(tracked) {
+        match tracked.root {
+          Constant(_) if context.is_constant && use_entry.passed is None =>
+            emit_action(mut builder.written, Action.Read(place: own tracked), origin)
+          _ => {
+            let captured = is_captured_place(builder.captured, tracked)
+            emit_action(
+              mut builder.written,
+              Action.Move(
+                place: own tracked,
+                move_type: operand_type.copy(),
+                is_returned: is_returned,
+                is_captured: captured,
+                is_inside_view: is_moved_inside_view,
+              ),
+              origin,
+            )
+          }
+        }
+      }
+    }
+    Some(Use(place, origin, ..) | Take(place, origin, ..)) => {
+      match track_place(builder.held.aliases, builder.body, place) {
+        Some(tracked) => emit_action(mut builder.written, Action.Read(place: own tracked), origin)
+        None => {}
+      }
+    }
+    Some(Borrow(place, mode: Read | Own, origin, ..)) => {
+      let skip_alias = match place.root {
+        Local(local) => builder.held.aliases.contains_key(local)
+        Constant(..) | Literal(..) => false
+      }
+      if !skip_alias {
+        match track_place(builder.held.aliases, builder.body, place) {
+          Some(tracked) => emit_action(mut builder.written, Action.Read(place: own tracked), origin)
+          None => {}
+        }
+      }
+    }
+    None => {
+      match track_place(builder.held.aliases, builder.body, use_entry.place) {
+        Some(tracked) => emit_action(mut builder.written, Action.Read(place: own tracked), use_entry.origin)
+        None => {}
+      }
+    }
+    Some(Borrow(mode: Mut, ..) | Immediate(..)) => {}
+  }
+}
+
+fn find_modified_parts(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  callee: mir.Callee,
+  position: UInt64,
+  operand: mir.Operand,
+  place: TrackedPlace,
+) -> Option[List[ModifiedPart]]
+  uses Panic, RunForever
+{
+  match find_operand_type(operand) {
+    Some(argument_type) => list_modified_parts(
+      mut context,
+      interface_table,
+      declaration_table,
+      member_table,
+      callee,
+      position,
+      argument_type,
+      place,
+    )
+    None => None
+  }
+}
+
+fn find_place_type(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  aliases: Map[UInt64, mir.Place],
+  body: mir.GraphBody,
+  place: mir.Place,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  let resolved = resolve_alias(aliases, place)
+  var current = match resolved.root {
+    Local(local) => lookup_local_info(body, local).local_type.copy()
+    Constant(..) | Literal(..) => return None
+  }
+  for projection in resolved.projections {
+    let normalized = normalize_for_actions(
+      context.list_bounds,
+      mut context.recursion_error,
+      interface_table,
+      current,
+    )
+    match projection {
+      Deref => current = types.strip_mut(normalized).copy()
+      Field(field) => match
+        interface.find_indexed_field_path_type(
+          interface_table,
+          declaration_table,
+          context.package,
+          normalized,
+          [field],
+        )
+      {
+        Ok(part_type) => current = own part_type
+        Err(_) => return None
+      }
+      TupleElement(_) | VariantField(..) | Element(..) | Range(..) => return None
+    }
+  }
+  Some(own current)
+}
+
+fn borrow_mut_operand(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  builder: mut ActionsBuilder,
+  operand: mir.Operand,
+)
+  uses Panic, RunForever
+{
+  match find_operand_origin(operand) {
+    Some(origin) => {
+      match find_reached_place(access_argument(
+        mut context,
+        interface_table,
+        builder.held,
+        builder.body,
+        mode: language.Mode.Mut,
+        operand: operand,
+      )) {
+        Some(place) => emit_action(
+          mut builder.written,
+          Action.Mutate(place: place.copy(), modified: [place.copy()]),
+          origin,
+        )
+        None => {}
+      }
+    }
+    None => {}
+  }
+}
+
+fn extract_modified_places(parts: own List[ModifiedPart]) -> List[TrackedPlace] {
+  var places: List[TrackedPlace] = []
+  for part in own parts {
+    mut places.push(own part.place)
+  }
+  places
+}
+
+fn is_modifying_function(modifying_functions: List[core.Local], place: TrackedPlace) -> Bool {
+  place.steps.is_empty() && place.root is Local(local) && modifying_functions.contains(local)
+}
+
+fn list_modifying_functions(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  builder: ActionsBuilder,
+  mode: language.Mode,
+  operand: mir.Operand,
+) -> List[TrackedPlace]
+  uses Panic, RunForever
+{
+  if builder.modifying_functions.is_empty() {
+    return []
+  }
+  let views = list_argument_views(
+    mut context,
+    interface_table,
+    builder.held,
+    builder.body,
+    mode,
+    operand,
+  )
+  views
+    .map(fn(view_value) { extract_viewed_place(view_value) })
+    .filter(fn(place) { is_modifying_function(builder.modifying_functions, place) })
+    .distinct()
+}
+
+fn emit_calls_of_modifying_functions(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  builder: mut ActionsBuilder,
+  mode: language.Mode,
+  operand: mir.Operand,
+)
+  uses Panic, RunForever
+{
+  let Some(operand_origin) = find_operand_origin(operand) else {
+    return
+  }
+  for place in list_modifying_functions(
+    mut context,
+    interface_table,
+    builder,
+    mode,
+    operand,
+  ) {
+    emit_action(mut builder.written, Action.CallModifyingFunction(own place), operand_origin)
+  }
+}
+
+fn list_argument_modified_places(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  call: mir.Call,
+  position: UInt64,
+  argument: mir.Argument,
+  place: TrackedPlace,
+) -> List[TrackedPlace]
+  uses Panic, RunForever
+{
+  if argument.is_borrowed_capture {
+    return [place.copy()]
+  }
+  match find_modified_parts(
+    mut context,
+    interface_table,
+    declaration_table,
+    member_table,
+    call.callee,
+    position,
+    operand: argument.value,
+    place: place,
+  ) {
+    Some(parts) => extract_modified_places(own parts)
+    None => [place.copy()]
+  }
+}
+
+fn emit_call(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  builder: mut ActionsBuilder,
+  call: mir.Call,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  if call.callee.target is Indirect(value: callee) {
+    emit_calls_of_modifying_functions(
+      mut context,
+      interface_table,
+      mut builder,
+      mode: language.Mode.Read,
+      operand: callee,
+    )
+  }
+  for position, argument in call.arguments.enumerate() {
+    emit_calls_of_modifying_functions(
+      mut context,
+      interface_table,
+      mut builder,
+      argument.mode,
+      operand: argument.value,
+    )
+    if argument.mode is Mut {
+      match find_operand_origin(argument.value) {
+        Some(argument_origin) => {
+          match find_reached_place(access_argument(
+            mut context,
+            interface_table,
+            builder.held,
+            builder.body,
+            mode: language.Mode.Mut,
+            operand: argument.value,
+          )) {
+            Some(place) => {
+              let modified = list_argument_modified_places(
+                mut context,
+                interface_table,
+                declaration_table,
+                member_table,
+                call,
+                position,
+                argument,
+                place,
+              )
+              emit_action(
+                mut builder.written,
+                Action.Mutate(place: own place, modified: own modified),
+                argument_origin,
+              )
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+  }
+  var borrowed_arguments: List[BorrowedArgument] = []
+  for position, argument in call.arguments.enumerate() {
+    let Some(argument_origin) = find_operand_origin(argument.value) else {
+      continue
+    }
+    let modifying_functions = list_modifying_functions(
+      mut context,
+      interface_table,
+      builder,
+      argument.mode,
+      operand: argument.value,
+    )
+    match find_borrowed_place(
+      mut context,
+      interface_table,
+      builder.held,
+      builder.body,
+      argument.mode,
+      operand: argument.value,
+    ) {
+      Some(place) if !modifying_functions.contains(place) => {
+        let modified = if argument.mode is Mut {
+          list_argument_modified_places(
+            mut context,
+            interface_table,
+            declaration_table,
+            member_table,
+            call,
+            position,
+            argument,
+            place,
+          )
+        } else {
+          []
+        }
+        let access = if argument.is_borrowed_capture {
+          ArgumentAccess.ListedByLambda
+        } else {
+          ArgumentAccess.Passed(mode: argument.mode)
+        }
+        mut borrowed_arguments.push(
+          BorrowedArgument(place: own place, own modified, access, origin: argument_origin, position: position),
+        )
+      }
+      _ => {}
+    }
+    for place in own modifying_functions {
+      mut borrowed_arguments.push(
+        BorrowedArgument(
+          place: place.copy(),
+          modified: [own place],
+          access: ArgumentAccess.ModifyingFunction,
+          origin: argument_origin,
+          position: position,
+        ),
+      )
+    }
+  }
+  var view_arguments: List[ViewArgument] = []
+  for position, argument in call.arguments.enumerate() {
+    if is_view_operand(mut context, interface_table, argument.value) {
+      let borrowed = find_borrowed_place(
+        mut context,
+        interface_table,
+        builder.held,
+        builder.body,
+        argument.mode,
+        operand: argument.value,
+      )
+      let all_views = list_argument_views(
+        mut context,
+        interface_table,
+        builder.held,
+        builder.body,
+        argument.mode,
+        operand: argument.value,
+      )
+      var filtered = own all_views
+      mut filtered.retain(fn(view_value) {
+        let matches_borrowed = match borrowed, view_value {
+          Some(borrowed_place), BorrowOf(place) => place == borrowed_place
+          _, _ => false
+        }
+        !matches_borrowed && !is_modifying_function(builder.modifying_functions, extract_viewed_place(view_value))
+      })
+      match find_operand_origin(argument.value) {
+        Some(argument_origin) if !filtered.is_empty() => mut view_arguments.push(
+          ViewArgument(position: position, views: own filtered, origin: argument_origin),
+        )
+        _ => {}
+      }
+    }
+  }
+  if borrowed_arguments.length() > 1 || (!borrowed_arguments.is_empty() && !view_arguments.is_empty()) {
+    emit_action(
+      mut builder.written,
+      Action.Arguments(
+        borrowed_arguments: own borrowed_arguments,
+        view_arguments: own view_arguments,
+      ),
+      origin,
+    )
+  }
+  let viewable_arguments = list_viewable_arguments(
+    mut context,
+    interface_table,
+    call,
+  )
+  let parameter_arguments = mir.list_parameter_arguments(call)
+  for position, argument in parameter_arguments.enumerate() {
+    if argument.mode is Mut {
+      match
+        find_borrowed_place(
+          mut context,
+          interface_table,
+          builder.held,
+          builder.body,
+          mode: language.Mode.Mut,
+          operand: argument.value,
+        ),
+        find_operand_type(argument.value)
+      {
+        Some(place), Some(stored_type) => {
+          let targets = match find_modified_parts(
+            mut context,
+            interface_table,
+            declaration_table,
+            member_table,
+            call.callee,
+            position,
+            operand: argument.value,
+            place: place,
+          ) {
+            Some(parts) => parts
+            None => [ModifiedPart(place: own place, part_type: stored_type.copy())]
+          }
+          for target_part in targets {
+            if may_be_view(
+              mut context,
+              interface_table,
+              target_part.part_type,
+            ) {
+              var stored_views: List[View] = []
+              for other in viewable_arguments {
+                if other.position != position && is_view_operand(
+                  mut context,
+                  interface_table,
+                  other.value,
+                ) {
+                  let can_store = match find_operand_type(other.value) {
+                    Some(Function(function_type)) if !may_be_view(
+                      mut context,
+                      interface_table,
+                      function_type.return_type,
+                    ) =>
+                      holds_function(
+                        mut context,
+                        interface_table,
+                        target_part.part_type,
+                      )
+                        && interface.holds_function_accepting(
+                          interface_table,
+                          stored: function_type,
+                          type_value: target_part.part_type,
+                        )
+                    _ => true
+                  }
+                  if can_store
+                    && can_callee_store_argument(
+                      interface_table,
+                      declaration_table,
+                      member_table,
+                      call.callee,
+                      other.position,
+                    )
+                  {
+                    let is_definite_view = match find_operand_type(other.value) {
+                      Some(other_type) => is_view(mut context, interface_table, other_type)
+                        && !is_read_only_self_parameter(
+                          interface_table,
+                          declaration_table,
+                          member_table,
+                          call.callee,
+                          other.position,
+                        )
+                      None => false
+                    }
+                    if is_definite_view {
+                      mut stored_views.append(
+                        list_argument_views(
+                          mut context,
+                          interface_table,
+                          builder.held,
+                          builder.body,
+                          other.mode,
+                          operand: other.value,
+                        ),
+                      )
+                    } else {
+                      mut stored_views.append(
+                        list_operand_carried_views(
+                          mut context,
+                          interface_table,
+                          builder.held,
+                          builder.carried_sources,
+                          builder.body,
+                          operand: other.value,
+                        ),
+                      )
+                    }
+                  }
+                }
+              }
+              emit_action(
+                mut builder.written,
+                Action.Store(
+                  place: target_part.place.copy(),
+                  views: own stored_views,
+                  replaces_root: false,
+                ),
+                origin,
+              )
+            }
+          }
+        }
+        _, _ => {}
+      }
+    }
+  }
+  for position, argument in call.arguments.enumerate() {
+    if argument.mode is Own {
+      match argument.value {
+        Use(operand_type: Function(_), origin: argument_origin, ..) if stores_function(
+          interface_table,
+          declaration_table,
+          member_table,
+          call.callee,
+          position,
+        ) => {
+          let views = list_argument_views(
+            mut context,
+            interface_table,
+            builder.held,
+            builder.body,
+            mode: language.Mode.Own,
+            operand: argument.value,
+          )
+          emit_action(mut builder.written, Action.PassOwnedFunction(views: own views), argument_origin)
+        }
+        _ => {}
+      }
+    }
+  }
+}
+
+fn extend_mir_place(place: mir.Place, field_path: List[types.FieldIndex]) -> mir.Place {
+  var projections = place.projections.copy()
+  mut projections.append(field_path.map(fn(field) { mir.Projection.Field(field: field) }))
+  mir.Place(root: place.root.copy(), projections: own projections)
+}
+
+fn list_result_views(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  call: mir.Call,
+) -> List[View]
+  uses Panic, RunForever
+{
+  match find_callee_views(
+    interface_table,
+    declaration_table,
+    member_table,
+    call.callee,
+  ) {
+    None => {
+      var views: List[View] = []
+      for entry in list_viewable_arguments(
+        mut context,
+        interface_table,
+        call,
+      ) {
+        mut views.append(list_argument_views(
+          mut context,
+          interface_table,
+          held,
+          body,
+          entry.mode,
+          operand: entry.value,
+        ))
+      }
+      views
+    }
+    Some(targets) => {
+      let arguments = mir.list_parameter_arguments(call)
+      var views: List[View] = []
+      for target in targets {
+        if target.position < arguments.length() {
+          let argument = arguments[target.position]
+          if find_operand_type(argument.value) is Some(argument_type) {
+            if target.carried_only {
+              if may_be_view(mut context, interface_table, argument_type) {
+                match argument.value {
+                  Borrow(place, ..) | Use(place, ..) | Take(place, ..) => {
+                    let extended = extend_mir_place(place, target.field_path)
+                    mut views.append(
+                      list_reach_views(
+                        access_place(
+                          mut context,
+                          interface_table,
+                          held,
+                          body,
+                          place: extended,
+                          borrowed_as: None,
+                        ),
+                      ),
+                    )
+                  }
+                  Immediate(..) => {}
+                }
+              }
+            } else if target.field_path.is_empty() {
+              if result_may_view(mut context, interface_table, argument.mode, argument_type) {
+                mut views.append(
+                  list_argument_views(
+                    mut context,
+                    interface_table,
+                    held,
+                    body,
+                    argument.mode,
+                    operand: argument.value,
+                  ),
+                )
+              }
+            } else {
+              let resolved_field = resolve_viewed_field(
+                mut context,
+                interface_table,
+                declaration_table,
+                argument_type,
+                target.field_path,
+              )
+              match argument.value, own resolved_field {
+                Borrow(place, ..) | Use(place, ..) | Take(place, ..), Some(field_type) => {
+                  if result_may_view(mut context, interface_table, argument.mode, field_type) {
+                    let borrowed_as: Option[types.Type] = if argument.mode is Own {
+                      None
+                    } else {
+                      Some(field_type.copy())
+                    }
+                    let extended = extend_mir_place(place, target.field_path)
+                    mut views.append(
+                      list_reach_views(
+                        access_place(
+                          mut context,
+                          interface_table,
+                          held,
+                          body,
+                          place: extended,
+                          borrowed_as: borrowed_as,
+                        ),
+                      ),
+                    )
+                  }
+                }
+                _, _ => {
+                  if result_may_view(mut context, interface_table, argument.mode, argument_type) {
+                    mut views.append(
+                      list_argument_views(
+                        mut context,
+                        interface_table,
+                        held,
+                        body,
+                        argument.mode,
+                        operand: argument.value,
+                      ),
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      views
+    }
+  }
+}
+
+fn list_call_mut_sources(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  call: mir.Call,
+) -> List[MutBorrowSource]
+  uses Panic, RunForever
+{
+  var sources: List[MutBorrowSource] = []
+  for position, argument in call.arguments.enumerate() {
+    if argument.mode is Mut {
+      match
+        find_borrowed_place(
+          mut context,
+          interface_table,
+          held,
+          body,
+          mode: language.Mode.Mut,
+          operand: argument.value,
+        )
+      {
+        Some(place) => {
+          for modified in list_argument_modified_places(
+            mut context,
+            interface_table,
+            declaration_table,
+            member_table,
+            call,
+            position,
+            argument,
+            place,
+          ) {
+            mut sources.push(
+              MutBorrowSource.Reborrow(borrow: MutBorrow(borrowed: own modified, is_exact: false)),
+            )
+          }
+        }
+        None => match argument.value {
+          Borrow(place, ..) | Use(place, ..) => match resolve_alias(held.aliases, place).root {
+            Local(local) if lookup_local_info(body, local).kind is Temporary => {
+              if types.is_mut(lookup_local_info(body, local).local_type) {
+                mut sources.push(MutBorrowSource.InheritOf(root: PlaceRoot.Temporary(local: local)))
+              } else {
+                mut sources.push(
+                  MutBorrowSource.Reborrow(
+                    borrow: MutBorrow(
+                      borrowed: TrackedPlace(root: PlaceRoot.Temporary(local: local), steps: []),
+                      is_exact: false,
+                    ),
+                  ),
+                )
+              }
+            }
+            Local(_) | Constant(..) | Literal(..) => {}
+          }
+          Take(..) | Immediate(..) => {}
+        }
+      }
+    } else if find_operand_type(argument.value) is Some(operand_type)
+      && holds_mut(mut context, interface_table, operand_type)
+    {
+      mut sources.append(list_operand_mut_sources(
+        mut context,
+        interface_table,
+        held.aliases,
+        body,
+        argument.value,
+      ))
+    }
+  }
+  sources
+}
+
+fn emit_mut_borrow_operand(
+  builder: mut ActionsBuilder,
+  operand: mir.Operand,
+)
+  uses Panic, RunForever
+{
+  if operand is Borrow(place, mode: Mut, operand_type, origin: borrow_origin)
+    && types.is_mut(operand_type)
+  {
+    if track_place(builder.held.aliases, builder.body, place) is Some(tracked) {
+      emit_action(
+        mut builder.written,
+        Action.Mutate(place: tracked.copy(), modified: [own tracked]),
+        borrow_origin,
+      )
+    }
+  }
+}
+
+fn emit_mut_borrow_operands(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  builder: mut ActionsBuilder,
+  operands: List[mir.Operand],
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  var mut_operands: List[MutOperand] = []
+  for operand in operands {
+    emit_mut_borrow_operand(mut builder, operand)
+    match find_operand_type(operand), find_operand_origin(operand) {
+      Some(operand_type), Some(operand_origin) if holds_mut(
+        mut context,
+        interface_table,
+        operand_type,
+      ) => mut mut_operands.push(
+        MutOperand(
+          sources: list_operand_mut_sources(
+            mut context,
+            interface_table,
+            builder.held.aliases,
+            builder.body,
+            operand,
+          ),
+          origin: operand_origin,
+        ),
+      )
+      _, _ => {}
+    }
+  }
+  if mut_operands.length() > 1 {
+    emit_action(mut builder.written, Action.MutOperands(operands: own mut_operands), origin)
+  }
+}
+
+fn emit_mut_borrow_mutations(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  builder: mut ActionsBuilder,
+  value: mir.Rvalue,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  match value {
+    Operand(operand) => emit_mut_borrow_operand(mut builder, operand)
+    Tuple(elements) | Array(elements) => emit_mut_borrow_operands(
+      mut context,
+      interface_table,
+      mut builder,
+      elements,
+      origin,
+    )
+    Construct(fields, ..) => {
+      var operands: List[mir.Operand] = []
+      for field in fields {
+        mut operands.push(field.value.copy())
+      }
+      emit_mut_borrow_operands(mut context, interface_table, mut builder, operands, origin)
+    }
+    Operation(..)
+    | Compare(..)
+    | Not(_)
+    | IsVariant(..)
+    | Convert(..)
+    | Copy(_)
+    | FunctionValue(..)
+    | Lambda(..)
+    | ValueParameter(_) => {}
+  }
+}
+
+fn compute_rvalue_held(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  carried_sources: Map[UInt64, List[View]],
+  body: mir.GraphBody,
+  result_type: Option[types.Type],
+  value: mir.Rvalue,
+) -> Held
+  uses Panic, RunForever
+{
+  match value {
+    Operand(operand) => match operand {
+      Use(place, ..) if (match place.root {
+        Local(local) =>
+          lookup_local_info(body, local).kind is Temporary
+            && !mir.is_in_sequence(place)
+        Constant(..) | Literal(..) => false
+      }) => {
+        let mut_sources = list_operand_mut_sources(mut context, interface_table, held.aliases, body, operand)
+        match place.root {
+          Local(local) => match held.values.get(local) {
+            Some(entry) if !place.projections.is_empty() =>
+              Held(views: entry.views.copy(), mut_sources: own mut_sources)
+            Some(entry) => {
+              var combined = entry.mut_sources.copy()
+              mut combined.append(own mut_sources)
+              Held(views: entry.views.copy(), mut_sources: combined.distinct())
+            }
+            None => Held(views: [], mut_sources: own mut_sources)
+          }
+          Constant(..) | Literal(..) => Held(views: [], mut_sources: own mut_sources)
+        }
+      }
+      _ => Held(
+        views: list_operand_views(mut context, interface_table, held, body, operand),
+        mut_sources: list_operand_mut_sources(mut context, interface_table, held.aliases, body, operand),
+      )
+    }
+    Operation(..)
+    | Compare(..)
+    | IsVariant(..)
+    | FunctionValue(..)
+    | ValueParameter(_) => Held(views: [])
+    Not(operand) | Convert(value: operand, ..) =>
+      Held(views: list_operand_views(
+        mut context,
+        interface_table,
+        held,
+        body,
+        operand,
+      ))
+    Copy(value: operand) => {
+      match result_type {
+        Some(type_value) if is_view(mut context, interface_table, type_value) =>
+          Held(views: list_operand_views(mut context, interface_table, held, body, operand))
+        Some(type_value) if may_be_view(mut context, interface_table, type_value) =>
+          Held(
+            views: list_operand_carried_views(
+              mut context,
+              interface_table,
+              held,
+              carried_sources,
+              body,
+              operand,
+            ),
+          )
+        None if is_view_operand(mut context, interface_table, operand) =>
+          Held(
+            views: list_operand_carried_views(
+              mut context,
+              interface_table,
+              held,
+              carried_sources,
+              body,
+              operand,
+            ),
+          )
+        _ => Held(views: [])
+      }
+    }
+    Construct(fields, ..) => {
+      var views: List[View] = []
+      var mut_sources: List[MutBorrowSource] = []
+      for field in fields {
+        mut views.append(list_given_views(
+          mut context,
+          interface_table,
+          held,
+          body,
+          operand: field.value,
+        ))
+        mut mut_sources.append(list_operand_mut_sources(
+          mut context,
+          interface_table,
+          held.aliases,
+          body,
+          operand: field.value,
+        ))
+      }
+      Held(views: own views, mut_sources: own mut_sources)
+    }
+    Array(elements) => {
+      var views: List[View] = []
+      for element in elements {
+        mut views.append(list_given_views(
+          mut context,
+          interface_table,
+          held,
+          body,
+          operand: element,
+        ))
+      }
+      Held(own views)
+    }
+    Tuple(elements) => {
+      var views: List[View] = []
+      var mut_sources: List[MutBorrowSource] = []
+      for element in elements {
+        mut views.append(list_given_views(
+          mut context,
+          interface_table,
+          held,
+          body,
+          operand: element,
+        ))
+        mut mut_sources.append(list_operand_mut_sources(
+          mut context,
+          interface_table,
+          held.aliases,
+          body,
+          operand: element,
+        ))
+      }
+      Held(views: own views, mut_sources: own mut_sources)
+    }
+    Lambda(captures, ..) => {
+      if captures.is_empty() {
+        Held(views: [])
+      } else {
+        var views: List[View] = [
+          View.BorrowOf(place: TrackedPlace(root: PlaceRoot.Environment, steps: [])),
+        ]
+        for capture in captures {
+          if !capture.is_modified {
+            if capture.place.root is Local(local) {
+              if find_core_local(body, local) is Some(core_local) {
+                mut views.push(View.CaptureOf(local: own core_local))
+              }
+            }
+          }
+        }
+        Held(own views)
+      }
+    }
+  }
+}
+
+fn emit_bound_value(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  builder: mut ActionsBuilder,
+  local: UInt64,
+  source_local: core.Local,
+  value: mir.Rvalue,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  let local_type = lookup_local_info(builder.body, local).local_type.copy()
+  let holds_views = may_be_view(mut context, interface_table, local_type)
+  let local_holds_mut = holds_mut(mut context, interface_table, local_type)
+  let views: List[View] = match value {
+    Operand(borrowed) => match borrowed {
+      Borrow(place, mode: Read, operand_type: part_type, ..) => {
+        if holds_views
+          || is_temporary_place(builder.held.aliases, builder.body, place)
+          || (track_place(builder.held.aliases, builder.body, place) is Some(_)
+            && !is_plain(mut context, interface_table, part_type))
+        {
+          list_operand_views(
+            mut context,
+            interface_table,
+            builder.held,
+            builder.body,
+            borrowed,
+          )
+        } else {
+          []
+        }
+      }
+      _ if holds_views => compute_rvalue_held(
+        mut context,
+        interface_table,
+        builder.held,
+        builder.carried_sources,
+        builder.body,
+        result_type: Some(local_type.copy()),
+        value: value,
+      ).views
+      _ => []
+    }
+    _ if holds_views => compute_rvalue_held(
+      mut context,
+      interface_table,
+      builder.held,
+      builder.carried_sources,
+      builder.body,
+      result_type: Some(local_type.copy()),
+      value: value,
+    ).views
+    _ => []
+  }
+  if !views.is_empty() {
+    let inherited: Option[List[View]] = match value {
+      Operand(Borrow(place, ..) | Use(place, ..) | Take(place, ..)) =>
+        match resolve_alias(builder.held.aliases, place).root {
+          Local(root) => builder.carried_sources.get(root).copy()
+          Constant(..) | Literal(..) => None
+        }
+      _ => None
+    }
+    let carried: List[View] = match own inherited {
+      Some(existing) => own existing
+      None => views.map(fn(view_value) {
+        match view_value {
+          BorrowOf(place) => View.CopyOfViewIn(place: place.copy())
+          other => other.copy()
+        }
+      })
+    }
+    mut builder.carried_sources.insert(local, own carried)
+  }
+  let aliases_literal = match value {
+    Operand(Borrow(place, mode: Read, ..)) => match place.root {
+      Literal(..) => true
+      Local(_) | Constant(..) => false
+    }
+    _ => false
+  }
+  if holds_views || aliases_literal || !views.is_empty() {
+    emit_action(
+      mut builder.written,
+      Action.BindViews(locals: [source_local.copy()], views: own views),
+      origin,
+    )
+  }
+  let mut_sources: List[MutBorrowSource] = match value {
+    Operand(Borrow(place, mode: Mut, operand_type: part_type, ..)) if !types.is_mut(part_type) =>
+      list_borrow_mut_sources(builder.held.aliases, builder.body, place)
+    _ if local_holds_mut => compute_rvalue_held(
+      mut context,
+      interface_table,
+      builder.held,
+      builder.carried_sources,
+      builder.body,
+      result_type: Some(local_type.copy()),
+      value: value,
+    ).mut_sources
+    _ => []
+  }
+  if local_holds_mut || !mut_sources.is_empty() {
+    emit_action(
+      mut builder.written,
+      Action.BindMutBorrows(
+        holder: PlaceRoot.Local(local: source_local.copy()),
+        sources: own mut_sources,
+      ),
+      origin,
+    )
+  }
+}
+
+fn list_returned_temporaries(body: mir.GraphBody) -> Set[UInt64]
+  uses RunForever
+{
+  var returned: Set[UInt64] = Set.with_capacity(8)
+  for block in body.blocks {
+    let returned_operand: Option[mir.Operand] = match block.terminator {
+      Return(Some(operand)) => Some(operand.copy())
+      Cancel(returned: Some(cancel_return), ..) => Some(cancel_return.value.copy())
+      _ => None
+    }
+    match returned_operand {
+      Some(Use(place, ..)) if place.projections.is_empty() => match place.root {
+        Local(local) if local < body.locals.length() && body.locals[local].kind is Temporary =>
+          mut returned.insert(local)
+        _ => {}
+      }
+      _ => {}
+    }
+  }
+  var has_changed = true
+  while has_changed {
+    has_changed = false
+    for block in body.blocks {
+      for statement in block.statements {
+        match statement.kind {
+          Basic(Assign(target, value: Operand(Use(place, ..)))) if target.projections.is_empty() && place.projections.is_empty() => {
+            match target.root, place.root {
+              Local(target_local), Local(source_local) if returned.contains(target_local) && source_local < body.locals.length() && body.locals[source_local].kind is Temporary => {
+                if mut returned.insert_new(source_local) {
+                  has_changed = true
+                }
+              }
+              _, _ => {}
+            }
+          }
+          Basic(_) | ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+        }
+      }
+    }
+  }
+  returned
+}
+
+fn resolve_lender(duration: mir.LoanDuration) -> diagnostics.Lender {
+  match duration {
+    LoopBody => diagnostics.Lender.Loop
+    ProvideBody => diagnostics.Lender.ProvideBlock
+    OperandEvaluation => diagnostics.Lender.EarlierOperand
+  }
+}
+
+fn list_loans(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  held: HeldLocals,
+  body: mir.GraphBody,
+  borrowed: mir.Operand,
+  mode: language.Mode,
+  lender: diagnostics.Lender,
+) -> List[ActiveLoan]
+  uses Panic, RunForever
+{
+  list_given_views(
+    mut context,
+    interface_table,
+    held,
+    body,
+    operand: borrowed,
+  ).map(fn(view_value) {
+    ActiveLoan(
+      borrowed: extract_viewed_place(view_value),
+      mode: mode,
+      lender: lender.copy(),
+    )
+  })
+}
+
+fn read_uses(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  moves_analysis: moves.Analysis,
+  builder: mut ActionsBuilder,
+  place_uses: List[moves.Use],
+  all_returned: Bool,
+)
+  uses Panic, RunForever
+{
+  for use_entry in place_uses {
+    evaluate_use(
+      mut context,
+      interface_table,
+      moves_analysis,
+      mut builder,
+      is_returned: all_returned,
+      use_entry: use_entry,
+    )
+  }
+}
+
+fn record_temporary_views(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  builder: mut ActionsBuilder,
+  place: mir.Place,
+  held: Held,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  match place.root {
+    Local(local) if place.projections.is_empty() && lookup_local_info(
+      builder.body,
+      local,
+    ).kind is Temporary && !builder.returned_temporaries.contains(local) && may_be_view(
+      mut context,
+      interface_table,
+      lookup_local_info(builder.body, local).local_type,
+    ) => {
+      if !held.views.is_empty() {
+        emit_action(
+          mut builder.written,
+          Action.Store(
+            place: TrackedPlace(root: PlaceRoot.Temporary(local: local), steps: []),
+            views: held.views.copy(),
+            replaces_root: true,
+          ),
+          origin,
+        )
+      }
+    }
+    _ => {}
+  }
+}
+
+fn record_bound_mut_borrows(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  builder: mut ActionsBuilder,
+  place: mir.Place,
+  sources: List[MutBorrowSource],
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  if place.projections.is_empty() && place.root is Local(local) {
+    let info = lookup_local_info(builder.body, local)
+    if holds_mut(mut context, interface_table, info.local_type) {
+      let holder = match info.kind {
+        Source(local: core_local, ..) => PlaceRoot.Local(local: core_local.copy())
+        Temporary => PlaceRoot.Temporary(local: local)
+        Alias => return
+      }
+      emit_action(
+        mut builder.written,
+        Action.BindMutBorrows(holder: own holder, sources: sources.copy()),
+        origin,
+      )
+    }
+  }
+}
+
+fn emit_statement(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  moves_analysis: moves.Analysis,
+  builder: mut ActionsBuilder,
+  statement: mir.GraphStatement,
+)
+  uses Panic, RunForever
+{
+  let origin = statement.origin
+  let place_uses = moves.list_statement_uses(moves_analysis, statement)
+  match statement.kind {
+    ProvideStart(provided, ..) => {
+      read_uses(
+        mut context,
+        interface_table,
+        moves_analysis,
+        mut builder,
+        place_uses,
+        all_returned: false,
+      )
+      for entry in provided {
+        if entry.mode is Mut {
+          borrow_mut_operand(
+            mut context,
+            interface_table,
+            mut builder,
+            entry.value,
+          )
+        }
+      }
+    }
+    ProvideEnd | Drop(_) | DropVariantStorage(..) => {}
+    Basic(basic) => match basic {
+      Live(local) => {
+        mut builder.unassigned_locals.push(local)
+        if find_core_local(builder.body, local) is Some(core_local) {
+          emit_action(mut builder.written, Action.Bind(local: own core_local), origin)
+        }
+      }
+      Dead(locals) => {
+        var ended: List[ScopeEnd] = []
+        for local in locals {
+          match lookup_local_info(builder.body, local) {
+            (kind: Temporary, origin: local_origin, ..) => mut ended.push(
+              ScopeEnd(root: PlaceRoot.Temporary(local: local), origin: local_origin),
+            )
+            (kind: Source(local: core_local, ..), origin: local_origin, ..) => mut ended.push(
+              ScopeEnd(root: PlaceRoot.Local(local: core_local.copy()), origin: local_origin),
+            )
+            (kind: Alias, ..) => {}
+          }
+        }
+        if !ended.is_empty() {
+          emit_action(mut builder.written, Action.EndScopes(ended: own ended), origin)
+        }
+      }
+      Assign(target, value) => {
+        let is_initial_assignment = match target.root {
+          Local(local) if target.projections.is_empty() =>
+            builder.unassigned_locals.contains(local)
+              || match lookup_local_info(builder.body, local).kind {
+                Temporary => true
+                Alias => !builder.held.aliases.contains_key(local)
+                Source(..) => false
+              }
+          _ => false
+        }
+        if is_initial_assignment {
+          let local = match target.root {
+            Local(local_id) => local_id
+            Constant(..) | Literal(..) =>
+              Panic.crash("compiler bug in Ownership: initial assignment to non-local")
+          }
+          mut builder.unassigned_locals.retain(fn(unassigned) { unassigned != local })
+          let kind = lookup_local_info(builder.body, local).kind.copy()
+          match kind {
+            Temporary => match value {
+              Operand(operand) if operand is Use(place, ..) && builder.returned_temporaries.contains(local) && track_place(builder.held.aliases, builder.body, place) is Some(_) => {
+                read_uses(
+                  mut context,
+                  interface_table,
+                  moves_analysis,
+                  mut builder,
+                  place_uses,
+                  all_returned: true,
+                )
+                let held = Held(
+                  views: list_copy_views(
+                    mut context,
+                    interface_table,
+                    builder.held,
+                    builder.body,
+                    place,
+                  ),
+                  mut_sources: list_operand_mut_sources(
+                    mut context,
+                    interface_table,
+                    builder.held.aliases,
+                    builder.body,
+                    operand,
+                  ),
+                )
+                record_temporary_views(
+                  mut context,
+                  interface_table,
+                  mut builder,
+                  place: target,
+                  held: held,
+                  origin: origin,
+                )
+                record_bound_mut_borrows(
+                  mut context,
+                  interface_table,
+                  mut builder,
+                  place: target,
+                  sources: held.mut_sources,
+                  origin: origin,
+                )
+                hold_place(mut builder.held, target, own held)
+              }
+              Operand(Borrow(mode: Read | Own, ..)) =>
+                Panic.crash("compiler bug in Ownership: a temporary assigned a non-mut borrow")
+              _ => {
+                read_uses(
+                  mut context,
+                  interface_table,
+                  moves_analysis,
+                  mut builder,
+                  place_uses,
+                  all_returned: false,
+                )
+                emit_mut_borrow_mutations(mut context, interface_table, mut builder, value, origin)
+                let held = compute_rvalue_held(
+                  mut context,
+                  interface_table,
+                  builder.held,
+                  builder.carried_sources,
+                  builder.body,
+                  result_type: Some(lookup_local_info(builder.body, local).local_type.copy()),
+                  value: value,
+                )
+                record_temporary_views(
+                  mut context,
+                  interface_table,
+                  mut builder,
+                  place: target,
+                  held: held,
+                  origin: origin,
+                )
+                record_bound_mut_borrows(
+                  mut context,
+                  interface_table,
+                  mut builder,
+                  place: target,
+                  sources: held.mut_sources,
+                  origin: origin,
+                )
+                hold_place(mut builder.held, target, own held)
+              }
+            }
+            Alias => {
+              read_uses(
+                mut context,
+                interface_table,
+                moves_analysis,
+                mut builder,
+                place_uses,
+                all_returned: false,
+              )
+              match value {
+                Operand(Borrow(place, ..)) =>
+                  mut builder.held.aliases.insert(local, place.copy())
+                _ => Panic.crash("compiler bug in Ownership: an alias local that holds no borrow")
+              }
+            }
+            Source(local: core_local, ..) => {
+              read_uses(
+                mut context,
+                interface_table,
+                moves_analysis,
+                mut builder,
+                place_uses: place_uses,
+                all_returned: false,
+              )
+              emit_mut_borrow_mutations(mut context, interface_table, mut builder, value, origin)
+              emit_bound_value(
+                mut context,
+                interface_table,
+                mut builder,
+                local,
+                core_local,
+                value,
+                origin,
+              )
+            }
+          }
+        } else {
+          read_uses(
+            mut context,
+            interface_table,
+            moves_analysis,
+            mut builder,
+            place_uses,
+            all_returned: false,
+          )
+          emit_mut_borrow_mutations(mut context, interface_table, mut builder, value, origin)
+          let resolved_target = resolve_alias(builder.held.aliases, target)
+          let target_type = find_place_type(
+            mut context,
+            interface_table,
+            declaration_table,
+            builder.held.aliases,
+            builder.body,
+            resolved_target,
+          )
+          let result = compute_rvalue_held(
+            mut context,
+            interface_table,
+            builder.held,
+            builder.carried_sources,
+            builder.body,
+            result_type: target_type,
+            value: value,
+          )
+          match track_place(builder.held.aliases, builder.body, resolved_target) {
+            Some(place) => {
+              emit_action(mut builder.written, Action.Assign(place: place.copy()), origin)
+              match value {
+                Operand(operand) if is_view_operand(
+                  mut context,
+                  interface_table,
+                  operand,
+                ) => {
+                  let replaces_root = place.steps.is_empty()
+                  emit_action(
+                    mut builder.written,
+                    Action.Store(
+                      place: own place,
+                      views: result.views.copy(),
+                      replaces_root: replaces_root,
+                    ),
+                    origin,
+                  )
+                }
+                _ => {}
+              }
+            }
+            None => hold_place(
+              mut builder.held,
+              mir.Place(root: resolved_target.root.copy(), projections: []),
+              value: own result,
+            )
+          }
+        }
+      }
+      Call(destination, call: called) => {
+        read_uses(
+          mut context,
+          interface_table,
+          moves_analysis,
+          mut builder,
+          place_uses,
+          all_returned: false,
+        )
+        emit_call(
+          mut context,
+          interface_table,
+          declaration_table,
+          member_table,
+          mut builder,
+          called,
+          origin,
+        )
+        if destination is Some(target) {
+          let mut_sources = match target.root {
+            Local(local) if target.projections.is_empty() && holds_mut(
+              mut context,
+              interface_table,
+              lookup_local_info(builder.body, local).local_type,
+            ) => list_call_mut_sources(
+              mut context,
+              interface_table,
+              declaration_table,
+              member_table,
+              builder.held,
+              builder.body,
+              call: called,
+            )
+            _ => []
+          }
+          let views = match target.root {
+            Local(local) if target.projections.is_empty() && may_be_view(
+              mut context,
+              interface_table,
+              lookup_local_info(builder.body, local).local_type,
+            ) => list_result_views(
+              mut context,
+              interface_table,
+              declaration_table,
+              member_table,
+              builder.held,
+              builder.body,
+              call: called,
+            )
+            _ => []
+          }
+          let held = Held(
+            views: own views,
+            mut_sources: own mut_sources,
+          )
+          record_temporary_views(
+            mut context,
+            interface_table,
+            mut builder,
+            place: target,
+            held: held,
+            origin: origin,
+          )
+          record_bound_mut_borrows(
+            mut context,
+            interface_table,
+            mut builder,
+            place: target,
+            sources: held.mut_sources,
+            origin: origin,
+          )
+          hold_place(mut builder.held, target, own held)
+        }
+      }
+      Assert(..) | Echo(_) =>
+        read_uses(
+          mut context,
+          interface_table,
+          moves_analysis,
+          mut builder,
+          place_uses,
+          all_returned: false,
+        )
+      LoanStart(loan, borrowed, mode, duration) => {
+        let lender = resolve_lender(duration)
+        let loans = list_loans(
+          mut context,
+          interface_table,
+          builder.held,
+          builder.body,
+          borrowed,
+          mode,
+          lender,
+        )
+        emit_action(mut builder.written, Action.StartLoan(loan: loan, loans: own loans), origin)
+        if duration is LoopBody {
+          mut builder.loop_body_starts.insert(builder.position.block, builder.position.index + 1)
+        }
+      }
+      LoanEnd(loans) => emit_action(mut builder.written, Action.EndLoans(loans: loans.copy()), origin)
+    }
+  }
+}
+
+fn emit_pull(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  builder: mut ActionsBuilder,
+  iteration: mir.Iteration,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  match iteration {
+    Pull(cursor, next, ..) => {
+      match track_place(builder.held.aliases, builder.body, cursor) {
+        Some(tracked) => {
+          let modified = match find_place_type(
+            mut context,
+            interface_table,
+            declaration_table,
+            builder.held.aliases,
+            builder.body,
+            cursor,
+          ) {
+            Some(cursor_type) => match list_modified_parts(
+              mut context,
+              interface_table,
+              declaration_table,
+              member_table,
+              target_callee: next,
+              position: 0,
+              argument_type: cursor_type,
+              place: tracked,
+            ) {
+              Some(parts) => extract_modified_places(own parts)
+              None => [tracked.copy()]
+            }
+            None => [tracked.copy()]
+          }
+          emit_action(
+            mut builder.written,
+            Action.Mutate(place: own tracked, modified: own modified),
+            origin,
+          )
+        }
+        None => {}
+      }
+    }
+    Range(..) => {}
+  }
+}
+
+fn emit_return_value(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  moves_analysis: moves.Analysis,
+  builder: mut ActionsBuilder,
+  returns_to_caller: Bool,
+  has_views_clause: Bool,
+  place_uses: List[moves.Use],
+  origin: core.Origin,
+  returned_value: Option[mir.Operand],
+)
+  uses Panic, RunForever
+{
+  for use_entry in place_uses {
+    let is_returned = match use_entry.operand {
+      Some(Use(place, ..)) => !is_temporary_place(builder.held.aliases, builder.body, place)
+      _ => false
+    }
+    evaluate_use(
+      mut context,
+      interface_table,
+      moves_analysis,
+      mut builder,
+      is_returned,
+      use_entry,
+    )
+  }
+  if returned_value is Some(value) {
+    emit_mut_borrow_operand(mut builder, value)
+    if (returns_to_caller || has_views_clause) && find_operand_type(value) is Some(type_value) {
+      if may_be_view(mut context, interface_table, type_value) {
+        let views = list_operand_views(
+          mut context,
+          interface_table,
+          builder.held,
+          builder.body,
+          value,
+        )
+        emit_action(mut builder.written, Action.ReturnView(views: own views), origin)
+      }
+      if returns_to_caller && holds_mut(mut context, interface_table, type_value) {
+        let sources = list_operand_mut_sources(
+          mut context,
+          interface_table,
+          builder.held.aliases,
+          builder.body,
+          value,
+        )
+        emit_action(mut builder.written, Action.ReturnMutBorrow(sources: own sources), origin)
+      }
+    }
+  }
+}
+
+fn emit_terminator(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  moves_analysis: moves.Analysis,
+  builder: mut ActionsBuilder,
+  returns_to_caller: Bool,
+  has_views_clause: Bool,
+  basic: mir.BasicBlock,
+)
+  uses Panic, RunForever
+{
+  let origin = basic.terminator_origin
+  let place_uses = moves.list_terminator_uses(moves_analysis, basic)
+  match basic.terminator {
+    Branch(..) => read_uses(
+      mut context,
+      interface_table,
+      moves_analysis,
+      mut builder,
+      place_uses,
+      all_returned: false,
+    )
+    For(head) => {
+      let part_place = mir.Place(root: mir.Root.Local(local: head.part), projections: [])
+      match head.iteration {
+        Range(..) => read_uses(
+          mut context,
+          interface_table,
+          moves_analysis,
+          mut builder,
+          place_uses,
+          all_returned: false,
+        )
+        Pull(cursor, ..) => {
+          emit_pull(
+            mut context,
+            interface_table,
+            declaration_table,
+            member_table,
+            mut builder,
+            head.iteration,
+            origin,
+          )
+          let views = list_copy_views(
+            mut context,
+            interface_table,
+            builder.held,
+            builder.body,
+            place: cursor,
+          )
+          hold_place(mut builder.held, part_place, Held(own views))
+        }
+      }
+    }
+    Return(value) => emit_return_value(
+      mut context,
+      interface_table,
+      moves_analysis,
+      mut builder,
+      returns_to_caller,
+      has_views_clause,
+      place_uses,
+      origin,
+      value,
+    )
+    Cancel(returned, ..) => {
+      let returned_operand = match returned {
+        Some(cancel_return) => Some(cancel_return.value.copy())
+        None => None
+      }
+      emit_return_value(
+        mut context,
+        interface_table,
+        moves_analysis,
+        mut builder,
+        returns_to_caller,
+        has_views_clause,
+        place_uses,
+        origin,
+        returned_operand,
+      )
+    }
+    IterationEnd(loop_block) => {
+      let iteration = mir.read_loop_head(builder.body, loop_block).iteration.copy()
+      emit_pull(
+        mut context,
+        interface_table,
+        declaration_table,
+        member_table,
+        mut builder,
+        iteration,
+        origin,
+      )
+    }
+    Join(..) | Goto(_) | Fork(..) | Unreachable | WrittenUnreachable | Todo => {}
+  }
+}
+
+fn list_positions(
+  shape: List[UInt64],
+  blocks: List[UInt64],
+  loop_start_block: Option[UInt64],
+  loop_start_index: Option[UInt64],
+) -> List[Position] {
+  let ordered_blocks = blocks.sorted_unique()
+  var positions: List[Position] = []
+  for block in ordered_blocks {
+    if block < shape.length() {
+      let first: UInt64 = match loop_start_block, loop_start_index {
+        Some(target_block), Some(start_index) if block == target_block => start_index
+        _, _ => 0
+      }
+      if first < shape[block] {
+        for index in first..shape[block] {
+          mut positions.push(Position(block: block, index: index))
+        }
+      }
+    }
+  }
+  positions
+}
+
+fn build_body_actions(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  moves_analysis: moves.Analysis,
+  body: mir.GraphBody,
+  returns_to_caller: Bool,
+  has_views_clause: Bool,
+) -> BodyActions
+  uses Panic, RunForever
+{
+  let captured: List[core.Local] = body.captures.filter_map(fn(local) {
+    match body.locals[local].kind {
+      Source(local: core_local, mode: Read | Own, ..) => Some(core_local.copy())
+      Source(mode: Mut, ..) | Temporary | Alias => None
+    }
+  })
+  let modifying_functions: List[core.Local] = body.locals.filter_map(fn(info) {
+    match info.kind {
+      Source(local: core_local, ..) if types.may_modify_captures(info.local_type) => Some(core_local.copy())
+      Source(..) | Temporary | Alias => None
+    }
+  })
+  var builder = ActionsBuilder(
+    body: body,
+    captured: own captured,
+    modifying_functions: own modifying_functions,
+    held: HeldLocals(values: Map.with_capacity(32), aliases: Map.with_capacity(8)),
+    carried_sources: Map.with_capacity(16),
+    returned_temporaries: list_returned_temporaries(body),
+    loop_body_starts: Map.with_capacity(4),
+    unassigned_locals: [],
+    position: Position(block: 0, index: 0),
+    written: [],
+  )
+  var shape: List[UInt64] = []
+  var steps: List[List[List[ActionStep]]] = []
+  for block, basic in body.blocks.enumerate() {
+    let count = basic.statements.length() + 1
+    mut shape.push(count)
+    var block_steps: List[List[ActionStep]] = []
+    for index, basic_statement in basic.statements.enumerate() {
+      builder.position = Position(block: block, index: index)
+      emit_statement(
+        mut context,
+        interface_table,
+        declaration_table,
+        member_table,
+        moves_analysis,
+        mut builder,
+        basic_statement,
+      )
+      mut block_steps.push(own builder.written)
+      builder.written = []
+    }
+    builder.position = Position(block: block, index: basic.statements.length())
+    emit_terminator(
+      mut context,
+      interface_table,
+      declaration_table,
+      member_table,
+      moves_analysis,
+      mut builder,
+      returns_to_caller,
+      has_views_clause,
+      basic,
+    )
+    mut block_steps.push(own builder.written)
+    builder.written = []
+    mut steps.push(own block_steps)
+  }
+  var fork_join_blocks: List[ForkJoinBlock] = []
+  for basic in body.blocks {
+    match basic.terminator {
+      Fork(branches, ..) => {
+        let branch_positions = branches.map(fn(branch) {
+          list_positions(shape, branch.blocks, loop_start_block: None, loop_start_index: None)
+        })
+        mut fork_join_blocks.push(ForkJoinBlock(branches: own branch_positions))
+      }
+      _ => {}
+    }
+  }
+  var fork_join_loops: List[ForkJoinLoop] = []
+  for loop_block, basic in body.blocks.enumerate() {
+    match basic.terminator {
+      For(head) => match head.loop.schedule {
+        Concurrent => {
+          let raw_positions = list_positions(
+            shape,
+            head.blocks,
+            loop_start_block: Some(head.body),
+            loop_start_index: builder.loop_body_starts.get(head.body),
+          )
+          let loop_positions = raw_positions.filter(fn(pos) {
+            let is_term = pos.block < body.blocks.length()
+              && pos.index == body.blocks[pos.block].statements.length()
+            let ends_this_loop = is_term
+              && mir.find_iteration_loop(body.blocks[pos.block].terminator) == Some(loop_block)
+            !ends_this_loop
+          })
+          let pattern_locals: List[core.Local] = if head.body < body.blocks.length() {
+            body.blocks[head.body].statements.filter_map(fn(statement) {
+              match statement.kind {
+                Basic(Live(local)) => find_core_local(builder.body, local)
+                Basic(_) | ProvideStart(..) | ProvideEnd | Drop(_) | DropVariantStorage(..) => None
+              }
+            })
+          } else {
+            []
+          }
+          var temporaries: List[UInt64] = []
+          for inside_block in head.blocks {
+            if inside_block < body.blocks.length() {
+              for statement in body.blocks[inside_block].statements {
+                for path in moves.list_initialized_by(statement) {
+                  if lookup_local_info(builder.body, path.local).kind is Temporary {
+                    mut temporaries.push(path.local)
+                  }
+                }
+              }
+            }
+          }
+          mut fork_join_loops.push(
+            ForkJoinLoop(
+              body: own loop_positions,
+              pattern_locals: own pattern_locals,
+              temporaries: own temporaries,
+            ),
+          )
+        }
+        Sequential => {}
+      }
+      _ => {}
+    }
+  }
+  BodyActions(
+    steps: own steps,
+    fork_join_blocks: own fork_join_blocks,
+    fork_join_loops: own fork_join_loops,
+  )
+}

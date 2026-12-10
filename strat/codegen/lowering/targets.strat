@@ -1,0 +1,598 @@
+use codegen.builtin_records
+use codegen.convention
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.storage
+use standard.math
+use standard_library.well_known
+use support.language
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type CapabilityMethodSlot(slot: UInt64, signature: view types.Signature)
+
+type CallArgument(mode: language.Mode, argument_type: ground.Type, place: lowered.Place)
+
+type ListParts(field: types.FieldIndex, storage_type: ground.Type, element_type: ground.Type)
+
+type LiteralValue =
+  | IntegerValue(value: math.BigInteger)
+  | FloatValue(value: Float64)
+
+type ProvidedCapabilityEntry(
+  capability_definition: names.DefinitionId,
+  impl_definition: names.DefinitionId,
+  arguments: types.Substitution,
+)
+
+fn pass_argument(
+  moved: mut Set[lowered.Place],
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  mode: language.Mode,
+  type_value: ground.Type,
+  place: lowered.Place,
+) -> Option[lowered.Operand]
+  uses Panic, RunForever
+{
+  let classified = convention.classify_parameter(mut layout_env, mode, type_value)
+  match classified {
+    None => None
+    Some(Pointer(..)) if mode is Own => {
+      let _ = move_place(mut moved, place)
+      Some(lowered.Operand.MovedAddress(place: place.copy()))
+    }
+    Some(Pointer(is_writable, ..)) =>
+      Some(lowered.Operand.Address(place: place.copy(), is_writable: is_writable))
+    Some(_) => match mode {
+      Own => Some(
+        make_owned_operand(mut moved, mut cache, layout_env, place, type_value),
+      )
+      Read | Mut => Some(lowered.Operand.Copy(place: place.copy()))
+    }
+  }
+}
+
+fn lookup_capability_method(
+  interface_table: interface.InterfaceTable,
+  capability_definition: names.DefinitionId,
+  method: names.DefinitionId,
+) -> CapabilityMethodSlot
+  uses Panic
+{
+  let methods = interface.read_trait_interface(interface_table, capability_definition).methods
+  match methods.find_index(fn(declared) { declared.method_definition == method }) {
+    Some(slot) => CapabilityMethodSlot(slot, signature: interface.read_method_signature(interface_table, method))
+    None => Panic.crash("Lower: ${capability_definition} has no method ${method}")
+  }
+}
+
+fn lookup_well_known_capability_method(
+  interface_table: interface.InterfaceTable,
+  method: well_known.Method,
+) -> CapabilityMethodSlot
+  uses Panic
+{
+  let location = well_known.locate_method(method)
+  lookup_capability_method(
+    interface_table,
+    names.make_well_known_id(location.owner),
+    names.make_well_known_method_id(method),
+  )
+}
+
+fn make_entry_signature(
+  context: LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  signature: types.Signature,
+) -> CSignatureResult
+  uses Panic, RunForever
+{
+  let entry = make_c_signature(
+    context,
+    mut layout_env,
+    types.Substitution.default(),
+    list_interface_parameters(receiver: None, parameters: signature.parameters),
+    output: signature.output,
+  )
+  var params: List[lowered.Type] = [convention.evidence()]
+  mut params.append(own entry.signature.parameters)
+  CSignatureResult(
+    signature: lowered.Signature(
+      parameters: own params,
+      result: own entry.signature.result,
+      returns: entry.signature.returns,
+    ),
+    call_result: own entry.call_result,
+  )
+}
+
+fn extend_evidence(
+  builder: mut emit_c.IrBuilder,
+  site: Option[lowered.Site],
+  capability_definition: names.DefinitionId,
+  evidence: lowered.Operand,
+) -> lowered.Operand
+  uses Panic
+{
+  match site {
+    Some(resolved_site) if capability_definition == panic_capability() => {
+      let link = mut builder.allocate_local(lowered.Type.Trace)
+      mut builder.emit(
+        lowered.Statement.Call(
+          target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.TraceLink),
+          arguments: [
+            lowered.Operand.Address(place: lowered.make_local_place(link), is_writable: true),
+            lowered.Operand.Constant(constant: lowered.Constant.Site(site: resolved_site)),
+            evidence.copy(),
+          ],
+          result: lowered.Destination.Discarded,
+        ),
+      )
+      lowered.Operand.Address(place: lowered.make_local_place(link), is_writable: false)
+    }
+    _ => evidence.copy()
+  }
+}
+
+fn lower_implementation_evidence(
+  context: LoweringContext,
+  evidence: List[EvidenceEntry],
+  builder: mut emit_c.IrBuilder,
+  impl_definition: names.DefinitionId,
+  type_arguments: List[ground.Argument],
+  implementation: lowered.Operand,
+  site: Option[lowered.Site],
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  let impl_uses = interface.read_impl_interface(context.interface_table, impl_definition).uses
+  let captured_capabilities = list_evidence(
+    context,
+    types.Substitution.default(),
+    capabilities: impl_uses,
+  )
+  var outer: List[lowered.Operand] = List.with_capacity(captured_capabilities.length())
+  for captured in captured_capabilities {
+    match find_evidence_entry(evidence, capability_definition: captured) {
+      Some(operand) => mut outer.push(
+        extend_evidence(mut builder, site, capability_definition: captured, evidence: operand),
+      )
+      None => Panic.crash("Lower: no evidence for ${context.declaration_table.show(captured)} here")
+    }
+  }
+  let slot = mut builder.allocate_local(lowered.Type.Evidence(count: outer.length()))
+  var fill_args: List[lowered.Operand] = [
+    lowered.Operand.Address(place: lowered.make_local_place(slot), is_writable: true),
+    implementation.copy(),
+    lowered.Operand.Constant(
+      constant: lowered.Constant.SymbolAddress(
+        item: lowered.Item.Table(
+          table: lowered.ItemTable.ImplTable(
+            impl: impl_definition,
+            type_arguments: type_arguments.copy(),
+          ),
+        ),
+      ),
+    ),
+  ]
+  mut fill_args.append(own outer)
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.EvidenceFill),
+      arguments: own fill_args,
+      result: lowered.Destination.Discarded,
+    ),
+  )
+  lowered.Operand.Address(place: lowered.make_local_place(slot), is_writable: false)
+}
+
+fn lookup_evidence(
+  context: LoweringContext,
+  evidence: List[EvidenceEntry],
+  code: CodeInfo,
+  frame: Frame,
+  builder: mut emit_c.IrBuilder,
+  capability_definition: names.DefinitionId,
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  match find_evidence_entry(evidence, capability_definition) {
+    Some(operand) => operand
+    None => match code.enclosing_impl {
+      Some(impl_definition) => {
+        let impl_interface = interface.read_impl_interface(context.interface_table, impl_definition)
+        if impl_interface.trait.trait_definition == capability_definition {
+          let implementation = match frame.self_place {
+            Some(self_place) =>
+              lowered.Operand.Address(place: self_place.copy(), is_writable: true)
+            None => Panic.crash("Lower: no evidence for ${context.declaration_table.show(capability_definition)} here")
+          }
+          var type_arguments: List[ground.Argument] = []
+          for generic in impl_interface.impl_generics {
+            match types.find_argument(generic.generic, code.substitution) {
+              Some(argument) => mut type_arguments.push(
+                ground_argument_in(context, types.Substitution.default(), argument),
+              )
+              None => Panic.crash("Lower: an unbound parameter of ${context.declaration_table.show(impl_definition)}")
+            }
+          }
+          lower_implementation_evidence(
+            context,
+            evidence,
+            mut builder,
+            impl_definition,
+            type_arguments,
+            implementation,
+            site: None,
+          )
+        } else {
+          Panic.crash("Lower: no evidence for ${context.declaration_table.show(capability_definition)} here")
+        }
+      }
+      None => Panic.crash("Lower: no evidence for ${context.declaration_table.show(capability_definition)} here")
+    }
+  }
+}
+
+fn pass_evidence(
+  context: LoweringContext,
+  evidence: List[EvidenceEntry],
+  code: CodeInfo,
+  frame: Frame,
+  builder: mut emit_c.IrBuilder,
+  site: Option[lowered.Site],
+  capability_definition: names.DefinitionId,
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  let capability_evidence = lookup_evidence(context, evidence, code, frame, mut builder, capability_definition)
+  extend_evidence(mut builder, site, capability_definition, capability_evidence)
+}
+
+fn pass_capabilities(
+  context: LoweringContext,
+  evidence: List[EvidenceEntry],
+  code: CodeInfo,
+  frame: Frame,
+  builder: mut emit_c.IrBuilder,
+  site: Option[lowered.Site],
+  capabilities: List[names.DefinitionId],
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  if capabilities.is_empty() {
+    return lowered.Operand.Constant(constant: lowered.Constant.Null)
+  }
+  let table = mut builder.allocate_local(
+    lowered.Type.Capabilities(count: capabilities.length()),
+  )
+  var args: List[lowered.Operand] = [
+    lowered.Operand.Address(place: lowered.make_local_place(table), is_writable: true),
+  ]
+  for capability_definition in capabilities {
+    mut args.push(
+      lowered.Operand.Constant(
+        constant: lowered.Constant.Capability(capability_definition),
+      ),
+    )
+    mut args.push(
+      pass_evidence(context, evidence, code, frame, mut builder, site, capability_definition),
+    )
+  }
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.CapabilitiesFill),
+      arguments: own args,
+      result: lowered.Destination.Discarded,
+    ),
+  )
+  lowered.Operand.Address(place: lowered.make_local_place(table), is_writable: false)
+}
+
+fn lacks_assumed_evidence(
+  code: CodeInfo,
+  evidence: List[EvidenceEntry],
+  capability_definition: names.DefinitionId,
+) -> Bool {
+  code.assumed.contains(capability_definition)
+    && find_evidence_entry(evidence, capability_definition) is None
+}
+
+fn is_unreachable_call(
+  evidence: List[EvidenceEntry],
+  code: CodeInfo,
+  capabilities: List[names.DefinitionId],
+) -> Bool {
+  capabilities.any(fn(capability_definition) { lacks_assumed_evidence(code, evidence, capability_definition) })
+}
+
+fn lower_indirect_call(
+  context: LoweringContext,
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  function_type: ground.FunctionType,
+  value: lowered.Place,
+  site: Option[lowered.Site],
+  places: List[lowered.Place],
+  destination: lowered.Place,
+)
+  uses Panic, RunForever
+{
+  if is_unreachable_call(state.evidence, state.code, function_type.used_capabilities) {
+    emit_unreachable_block(mut builder)
+    return
+  }
+  var passed: List[lowered.Operand] = []
+  require_equal_lengths(function_type.parameters.length(), places.length())
+  let count = function_type.parameters.length()
+  for index in 0..count {
+    let param = function_type.parameters[index]
+    match pass_argument(
+      mut state.moved,
+      mut cache,
+      mut layout_env,
+      param.mode,
+      param.value,
+      places[index],
+    ) {
+      Some(operand) => mut passed.push(own operand)
+      None => {}
+    }
+  }
+  mut passed.push(
+    pass_capabilities(
+      context,
+      state.evidence,
+      state.code,
+      state.frame,
+      mut builder,
+      site,
+      function_type.used_capabilities,
+    ),
+  )
+  let signature = convention.make_function_value_signature(mut layout_env, function_type)
+  let call_result = convention.classify_result(mut layout_env, function_type.return_type)
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: lowered.Target.Indirect(
+        code: lowered.Operand.Copy(place: builtin_records.project_function_code(value)),
+        environment: lowered.Operand.Copy(place: builtin_records.project_function_environment(value)),
+        signature: own signature,
+      ),
+      arguments: own passed,
+      result: convention.make_destination(call_result, destination.copy()),
+    ),
+  )
+  if function_type.return_type is Never {
+    emit_unreachable_block(mut builder)
+  }
+}
+
+fn lower_provided_evidence(
+  context: LoweringContext,
+  evidence: List[EvidenceEntry],
+  code: CodeInfo,
+  builder: mut emit_c.IrBuilder,
+  implementation: lowered.Operand,
+  site: Option[lowered.Site],
+  provides: List[ProvidedCapabilityEntry],
+) -> List[EvidenceEntry]
+  uses Panic, RunForever
+{
+  var entries: List[EvidenceEntry] = List.with_capacity(provides.length())
+  for provided in provides {
+    let impl_generics = interface.read_impl_interface(context.interface_table, provided.impl_definition).impl_generics
+    var type_arguments: List[ground.Argument] = []
+    for generic in impl_generics {
+      match types.find_argument(generic.generic, substitution: provided.arguments) {
+        Some(argument) => mut type_arguments.push(ground_argument_in(context, code.substitution, argument))
+        None => Panic.crash("Lower: an unbound parameter of ${context.declaration_table.show(provided.impl_definition)}")
+      }
+    }
+    let provided_evidence = lower_implementation_evidence(
+      context,
+      evidence,
+      mut builder,
+      provided.impl_definition,
+      type_arguments,
+      implementation,
+      site,
+    )
+    mut entries.push(
+      EvidenceEntry(capability_definition: provided.capability_definition, operand: own provided_evidence),
+    )
+  }
+  entries
+}
+
+fn lower_item_call(
+  context: LoweringContext,
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  item: lowered.Item,
+  signature: types.Signature,
+  substitution: types.Substitution,
+  arguments: List[CallArgument],
+  destination: lowered.Place,
+  site: Option[lowered.Site],
+)
+  uses Panic, RunForever
+{
+  let resolved_item = match item {
+    Code(definition, instantiation, assumed) if assumed.is_empty() => {
+      let missing_assumed = list_conditional_evidence(context, substitution, signature.uses).filter(
+        fn(capability_definition) { find_evidence_entry(state.evidence, capability_definition) is None },
+      )
+      lowered.Item.Code(definition, instantiation: instantiation.copy(), assumed: own missing_assumed)
+    }
+    _ => item.copy()
+  }
+  let effective_uses = match resolved_item {
+    Code(assumed, ..) => remove_assumed(context, substitution, assumed, signature.uses)
+    _ => signature.uses.copy()
+  }
+  let evidence_capabilities = list_evidence(context, substitution, capabilities: effective_uses)
+  if is_unreachable_call(state.evidence, state.code, evidence_capabilities) {
+    emit_unreachable_block(mut builder)
+    return
+  }
+  let c_sig_result = make_c_signature(
+    context,
+    mut layout_env,
+    substitution,
+    list_interface_parameters(signature.receiver, signature.parameters),
+    used_capabilities: effective_uses,
+    output: signature.output,
+  )
+  var call_args: List[lowered.Operand] = []
+  for arg in arguments {
+    match pass_argument(
+      mut state.moved,
+      mut cache,
+      mut layout_env,
+      arg.mode,
+      arg.argument_type,
+      arg.place,
+    ) {
+      Some(operand) => mut call_args.push(own operand)
+      None => {}
+    }
+  }
+  for capability_definition in evidence_capabilities {
+    mut call_args.push(
+      pass_evidence(context, state.evidence, state.code, state.frame, mut builder, site, capability_definition),
+    )
+  }
+  let returns = c_sig_result.signature.returns
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: lowered.Target.Direct(
+        function_ref: lowered.FunctionRef.Item(item: own resolved_item),
+        signature: own c_sig_result.signature,
+      ),
+      arguments: own call_args,
+      result: convention.make_destination(c_sig_result.call_result, destination.copy()),
+    ),
+  )
+  if !returns {
+    emit_unreachable_block(mut builder)
+  }
+}
+
+fn lower_literal(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  literal: LiteralValue,
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  let scalar = classify_scalar(mut layout_env, type_value)
+  match literal, scalar {
+    IntegerValue(value), Integer(integer) => make_int_constant(integer, value)
+    IntegerValue(value), Character => match UInt64.try_from(value.copy()) {
+      Ok(cp) => lowered.Operand.Constant(
+        constant: lowered.Constant.Character(code_point: UInt32.from_integer(cp)),
+      )
+      Err(_) => Panic.crash("Lower: character literal out of range")
+    }
+    FloatValue(value), Float64 => lowered.Operand.Constant(
+      constant: lowered.Constant.Float64(bits: value.to_bits().to_signed_bits()),
+    )
+    FloatValue(value), Float32 => lowered.Operand.Constant(
+      constant: lowered.Constant.Float32(bits: value.to_float32().to_bits().to_signed_bits()),
+    )
+    _, _ => Panic.crash("Lower: a literal of type ${ground.show_unnamed(type_value)}")
+  }
+}
+
+fn make_static_literal(
+  context: LoweringContext,
+  type_value: ground.Type,
+  literal: language.Literal,
+) -> lowered.StaticValue
+  uses Panic, RunForever
+{
+  match storage.find_storage_element(type_value) {
+    Some(element) => {
+      let elements: List[lowered.StaticValue] = match literal {
+        Text(text) => text.bytes().map(fn(byte) {
+          lowered.StaticValue.StaticScalar(
+            constant: lowered.Constant.Integer(
+              integer: memory_layout.IntegerType.UInt8,
+              value: math.BigInteger.from(byte),
+            ),
+          )
+        })
+        Elements(items) => items.map(fn(item) {
+          make_static_literal(context, type_value: element, literal: item)
+        })
+      }
+      let capacity = elements.length()
+      lowered.StaticValue.StaticStorage(
+        element: element.copy(),
+        elements: own elements,
+        capacity: capacity,
+      )
+    }
+    None => match compute_shape_in(context, type_value) {
+      Record(fields) if fields.length() == 1 => match fields[0].member {
+        Typed(part_type) => lowered.StaticValue.StaticConstruct(
+          variant: None,
+          fields: [
+            lowered.StaticField(
+              field: fields[0].field,
+              value: make_static_literal(context, part_type, literal),
+            ),
+          ],
+        )
+        Raw(_) => Panic.crash("Lower: a literal of type ${ground.to_string(context.declaration_table, type_value)}")
+      }
+      _ => Panic.crash("Lower: a literal of type ${ground.to_string(context.declaration_table, type_value)}")
+    }
+  }
+}
+
+fn read_list_parts(context: LoweringContext, type_value: ground.Type) -> ListParts
+  uses Panic, RunForever
+{
+  match compute_shape_in(context, type_value) {
+    Record(fields) if fields.length() == 1 => match fields[0].member {
+      Typed(storage_type) => match storage.find_storage_element(storage_type) {
+        Some(element_type) => ListParts(
+          field: fields[0].field,
+          storage_type: storage_type.copy(),
+          element_type: element_type.copy(),
+        )
+        None => Panic.crash("Lower: ${ground.to_string(context.declaration_table, type_value)} is not a list")
+      }
+      Raw(_) => Panic.crash("Lower: ${ground.to_string(context.declaration_table, type_value)} is not a list")
+    }
+    _ => Panic.crash("Lower: ${ground.to_string(context.declaration_table, type_value)} is not a list")
+  }
+}
+
+fn make_constant_item(
+  context: LoweringContext,
+  code: CodeInfo,
+  constant: names.DefinitionId,
+  substitution: types.Substitution,
+) -> lowered.Item
+  uses Panic, RunForever
+{
+  let combined = types.substitute_substitution(code.substitution, inner: substitution)
+  let arguments = types.list_arguments(combined).map(fn(binding) {
+    lowered.ParameterArgument(
+      parameter: binding.parameter,
+      argument: ground_argument_in(context, types.Substitution.default(), binding.argument),
+    )
+  })
+  lowered.Item.Constant(constant, arguments: own arguments)
+}

@@ -1,0 +1,165 @@
+use codegen.ground
+use codegen.memory_layout
+use standard_library.libc
+use support.path
+use support.source
+use syntax
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type IndirectVariant(owner: ground.Type, variant: types.VariantIndex)
+  derives Equal, Hash
+
+fn list_field_types(fields: List[memory_layout.FieldShape]) -> List[ground.Type] {
+  var field_types: List[ground.Type] = []
+  for field in fields {
+    if field.member is Typed(type_value) {
+      mut field_types.push(type_value.copy())
+    }
+  }
+  field_types
+}
+
+fn contains_in_place(
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  interface_table: interface.InterfaceTable,
+  field_types: List[ground.Type],
+  target: ground.Type,
+  made_direct: List[IndirectVariant],
+) -> Bool
+  uses Panic, RunForever
+{
+  var pending = field_types.copy()
+  var visited: Set[ground.Type] = Set.with_capacity(16)
+  while mut pending.pop() is Some(current) {
+    if current == target {
+      return true
+    }
+    if !mut visited.insert_new(current.copy()) {
+      continue
+    }
+    match compute_shape_with_empty_todo_types(declaration_table, member_table, interface_table, current) {
+      Record(fields) => mut pending.append(list_field_types(fields))
+      Sum(variants) =>
+        for variant in variants {
+          if !variant.is_indirect || made_direct.contains(IndirectVariant(owner: current.copy(), variant: variant.variant)) {
+            mut pending.append(list_field_types(variant.fields))
+          }
+        }
+      Array(element, ..) => mut pending.push(own element)
+      Scalar(_) | ViewOf(_) => {}
+    }
+  }
+  false
+}
+
+fn make_direct(variants: List[memory_layout.VariantShape], direct_variant: types.VariantIndex) -> memory_layout.Shape {
+  let direct_variants = variants.map(fn(variant) {
+    if variant.variant == direct_variant {
+      variant.copy() with (is_indirect: false)
+    } else {
+      variant.copy()
+    }
+  })
+  memory_layout.Shape.Sum(variants: own direct_variants)
+}
+
+type LocatedVariant(name: String, name_span: source.Span, keyword_edit: Edit)
+
+fn locate_variant(
+  file_table: names.FileTable,
+  type_definition: names.DefinitionId,
+  body: syntax.TypeBody,
+  variant: types.VariantIndex,
+) -> Option[LocatedVariant]
+  uses Panic
+{
+  let Variants(variants) = body else {
+    return None
+  }
+  let written = variants.get(variant.index)?
+  let name_span = file_table.locate(type_definition, node: written.syntax.name.id)
+  let variant_span = file_table.locate(type_definition, node: written.id)
+  Some(
+    LocatedVariant(
+      name: written.syntax.name.syntax.text.copy(),
+      name_span: name_span,
+      keyword_edit: Edit(span: source.make_span(variant_span.start, stop: name_span.start), replacement: ""),
+    ),
+  )
+}
+
+public fn check_indirect_variants(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  interface_table: interface.InterfaceTable,
+  system: libc.System,
+  layouts: mut memory_layout.LayoutEnvironment,
+  packages: List[path.Package],
+) -> List[Finding]
+  uses Panic, RunForever
+{
+  var findings: List[Finding] = []
+  var reported: List[IndirectVariant] = []
+  for type_definition in list_written_definitions(declaration_table, packages) {
+    let TypeDefinition(generics, body, ..) = file_table.read_definition(type_definition).syntax else {
+      continue
+    }
+    if !generics.is_empty() {
+      continue
+    }
+    let type_value = ground.Type.Declared(definition: type_definition, arguments: [])
+    let Sum(variants) = compute_shape_with_empty_todo_types(
+      declaration_table,
+      member_table,
+      interface_table,
+      type_value,
+    ) else {
+      continue
+    }
+    for variant in variants {
+      if !variant.is_indirect {
+        continue
+      }
+      let field_types = list_field_types(variant.fields)
+      if contains_in_place(declaration_table, member_table, interface_table, field_types, target: type_value, made_direct: reported) {
+        continue
+      }
+      let indirect_size = mut layouts.size_of(type_value)
+      let direct_shape = make_direct(variants, direct_variant: variant.variant)
+      var direct_layouts = memory_layout.LayoutEnvironment.create(
+        system,
+        compute_shape: fn(shaped) {
+          if shaped == type_value {
+            direct_shape.copy()
+          } else {
+            compute_shape_with_empty_todo_types(declaration_table, member_table, interface_table, shaped)
+          }
+        },
+      )
+      let direct_size = mut direct_layouts.size_of(type_value)
+      if direct_size > indirect_size {
+        continue
+      }
+      let Some(located) = locate_variant(file_table, type_definition, body, variant: variant.variant) else {
+        continue
+      }
+      mut reported.push(IndirectVariant(owner: type_value.copy(), variant: variant.variant))
+      let shown_type = declaration_table.show(type_definition)
+      mut findings.push(
+        Finding(
+          lint: Lint.NeedlessIndirect,
+          source_path: read_source_path(file_table, declaration_table, type_definition),
+          message: "`indirect` on `${located.name}` does not make `${shown_type}` smaller: ${indirect_size} bytes with it, ${direct_size} without",
+          primary: Label(span: located.name_span, text: ""),
+          secondary: [],
+          edits: [located.keyword_edit.copy()],
+        ),
+      )
+    }
+  }
+  findings
+}

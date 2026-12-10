@@ -1,0 +1,475 @@
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.storage
+use standard.binary
+use standard.math
+use support.language
+use type_checker.names
+use type_checker.types
+
+let variant_index_integer: memory_layout.IntegerType = memory_layout.IntegerType.UInt32
+
+fn emit_encode_call(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  output: lowered.Operand,
+  type_value: ground.Type,
+  place: lowered.Place,
+)
+  uses Panic, RunForever
+{
+  if !mut layout_env.has_zero_size(type_value) {
+    let signature = make_writer_signature(mut layout_env, type_value)
+    let arguments = list_writer_arguments(mut layout_env, type_value, place, output)
+    mut builder.emit(
+      lowered.Statement.Call(
+        target: lowered.Target.Direct(
+          function_ref: lowered.FunctionRef.Item(
+            item: lowered.Item.Encode(type: type_value.copy()),
+          ),
+          signature: own signature,
+        ),
+        arguments: own arguments,
+        result: lowered.Destination.Discarded,
+      ),
+    )
+  }
+}
+
+fn append_encoded_bytes(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  output: lowered.Operand,
+  place: lowered.Place,
+  size: UInt64,
+)
+  uses Panic, RunForever
+{
+  let byte_type = ground.make_primitive(language.Primitive.UInt8)
+  let first = mut builder.allocate_local(
+    lowered.Type.Raw(
+      scalar: memory_layout.Scalar.Pointer(
+        pointee: memory_layout.Pointee.Data(target: byte_type.copy()),
+      ),
+    ),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: lowered.make_local_place(first),
+      rvalue: lowered.Rvalue.Convert(
+        operand: lowered.Operand.Address(place: place.copy(), is_writable: false),
+        scalar: memory_layout.Scalar.Pointer(
+          pointee: memory_layout.Pointee.Data(target: own byte_type),
+        ),
+      ),
+    ),
+  )
+  emit_write_bytes_call(
+    mut layout_env,
+    mut builder,
+    output,
+    writer: RuntimeCallee.WritingAppend,
+    buffer: lowered.Operand.Copy(place: lowered.make_local_place(first)),
+    length: lowered.make_uint64_constant(size),
+  )
+}
+
+fn encode_fields(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  output: lowered.Operand,
+  place: lowered.Place,
+  variant: Option[types.VariantIndex],
+  fields: List[memory_layout.FieldShape],
+)
+  uses Panic, RunForever
+{
+  for field in fields {
+    match field.member {
+      Typed(field_type) => {
+        let field_place = match variant {
+          None => lowered.project(place, lowered.Projection.Field(field: field.field))
+          Some(variant_index) => lowered.project(
+            place,
+            lowered.Projection.VariantField(
+              variant: variant_index,
+              field: field.field,
+            ),
+          )
+        }
+        emit_encode_call(mut layout_env, mut builder, output, field_type, field_place)
+      }
+      Raw(_) => Panic.crash("Encoding: a raw field in a value written out")
+    }
+  }
+}
+
+fn encode_elements_loop(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  output: lowered.Operand,
+  element: ground.Type,
+  base: lowered.Place,
+  is_storage: Bool,
+  count: own lowered.Operand,
+)
+  uses Panic, RunForever
+{
+  let element_loop = mut builder.begin_loop(own count)
+  let index = element_loop.index
+  let index_operand = lowered.Operand.Copy(place: lowered.make_local_place(index))
+  let element_place = if is_storage {
+    storage.index_element(base, own index_operand)
+  } else {
+    lowered.project(base, lowered.Projection.Index(operand: own index_operand))
+  }
+  emit_encode_call(mut layout_env, mut builder, output, type_value: element, place: element_place)
+  mut builder.end_loop(element_loop)
+}
+
+fn build_encode(
+  declaration_table: names.DeclarationTable,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> emit_c.Fragment
+  uses Panic, RunForever
+{
+  var builder = emit_c.IrBuilder.create(lowered.Item.Encode(type: type_value.copy()))
+  let writer = start_writer(mut layout_env, mut builder, type_value)
+  let value = own writer.value
+  let output = own writer.output
+  let entry = mut builder.allocate_block()
+  mut builder.start(entry)
+  match classify_representation(layout_env, type_value) {
+    View(viewed) => {
+      let viewed_place = enter_view(builder, mut layout_env, value.copy())
+      emit_encode_call(mut layout_env, mut builder, output, type_value: viewed, place: viewed_place)
+    }
+    Mut(inner) => emit_encode_call(
+      mut layout_env,
+      mut builder,
+      output,
+      type_value: inner,
+      place: lowered.project(value, lowered.Projection.Deref),
+    )
+    Storage(element) => {
+      append_encoded_bytes(
+        mut layout_env,
+        mut builder,
+        output,
+        storage.project_capacity(value),
+        memory_layout.compute_integer_size(memory_layout.IntegerType.UInt64),
+      )
+      append_encoded_bytes(
+        mut layout_env,
+        mut builder,
+        output,
+        storage.project_length(value),
+        memory_layout.compute_integer_size(memory_layout.IntegerType.UInt64),
+      )
+      encode_elements_loop(
+        mut layout_env,
+        mut builder,
+        output,
+        element,
+        base: value,
+        is_storage: true,
+        count: lowered.Operand.Copy(place: storage.project_length(value)),
+      )
+    }
+    Handle | Shared(_) => {
+      mut builder.finish(lowered.Terminator.Unreachable)
+      mut builder.start(mut builder.allocate_block())
+    }
+    Shape(Scalar(_)) => {
+      let layout = mut layout_env.of_type(type_value)
+      append_encoded_bytes(mut layout_env, mut builder, output, place: value, size: layout.size)
+    }
+    Shape(Record(fields)) => encode_fields(
+      mut layout_env,
+      mut builder,
+      output,
+      place: value,
+      variant: None,
+      fields: fields,
+    )
+    Shape(Array(element, count)) => encode_elements_loop(
+      mut layout_env,
+      mut builder,
+      output,
+      element,
+      base: value,
+      is_storage: false,
+      count: lowered.make_uint64_constant(count),
+    )
+    Shape(Sum(variants)) => {
+      let after = mut builder.allocate_block()
+      var cases: List[lowered.VariantCase] = List.with_capacity(variants.length())
+      for index, variant_shape in variants.enumerate() {
+        let block = mut builder.allocate_block()
+        mut builder.start(block)
+        let encoded_index = mut builder.allocate_local(
+          lowered.Type.Raw(scalar: memory_layout.Scalar.Integer(integer: variant_index_integer)),
+        )
+        mut builder.emit(
+          lowered.Statement.Assign(
+            place: lowered.make_local_place(encoded_index),
+            rvalue: lowered.Rvalue.Use(
+              operand: lowered.Operand.Constant(
+                constant: lowered.Constant.Integer(
+                  integer: variant_index_integer,
+                  value: math.BigInteger.from(index),
+                ),
+              ),
+            ),
+          ),
+        )
+        append_encoded_bytes(
+          mut layout_env,
+          mut builder,
+          output,
+          lowered.make_local_place(encoded_index),
+          memory_layout.compute_integer_size(variant_index_integer),
+        )
+        encode_fields(
+          mut layout_env,
+          mut builder,
+          output,
+          place: value,
+          variant: Some(variant_shape.variant),
+          fields: variant_shape.fields,
+        )
+        mut builder.finish(lowered.Terminator.Goto(target: after))
+        mut cases.push(lowered.VariantCase(variant: variant_shape.variant, target: block))
+      }
+      mut builder.start(entry)
+      mut builder.finish(
+        lowered.Terminator.SwitchVariant(
+          place: value.copy(),
+          cases: own cases,
+          default_target: None,
+        ),
+      )
+      mut builder.start(after)
+    }
+  }
+  mut builder.finish(lowered.Terminator.Return(value: None))
+  mut builder.build(
+    declaration_table,
+    mut layout_env,
+    emit_c.Prototype(parameters: own writer.parameters, result: None, returns: true),
+  )
+}
+
+fn read_with[Value: Storable](
+  encoded: List[UInt8],
+  offset: mut UInt64,
+  count: UInt64,
+  read: fn(mut binary.Decoder) -> Result[Value, binary.DecodeError],
+) -> Value
+  uses Panic
+{
+  if offset.saturating_add(count) > encoded.length() {
+    Panic.crash("Encoding: a value written out while compiling ends early")
+  }
+  let start = offset
+  offset = start + count
+  var decoder = binary.Decoder.new(encoded[start..start + count])
+  read(mut decoder).expect("Encoding: a value written out while compiling ends early")
+}
+
+fn decode_integer(
+  encoded: List[UInt8],
+  offset: mut UInt64,
+  kind: memory_layout.IntegerType,
+) -> math.BigInteger
+  uses Panic
+{
+  let order = binary.ByteOrder.LittleEndian
+  let count = memory_layout.compute_integer_size(kind)
+  match kind {
+    Int8 => math.BigInteger.from(read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.int8() }))
+    Int16 => math.BigInteger.from(read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.int16(order) }))
+    Int32 => math.BigInteger.from(read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.int32(order) }))
+    Int64 => math.BigInteger.from(read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.int64(order) }))
+    UInt8 => math.BigInteger.from(read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.uint8() }))
+    UInt16 => math.BigInteger.from(read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.uint16(order) }))
+    UInt32 => math.BigInteger.from(read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.uint32(order) }))
+    UInt64 => math.BigInteger.from(read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.uint64(order) }))
+  }
+}
+
+fn decode_scalar(
+  encoded: List[UInt8],
+  offset: mut UInt64,
+  kind: memory_layout.Scalar,
+) -> lowered.Constant
+  uses Panic
+{
+  let order = binary.ByteOrder.LittleEndian
+  let count = memory_layout.compute_scalar_size(kind)
+  match kind {
+    Integer(integer) => lowered.Constant.Integer(integer, value: decode_integer(encoded, mut offset, integer))
+    Float32 => lowered.Constant.Float32(
+      bits: read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.uint32(order) }).to_signed_bits(),
+    )
+    Float64 => lowered.Constant.Float64(
+      bits: read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.uint64(order) }).to_signed_bits(),
+    )
+    Bool => lowered.Constant.Bool(
+      value: read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.uint8() }) != 0,
+    )
+    Character => lowered.Constant.Character(
+      code_point: read_with(encoded, mut offset, count, read: fn(decoder) { mut decoder.uint32(order) }),
+    )
+    Pointer(_) | NullablePointer(_) => Panic.crash("Encoding: a pointer computed while compiling")
+  }
+}
+
+fn make_empty_static_member(
+  layout_env: memory_layout.LayoutEnvironment,
+  member: memory_layout.Member,
+) -> lowered.StaticValue
+  uses Panic, RunForever
+{
+  match member {
+    Typed(type_value) => make_empty_static_value(layout_env, type_value)
+    Raw(_) => Panic.crash("Encoding: a raw field of zero size")
+  }
+}
+
+fn make_empty_static_value(
+  layout_env: memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> lowered.StaticValue
+  uses Panic, RunForever
+{
+  match layout_env.compute_shape(type_value) {
+    Record(fields) => lowered.StaticValue.StaticConstruct(
+      variant: None,
+      fields: fields.map(fn(field) {
+        lowered.StaticField(field: field.field, value: make_empty_static_member(layout_env, field.member))
+      }),
+    )
+    Sum(variants) if variants.length() == 1 => {
+      let only = variants[0]
+      lowered.StaticValue.StaticConstruct(
+        variant: Some(only.variant),
+        fields: only.fields.map(fn(field) {
+          lowered.StaticField(field: field.field, value: make_empty_static_member(layout_env, field.member))
+        }),
+      )
+    }
+    Array(element, count) => lowered.StaticValue.StaticArray(
+      elements: List.generate(count, make: fn(_) { make_empty_static_value(layout_env, element) }),
+    )
+    _ => Panic.crash("Encoding: ${ground.show_unnamed(type_value)} has no one value of zero size")
+  }
+}
+
+fn decode_fields(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  encoded: List[UInt8],
+  offset: mut UInt64,
+  fields: List[memory_layout.FieldShape],
+) -> List[lowered.StaticField]
+  uses Panic, RunForever
+{
+  var static_fields: List[lowered.StaticField] = List.with_capacity(fields.length())
+  for field in fields {
+    match field.member {
+      Typed(field_type) => mut static_fields.push(
+        lowered.StaticField(
+          field: field.field,
+          value: decode_value(mut layout_env, encoded, mut offset, field_type),
+        ),
+      )
+      Raw(_) => Panic.crash("Encoding: a raw field computed while compiling")
+    }
+  }
+  static_fields
+}
+
+fn decode_value(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  encoded: List[UInt8],
+  offset: mut UInt64,
+  type_value: ground.Type,
+) -> lowered.StaticValue
+  uses Panic, RunForever
+{
+  let zero_sized = mut layout_env.has_zero_size(type_value)
+  if zero_sized {
+    return make_empty_static_value(layout_env, type_value)
+  }
+  match classify_representation(layout_env, type_value) {
+    View(viewed) => if mut layout_env.views_by_pointer(type_value) {
+      lowered.StaticValue.StaticPointer(
+        target: viewed.copy(),
+        value: decode_value(mut layout_env, encoded, mut offset, viewed),
+      )
+    } else {
+      decode_value(mut layout_env, encoded, mut offset, viewed)
+    }
+    Storage(element) => {
+      let order = binary.ByteOrder.LittleEndian
+      let uint64_bytes = memory_layout.compute_integer_size(memory_layout.IntegerType.UInt64)
+      let capacity = read_with(encoded, mut offset, count: uint64_bytes, read: fn(decoder) { mut decoder.uint64(order) })
+      let count = read_with(encoded, mut offset, count: uint64_bytes, read: fn(decoder) { mut decoder.uint64(order) })
+      var elements: List[lowered.StaticValue] = List.with_capacity(count)
+      for _ in 0..count {
+        mut elements.push(decode_value(mut layout_env, encoded, mut offset, element))
+      }
+      lowered.StaticValue.StaticStorage(
+        element: element.copy(),
+        elements: own elements,
+        capacity: capacity,
+      )
+    }
+    Handle => Panic.crash("Encoding: a handle computed while compiling")
+    Mut(_) => Panic.crash("Encoding: a mutable borrow computed while compiling")
+    Shared(_) => Panic.crash("Encoding: a shared value computed while compiling")
+    Shape(Scalar(kind)) =>
+      lowered.StaticValue.StaticScalar(constant: decode_scalar(encoded, mut offset, kind))
+    Shape(Record(fields)) => lowered.StaticValue.StaticConstruct(
+      variant: None,
+      fields: decode_fields(mut layout_env, encoded, mut offset, fields),
+    )
+    Shape(Array(element, count)) => {
+      var elements: List[lowered.StaticValue] = List.with_capacity(count)
+      for _ in 0..count {
+        mut elements.push(decode_value(mut layout_env, encoded, mut offset, element))
+      }
+      lowered.StaticValue.StaticArray(elements: own elements)
+    }
+    Shape(Sum(variants)) => {
+      let index = UInt64.try_from(decode_integer(encoded, mut offset, variant_index_integer))
+        .expect("Encoding: variant index out of range")
+      if index >= variants.length() {
+        Panic.crash("Encoding: variant index ${index} out of range")
+      }
+      let variant = variants[index]
+      lowered.StaticValue.StaticConstruct(
+        variant: Some(variant.variant),
+        fields: decode_fields(mut layout_env, encoded, mut offset, variant.fields),
+      )
+    }
+  }
+}
+
+internal fn decode_static_value(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  encoded: List[UInt8],
+) -> lowered.StaticValue
+  uses Panic, RunForever
+{
+  var offset: UInt64 = 0
+  let decoded = decode_value(mut layout_env, encoded, mut offset, type_value)
+  if offset != encoded.length() {
+    Panic.crash("Encoding: a value written out while compiling has bytes left over")
+  }
+  decoded
+}

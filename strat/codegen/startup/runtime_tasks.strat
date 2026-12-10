@@ -1,0 +1,1099 @@
+fn runtime_tasks() -> String {
+  """
+  struct strat_wait_slot;
+
+  struct strat_task {
+    struct strat_context context;
+    void *stack;
+    struct strat_group *group;
+    void (*code)(void *environment, uint64_t item, void *capabilities);
+    void *environment;
+    uint64_t item;
+    struct strat_task *next;
+    uint64_t wait_key;
+    _Atomic(struct strat_wait_slot *) cancellable;
+    struct strat_task *sibling;
+    _Atomic(pthread_t) thread;
+    atomic_int blocking;
+    atomic_int state;
+    int finished;
+    struct strat_coroutine *coroutine;
+  #ifdef STRAT_ADDRESS_SANITIZER
+    const void *suspended_stack;
+    size_t suspended_stack_size;
+    const void *thread_stack;
+    size_t thread_stack_size;
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    void *fiber;
+    void *suspended_fiber;
+    void *thread_fiber;
+  #endif
+  };
+
+  struct strat_group {
+    pthread_mutex_t lock;
+    size_t running;
+    atomic_int cancelled;
+    struct strat_group *parent;
+    struct strat_task *tasks;
+    struct strat_group *children;
+    struct strat_group *next;
+    struct strat_task *joiner;
+    struct strat_group *interrupted;
+  };
+
+  enum { STRAT_TASK_RUNNING, STRAT_TASK_PARKING, STRAT_TASK_PARKED };
+
+  static _Thread_local struct strat_task *strat_task_running;
+  static _Thread_local struct strat_context strat_thread_context;
+
+  __attribute__((noinline)) static struct strat_task *strat_task_self(void) {
+    __asm__ __volatile__("");
+    return strat_task_running;
+  }
+
+  __attribute__((noinline)) static struct strat_context *strat_thread_context_self(void) {
+    __asm__ __volatile__("");
+    return &strat_thread_context;
+  }
+
+  static pthread_mutex_t strat_run_lock = PTHREAD_MUTEX_INITIALIZER;
+  static struct strat_task *strat_run_first;
+  static struct strat_task *strat_run_last;
+
+  static void strat_run_push(struct strat_task *task) {
+    task->next = NULL;
+    pthread_mutex_lock(&strat_run_lock);
+    if (strat_run_last != NULL) strat_run_last->next = task;
+    else strat_run_first = task;
+    strat_run_last = task;
+    atomic_fetch_add(&strat_run_count, 1);
+    pthread_mutex_unlock(&strat_run_lock);
+    strat_wake();
+    strat_spare_ensure();
+  }
+
+  static struct strat_task *strat_run_pop(void) {
+    if (atomic_load(&strat_run_count) == 0) return NULL;
+    size_t left = 0;
+    pthread_mutex_lock(&strat_run_lock);
+    struct strat_task *task = strat_run_first;
+    if (task != NULL) {
+      strat_run_first = task->next;
+      if (strat_run_first == NULL) strat_run_last = NULL;
+      left = atomic_fetch_sub(&strat_run_count, 1) - 1;
+    }
+    pthread_mutex_unlock(&strat_run_lock);
+    if (left > 0) strat_spare_ensure();
+    return task;
+  }
+
+  static void strat_task_run(struct strat_task *task) {
+    strat_task_running = task;
+    strat_coroutine_self = task->coroutine;
+    atomic_store(&task->thread, pthread_self());
+  #ifdef STRAT_ADDRESS_SANITIZER
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(&fake, task->suspended_stack, task->suspended_stack_size);
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    task->thread_fiber = __tsan_get_current_fiber();
+    __tsan_switch_to_fiber(task->suspended_fiber, 0);
+  #endif
+    strat_context_switch(&strat_thread_context, &task->context);
+  #ifdef STRAT_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(fake, &task->suspended_stack, &task->suspended_stack_size);
+  #endif
+    strat_task_running = NULL;
+    task->coroutine = strat_coroutine_self;
+    strat_coroutine_self = NULL;
+    if (task->finished) {
+  #ifdef STRAT_THREAD_SANITIZER
+      __tsan_destroy_fiber(task->fiber);
+  #endif
+      strat_stack_release(task->stack);
+      free(task);
+      return;
+    }
+    int state = STRAT_TASK_PARKING;
+    if (!atomic_compare_exchange_strong(&task->state, &state, STRAT_TASK_PARKED)) strat_run_push(task);
+  }
+
+  static void strat_task_switch(struct strat_task *task) {
+  #ifdef STRAT_ADDRESS_SANITIZER
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(task->finished ? NULL : &fake, task->thread_stack,
+                                   task->thread_stack_size);
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    task->suspended_fiber = __tsan_get_current_fiber();
+    __tsan_switch_to_fiber(task->thread_fiber, 0);
+  #endif
+    strat_context_switch(&task->context, strat_thread_context_self());
+  #ifdef STRAT_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(fake, &task->thread_stack, &task->thread_stack_size);
+  #endif
+  }
+
+  static void strat_task_park(struct strat_task *task, pthread_mutex_t *lock) {
+    atomic_store(&task->state, STRAT_TASK_PARKING);
+    pthread_mutex_unlock(lock);
+    strat_task_switch(task);
+  }
+
+  static void strat_task_ready(struct strat_task *task) {
+    int state = STRAT_TASK_PARKING;
+    if (atomic_compare_exchange_strong(&task->state, &state, STRAT_TASK_RUNNING)) return;
+    atomic_store(&task->state, STRAT_TASK_RUNNING);
+    strat_run_push(task);
+  }
+
+  static pthread_cond_t strat_spare_wake = PTHREAD_COND_INITIALIZER;
+  static int strat_spares;
+  static int strat_spares_idle;
+  static int strat_spares_busy;
+  static int strat_spares_called;
+
+  static void *strat_spare_main(void *argument) {
+    (void)argument;
+    strat_runner_signals();
+    strat_thread_signal_stack_install();
+    for (;;) {
+      struct strat_task *task = strat_run_pop();
+      if (task != NULL) strat_task_run(task);
+      pthread_mutex_lock(&strat_spare_lock);
+      if (strat_spares_busy > atomic_load(&strat_blocked) || atomic_load(&strat_run_count) == 0) {
+        strat_spares_busy -= 1;
+        strat_spares_idle += 1;
+        while (strat_spares_called == 0) pthread_cond_wait(&strat_spare_wake, &strat_spare_lock);
+        strat_spares_called -= 1;
+      }
+      pthread_mutex_unlock(&strat_spare_lock);
+    }
+    return NULL;
+  }
+
+  static atomic_int strat_monitor_asleep = 1;
+  static void strat_monitor_rouse(void);
+
+  static void strat_spare_ensure(void) {
+    if (atomic_load(&strat_run_count) == 0) return;
+    if (atomic_load(&strat_monitor_asleep)) strat_monitor_rouse();
+    if (atomic_load(&strat_blocked) == 0 || atomic_load(&strat_idle_runners) > 0) return;
+    pthread_mutex_lock(&strat_spare_lock);
+    if (strat_spares_busy < atomic_load(&strat_blocked)) {
+      if (strat_spares_idle > 0) {
+        strat_spares_idle -= 1;
+        strat_spares_busy += 1;
+        strat_spares_called += 1;
+        pthread_cond_signal(&strat_spare_wake);
+      } else if (strat_spares < STRAT_MAXIMUM_SPARES) {
+        pthread_t thread;
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&thread, &attributes, strat_spare_main, NULL) == 0) {
+          strat_spares += 1;
+          strat_spares_busy += 1;
+        } else if (strat_pool_workers + (size_t)strat_spares == 1) {
+          strat_out_of_memory();
+        }
+        pthread_attr_destroy(&attributes);
+      }
+    }
+    pthread_mutex_unlock(&strat_spare_lock);
+  }
+
+  #define STRAT_COUNTED UINT_FAST64_MAX
+
+  struct strat_caller {
+    atomic_uint_fast64_t since;
+    struct strat_caller *next;
+  };
+
+  static _Thread_local struct strat_caller strat_thread_caller;
+  static _Thread_local int strat_caller_listed;
+  static pthread_mutex_t strat_monitor_lock = PTHREAD_MUTEX_INITIALIZER;
+  static pthread_cond_t strat_monitor_wake = PTHREAD_COND_INITIALIZER;
+  static pthread_once_t strat_monitor_once = PTHREAD_ONCE_INIT;
+  static struct strat_caller *strat_callers;
+  static atomic_uint_fast64_t strat_tick = 1;
+
+  __attribute__((noinline)) static struct strat_caller *strat_caller_self(void) {
+    __asm__ __volatile__("");
+    if (!strat_caller_listed) {
+      strat_caller_listed = 1;
+      pthread_mutex_lock(&strat_monitor_lock);
+      strat_thread_caller.next = strat_callers;
+      strat_callers = &strat_thread_caller;
+      pthread_mutex_unlock(&strat_monitor_lock);
+    }
+    return &strat_thread_caller;
+  }
+
+  static void *strat_monitor_main(void *argument) {
+    (void)argument;
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, NULL);
+    pthread_mutex_lock(&strat_monitor_lock);
+    for (;;) {
+      if (atomic_load(&strat_run_count) == 0) {
+        atomic_store(&strat_monitor_asleep, 1);
+        if (atomic_load(&strat_run_count) == 0) pthread_cond_wait(&strat_monitor_wake, &strat_monitor_lock);
+        continue;
+      }
+      atomic_store(&strat_monitor_asleep, 0);
+      uint_fast64_t tick = atomic_fetch_add(&strat_tick, 1) + 1;
+      int counted = 0;
+      for (struct strat_caller *caller = strat_callers; caller != NULL; caller = caller->next) {
+        uint_fast64_t since = atomic_load(&caller->since);
+        if (since == 0 || since == STRAT_COUNTED || tick - since < 2) continue;
+        if (atomic_compare_exchange_strong(&caller->since, &since, STRAT_COUNTED)) {
+          atomic_fetch_add(&strat_blocked, 1);
+          counted = 1;
+        }
+      }
+      pthread_mutex_unlock(&strat_monitor_lock);
+      if (counted) strat_spare_ensure();
+      struct timespec tick_length = {0, 1000000};
+      nanosleep(&tick_length, NULL);
+      pthread_mutex_lock(&strat_monitor_lock);
+    }
+    return NULL;
+  }
+
+  static void strat_monitor_start(void) {
+    pthread_t thread;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    int failed = pthread_create(&thread, &attributes, strat_monitor_main, NULL);
+    pthread_attr_destroy(&attributes);
+    if (failed) strat_out_of_memory();
+  }
+
+  static void strat_monitor_rouse(void) {
+    pthread_once(&strat_monitor_once, strat_monitor_start);
+    pthread_mutex_lock(&strat_monitor_lock);
+    pthread_cond_signal(&strat_monitor_wake);
+    pthread_mutex_unlock(&strat_monitor_lock);
+  }
+
+  void strat_runtime_blocking_begin(void) {
+    struct strat_task *task = strat_task_self();
+    if (task == NULL) return;
+    atomic_store(&task->thread, pthread_self());
+    atomic_store(&task->blocking, 1);
+    atomic_store(&strat_caller_self()->since, atomic_load(&strat_tick));
+    strat_spare_ensure();
+  }
+
+  void strat_runtime_blocking_end(void) {
+    struct strat_task *task = strat_task_self();
+    if (task == NULL) return;
+    if (atomic_exchange(&strat_caller_self()->since, 0) == STRAT_COUNTED) atomic_fetch_sub(&strat_blocked, 1);
+    atomic_store(&task->blocking, 0);
+  }
+
+  static void strat_interrupt_handler(int signal) { (void)signal; }
+
+  static pthread_mutex_t strat_interrupter_lock = PTHREAD_MUTEX_INITIALIZER;
+  static pthread_cond_t strat_interrupter_wake = PTHREAD_COND_INITIALIZER;
+  static struct strat_group *strat_interrupter_groups;
+  static pthread_once_t strat_interrupt_once = PTHREAD_ONCE_INIT;
+
+  static void strat_group_interrupt(struct strat_group *group) {
+    for (struct strat_task *task = group->tasks; task != NULL; task = task->sibling)
+      if (atomic_load(&task->blocking)) pthread_kill(atomic_load(&task->thread), SIGURG);
+    for (struct strat_group *child = group->children; child != NULL; child = child->next) {
+      pthread_mutex_lock(&child->lock);
+      strat_group_interrupt(child);
+      pthread_mutex_unlock(&child->lock);
+    }
+  }
+
+  static void *strat_interrupter_main(void *argument) {
+    (void)argument;
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, NULL);
+    for (;;) {
+      pthread_mutex_lock(&strat_interrupter_lock);
+      while (strat_interrupter_groups == NULL)
+        pthread_cond_wait(&strat_interrupter_wake, &strat_interrupter_lock);
+      for (struct strat_group *group = strat_interrupter_groups; group != NULL; group = group->interrupted) {
+        pthread_mutex_lock(&group->lock);
+        strat_group_interrupt(group);
+        pthread_mutex_unlock(&group->lock);
+      }
+      pthread_mutex_unlock(&strat_interrupter_lock);
+      struct timespec pause = {0, 5000000};
+      nanosleep(&pause, NULL);
+    }
+    return NULL;
+  }
+
+  static void strat_interrupt_start(void) {
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = strat_interrupt_handler;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGURG, &action, NULL);
+    pthread_t thread;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    int failed = pthread_create(&thread, &attributes, strat_interrupter_main, NULL);
+    pthread_attr_destroy(&attributes);
+    if (failed) strat_out_of_memory();
+  }
+
+  #define STRAT_WAIT_SLOTS 1024
+
+  struct strat_wait_slot {
+    pthread_mutex_t lock;
+    atomic_uint_fast64_t wakes;
+    struct strat_task *parked;
+  };
+
+  static struct strat_wait_slot strat_wait_slots[STRAT_WAIT_SLOTS];
+  static pthread_once_t strat_wait_slots_once = PTHREAD_ONCE_INIT;
+
+  static void strat_wait_slots_start(void) {
+    for (int index = 0; index < STRAT_WAIT_SLOTS; index++) pthread_mutex_init(&strat_wait_slots[index].lock, NULL);
+  }
+
+  static struct strat_wait_slot *strat_wait_slot(uint64_t key) {
+    pthread_once(&strat_wait_slots_once, strat_wait_slots_start);
+    return &strat_wait_slots[(key * 0x9E3779B97F4A7C15ULL) >> 54];
+  }
+
+  int32_t strat_runtime_tasks_cancelled(void) {
+    for (struct strat_group *group = strat_task_self()->group; group != NULL; group = group->parent)
+      if (atomic_load(&group->cancelled)) return 1;
+    return 0;
+  }
+
+  uint64_t strat_runtime_tasks_watch(uint64_t key) { return atomic_load(&strat_wait_slot(key)->wakes); }
+
+  static void strat_wait(uint64_t key, uint64_t ticket, int cancellable) {
+    struct strat_wait_slot *slot = strat_wait_slot(key);
+    struct strat_task *task = strat_task_self();
+    pthread_mutex_lock(&slot->lock);
+    if (cancellable) atomic_store(&task->cancellable, slot);
+    if (atomic_load(&slot->wakes) != ticket || (cancellable && strat_runtime_tasks_cancelled())) {
+      pthread_mutex_unlock(&slot->lock);
+    } else {
+      task->wait_key = key;
+      task->next = slot->parked;
+      slot->parked = task;
+      strat_task_park(task, &slot->lock);
+    }
+    if (cancellable) atomic_store(&task->cancellable, NULL);
+  }
+
+  int32_t strat_runtime_tasks_wait(uint64_t key, uint64_t ticket) {
+    strat_wait(key, ticket, 1);
+    return 0;
+  }
+
+  int32_t strat_runtime_tasks_wake(uint64_t key) {
+    struct strat_wait_slot *slot = strat_wait_slot(key);
+    struct strat_task *tasks = NULL;
+    pthread_mutex_lock(&slot->lock);
+    atomic_fetch_add(&slot->wakes, 1);
+    for (struct strat_task **link = &slot->parked; *link != NULL;) {
+      struct strat_task *task = *link;
+      if (task->wait_key != key) {
+        link = &task->next;
+        continue;
+      }
+      *link = task->next;
+      task->next = tasks;
+      tasks = task;
+    }
+    pthread_mutex_unlock(&slot->lock);
+    while (tasks != NULL) {
+      struct strat_task *task = tasks;
+      tasks = task->next;
+      strat_task_ready(task);
+    }
+    return 0;
+  }
+
+  static void strat_group_wake(struct strat_group *group) {
+    for (struct strat_task *task = group->tasks; task != NULL; task = task->sibling) {
+      struct strat_wait_slot *slot = atomic_load(&task->cancellable);
+      if (slot == NULL) continue;
+      pthread_mutex_lock(&slot->lock);
+      struct strat_task **link = &slot->parked;
+      while (*link != NULL && *link != task) link = &(*link)->next;
+      int parked = *link == task;
+      if (parked) *link = task->next;
+      pthread_mutex_unlock(&slot->lock);
+      if (parked) strat_task_ready(task);
+    }
+    for (struct strat_group *child = group->children; child != NULL; child = child->next) {
+      pthread_mutex_lock(&child->lock);
+      strat_group_wake(child);
+      pthread_mutex_unlock(&child->lock);
+    }
+  }
+
+  struct strat_timer {
+    uint64_t deadline;
+    uint64_t key;
+    size_t index;
+    int fired;
+  };
+
+  static pthread_mutex_t strat_timer_lock = PTHREAD_MUTEX_INITIALIZER;
+  static struct strat_timer **strat_timers;
+  static size_t strat_timer_count;
+  static size_t strat_timer_room;
+
+  #define STRAT_TIMERS_EVENT 1
+  #define STRAT_SIGNALS_EVENT 2
+
+  static int strat_poller = -1;
+  static pthread_once_t strat_poller_once = PTHREAD_ONCE_INIT;
+  static void strat_poller_start(void);
+  static void strat_signals_arrived(void);
+
+  #ifdef __linux__
+  static int strat_timer_descriptor = -1;
+  #endif
+
+  static uint64_t strat_monotonic(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+  }
+
+  static void strat_timer_place(struct strat_timer *timer, size_t index) {
+    strat_timers[index] = timer;
+    timer->index = index;
+  }
+
+  static void strat_timer_settle(size_t index) {
+    struct strat_timer *timer = strat_timers[index];
+    while (index > 0) {
+      size_t parent = (index - 1) / 2;
+      if (strat_timers[parent]->deadline <= timer->deadline) break;
+      strat_timer_place(strat_timers[parent], index);
+      index = parent;
+    }
+    for (;;) {
+      size_t child = 2 * index + 1;
+      if (child >= strat_timer_count) break;
+      if (child + 1 < strat_timer_count && strat_timers[child + 1]->deadline < strat_timers[child]->deadline)
+        child += 1;
+      if (timer->deadline <= strat_timers[child]->deadline) break;
+      strat_timer_place(strat_timers[child], index);
+      index = child;
+    }
+    strat_timer_place(timer, index);
+  }
+
+  static void strat_timer_remove(struct strat_timer *timer) {
+    size_t index = timer->index;
+    strat_timer_count -= 1;
+    if (index == strat_timer_count) return;
+    strat_timer_place(strat_timers[strat_timer_count], index);
+    strat_timer_settle(index);
+  }
+
+  static void strat_timer_arm(void) {
+    uint64_t deadline = strat_timers[0]->deadline;
+  #ifdef __linux__
+    struct itimerspec setting;
+    memset(&setting, 0, sizeof setting);
+    setting.it_value.tv_sec = (time_t)(deadline / 1000000000u);
+    setting.it_value.tv_nsec = (long)(deadline % 1000000000u);
+    timerfd_settime(strat_timer_descriptor, TFD_TIMER_ABSTIME, &setting, NULL);
+  #else
+    uint64_t now = strat_monotonic();
+    struct kevent change;
+    EV_SET(&change, STRAT_TIMERS_EVENT, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS,
+           deadline > now ? (intptr_t)(deadline - now) : 1, NULL);
+    kevent(strat_poller, &change, 1, NULL, 0, NULL);
+  #endif
+  }
+
+  static void strat_timers_fire(void) {
+    uint64_t now = strat_monotonic();
+    pthread_mutex_lock(&strat_timer_lock);
+    while (strat_timer_count > 0 && strat_timers[0]->deadline <= now) {
+      struct strat_timer *first = strat_timers[0];
+      strat_timer_remove(first);
+      first->fired = 1;
+      uint64_t key = first->key;
+      pthread_mutex_unlock(&strat_timer_lock);
+      strat_runtime_tasks_wake(key);
+      pthread_mutex_lock(&strat_timer_lock);
+    }
+    if (strat_timer_count > 0) strat_timer_arm();
+    pthread_mutex_unlock(&strat_timer_lock);
+  }
+
+  static void strat_timer_begin(struct strat_timer *timer, uint64_t nanoseconds, uint64_t key) {
+    pthread_once(&strat_poller_once, strat_poller_start);
+    uint64_t now = strat_monotonic();
+    uint64_t latest = (uint64_t)INT64_MAX;
+    timer->deadline = nanoseconds > latest - now ? latest : now + nanoseconds;
+    timer->key = key;
+    timer->fired = 0;
+    pthread_mutex_lock(&strat_timer_lock);
+    if (strat_timer_count == strat_timer_room) {
+      strat_timer_room = strat_timer_room == 0 ? 64 : strat_timer_room * 2;
+      strat_timers = realloc(strat_timers, strat_timer_room * sizeof *strat_timers);
+      if (strat_timers == NULL) strat_out_of_memory();
+    }
+    strat_timer_count += 1;
+    strat_timer_place(timer, strat_timer_count - 1);
+    strat_timer_settle(strat_timer_count - 1);
+    if (timer->index == 0) strat_timer_arm();
+    pthread_mutex_unlock(&strat_timer_lock);
+  }
+
+  static int strat_timer_fired(struct strat_timer *timer) {
+    pthread_mutex_lock(&strat_timer_lock);
+    int fired = timer->fired;
+    pthread_mutex_unlock(&strat_timer_lock);
+    return fired;
+  }
+
+  static int strat_timer_end(struct strat_timer *timer) {
+    pthread_mutex_lock(&strat_timer_lock);
+    int fired = timer->fired;
+    if (!fired) strat_timer_remove(timer);
+    pthread_mutex_unlock(&strat_timer_lock);
+    return fired;
+  }
+
+  int32_t strat_runtime_sleep(int64_t seconds, int64_t nanoseconds) {
+    uint64_t duration = seconds <= 0 ? 0 : (uint64_t)seconds;
+    duration = duration > UINT64_MAX / 1000000000u ? UINT64_MAX : duration * 1000000000u;
+    uint64_t rest = nanoseconds <= 0 ? 0 : (uint64_t)nanoseconds;
+    duration = duration > UINT64_MAX - rest ? UINT64_MAX : duration + rest;
+    if (duration == 0) return 0;
+    struct strat_timer timer;
+    uint64_t key = (uint64_t)(uintptr_t)&timer;
+    strat_timer_begin(&timer, duration, key);
+    for (;;) {
+      uint64_t ticket = strat_runtime_tasks_watch(key);
+      if (strat_timer_fired(&timer)) return 0;
+      if (strat_runtime_tasks_cancelled()) return !strat_timer_end(&timer);
+      strat_wait(key, ticket, 1);
+    }
+  }
+
+  #define STRAT_DESCRIPTORS 65536
+
+  #define STRAT_OWN_KEY 1
+  #define STRAT_CALLERS_KEY 2
+
+  static atomic_uchar strat_descriptor_registered[STRAT_DESCRIPTORS];
+
+  static uint64_t strat_descriptor_key(int32_t descriptor, int32_t writing) {
+    return (uint64_t)1 << 63 | (uint64_t)(uint32_t)descriptor << 1 | (uint64_t)(writing != 0);
+  }
+
+  static void *strat_poller_main(void *argument) {
+    (void)argument;
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, NULL);
+    for (;;) {
+  #ifdef __linux__
+      struct epoll_event events[64];
+      int count = epoll_wait(strat_poller, events, 64, -1);
+      for (int index = 0; index < count; index++) {
+        uint64_t key = events[index].data.u64;
+        uint32_t ready = events[index].events;
+        if (key == STRAT_TIMERS_EVENT) {
+          uint64_t expirations;
+          ssize_t received = read(strat_timer_descriptor, &expirations, sizeof expirations);
+          (void)received;
+          strat_timers_fire();
+        } else if (key == STRAT_SIGNALS_EVENT) {
+          strat_signals_arrived();
+        } else {
+          if (ready & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) strat_runtime_tasks_wake(key);
+          if ((key >> 63) && (ready & (EPOLLOUT | EPOLLHUP | EPOLLERR))) strat_runtime_tasks_wake(key | 1);
+        }
+      }
+  #else
+      struct kevent events[64];
+      int count = kevent(strat_poller, NULL, 0, events, 64, NULL);
+      for (int index = 0; index < count; index++) {
+        uint64_t key = (uint64_t)(uintptr_t)events[index].udata;
+        int writing = events[index].filter == EVFILT_WRITE;
+        if (events[index].filter == EVFILT_TIMER)
+          strat_timers_fire();
+        else if (key == STRAT_SIGNALS_EVENT)
+          strat_signals_arrived();
+        else if (key == 0)
+          strat_runtime_tasks_wake(strat_descriptor_key((int32_t)events[index].ident, writing));
+        else if (!writing)
+          strat_runtime_tasks_wake(key);
+      }
+  #endif
+    }
+    return NULL;
+  }
+
+  static void strat_poller_start(void) {
+  #ifdef __linux__
+    strat_poller = epoll_create1(EPOLL_CLOEXEC);
+    if (strat_poller < 0) strat_out_of_memory();
+    strat_timer_descriptor = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (strat_timer_descriptor < 0) strat_out_of_memory();
+    struct epoll_event event;
+    memset(&event, 0, sizeof event);
+    event.events = EPOLLIN;
+    event.data.u64 = STRAT_TIMERS_EVENT;
+    if (epoll_ctl(strat_poller, EPOLL_CTL_ADD, strat_timer_descriptor, &event) != 0) strat_out_of_memory();
+  #else
+    strat_poller = kqueue();
+    if (strat_poller < 0) strat_out_of_memory();
+    fcntl(strat_poller, F_SETFD, FD_CLOEXEC);
+  #endif
+    pthread_t thread;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    int failed = pthread_create(&thread, &attributes, strat_poller_main, NULL);
+    pthread_attr_destroy(&attributes);
+    if (failed) strat_out_of_memory();
+  }
+
+  static int strat_descriptor_register(int32_t descriptor, uint64_t key) {
+    int known = descriptor >= 0 && descriptor < STRAT_DESCRIPTORS;
+    if (key == 0 && known && atomic_load(&strat_descriptor_registered[descriptor]) == STRAT_OWN_KEY) return 1;
+    pthread_once(&strat_poller_once, strat_poller_start);
+  #ifdef __linux__
+    struct epoll_event event;
+    memset(&event, 0, sizeof event);
+    event.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+    event.data.u64 = key == 0 ? strat_descriptor_key(descriptor, 0) : key;
+    if (epoll_ctl(strat_poller, EPOLL_CTL_ADD, descriptor, &event) != 0
+        && (*strat_runtime_errno_address_uncached() != EEXIST || epoll_ctl(strat_poller, EPOLL_CTL_MOD, descriptor, &event) != 0))
+      return 0;
+  #else
+    struct kevent changes[2];
+    void *reported = (void *)(uintptr_t)key;
+    EV_SET(&changes[0], descriptor, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, reported);
+    EV_SET(&changes[1], descriptor, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, reported);
+    if (kevent(strat_poller, changes, 2, NULL, 0, NULL) != 0) return 0;
+  #endif
+    if (known) atomic_store(&strat_descriptor_registered[descriptor], key == 0 ? STRAT_OWN_KEY : STRAT_CALLERS_KEY);
+    return 1;
+  }
+
+  uint64_t strat_runtime_descriptor_watch(int32_t descriptor, int32_t writing) {
+    return strat_runtime_tasks_watch(strat_descriptor_key(descriptor, writing));
+  }
+
+  int32_t strat_runtime_descriptor_wait(int32_t descriptor, int32_t writing, uint64_t ticket) {
+    int32_t ready = 1;
+    if (!strat_descriptor_register(descriptor, 0)) {
+      strat_runtime_blocking_begin();
+      ready = strat_descriptor_poll(descriptor, writing);
+      strat_runtime_blocking_end();
+    } else {
+      uint64_t key = strat_descriptor_key(descriptor, writing);
+      uint64_t limit = strat_descriptor_limit(descriptor, writing);
+      if (limit == 0) {
+        strat_wait(key, ticket, 1);
+      } else {
+        struct strat_timer timer;
+        strat_timer_begin(&timer, limit, key);
+        strat_wait(key, ticket, 1);
+        ready = !strat_timer_end(&timer);
+      }
+    }
+    if (strat_runtime_tasks_cancelled()) {
+      *strat_runtime_errno_address_uncached() = EINTR;
+      return 0;
+    }
+    if (!ready) *strat_runtime_errno_address_uncached() = EAGAIN;
+    return ready;
+  }
+
+  static uint64_t strat_descriptors_key(void) { return (uint64_t)(uintptr_t)&strat_task_self()->wait_key; }
+
+  uint64_t strat_runtime_descriptors_watch(void) { return strat_runtime_tasks_watch(strat_descriptors_key()); }
+
+  int32_t strat_runtime_descriptors_wait(const int32_t *descriptors, size_t count, uint64_t ticket) {
+    uint64_t key = strat_descriptors_key();
+    int registered = 1;
+    for (size_t index = 0; index < count && registered; index++)
+      if (descriptors[index] >= 0) registered = strat_descriptor_register(descriptors[index], key);
+    if (registered) {
+      strat_wait(key, ticket, 1);
+    } else {
+      strat_runtime_blocking_begin();
+      strat_descriptors_poll(descriptors, count);
+      strat_runtime_blocking_end();
+    }
+    if (strat_runtime_tasks_cancelled()) {
+      *strat_runtime_errno_address_uncached() = EINTR;
+      return 0;
+    }
+    return 1;
+  }
+
+  int32_t strat_runtime_close(int32_t descriptor) {
+    if (descriptor >= 0 && descriptor < STRAT_DESCRIPTORS)
+      atomic_store(&strat_descriptor_registered[descriptor], 0);
+    return close(descriptor);
+  }
+
+  int32_t strat_runtime_dup2(int32_t descriptor, int32_t target) {
+    if (target >= 0 && target < STRAT_DESCRIPTORS)
+      atomic_store(&strat_descriptor_registered[target], 0);
+    return dup2(descriptor, target);
+  }
+
+  int strat_runtime_posix_spawnp(int *process, const char *program, const void *file_actions,
+                             char *const *arguments, char *const *environment) {
+    posix_spawnattr_t attributes;
+    int failed = posix_spawnattr_init(&attributes);
+    if (failed) return failed;
+    sigset_t signals;
+    sigemptyset(&signals);
+    posix_spawnattr_setsigmask(&attributes, &signals);
+    sigaddset(&signals, SIGPIPE);
+    posix_spawnattr_setsigdefault(&attributes, &signals);
+    posix_spawnattr_setflags(&attributes, (short)(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
+    failed = posix_spawnp(process, program, file_actions, &attributes, arguments, environment);
+    posix_spawnattr_destroy(&attributes);
+    return failed;
+  }
+
+  static struct strat_group *strat_group_new(struct strat_group *parent) {
+    struct strat_group *group = malloc(sizeof *group);
+    if (group == NULL) strat_out_of_memory();
+    pthread_mutex_init(&group->lock, NULL);
+    group->running = 0;
+    atomic_init(&group->cancelled, 0);
+    group->parent = parent;
+    group->tasks = NULL;
+    group->children = NULL;
+    group->next = NULL;
+    group->joiner = NULL;
+    group->interrupted = NULL;
+    if (parent != NULL) {
+      pthread_mutex_lock(&parent->lock);
+      group->next = parent->children;
+      parent->children = group;
+      pthread_mutex_unlock(&parent->lock);
+    }
+    return group;
+  }
+
+  uint64_t strat_runtime_tasks_open(void) { return (uint64_t)(uintptr_t)strat_group_new(strat_task_self()->group); }
+
+  static void strat_task_entry(void) {
+    struct strat_task *task = strat_task_self();
+  #ifdef STRAT_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(NULL, &task->thread_stack, &task->thread_stack_size);
+  #endif
+    task->code(task->environment, task->item, 0);
+    struct strat_group *group = task->group;
+    struct strat_task *joiner = NULL;
+    pthread_mutex_lock(&group->lock);
+    for (struct strat_task **link = &group->tasks; *link != NULL; link = &(*link)->sibling)
+      if (*link == task) {
+        *link = task->sibling;
+        break;
+      }
+    group->running -= 1;
+    if (group->running == 0) {
+      joiner = group->joiner;
+      group->joiner = NULL;
+    }
+    pthread_mutex_unlock(&group->lock);
+    if (joiner != NULL) strat_task_ready(joiner);
+    task->finished = 1;
+    strat_task_switch(task);
+    strat_runtime_compiler_bug();
+  }
+
+  static struct strat_task *strat_task_new(struct strat_group *group, void (*code)(void *environment, uint64_t item, void *capabilities),
+                                   void *environment, uint64_t item) {
+    struct strat_task *task = malloc(sizeof *task);
+    if (task == NULL) strat_out_of_memory();
+    task->stack = strat_stack_acquire();
+    strat_context_start(&task->context, task->stack, strat_stack_bytes, strat_task_entry);
+    task->group = group;
+    task->code = code;
+    task->environment = environment;
+    task->item = item;
+    task->next = NULL;
+    atomic_init(&task->blocking, 0);
+    atomic_init(&task->state, STRAT_TASK_RUNNING);
+    atomic_init(&task->cancellable, NULL);
+    task->finished = 0;
+    task->coroutine = NULL;
+  #ifdef STRAT_ADDRESS_SANITIZER
+    task->suspended_stack = task->stack;
+    task->suspended_stack_size = strat_stack_bytes;
+  #endif
+  #ifdef STRAT_THREAD_SANITIZER
+    task->fiber = __tsan_create_fiber(0);
+    task->suspended_fiber = task->fiber;
+  #endif
+    pthread_mutex_lock(&group->lock);
+    group->running += 1;
+    task->sibling = group->tasks;
+    group->tasks = task;
+    pthread_mutex_unlock(&group->lock);
+    return task;
+  }
+
+  uint8_t strat_runtime_tasks_spawn(uint64_t handle, void (*code)(void *environment, uint64_t item, void *capabilities),
+                                void *environment, uint64_t item) {
+    struct strat_group *group = (struct strat_group *)(uintptr_t)handle;
+    if (atomic_load_explicit(&group->cancelled, memory_order_acquire)) return 0;
+    pthread_once(&strat_pool_once, strat_pool_start);
+    pthread_once(&strat_interrupt_once, strat_interrupt_start);
+    strat_run_push(strat_task_new(group, code, environment, item));
+    return 1;
+  }
+
+  int32_t strat_runtime_tasks_join(uint64_t handle) {
+    struct strat_group *group = (struct strat_group *)(uintptr_t)handle;
+    pthread_mutex_lock(&group->lock);
+    while (group->running > 0) {
+      struct strat_task *task = strat_task_self();
+      group->joiner = task;
+      strat_task_park(task, &group->lock);
+      pthread_mutex_lock(&group->lock);
+    }
+    pthread_mutex_unlock(&group->lock);
+    if (atomic_load(&group->cancelled)) {
+      pthread_mutex_lock(&strat_interrupter_lock);
+      for (struct strat_group **link = &strat_interrupter_groups; *link != NULL; link = &(*link)->interrupted)
+        if (*link == group) {
+          *link = group->interrupted;
+          break;
+        }
+      pthread_mutex_unlock(&strat_interrupter_lock);
+    }
+    if (group->parent != NULL) {
+      pthread_mutex_lock(&group->parent->lock);
+      for (struct strat_group **link = &group->parent->children; *link != NULL; link = &(*link)->next)
+        if (*link == group) {
+          *link = group->next;
+          break;
+        }
+      pthread_mutex_unlock(&group->parent->lock);
+    }
+    pthread_mutex_destroy(&group->lock);
+    free(group);
+    return 0;
+  }
+
+  int32_t strat_runtime_tasks_cancel(uint64_t handle) {
+    struct strat_group *group = (struct strat_group *)(uintptr_t)handle;
+    int cancelled = 0;
+    if (!atomic_compare_exchange_strong(&group->cancelled, &cancelled, 1)) return 0;
+    pthread_mutex_lock(&group->lock);
+    strat_group_wake(group);
+    pthread_mutex_unlock(&group->lock);
+    pthread_once(&strat_interrupt_once, strat_interrupt_start);
+    pthread_mutex_lock(&strat_interrupter_lock);
+    group->interrupted = strat_interrupter_groups;
+    strat_interrupter_groups = group;
+    pthread_cond_signal(&strat_interrupter_wake);
+    pthread_mutex_unlock(&strat_interrupter_lock);
+    return 1;
+  }
+
+  struct strat_root {
+    void (*code)(void *environment, uint64_t item, void *capabilities);
+    void *environment;
+    atomic_int ended;
+  };
+
+  static void strat_root_run(void *argument, uint64_t item, void *capabilities) {
+    struct strat_root *root = argument;
+    (void)capabilities;
+    root->code(root->environment, item, 0);
+    atomic_store(&root->ended, 1);
+    strat_wake();
+  }
+
+  static void strat_run_root(void (*code)(void *environment, uint64_t item, void *capabilities), void *environment,
+                             uint64_t item) {
+    struct strat_root root = {code, environment, 0};
+    strat_task_run(strat_task_new(strat_group_new(NULL), strat_root_run, &root, item));
+    strat_run_until(&root.ended);
+  }
+
+  void strat_runtime_main(void (*code)(void *environment, uint64_t item, void *capabilities), void *environment,
+                      uint32_t requested_workers) {
+    strat_install_signal_dispositions();
+    if (!strat_runtime_seed_is_forbidden) strat_seed_draw();
+    strat_requested_workers = requested_workers;
+    strat_run_root(code, environment, 0);
+  }
+
+  void strat_runtime_test_main(void (*code)(void *environment, uint64_t item, void *capabilities), void *environment) {
+    strat_install_signal_dispositions();
+    if (!strat_runtime_seed_is_forbidden) strat_seed_draw();
+    strat_requested_workers = 1;
+    code(environment, 0, 0);
+  }
+
+  static void strat_wake_one(uint64_t key) {
+    struct strat_wait_slot *slot = strat_wait_slot(key);
+    struct strat_task **link = NULL;
+    pthread_mutex_lock(&slot->lock);
+    atomic_fetch_add(&slot->wakes, 1);
+    for (struct strat_task **parked = &slot->parked; *parked != NULL; parked = &(*parked)->next)
+      if ((*parked)->wait_key == key) link = parked;
+    struct strat_task *woken = NULL;
+    if (link != NULL) {
+      woken = *link;
+      *link = woken->next;
+    }
+    pthread_mutex_unlock(&slot->lock);
+    if (woken != NULL) strat_task_ready(woken);
+  }
+
+  int32_t strat_runtime_tasks_lock(uint64_t mutex) {
+    uint64_t *word = (uint64_t *)(uintptr_t)mutex;
+    uint64_t unlocked = 0;
+    if (__atomic_compare_exchange_n(word, &unlocked, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      return 0;
+    for (;;) {
+      uint64_t ticket = strat_runtime_tasks_watch(mutex);
+      if (__atomic_exchange_n(word, 2, __ATOMIC_SEQ_CST) == 0) return 0;
+      strat_wait(mutex, ticket, 0);
+    }
+  }
+
+  int32_t strat_runtime_tasks_unlock(uint64_t mutex) {
+    uint64_t *word = (uint64_t *)(uintptr_t)mutex;
+    if (__atomic_exchange_n(word, 0, __ATOMIC_SEQ_CST) == 2) strat_wake_one(mutex);
+    return 0;
+  }
+
+  int32_t strat_runtime_tasks_yield(void) {
+    strat_task_switch(strat_task_self());
+    return 0;
+  }
+
+  static atomic_uint_fast64_t strat_signals_pending;
+  static uint64_t strat_signals_handled;
+  static pthread_mutex_t strat_signals_lock = PTHREAD_MUTEX_INITIALIZER;
+  static pthread_once_t strat_signals_once = PTHREAD_ONCE_INIT;
+  static int strat_signals_pipe[2];
+
+  static void strat_signals_handler(int signal) {
+    int saved = errno;
+    atomic_fetch_or(&strat_signals_pending, (uint_fast64_t)1 << signal);
+    ssize_t written = write(strat_signals_pipe[1], "", 1);
+    (void)written;
+    errno = saved;
+  }
+
+  static void strat_signals_arrived(void) {
+    char bytes[64];
+    while (read(strat_signals_pipe[0], bytes, sizeof bytes) > 0) {
+    }
+    sigset_t handled;
+    sigemptyset(&handled);
+    pthread_mutex_lock(&strat_signals_lock);
+    for (int signal = 1; signal < 64; signal++)
+      if (strat_signals_handled & ((uint64_t)1 << signal)) sigaddset(&handled, signal);
+    pthread_mutex_unlock(&strat_signals_lock);
+    pthread_sigmask(SIG_UNBLOCK, &handled, NULL);
+    strat_runtime_tasks_wake((uint64_t)(uintptr_t)&strat_signals_pending);
+  }
+
+  static void strat_signals_start(void) {
+    if (pipe(strat_signals_pipe) != 0) strat_out_of_memory();
+    for (int end = 0; end < 2; end++) {
+      fcntl(strat_signals_pipe[end], F_SETFD, FD_CLOEXEC);
+      fcntl(strat_signals_pipe[end], F_SETFL, fcntl(strat_signals_pipe[end], F_GETFL) | O_NONBLOCK);
+    }
+    pthread_once(&strat_poller_once, strat_poller_start);
+  #ifdef __linux__
+    struct epoll_event event;
+    memset(&event, 0, sizeof event);
+    event.events = EPOLLIN;
+    event.data.u64 = STRAT_SIGNALS_EVENT;
+    if (epoll_ctl(strat_poller, EPOLL_CTL_ADD, strat_signals_pipe[0], &event) != 0) strat_out_of_memory();
+  #else
+    struct kevent change;
+    EV_SET(&change, strat_signals_pipe[0], EVFILT_READ, EV_ADD, 0, 0, (void *)(uintptr_t)STRAT_SIGNALS_EVENT);
+    if (kevent(strat_poller, &change, 1, NULL, 0, NULL) != 0) strat_out_of_memory();
+  #endif
+  }
+
+  int32_t strat_runtime_signals_wait(const int32_t *signals, size_t count) {
+    pthread_once(&strat_signals_once, strat_signals_start);
+    uint_fast64_t wanted = 0;
+    int installed = 0;
+    pthread_mutex_lock(&strat_signals_lock);
+    for (size_t index = 0; index < count; index++) {
+      int32_t signal = signals[index];
+      if (signal <= 0 || signal >= 64) continue;
+      uint64_t bit = (uint64_t)1 << signal;
+      wanted |= bit;
+      if (!(strat_signals_handled & bit)) {
+        struct sigaction action;
+        memset(&action, 0, sizeof action);
+        action.sa_handler = strat_signals_handler;
+        sigfillset(&action.sa_mask);
+        action.sa_flags = SA_RESTART;
+        if (sigaction(signal, &action, NULL) == 0) {
+          strat_signals_handled |= bit;
+          installed = 1;
+        }
+      }
+    }
+    pthread_mutex_unlock(&strat_signals_lock);
+    if (installed) {
+      ssize_t written = write(strat_signals_pipe[1], "", 1);
+      (void)written;
+    }
+    uint64_t key = (uint64_t)(uintptr_t)&strat_signals_pending;
+    for (;;) {
+      uint64_t ticket = strat_runtime_tasks_watch(key);
+      sigset_t pending_signals;
+      if (sigpending(&pending_signals) == 0)
+        for (size_t index = 0; index < count; index++) {
+          int32_t signal = signals[index];
+          if (signal <= 0 || signal >= 64 || sigismember(&pending_signals, signal) != 1) continue;
+          sigset_t single;
+          sigemptyset(&single);
+          sigaddset(&single, signal);
+  #ifdef __linux__
+          struct timespec immediately = {0, 0};
+          if (sigtimedwait(&single, NULL, &immediately) == signal) return signal;
+  #else
+          int arrived = 0;
+          if (sigwait(&single, &arrived) == 0) return arrived;
+  #endif
+        }
+      uint_fast64_t pending = atomic_load(&strat_signals_pending);
+      while (pending & wanted) {
+        uint_fast64_t arrived = pending & wanted;
+        uint_fast64_t lowest = arrived & (~arrived + 1);
+        if (atomic_compare_exchange_weak(&strat_signals_pending, &pending, pending & ~lowest))
+          return (int32_t)__builtin_ctzll(lowest);
+      }
+      if (strat_runtime_tasks_cancelled()) return 0;
+      strat_wait(key, ticket, 1);
+    }
+  }
+
+  """
+}

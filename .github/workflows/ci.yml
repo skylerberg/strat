@@ -7,182 +7,660 @@ on:
     branches: [main]
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-env:
-  DUNE_CACHE: enabled
+permissions:
+  contents: read
 
 jobs:
-  check:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      run-tsan: ${{ steps.tsan-filter.outputs.run }}
+      compiler-version: ${{ steps.build-stage1.outputs.compiler-version }}
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Check that only tests and tools use For_testing
-        run: .github/scripts/for_testing.sh
-
-      - name: Check that only the renderer builds a rendered diagnostic
-        run: .github/scripts/for_rendering.sh
-
-      - id: opam
-        uses: ./.github/actions/opam
-
-      - uses: actions/cache/restore@v6.1.0
-        with:
-          path: ~/.cache/dune
-          key: dune-${{ steps.opam.outputs.key }}-${{ github.sha }}
-          restore-keys: dune-${{ steps.opam.outputs.key }}-
+      - id: tsan-filter
+        name: Check whether ThreadSanitizer paths changed
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+          if [ -n "$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD -- strat/codegen/ standard/tasks/)" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: ./.github/actions/z3
 
-      - name: Build, check formatting and truss.opam, and test the compiler
+      - id: bootstrap
+        uses: ./.github/actions/strat-bootstrap
+
+      - id: code-database
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/bootstrap-code.sqlite
+          key: code-database-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-${{ github.sha }}
+          restore-keys: code-database-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-
+
+      - id: objects-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-build-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            objects-build-${{ runner.os }}-${{ runner.arch }}-
+            objects-bootstrap-${{ runner.os }}-${{ runner.arch }}-
+
+      - id: build-stage1
+        name: Build stage1 compiler
         env:
-          TRUSS_SKIP_SUITES: standard_library_tests,prover_tests
-        run: opam exec -- dune build @default @install @fmt @@stage0/test/runtest @stage0/test/cli/runtest
+          STRAT_CC: clang
+        run: |
+          set -euo pipefail
+          touch "$RUNNER_TEMP/objects-start"
+          STRAT_DATABASE="$RUNNER_TEMP/bootstrap-code.sqlite" \
+            STRAT_COMPILER_VERSION="${{ steps.bootstrap.outputs.compiler-version }}" \
+            STRAT_STANDARD="${{ steps.bootstrap.outputs.standard }}" \
+            STRAT_STANDARD_ARCHIVE="${{ steps.bootstrap.outputs.standard-archive }}" \
+            "${{ steps.bootstrap.outputs.strat }}" build \
+            --skip-proofs \
+            -C strat/driver \
+            -o "$RUNNER_TEMP/strat-stage1"
+          compiler_version="ci-$(sha256sum "$RUNNER_TEMP/strat-stage1" | cut -d' ' -f1)"
+          echo "compiler-version=${compiler_version}" >> "$GITHUB_OUTPUT"
 
-      - name: Check that truss.opam matches dune-project
-        run: git diff --exit-code truss.opam
+      - name: Check standard library and export archive
+        env:
+          STRAT_CC: clang
+          STRAT_DATABASE: ${{ runner.temp }}/stage1-code.sqlite
+          STRAT_COMPILER_VERSION: ${{ steps.build-stage1.outputs.compiler-version }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/strat-stage1" check --standard --skip-proofs --export-package "$RUNNER_TEMP/standard.sqlite"
 
-      - name: Check that no file has a comment
-        run: git ls-files -z | xargs -0 ./_build/default/stage0/tools/comments/comments.exe
+      - name: Run stage1 smoketest
+        env:
+          STRAT_CC: clang
+          STRAT_DATABASE: ${{ runner.temp }}/stage1-code.sqlite
+          STRAT_COMPILER_VERSION: ${{ steps.build-stage1.outputs.compiler-version }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/strat-stage1" test -C smoketest
+          "$RUNNER_TEMP/strat-stage1" run -C smoketest
+          sqlite3 "$RUNNER_TEMP/stage1-code.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);"
 
-      - name: Check that code names each module by its path
-        run: git ls-files -z '*.ml' '*.mli' | xargs -0 ./_build/default/stage0/tools/qualified_names/qualified_names.exe
+      - if: github.event_name == 'push' && steps.code-database.outputs.cache-hit != 'true'
+        name: Checkpoint bootstrap code database
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/bootstrap-code.sqlite" ]; then
+            sqlite3 "$RUNNER_TEMP/bootstrap-code.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);"
+          fi
 
-      - if: github.event_name == 'push'
-        run: opam exec -- dune cache trim --size=200MB
-
-      - if: github.event_name == 'push'
+      - if: github.event_name == 'push' && steps.code-database.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6.1.0
         with:
-          path: ~/.cache/dune
-          key: dune-${{ steps.opam.outputs.key }}-${{ github.sha }}
+          path: ${{ runner.temp }}/bootstrap-code.sqlite
+          key: code-database-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-${{ github.sha }}
 
-  prover-tests:
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        name: Prune unused cached objects
+        run: |
+          if [ -d ~/.cache/strat/objects ]; then
+            find ~/.cache/strat/objects -maxdepth 1 -type f ! -newer "$RUNNER_TEMP/objects-start" -delete
+          fi
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-build-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: strat-stage1
+          path: ${{ runner.temp }}/strat-stage1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: stage1-code-database
+          path: ${{ runner.temp }}/stage1-code.sqlite
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: standard-package-archive
+          path: ${{ runner.temp }}/standard.sqlite
+          if-no-files-found: error
+
+  bootstrap:
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - id: opam
-        uses: ./.github/actions/opam
-
-      - uses: actions/cache/restore@v6.1.0
-        with:
-          path: ~/.cache/dune
-          key: dune-${{ steps.opam.outputs.key }}-${{ github.sha }}
-          restore-keys: dune-${{ steps.opam.outputs.key }}-
-
       - uses: ./.github/actions/z3
 
-      - name: Test the prover
-        run: |
-          opam exec -- dune build ./stage0/test/prover_tests.exe
-          cd _build/default/stage0/test
-          "$GITHUB_WORKSPACE/.github/scripts/test-shares.sh" 0 1 ./prover_tests.exe
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: strat-stage1
+          path: ${{ runner.temp }}
 
-  codegen:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: stage1-code-database
+          path: ${{ runner.temp }}
+
+      - id: objects-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-bootstrap-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: objects-bootstrap-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Self-host stage2 compiler and run smoketest
+        env:
+          STRAT_CC: clang
+        run: |
+          set -euo pipefail
+          touch "$RUNNER_TEMP/objects-start"
+          chmod +x "$RUNNER_TEMP/strat-stage1"
+          STRAT_DATABASE="$RUNNER_TEMP/stage1-code.sqlite" \
+            STRAT_COMPILER_VERSION="${{ needs.build.outputs.compiler-version }}" \
+            "$RUNNER_TEMP/strat-stage1" build \
+            --dev --skip-proofs \
+            -C strat/driver \
+            -o "$RUNNER_TEMP/strat-stage2"
+          "$RUNNER_TEMP/strat-stage2" test -C smoketest
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        name: Prune unused cached objects
+        run: |
+          if [ -d ~/.cache/strat/objects ]; then
+            find ~/.cache/strat/objects -maxdepth 1 -type f ! -newer "$RUNNER_TEMP/objects-start" -delete
+          fi
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-bootstrap-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+
+  standard-proofs:
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - id: opam
-        uses: ./.github/actions/opam
+      - uses: ./.github/actions/z3
 
-      - uses: actions/cache/restore@v6.1.0
+      - uses: actions/download-artifact@v8.0.2
         with:
-          path: ~/.cache/dune
-          key: dune-${{ steps.opam.outputs.key }}-${{ github.sha }}
-          restore-keys: dune-${{ steps.opam.outputs.key }}-
+          name: strat-stage1
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: stage1-code-database
+          path: ${{ runner.temp }}
+
+      - name: Prove standard library
+        env:
+          STRAT_CC: clang
+          STRAT_DATABASE: ${{ runner.temp }}/stage1-code.sqlite
+          STRAT_COMPILER_VERSION: ${{ needs.build.outputs.compiler-version }}
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/strat-stage1"
+          "$RUNNER_TEMP/strat-stage1" check --standard
+
+  standard-tests:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: strat-stage1
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: stage1-code-database
+          path: ${{ runner.temp }}
+
+      - id: objects-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-standard-tests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            objects-standard-tests-${{ runner.os }}-${{ runner.arch }}-
+            objects-standard-tests-0-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Test standard library
+        env:
+          STRAT_CC: clang
+          STRAT_DATABASE: ${{ runner.temp }}/stage1-code.sqlite
+          STRAT_COMPILER_VERSION: ${{ needs.build.outputs.compiler-version }}
+        run: |
+          set -euo pipefail
+          touch "$RUNNER_TEMP/objects-start"
+          chmod +x "$RUNNER_TEMP/strat-stage1"
+          set +e
+          "$RUNNER_TEMP/strat-stage1" test --json --standard --skip-proofs > "$RUNNER_TEMP/standard-test-timings.json"
+          test_status=$?
+          set -e
+          python3 .github/scripts/summarize_test_timings.py "$RUNNER_TEMP/standard-test-timings.json" "Standard library tests"
+          exit "$test_status"
+
+      - if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: standard-test-timings
+          path: ${{ runner.temp }}/standard-test-timings.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        name: Prune unused cached objects
+        run: |
+          if [ -d ~/.cache/strat/objects ]; then
+            find ~/.cache/strat/objects -maxdepth 1 -type f ! -newer "$RUNNER_TEMP/objects-start" -delete
+          fi
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-standard-tests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+
+  documents:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
 
       - uses: ./.github/actions/z3
 
-      - uses: actions/cache/restore@v6.1.0
+      - uses: actions/download-artifact@v8.0.2
         with:
-          path: ~/.cache/truss/caches/objects
-          key: objects-${{ github.sha }}
-          restore-keys: objects-
+          name: strat-stage1
+          path: ${{ runner.temp }}
 
-      - name: Test generated code
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: stage1-code-database
+          path: ${{ runner.temp }}
+
+      - id: objects-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-documents-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            objects-documents-${{ runner.os }}-${{ runner.arch }}-
+            objects-standard-tests-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Check, prove, and test the Strat blocks of the documents
+        env:
+          STRAT_CC: clang
+          STRAT_DATABASE: ${{ runner.temp }}/stage1-code.sqlite
+          STRAT_COMPILER_VERSION: ${{ needs.build.outputs.compiler-version }}
         run: |
-          touch "$RUNNER_TEMP/test-start"
-          opam exec -- dune build @stage0/test/codegen/runtest
+          set -euo pipefail
+          touch "$RUNNER_TEMP/objects-start"
+          chmod +x "$RUNNER_TEMP/strat-stage1"
+          "$RUNNER_TEMP/strat-stage1" run --skip-proofs -C tools/strat-doctest -- *.md
+          "$RUNNER_TEMP/strat-stage1" test -C _build/doctest
 
-      - name: Remove objects that the tests did not use
-        run: find ~/.cache/truss/caches/objects -type f ! -newer "$RUNNER_TEMP/test-start" -delete
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        name: Prune unused cached objects
+        run: |
+          if [ -d ~/.cache/strat/objects ]; then
+            find ~/.cache/strat/objects -maxdepth 1 -type f ! -newer "$RUNNER_TEMP/objects-start" -delete
+          fi
 
-      - if: github.event_name == 'push'
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6.1.0
         with:
-          path: ~/.cache/truss/caches/objects
-          key: objects-${{ github.sha }}
+          path: ~/.cache/strat/objects
+          key: objects-documents-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
 
-  proofs:
+  toolchain-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: ./.github/actions/z3
+
+      - id: bootstrap
+        uses: ./.github/actions/strat-bootstrap
+
+      - id: code-database
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/bootstrap-code.sqlite
+          key: code-database-toolchain-proofs-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-${{ github.sha }}
+          restore-keys: |
+            code-database-toolchain-proofs-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-
+            code-database-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-
+
+      - name: Prove toolchain with bootstrap compiler
+        env:
+          STRAT_CC: clang
+        run: |
+          set -euo pipefail
+          STRAT_DATABASE="$RUNNER_TEMP/bootstrap-code.sqlite" \
+            STRAT_COMPILER_VERSION="${{ steps.bootstrap.outputs.compiler-version }}" \
+            STRAT_STANDARD="${{ steps.bootstrap.outputs.standard }}" \
+            STRAT_STANDARD_ARCHIVE="${{ steps.bootstrap.outputs.standard-archive }}" \
+            "${{ steps.bootstrap.outputs.strat }}" check \
+            -C strat/driver
+
+      - if: github.event_name == 'push' && steps.code-database.outputs.cache-hit != 'true'
+        name: Checkpoint bootstrap code database
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/bootstrap-code.sqlite" ]; then
+            sqlite3 "$RUNNER_TEMP/bootstrap-code.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);"
+          fi
+
+      - if: github.event_name == 'push' && steps.code-database.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/bootstrap-code.sqlite
+          key: code-database-toolchain-proofs-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-${{ github.sha }}
+
+  toolchain-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: ./.github/actions/z3
+
+      - id: bootstrap
+        uses: ./.github/actions/strat-bootstrap
+
+      - id: code-database
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/bootstrap-code.sqlite
+          key: code-database-toolchain-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-${{ github.sha }}
+          restore-keys: |
+            code-database-toolchain-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-
+            code-database-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-
+
+      - id: objects-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-toolchain-tests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            objects-toolchain-tests-${{ runner.os }}-${{ runner.arch }}-
+            objects-build-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Run toolchain package unit tests with bootstrap compiler
+        env:
+          STRAT_CC: clang
+        run: |
+          set -euo pipefail
+          touch "$RUNNER_TEMP/objects-start"
+          packages=$(git ls-files 'strat/*.tests.strat' | cut -d/ -f2 | sort -u | grep -v '^probes$')
+          STRAT_DATABASE="$RUNNER_TEMP/bootstrap-code.sqlite" \
+            STRAT_COMPILER_VERSION="${{ steps.bootstrap.outputs.compiler-version }}" \
+            STRAT_STANDARD="${{ steps.bootstrap.outputs.standard }}" \
+            STRAT_STANDARD_ARCHIVE="${{ steps.bootstrap.outputs.standard-archive }}" \
+            "${{ steps.bootstrap.outputs.strat }}" test \
+            --skip-proofs \
+            -C strat \
+            $packages
+
+      - if: github.event_name == 'push' && steps.code-database.outputs.cache-hit != 'true'
+        name: Checkpoint bootstrap code database
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/bootstrap-code.sqlite" ]; then
+            sqlite3 "$RUNNER_TEMP/bootstrap-code.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);"
+          fi
+
+      - if: github.event_name == 'push' && steps.code-database.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/bootstrap-code.sqlite
+          key: code-database-toolchain-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-${{ github.sha }}
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        name: Prune unused cached objects
+        run: |
+          if [ -d ~/.cache/strat/objects ]; then
+            find ~/.cache/strat/objects -maxdepth 1 -type f ! -newer "$RUNNER_TEMP/objects-start" -delete
+          fi
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-toolchain-tests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+
+  build-probes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - id: bootstrap
+        uses: ./.github/actions/strat-bootstrap
+
+      - id: code-database
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/bootstrap-code.sqlite
+          key: code-database-probes-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-${{ github.sha }}
+          restore-keys: |
+            code-database-probes-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-
+            code-database-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-
+
+      - id: objects-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-probes-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            objects-probes-${{ runner.os }}-${{ runner.arch }}-
+            objects-build-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build compiler probes binary with bootstrap compiler
+        env:
+          STRAT_CC: clang
+        run: |
+          set -euo pipefail
+          touch "$RUNNER_TEMP/objects-start"
+          STRAT_DATABASE="$RUNNER_TEMP/bootstrap-code.sqlite" \
+            STRAT_COMPILER_VERSION="${{ steps.bootstrap.outputs.compiler-version }}" \
+            STRAT_STANDARD="${{ steps.bootstrap.outputs.standard }}" \
+            STRAT_STANDARD_ARCHIVE="${{ steps.bootstrap.outputs.standard-archive }}" \
+            "${{ steps.bootstrap.outputs.strat }}" test \
+            --release \
+            --skip-proofs \
+            -C strat/probes \
+            -o "$RUNNER_TEMP/probes-runner"
+
+      - if: github.event_name == 'push' && steps.code-database.outputs.cache-hit != 'true'
+        name: Checkpoint bootstrap code database
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/bootstrap-code.sqlite" ]; then
+            sqlite3 "$RUNNER_TEMP/bootstrap-code.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);"
+          fi
+
+      - if: github.event_name == 'push' && steps.code-database.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/bootstrap-code.sqlite
+          key: code-database-probes-${{ runner.os }}-${{ runner.arch }}-${{ steps.bootstrap.outputs.tag }}-${{ github.sha }}
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        name: Prune unused cached objects
+        run: |
+          if [ -d ~/.cache/strat/objects ]; then
+            find ~/.cache/strat/objects -maxdepth 1 -type f ! -newer "$RUNNER_TEMP/objects-start" -delete
+          fi
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-probes-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: probes-runner
+          path: ${{ runner.temp }}/probes-runner
+          if-no-files-found: error
+
+  probes:
+    needs: [build, build-probes]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        share: [0, 1, 2, 3]
+        share: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - id: opam
-        uses: ./.github/actions/opam
-
-      - uses: actions/cache/restore@v6.1.0
-        with:
-          path: ~/.cache/dune
-          key: dune-${{ steps.opam.outputs.key }}-${{ github.sha }}
-          restore-keys: dune-${{ steps.opam.outputs.key }}-
-
       - uses: ./.github/actions/z3
 
-      - name: Prove a share of the standard library
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: strat-stage1
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: probes-runner
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: standard-package-archive
+          path: ${{ runner.temp }}
+
+      - id: objects-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-probe-runs-${{ matrix.share }}-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            objects-probe-runs-${{ matrix.share }}-${{ runner.os }}-${{ runner.arch }}-
+            objects-standard-tests-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Run a share of the compiler's probes
+        env:
+          STRAT_CC: clang
+          STRAT_PROBE_COMPILER_VERSION: ${{ needs.build.outputs.compiler-version }}
+          STRAT_STANDARD_ARCHIVE: ${{ runner.temp }}/standard.sqlite
         run: |
-          opam exec -- dune build ./stage0/test/standard_library_tests.exe
-          cd _build/default/stage0/test
-          "$GITHUB_WORKSPACE/.github/scripts/test-shares.sh" ${{ matrix.share }} ${{ strategy.job-total }} ./standard_library_tests.exe
+          set -euo pipefail
+          touch "$RUNNER_TEMP/objects-start"
+          chmod +x "$RUNNER_TEMP/strat-stage1" "$RUNNER_TEMP/probes-runner"
+          set +e
+          "$RUNNER_TEMP/strat-stage1" test --json \
+            --run-binary "$RUNNER_TEMP/probes-runner" \
+            --share "${{ matrix.share }}/${{ strategy.job-total }}" \
+            > "$RUNNER_TEMP/probe-timings-${{ matrix.share }}.json"
+          test_status=$?
+          set -e
+          python3 .github/scripts/summarize_test_timings.py \
+            "$RUNNER_TEMP/probe-timings-${{ matrix.share }}.json" \
+            "Probes share ${{ matrix.share }}/${{ strategy.job-total }}"
+          exit "$test_status"
+
+      - if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: probe-timings-${{ matrix.share }}
+          path: ${{ runner.temp }}/probe-timings-${{ matrix.share }}.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        name: Prune unused cached objects
+        run: |
+          if [ -d ~/.cache/strat/objects ]; then
+            find ~/.cache/strat/objects -maxdepth 1 -type f ! -newer "$RUNNER_TEMP/objects-start" -delete
+          fi
+
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-probe-runs-${{ matrix.share }}-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
 
   thread-sanitizer:
+    needs: build
+    if: github.event_name == 'push' || needs.build.outputs.run-tsan == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - id: opam
-        uses: ./.github/actions/opam
-
-      - uses: actions/cache/restore@v6.1.0
+      - uses: actions/download-artifact@v8.0.2
         with:
-          path: ~/.cache/dune
-          key: dune-${{ steps.opam.outputs.key }}-${{ github.sha }}
-          restore-keys: dune-${{ steps.opam.outputs.key }}-
+          name: strat-stage1
+          path: ${{ runner.temp }}
 
-      - uses: actions/cache/restore@v6.1.0
+      - uses: actions/download-artifact@v8.0.2
         with:
-          path: ~/.cache/truss/caches/objects
-          key: thread-sanitized-objects-${{ github.sha }}
-          restore-keys: thread-sanitized-objects-
+          name: stage1-code-database
+          path: ${{ runner.temp }}
 
-      - name: Test programs on threads under ThreadSanitizer
+      - id: objects-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/strat/objects
+          key: objects-tsan-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: objects-tsan-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Test concurrent programs under ThreadSanitizer
         env:
-          TRUSS_CFLAGS: -fsanitize=thread -fno-omit-frame-pointer
+          STRAT_CC: clang
+          STRAT_CFLAGS: -fsanitize=thread -fno-omit-frame-pointer
+          STRAT_DATABASE: ${{ runner.temp }}/stage1-code.sqlite
+          STRAT_COMPILER_VERSION: ${{ needs.build.outputs.compiler-version }}
         run: |
-          touch "$RUNNER_TEMP/test-start"
-          opam exec -- dune build stage0/test/codegen/shared_tests.exe stage0/test/codegen/concurrent_tests.exe
-          cd _build/default/stage0/test/codegen
-          TRUSS_TEST="on threads" ./shared_tests.exe
-          TRUSS_TEST="on threads" ./concurrent_tests.exe
+          set -euo pipefail
+          touch "$RUNNER_TEMP/objects-start"
+          chmod +x "$RUNNER_TEMP/strat-stage1"
+          "$RUNNER_TEMP/strat-stage1" test --skip-proofs -C strat/codegen startup/startup.tests.strat
+          "$RUNNER_TEMP/strat-stage1" test --standard --skip-proofs standard/tasks
 
-      - name: Remove objects that the tests did not use
-        run: find ~/.cache/truss/caches/objects -type f ! -newer "$RUNNER_TEMP/test-start" -delete
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
+        name: Prune unused cached objects
+        run: |
+          if [ -d ~/.cache/strat/objects ]; then
+            find ~/.cache/strat/objects -maxdepth 1 -type f ! -newer "$RUNNER_TEMP/objects-start" -delete
+          fi
 
-      - if: github.event_name == 'push'
+      - if: github.event_name == 'push' && steps.objects-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6.1.0
         with:
-          path: ~/.cache/truss/caches/objects
-          key: thread-sanitized-objects-${{ github.sha }}
+          path: ~/.cache/strat/objects
+          key: objects-tsan-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}

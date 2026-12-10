@@ -1,0 +1,167 @@
+use support.path
+use type_checker.core
+use type_checker.core_walk
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+let largest_reported_read_count: UInt64 = 2
+
+type ParameterReads(
+  local: core.Local,
+  field_names: List[String],
+  local_use_count: UInt64,
+  field_read_count: UInt64,
+  recursive_pass_count: UInt64,
+  read_fields: List[types.FieldIndex],
+)
+
+type FieldReadCollector(function: names.DefinitionId, parameter_locals: List[core.Local], parameters: List[ParameterReads])
+
+impl core_walk.Visitor for FieldReadCollector {
+  fn visit_expression(mut self, expression: core.Expression) {
+    let Call(call) = expression.kind else {
+      return
+    }
+    let Function(callee, ..) = call.callee.target else {
+      return
+    }
+    if callee != self.function {
+      return
+    }
+    for position, argument in call.arguments.enumerate() {
+      if find_operand_local(argument.value) is Some(local) && self.parameter_locals.get(position) == Some(local) {
+        for reads in mut self.parameters {
+          if reads.local == local {
+            reads.recursive_pass_count = reads.recursive_pass_count.saturating_add(1)
+          }
+        }
+      }
+    }
+  }
+
+  fn visit_place(mut self, place: core.Place) {
+    match place {
+      Local(local, ..) =>
+        for reads in mut self.parameters {
+          if reads.local == local {
+            reads.local_use_count = reads.local_use_count.saturating_add(1)
+          }
+        }
+      Field(base: Local(local, ..), field, ..) =>
+        for reads in mut self.parameters {
+          if reads.local == local {
+            reads.field_read_count = reads.field_read_count.saturating_add(1)
+            if !reads.read_fields.contains(field) {
+              mut reads.read_fields.push(field)
+            }
+          }
+        }
+      _ => {}
+    }
+  }
+}
+
+fn list_record_field_names(interface_table: interface.InterfaceTable, parameter_type: types.Type) -> List[String] {
+  let Declared(definition, ..) = types.strip_view(parameter_type) else {
+    return []
+  }
+  match interface.find_type_interface(interface_table, definition) {
+    Some(type_interface) => match type_interface.shape {
+      Record(fields) => fields.map(fn(field) { field.field_name.copy() })
+      _ => []
+    }
+    None => []
+  }
+}
+
+fn show_field_list(field_names: List[String], fields: List[types.FieldIndex]) -> String {
+  var read_names = fields.map(fn(field) {
+    match field_names.get(field.index) {
+      Some(field_name) => field_name.copy()
+      None => "${field}"
+    }
+  })
+  mut read_names.sort()
+  read_names.map(fn(read_name) { "`${read_name}`" }).join(" and ")
+}
+
+fn list_parameter_reads(
+  interface_table: interface.InterfaceTable,
+  function: names.DefinitionId,
+  parameters: List[core.Parameter],
+  form: core.Definition,
+) -> List[ParameterReads] {
+  var collector = FieldReadCollector(function, parameter_locals: parameters.map(fn(parameter) { parameter.local.copy() }), parameters: [])
+  for parameter in parameters {
+    if !(parameter.local is SelfLocal) {
+      let field_names = list_record_field_names(interface_table, parameter.type)
+      if field_names.length() > 1 {
+        mut collector.parameters.push(
+          ParameterReads(
+            local: parameter.local.copy(),
+            own field_names,
+            local_use_count: 0,
+            field_read_count: 0,
+            recursive_pass_count: 0,
+            read_fields: [],
+          ),
+        )
+      }
+    }
+  }
+  if !collector.parameters.is_empty() {
+    core_walk.walk_definition(mut collector, form)
+  }
+  own collector.parameters
+}
+
+public fn check_field_reads(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  inferences: infer.InferenceTable,
+  packages: List[path.Package],
+) -> List[Finding]
+  uses Panic
+{
+  var findings: List[Finding] = []
+  for function in list_written_definitions(declaration_table, packages) {
+    let declaration = declaration_table.read_declaration(function)
+    if !(declaration.kind is Function | Method) {
+      continue
+    }
+    if declaration.container is Some(_) {
+      continue
+    }
+    let Some(checked) = inferences.find_checked(function) else {
+      continue
+    }
+    let Function(parameters, body: Some(_), ..) = checked.form.kind else {
+      continue
+    }
+    for reads in list_parameter_reads(interface_table, function, parameters, checked.form) {
+      let is_used_whole = reads.local_use_count > reads.field_read_count.saturating_add(reads.recursive_pass_count)
+      let read_count = reads.read_fields.length()
+      if !is_used_whole && read_count > 0 && read_count < reads.field_names.length() && read_count <= largest_reported_read_count {
+        let Declared(origin, name) = reads.local else {
+          continue
+        }
+        mut findings.push(
+          Finding(
+            lint: Lint.WideParameter,
+            source_path: read_source_path(file_table, declaration_table, function),
+            message: "`${declaration_table.show(function)}` reads ${read_count} of the ${reads.field_names.length()} fields of `${name}`",
+            primary: Label(
+              span: file_table.locate(function, node: origin),
+              text: "reads only ${show_field_list(reads.field_names, reads.read_fields)}",
+            ),
+            secondary: [],
+          ),
+        )
+      }
+    }
+  }
+  findings
+}
