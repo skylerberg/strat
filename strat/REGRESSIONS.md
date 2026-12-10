@@ -109,6 +109,7 @@ A fix makes stage1 meet the claim, adds a test of it, and removes its row.
 | "derived methods of constant-time fields are constant time and allocate nothing" | stage1 reports `patterns.unreachable_arm` in the derived methods of a recursive type. |
 | "recursive functions over a recursive type without bounded scalars prove" | As above. |
 | "the derived laws of a type that holds itself in a field are proven from that field's validity" | As above. |
+| "a proof blocked by an error in a package its package depends on is not a bug" | stage1's frontend stops on `types.no_impl` in the dependency before proving. |
 
 ## Ownership
 
