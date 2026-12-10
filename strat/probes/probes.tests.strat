@@ -1,0 +1,1597 @@
+use codegen.backend
+use codegen.profile
+use database
+use mir.mir
+use packages.manifest
+use packages.project
+use packages.standard_sources
+use pipeline
+use prover.solver
+use prover.tree
+use standard.binary
+use standard.cryptography
+use standard.environment
+use standard.files
+use standard.sqlite
+use support.diagnostic
+use support.grant
+use support.path
+use support.source
+use support.testing
+use support.x86_64_level
+use syntax
+use syntax.walk
+use type_checker.core
+use type_checker.core_walk
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type ProbeFile(name: String, text: String)
+
+type ProbeDependency(dependent: String, dependency: String, capabilities: List[grant.Capability] = [])
+
+type Probe(files: List[ProbeFile], dependencies: List[ProbeDependency] = [])
+
+fn make_probe(text: String) -> Probe {
+  Probe(files: [ProbeFile(name: "app.main", text: text.copy())])
+}
+
+fn parse_probe_module(text: String) -> path.ModulePath
+  uses Panic
+{
+  let Some(names) = path.parse_names(text.replace("~", replacement: ".")) else {
+    Panic.crash("${text.quoted()} is not a module path")
+  }
+  let package_length = text.split("~").length()
+  if package_length == 0 || names.length() < package_length {
+    Panic.crash("${text.quoted()} is not a module path")
+  }
+  path.ModulePath(
+    package: path.Package(parts: names[..package_length].copy()),
+    modules: names[package_length..].copy(),
+  )
+}
+
+fn parse_probe_package(text: String) -> path.Package
+  uses Panic
+{
+  parse_probe_module(text).package.copy()
+}
+
+fn parse_probe_file(text: String) -> path.FilePath
+  uses Panic
+{
+  match text.split_once("/") {
+    Some(parts) => path.FilePath(module_path: parse_probe_module(parts.first), name: parts.second.copy())
+    None => {
+      let module_path = parse_probe_module(text)
+      let name = match module_path.modules.last() {
+        Some(last) => last.copy()
+        None => "main".copy()
+      }
+      path.FilePath(own module_path, own name)
+    }
+  }
+}
+
+fn make_probe_packages(probe: Probe) -> List[project.Package]
+  uses Panic
+{
+  var probe_packages: List[path.Package] = []
+  for file in probe.files {
+    let file_package = parse_probe_file(file.name).module_path.package
+    if !probe_packages.contains(file_package) {
+      mut probe_packages.push(own file_package)
+    }
+  }
+  mut probe_packages.sort()
+  var packages: List[project.Package] = []
+  for package in probe_packages {
+    var dependencies: List[manifest.Dependency] = []
+    for entry in probe.dependencies {
+      if parse_probe_package(entry.dependent) == package {
+        mut dependencies.push(
+          manifest.Dependency(
+            package: parse_probe_package(entry.dependency),
+            capabilities: entry.capabilities.copy(),
+          ),
+        )
+      }
+    }
+    var package_files: List[project.PackageFile] = []
+    for file in probe.files {
+      let file_path = parse_probe_file(file.name)
+      if file_path.module_path.package == package {
+        let shown = path.show_file(file_path)
+        mut package_files.push(project.PackageFile(file: own file_path, path: own shown, bytes: file.text.bytes().copy()))
+      }
+    }
+    mut packages.push(
+      project.Package(
+        name: package.copy(),
+        directory: path.show_package_directory(package),
+        manifest: manifest.Package(
+          name: package.copy(),
+          strat: Some(manifest.strat_version().copy()),
+          dependencies: dependencies.copy(),
+        ),
+        dependencies: own dependencies,
+        files: own package_files,
+      ),
+    )
+  }
+  packages
+}
+
+fn load_standard_package() -> project.Package
+  uses Environment, FileRead, Panic, RunForever
+{
+  let working_directory = match Environment.current_directory() {
+    Ok(directory) => own directory
+    Err(error) => Panic.crash("no working directory: ${error}")
+  }
+  match standard_sources.load_standard_package(working_directory) {
+    Ok(loaded) => own loaded
+    Err(message) => Panic.crash(message)
+  }
+}
+
+fn list_probe_packages(probe: Probe) -> List[path.Package]
+  uses Panic
+{
+  var targets: List[path.Package] = []
+  for package in make_probe_packages(probe) {
+    mut targets.push(package.name.copy())
+  }
+  targets
+}
+
+let probe_db_busy_timeout_ms: UInt64 = 60000
+let probe_seed_busy_timeout_ms: UInt64 = 300000
+
+type StandardFileDigest(path: String, hash: List[UInt8])
+
+type CheckedProbe(
+  frontend: pipeline.FrontendOutput,
+  session: pipeline.DatabaseSession,
+  preloaded_mir: pipeline.PreloadedMir,
+  uses_standard_store: Bool,
+)
+
+type LoweredCheckedProbe(
+  frontend: pipeline.FrontendOutput,
+  lowered: pipeline.Lowered,
+  tree_table: tree.TreeTable,
+  session: pipeline.DatabaseSession,
+  uses_standard_store: Bool,
+)
+
+type LoweredRunClosure(
+  interface_table: interface.InterfaceTable,
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  impl_table: names.ImplTable,
+  mir_table: mir.MirTable,
+  session: pipeline.DatabaseSession,
+  uses_standard_store: Bool,
+)
+
+type ProbeStandard =
+  | PrebuiltStandard(package_id: UInt64, archive_path: files.Path)
+  | SourceStandard(package: project.Package)
+
+capability ProbeStore {
+  fn check_packages(
+    probe_packages: List[project.Package],
+    target_packages: List[path.Package],
+    loads_full_stored: Bool = false,
+  ) -> Result[CheckedProbe, pipeline.FrontendErrors]
+  fn check_standard_probe(
+    text: String,
+    file_name: String = "standard.probe",
+  ) -> Result[CheckedProbe, pipeline.FrontendErrors]
+  fn lower_checked(checked: own CheckedProbe) -> LoweredCheckedProbe
+  fn lower_run_closure(
+    lowered_probe: own LoweredCheckedProbe,
+    entries: List[names.DefinitionId],
+  ) -> LoweredRunClosure
+  fn prepare_proof(
+    lowered_probe: own LoweredCheckedProbe,
+    definition_ids: List[names.DefinitionId],
+  ) -> pipeline.PreparedProof
+  fn run_tests(
+    closure: LoweredRunClosure,
+    tests: List[names.DefinitionId],
+    time_limit_ms: UInt64,
+    evaluation_cpu_time_limit_ms: UInt64,
+  ) -> Result[List[backend.TestRecord], String]
+  fn workspace_directory() -> files.Path
+}
+
+type WorkerProbeStore(
+  store: database.Store,
+  standard: ProbeStandard,
+  compiler_version: String,
+  workspace_root: String,
+  standard_workspace_root: String,
+  workspace_directory: files.Path,
+  standard_source: Option[project.Package],
+  standard_store: Option[database.Store],
+)
+
+fn resolve_probe_real_path(file_path: files.Path) -> files.Path
+  uses FileRead
+{
+  FileRead.resolve(file_path).unwrap_or_else(fn(_) { file_path.normalized() })
+}
+
+fn resolve_probe_database_path(standard_package: project.Package) -> files.Path
+  uses Environment, FileRead
+{
+  if Environment.variable("STRAT_PROBE_DATABASE") is Some(written) && !written.is_empty() {
+    return files.Path.new(written)
+  }
+  let resolved_standard = resolve_probe_real_path(files.Path.new(standard_package.directory))
+  let project_root = if resolved_standard.file_name() == Some("standard") {
+    resolved_standard.parent().unwrap_or(resolved_standard.copy())
+  } else {
+    resolved_standard
+  }
+  project_root.join("_build").join("probes").join("code.sqlite")
+}
+
+fn resolve_probe_compiler_version() -> String
+  uses Environment, FileRead
+{
+  if Environment.variable("STRAT_PROBE_COMPILER_VERSION") is Some(written) && !written.is_empty() {
+    return own written
+  }
+  match Environment.location(environment.Location.Executable) {
+    Some(executable) => {
+      let resolved = resolve_probe_real_path(executable)
+      match FileRead.metadata(resolved) {
+        Ok(metadata) => "probes:${manifest.strat_version()}:${resolved}:${metadata.length}:${metadata.modified.unix_nanoseconds()}"
+        Err(_) => "probes:${manifest.strat_version()}:${resolved}"
+      }
+    }
+    None => "probes:${manifest.strat_version()}"
+  }
+}
+
+fn probe_workspace_root(suffix: String = "") -> String
+  uses Environment
+{
+  let pid = Environment.platform().process_identifier
+  if suffix.is_empty() {
+    "probe:${pid}"
+  } else {
+    "probe:${pid}:${suffix}"
+  }
+}
+
+fn compute_standard_digest(standard_package: project.Package) -> List[UInt8] {
+  var ordered: List[StandardFileDigest] = List.with_capacity(standard_package.files.length())
+  for file in standard_package.files {
+    let file_hash = cryptography.sha256(file.bytes)
+    mut ordered.push(StandardFileDigest(path: file.path.copy(), hash: file_hash[..].copy()))
+  }
+  mut ordered.sort_by_stable(fn(left, right) { left.path.compare(right.path) })
+  var encoder = binary.Encoder.new()
+  mut encoder.variable_uint64(ordered.length())
+  for entry in ordered {
+    let path_bytes = entry.path.bytes()
+    mut encoder.variable_uint64(path_bytes.length())
+    mut encoder.bytes(path_bytes)
+    mut encoder.variable_uint64(entry.hash.length())
+    mut encoder.bytes(entry.hash)
+  }
+  let digest = cryptography.sha256(own encoder.finish())
+  digest[..].copy()
+}
+
+fn seed_standard_into_store(
+  standard_package: project.Package,
+  compiler_version: String,
+  store: mut database.Store,
+)
+  uses Panic, RunForever
+{
+  let database_context = pipeline.DatabaseContext(
+    workspace_root: "probe-seed",
+    compiler_version: compiler_version.copy(),
+  )
+  let frontend, session, preloaded_mir = match pipeline.check_frontend(
+    [standard_package.copy()],
+    [path.standard_package().copy()],
+    mut store,
+    database_context,
+    report_progress: fn(_) {},
+    keeps_trees: true,
+  ) {
+    Checked(output, session, preloaded_mir, ..) => (own output, own session, own preloaded_mir)
+    Failed(errors) => Panic.crash(
+      "standard library failed frontend during probe database setup: ${errors.diagnostics.length()} diagnostics",
+    )
+    StoreError(error) => Panic.crash("probe database store error during setup: ${error}")
+    EncodeError(error) => Panic.crash("probe database encode error during setup: ${error}")
+  }
+  match pipeline.lower_and_check_ownership(
+    frontend,
+    own preloaded_mir,
+    mut store,
+    session,
+    report_progress: fn(_) {},
+  ) {
+    LoweredInDatabase(..) => {}
+    MirStoreError(error) => Panic.crash("probe database MIR store error during setup: ${error}")
+    MirEncodeError(error) => Panic.crash("probe database MIR encode error during setup: ${error}")
+  }
+}
+
+fn ensure_standard_seeded(
+  database_path: files.Path,
+  standard_package: project.Package,
+  compiler_version: String,
+  store: mut database.Store,
+)
+  uses FileRead, FileWrite, Panic, RunForever
+{
+  let digest = compute_standard_digest(standard_package)
+  let already_seeded = match mut store.is_package_seeded(key: compiler_version, digest: digest) {
+    Ok(is_seeded) => is_seeded
+    Err(error) => Panic.crash("could not check probe database seed state: ${error}")
+  }
+  if already_seeded {
+    return
+  }
+  let lock_path = database_path.with_file_name("seed.lock.sqlite")
+  var lock_database = match sqlite.Database.open(lock_path, busy_timeout_ms: probe_seed_busy_timeout_ms) {
+    Ok(opened) => own opened
+    Err(error) => Panic.crash("could not open probe database seed lock ${lock_path}: ${error}")
+  }
+  let seed_result = mut lock_database.write_transaction(fn(_) {
+    var seed_store = database.Store.open(database_path, busy_timeout_ms: probe_db_busy_timeout_ms)?
+    let seeded = match mut seed_store.is_package_seeded(key: compiler_version, digest: digest) {
+      Ok(true) => Ok(Unit)
+      Ok(false) => {
+        seed_standard_into_store(standard_package, compiler_version, mut seed_store)
+        mut seed_store.mark_package_seeded(key: compiler_version, digest: digest)
+      }
+      Err(error) => Err(own error)
+    }
+    let _ = own seed_store.close()
+    seeded
+  })
+  let _ = own lock_database.close()
+  if seed_result is Err(error) {
+    Panic.crash("could not seed probe database ${database_path}: ${error}")
+  }
+}
+
+fn open_probe_store_at(database_path: files.Path) -> database.Store
+  uses FileRead, FileWrite, Panic, RunForever
+{
+  if database_path.parent() is Some(parent_directory) {
+    if files.create_directories(parent_directory) is Err(error) {
+      Panic.crash("could not create probe database directory ${parent_directory}: ${error}")
+    }
+  }
+  match database.Store.open(database_path, busy_timeout_ms: probe_db_busy_timeout_ms) {
+    Ok(store) => own store
+    Err(error) => Panic.crash("could not open probe database ${database_path}: ${error}")
+  }
+}
+
+fn resolve_probe_standard_archive() -> Option[files.Path]
+  uses Environment
+{
+  if Environment.variable("STRAT_STANDARD_ARCHIVE") is Some(written) && !written.is_empty() {
+    return Some(files.Path.new(written))
+  }
+  None
+}
+
+fn import_probe_standard_archive(
+  store: mut database.Store,
+  archive_path: files.Path,
+  compiler_version: String,
+) -> UInt64
+  uses FileRead, Panic, RunForever
+{
+  let imported = match mut store.import_package(archive_path, compiler_version, now: 0) {
+    Ok(packages) => own packages
+    Err(error) => Panic.crash("could not import probe standard archive ${archive_path}: ${error}")
+  }
+  for entry in imported {
+    if entry.name == path.show_package(path.standard_package()) {
+      return entry.package_id
+    }
+  }
+  Panic.crash("probe standard archive ${archive_path} does not contain standard")
+}
+
+fn open_worker_probe_store(workspace_directory: files.Path) -> WorkerProbeStore
+  uses Environment, FileRead, FileWrite, Panic, RunForever
+{
+  let compiler_version = resolve_probe_compiler_version()
+  let workspace_root = probe_workspace_root()
+  let standard_workspace_root = probe_workspace_root(suffix: "standard")
+  if resolve_probe_standard_archive() is Some(archive_path) {
+    var store = match database.Store.open_memory() {
+      Ok(opened) => own opened
+      Err(error) => Panic.crash("could not open in-memory probe database: ${error}")
+    }
+    let standard_package_id = import_probe_standard_archive(mut store, archive_path, compiler_version)
+    return WorkerProbeStore(
+      own store,
+      standard: ProbeStandard.PrebuiltStandard(package_id: standard_package_id, archive_path: own archive_path),
+      own compiler_version,
+      own workspace_root,
+      own standard_workspace_root,
+      workspace_directory: workspace_directory.copy(),
+      standard_source: None,
+      standard_store: None,
+    )
+  }
+  let standard_package = load_standard_package()
+  let database_path = resolve_probe_database_path(standard_package)
+  var store = open_probe_store_at(database_path)
+  ensure_standard_seeded(database_path, standard_package, compiler_version, mut store)
+  WorkerProbeStore(
+    own store,
+    standard: ProbeStandard.SourceStandard(package: standard_package.copy()),
+    own compiler_version,
+    own workspace_root,
+    own standard_workspace_root,
+    workspace_directory: workspace_directory.copy(),
+    standard_source: Some(own standard_package),
+    standard_store: None,
+  )
+}
+
+fn WorkerProbeStore.close(own self)
+{
+  let _ = own self.store.close()
+  if own self.standard_store is Some(standard_store) {
+    let _ = own standard_store.close()
+  }
+}
+
+fn WorkerProbeStore.select_store(mut self, uses_standard_store: Bool) -> mut database.Store
+  uses Panic
+{
+  if uses_standard_store {
+    match mut self.standard_store {
+      Some(standard_store) => return mut standard_store
+      None => Panic.crash("probe standard store was not opened")
+    }
+  }
+  mut self.store
+}
+
+fn WorkerProbeStore.ensure_standard_source(mut self) -> view project.Package
+  uses Environment, FileRead, Panic, RunForever
+{
+  if self.standard_source is None {
+    self.standard_source = Some(load_standard_package())
+  }
+  let Some(package) = self.standard_source else {
+    Panic.crash("standard package was not loaded")
+  }
+  package
+}
+
+impl capability ProbeStore for WorkerProbeStore
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+{
+  fn check_packages(
+    mut self,
+    probe_packages: List[project.Package],
+    target_packages: List[path.Package],
+    loads_full_stored: Bool,
+  ) -> Result[CheckedProbe, pipeline.FrontendErrors] {
+    if mut self.store.delete_workspace(self.compiler_version, self.workspace_root) is Err(error) {
+      Panic.crash("could not clear probe workspace ${self.workspace_root}: ${error}")
+    }
+    var packages: List[project.Package] = List.with_capacity(probe_packages.length() + 1)
+    var prebuilt_packages: Map[path.Package, UInt64] = Map.with_capacity(1)
+    match self.standard {
+      PrebuiltStandard(package_id, ..) => {
+        mut prebuilt_packages.insert(path.standard_package().copy(), value: package_id)
+        mut packages.push(standard_sources.make_prebuilt_standard_package())
+      }
+      SourceStandard(package) => mut packages.push(package.copy())
+    }
+    mut packages.append(probe_packages.copy())
+    let database_context = pipeline.DatabaseContext(
+      workspace_root: self.workspace_root.copy(),
+      compiler_version: self.compiler_version.copy(),
+      prebuilt_packages: own prebuilt_packages,
+    )
+    let outcome = pipeline.check_frontend(
+      packages,
+      target_packages,
+      mut self.store,
+      database_context,
+      report_progress: fn(_) {},
+      loads_full_stored: loads_full_stored,
+    )
+    match own outcome {
+      Checked(output, session, preloaded_mir, ..) => Ok(
+        CheckedProbe(
+          frontend: own output,
+          own session,
+          own preloaded_mir,
+          uses_standard_store: false,
+        ),
+      )
+      Failed(errors) => Err(own errors)
+      StoreError(error) => Panic.crash("probe database store error: ${error}")
+      EncodeError(error) => Panic.crash("probe database encode error: ${error}")
+    }
+  }
+
+  fn check_standard_probe(
+    mut self,
+    text: String,
+    file_name: String,
+  ) -> Result[CheckedProbe, pipeline.FrontendErrors] {
+    let base_standard = mut self.ensure_standard_source().copy()
+    let uses_separate_store = self.standard is PrebuiltStandard(..)
+    if self.standard is PrebuiltStandard(archive_path, ..) && self.standard_store is None {
+      var opened = match database.Store.open_memory() {
+        Ok(store) => own store
+        Err(error) => Panic.crash("could not open in-memory probe standard database: ${error}")
+      }
+      let standard_package_id = import_probe_standard_archive(mut opened, archive_path, self.compiler_version)
+      if mut opened.attach_workspace_to_package(standard_package_id, workspace_root: self.standard_workspace_root) is Err(error) {
+        Panic.crash("could not attach probe standard workspace ${self.standard_workspace_root}: ${error}")
+      }
+      self.standard_store = Some(own opened)
+    }
+    var extended_standard = base_standard.copy()
+    let file_path = parse_probe_file(file_name)
+    let shown = path.show_file(file_path)
+    mut extended_standard.files.push(
+      project.PackageFile(file: own file_path, path: own shown, bytes: text.bytes().copy()),
+    )
+    let database_context = pipeline.DatabaseContext(
+      workspace_root: self.standard_workspace_root.copy(),
+      compiler_version: self.compiler_version.copy(),
+    )
+    let target_store = mut self.select_store(uses_separate_store)
+    let outcome = pipeline.check_frontend(
+      [own extended_standard],
+      [path.standard_package().copy()],
+      mut target_store,
+      database_context,
+      report_progress: fn(_) {},
+    )
+    match own outcome {
+      Checked(output, session, preloaded_mir, ..) => Ok(
+        CheckedProbe(
+          frontend: own output,
+          own session,
+          own preloaded_mir,
+          uses_standard_store: uses_separate_store,
+        ),
+      )
+      Failed(errors) => Err(own errors)
+      StoreError(error) => Panic.crash("probe database store error: ${error}")
+      EncodeError(error) => Panic.crash("probe database encode error: ${error}")
+    }
+  }
+
+  fn lower_checked(mut self, checked: own CheckedProbe) -> LoweredCheckedProbe {
+    let uses_standard_store = checked.uses_standard_store
+    let target_store = mut self.select_store(uses_standard_store)
+    let outcome = pipeline.lower_and_check_ownership(
+      checked.frontend,
+      own checked.preloaded_mir,
+      mut target_store,
+      checked.session,
+      report_progress: fn(_) {},
+    )
+    match own outcome {
+      LoweredInDatabase(lowered, tree_table, ..) => LoweredCheckedProbe(
+        frontend: own checked.frontend,
+        own lowered,
+        own tree_table,
+        session: own checked.session,
+        uses_standard_store: uses_standard_store,
+      )
+      MirStoreError(error) => Panic.crash("probe database MIR store error: ${error}")
+      MirEncodeError(error) => Panic.crash("probe database MIR encode error: ${error}")
+    }
+  }
+
+  fn lower_run_closure(
+    mut self,
+    lowered_probe: own LoweredCheckedProbe,
+    entries: List[names.DefinitionId],
+  ) -> LoweredRunClosure {
+    var probe = own lowered_probe
+    let target_store = mut self.select_store(probe.uses_standard_store)
+    let outcome = pipeline.lower_run_closure(
+      mut probe.frontend.interface_table,
+      mut probe.frontend.symbol_table,
+      probe.frontend.package_graph,
+      mut probe.frontend.file_table,
+      mut probe.frontend.declaration_table,
+      mut probe.frontend.member_table,
+      mut probe.frontend.default_table,
+      mut probe.frontend.impl_table,
+      mut probe.lowered.mir_table,
+      mut probe.frontend.resolutions,
+      mut target_store,
+      mut probe.session,
+      entries,
+      report_progress: fn(_) {},
+    )
+    match own outcome {
+      Ok(_) => LoweredRunClosure(
+        interface_table: own probe.frontend.interface_table,
+        file_table: own probe.frontend.file_table,
+        declaration_table: own probe.frontend.declaration_table,
+        member_table: own probe.frontend.member_table,
+        default_table: own probe.frontend.default_table,
+        impl_table: own probe.frontend.impl_table,
+        mir_table: own probe.lowered.mir_table,
+        session: own probe.session,
+        uses_standard_store: probe.uses_standard_store,
+      )
+      Err(CodegenStoreError(error)) => Panic.crash("probe database codegen store error: ${error}")
+      Err(CodegenEncodeError(error)) => Panic.crash("probe database codegen encode error: ${error}")
+    }
+  }
+
+  fn prepare_proof(
+    mut self,
+    lowered_probe: own LoweredCheckedProbe,
+    definition_ids: List[names.DefinitionId],
+  ) -> pipeline.PreparedProof {
+    let target_store = mut self.select_store(lowered_probe.uses_standard_store)
+    match pipeline.prepare_proof(
+      own lowered_probe.frontend.interface_table,
+      own lowered_probe.frontend.symbol_table,
+      lowered_probe.frontend.package_graph,
+      own lowered_probe.frontend.file_table,
+      own lowered_probe.frontend.declaration_table,
+      own lowered_probe.frontend.member_table,
+      own lowered_probe.frontend.default_table,
+      own lowered_probe.frontend.impl_table,
+      own lowered_probe.frontend.resolutions,
+      own lowered_probe.lowered.mir_table,
+      own lowered_probe.tree_table,
+      own lowered_probe.lowered.disjoint_pairs,
+      mut target_store,
+      own lowered_probe.session,
+      definition_ids,
+      report_progress: fn(_) {},
+    ) {
+      Ok(prepared) => own prepared
+      Err(error) => Panic.crash("probe database proof store error: ${error}")
+    }
+  }
+
+  fn run_tests(
+    mut self,
+    closure: LoweredRunClosure,
+    tests: List[names.DefinitionId],
+    time_limit_ms: UInt64,
+    evaluation_cpu_time_limit_ms: UInt64,
+  ) -> Result[List[backend.TestRecord], String] {
+    let target_store = mut self.select_store(closure.uses_standard_store)
+    let directory = match files.create_temporary_directory(files.temporary_root(), prefix: "strat-") {
+      Ok(created) => own created
+      Err(error) => Panic.crash("no temporary directory: ${error}")
+    }
+    let setup = match pipeline.prepare_backend_setup(directory, x86_64_level.default) {
+      Ok(prepared) => own prepared
+      Err(message) => {
+        let _ = files.remove_all(directory)
+        Panic.crash(message)
+      }
+    }
+    let code_backend = backend.Backend.create(
+      closure.interface_table,
+      closure.file_table,
+      closure.declaration_table,
+      closure.member_table,
+      closure.default_table,
+      closure.impl_table,
+      closure.mir_table,
+      setup.compiler,
+      build_profile: profile.Profile.Development,
+      programs_directory: setup.programs_dir,
+      evaluation_cpu_time_limit_ms: evaluation_cpu_time_limit_ms,
+    )
+    let outcome = pipeline.run_tests(
+      mut target_store,
+      closure.session,
+      closure.interface_table,
+      closure.file_table,
+      closure.declaration_table,
+      closure.default_table,
+      closure.mir_table,
+      own code_backend,
+      setup.compiler,
+      time_limit_ms,
+      tests,
+      report_progress: fn(_) {},
+    )
+    let _ = files.remove_all(directory)
+    match own outcome {
+      RanTestsInDatabase(records, ..) => Ok(own records)
+      TestBackendFailed(message) => Err(own message)
+      TestStoreError(error) => Panic.crash("probe database test store error: ${error}")
+      TestEncodeError(error) => Panic.crash("probe database test encode error: ${error}")
+    }
+  }
+
+  fn workspace_directory(self) -> files.Path {
+    self.workspace_directory.copy()
+  }
+}
+
+test provide ProbeStore(run)
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+{
+  let outcome = files.with_temporary_directory(fn(workspace_directory) {
+    var worker_store = open_worker_probe_store(workspace_directory)
+    provide mut worker_store {
+      run()
+    }
+    own worker_store.close()
+  })
+  if outcome is Err(error) {
+    Panic.crash("could not create probe workspace directory: ${error}")
+  }
+}
+
+test provide solver.SolveProof(run)
+  uses Environment, Handles, Panic, Processes, RunForever, Tasks
+{
+  let solver_instance = solver.create(worker_count: Some(1))
+  provide solver_instance {
+    run()
+  }
+  solver.stop(solver_instance)
+}
+
+fn expect_parsed_probe(checked: own Result[CheckedProbe, pipeline.FrontendErrors]) -> CheckedProbe
+  uses Panic
+{
+  match own checked {
+    Ok(probe_checked) => own probe_checked
+    Err(frontend_errors) => {
+      var all_diagnostics: List[diagnostic.Diagnostic[source.Span]] = []
+      for item in list_stopped_reported(own frontend_errors) {
+        mut all_diagnostics.push(item.diagnostic.copy())
+      }
+      Panic.crash("the test input stopped before interfaces: ${testing.show_diagnostics(all_diagnostics)}")
+    }
+  }
+}
+
+fn run_probe_frontend_checked(
+  probe: Probe,
+  loads_full_stored: Bool = false,
+) -> Result[CheckedProbe, pipeline.FrontendErrors]
+  uses Panic, ProbeStore
+{
+  ProbeStore.check_packages(
+    make_probe_packages(probe),
+    list_probe_packages(probe),
+    loads_full_stored: loads_full_stored,
+  )
+}
+
+fn check_probe(probe: Probe, loads_full_stored: Bool = false) -> CheckedProbe
+  uses Panic, ProbeStore
+{
+  expect_parsed_probe(run_probe_frontend_checked(probe, loads_full_stored: loads_full_stored))
+}
+
+fn lower_checked_probe(checked: own CheckedProbe) -> LoweredCheckedProbe
+  uses ProbeStore
+{
+  ProbeStore.lower_checked(own checked)
+}
+
+fn run_probe_frontend(probe: Probe) -> Result[pipeline.FrontendOutput, pipeline.FrontendErrors]
+  uses Panic, ProbeStore
+{
+  match run_probe_frontend_checked(probe) {
+    Ok(checked) => Ok(own checked.frontend)
+    Err(errors) => Err(own errors)
+  }
+}
+
+fn check_probe_frontend(probe: Probe, loads_full_stored: Bool = false) -> pipeline.FrontendOutput
+  uses Panic, ProbeStore
+{
+  let checked = check_probe(probe, loads_full_stored: loads_full_stored)
+  own checked.frontend
+}
+
+fn select_diagnostics(reported: List[pipeline.Reported], passes: List[pipeline.Pass]) -> List[diagnostic.Diagnostic[source.Span]] {
+  var selected: List[diagnostic.Diagnostic[source.Span]] = []
+  for item in reported {
+    if passes.contains(item.pass) {
+      mut selected.push(item.diagnostic.copy())
+    }
+  }
+  selected
+}
+
+fn list_stopped_reported(frontend_errors: own pipeline.FrontendErrors) -> List[pipeline.Reported]
+  uses Panic
+{
+  let syntax_diagnostics = select_diagnostics(
+    frontend_errors.diagnostics,
+    passes: [pipeline.Pass.Lexing, pipeline.Pass.Parsing],
+  )
+  if !syntax_diagnostics.is_empty() {
+    Panic.crash("the test input does not parse: ${testing.show_diagnostics(syntax_diagnostics)}")
+  }
+  own frontend_errors.diagnostics
+}
+
+fn list_reported(probe: Probe, passes: List[pipeline.Pass]) -> List[pipeline.Reported]
+  uses Panic, ProbeStore
+{
+  match run_probe_frontend_checked(probe) {
+    Ok(checked) => {
+      var reported = checked.frontend.diagnostics.copy()
+      if passes.contains(pipeline.Pass.Ownership) && !pipeline.has_errors(checked.frontend.diagnostics) {
+        let lowered = lower_checked_probe(own checked)
+        mut reported.append(lowered.lowered.diagnostics.copy())
+      }
+      reported
+    }
+    Err(frontend_errors) => list_stopped_reported(own frontend_errors)
+  }
+}
+
+fn list_diagnostics(probe: Probe, passes: List[pipeline.Pass]) -> List[diagnostic.Diagnostic[source.Span]]
+  uses Panic, ProbeStore
+{
+  select_diagnostics(list_reported(probe, passes), passes)
+}
+
+fn list_file_diagnostics(probe: Probe, file: String, passes: List[pipeline.Pass]) -> List[diagnostic.Diagnostic[source.Span]]
+  uses Panic, ProbeStore
+{
+  let file_path = parse_probe_file(file)
+  var selected: List[diagnostic.Diagnostic[source.Span]] = []
+  for item in list_reported(probe, passes) {
+    if item.file == file_path && passes.contains(item.pass) {
+      mut selected.push(item.diagnostic.copy())
+    }
+  }
+  selected
+}
+
+fn list_file_codes(probe: Probe, file: String, passes: List[pipeline.Pass]) -> List[String]
+  uses Panic, ProbeStore
+{
+  testing.list_code_names(list_file_diagnostics(probe, file, passes))
+}
+
+fn make_probe_with(
+  text: String,
+  others: List[ProbeFile],
+  file: String = "app.main",
+  dependencies: List[ProbeDependency] = [],
+) -> Probe {
+  var files = [ProbeFile(name: file.copy(), text: text.copy())]
+  mut files.append(others.copy())
+  Probe(own files, dependencies: dependencies.copy())
+}
+
+fn expect_one_diagnostic(
+  text: String,
+  code: diagnostic.Code,
+  passes: List[pipeline.Pass],
+  at: Option[String] = None,
+  occurrence: UInt64 = 1,
+  says: Option[String] = None,
+  others: List[ProbeFile] = [],
+  file: String = "app.main",
+  notes: Option[List[testing.ExpectedNote]] = None,
+  dependencies: List[ProbeDependency] = [],
+)
+  uses Panic, ProbeStore
+{
+  testing.expect_diagnostic(
+    list_file_diagnostics(make_probe_with(text, others, file: file, dependencies: dependencies), file: file, passes: passes),
+    text,
+    code: code,
+    at: at,
+    occurrence: occurrence,
+    says: says,
+    notes: notes,
+  )
+}
+
+fn expect_no_diagnostics(files: List[ProbeFile], passes: List[pipeline.Pass])
+  uses Panic, ProbeStore
+{
+  testing.expect_no_diagnostics(list_diagnostics(Probe(files: files.copy()), passes))
+}
+
+fn expect_fine(text: String, passes: List[pipeline.Pass])
+  uses Panic, ProbeStore
+{
+  expect_no_diagnostics([ProbeFile(name: "app.main", text: text.copy())], passes)
+}
+
+fn expect_codes(
+  text: String,
+  expected: List[diagnostic.Code],
+  passes: List[pipeline.Pass],
+  others: List[ProbeFile] = [],
+  dependencies: List[ProbeDependency] = [],
+)
+  uses Panic, ProbeStore
+{
+  var expected_names: List[String] = []
+  for code in expected {
+    mut expected_names.push(code.name())
+  }
+  mut expected_names.sort()
+  var actual_names = list_file_codes(make_probe_with(text, others, dependencies: dependencies), file: "app.main", passes: passes)
+  mut actual_names.sort()
+  testing.expect_strings("codes", expected: expected_names, actual: actual_names)
+}
+
+fn list_diagnostics_allowing_syntax_errors(probe: Probe, passes: List[pipeline.Pass]) -> List[diagnostic.Diagnostic[source.Span]]
+  uses Panic, ProbeStore
+{
+  let checked = run_probe_frontend(probe)
+  match own checked {
+    Ok(frontend) => select_diagnostics(frontend.diagnostics, passes)
+    Err(syntax_errors) => select_diagnostics(syntax_errors.diagnostics, passes)
+  }
+}
+
+fn read_message(text: String, passes: List[pipeline.Pass]) -> String
+  uses Panic, ProbeStore
+{
+  let diagnostics = list_diagnostics(make_probe(text), passes)
+  if diagnostics.length() != 1 {
+    Panic.crash("expected one diagnostic, got [${testing.show_diagnostics(diagnostics)}]")
+  }
+  testing.element(diagnostics, index: 0).message.copy()
+}
+
+fn expect_message_says(text: String, says: String, passes: List[pipeline.Pass])
+  uses Panic, ProbeStore
+{
+  let message = read_message(text, passes)
+  if !message.contains(says) {
+    Panic.crash("expected a message that says ${says.quoted()}, got: ${message}")
+  }
+}
+
+let fragment_passes: List[pipeline.Pass] = [
+  pipeline.Pass.Deriving,
+  pipeline.Pass.Resolution,
+  pipeline.Pass.Imports,
+  pipeline.Pass.Interfaces,
+  pipeline.Pass.Inference,
+  pipeline.Pass.Usage,
+  pipeline.Pass.Ownership,
+  pipeline.Pass.PackageChecks,
+]
+
+let package_passes: List[pipeline.Pass] = [
+  pipeline.Pass.Deriving,
+  pipeline.Pass.Resolution,
+  pipeline.Pass.Imports,
+  pipeline.Pass.Interfaces,
+  pipeline.Pass.Inference,
+  pipeline.Pass.Usage,
+  pipeline.Pass.Ownership,
+  pipeline.Pass.PackageChecks,
+  pipeline.Pass.PackageUsage,
+]
+
+type CoreCollector(
+  expressions: List[core.Expression],
+  statements: List[core.Statement],
+  patterns: List[core.Pattern],
+)
+
+fn make_core_collector() -> CoreCollector {
+  CoreCollector(expressions: [], statements: [], patterns: [])
+}
+
+impl core_walk.Visitor for CoreCollector {
+  fn visit_expression(mut self, expression: core.Expression) {
+    mut self.expressions.push(expression.copy())
+  }
+
+  fn visit_statement(mut self, statement: core.Statement) {
+    mut self.statements.push(statement.copy())
+  }
+
+  fn visit_pattern(mut self, pattern: core.Pattern) {
+    mut self.patterns.push(pattern.copy())
+  }
+}
+
+fn check_probe_text(text: String) -> pipeline.FrontendOutput
+  uses Panic, ProbeStore
+{
+  let frontend = check_probe_frontend(make_probe(text))
+  frontend
+}
+
+fn collect_checked_core(
+  declaration_table: names.DeclarationTable,
+  inferences: infer.InferenceTable,
+  of_function: String = "f",
+) -> CoreCollector
+  uses Panic
+{
+  var collector = make_core_collector()
+  core_walk.walk_definition(mut collector, find_checked_form(declaration_table, inferences, of_function))
+  collector
+}
+
+fn collect_core_nodes(text: String, of_function: String = "f") -> CoreCollector
+  uses Panic, ProbeStore
+{
+  let frontend = check_probe_text(text)
+  collect_checked_core(frontend.declaration_table, frontend.inferences, of_function)
+}
+
+fn find_probe_definition(
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  item_path: path.ItemPath,
+) -> Option[names.DefinitionId] {
+  if declaration_table.find_id(item_path) is Some(definition) {
+    return Some(definition)
+  }
+  match item_path {
+    Method(owner, name) => match find_probe_definition(declaration_table, member_table, default_table, owner) {
+      Some(owner_definition) => member_table.find_method(owner_definition, name)
+      None => None
+    }
+    Default(owner, variant, name) => match find_probe_definition(
+      declaration_table,
+      member_table,
+      default_table,
+      owner,
+    ) {
+      Some(owner_definition) => default_table.find_default(owner_definition, variant, name)
+      None => None
+    }
+    _ => None
+  }
+}
+
+fn read_probe_definition(
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  item_path: path.ItemPath,
+) -> names.DefinitionId
+  uses Panic
+{
+  match find_probe_definition(declaration_table, member_table, default_table, item_path) {
+    Some(definition) => definition
+    None => Panic.crash("no definition ${path.show(item_path)}")
+  }
+}
+
+fn find_checked_form(
+  declaration_table: names.DeclarationTable,
+  inferences: infer.InferenceTable,
+  of_function: String,
+) -> core.Definition
+  uses Panic
+{
+  let item_path = path.ItemPath.Top(module_path: parse_probe_module("app.main"), name: of_function.copy())
+  let Some(definition_id) = declaration_table.find_id(item_path) else {
+    Panic.crash("no function ${of_function}")
+  }
+  match inferences.find_checked(definition_id) {
+    Some(checked) => checked.form.copy()
+    None => Panic.crash("${of_function} did not check")
+  }
+}
+
+fn list_lambda_capabilities(text: String, of_function: String) -> List[String]
+  uses Panic, ProbeStore
+{
+  let frontend = check_probe_text(text)
+  var shown: List[String] = []
+  for expression in collect_checked_core(frontend.declaration_table, frontend.inferences, of_function).expressions {
+    if expression.kind is Lambda(..) && expression.expression_type is Function(function_type) {
+      mut shown.push(types.show_capabilities(frontend.declaration_table, function_type.uses))
+    }
+  }
+  shown
+}
+
+fn list_located_spans(file_table: names.FileTable, definition_id: names.DefinitionId) -> List[source.Span]
+  uses Panic
+{
+  let positions = file_table.read_positions(definition_id)
+  var located: List[source.Span] = []
+  for node_id in positions.list_ids() {
+    mut located.push(positions.locate(node_id))
+  }
+  located
+}
+
+type ExpressionFinder(spans: List[source.Span], offset: UInt64, length: UInt64, best: Option[source.NodeId])
+
+fn ExpressionFinder.measure(self, expression_id: source.NodeId) -> Option[UInt64] {
+  match self.spans.get(expression_id.number()) {
+    Some(span) => if span.start == self.offset { Some(span.stop - span.start) } else { None }
+    None => None
+  }
+}
+
+impl walk.Visitor for ExpressionFinder {
+  capability Uses = RunForever
+
+  fn visit_expression(mut self, expression: syntax.Node[syntax.Expression])
+    uses RunForever
+  {
+    let Some(measure) = self.measure(expression.id) else {
+      return
+    }
+    let is_exact = measure == self.length
+    let is_better = match self.best {
+      Some(best_id) => match self.measure(best_id) {
+        Some(best_measure) => !(best_measure == self.length || (!is_exact && best_measure <= measure))
+        None => true
+      }
+      None => true
+    }
+    if is_better {
+      self.best = Some(expression.id)
+    }
+  }
+}
+
+type WrittenExpression(definition_id: names.DefinitionId, expression_id: source.NodeId)
+
+fn locate_written(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  text: String,
+  written: String,
+  occurrence: UInt64,
+) -> WrittenExpression
+  uses Panic, RunForever
+{
+  let offset = testing.locate_occurrence(text, written: written, occurrence: occurrence)
+  for definition_id in declaration_table.list_package_definitions(path.Package(parts: ["app"])) {
+    var finder = ExpressionFinder(
+      spans: list_located_spans(file_table, definition_id),
+      offset: offset,
+      length: written.length(),
+      best: None,
+    )
+    walk.walk_definition(mut finder, file_table.read_definition(definition_id))
+    if finder.best is Some(expression_id) {
+      return WrittenExpression(definition_id: definition_id, expression_id: expression_id)
+    }
+  }
+  Panic.crash("no expression at ${written.quoted()}")
+}
+
+fn find_expression_type(text: String, written: String, occurrence: UInt64 = 1) -> types.Type
+  uses Panic, ProbeStore, RunForever
+{
+  read_expression_type(check_probe_text(text), text, written: written, occurrence: occurrence)
+}
+
+fn read_expression_type(
+  frontend: pipeline.FrontendOutput,
+  text: String,
+  written: String,
+  occurrence: UInt64,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let located = locate_written(
+    frontend.file_table,
+    frontend.declaration_table,
+    text,
+    written: written,
+    occurrence: occurrence,
+  )
+  let Some(checked) = frontend.inferences.find_checked(located.definition_id) else {
+    Panic.crash("the definition holding `${written}` did not check")
+  }
+  match checked.tables.types.get(located.expression_id.number()) {
+    Some(Some(found)) => found.copy()
+    _ => Panic.crash("`${written}` has no type")
+  }
+}
+
+fn expect_checked_type(
+  frontend: pipeline.FrontendOutput,
+  text: String,
+  written: String,
+  expected: String,
+  occurrence: UInt64 = 1,
+)
+  uses Panic, RunForever
+{
+  let actual = types.show(
+    frontend.declaration_table,
+    read_expression_type(frontend, text, written: written, occurrence: occurrence),
+  )
+  if actual != expected {
+    Panic.crash("`${written}` has type ${actual}, not ${expected}")
+  }
+}
+
+fn expect_type(text: String, written: String, expected: String, occurrence: UInt64 = 1)
+  uses Panic, ProbeStore, RunForever
+{
+  let frontend = check_probe_text(text)
+  expect_checked_type(frontend, text, written: written, expected: expected, occurrence: occurrence)
+}
+
+fn list_checked_core_at(
+  frontend: pipeline.FrontendOutput,
+  text: String,
+  written: String,
+  occurrence: UInt64 = 1,
+) -> List[core.Expression]
+  uses Panic, RunForever
+{
+  let located = locate_written(
+    frontend.file_table,
+    frontend.declaration_table,
+    text,
+    written: written,
+    occurrence: occurrence,
+  )
+  let Some(checked) = frontend.inferences.find_checked(located.definition_id) else {
+    Panic.crash("the definition holding `${written}` did not check")
+  }
+  var collector = make_core_collector()
+  core_walk.walk_definition(mut collector, checked.form)
+  var at: List[core.Expression] = []
+  for expression in collector.expressions {
+    if expression.origin == core.Origin.Written(node_id: located.expression_id) {
+      mut at.push(expression.copy())
+    }
+  }
+  at
+}
+
+fn locate_core_call(text: String, written: String, occurrence: UInt64 = 1) -> core.Call
+  uses Panic, ProbeStore, RunForever
+{
+  locate_checked_call(check_probe_text(text), text, written: written, occurrence: occurrence)
+}
+
+fn locate_checked_call(
+  frontend: pipeline.FrontendOutput,
+  text: String,
+  written: String,
+  occurrence: UInt64 = 1,
+) -> core.Call
+  uses Panic, RunForever
+{
+  for expression in list_checked_core_at(frontend, text, written: written, occurrence: occurrence) {
+    if expression.kind is Call(call) {
+      return call.copy()
+    }
+  }
+  Panic.crash("`${written}` is not a call")
+}
+
+fn show_passed_local(argument: core.Argument) -> String {
+  match argument.value {
+    Place(place: Local(local: Declared(name, ..), ..)) => name.copy()
+    _ => "".copy()
+  }
+}
+
+fn check_standard_probe(text: String, file_name: String = "standard.probe") -> CheckedProbe
+  uses Panic, ProbeStore
+{
+  expect_parsed_probe(ProbeStore.check_standard_probe(text, file_name: file_name))
+}
+
+fn check_probe_in_standard(text: String, file_name: String = "standard.probe") -> pipeline.FrontendOutput
+  uses Panic, ProbeStore
+{
+  let checked = check_standard_probe(text, file_name: file_name)
+  own checked.frontend
+}
+
+fn list_standard_probe_diagnostics(text: String, passes: List[pipeline.Pass], file_name: String = "standard.probe") -> List[diagnostic.Diagnostic[source.Span]]
+  uses Panic, ProbeStore
+{
+  let file_path = parse_probe_file(file_name)
+  let reported = match ProbeStore.check_standard_probe(text, file_name: file_name) {
+    Ok(checked) => own checked.frontend.diagnostics
+    Err(frontend_errors) => list_stopped_reported(own frontend_errors)
+  }
+  var selected: List[diagnostic.Diagnostic[source.Span]] = []
+  for item in reported {
+    if item.file == file_path && passes.contains(item.pass) {
+      mut selected.push(item.diagnostic.copy())
+    }
+  }
+  selected
+}
+
+fn expect_one_in_standard(
+  text: String,
+  code: diagnostic.Code,
+  passes: List[pipeline.Pass],
+  at: Option[String] = None,
+  occurrence: UInt64 = 1,
+  says: Option[String] = None,
+  file_name: String = "standard.probe",
+)
+  uses Panic, ProbeStore
+{
+  testing.expect_diagnostic(
+    list_standard_probe_diagnostics(text, passes: passes, file_name: file_name),
+    text,
+    code: code,
+    at: at,
+    occurrence: occurrence,
+    says: says,
+  )
+}
+
+fn expect_fine_in_standard(text: String, passes: List[pipeline.Pass])
+  uses Panic, ProbeStore
+{
+  testing.expect_no_diagnostics(list_standard_probe_diagnostics(text, passes: passes))
+}
+
+
+let proof_passes: List[pipeline.Pass] = [
+  pipeline.Pass.Deriving,
+  pipeline.Pass.Resolution,
+  pipeline.Pass.Imports,
+  pipeline.Pass.Interfaces,
+  pipeline.Pass.Inference,
+  pipeline.Pass.Usage,
+  pipeline.Pass.Ownership,
+  pipeline.Pass.PackageChecks,
+  pipeline.Pass.Proving,
+]
+
+fn select_file_diagnostics(
+  reported: List[pipeline.Reported],
+  file: String,
+  passes: List[pipeline.Pass],
+) -> List[diagnostic.Diagnostic[source.Span]]
+  uses Panic
+{
+  let file_path = parse_probe_file(file)
+  var selected: List[diagnostic.Diagnostic[source.Span]] = []
+  for item in reported {
+    if item.file == file_path && passes.contains(item.pass) {
+      mut selected.push(item.diagnostic.copy())
+    }
+  }
+  selected
+}
+
+fn prove_lowered_probe(
+  lowered_probe: own LoweredCheckedProbe,
+  definition_ids: List[names.DefinitionId],
+  evaluation_cpu_time_limit_ms: UInt64 = backend.default_evaluation_cpu_time_limit_ms,
+) -> List[pipeline.Reported]
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  let prepared = ProbeStore.prepare_proof(own lowered_probe, definition_ids)
+  match pipeline.prove_prepared(
+    own prepared,
+    project_root: ProbeStore.workspace_directory(),
+    x86_64: x86_64_level.default,
+    report_progress: fn(_) {},
+    evaluation_cpu_time_limit_ms: evaluation_cpu_time_limit_ms,
+  ) {
+    Ok(reported) => own reported
+    Err(message) => Panic.crash("the prover did not run: ${message}")
+  }
+}
+
+fn list_checked_proof_reported(
+  checked: own CheckedProbe,
+  evaluation_cpu_time_limit_ms: UInt64 = backend.default_evaluation_cpu_time_limit_ms,
+) -> List[pipeline.Reported]
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  var reported = checked.frontend.diagnostics.copy()
+  if pipeline.has_errors(checked.frontend.diagnostics) {
+    return reported
+  }
+  let lowered_probe = lower_checked_probe(own checked)
+  mut reported.append(lowered_probe.lowered.diagnostics.copy())
+  if pipeline.has_errors(reported) {
+    return reported
+  }
+  let checked_ids = lowered_probe.frontend.checked_ids.copy()
+  mut reported.append(
+    prove_lowered_probe(
+      own lowered_probe,
+      definition_ids: checked_ids,
+      evaluation_cpu_time_limit_ms: evaluation_cpu_time_limit_ms,
+    ),
+  )
+  reported
+}
+
+fn list_proof_reported(probe: Probe, evaluation_cpu_time_limit_ms: UInt64 = backend.default_evaluation_cpu_time_limit_ms) -> List[pipeline.Reported]
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  match run_probe_frontend_checked(probe) {
+    Ok(checked) => list_checked_proof_reported(own checked, evaluation_cpu_time_limit_ms: evaluation_cpu_time_limit_ms)
+    Err(frontend_errors) => list_stopped_reported(own frontend_errors)
+  }
+}
+
+fn list_proof_diagnostics(probe: Probe, file: String = "app.main") -> List[diagnostic.Diagnostic[source.Span]]
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  select_file_diagnostics(list_proof_reported(probe), file, passes: proof_passes)
+}
+
+fn expect_files_proven(probe_files: List[ProbeFile])
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  testing.expect_no_diagnostics(select_diagnostics(list_proof_reported(Probe(files: probe_files.copy())), proof_passes))
+}
+
+fn expect_proven(text: String, others: List[ProbeFile] = [], dependencies: List[ProbeDependency] = [])
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  testing.expect_no_diagnostics(list_proof_diagnostics(make_probe_with(text, others, dependencies: dependencies)))
+}
+
+fn expect_not_proven(
+  text: String,
+  code: diagnostic.Code,
+  at: Option[String] = None,
+  occurrence: UInt64 = 1,
+  says: Option[String] = None,
+  others: List[ProbeFile] = [],
+  notes: Option[List[testing.ExpectedNote]] = None,
+  dependencies: List[ProbeDependency] = [],
+)
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  testing.expect_diagnostic(
+    list_proof_diagnostics(make_probe_with(text, others, dependencies: dependencies)),
+    text,
+    code: code,
+    at: at,
+    occurrence: occurrence,
+    says: says,
+    notes: notes,
+  )
+}
+
+fn expect_proof_codes(
+  text: String,
+  expected: List[diagnostic.Code],
+  others: List[ProbeFile] = [],
+  dependencies: List[ProbeDependency] = [],
+)
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  var expected_names: List[String] = []
+  for code in expected {
+    mut expected_names.push(code.name())
+  }
+  mut expected_names.sort()
+  var actual_names = testing.list_code_names(list_proof_diagnostics(make_probe_with(text, others, dependencies: dependencies)))
+  mut actual_names.sort()
+  testing.expect_strings("codes", expected: expected_names, actual: actual_names)
+}
+
+fn list_checked_ids_in_file(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  checked_ids: List[names.DefinitionId],
+  file_path: path.FilePath,
+) -> List[names.DefinitionId]
+  uses Panic
+{
+  var ids_in_file: List[names.DefinitionId] = []
+  for definition_id in checked_ids {
+    if file_table.read_file_of(declaration_table, definition_id).file_path == file_path {
+      mut ids_in_file.push(definition_id)
+    }
+  }
+  ids_in_file
+}
+
+fn list_proof_diagnostics_in_standard(text: String) -> List[diagnostic.Diagnostic[source.Span]]
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  let checked = check_standard_probe(text)
+  let probe_path = parse_probe_file("standard.probe")
+  var reported = checked.frontend.diagnostics.copy()
+  if pipeline.has_errors(select_file_diagnostics_reported(reported, probe_path)) {
+    return select_file_diagnostics(reported, "standard.probe", passes: proof_passes)
+  }
+  let probe_ids = list_checked_ids_in_file(
+    checked.frontend.file_table,
+    checked.frontend.declaration_table,
+    checked.frontend.checked_ids,
+    file_path: probe_path,
+  )
+  let lowered_probe = lower_checked_probe(own checked)
+  mut reported.append(lowered_probe.lowered.diagnostics.copy())
+  if pipeline.has_errors(select_file_diagnostics_reported(reported, probe_path)) {
+    return select_file_diagnostics(reported, "standard.probe", passes: proof_passes)
+  }
+  mut reported.append(prove_lowered_probe(own lowered_probe, definition_ids: probe_ids))
+  select_file_diagnostics(reported, "standard.probe", passes: proof_passes)
+}
+
+fn select_file_diagnostics_reported(reported: List[pipeline.Reported], file_path: path.FilePath) -> List[pipeline.Reported] {
+  var selected: List[pipeline.Reported] = []
+  for item in reported {
+    if item.file == file_path {
+      mut selected.push(item.copy())
+    }
+  }
+  selected
+}
+
+fn expect_proven_in_standard(text: String)
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  testing.expect_no_diagnostics(list_proof_diagnostics_in_standard(text))
+}
+
+fn expect_not_proven_in_standard(
+  text: String,
+  code: diagnostic.Code,
+  at: Option[String] = None,
+  occurrence: UInt64 = 1,
+  says: Option[String] = None,
+)
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  testing.expect_diagnostic(
+    list_proof_diagnostics_in_standard(text),
+    text,
+    code: code,
+    at: at,
+    occurrence: occurrence,
+    says: says,
+  )
+}
+
+fn expect_proof_codes_in_standard(text: String, expected: List[diagnostic.Code])
+  uses Environment, FileRead, FileWrite, Handles, Panic, ProbeStore, Processes, RunForever, Tasks, solver.SolveProof
+{
+  var expected_names: List[String] = []
+  for code in expected {
+    mut expected_names.push(code.name())
+  }
+  mut expected_names.sort()
+  var actual_names = testing.list_code_names(list_proof_diagnostics_in_standard(text))
+  mut actual_names.sort()
+  testing.expect_strings("codes", expected: expected_names, actual: actual_names)
+}

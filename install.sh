@@ -1,10 +1,10 @@
 #!/bin/sh
 set -eu
 
-repository=skylerberg/truss
+repository=skylerberg/strat
 z3_version=5.3.3
-prefix=${TRUSS_HOME:-${HOME:?set HOME or TRUSS_HOME}/.truss}
-version=${TRUSS_VERSION:-latest}
+prefix=${STRAT_HOME:-${HOME:?set HOME or STRAT_HOME}/.strat}
+version=${STRAT_VERSION:-latest}
 
 fail() {
   echo "install.sh: $*" >&2
@@ -15,14 +15,14 @@ usage() {
   cat <<EOF
 Usage: install.sh [--version TAG] [--prefix DIRECTORY]
 
-Downloads a release of the Truss compiler from https://github.com/${repository}/releases,
+Downloads a release of the Strat compiler from https://github.com/${repository}/releases,
 checks the archive against the release's SHA256SUMS, and installs the compiler as
-PREFIX/bin/truss and the standard library under PREFIX/share/truss/standard.
+PREFIX/bin/strat and the standard library under PREFIX/share/strat/standard.
 
   --version TAG        Install this release, such as v0.1.0, instead of the latest.
-                       Default: \$TRUSS_VERSION, else latest.
+                       Default: \$STRAT_VERSION, else latest.
   --prefix DIRECTORY   Install under this directory.
-                       Default: \$TRUSS_HOME, else \$HOME/.truss.
+                       Default: \$STRAT_HOME, else \$HOME/.strat.
 EOF
 }
 
@@ -63,7 +63,7 @@ case "$operating_system:$architecture" in
   Linux:aarch64 | Linux:arm64) target=linux-arm64 ;;
   Darwin:arm64 | Darwin:aarch64) target=macos-arm64 ;;
   Darwin:x86_64) target=macos-x86_64 ;;
-  *) fail "Truss has no release for $operating_system on $architecture" ;;
+  *) fail "Strat has no release for $operating_system on $architecture" ;;
 esac
 
 if [ "$version" = latest ]; then
@@ -76,7 +76,7 @@ if [ "$version" = latest ]; then
   esac
 fi
 
-archive="truss-${version}-${target}.tar.gz"
+archive="strat-${version}-${target}.tar.gz"
 release_url="https://github.com/${repository}/releases/download/${version}"
 
 mkdir -p "$prefix"
@@ -85,7 +85,7 @@ staging=$(mktemp -d "${prefix}/.install.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
 trap 'exit 1' INT TERM
 
-echo "Downloading Truss ${version} for ${target}"
+echo "Downloading Strat ${version} for ${target}"
 curl --fail --silent --show-error --location --output "${staging}/SHA256SUMS" "${release_url}/SHA256SUMS" ||
   fail "release ${version} has no SHA256SUMS; check that ${version} is a published release of ${repository}"
 expected=$(awk -v file="$archive" '$2 == file { print $1 }' "${staging}/SHA256SUMS")
@@ -103,16 +103,16 @@ fi
 [ "$actual" = "$expected" ] || fail "${archive} has SHA-256 ${actual}, but SHA256SUMS gives ${expected}"
 
 tar -xzf "${staging}/${archive}" -C "$staging"
-unpacked="${staging}/truss-${version}-${target}"
-[ -x "${unpacked}/bin/truss" ] || fail "${archive} holds no bin/truss"
-[ -f "${unpacked}/share/truss/standard/core/core.truss" ] || fail "${archive} holds no standard library"
+unpacked="${staging}/strat-${version}-${target}"
+[ -x "${unpacked}/bin/strat" ] || fail "${archive} holds no bin/strat"
+[ -f "${unpacked}/share/strat/standard/core/core.strat" ] || fail "${archive} holds no standard library"
 
 mkdir -p "${prefix}/bin" "${prefix}/share"
-rm -rf "${prefix}/share/truss"
-mv "${unpacked}/share/truss" "${prefix}/share/truss"
-mv -f "${unpacked}/bin/truss" "${prefix}/bin/truss"
+rm -rf "${prefix}/share/strat"
+mv "${unpacked}/share/strat" "${prefix}/share/strat"
+mv -f "${unpacked}/bin/strat" "${prefix}/bin/strat"
 
-echo "Installed Truss ${version} as ${prefix}/bin/truss"
+echo "Installed Strat ${version} as ${prefix}/bin/strat"
 
 case ":${PATH}:" in
   *":${prefix}/bin:"*) ;;
@@ -124,14 +124,14 @@ case ":${PATH}:" in
     ;;
 esac
 
-if [ -z "${TRUSS_Z3:-}" ] && ! command -v z3 >/dev/null 2>&1; then
+if [ -z "${STRAT_Z3:-}" ] && ! command -v z3 >/dev/null 2>&1; then
   echo
-  echo "truss check proves code with Z3 ${z3_version}, and no z3 is on PATH. Install it from"
-  echo "https://github.com/Z3Prover/z3/releases/tag/z3-${z3_version}, or set TRUSS_Z3 to its path."
+  echo "strat check proves code with Z3 ${z3_version}, and no z3 is on PATH. Install it from"
+  echo "https://github.com/Z3Prover/z3/releases/tag/z3-${z3_version}, or set STRAT_Z3 to its path."
 fi
 
-if [ -z "${TRUSS_CC:-}" ] && ! command -v clang >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1; then
+if [ -z "${STRAT_CC:-}" ] && ! command -v clang >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1; then
   echo
-  echo "truss builds programs with a C compiler, and neither clang nor cc is on PATH. Install one,"
-  echo "or set TRUSS_CC to its path."
+  echo "strat builds programs with a C compiler, and neither clang nor cc is on PATH. Install one,"
+  echo "or set STRAT_CC to its path."
 fi

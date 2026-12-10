@@ -1,0 +1,483 @@
+use codegen.convention
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use standard.serialization
+use type_checker.types
+
+type TypeDefinition[Text] =
+  | Typedef(body: Text)
+  | CodeTypedef(body: Text)
+  | Struct(body: Text, holds: List[TypeKey])
+  derives serialization.Serialize, serialization.Deserialize
+
+type DefinedType[Text](definition: TypeDefinition[Text], references: List[TypeKey])
+  derives serialization.Serialize, serialization.Deserialize
+
+fn map_defined[Input, Output](
+  defined: DefinedType[Input],
+  transform: (fn(Input) -> Output uses generic Granted),
+) -> DefinedType[Output]
+  uses generic Granted
+{
+  let mapped_definition: TypeDefinition[Output] = match defined.definition {
+    Typedef(body) => TypeDefinition.Typedef(body: transform(body))
+    CodeTypedef(body) => TypeDefinition.CodeTypedef(body: transform(body))
+    Struct(body, holds) => TypeDefinition.Struct(body: transform(body), holds: holds.copy())
+  }
+  DefinedType(definition: own mapped_definition, references: defined.references.copy())
+}
+
+type FieldDeclarations(body: CText, holds: List[TypeKey])
+
+type TypeRegistry(
+  owner: Option[lowered.Item],
+  order: List[TypeKey],
+  registered: Set[TypeKey],
+  environments: Map[TypeKey, List[lowered.EnvironmentField]],
+  references: Option[List[TypeKey]],
+)
+
+fn create_type_registry(owner: Option[lowered.Item]) -> TypeRegistry {
+  TypeRegistry(
+    owner: owner.copy(),
+    order: [],
+    registered: Set.with_capacity(32),
+    environments: Map.with_capacity(8),
+    references: None,
+  )
+}
+
+fn extract_field_shapes(fields: List[memory_layout.Field]) -> List[memory_layout.FieldShape] {
+  fields.map(fn(field) { memory_layout.FieldShape(field: field.field, member: field.member.copy()) })
+}
+
+fn extract_field_indices(fields: List[memory_layout.Field]) -> List[types.FieldIndex] {
+  fields.map(fn(field) { field.field })
+}
+
+fn make_environment_key(registry: TypeRegistry, nested_index: UInt64) -> TypeKey
+  uses Panic
+{
+  match registry.owner {
+    Some(owner) => TypeKey.Environment(owner: owner.copy(), nested_index: nested_index)
+    None => Panic.crash("Emit_c: the environment ${nested_index} of no function")
+  }
+}
+
+fn add_environment(
+  registry: mut TypeRegistry,
+  nested_index: UInt64,
+  fields: own List[lowered.EnvironmentField],
+)
+  uses Panic
+{
+  let key = make_environment_key(registry, nested_index)
+  mut registry.environments.insert(own key, own fields)
+}
+
+fn read_environment(
+  registry: TypeRegistry,
+  nested_index: UInt64,
+) -> List[lowered.EnvironmentField]
+  uses Panic
+{
+  let key = make_environment_key(registry, nested_index)
+  match registry.environments.get(key) {
+    Some(fields) => fields.copy()
+    None => Panic.crash("Emit_c: the environment ${nested_index} has no fields")
+  }
+}
+
+fn register_key(registry: mut TypeRegistry, key: TypeKey) {
+  match mut registry.references {
+    Some(references) => mut references.push(key.copy())
+    None => {}
+  }
+  if !registry.registered.contains(key) {
+    mut registry.registered.insert(key.copy())
+    mut registry.order.push(key.copy())
+  }
+}
+
+fn render_key(registry: mut TypeRegistry, key: TypeKey) -> CText {
+  register_key(mut registry, key)
+  CText.Name(reference: Reference.TypeName(key: key.copy()))
+}
+
+fn is_struct(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  mut layout_env.ensure_type(type_value)
+  match layout_env.read_cached(type_value).form {
+    Struct(_) | Array(..) | Tagged(..) => true
+    NicheEncoded(payload: Inline(_), ..) => true
+    NicheEncoded(payload: Indirect, ..) | ZeroSize | Scalar(_) | TagOnly(..) => false
+  }
+}
+
+fn render_value_type(
+  registry: mut TypeRegistry,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> CText
+  uses Panic, RunForever
+{
+  let erased = mut layout_env.erase_copied_views(type_value)
+  mut layout_env.ensure_type(erased)
+  let scalar_opt: Option[memory_layout.Scalar] = match layout_env.read_cached(erased).form {
+    ZeroSize => return CText.Text("void")
+    Scalar(scalar) => Some(scalar.copy())
+    _ => None
+  }
+  match own scalar_opt {
+    Some(scalar) => render_scalar_type(mut registry, mut layout_env, scalar)
+    None => render_key(mut registry, TypeKey.Type(type_value: own erased))
+  }
+}
+
+fn render_block_type(registry: mut TypeRegistry, sum_type: ground.Type, variant: types.VariantIndex) -> CText {
+  render_key(mut registry, TypeKey.Block(type_value: ground.erase_views(sum_type), variant: variant))
+}
+
+fn render_scalar_type(
+  registry: mut TypeRegistry,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  scalar: memory_layout.Scalar,
+) -> CText
+  uses Panic, RunForever
+{
+  match scalar {
+    Integer(integer) => CText.Text(render_integer_type(integer))
+    Float32 => CText.Text("float")
+    Float64 => CText.Text("double")
+    Bool => CText.Text("uint8_t")
+    Character => CText.Text("uint32_t")
+    Pointer(pointee) | NullablePointer(pointee) =>
+      render_pointee_type(mut registry, mut layout_env, pointee)
+  }
+}
+
+fn render_pointee_type(
+  registry: mut TypeRegistry,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  pointee: memory_layout.Pointee,
+) -> CText
+  uses Panic, RunForever
+{
+  match pointee {
+    Data(target) =>
+      concat_two(
+        render_value_type(mut registry, mut layout_env, target),
+        second: CText.Text(" *"),
+      )
+    Block(sum_type, variant) =>
+      concat_two(render_block_type(mut registry, sum_type, variant: variant), second: CText.Text(" *"))
+    Code(function_type) =>
+      render_key(mut registry, TypeKey.Code(function_type: function_type.copy()))
+    Opaque => CText.Text("void *")
+  }
+}
+
+let c_minimum_array_length: UInt64 = 1
+
+fn render_lowered_type(
+  registry: mut TypeRegistry,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  lowered_type: lowered.Type,
+) -> CText
+  uses Panic, RunForever
+{
+  match lowered_type {
+    Value(type_value) =>
+      render_value_type(mut registry, mut layout_env, type_value)
+    Pointer(target, is_writable) =>
+      concat_two(
+        render_lowered_type(mut registry, mut layout_env, target),
+        second: CText.Text(if is_writable { " *" } else { " const *" }),
+      )
+    Raw(scalar) => render_scalar_type(mut registry, mut layout_env, scalar)
+    Environment(nested_index) =>
+      render_key(mut registry, make_environment_key(registry, nested_index))
+    Evidence(nested_index) => render_key(mut registry, TypeKey.Evidence(nested_index: nested_index.max(c_minimum_array_length)))
+    Capabilities(count) => render_key(mut registry, TypeKey.Capabilities(count: count))
+    Trace => CText.Text("struct strat_trace")
+  }
+}
+
+fn render_member_type(
+  registry: mut TypeRegistry,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  member: memory_layout.Member,
+) -> CText
+  uses Panic, RunForever
+{
+  match member {
+    Typed(type_value) =>
+      render_value_type(mut registry, mut layout_env, type_value)
+    Raw(scalar) => render_scalar_type(mut registry, mut layout_env, scalar)
+  }
+}
+
+fn append_held_keys(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  member: memory_layout.Member,
+  output: mut List[TypeKey],
+)
+  uses Panic, RunForever
+{
+  match member {
+    Typed(type_value) => {
+      if is_struct(mut layout_env, type_value) {
+        mut output.push(TypeKey.Type(type_value: mut layout_env.erase_copied_views(type_value)))
+      }
+    }
+    Raw(_) => {}
+  }
+}
+
+fn render_member(indent: String, c_type: own CText, name: String) -> CText {
+  CText.Concat([CText.Text(indent.copy()), own c_type, CText.Text(" ${name};\n")])
+}
+
+fn render_field_declarations(
+  registry: mut TypeRegistry,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  indent: String,
+  fields: List[memory_layout.FieldShape],
+) -> FieldDeclarations
+  uses Panic, RunForever
+{
+  var parts: List[CText] = List.with_capacity(fields.length())
+  var holds: List[TypeKey] = []
+  for field in fields {
+    let field_c_type = render_member_type(mut registry, mut layout_env, field.member)
+    mut parts.push(render_member(indent, own field_c_type, name: "f_${field.field.index}"))
+    append_held_keys(mut layout_env, field.member, mut holds)
+  }
+  FieldDeclarations(body: CText.Concat(own parts), holds: own holds)
+}
+
+fn render_signature_parameters(
+  registry: mut TypeRegistry,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  parameters: List[lowered.Type],
+  names: Option[List[CText]],
+) -> CText
+  uses Panic, RunForever
+{
+  if parameters.is_empty() {
+    return CText.Text("void")
+  }
+  var parts: List[CText] = List.with_capacity(parameters.length())
+  for index in 0..parameters.length() {
+    let parameter = parameters[index]
+    let rendered = render_lowered_type(mut registry, mut layout_env, parameter)
+    let qualified = match parameter {
+      Pointer(..) => concat_two(own rendered, second: CText.Text("restrict"))
+      _ => own rendered
+    }
+    match names {
+      None => mut parts.push(own qualified)
+      Some(name_list) => match name_list.get(index) {
+        Some(param_name) =>
+          mut parts.push(CText.Concat([own qualified, CText.Text(" "), param_name.copy()]))
+        None => Panic.crash("Emit_c: parameter name index ${index} out of bounds")
+      }
+    }
+  }
+  join_text(", ", own parts)
+}
+
+type TypeDefinitionShape =
+  | TagTypedef(tag: memory_layout.IntegerType)
+  | ScalarTypedef(scalar: memory_layout.Scalar)
+  | StructFields(fields: List[memory_layout.FieldShape])
+  | ArrayElement(element: ground.Type, count: UInt64)
+  | TaggedUnion(tag: memory_layout.IntegerType, variants: List[memory_layout.Variant])
+
+fn define_key_text(
+  registry: mut TypeRegistry,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  key: TypeKey,
+) -> TypeDefinition[CText]
+  uses Panic, RunForever
+{
+  match key {
+    Type(type_value) => {
+      mut layout_env.ensure_type(type_value)
+      let definition_shape: TypeDefinitionShape = match layout_env.read_cached(type_value).form {
+        TagOnly(tag, variant_count: _) => TypeDefinitionShape.TagTypedef(tag: tag)
+        NicheEncoded(dataful, payload, dataless: _) => match payload {
+          Inline(fields) => TypeDefinitionShape.StructFields(fields: extract_field_shapes(fields))
+          Indirect =>
+            TypeDefinitionShape.ScalarTypedef(scalar: memory_layout.make_block_pointer(type_value, dataful))
+        }
+        Struct(fields) => TypeDefinitionShape.StructFields(fields: extract_field_shapes(fields))
+        Array(element, element_layout: _, count) =>
+          TypeDefinitionShape.ArrayElement(element: element.copy(), count: count)
+        Tagged(tag, payload_offset: _, variants) =>
+          TypeDefinitionShape.TaggedUnion(tag: tag, variants: variants.copy())
+        ZeroSize | Scalar(_) =>
+          Panic.crash("Emit_c: ${ground.show_unnamed(type_value)} needs no definition")
+      }
+      match own definition_shape {
+        TagTypedef(tag) => TypeDefinition.Typedef(body: CText.Text(render_integer_type(tag)))
+        ScalarTypedef(scalar) =>
+          TypeDefinition.Typedef(
+            body: render_scalar_type(mut registry, mut layout_env, scalar),
+          )
+        StructFields(fields) => {
+          let declarations = render_field_declarations(
+            mut registry,
+            mut layout_env,
+            indent: "  ",
+            fields: fields,
+          )
+          TypeDefinition.Struct(body: own declarations.body, holds: own declarations.holds)
+        }
+        ArrayElement(element, count) => {
+          let element_c = render_value_type(mut registry, mut layout_env, element)
+          var holds: List[TypeKey] = []
+          if is_struct(mut layout_env, type_value: element) {
+            mut holds.push(TypeKey.Type(type_value: element.copy()))
+          }
+          TypeDefinition.Struct(
+            body: render_member(indent: "  ", c_type: own element_c, name: "items[${count}]"),
+            holds: own holds,
+          )
+        }
+        TaggedUnion(tag, variants) => {
+          var members: List[CText] = []
+          var holds: List[TypeKey] = []
+          for variant in variants {
+            let name = "v_${variant.variant.index}"
+            match variant.payload {
+              None => {}
+              Some(Inline(fields)) => {
+                let declarations = render_field_declarations(
+                  mut registry,
+                  mut layout_env,
+                  indent: "      ",
+                  fields: extract_field_shapes(fields),
+                )
+                mut members.push(
+                  CText.Concat([
+                    CText.Text("    struct {\n"),
+                    own declarations.body,
+                    CText.Text("    } ${name};\n"),
+                  ]),
+                )
+                mut holds.append(own declarations.holds)
+              }
+              Some(Indirect) => {
+                let scalar_c = render_scalar_type(
+                  mut registry,
+                  mut layout_env,
+                  memory_layout.make_block_pointer(type_value, variant.variant),
+                )
+                mut members.push(render_member(indent: "    ", c_type: own scalar_c, name: name))
+              }
+            }
+          }
+          TypeDefinition.Struct(
+            body: CText.Concat([
+              CText.Text("  ${render_integer_type(tag)} tag;\n  union {\n"),
+              CText.Concat(own members),
+              CText.Text("  } payload;\n"),
+            ]),
+            holds: own holds,
+          )
+        }
+      }
+    }
+    Block(type_value, variant) => {
+      let block_layout = mut layout_env.lay_out_block(type_value, variant: variant)
+      match block_layout.form {
+        Struct(fields) => {
+          let declarations = render_field_declarations(
+            mut registry,
+            mut layout_env,
+            indent: "  ",
+            fields: extract_field_shapes(fields),
+          )
+          TypeDefinition.Struct(body: own declarations.body, holds: own declarations.holds)
+        }
+        _ =>
+          Panic.crash(
+            "Emit_c: the block of ${ground.show_unnamed(type_value)}.${variant} has no fields",
+          )
+      }
+    }
+    Code(function_type) => {
+      let signature = convention.make_function_value_signature(mut layout_env, function_type)
+      let result_c = match signature.result {
+        None => CText.Text("void")
+        Some(result_type) =>
+          render_lowered_type(mut registry, mut layout_env, result_type)
+      }
+      let params_c = render_signature_parameters(
+        mut registry,
+        mut layout_env,
+        signature.parameters,
+        names: None,
+      )
+      TypeDefinition.CodeTypedef(
+        body: CText.Concat([
+          CText.Text("typedef "),
+          own result_c,
+          CText.Text(" (*"),
+          CText.Name(reference: Reference.TypeName(key: key.copy())),
+          CText.Text(")("),
+          own params_c,
+          CText.Text(");\n"),
+        ]),
+      )
+    }
+    Evidence(nested_index) => TypeDefinition.Struct(
+      body: CText.Text(
+        "  struct strat_evidence evidence;\n  const struct strat_evidence *outer[${nested_index}];\n",
+      ),
+      holds: [],
+    )
+    Capabilities(count) => TypeDefinition.Struct(
+      body: CText.Text("  struct strat_capability entries[${count + 1}];\n"),
+      holds: [],
+    )
+    Environment(owner: _, nested_index) => {
+      let fields = read_environment(registry, nested_index)
+      var parts: List[CText] = List.with_capacity(fields.length())
+      var holds: List[TypeKey] = []
+      for field in fields {
+        let field_c = render_lowered_type(mut registry, mut layout_env, field.type)
+        mut parts.push(render_member(indent: "  ", c_type: own field_c, name: "f_${field.field.index}"))
+        match field.type {
+          Value(type_value) => {
+            if is_struct(mut layout_env, type_value) {
+              mut holds.push(TypeKey.Type(type_value: mut layout_env.erase_copied_views(type_value)))
+            }
+          }
+          _ => {}
+        }
+      }
+      TypeDefinition.Struct(body: CText.Concat(own parts), holds: own holds)
+    }
+  }
+}
+
+fn define_key(
+  registry: mut TypeRegistry,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  key: TypeKey,
+) -> DefinedType[CText]
+  uses Panic, RunForever
+{
+  registry.references = Some([])
+  let definition = define_key_text(mut registry, mut layout_env, key)
+  let references = registry.references.copy().unwrap_or([])
+  registry.references = None
+  DefinedType(definition: own definition, references: own references)
+}
