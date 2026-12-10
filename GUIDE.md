@@ -2261,6 +2261,11 @@ From tightest to loosest binding:
 - Every command accepts `-C DIRECTORY`, and every command but `new` accepts
   `--json` and `--skip-proofs`. Exit codes: `0` (ok), `1` (code error), `2`
   (invocation/tool error).
+- A command writes a table of its steps to stderr: for each step, the items
+  it computed, the items it reused from the code database or the object
+  cache, and the time it took. On a terminal, the running step is redrawn as
+  it advances; elsewhere, as in CI, each step's row is written once it ends.
+  `--json` writes no table.
 - `STRAT_CC` and `STRAT_Z3` override the C compiler and Z3 paths.
   `STRAT_CFLAGS` adds arguments to every compile and link of C. It splits
   into arguments as a POSIX shell splits words, without expansion: blanks
