@@ -1,0 +1,1628 @@
+use codegen.c_compiler
+use codegen.diagnostics
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.lowering
+use codegen.memory_layout
+use codegen.profile
+use codegen.startup
+use mir.mir
+use standard.files
+use standard.processes
+use standard.tasks
+use standard_library.libc
+use support.path
+use type_checker.interface
+use type_checker.names
+
+public type Ran[Value] =
+  | Ran(value: Value)
+  | Unfinished(stop: diagnostics.Stop)
+  | Stopped(stop: diagnostics.Stop)
+  | ComputedAtStart
+
+type Start =
+  | ProgramStart(entry: String)
+  | TestsStart(
+    time_limit_ms: UInt64,
+    cpu_time_limit_ms: Option[UInt64],
+    is_evaluation: Bool,
+    runner: String,
+    tests: List[String],
+    test_names: List[String] = [],
+    test_groups: List[UInt64] = [],
+    group_entries: List[String] = [],
+    group_runner: Option[String] = None,
+  )
+
+fn render_start(start: Start, initializers: List[String]) -> String {
+  match start {
+    ProgramStart(entry) => startup.render_program_start(entry, initializers: initializers)
+    TestsStart(
+      time_limit_ms,
+      cpu_time_limit_ms,
+      is_evaluation,
+      runner,
+      tests,
+      test_names,
+      test_groups,
+      group_entries,
+      group_runner,
+    ) =>
+      startup.render_tests_start(
+        time_limit_ms,
+        cpu_time_limit_ms,
+        is_evaluation,
+        runner,
+        tests,
+        test_names: test_names,
+        test_groups: test_groups,
+        group_entries: group_entries,
+        group_runner: group_runner,
+        initializers: initializers,
+      )
+  }
+}
+
+fn start_or_stop(evaluator: lowered.Item) -> Ran[List[UInt8]] {
+  match evaluator {
+    Evaluator(Constant(..)) => Ran.ComputedAtStart
+    _ => Ran.Stopped(stop: diagnostics.Stop.DependsOnSeed)
+  }
+}
+
+public type Progress =
+  | Lowering
+  | Lowered(total: UInt64)
+  | Compiling(compiled: UInt64, total: UInt64, stored: Option[UInt64] = None)
+  | Linking(objects: UInt64)
+  | Evaluating(evaluated: UInt64, total: UInt64)
+  | Running(ended: UInt64, total: UInt64)
+
+public type UnshippableFailure =
+  | Todo
+  | Echo
+  derives Equal, Hash, Ordered
+
+public type Unshippable(
+  failure: UnshippableFailure,
+  location: diagnostics.Location,
+  way: List[names.DefinitionId],
+)
+  derives Equal
+
+public type ProgramTrace(reached_definitions: List[names.DefinitionId], unshippable: List[Unshippable])
+
+let wall_clock_factor: UInt64 = 30
+let report_chunk_size: UInt64 = 65536
+
+type LinkedItem =
+  | Lowered(item: lowered.Item)
+  | Evaluated(item: lowered.Item, fragment: emit_c.Fragment)
+  | Unevaluated(item: lowered.Item, evaluator: lowered.Item)
+
+public type CompiledUnit(item: lowered.Item, fragment: emit_c.Fragment)
+
+type PendingTest(index: UInt64, root: lowered.Item)
+
+type UnfinishedEvaluation(evaluated: lowered.Item, stop: diagnostics.Stop)
+
+type EvaluatedLowering(evaluated: lowered.Item, lowered_item: lowering.LoweredItem)
+
+fn default_is_worked_on(package: path.Package) -> Bool {
+  let _ = package
+  false
+}
+
+public type Backend(
+  is_worked_on: fn(path.Package) -> Bool,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  evaluation_cpu_time_limit_ms: UInt64,
+  programs_directory: files.Path,
+  next_program_id: UInt64,
+  file_table: view names.FileTable,
+  lowering_context: lowering.LoweringContext,
+  drop_and_copy_cache: lowering.DropAndCopyCache,
+  layout_cache: memory_layout.LayoutCache,
+  lowered_items: Map[lowered.Item, lowering.LoweredItem],
+  evaluations: Map[lowered.Item, Ran[List[UInt8]]],
+  attempted: Set[lowered.Item],
+)
+
+public let default_evaluation_cpu_time_limit_ms: UInt64 = 10000
+
+public fn Backend.create(
+  interface_table: view interface.InterfaceTable,
+  file_table: view names.FileTable,
+  declaration_table: view names.DeclarationTable,
+  member_table: view names.MemberTable,
+  default_table: view names.DefaultTable,
+  impl_table: view names.ImplTable,
+  mir_table: view mir.MirTable,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  programs_directory: files.Path,
+  is_worked_on: Option[fn(path.Package) -> Bool] = None,
+  evaluation_cpu_time_limit_ms: UInt64 = default_evaluation_cpu_time_limit_ms,
+) -> Backend {
+  let resolved_is_worked_on = match is_worked_on {
+    Some(predicate) => predicate
+    None => default_is_worked_on
+  }
+  let lowering_context = lowering.make_lowering_context(
+    interface_table,
+    declaration_table,
+    member_table,
+    default_table,
+    impl_table,
+    mir_table,
+  )
+  Backend(
+    is_worked_on: resolved_is_worked_on,
+    compiler: compiler.copy(),
+    build_profile: build_profile,
+    evaluation_cpu_time_limit_ms: evaluation_cpu_time_limit_ms,
+    programs_directory: programs_directory.copy(),
+    next_program_id: 0,
+    file_table,
+    lowering_context: own lowering_context,
+    drop_and_copy_cache: lowering.DropAndCopyCache.create(),
+    layout_cache: memory_layout.LayoutCache.create(),
+    lowered_items: Map.with_capacity(64),
+    evaluations: Map.with_capacity(16),
+    attempted: Set.with_capacity(16),
+  )
+}
+
+fn path_string(file_path: files.Path) -> String {
+  match file_path.text() {
+    Some(text) => text.copy()
+    None => ""
+  }
+}
+
+fn make_evaluated(item: lowered.Item) -> diagnostics.Evaluated
+  uses Panic
+{
+  match item {
+    Constant(constant, ..) => diagnostics.Evaluated.Constant(constant)
+    Assertion(definition, condition) => diagnostics.Evaluated.Assertion(definition, condition: condition)
+    _ => Panic.crash("Backend: ${lowered.show_item_unnamed(item)} is not evaluated")
+  }
+}
+
+fn stop_evaluation(evaluated: lowered.Item, stop: diagnostics.Stop) -> diagnostics.Failure
+  uses Panic
+{
+  diagnostics.Failure.EvaluationStopped(evaluated: make_evaluated(evaluated), stop: stop.copy())
+}
+
+fn read_evaluated(item: lowered.Item) -> lowered.Item
+  uses Panic
+{
+  match item {
+    Evaluator(evaluated) => evaluated.copy()
+    _ => Panic.crash("Backend: ${lowered.show_item_unnamed(item)} is no evaluator")
+  }
+}
+
+fn test_program_outcome(status: processes.ExitStatus) -> diagnostics.TestProgramOutcome {
+  match status {
+    Exited(code) => diagnostics.TestProgramOutcome.Exited(code)
+    Signaled(signal) => diagnostics.TestProgramOutcome.Signaled(signal)
+  }
+}
+
+fn compare_location(left: diagnostics.Location, right: diagnostics.Location) -> Ordering {
+  path.show_file(left.file).compare(path.show_file(right.file))
+    .then(left.line.compare(right.line))
+    .then(left.column.compare(right.column))
+}
+
+fn compare_unshippable(left: Unshippable, right: Unshippable) -> Ordering {
+  compare_location(left.location, right.location).then(left.failure.compare(right.failure))
+}
+
+fn make_run(record: TestRecord) -> Ran[List[UInt8]] {
+  let message = record.message.copy().unwrap_or("")
+  match record.outcome {
+    Passed => Ran.Ran(
+      value: record.output.copy().unwrap_or([]),
+    )
+    Incomplete => Ran.Unfinished(
+      stop: diagnostics.Stop.Ended(ending: diagnostics.Ending.Incomplete, message: own message),
+    )
+    Panicked => Ran.Stopped(
+      stop: diagnostics.Stop.Ended(ending: diagnostics.Ending.Panicked, message: own message),
+    )
+    Failed => Ran.Stopped(
+      stop: diagnostics.Stop.Ended(ending: diagnostics.Ending.AssertionFailed, message: own message),
+    )
+    TimedOut => Ran.Stopped(
+      stop: diagnostics.Stop.Ended(ending: diagnostics.Ending.TimedOut, message: own message),
+    )
+    Crashed => Ran.Stopped(
+      stop: diagnostics.Stop.Ended(ending: diagnostics.Ending.Crashed, message: own message),
+    )
+  }
+}
+
+public fn Backend.describe_failure(self, failure: diagnostics.Failure) -> String {
+  diagnostics.describe_failure(self.lowering_context.declaration_table, failure)
+}
+
+public fn describe_standalone_failure(failure: diagnostics.Failure) -> String {
+  diagnostics.describe_standalone_failure(failure)
+}
+
+public fn Backend.make_program_path(mut self) -> files.Path
+  uses Panic, Environment
+{
+  let sequence = self.next_program_id
+  self.next_program_id += 1
+  let process_identifier = Environment.platform().process_identifier
+  self.programs_directory.join("program-${process_identifier}-${sequence}")
+}
+
+fn lower_with_caches[Value: Storable](
+  context: lowering.LoweringContext,
+  system: libc.System,
+  drop_and_copy_cache: mut lowering.DropAndCopyCache,
+  layout_cache: mut memory_layout.LayoutCache,
+  body: (fn(lowering.LoweringContext, mut lowering.DropAndCopyCache, mut memory_layout.LayoutEnvironment) -> Value uses Panic, RunForever),
+) -> Value
+  uses Panic, RunForever
+{
+  var layout_env = memory_layout.LayoutEnvironment.from_cache(
+    system,
+    own layout_cache,
+    compute_shape: fn(shape_type) {
+      lowering.compute_lowering_shape(
+        context.interface_table,
+        context.declaration_table,
+        context.member_table,
+        shape_type,
+      )
+    },
+  )
+  let value = body(context, mut drop_and_copy_cache, mut layout_env)
+  layout_cache = own layout_env.into_cache()
+  value
+}
+
+fn Backend.ensure_lowered(mut self, item: lowered.Item)
+  uses Panic, RunForever
+{
+  if !self.lowered_items.contains(item) {
+    let lowered_item = lower_with_caches(
+      self.lowering_context,
+      self.compiler.system,
+      mut self.drop_and_copy_cache,
+      mut self.layout_cache,
+      fn(context, cache, layout_env) { lowering.lower_with_context(context, mut cache, mut layout_env, item) },
+    )
+    mut self.lowered_items.insert(item.copy(), own lowered_item)
+  }
+}
+
+fn Backend.read_lowered(mut self, item: lowered.Item) -> lowering.LoweredItem
+  uses Panic, RunForever
+{
+  mut self.ensure_lowered(item)
+  match self.lowered_items.get(item) {
+    Some(lowered_item) => lowered_item.copy()
+    None => Panic.crash("Backend: missing lowered item after insert")
+  }
+}
+
+fn Backend.read_fragment(self, item: lowered.Item) -> emit_c.Fragment
+  uses Panic
+{
+  match self.lowered_items.get(item) {
+    Some(Compiled(fragment) | Folded(fragment, ..)) => fragment.copy()
+    _ => Panic.crash("Backend: ${lowered.show_item(self.lowering_context.declaration_table, item)} is lowered to no fragment")
+  }
+}
+
+fn Backend.find_run(self, evaluator: lowered.Item) -> Option[Ran[List[UInt8]]]
+  uses Panic
+{
+  let evaluated = read_evaluated(evaluator)
+  match self.evaluations.get(evaluated) {
+    Some(Ran(value)) => Some(Ran.Ran(value: value.copy()))
+    Some(ComputedAtStart) => Some(Ran.ComputedAtStart)
+    Some(Unfinished(stop)) => {
+      if self.attempted.contains(evaluated) {
+        Some(Ran.Unfinished(stop: stop.copy()))
+      } else {
+        None
+      }
+    }
+    Some(Stopped(stop)) => {
+      if self.attempted.contains(evaluated) {
+        Some(Ran.Stopped(stop: stop.copy()))
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+fn Backend.has_run(self, evaluator: lowered.Item) -> Bool
+  uses Panic
+{
+  self.find_run(evaluator) is Some(_)
+}
+
+fn Backend.record_run(mut self, evaluator: lowered.Item, run: own Ran[List[UInt8]])
+  uses Panic
+{
+  let evaluated = read_evaluated(evaluator)
+  mut self.attempted.insert(evaluated.copy())
+  mut self.evaluations.insert(own evaluated, own run)
+}
+
+fn Backend.collect_linked(mut self, roots: List[lowered.Item]) -> List[LinkedItem]
+  uses Panic, RunForever
+{
+  var visited: Set[lowered.Item] = Set.with_capacity(256)
+  var queue: List[lowered.Item] = List.with_capacity(roots.length())
+  mut queue.append_items(roots)
+  var linked: List[LinkedItem] = []
+  var head: UInt64 = 0
+  while head < queue.length() {
+    let index = head
+    head += 1
+    if !visited.contains(queue[index]) {
+      let item = queue[index].copy()
+      mut visited.insert(item.copy())
+      mut self.ensure_lowered(item)
+      match self.lowered_items.get(item) {
+        None => Panic.crash("Backend: missing lowered item after insert")
+        Some(Compiled(fragment) | Folded(fragment, ..)) => {
+          mut queue.append_items(fragment.references())
+          mut linked.push(LinkedItem.Lowered(item: own item))
+        }
+        Some(Evaluate(evaluator, value_type)) => match self.find_run(evaluator) {
+          Some(Ran(encoded)) => {
+            let data_fragment = lower_with_caches(
+              self.lowering_context,
+              self.compiler.system,
+              mut self.drop_and_copy_cache,
+              mut self.layout_cache,
+              fn(context, _, layout_env) {
+                lowering.make_data_fragment(context.declaration_table, mut layout_env, item, value_type, encoded)
+              },
+            )
+            mut queue.append_items(data_fragment.references())
+            mut linked.push(LinkedItem.Evaluated(item: own item, fragment: own data_fragment))
+          }
+          Some(ComputedAtStart) => {
+            let global_fragment = lower_with_caches(
+              self.lowering_context,
+              self.compiler.system,
+              mut self.drop_and_copy_cache,
+              mut self.layout_cache,
+              fn(context, _, layout_env) {
+                lowering.make_computed_at_start(context.declaration_table, mut layout_env, item, value_type)
+              },
+            )
+            mut queue.append_items(global_fragment.references())
+            mut linked.push(LinkedItem.Evaluated(item: own item, fragment: own global_fragment))
+          }
+          Some(Unfinished(_) | Stopped(_)) | None => {
+            mut linked.push(LinkedItem.Unevaluated(item: own item, evaluator: evaluator.copy()))
+          }
+        }
+      }
+    }
+  }
+  linked
+}
+
+fn Backend.list_needed_evaluators(mut self, roots: List[lowered.Item]) -> List[lowered.Item]
+  uses Panic, RunForever
+{
+  var evaluators: List[lowered.Item] = []
+  for entry in mut self.collect_linked(roots) {
+    match own entry {
+      Unevaluated(evaluator, ..) => mut evaluators.push(own evaluator)
+      Lowered(_) | Evaluated(..) => {}
+    }
+  }
+  evaluators
+}
+
+fn Backend.find_unfinished(
+  self,
+  evaluators: List[lowered.Item],
+) -> Option[UnfinishedEvaluation]
+  uses Panic
+{
+  for evaluator in evaluators {
+    match self.find_run(evaluator) {
+      Some(Unfinished(stop)) => return Some(UnfinishedEvaluation(evaluated: read_evaluated(evaluator), stop: own stop))
+      _ => {}
+    }
+  }
+  None
+}
+
+fn run_test_program(
+  program_path: files.Path,
+  test_count: UInt64,
+  report_ended: (fn(UInt64) -> Unit uses generic Granted),
+  arguments: List[String] = [],
+  removes_program: Bool = true,
+) -> Result[List[TestRecord], diagnostics.Failure]
+  uses FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  let command = processes.Command.new(path_string(program_path))
+    .arguments(arguments)
+    .input(processes.Redirect.Discard)
+    .output(processes.Redirect.Pipe)
+    .error_output(processes.Redirect.Pipe)
+  let records = read_test_report(command, test_count, report_ended)
+  if removes_program {
+    let _ = FileWrite.remove(program_path)
+  }
+  records
+}
+
+fn read_test_report(
+  command: processes.Command,
+  test_count: UInt64,
+  report_ended: (fn(UInt64) -> Unit uses generic Granted),
+) -> Result[List[TestRecord], diagnostics.Failure]
+  uses Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  var child = match Processes.spawn(command) {
+    Ok(spawned) => own spawned
+    Err(error) => return Err(
+      diagnostics.Failure.TestProgramEnded(
+        outcome: diagnostics.TestProgramOutcome.FailedToStart,
+        errors: "${error}",
+      ),
+    )
+  }
+  var reader = ReportReader.create(test_count)
+  var unreadable_reason: Option[String] = None
+  var error_output: List[UInt8] = []
+  let report_pipe = mut child.take_output()
+  let error_pipe = mut child.take_error_output()
+  concurrent {
+    if own report_pipe is Some(pipe) {
+      var report = own pipe
+      var chunk: List[UInt8] = List.with_capacity(report_chunk_size)
+      while true {
+        mut chunk.clear()
+        match mut report.read(mut chunk, limit: report_chunk_size) {
+          Ok(0) => break
+          Ok(_) => if unreadable_reason is None {
+            match mut reader.feed_bytes(chunk) {
+              Ok(_) => report_ended(reader.ended_count)
+              Err(message) => unreadable_reason = Some(own message)
+            }
+          }
+          Err(error) => {
+            unreadable_reason = Some("${error}")
+            break
+          }
+        }
+      }
+    }
+    if own error_pipe is Some(pipe) {
+      var error_stream = own pipe
+      let _ = mut error_stream.read_to_end(mut error_output)
+    }
+  }
+  let status = mut child.wait()
+  if own unreadable_reason is Some(message) {
+    return Err(diagnostics.Failure.UnreadableTestReport(message: own message))
+  }
+  if reader.has_pending_bytes() {
+    return Err(diagnostics.Failure.UnreadableTestReport(message: "it ends partway through a record"))
+  }
+  match (own reader).finish() {
+    Some(records) => Ok(own records)
+    None => Err(
+      diagnostics.Failure.TestProgramEnded(
+        outcome: match status {
+          Ok(exit_status) => test_program_outcome(exit_status)
+          Err(error) => diagnostics.TestProgramOutcome.WaitFailed(error: "${error}")
+        },
+        errors: String.from_utf8_lossy(error_output),
+      ),
+    )
+  }
+}
+
+fn Backend.note_evaluator_dependencies(
+  mut self,
+  dependents: List[lowered.Item],
+  evaluator: lowered.Item,
+  dependencies: mut Map[lowered.Item, List[lowered.Item]],
+  order: mut List[lowered.Item],
+)
+  uses Panic, RunForever
+{
+  if dependents.contains(evaluator) {
+    match evaluator {
+      Evaluator(Constant(constant, ..)) => mut self.record_run(
+        evaluator,
+        Ran.Unfinished(stop: diagnostics.Stop.DependsOnItself(constant)),
+      )
+      _ => Panic.crash(
+        "Backend: ${lowered.show_item(self.lowering_context.declaration_table, evaluator)} is evaluated by code that reads its result",
+      )
+    }
+    return
+  }
+  if self.has_run(evaluator) || dependencies.contains(evaluator) {
+    return
+  }
+  let needed = mut self.list_needed_evaluators([evaluator.copy(), lowering.test_runner_item()])
+  mut dependencies.insert(evaluator.copy(), needed.copy())
+  mut order.push(evaluator.copy())
+  var next_dependents = dependents.copy()
+  mut next_dependents.push(evaluator.copy())
+  for needed_evaluator in needed {
+    mut self.note_evaluator_dependencies(next_dependents, needed_evaluator, mut dependencies, mut order)
+  }
+}
+
+fn Backend.find_run_without_program(
+  self,
+  evaluator: lowered.Item,
+  needed: List[lowered.Item],
+) -> Option[Ran[List[UInt8]]]
+  uses Panic
+{
+  for needed_evaluator in needed {
+    match self.find_run(needed_evaluator) {
+      Some(Ran(_)) => {}
+      Some(ComputedAtStart) => return Some(start_or_stop(evaluator))
+      Some(Unfinished(stop)) => return Some(Ran.Unfinished(stop: own stop))
+      Some(Stopped(stop)) => return Some(
+        Ran.Stopped(stop: diagnostics.Stop.Unbuildable(failure: stop_evaluation(read_evaluated(needed_evaluator), stop))),
+      )
+      None => Panic.crash(
+        "Backend: ${lowered.show_item(self.lowering_context.declaration_table, needed_evaluator)} is needed before it is evaluated",
+      )
+    }
+  }
+  None
+}
+
+fn Backend.run_evaluators(
+  mut self,
+  evaluators: List[lowered.Item],
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> Result[Unit, diagnostics.Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  var dependencies: Map[lowered.Item, List[lowered.Item]] = Map.with_capacity(16)
+  var order: List[lowered.Item] = []
+  for evaluator in evaluators {
+    mut self.note_evaluator_dependencies(
+      [],
+      evaluator,
+      mut dependencies,
+      mut order,
+    )
+  }
+  while true {
+    var pending_count: UInt64 = 0
+    var ready: List[lowered.Item] = []
+    for evaluator in order {
+      if !self.has_run(evaluator) {
+        pending_count += 1
+        let needed = dependencies.get(evaluator).unwrap_or([])
+        if needed.all(fn(dependency) { self.has_run(dependency) }) {
+          mut ready.push(evaluator.copy())
+        }
+      }
+    }
+    if pending_count == 0 {
+      return Ok(Unit)
+    }
+    if ready.is_empty() {
+      Panic.crash("Backend: evaluations wait for each other's results")
+    }
+    mut ready.sort()
+    let ready_count = ready.length()
+    var runnable: List[lowered.Item] = []
+    for evaluator in own ready {
+      let needed = dependencies.get(evaluator).unwrap_or([])
+      match self.find_run_without_program(evaluator, needed) {
+        Some(run) => mut self.record_run(evaluator, own run)
+        None => if mut self.reads_seed(evaluator) {
+          mut self.record_run(evaluator, start_or_stop(evaluator))
+        } else {
+          mut runnable.push(own evaluator)
+        }
+      }
+    }
+    if !runnable.is_empty() {
+      let total = order.length()
+      let evaluated = total - pending_count + ready_count - runnable.length()
+      let cpu_time_limit_ms = self.evaluation_cpu_time_limit_ms.max(1)
+      let program_path = mut self.make_program_path()
+      mut self.build_test_program(
+        build_profile: profile.Profile.Development,
+        time_limit_ms: wall_clock_factor * cpu_time_limit_ms,
+        cpu_time_limit_ms: Some(cpu_time_limit_ms),
+        is_evaluation: true,
+        roots: runnable,
+        output: program_path,
+        report_progress: report_progress,
+      )?
+      report_progress(Progress.Evaluating(evaluated, total))
+      let records = run_test_program(
+        program_path,
+        runnable.length(),
+        report_ended: fn(ended) { report_progress(Progress.Evaluating(evaluated: evaluated + ended, total)) },
+      )?
+      for evaluator, record in runnable.zip(records) {
+        mut self.record_run(evaluator, make_run(record))
+      }
+    }
+  }
+}
+
+fn Backend.resolve_linked_units(
+  mut self,
+  roots: List[lowered.Item],
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> Result[List[CompiledUnit], diagnostics.Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  while true {
+    report_progress(Progress.Lowering)
+    let linked = mut self.collect_linked(roots)
+    var pending_evaluators: List[lowered.Item] = []
+    for entry in linked {
+      match entry {
+        Unevaluated(evaluator, ..) => {
+          if !self.has_run(evaluator) {
+            mut pending_evaluators.push(evaluator.copy())
+          }
+        }
+        Lowered(_) | Evaluated(..) => {}
+      }
+    }
+    if !pending_evaluators.is_empty() {
+      mut self.run_evaluators(pending_evaluators, report_progress)?
+    } else {
+      var units: List[CompiledUnit] = List.with_capacity(linked.length())
+      for entry in own linked {
+        match own entry {
+          Lowered(item) => {
+            let fragment = self.read_fragment(item)
+            mut units.push(CompiledUnit(item: own item, fragment: own fragment))
+          }
+          Evaluated(item, fragment) =>
+            mut units.push(CompiledUnit(item: own item, fragment: own fragment))
+          Unevaluated(item, evaluator) => match self.find_run(evaluator) {
+            Some(Unfinished(stop) | Stopped(stop)) =>
+              return Err(stop_evaluation(item, stop))
+            Some(Ran(_) | ComputedAtStart) | None => Panic.crash(
+              "Backend: ${lowered.show_item(self.lowering_context.declaration_table, item)} is evaluated, and has no unit",
+            )
+          }
+        }
+      }
+      report_progress(Progress.Lowered(total: self.lowered_items.length()))
+      return Ok(own units)
+    }
+  }
+}
+
+let unit_batch_size: UInt64 = 64
+
+type SortedUnit(group: String, symbol: String, unit: CompiledUnit)
+
+type UnitBatchRange(start: UInt64, end: UInt64)
+
+type RenderedBatchEntry(
+  batch_index: UInt64,
+  job: c_compiler.CompileJob,
+)
+
+fn find_type_owner(type_value: ground.Type) -> Option[names.DefinitionId] {
+  match type_value {
+    Declared(definition, ..) => Some(definition)
+    Array(element, ..) | Storage(element) | Shared(element) => find_type_owner(element)
+    View(inner) | Mut(inner) => find_type_owner(inner)
+    AnonymousTuple(elements) => {
+      for element in elements {
+        if find_type_owner(element) is Some(definition) {
+          return Some(definition)
+        }
+      }
+      None
+    }
+    Primitive(_) | Function(_) | Never => None
+  }
+}
+
+fn find_item_owner(item: lowered.Item) -> Option[names.DefinitionId] {
+  match item {
+    Code(definition, ..) | Assertion(definition, ..) => Some(definition)
+    Constant(constant, ..) => Some(constant)
+    Drop(type) | Copy(type) | Debug(type) | UntypedDrop(type) | Encode(type) => find_type_owner(type)
+    Evaluator(evaluated) | Initializer(evaluated) => find_item_owner(evaluated)
+    Generated(Entry(impl_method)) => Some(impl_method.impl)
+    Generated(LockedEntry(capability, ..)) => Some(capability)
+    Generated(Adapter(function, ..)) => Some(function)
+    Generated(ProgramMain(entry)) => Some(entry)
+    Generated(TestMain(test)) => Some(test)
+    Generated(TestGroupStep(providers, ..)) => providers.first()
+    Table(ImplTable(impl, ..)) => Some(impl)
+    Table(LockedTable(capability)) => Some(capability)
+  }
+}
+
+fn unit_batch_group(declaration_table: names.DeclarationTable, item: lowered.Item) -> String
+  uses Panic
+{
+  match find_item_owner(item) {
+    Some(definition) => path.show_package(path.locate_module(declaration_table.read_path(definition)).package)
+    None => "<builtin>"
+  }
+}
+
+fn partition_unit_batches(groups: List[String]) -> List[UnitBatchRange] {
+  var ranges: List[UnitBatchRange] = []
+  var start: UInt64 = 0
+  while start < groups.length()
+    invariant start <= groups.length()
+  {
+    var end = start + 1
+    while end < groups.length() && end - start < unit_batch_size && groups[end] == groups[start]
+      invariant start <= end
+      invariant end <= groups.length()
+    {
+      end += 1
+    }
+    mut ranges.push(UnitBatchRange(start: start, end: end))
+    start = end
+  }
+  ranges
+}
+
+fn Backend.render_unit_batches(
+  self,
+  build_profile: profile.Profile,
+  all_fragments: List[emit_c.Fragment],
+  sorted_items: List[lowered.Item],
+  ranges: List[UnitBatchRange],
+  use_shared_types: Bool,
+) -> List[c_compiler.CompileJob]
+  uses Environment, Panic, RunForever, Tasks
+{
+  let total_batches = ranges.length()
+  if total_batches == 0 {
+    return []
+  }
+  let preamble_digest = if use_shared_types {
+    Some(c_compiler.hash_text(emit_c.render_types_preamble(build_profile)))
+  } else {
+    None
+  }
+  let compiler = self.compiler
+  let interface_table = self.lowering_context.interface_table
+  let declaration_table = self.lowering_context.declaration_table
+  let member_table = self.lowering_context.member_table
+  let file_table = self.file_table
+  let is_worked_on = self.is_worked_on
+  let lowered_items = self.lowered_items
+  let worker_count = Environment.platform().processor_count.max(1).min(total_batches)
+  let next_batch: tasks.Cell[UInt64] = tasks.Cell.new(0)
+  let channel_depth_per_worker: UInt64 = 2
+  let rendered_batches = tasks.Channel[RenderedBatchEntry].new(capacity: worker_count * channel_depth_per_worker)
+  var worker_slots: List[UInt64] = List.with_capacity(worker_count)
+  for worker in 0..worker_count {
+    mut worker_slots.push(worker)
+  }
+  var ordered_jobs: List[Option[c_compiler.CompileJob]] = List.filled(None, count: total_batches)
+  concurrent {
+    {
+      concurrent for _ in worker_slots {
+        while true {
+          let claimed = next_batch.update(fn(cursor: mut UInt64) {
+            let current = cursor
+            if cursor < total_batches {
+              cursor = cursor + 1
+            }
+            current
+          })
+          if claimed >= total_batches {
+            break
+          }
+          let range = ranges[claimed]
+          if range.start > range.end || range.end > all_fragments.length() {
+            Panic.crash("Backend: batch range ${range.start}..${range.end} exceeds ${all_fragments.length()} fragments")
+          }
+          let count = range.end - range.start
+          let source_name = if count == 1 && range.start < sorted_items.length() {
+            lowered.show_item(declaration_table, sorted_items[range.start])
+          } else {
+            "batch ${claimed} (${count} items)"
+          }
+          var local_layout_env = memory_layout.LayoutEnvironment.create(
+            compiler.system,
+            compute_shape: fn(shape_type) {
+              lowering.compute_lowering_shape(interface_table, declaration_table, member_table, shape_type)
+            },
+          )
+          let rendered = emit_c.render_units_with_types_header(
+            declaration_table,
+            mut local_layout_env,
+            build_profile,
+            resolve_position: fn(site) {
+              lowering.resolve_position(declaration_table, file_table, site)
+            },
+            is_worked_on: fn(package) { is_worked_on(package) },
+            find_fragment: fn(called) {
+              match lowered_items.get(called) {
+                Some(Compiled(fragment) | Folded(fragment, ..)) => Some(fragment)
+                _ => None
+              }
+            },
+            fragments: all_fragments[range.start..range.end],
+            use_shared_types: use_shared_types,
+          )
+          let header_digest = match (preamble_digest, own rendered.types_header_text) {
+            (Some(base_digest), Some(header_text)) => Some(
+              c_compiler.combine_digests(base_digest, c_compiler.hash_text(header_text)),
+            )
+            _ => None
+          }
+          let job = c_compiler.CompileJob(
+            name: own source_name,
+            contents: c_compiler.Contents.Code,
+            text: own rendered.source_text,
+            uses_header: use_shared_types,
+            header_digest: header_digest,
+          )
+          if rendered_batches.send(RenderedBatchEntry(batch_index: claimed, job: own job)) is Err(_) {
+            Panic.crash("Backend: the channel of rendered batches closed while batch ${claimed} was rendering")
+          }
+        }
+      }
+      rendered_batches.close()
+    }
+    {
+      while rendered_batches.receive() is Some(entry) {
+        if entry.batch_index >= ordered_jobs.length() {
+          Panic.crash("Backend: a rendered batch ${entry.batch_index} of ${ordered_jobs.length()}")
+        }
+        ordered_jobs[entry.batch_index] = Some(own entry.job)
+      }
+    }
+  }
+  var jobs: List[c_compiler.CompileJob] = List.with_capacity(total_batches)
+  for slot in own ordered_jobs {
+    match own slot {
+      Some(job) => mut jobs.push(own job)
+      None => Panic.crash("Backend: batch rendering ended without producing a compile job")
+    }
+  }
+  jobs
+}
+
+fn Backend.build_executable_from_roots(
+  mut self,
+  build_profile: profile.Profile,
+  roots: List[lowered.Item],
+  start: Start,
+  output: files.Path,
+  tests: Bool,
+  dsym_bundle: Option[files.Path],
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> Result[Unit, diagnostics.Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  let units = mut self.resolve_linked_units(roots, report_progress)?
+  let startup_source = render_start(
+    start,
+    initializers: order_initializers(self.lowering_context.declaration_table, units),
+  )
+  var sorted_units: List[SortedUnit] = List.with_capacity(units.length())
+  for unit in own units {
+    let group = unit_batch_group(self.lowering_context.declaration_table, unit.item)
+    let symbol = emit_c.make_symbol(self.lowering_context.declaration_table, unit.item)
+    mut sorted_units.push(SortedUnit(group: own group, symbol: own symbol, unit: own unit))
+  }
+  mut sorted_units.sort_by_stable(fn(left, right) {
+    match left.group.compare(right.group) {
+      Equal => left.symbol.compare(right.symbol)
+      ordering => ordering
+    }
+  })
+
+  var all_sites: List[lowered.Site] = []
+  var sorted_groups: List[String] = List.with_capacity(sorted_units.length())
+  var sorted_items: List[lowered.Item] = List.with_capacity(sorted_units.length())
+  var all_fragments: List[emit_c.Fragment] = List.with_capacity(sorted_units.length())
+  var uses_sqlite = false
+  for entry in own sorted_units {
+    if entry.unit.fragment.uses_sqlite() {
+      uses_sqlite = true
+    }
+    mut all_sites.append_items(entry.unit.fragment.sites_for_profile(build_profile))
+    mut sorted_groups.push(own entry.group)
+    mut sorted_items.push(own entry.unit.item)
+    mut all_fragments.push(own entry.unit.fragment)
+  }
+
+  let compiler = self.compiler
+  let interface_table = self.lowering_context.interface_table
+  let declaration_table = self.lowering_context.declaration_table
+  let member_table = self.lowering_context.member_table
+  let file_table = self.file_table
+
+  let sites_source = emit_c.render_sites_file(
+    declaration_table,
+    all_sites,
+    resolve_position: fn(site) {
+      lowering.resolve_position(declaration_table, file_table, site)
+    },
+  )
+
+  let batch_ranges = partition_unit_batches(sorted_groups)
+  let use_shared_types = batch_ranges.length() > 1
+  let batch_jobs = self.render_unit_batches(
+    build_profile,
+    all_fragments,
+    sorted_items,
+    batch_ranges,
+    use_shared_types,
+  )
+
+  var compile_jobs: List[c_compiler.CompileJob] = List.with_capacity(batch_jobs.length() + 4)
+  mut compile_jobs.push(
+    c_compiler.CompileJob(
+      name: "the runtime",
+      contents: c_compiler.Contents.Code,
+      text: startup.render_runtime(tests),
+    ),
+  )
+  if uses_sqlite {
+    mut compile_jobs.push(
+      c_compiler.CompileJob(
+        name: "sqlite runtime",
+        contents: c_compiler.Contents.Code,
+        text: startup.render_sqlite_runtime(),
+      ),
+    )
+  }
+  mut compile_jobs.append(own batch_jobs)
+  mut compile_jobs.push(
+    c_compiler.CompileJob(
+      name: "startup",
+      contents: c_compiler.Contents.Code,
+      text: own startup_source,
+    ),
+  )
+  mut compile_jobs.push(
+    c_compiler.CompileJob(
+      name: "sites",
+      contents: c_compiler.Contents.Data,
+      text: own sites_source,
+    ),
+  )
+
+  let object_paths = match c_compiler.compile_objects(
+    compiler,
+    build_profile,
+    compile_jobs,
+    render_shared_header: fn() {
+      var types_layout_env = memory_layout.LayoutEnvironment.create(
+        compiler.system,
+        compute_shape: fn(shape_type) {
+          lowering.compute_lowering_shape(interface_table, declaration_table, member_table, shape_type)
+        },
+      )
+      emit_c.render_types_header(
+        declaration_table,
+        mut types_layout_env,
+        build_profile,
+        all_fragments,
+      )
+    },
+    report_progress: fn(progress) {
+      report_progress(
+        Progress.Compiling(
+          compiled: progress.compiled,
+          total: progress.total,
+          stored: Some(progress.stored),
+        ),
+      )
+    },
+  ) {
+    Ok(paths) => own paths
+    Err(message) => return Err(diagnostics.Failure.CCompilerFailed(message: own message))
+  }
+
+  let libraries: List[String] = if uses_sqlite { ["-lsqlite3"] } else { [] }
+  report_progress(Progress.Linking(objects: object_paths.length()))
+  let link_result = match dsym_bundle {
+    None => c_compiler.link_objects(self.compiler, build_profile, object_paths, output, libraries: libraries)
+    Some(bundle) => c_compiler.link_with_dsym_bundle(
+      self.compiler,
+      build_profile,
+      object_paths,
+      output,
+      bundle,
+      libraries: libraries,
+    )
+  }
+  match own link_result {
+    Ok(_) => Ok(Unit)
+    Err(message) => Err(diagnostics.Failure.CCompilerFailed(message: own message))
+  }
+}
+
+fn Backend.build_test_program(
+  mut self,
+  build_profile: profile.Profile,
+  time_limit_ms: UInt64,
+  cpu_time_limit_ms: Option[UInt64],
+  is_evaluation: Bool,
+  roots: List[lowered.Item],
+  test_names: List[String] = [],
+  output: files.Path,
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> Result[Unit, diagnostics.Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  let runner_item = lowering.test_runner_item()
+  var all_roots: List[lowered.Item] = List.with_capacity(roots.length() + 2)
+  mut all_roots.push(runner_item.copy())
+  var test_symbols: List[String] = List.with_capacity(roots.length())
+  var test_groups: List[UInt64] = List.with_capacity(roots.length())
+  var group_ids: Map[List[names.DefinitionId], UInt64] = Map.with_capacity(4)
+  var group_entries: List[String] = []
+  for root in roots {
+    mut all_roots.push(root.copy())
+    mut test_symbols.push(emit_c.make_symbol(self.lowering_context.declaration_table, root))
+    let group_id = if root is Generated(TestMain(test_definition)) {
+      let providers = interface.list_test_providers(
+        self.lowering_context.interface_table,
+        self.lowering_context.declaration_table,
+        test_definition,
+      )
+      if providers.is_empty() {
+        0
+      } else {
+        match group_ids.get(providers) {
+          Some(existing) => existing
+          None => {
+            let group_root = lowering.make_test_group_root(providers)
+            mut all_roots.push(group_root.copy())
+            mut group_entries.push(emit_c.make_symbol(self.lowering_context.declaration_table, group_root))
+            let assigned = group_entries.length()
+            mut group_ids.insert(own providers, value: assigned)
+            assigned
+          }
+        }
+      }
+    } else {
+      0
+    }
+    mut test_groups.push(group_id)
+  }
+  let group_runner = if group_entries.is_empty() {
+    None
+  } else {
+    let group_runner_item = lowering.test_group_runner_item()
+    mut all_roots.push(group_runner_item.copy())
+    Some(emit_c.make_symbol(self.lowering_context.declaration_table, group_runner_item))
+  }
+  let start = Start.TestsStart(
+    time_limit_ms: time_limit_ms,
+    cpu_time_limit_ms: cpu_time_limit_ms,
+    is_evaluation: is_evaluation,
+    runner: emit_c.make_symbol(self.lowering_context.declaration_table, runner_item),
+    tests: own test_symbols,
+    test_names: test_names.copy(),
+    test_groups: own test_groups,
+    group_entries: own group_entries,
+    group_runner: own group_runner,
+  )
+  mut self.build_executable_from_roots(
+    build_profile,
+    all_roots,
+    start,
+    output,
+    tests: true,
+    dsym_bundle: None,
+    report_progress: report_progress,
+  )
+}
+
+public fn Backend.build_program(
+  mut self,
+  main: names.DefinitionId,
+  output: files.Path,
+  is_kept: Bool,
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> Result[Unit, diagnostics.Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  report_progress(Progress.Lowering)
+  let root = lowering.make_root(self.lowering_context.declaration_table, main)
+  let build_profile = self.build_profile
+  let dsym_bundle = if build_profile is Release
+    && self.compiler.system.os is Macos
+    && is_kept
+  {
+    Some(files.Path.new("${path_string(output)}.dSYM"))
+  } else {
+    None
+  }
+  let start = Start.ProgramStart(entry: emit_c.make_symbol(self.lowering_context.declaration_table, root))
+  mut self.build_executable_from_roots(
+    build_profile,
+    [own root],
+    start,
+    output,
+    tests: false,
+    dsym_bundle: dsym_bundle,
+    report_progress: report_progress,
+  )
+}
+
+fn Backend.decode_value(mut self, value_type: ground.Type, encoded: List[UInt8]) -> lowered.StaticValue
+  uses Panic, RunForever
+{
+  lower_with_caches(
+    self.lowering_context,
+    self.compiler.system,
+    mut self.drop_and_copy_cache,
+    mut self.layout_cache,
+    fn(_, _, layout_env) { lowering.decode_static_value(mut layout_env, value_type, encoded) },
+  )
+}
+
+public fn Backend.evaluate(
+  mut self,
+  evaluated: List[lowered.Item],
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> List[Ran[lowered.StaticValue]]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  var lowerings: List[EvaluatedLowering] = List.with_capacity(evaluated.length())
+  var evaluators: List[lowered.Item] = []
+  for item in evaluated {
+    let lowered_item = mut self.read_lowered(item)
+    if lowered_item is Evaluate(evaluator, ..) {
+      mut evaluators.push(evaluator.copy())
+    }
+    mut lowerings.push(EvaluatedLowering(evaluated: item.copy(), lowered_item: own lowered_item))
+  }
+  let ran = mut self.run_evaluators(evaluators, report_progress)
+  var runs: List[Ran[lowered.StaticValue]] = List.with_capacity(lowerings.length())
+  for lowering_entry in lowerings {
+    let run = match lowering_entry.lowered_item {
+      Folded(data, ..) => Ran.Ran(value: data.value.copy())
+      Compiled(_) =>
+        Panic.crash("Backend: ${lowered.show_item(self.lowering_context.declaration_table, lowering_entry.evaluated)} is lowered to code")
+      Evaluate(evaluator, value_type) => match ran {
+        Err(failure) => Ran.Stopped(stop: diagnostics.Stop.Unbuildable(failure: failure.copy()))
+        Ok(_) => match self.find_run(evaluator) {
+          Some(Ran(encoded)) => Ran.Ran(value: mut self.decode_value(value_type, encoded))
+          Some(Unfinished(stop)) => Ran.Unfinished(stop: own stop)
+          Some(Stopped(stop)) => Ran.Stopped(stop: own stop)
+          Some(ComputedAtStart) => Ran.ComputedAtStart
+          None => Panic.crash("Backend: ${lowered.show_item(self.lowering_context.declaration_table, lowering_entry.evaluated)} is not evaluated")
+        }
+      }
+    }
+    mut runs.push(own run)
+  }
+  runs
+}
+
+fn Backend.make_incomplete_record(self, failure: diagnostics.Failure) -> TestRecord {
+  TestRecord(
+    outcome: TestOutcome.Incomplete,
+    message: Some(self.describe_failure(failure)),
+    echoed: None,
+    output: None,
+    microseconds: 0,
+    cached: false,
+  )
+}
+
+public fn Backend.insert_lowered(
+  mut self,
+  item: own lowered.Item,
+  lowered_item: own lowering.LoweredItem,
+) {
+  mut self.lowered_items.insert(own item, own lowered_item)
+}
+
+public fn Backend.lowered_entries(self) -> view Map[lowered.Item, lowering.LoweredItem] {
+  self.lowered_items
+}
+
+public fn Backend.collect_test_closure(
+  mut self,
+  test_definition: names.DefinitionId,
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> Result[Option[List[CompiledUnit]], diagnostics.Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  let root = lowering.make_root(self.lowering_context.declaration_table, test_definition)
+  let providers = interface.list_test_providers(
+    self.lowering_context.interface_table,
+    self.lowering_context.declaration_table,
+    test_definition,
+  )
+  var closure_roots: List[lowered.Item] = [lowering.test_runner_item(), root.copy()]
+  var evaluator_roots: List[lowered.Item] = [own root]
+  if !providers.is_empty() {
+    let group_root = lowering.make_test_group_root(providers)
+    mut closure_roots.push(group_root.copy())
+    mut closure_roots.push(lowering.test_group_runner_item())
+    mut evaluator_roots.push(own group_root)
+  }
+  let needed = mut self.list_needed_evaluators(evaluator_roots)
+  mut self.run_evaluators(needed, report_progress)?
+  if self.find_unfinished(needed) is Some(_) {
+    return Ok(None)
+  }
+  let units = mut self.resolve_linked_units(closure_roots, report_progress)?
+  Ok(Some(own units))
+}
+
+public fn Backend.build_tests_binary(
+  mut self,
+  time_limit_ms: UInt64,
+  tests: List[names.DefinitionId],
+  output: files.Path,
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> Result[Unit, diagnostics.Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  report_progress(Progress.Lowering)
+  var roots: List[lowered.Item] = List.with_capacity(tests.length())
+  var test_names: List[String] = List.with_capacity(tests.length())
+  for test_definition in tests {
+    mut roots.push(lowering.make_root(self.lowering_context.declaration_table, test_definition))
+    mut test_names.push(self.lowering_context.declaration_table.show(test_definition))
+  }
+  let needed = mut self.list_needed_evaluators(roots.copy())
+  mut self.run_evaluators(needed, report_progress)?
+  let build_profile = self.build_profile
+  mut self.build_test_program(
+    build_profile,
+    time_limit_ms,
+    cpu_time_limit_ms: None,
+    is_evaluation: false,
+    roots: roots,
+    test_names: test_names,
+    output: output,
+    report_progress: report_progress,
+  )
+}
+
+public fn run_prebuilt_tests(
+  program_path: files.Path,
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+  share_index: Option[UInt64] = None,
+  share_count: Option[UInt64] = None,
+) -> Result[List[(String, TestRecord)], diagnostics.Failure]
+  uses FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  let list_command = processes.Command.new(path_string(program_path))
+    .argument("--list-tests")
+    .input(processes.Redirect.Discard)
+    .output(processes.Redirect.Capture)
+    .error_output(processes.Redirect.Capture)
+  let list_output = match Processes.run(list_command) {
+    Ok(output) => own output
+    Err(error) => return Err(
+      diagnostics.Failure.TestProgramEnded(
+        outcome: diagnostics.TestProgramOutcome.FailedToStart,
+        errors: "${error}",
+      ),
+    )
+  }
+  let listed_text = String.from_utf8_lossy(list_output.output)
+  var all_names: List[String] = []
+  for line in listed_text.split("\n") {
+    if !line.is_empty() {
+      mut all_names.push(line.copy())
+    }
+  }
+  var selected_names: List[String] = []
+  var run_arguments: List[String] = []
+  match (share_index, share_count) {
+    (Some(index), Some(count)) if count > 0 => {
+      for position, name in all_names.enumerate() {
+        if (position % count) == index {
+          mut selected_names.push(name.copy())
+        }
+      }
+      run_arguments = ["--share", "${index}/${count}"]
+    }
+    _ => selected_names = own all_names
+  }
+  if selected_names.is_empty() {
+    return Ok([])
+  }
+  let total = selected_names.length()
+  report_progress(Progress.Running(ended: 0, total))
+  let records = run_test_program(
+    program_path,
+    total,
+    report_ended: fn(ended) { report_progress(Progress.Running(ended, total)) },
+    arguments: run_arguments,
+    removes_program: false,
+  )?
+  var results: List[(String, TestRecord)] = List.with_capacity(total)
+  for name, record in selected_names.zip(records) {
+    mut results.push((name.copy(), record.copy()))
+  }
+  Ok(own results)
+}
+
+public fn Backend.run_tests(
+  mut self,
+  time_limit_ms: UInt64,
+  tests: List[names.DefinitionId],
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> Result[List[TestRecord], diagnostics.Failure]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  report_progress(Progress.Lowering)
+  var pending: List[PendingTest] = List.with_capacity(tests.length())
+  for index, test_definition in tests.enumerate() {
+    mut pending.push(
+      PendingTest(index, root: lowering.make_root(self.lowering_context.declaration_table, test_definition)),
+    )
+  }
+  let needed = mut self.list_needed_evaluators(pending.map(fn(entry) { entry.root.copy() }))
+  mut self.run_evaluators(needed, report_progress)?
+  var records: Map[UInt64, TestRecord] = Map.with_capacity(pending.length())
+  var runnable: List[PendingTest] = []
+  if self.find_unfinished(needed) is Some(_) {
+    for entry in own pending {
+      let test_needed = mut self.list_needed_evaluators([entry.root.copy()])
+      match self.find_unfinished(test_needed) {
+        Some(unfinished) => {
+          let record = self.make_incomplete_record(stop_evaluation(unfinished.evaluated, unfinished.stop))
+          mut records.insert(entry.index, own record)
+        }
+        None => mut runnable.push(own entry)
+      }
+    }
+  } else {
+    runnable = own pending
+  }
+  if !runnable.is_empty() {
+    let runnable_roots = runnable.map(fn(entry) { entry.root.copy() })
+    let program_path = mut self.make_program_path()
+    let build_profile = self.build_profile
+    mut self.build_test_program(
+      build_profile,
+      time_limit_ms,
+      cpu_time_limit_ms: None,
+      is_evaluation: false,
+      roots: runnable_roots,
+      output: program_path,
+      report_progress: report_progress,
+    )?
+    let unrunnable_count = tests.length() - runnable.length()
+    report_progress(Progress.Running(ended: unrunnable_count, total: tests.length()))
+    let runnable_records = run_test_program(
+      program_path,
+      runnable.length(),
+      report_ended: fn(ended) { report_progress(Progress.Running(ended: unrunnable_count + ended, total: tests.length())) },
+    )?
+    for entry, record in runnable.zip(runnable_records) {
+      mut records.insert(entry.index, record.copy())
+    }
+  } else {
+    report_progress(Progress.Lowered(total: self.lowered_items.length()))
+  }
+  var results: List[TestRecord] = List.with_capacity(tests.length())
+  for index in 0..tests.length() {
+    match records.get(index) {
+      Some(record) => mut results.push(record.copy())
+      None => Panic.crash("Backend: the test ${index} has no result")
+    }
+  }
+  Ok(own results)
+}
+
+fn Backend.reads_seed(mut self, evaluator: lowered.Item) -> Bool
+  uses Panic, RunForever
+{
+  mut self.trace_item(evaluator).any(fn(entry) { entry.reads_seed })
+}
+
+fn order_initializers(declaration_table: names.DeclarationTable, units: List[CompiledUnit]) -> List[String]
+  uses Panic, RunForever
+{
+  var initialized: List[lowered.Item] = []
+  var initialized_set: Set[lowered.Item] = Set.with_capacity(units.length())
+  var references_by_constant: Map[lowered.Item, List[lowered.Item]] = Map.with_capacity(units.length())
+  for unit in units {
+    if unit.item is Initializer(evaluated) {
+      mut initialized.push(evaluated.copy())
+      mut initialized_set.insert(evaluated.copy())
+      mut references_by_constant.get_or_insert(evaluated.copy(), default: []).append_items(
+        unit.fragment.references(),
+      )
+    }
+  }
+  mut initialized.sort()
+  var ordered: List[lowered.Item] = []
+  var ordered_set: Set[lowered.Item] = Set.with_capacity(initialized.length())
+  var pending = initialized.copy()
+  while !pending.is_empty() {
+    var ready: List[lowered.Item] = []
+    var waiting: List[lowered.Item] = []
+    for constant in pending {
+      let reads_waiting = references_by_constant.get(constant) is Some(references)
+        && references.any(fn(read) { read != constant && initialized_set.contains(read) && !ordered_set.contains(read) })
+      if reads_waiting {
+        mut waiting.push(constant.copy())
+      } else {
+        mut ready.push(constant.copy())
+      }
+    }
+    if ready.is_empty() {
+      Panic.crash("Backend: constants computed at the start read each other")
+    }
+    for constant in ready {
+      mut ordered_set.insert(constant.copy())
+    }
+    mut ordered.append_items(ready)
+    pending = own waiting
+  }
+  ordered.map(fn(constant) {
+    emit_c.make_symbol(declaration_table, lowered.Item.Initializer(evaluated: constant.copy()))
+  })
+}
+
+fn Backend.trace_item(mut self, root_item: lowered.Item) -> List[emit_c.ReachableFragment]
+  uses Panic, RunForever
+{
+  var visited: Set[lowered.Item] = Set.with_capacity(256)
+  var queue: List[lowered.Item] = [root_item.copy()]
+  var head: UInt64 = 0
+  while head < queue.length() {
+    let item = queue[head]
+    head += 1
+    if !visited.contains(item) {
+      mut visited.insert(item.copy())
+      var current = item.copy()
+      while true {
+        mut self.ensure_lowered(current)
+        match self.lowered_items.get(current) {
+          Some(Compiled(fragment) | Folded(fragment, ..)) => {
+            mut queue.append_items(fragment.references())
+            break
+          }
+          Some(Evaluate(evaluator, ..)) => current = evaluator.copy()
+          None => break
+        }
+      }
+    }
+  }
+  let lowered_items = self.lowered_items
+  emit_c.trace_reachable(
+    [root_item.copy()],
+    lookup: fn(item) {
+      var current = item.copy()
+      while true {
+        match lowered_items.get(current) {
+          Some(Compiled(fragment) | Folded(fragment, ..)) => return Some(fragment)
+          Some(Evaluate(evaluator, ..)) => current = evaluator.copy()
+          None => return None
+        }
+      }
+    },
+  )
+}
+
+fn collect_definition_way(
+  default_table: names.DefaultTable,
+  main: names.DefinitionId,
+  chain: List[lowered.Item],
+) -> List[names.DefinitionId] {
+  var way: List[names.DefinitionId] = [main]
+  for item in chain {
+    match item {
+      Code(..) | Constant(..) => match lowered.find_definition(default_table, item) {
+        Some(definition) => {
+          if way.is_empty() || way[way.length() - 1] != definition {
+            mut way.push(definition)
+          }
+        }
+        None => {}
+      }
+      _ => {}
+    }
+  }
+  way
+}
+
+fn find_reached_definition(
+  default_table: names.DefaultTable,
+  chain: List[lowered.Item],
+) -> Option[names.DefinitionId] {
+  let Some(item) = chain.last() else {
+    return None
+  }
+  match item {
+    Code(..) | Constant(..) | Generated(ProgramMain(..)) | Generated(TestMain(..)) => lowered.find_definition(
+      default_table,
+      item,
+    )
+    _ => None
+  }
+}
+
+public fn Backend.trace_program(
+  mut self,
+  main: names.DefinitionId,
+) -> ProgramTrace
+  uses Panic, RunForever
+{
+  let reached = mut self.trace_item(lowering.make_root(self.lowering_context.declaration_table, main))
+  var reached_definitions: List[names.DefinitionId] = []
+  var reports: List[Unshippable] = []
+  for entry in reached {
+    if find_reached_definition(
+      self.lowering_context.default_table,
+      entry.chain,
+    ) is Some(definition) {
+      mut reached_definitions.push(definition)
+    }
+    let way = collect_definition_way(
+      self.lowering_context.default_table,
+      main,
+      entry.chain,
+    )
+    for failure_site in entry.failures {
+      let failure = match failure_site.failure {
+        Echo => UnshippableFailure.Echo
+        Todo => UnshippableFailure.Todo
+      }
+      let location = lowering.locate_in_file(
+        self.file_table,
+        self.lowering_context.declaration_table,
+        failure_site.site,
+      )
+      mut reports.push(
+        Unshippable(
+          failure: failure,
+          location: own location,
+          way: way.copy(),
+        ),
+      )
+    }
+  }
+  mut reports.sort_by_stable(fn(left, right) { compare_unshippable(left, right) })
+  var deduplicated: List[Unshippable] = []
+  for report in own reports {
+    if deduplicated.is_empty() || deduplicated[deduplicated.length() - 1].location != report.location {
+      mut deduplicated.push(own report)
+    }
+  }
+  mut reached_definitions.sort_unique()
+  ProgramTrace(
+    reached_definitions: own reached_definitions,
+    unshippable: own deduplicated,
+  )
+}

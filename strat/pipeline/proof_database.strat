@@ -1,0 +1,1421 @@
+use codegen.backend
+use database
+use mir.mir
+use packages.project_diagnostics
+use prover.call_edges
+use prover.core
+use prover.reachable
+use prover.solver
+use prover.tree
+use standard.files
+use standard.serialization
+use standard.sqlite
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use support.x86_64_level
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+public type ProofDatabaseStats(
+  proof_loaded: UInt64 = 0,
+  proof_computed: UInt64 = 0,
+)
+  derives Equal
+
+public type DatabaseProofOutcome =
+  | ProvedInDatabase(proved: Proved, stats: ProofDatabaseStats)
+  | ProofFailed(message: String)
+  | ProofStoreError(error: sqlite.Error)
+  | ProofEncodeError(error: database.EncodeError)
+
+type StoredProof(
+  holes: List[core.Hole],
+  relied_on: List[names.DefinitionId],
+  non_aborting_closure: List[names.DefinitionId],
+)
+  derives Equal, serialization.Serialize, serialization.Deserialize
+
+type MirPresence(
+  has_graph_body: Bool,
+  has_defaults: Bool,
+  has_tree_body: Bool,
+  has_contract: Bool,
+)
+
+fn translate_stored_proof(
+  file_table: names.FileTable,
+  declaration_table: names.DeclarationTable,
+  stored: StoredProof,
+) -> Option[ProofNode]
+  uses Panic
+{
+  var holes: List[project_diagnostics.Located] = List.with_capacity(stored.holes.length())
+  for hole in stored.holes {
+    if !declaration_table.is_declared(hole.definition_id) {
+      return None
+    }
+    let Some(positions) = file_table.find_positions(hole.definition_id) else {
+      return None
+    }
+    let Some(span) = positions.find(hole.origin.node()) else {
+      return None
+    }
+    let program_file = file_table.read_file_of(declaration_table, hole.definition_id)
+    let position = program_file.file_source.compute_line_column(span.start)
+    mut holes.push(
+      project_diagnostics.Located(
+        path: program_file.file_source.path.copy(),
+        line: position.line,
+        column: position.column,
+      ),
+    )
+  }
+  Some(ProofNode(own holes, relied_on: stored.relied_on.copy()))
+}
+
+fn validate_non_aborting_closure(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  closure: List[names.DefinitionId],
+  run_facts_by_def: mut Map[names.DefinitionId, call_edges.RunFacts],
+) -> Bool
+  uses Panic, RunForever
+{
+  var closure_set: Set[names.DefinitionId] = Set.with_capacity(closure.length())
+  for target in closure {
+    mut closure_set.insert(target)
+  }
+  for target in closure {
+    if declaration_table.find_contracted_operation(target) is Some(operation) {
+      if intrinsic.may_abort(operation) {
+        return false
+      }
+      continue
+    }
+    if call_edges.is_proof_only(interface_table, declaration_table, member_table, target) {
+      continue
+    }
+    if interface.find_form_source(interface_table, declaration_table, member_table, target) is Some(source_id) {
+      if tree_table.find_body_part(source_id) is None {
+        return false
+      }
+    }
+    let facts = match run_facts_by_def.get(target) {
+      Some(existing) => existing.copy()
+      None => {
+        let computed = call_edges.list_run_facts(
+          interface_table,
+          declaration_table,
+          member_table,
+          tree_table,
+          definition: target,
+        )
+        mut run_facts_by_def.insert(target, value: computed.copy())
+        own computed
+      }
+    }
+    if facts.has_abort_site {
+      return false
+    }
+    for callee in facts.callees {
+      if !closure_set.contains(callee) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn load_stored_proofs(
+  store: mut database.Store,
+  session: mut DatabaseSession,
+  interface_table: mut interface.InterfaceTable,
+  symbol_table: mut names.SymbolTable,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  definition_ids: List[names.DefinitionId],
+  tree_table: mut tree.TreeTable,
+  proof_graph: mut ProofGraph,
+) -> Result[Set[names.DefinitionId], sqlite.Error]
+  uses Panic, RunForever
+{
+  var requested_ids: Set[names.DefinitionId] = Set.with_capacity(definition_ids.length())
+  var requested_package_ids: List[UInt64] = []
+  var seen_packages: Set[UInt64] = Set.with_capacity(4)
+  for definition_id in definition_ids {
+    mut requested_ids.insert(definition_id)
+    if declaration_table.is_declared(definition_id) {
+      let package = declaration_table.read_declaration(definition_id).module_path.package
+      if session.package_ids_by_name.get(package) is Some(package_id) {
+        if mut seen_packages.insert_new(package_id) {
+          mut requested_package_ids.push(package_id)
+        }
+      }
+    }
+  }
+
+  var raw_proof_blobs: List[database.StageBlob] = []
+  for package_id in requested_package_ids {
+    let proof_blobs = mut store.list_clean_stage_blobs(package_id, stage: database.Stage.Prove)?
+    for entry in own proof_blobs {
+      if session.db_to_local_def.get(entry.declaration_id) is Some(local_id)
+        && requested_ids.contains(local_id)
+      {
+        mut raw_proof_blobs.push(own entry)
+      }
+    }
+  }
+  if raw_proof_blobs.is_empty() {
+    return Ok(Set.with_capacity(0))
+  }
+
+  if !session.stored_package_ids.is_empty() {
+    var proof_db_ids: List[UInt64] = List.with_capacity(raw_proof_blobs.length())
+    for entry in raw_proof_blobs {
+      mut proof_db_ids.push(entry.declaration_id)
+    }
+    let _ = load_declaration_closure_into_session(
+      mut store,
+      mut session,
+      mut symbol_table,
+      mut file_table,
+      mut declaration_table,
+      mut member_table,
+      mut default_table,
+      mut impl_table,
+      seed_db_ids: proof_db_ids,
+      includes_body_edges: true,
+    )?
+  }
+
+  var candidates: List[(names.DefinitionId, StoredProof)] = []
+  var closure_targets: List[names.DefinitionId] = []
+  var seen_closure_targets: Set[names.DefinitionId] = Set.with_capacity(16)
+  var hole_def_ids: List[names.DefinitionId] = []
+  for entry in raw_proof_blobs {
+    if session.db_to_local_def.get(entry.declaration_id) is Some(local_id) {
+      if database.decode[StoredProof](
+        entry.blob,
+        session.db_to_local_def,
+        session.db_to_local_file,
+      ) is Ok(decoded) {
+        for target in decoded.non_aborting_closure {
+          if mut seen_closure_targets.insert_new(target) {
+            mut closure_targets.push(target)
+          }
+        }
+        for hole in decoded.holes {
+          mut hole_def_ids.push(hole.definition_id)
+        }
+        mut candidates.push((local_id, own decoded))
+      }
+    }
+  }
+
+  if !closure_targets.is_empty() {
+    ensure_interfaces_loaded_for_closure(
+      mut store,
+      mut session,
+      mut symbol_table,
+      mut file_table,
+      mut declaration_table,
+      mut member_table,
+      mut default_table,
+      mut impl_table,
+      closure_targets,
+      mut interface_table,
+    )?
+  }
+
+  var missing_tree_targets: List[names.DefinitionId] = []
+  var seen_missing: Set[names.DefinitionId] = Set.with_capacity(closure_targets.length())
+  for target in closure_targets {
+    if interface.find_form_source(interface_table, declaration_table, member_table, target) is Some(source_id) {
+      if tree_table.find_body_part(source_id) is None && mut seen_missing.insert_new(source_id) {
+        mut missing_tree_targets.push(source_id)
+      }
+    }
+  }
+
+  if !hole_def_ids.is_empty() {
+    load_positions_for_definitions(mut store, session, mut file_table, definition_ids: hole_def_ids)?
+    load_file_sources_for_definitions(
+      mut store,
+      session,
+      declaration_table,
+      mut file_table,
+      definition_ids: hole_def_ids,
+    )?
+  }
+
+  if !missing_tree_targets.is_empty() {
+    var unused_mir_table = mir.MirTable.default()
+    var unused_disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]] = Map.with_capacity(0)
+    load_mir_for_definitions(
+      mut store,
+      session,
+      definition_ids: missing_tree_targets,
+      includes_mir: false,
+      includes_trees: true,
+      mir_table: mut unused_mir_table,
+      tree_table: mut tree_table,
+      disjoint_pairs: mut unused_disjoint_pairs,
+    )?
+  }
+
+  var loaded_ids: Set[names.DefinitionId] = Set.with_capacity(candidates.length())
+  var run_facts_by_def: Map[names.DefinitionId, call_edges.RunFacts] = Map.with_capacity(64)
+  for candidate in own candidates {
+    let local_id, decoded = own candidate
+    if validate_non_aborting_closure(
+      interface_table,
+      declaration_table,
+      member_table,
+      tree_table,
+      closure: decoded.non_aborting_closure,
+      run_facts_by_def: mut run_facts_by_def,
+    ) {
+      if translate_stored_proof(file_table, declaration_table, decoded) is Some(proof_node) {
+        mut proof_graph.nodes.insert(local_id, own proof_node)
+        mut loaded_ids.insert(local_id)
+      }
+    }
+  }
+  Ok(own loaded_ids)
+}
+
+type PreparedDatabaseProofClosure(
+  closure: ProofClosure,
+  newly_lowered_ids: List[names.DefinitionId],
+)
+
+fn collect_in_memory_tree_seeds(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  tree_table: tree.TreeTable,
+  roots: List[names.DefinitionId],
+) -> List[names.DefinitionId]
+  uses Panic, RunForever
+{
+  var seeds = roots.copy()
+  for root in roots {
+    if tree_table.find_body_part(root) is Some(_) || tree_table.find_contract_part(root) is Some(_) {
+      let facts = call_edges.collect_facts(
+        interface_table,
+        declaration_table,
+        member_table,
+        default_table,
+        tree_table,
+        root,
+      )
+      mut seeds.append(facts.list_references())
+      mut seeds.append(facts.list_assumed())
+      mut seeds.append(own facts.read_defaults)
+      mut seeds.append(own facts.contract_targets)
+      for instance_use in facts.instance_uses {
+        mut seeds.append(interface.list_named_definitions(instance_use.used.type_value))
+      }
+    }
+    if interface.find_type_interface(interface_table, root) is Some(type_interface) {
+      mut seeds.append(interface.list_field_type_definitions(type_interface.shape))
+    }
+  }
+  seeds
+}
+
+fn list_prover_library_roots(declaration_table: names.DeclarationTable) -> List[names.DefinitionId] {
+  let candidate_items: List[well_known.Item] = [
+    well_known.Item.Sequence,
+    well_known.Item.FiniteSet,
+    well_known.Item.FiniteMap,
+    well_known.Item.Model,
+    well_known.Item.Index,
+    well_known.Item.SeedTotal,
+    well_known.Item.RunSeed,
+  ]
+  let candidate_methods: List[well_known.Method] = [
+    well_known.Method.SequenceLength,
+    well_known.Method.SequenceRange,
+    well_known.Method.SequenceSum,
+    well_known.Method.FiniteSetContains,
+    well_known.Method.FiniteSetSize,
+    well_known.Method.FiniteMapContainsKey,
+    well_known.Method.FiniteMapGet,
+    well_known.Method.FiniteMapSize,
+    well_known.Method.ModelModel,
+    well_known.Method.IndexAt,
+  ]
+  var roots: List[names.DefinitionId] = []
+  for item in candidate_items {
+    let definition_id = names.make_well_known_id(item)
+    if declaration_table.is_declared(definition_id) {
+      mut roots.push(definition_id)
+    }
+  }
+  for method in candidate_methods {
+    let definition_id = names.make_well_known_method_id(method)
+    if declaration_table.is_declared(definition_id) {
+      mut roots.push(definition_id)
+    }
+  }
+  roots
+}
+
+fn list_builtin_array_prover_impls(interface_table: interface.InterfaceTable) -> List[names.DefinitionId] {
+  let array_id = names.make_builtin_type_id(language.BuiltinType.Array)
+  let model_id = names.make_well_known_id(well_known.Item.Model)
+  let index_id = names.make_well_known_id(well_known.Item.Index)
+  let equal_id = names.make_well_known_id(well_known.Item.Equal)
+  let ordered_id = names.make_well_known_id(well_known.Item.Ordered)
+  let hash_id = names.make_well_known_id(well_known.Item.Hash)
+  let default_id = names.make_well_known_id(well_known.Item.Default)
+  var impls: List[names.DefinitionId] = []
+  for indexed in interface_table.list_impls_of_head(array_id) {
+    if indexed.trait_definition == model_id
+      || indexed.trait_definition == index_id
+      || indexed.trait_definition == equal_id
+      || indexed.trait_definition == ordered_id
+      || indexed.trait_definition == hash_id
+      || indexed.trait_definition == default_id
+    {
+      mut impls.push(indexed.impl_definition)
+    }
+  }
+  impls
+}
+
+fn prepare_proof_closure_in_database(
+  interface_table: mut interface.InterfaceTable,
+  symbol_table: mut names.SymbolTable,
+  package_graph: names.PackageGraph,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  resolutions: mut resolve.ResolutionTable,
+  mir_table: mut mir.MirTable,
+  tree_table: own tree.TreeTable,
+  disjoint_pairs: own Map[names.DefinitionId, List[core.DisjointPair]],
+  store: mut database.Store,
+  session: mut DatabaseSession,
+  root_ids: List[names.DefinitionId],
+  report_progress: (fn(Progress) uses generic Granted),
+) -> Result[PreparedDatabaseProofClosure, sqlite.Error]
+  uses Panic, RunForever, generic Granted
+{
+  var working_trees = own tree_table
+  var working_disjoint_pairs = own disjoint_pairs
+  let mir_before_proof = snapshot_mir_presence(file_table.list_ids(), mir_table, Some(working_trees))
+
+  load_prover_standard_roots(
+    mut store,
+    mut session,
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+  )?
+
+  let proof_roots = list_proof_roots(declaration_table, root_ids)
+  var frontier = collect_in_memory_tree_seeds(
+    interface_table,
+    declaration_table,
+    member_table,
+    default_table,
+    working_trees,
+    proof_roots,
+  )
+  mut frontier.append(list_prover_library_roots(declaration_table))
+
+  var seen_tree_nodes: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
+  var tree_node_ids: List[names.DefinitionId] = List.with_capacity(frontier.length() + 32)
+  var expanded_db_ids: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
+  var walked_nodes: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
+  var loaded_array_impls = false
+  var lowered_any = false
+
+  while !frontier.is_empty() {
+    var wave_ids: List[names.DefinitionId] = []
+    for id in frontier {
+      if mut seen_tree_nodes.insert_new(id) {
+        mut wave_ids.push(id)
+        mut tree_node_ids.push(id)
+      }
+    }
+    if wave_ids.is_empty() {
+      break
+    }
+    var unexpanded_seeds: List[names.DefinitionId] = []
+    for id in wave_ids {
+      if !expanded_db_ids.contains(id) {
+        mut unexpanded_seeds.push(id)
+      }
+    }
+    if !unexpanded_seeds.is_empty() {
+      let db_reached = expand_reachable_declarations(
+        mut store,
+        mut session,
+        mut symbol_table,
+        mut file_table,
+        mut declaration_table,
+        mut member_table,
+        mut default_table,
+        mut impl_table,
+        seed_local_ids: unexpanded_seeds,
+      )?
+      for id in unexpanded_seeds {
+        mut expanded_db_ids.insert(id)
+      }
+      for id in db_reached {
+        mut expanded_db_ids.insert(id)
+      }
+      ensure_interfaces_loaded_for_local_ids(
+        mut store,
+        session,
+        declaration_table,
+        impl_table,
+        definition_ids: db_reached,
+        interface_table: mut interface_table,
+      )?
+    }
+    if !loaded_array_impls {
+      loaded_array_impls = true
+      for array_impl_id in list_builtin_array_prover_impls(interface_table) {
+        if mut seen_tree_nodes.insert_new(array_impl_id) {
+          mut wave_ids.push(array_impl_id)
+          mut tree_node_ids.push(array_impl_id)
+        }
+      }
+    }
+    var extra_cursor: UInt64 = 0
+    while extra_cursor < wave_ids.length() {
+      var extra_ids: List[names.DefinitionId] = []
+      while extra_cursor < wave_ids.length() {
+        let id = wave_ids[extra_cursor]
+        extra_cursor += 1
+        if default_table.find_default_name(id) is Some(default_name) {
+          if mut seen_tree_nodes.insert_new(default_name.owner) {
+            mut extra_ids.push(default_name.owner)
+          }
+        }
+        if interface.find_form_source(interface_table, declaration_table, member_table, id) is Some(form_id) {
+          if mut seen_tree_nodes.insert_new(form_id) {
+            mut extra_ids.push(form_id)
+          }
+        }
+        if member_table.find_declared_trait_method(id) is Some(trait_method) {
+          if mut seen_tree_nodes.insert_new(trait_method) {
+            mut extra_ids.push(trait_method)
+          }
+        }
+        if declaration_table.find_declaration(id) is Some(declaration) {
+          if declaration.container is Some(container_id) {
+            if mut seen_tree_nodes.insert_new(container_id) {
+              mut extra_ids.push(container_id)
+            }
+          }
+          if declaration.kind is Type {
+            for indexed in interface_table.list_impls_of_head(id) {
+              if mut seen_tree_nodes.insert_new(indexed.impl_definition) {
+                mut extra_ids.push(indexed.impl_definition)
+              }
+              if mut seen_tree_nodes.insert_new(indexed.trait_definition) {
+                mut extra_ids.push(indexed.trait_definition)
+              }
+            }
+          } else if declaration.kind is Trait {
+            if interface.find_trait_interface(interface_table, id) is Some(trait_interface) {
+              for trait_method in trait_interface.methods {
+                if mut seen_tree_nodes.insert_new(trait_method.method_definition) {
+                  mut extra_ids.push(trait_method.method_definition)
+                }
+              }
+              for restated in trait_interface.restated {
+                if mut seen_tree_nodes.insert_new(restated.declared_by) {
+                  mut extra_ids.push(restated.declared_by)
+                }
+                if mut seen_tree_nodes.insert_new(restated.declared_method) {
+                  mut extra_ids.push(restated.declared_method)
+                }
+                if member_table.find_method(id, restated.restated_name) is Some(restating_id) {
+                  if mut seen_tree_nodes.insert_new(restating_id) {
+                    mut extra_ids.push(restating_id)
+                  }
+                }
+              }
+              for supertrait in trait_interface.supertraits {
+                if mut seen_tree_nodes.insert_new(supertrait.trait_definition) {
+                  mut extra_ids.push(supertrait.trait_definition)
+                }
+              }
+              for required in trait_interface.requires {
+                if mut seen_tree_nodes.insert_new(required.trait_definition) {
+                  mut extra_ids.push(required.trait_definition)
+                }
+              }
+            }
+            if types.find_integer_implementors(id) is Some(builtins) {
+              for builtin in builtins {
+                let builtin_head = names.make_builtin_type_id(builtin)
+                for indexed in interface_table.list_impls_of_head(builtin_head) {
+                  if mut seen_tree_nodes.insert_new(indexed.impl_definition) {
+                    mut extra_ids.push(indexed.impl_definition)
+                  }
+                  if mut seen_tree_nodes.insert_new(indexed.trait_definition) {
+                    mut extra_ids.push(indexed.trait_definition)
+                  }
+                }
+              }
+            }
+          } else if declaration.kind is Impl {
+            if interface.find_impl_interface(interface_table, id) is Some(impl_interface) {
+              let trait_id = impl_interface.trait.trait_definition
+              if mut seen_tree_nodes.insert_new(trait_id) {
+                mut extra_ids.push(trait_id)
+              }
+              for method_name in impl_interface.impl_methods {
+                if member_table.find_method(id, method_name) is Some(method_id) {
+                  if mut seen_tree_nodes.insert_new(method_id) {
+                    mut extra_ids.push(method_id)
+                  }
+                }
+              }
+            }
+          } else if declaration.kind is Method {
+            for added in interface.list_added_clauses(interface_table, declaration_table, member_table, id) {
+              if mut seen_tree_nodes.insert_new(added.restating_method) {
+                mut extra_ids.push(added.restating_method)
+              }
+            }
+          }
+        }
+      }
+      if !extra_ids.is_empty() {
+        var unexpanded_extras: List[names.DefinitionId] = []
+        for extra_id in extra_ids {
+          if !expanded_db_ids.contains(extra_id) {
+            mut unexpanded_extras.push(extra_id)
+          }
+        }
+        if !unexpanded_extras.is_empty() {
+          ensure_interfaces_loaded_for_closure(
+            mut store,
+            mut session,
+            mut symbol_table,
+            mut file_table,
+            mut declaration_table,
+            mut member_table,
+            mut default_table,
+            mut impl_table,
+            unexpanded_extras,
+            mut interface_table,
+          )?
+          for extra_id in unexpanded_extras {
+            mut expanded_db_ids.insert(extra_id)
+          }
+        }
+        for extra_id in extra_ids {
+          mut wave_ids.push(extra_id)
+          mut tree_node_ids.push(extra_id)
+        }
+      }
+    }
+    load_mir_for_definitions(
+      mut store,
+      session,
+      definition_ids: wave_ids,
+      includes_mir: false,
+      includes_trees: true,
+      mir_table: mut mir_table,
+      tree_table: mut working_trees,
+      disjoint_pairs: mut working_disjoint_pairs,
+    )?
+
+    var missing_body_set: Set[names.DefinitionId] = Set.with_capacity(16)
+    var missing_bodies: List[names.DefinitionId] = []
+    var missing_contracts: List[names.DefinitionId] = []
+    for id in wave_ids {
+      if interface.find_form_source(interface_table, declaration_table, member_table, id) is Some(form_id) {
+        if working_trees.find_body_part(form_id) is None && mut missing_body_set.insert_new(form_id) {
+          mut missing_bodies.push(form_id)
+        }
+      }
+    }
+    for id in wave_ids {
+      if !missing_body_set.contains(id)
+        && working_trees.find_contract_part(id) is None
+        && declaration_table.find_declaration(id) is Some(_)
+      {
+        mut missing_contracts.push(id)
+      }
+    }
+    if !missing_bodies.is_empty() || !missing_contracts.is_empty() {
+      lowered_any = true
+      var to_prepare = missing_bodies.copy()
+      mut to_prepare.append_items(missing_contracts)
+      prepare_definitions_for_inference(
+        mut store,
+        mut session,
+        mut symbol_table,
+        package_graph,
+        mut file_table,
+        mut declaration_table,
+        mut member_table,
+        mut default_table,
+        mut impl_table,
+        mut interface_table,
+        mut resolutions,
+        definition_ids: to_prepare,
+      )?
+      for index, definition_id in missing_contracts.enumerate() {
+        report_progress(
+          Progress.Step(
+            activity: "checking contracts and building their MIR",
+            completed: index,
+            total: missing_contracts.length(),
+          ),
+        )
+        lower_contract_if_missing_in_pipeline(
+          interface_table,
+          symbol_table,
+          package_graph,
+          file_table,
+          declaration_table,
+          member_table,
+          default_table,
+          mut working_trees,
+          resolutions,
+          definition_id,
+          report_progress,
+        )
+      }
+      if !missing_contracts.is_empty() {
+        report_progress(
+          Progress.Step(
+            activity: "checking contracts and building their MIR",
+            completed: missing_contracts.length(),
+            total: missing_contracts.length(),
+          ),
+        )
+      }
+      for index, definition_id in missing_bodies.enumerate() {
+        report_progress(
+          Progress.Step(
+            activity: "checking proof closure bodies, building MIR, call and proof graphs",
+            completed: index,
+            total: missing_bodies.length(),
+          ),
+        )
+        lower_body_in_pipeline(
+          interface_table,
+          symbol_table,
+          package_graph,
+          file_table,
+          declaration_table,
+          member_table,
+          default_table,
+          mut working_trees,
+          resolutions,
+          definition_id,
+          report_progress,
+        )
+      }
+      if !missing_bodies.is_empty() {
+        report_progress(
+          Progress.Step(
+            activity: "checking proof closure bodies, building MIR, call and proof graphs",
+            completed: missing_bodies.length(),
+            total: missing_bodies.length(),
+          ),
+        )
+      }
+    }
+
+    var next_frontier: List[names.DefinitionId] = []
+    for node in wave_ids {
+      if mut walked_nodes.insert_new(node) {
+        for target in reachable.list_node_targets(
+          interface_table,
+          declaration_table,
+          member_table,
+          default_table,
+          working_trees,
+          node,
+        ) {
+          if !seen_tree_nodes.contains(target) {
+            mut next_frontier.push(target)
+          }
+        }
+      }
+    }
+    frontier = own next_frontier
+  }
+  if lowered_any {
+    report_progress(Progress.StageEnded)
+  }
+
+  let proof_trees = own working_trees
+  let graph = reachable.build_proof_graph(
+    interface_table,
+    declaration_table,
+    member_table,
+    default_table,
+    proof_trees,
+    roots: proof_roots,
+  )
+  load_positions_for_definitions(
+    mut store,
+    session,
+    mut file_table,
+    definition_ids: tree_node_ids,
+  )?
+  load_file_sources_for_definitions(
+    mut store,
+    session,
+    declaration_table,
+    mut file_table,
+    definition_ids: tree_node_ids,
+  )?
+  load_positions_for_definitions(
+    mut store,
+    session,
+    mut file_table,
+    definition_ids: graph.nodes,
+  )?
+  load_file_sources_for_definitions(
+    mut store,
+    session,
+    declaration_table,
+    mut file_table,
+    definition_ids: graph.nodes,
+  )?
+  var newly_lowered_ids = list_newly_lowered_ids(
+    file_table.list_ids(),
+    before: mir_before_proof,
+    mir_table: mir_table,
+    tree_table: Some(proof_trees),
+  )
+  let evaluations = list_owned_evaluations_for(
+    interface_table,
+    declaration_table,
+    member_table,
+    default_table,
+    proof_trees,
+    graph.nodes,
+  )
+  if !evaluations.is_empty() {
+    let evaluation_roots = evaluations.map(locate_evaluation)
+    let eval_newly_lowered = preload_and_lower_run_closure_into(
+      mut interface_table,
+      mut symbol_table,
+      package_graph,
+      mut file_table,
+      mut declaration_table,
+      mut member_table,
+      mut default_table,
+      mut impl_table,
+      mut mir_table,
+      mut resolutions,
+      mut store,
+      mut session,
+      entries: evaluation_roots,
+      report_progress: report_progress,
+    )?
+    var seen_newly_lowered: Set[names.DefinitionId] = Set.with_capacity(
+      newly_lowered_ids.length() + eval_newly_lowered.length(),
+    )
+    for definition_id in newly_lowered_ids {
+      mut seen_newly_lowered.insert(definition_id)
+    }
+    for definition_id in eval_newly_lowered {
+      if mut seen_newly_lowered.insert_new(definition_id) {
+        mut newly_lowered_ids.push(definition_id)
+      }
+    }
+  }
+  Ok(
+    PreparedDatabaseProofClosure(
+      closure: ProofClosure(
+        tree_table: own proof_trees,
+        own graph,
+        disjoint_pairs: own working_disjoint_pairs,
+        own evaluations,
+      ),
+      own newly_lowered_ids,
+    ),
+  )
+}
+
+fn snapshot_mir_presence(
+  all_ids: List[names.DefinitionId],
+  mir_table: mir.MirTable,
+  tree_table: Option[view tree.TreeTable],
+) -> Map[names.DefinitionId, MirPresence] {
+  var presence: Map[names.DefinitionId, MirPresence] = Map.with_capacity(all_ids.length())
+  for definition_id in all_ids {
+    let has_tree_body = match tree_table {
+      Some(trees) => trees.find_body_part(definition_id) is Some(_)
+      None => false
+    }
+    let has_contract = match tree_table {
+      Some(trees) => trees.find_contract_part(definition_id) is Some(_)
+      None => false
+    }
+    mut presence.insert(
+      definition_id,
+      MirPresence(
+        has_graph_body: mir_table.find_body_part(definition_id) is Some(_),
+        has_defaults: mir_table.find_defaults(definition_id) is Some(_),
+        has_tree_body: has_tree_body,
+        has_contract: has_contract,
+      ),
+    )
+  }
+  presence
+}
+
+fn list_newly_lowered_ids(
+  all_ids: List[names.DefinitionId],
+  before: Map[names.DefinitionId, MirPresence],
+  mir_table: mir.MirTable,
+  tree_table: Option[view tree.TreeTable],
+) -> List[names.DefinitionId] {
+  var newly_lowered: List[names.DefinitionId] = []
+  for definition_id in all_ids {
+    let has_graph_body_now = mir_table.find_body_part(definition_id) is Some(_)
+    let has_defaults_now = mir_table.find_defaults(definition_id) is Some(_)
+    let has_tree_body_now = match tree_table {
+      Some(trees) => trees.find_body_part(definition_id) is Some(_)
+      None => false
+    }
+    let has_contract_now = match tree_table {
+      Some(trees) => trees.find_contract_part(definition_id) is Some(_)
+      None => false
+    }
+    let had_graph_body, had_defaults, had_tree_body, had_contract = match before.get(definition_id) {
+      Some(entry) => (entry.has_graph_body, entry.has_defaults, entry.has_tree_body, entry.has_contract)
+      None => (false, false, false, false)
+    }
+    if (has_graph_body_now && !had_graph_body)
+      || (has_defaults_now && !had_defaults)
+      || (has_tree_body_now && !had_tree_body)
+      || (has_contract_now && !had_contract)
+    {
+      mut newly_lowered.push(definition_id)
+    }
+  }
+  newly_lowered
+}
+
+fn list_evaluated_definitions(evaluations: List[core.Evaluation]) -> Set[names.DefinitionId] {
+  var evaluated: Set[names.DefinitionId] = Set.with_capacity(evaluations.length())
+  for evaluation in evaluations {
+    mut evaluated.insert(locate_evaluation(evaluation))
+  }
+  evaluated
+}
+
+fn collect_non_aborting_closure(
+  graph: reachable.DependencyGraph,
+  node_indices: Map[names.DefinitionId, UInt64],
+  aborting: Set[names.DefinitionId],
+  definition_id: names.DefinitionId,
+) -> List[names.DefinitionId]
+  uses RunForever
+{
+  var visited: Set[UInt64] = Set.with_capacity(16)
+  var stack: List[UInt64] = []
+  if node_indices.get(definition_id) is Some(self_index) {
+    if !aborting.contains(definition_id) && mut visited.insert_new(self_index) {
+      mut stack.push(self_index)
+    }
+    if graph.proof_dependencies.get(self_index) is Some(dependencies) {
+      for target_index in dependencies {
+        if graph.nodes.get(target_index) is Some(target) && !aborting.contains(target) {
+          if mut visited.insert_new(target_index) {
+            mut stack.push(target_index)
+          }
+        }
+      }
+    }
+  }
+  var closure: List[names.DefinitionId] = []
+  while mut stack.pop() is Some(current) {
+    if graph.nodes.get(current) is Some(node) {
+      mut closure.push(node)
+    }
+    if graph.runs.get(current) is Some(callees) {
+      for callee_index in callees {
+        if graph.nodes.get(callee_index) is Some(callee) && !aborting.contains(callee) {
+          if mut visited.insert_new(callee_index) {
+            mut stack.push(callee_index)
+          }
+        }
+      }
+    }
+  }
+  mut closure.sort_unique()
+  closure
+}
+
+fn list_real_successors(
+  session: DatabaseSession,
+  graph_nodes: List[names.DefinitionId],
+  successors: List[List[UInt64]],
+  start_index: UInt64,
+) -> List[UInt64]
+  uses RunForever
+{
+  var real_successors: List[UInt64] = []
+  var visited: Set[UInt64] = Set.with_capacity(16)
+  mut visited.insert(start_index)
+  var stack: List[UInt64] = [start_index]
+  while mut stack.pop() is Some(current) {
+    let Some(neighbors) = successors.get(current) else {
+      continue
+    }
+    for neighbor in neighbors {
+      if mut visited.insert_new(neighbor) {
+        match graph_nodes.get(neighbor) {
+          Some(node) => match lookup_real_db_id(session, node) {
+            Some(neighbor_db_id) => mut real_successors.push(neighbor_db_id)
+            None => mut stack.push(neighbor)
+          }
+          None => {}
+        }
+      }
+    }
+  }
+  real_successors
+}
+
+fn list_real_closure_roots(
+  session: DatabaseSession,
+  graph_nodes: List[names.DefinitionId],
+  successors: List[List[UInt64]],
+  root_index: UInt64,
+) -> List[UInt64]
+  uses RunForever
+{
+  match graph_nodes.get(root_index) {
+    Some(root) => match lookup_real_db_id(session, root) {
+      Some(root_db_id) => [root_db_id]
+      None => list_real_successors(session, graph_nodes, successors, start_index: root_index)
+    }
+    None => []
+  }
+}
+
+fn list_call_graph_edges(
+  session: DatabaseSession,
+  graph: reachable.DependencyGraph,
+  aborting_definitions: Set[names.DefinitionId],
+  node_index: UInt64,
+  node_db_id: UInt64,
+) -> List[database.DependencyEdge]
+  uses RunForever
+{
+  var edges: List[database.DependencyEdge] = []
+  for target_db_id in list_real_successors(session, graph.nodes, graph.references, start_index: node_index) {
+    mut edges.push(database.DependencyEdge(target_id: target_db_id, depth: database.DependencyDepth.reference()))
+  }
+  if graph.nodes.get(node_index) is Some(node) && !aborting_definitions.contains(node) {
+    for target_db_id in list_real_successors(session, graph.nodes, graph.runs, start_index: node_index) {
+      mut edges.push(database.DependencyEdge(target_id: target_db_id, depth: database.DependencyDepth.non_aborting_run()))
+    }
+  }
+  edges.filter(fn(edge) { edge.target_id != node_db_id })
+}
+
+fn build_proof_dependency_edges(
+  session: DatabaseSession,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  graph: reachable.DependencyGraph,
+  node_indices: Map[names.DefinitionId, UInt64],
+  recursion_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+  proof_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+  evaluated_definitions: Set[names.DefinitionId],
+  aborting_definitions: Set[names.DefinitionId],
+  entry: ProvedDefinition,
+  db_id: UInt64,
+) -> List[database.DependencyEdge]
+  uses Panic, RunForever
+{
+  var contract_local_targets: Set[names.DefinitionId] = Set.with_capacity(entry.relied_on.length() + 8)
+  var body_local_targets: Set[names.DefinitionId] = Set.with_capacity(8)
+  var reference_closure_roots: Set[UInt64] = Set.with_capacity(8)
+  var non_aborting_closure_roots: Set[UInt64] = Set.with_capacity(8)
+
+  for relied in entry.relied_on {
+    mut contract_local_targets.insert(relied)
+  }
+  if node_indices.get(entry.definition_id) is Some(node_index) {
+    if graph.proof_dependencies.get(node_index) is Some(dependencies) {
+      for target_index in dependencies {
+        if graph.nodes.get(target_index) is Some(target) {
+          mut contract_local_targets.insert(target)
+          if !aborting_definitions.contains(target) {
+            mut non_aborting_closure_roots.insert(target_index)
+          }
+        }
+      }
+    }
+    if !aborting_definitions.contains(entry.definition_id) && graph.runs.get(node_index) is Some(callees) {
+      for callee_index in callees {
+        mut non_aborting_closure_roots.insert(callee_index)
+      }
+    }
+    let has_cost_clause = match interface.find_signature(
+      interface_table,
+      declaration_table,
+      member_table,
+      entry.definition_id,
+    ) {
+      Some(signature) => !signature.costs.is_empty()
+      None => false
+    }
+    let has_cost_operands = match interface_table.find_elaborated(entry.definition_id) {
+      Some(elaborated) => !elaborated.cost_operands.is_empty()
+      None => false
+    }
+    if evaluated_definitions.contains(entry.definition_id) || has_cost_clause || has_cost_operands {
+      if graph.references.get(node_index) is Some(references) {
+        for reference_index in references {
+          mut reference_closure_roots.insert(reference_index)
+        }
+      }
+    }
+  }
+
+  if recursion_groups.get(entry.definition_id) is Some(peers) {
+    for peer in peers {
+      mut body_local_targets.insert(peer)
+    }
+  }
+  if proof_groups.get(entry.definition_id) is Some(peers) {
+    for peer in peers {
+      mut body_local_targets.insert(peer)
+    }
+  }
+  for hole in entry.holes {
+    mut body_local_targets.insert(hole.definition_id)
+  }
+  if declaration_table.is_declared(entry.definition_id) {
+    let own_declaration = declaration_table.read_declaration(entry.definition_id)
+    if own_declaration.kind is Impl {
+      for member in own_declaration.methods {
+        mut body_local_targets.insert(member)
+      }
+    }
+  }
+
+  for target in contract_local_targets {
+    if declaration_table.is_declared(target) {
+      let target_declaration = declaration_table.read_declaration(target)
+      if names.is_constant(target_declaration.kind) {
+        mut body_local_targets.insert(target)
+      } else if target_declaration.kind is Impl {
+        for member in target_declaration.methods {
+          mut body_local_targets.insert(member)
+        }
+      }
+    }
+    if evaluated_definitions.contains(target) {
+      match node_indices.get(target) {
+        Some(target_index) => mut reference_closure_roots.insert(target_index)
+        None => mut body_local_targets.insert(target)
+      }
+    }
+  }
+
+  var edges: List[database.DependencyEdge] = List.with_capacity(
+    contract_local_targets.length() + entry.holes.length() + body_local_targets.length(),
+  )
+  for target in contract_local_targets {
+    if lookup_real_db_id(session, target) is Some(target_db_id) {
+      mut edges.push(database.DependencyEdge(target_id: target_db_id, depth: database.DependencyDepth.contract()))
+    }
+  }
+  for hole in entry.holes {
+    if lookup_real_db_id(session, hole.definition_id) is Some(target_db_id) {
+      mut edges.push(database.DependencyEdge(target_id: target_db_id, depth: database.DependencyDepth.contract()))
+    }
+  }
+  for target in body_local_targets {
+    if lookup_real_db_id(session, target) is Some(target_db_id) {
+      mut edges.push(database.DependencyEdge(target_id: target_db_id, depth: database.DependencyDepth.body()))
+    }
+  }
+  for root_index in reference_closure_roots {
+    for target_db_id in list_real_closure_roots(session, graph.nodes, graph.references, root_index) {
+      mut edges.push(database.DependencyEdge(target_id: target_db_id, depth: database.DependencyDepth.reference_closure()))
+    }
+  }
+  for root_index in non_aborting_closure_roots {
+    for target_db_id in list_real_closure_roots(session, graph.nodes, graph.runs, root_index) {
+      mut edges.push(database.DependencyEdge(target_id: target_db_id, depth: database.DependencyDepth.non_aborting_closure()))
+    }
+  }
+  edges.filter(fn(edge) { edge.target_id != db_id })
+}
+
+fn persist_passing_proofs(
+  store: mut database.Store,
+  session: DatabaseSession,
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  definitions: List[ProvedDefinition],
+  graph: reachable.DependencyGraph,
+  evaluations: List[core.Evaluation],
+) -> Result[Unit, PersistError]
+  uses Panic, RunForever
+{
+  let node_indices = list_node_indices(graph.nodes)
+  let recursion_groups = reachable.list_cyclic_groups(graph.nodes, graph.references)
+  let proof_groups = reachable.list_cyclic_groups(graph.nodes, graph.proof_dependencies)
+  let aborting_definitions = reachable.list_aborting_definitions(graph)
+  let evaluated_definitions = list_evaluated_definitions(evaluations)
+
+  var proof_writes: List[database.ProofWrite] = List.with_capacity(definitions.length())
+  var dependency_updates: List[database.DeclarationDependencies] = List.with_capacity(definitions.length())
+  var proved_db_ids: Set[UInt64] = Set.with_capacity(definitions.length())
+
+  for entry in definitions {
+    if !entry.passed {
+      continue
+    }
+    let Some(db_id) = lookup_real_db_id(session, entry.definition_id) else {
+      return Err(PersistError.Encode(database.EncodeError.UnknownDefinition(definition: entry.definition_id)))
+    }
+    mut proved_db_ids.insert(db_id)
+    let non_aborting_closure = collect_non_aborting_closure(
+      graph,
+      node_indices,
+      aborting: aborting_definitions,
+      definition_id: entry.definition_id,
+    )
+    let stored_proof = StoredProof(
+      holes: entry.holes.copy(),
+      relied_on: entry.relied_on.copy(),
+      own non_aborting_closure,
+    )
+    let encoded_proof = match database.encode(
+      stored_proof,
+      session.local_to_db_def,
+      session.local_to_db_file,
+    ) {
+      Ok(blob) => own blob
+      Err(error) => return Err(PersistError.Encode(own error))
+    }
+    var edges = build_proof_dependency_edges(
+      session,
+      interface_table,
+      declaration_table,
+      member_table,
+      graph,
+      node_indices,
+      recursion_groups,
+      proof_groups,
+      evaluated_definitions,
+      aborting_definitions,
+      entry,
+      db_id,
+    )
+    if node_indices.get(entry.definition_id) is Some(node_index) {
+      mut edges.append(list_call_graph_edges(session, graph, aborting_definitions, node_index, node_db_id: db_id))
+    }
+    mut proof_writes.push(
+      database.ProofWrite(
+        declaration_id: db_id,
+        proof_bytes: own encoded_proof.bytes,
+      ),
+    )
+    mut dependency_updates.push(database.DeclarationDependencies(dependent_id: db_id, own edges))
+  }
+
+  var call_graph_updates: List[database.DeclarationDependencies] = List.with_capacity(graph.nodes.length())
+  for node_index, node in graph.nodes.enumerate() {
+    if lookup_real_db_id(session, node) is Some(node_db_id) && !proved_db_ids.contains(node_db_id) {
+      let edges = list_call_graph_edges(session, graph, aborting_definitions, node_index, node_db_id)
+      if !edges.is_empty() {
+        mut call_graph_updates.push(database.DeclarationDependencies(dependent_id: node_db_id, own edges))
+      }
+    }
+  }
+
+  if mut store.update_dependencies_batch(dependency_updates, cleared: database.DependencyDepth.of_proof()) is Err(error) {
+    return Err(PersistError.Store(own error))
+  }
+  if mut store.update_dependencies_batch(call_graph_updates, cleared: database.DependencyDepth.none()) is Err(error) {
+    return Err(PersistError.Store(own error))
+  }
+  if mut store.write_proof(proof_writes) is Err(error) {
+    return Err(PersistError.Store(own error))
+  }
+  Ok(Unit)
+}
+
+public fn prove(
+  interface_table: mut interface.InterfaceTable,
+  symbol_table: mut names.SymbolTable,
+  package_graph: names.PackageGraph,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  resolutions: mut resolve.ResolutionTable,
+  mir_table: mut mir.MirTable,
+  tree_table: own tree.TreeTable,
+  disjoint_pairs: own Map[names.DefinitionId, List[core.DisjointPair]],
+  store: mut database.Store,
+  session: mut DatabaseSession,
+  project_root: files.Path,
+  x86_64: x86_64_level.Level,
+  definition_ids: List[names.DefinitionId],
+  report_progress: (fn(Progress) uses generic Granted),
+  evaluation_cpu_time_limit_ms: UInt64 = backend.default_evaluation_cpu_time_limit_ms,
+  object_touch_time: Option[Instant] = None,
+) -> DatabaseProofOutcome
+  uses solver.SolveProof, Environment, FileRead, FileWrite, Processes, Handles, Panic, RunForever, Tasks, generic Granted
+{
+  var working_tree_table = own tree_table
+  var proof_graph = ProofGraph.default()
+  report_progress(Progress.Activity(text: "loading proofs"))
+  let loaded_ids = match load_stored_proofs(
+    mut store,
+    mut session,
+    mut interface_table,
+    mut symbol_table,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    definition_ids,
+    mut working_tree_table,
+    mut proof_graph,
+  ) {
+    Ok(loaded) => own loaded
+    Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
+  }
+
+  var unproved_ids: List[names.DefinitionId] = []
+  for definition_id in definition_ids {
+    if !loaded_ids.contains(definition_id) {
+      mut unproved_ids.push(definition_id)
+    }
+  }
+  let proof_computed = unproved_ids.length()
+  let proof_loaded = definition_ids.length() - proof_computed
+  if unproved_ids.is_empty() {
+    report_progress(Progress.Step(activity: "proving", completed: 0, total: 0, stored: Some(proof_loaded)))
+    report_progress(Progress.StageEnded)
+    return DatabaseProofOutcome.ProvedInDatabase(
+      proved: Proved(reported: [], own proof_graph),
+      stats: ProofDatabaseStats(proof_loaded, proof_computed: 0),
+    )
+  }
+
+  let prepared = match prepare_proof_closure_in_database(
+    mut interface_table,
+    mut symbol_table,
+    package_graph,
+    mut file_table,
+    mut declaration_table,
+    mut member_table,
+    mut default_table,
+    mut impl_table,
+    mut resolutions,
+    mut mir_table,
+    own working_tree_table,
+    own disjoint_pairs,
+    mut store,
+    mut session,
+    root_ids: unproved_ids,
+    report_progress: report_progress,
+  ) {
+    Ok(value) => own value
+    Err(error) => return DatabaseProofOutcome.ProofStoreError(own error)
+  }
+  let proof_closure = own prepared.closure
+  let newly_lowered_ids = own prepared.newly_lowered_ids
+  let empty_disjoint_pairs: Map[names.DefinitionId, List[core.DisjointPair]] = Map.with_capacity(0)
+  let empty_body_facts: Map[names.DefinitionId, StoredBodyFacts] = Map.with_capacity(0)
+  match persist_mir_entries(
+    mut store,
+    session,
+    mir_table,
+    tree_table: Some(proof_closure.tree_table),
+    disjoint_pairs: empty_disjoint_pairs,
+    definition_ids: newly_lowered_ids,
+    checked_body_facts: empty_body_facts,
+    report_progress: report_progress,
+  ) {
+    Ok(_) => {}
+    Err(Store(error)) => return DatabaseProofOutcome.ProofStoreError(own error)
+    Err(Encode(error)) => return DatabaseProofOutcome.ProofEncodeError(own error)
+  }
+
+  let prover_result = run_prover_pass(
+    interface_table,
+    file_table,
+    declaration_table,
+    member_table,
+    default_table,
+    impl_table,
+    mir_table,
+    own proof_closure,
+    project_root,
+    x86_64,
+    definition_ids: unproved_ids,
+    proof_graph: mut proof_graph,
+    report_progress: fn(progress) {
+      report_progress(attach_stage_stored(progress, stage_activity: "proving", stored_count: proof_loaded))
+    },
+    evaluation_cpu_time_limit_ms: evaluation_cpu_time_limit_ms,
+    object_touch_time: object_touch_time,
+  )
+  let output = match own prover_result {
+    Ok(proved) => own proved
+    Err(message) => return DatabaseProofOutcome.ProofFailed(own message)
+  }
+
+  report_progress(Progress.Activity(text: "storing proofs"))
+  match persist_passing_proofs(
+    mut store,
+    session,
+    interface_table,
+    declaration_table,
+    member_table,
+    output.definitions,
+    output.graph,
+    output.evaluations,
+  ) {
+    Ok(_) => {}
+    Err(Store(error)) => return DatabaseProofOutcome.ProofStoreError(own error)
+    Err(Encode(error)) => return DatabaseProofOutcome.ProofEncodeError(own error)
+  }
+  report_progress(Progress.StageEnded)
+
+  DatabaseProofOutcome.ProvedInDatabase(
+    proved: Proved(reported: own output.reported, own proof_graph),
+    stats: ProofDatabaseStats(proof_loaded, proof_computed),
+  )
+}
