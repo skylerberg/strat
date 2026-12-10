@@ -34,6 +34,12 @@ The compiler builds programs with a C compiler, `clang` or `cc` on `PATH` or
 the one that `STRAT_CC` names, and proves them with Z3 5.3.3, `z3` on `PATH`
 or the one that `STRAT_Z3` names.
 
+On Linux, install `lld`, the LLVM linker of your `clang`. With `lld`, a
+release build keeps ThinLTO's native objects in the object cache, and a later
+release link generates code again only for the modules that changed. Without
+it, `clang` links with GNU `ld`, and every release link generates code for the
+whole program.
+
 ## Building the compiler
 
 The released compiler builds the compiler of a checkout. Run this from the
