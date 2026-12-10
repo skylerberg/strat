@@ -26,8 +26,8 @@ Four rules define the language:
 Strat has no comments; intent lives in compiler-checked names, contracts,
 invariants, laws, and tests.
 
-Every `strat` code block below compiles as a standalone file (or as part of a
-multi-file package shown in that chapter). Plain text blocks show commands,
+CI checks and proves every `strat` code block below, and runs its tests, as
+the main file of a package of its own. Plain text blocks show commands,
 output, or rejected code with diagnostics.
 
 ### Contents

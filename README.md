@@ -60,6 +60,7 @@ same way, from the latest release.
 | `smoketest/` | A program that CI tests and runs with each compiler that it builds |
 | `tools/strat-diff/` | Lists the public types and signatures that differ between two revisions |
 | `tools/strat-doc/` | Generates documentation for a project |
+| `tools/strat-doctest/` | Writes each Strat block of Markdown documents as a package for `strat test` |
 | `tools/strat-format/` | Formats Strat source |
 | `tools/strat-lint/` | Reports lint findings and fixes them |
 | `tools/strat-proofs/` | Inspects the work of the prover |
