@@ -307,26 +307,33 @@ fn evaluate_call_arguments(
         if path.view_store() is Some(store) && store.read_local(local) is Some(bound) {
           var current = own bound
           for projection in eval_place.projections {
-            current = read_projection(mut symbols, current: body_spec.scope.home, tables: model.tables, base: current, projection: projection)
+            current = read_projection(mut symbols, mut axioms, current: body_spec.scope.home, tables: model.tables, base: current, projection: projection)
           }
           refreshed = own current
         }
       }
-      mut param_typed.push(refreshed.copy())
-      mut param_types.push(refreshed.value_type.copy())
-      mut param_terms.push(refreshed.term)
+      let named_term = name_call_term(mut symbols, mut path, value_type: refreshed.value_type, term: refreshed.term)
+      let named_arg = encoding.TypedTerm(value_type: refreshed.value_type.copy(), term: named_term)
+      mut param_typed.push(named_arg.copy())
+      mut param_types.push(named_arg.value_type.copy())
+      mut param_terms.push(named_arg.term)
     }
   }
   Some(EvaluatedArguments(param_typed: own param_typed, param_types: own param_types, param_terms: own param_terms, places: own places))
 }
 
 fn find_caller_unless_quotes(model: ProgramModel, tree_table: tree.TreeTable, scope: TypeScope, capability: types.Capability) -> List[diagnostics.Quoted]
-  uses Panic
+  uses Panic, RunForever
 {
   let Some(contract) = lookup_contract(model, tree_table, scope.source) else { return [] }
   var quotes: List[diagnostics.Quoted] = []
   for conditional in contract.conditional_uses {
-    let resolved_set = types.substitute_capabilities(scope.substitution, types.make_capability_set([conditional.capability.copy()]))
+    let resolved_set = normalize_capabilities_in_scope(
+      model.tables.interface_table,
+      scope.bounds,
+      scope.substitution,
+      types.make_capability_set([conditional.capability.copy()]),
+    )
     if types.list_uses(resolved_set).any(fn(item) { item.base == capability }) {
       for formula in conditional.unless {
         mut quotes.push(quote(scope.source, formula.origin))
@@ -354,40 +361,64 @@ fn check_call_uses(
     {
       continue
     }
-    var unless_terms: List[logic.Term] = []
+    var unless_checks: List[(names.DefinitionId, core.Origin, logic.Term)] = []
     for entry in clauses {
       let (clause_source, clause_sub) = entry
       let Some(part) = tree_table.find_contract_part(clause_source) else { continue }
       let Some(contract) = part.contract else { continue }
       let call_scope = make_clause_scope(model, scope.home, clause_source, clause_sub)
       for conditional in contract.conditional_uses {
-        let resolved_cap = types.substitute_capabilities(clause_sub, types.make_capability_set([conditional.capability.copy()]))
+        let resolved_cap = normalize_capabilities_in_scope(
+          model.tables.interface_table,
+          scope.bounds,
+          clause_sub,
+          types.make_capability_set([conditional.capability.copy()]),
+        )
         if types.list_uses(resolved_cap).any(fn(item) { item.base == use_item.base }) {
           let call_val = bind_matching_locals(Valuation.empty(), contract.parameters, param_typed)
           let call_env = SpecEnv.at(scope: call_scope, valuation: call_val, ghosts: empty_ghost_scope())
           for denoted in denote_active_formulas(mut symbols, mut axioms, model, call_env, conditional.unless) {
-            let (_, formula) = denoted
-            mut unless_terms.push(formula.emit(mut symbols, mut path))
+            let (origin, formula) = denoted
+            mut unless_checks.push((clause_source, origin, formula.emit(mut symbols, mut path)))
           }
         }
       }
-      if !unless_terms.is_empty() {
+      if !unless_checks.is_empty() {
         break
       }
     }
-    let goal = if unless_terms.is_empty() { logic.false_term() } else { logic.conjunction(mut symbols.arena, unless_terms) }
-    mut path.assert_check(
-      allowed,
-      check: ir.Check(
-        location: call_location,
-        obligation: diagnostics.Obligation.UsesWhereRuledOut(
-          capability_value: use_item.base.copy(),
-          call: call_diag.copy(),
-          condition: find_caller_unless_quotes(model, tree_table, scope, capability: use_item.base),
+    if !unless_checks.is_empty() {
+      for check_entry in unless_checks {
+        let (clause_source, origin, goal) = check_entry
+        let clause = quote(clause_source, origin)
+        mut path.assert_check(
+          allowed,
+          check: ir.Check(
+            location: call_location,
+            obligation: diagnostics.Obligation.PreconditionMayUse(
+              capability_value: use_item.base.copy(),
+              clause: clause,
+              call: call_diag.copy(),
+            ),
+            goal: goal,
+            cited: Some(clause),
+          ),
+        )
+      }
+    } else {
+      mut path.assert_check(
+        allowed,
+        check: ir.Check(
+          location: call_location,
+          obligation: diagnostics.Obligation.UsesWhereRuledOut(
+            capability_value: use_item.base.copy(),
+            call: call_diag.copy(),
+            condition: find_caller_unless_quotes(model, tree_table, scope, capability: use_item.base),
+          ),
+          goal: logic.false_term(),
         ),
-        goal: goal,
-      ),
-    )
+      )
+    }
   }
 }
 
@@ -764,7 +795,7 @@ fn havoc_call_mut_arguments(
             if path.view_store() is Some(store) && store.read_local(local) is Some(bound) {
               var current = own bound
               for projection in eval_place.projections {
-                current = read_projection(mut symbols, current: scope.home, tables: model.tables, base: current, projection: projection)
+                current = read_projection(mut symbols, mut axioms, current: scope.home, tables: model.tables, base: current, projection: projection)
               }
               read_back = Some(current.term)
             }
@@ -800,9 +831,12 @@ fn assume_call_postconditions(
     let Some(part) = tree_table.find_contract_part(clause_source) else { continue }
     let Some(contract) = part.contract else { continue }
     let aborting = is_definition_aborting(model.recursion, definition_id: clause_source)
+    let current_module = model.tables.declaration_table.read_declaration(scope.home).module_path
     let active_posts = match contract.transparent_body {
-      Some(transparent_origin) if aborting => contract.postconditions.filter(fn(post) { post.origin != transparent_origin })
-      _ => contract.postconditions.copy()
+      Some(transparent_origin) if aborting => contract.postconditions.filter(fn(post) {
+        post.origin != transparent_origin && !names_hidden_definition(model, current_module, post)
+      })
+      _ => contract.postconditions.filter(fn(post) { !names_hidden_definition(model, current_module, post) })
     }
     if active_posts.is_empty() {
       continue
