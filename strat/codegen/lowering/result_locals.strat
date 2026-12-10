@@ -1,0 +1,391 @@
+use mir.mir
+
+type LocalDefinition =
+  | Built
+  | MovedFrom(source: UInt64)
+  | Unsupported
+
+type DefinitionSite(block: UInt64, statement: UInt64, definition: LocalDefinition)
+
+type LocalMention =
+  | MovedInto(target: UInt64)
+  | Accessed
+  | Repeated
+
+type LocalOccurrences(
+  definitions: Map[UInt64, List[DefinitionSite]],
+  mentions: Map[UInt64, LocalMention],
+  dropped: Set[UInt64],
+)
+
+fn classify_local_definition(value: mir.Rvalue) -> LocalDefinition {
+  match value {
+    Construct(..) | Tuple(_) => LocalDefinition.Built
+    Operand(Use(place, ..)) if place.projections.is_empty() => match place.root {
+      Local(source) => LocalDefinition.MovedFrom(source: source)
+      Constant(..) | Literal(..) => LocalDefinition.Unsupported
+    }
+    Operand(_)
+    | Operation(..)
+    | Compare(..)
+    | Not(_)
+    | Array(_)
+    | IsVariant(..)
+    | Convert(..)
+    | Copy(_)
+    | FunctionValue(..)
+    | Lambda(..)
+    | ValueParameter(_) => LocalDefinition.Unsupported
+  }
+}
+
+fn find_moved_local(target: mir.Place, value: mir.Rvalue) -> Option[UInt64] {
+  if !target.projections.is_empty() {
+    return None
+  }
+  match value {
+    Operand(Use(place, ..)) if place.projections.is_empty() => match place.root {
+      Local(source) => Some(source)
+      Constant(..) | Literal(..) => None
+    }
+    _ => None
+  }
+}
+
+fn LocalOccurrences.mention(mut self, local: UInt64, mention: LocalMention) {
+  let recorded = if self.mentions.contains(local) { LocalMention.Repeated } else { mention }
+  mut self.mentions.insert(local, recorded)
+}
+
+fn LocalOccurrences.mention_projections(mut self, projections: List[mir.Projection]) {
+  for projection in projections {
+    match projection {
+      Element(index, ..) => mut self.mention_operand(index)
+      Range(start, stop, ..) => {
+        mut self.mention_operand(start)
+        if stop is Some(stop_operand) {
+          mut self.mention_operand(stop_operand)
+        }
+      }
+      Field(_) | TupleElement(_) | VariantField(..) | Deref => {}
+    }
+  }
+}
+
+fn LocalOccurrences.mention_place(mut self, place: mir.Place) {
+  match place.root {
+    Local(local) => mut self.mention(local, LocalMention.Accessed)
+    Constant(..) | Literal(..) => {}
+  }
+  mut self.mention_projections(place.projections)
+}
+
+fn LocalOccurrences.mention_operand(mut self, operand: mir.Operand) {
+  match operand {
+    Use(place, ..) | Borrow(place, ..) | Take(place, ..) => mut self.mention_place(place)
+    Immediate(..) => {}
+  }
+}
+
+fn LocalOccurrences.mention_operands(mut self, operands: List[mir.Operand]) {
+  for operand in operands {
+    mut self.mention_operand(operand)
+  }
+}
+
+fn LocalOccurrences.mention_rvalue(mut self, value: mir.Rvalue) {
+  match value {
+    Operand(operand) | Not(operand) | Copy(operand) | Convert(value: operand, ..) =>
+      mut self.mention_operand(operand)
+    Operation(operands, ..) | Array(operands) | Tuple(operands) => mut self.mention_operands(operands)
+    Compare(left, right, ..) => {
+      mut self.mention_operand(left)
+      mut self.mention_operand(right)
+    }
+    Construct(fields, ..) => {
+      for field in fields {
+        mut self.mention_operand(field.value)
+      }
+    }
+    IsVariant(place, ..) => mut self.mention_place(place)
+    Lambda(captures, ..) => {
+      for capture in captures {
+        mut self.mention_place(capture.place)
+      }
+    }
+    FunctionValue(..) | ValueParameter(_) => {}
+  }
+}
+
+fn LocalOccurrences.mention_callee(mut self, callee: mir.Callee) {
+  match callee.target {
+    Indirect(operand) => mut self.mention_operand(operand)
+    Function(..) | TraitMethod(..) | CapabilityMethod(..) | Intrinsic(..) => {}
+  }
+}
+
+fn LocalOccurrences.mention_resumption(mut self, resumption: Option[mir.Resumption]) {
+  if resumption is Some(resumed) {
+    mut self.mention(resumed.winner, LocalMention.Accessed)
+    for exit in resumed.exits {
+      if exit.returned is Some(returned_local) {
+        mut self.mention(returned_local, LocalMention.Accessed)
+      }
+    }
+  }
+}
+
+fn LocalOccurrences.define(
+  mut self,
+  target: mir.Place,
+  block: UInt64,
+  statement: UInt64,
+  definition: LocalDefinition,
+) {
+  match target.root {
+    Local(local) => {
+      let recorded = if target.projections.is_empty() { definition } else { LocalDefinition.Unsupported }
+      mut self.definitions.get_or_insert(local, default: []).push(DefinitionSite(block, statement, definition: recorded))
+    }
+    Constant(..) | Literal(..) => {}
+  }
+  mut self.mention_projections(target.projections)
+}
+
+fn LocalOccurrences.note_statement(mut self, block: UInt64, statement: UInt64, kind: mir.GraphStatementKind) {
+  match kind {
+    Basic(Assign(target, value)) => {
+      mut self.define(target, block, statement, classify_local_definition(value))
+      match find_moved_local(target, value), target.root {
+        Some(source), Local(target_local) => mut self.mention(source, LocalMention.MovedInto(target: target_local))
+        _, _ => mut self.mention_rvalue(value)
+      }
+    }
+    Basic(Call(destination, call)) => {
+      if destination is Some(target) {
+        mut self.define(target, block, statement, LocalDefinition.Built)
+      }
+      mut self.mention_callee(call.callee)
+      for argument in call.arguments {
+        mut self.mention_operand(argument.value)
+      }
+    }
+    Basic(Assert(condition: operand, ..) | Echo(value: operand)) => mut self.mention_operand(operand)
+    Basic(LoanStart(borrowed, ..)) => mut self.mention_operand(borrowed)
+    ProvideStart(provided, ..) => {
+      for provider in provided {
+        mut self.mention_operand(provider.value)
+      }
+    }
+    Drop(place) | DropVariantStorage(place, ..) => {
+      if place.root is Local(local) {
+        mut self.dropped.insert(local)
+      }
+      mut self.mention_projections(place.projections)
+    }
+    Basic(Live(_) | Dead(_) | LoanEnd(_)) | ProvideEnd => {}
+  }
+}
+
+fn LocalOccurrences.note_terminator(mut self, terminator: mir.Terminator) {
+  match terminator {
+    Branch(condition, ..) => mut self.mention_operand(condition)
+    For(head) => {
+      match head.iteration {
+        Range(start, stop, ..) => {
+          mut self.mention_operand(start)
+          mut self.mention_operand(stop)
+        }
+        Pull(cursor, next, ..) => {
+          mut self.mention_place(cursor)
+          mut self.mention_callee(next)
+        }
+      }
+      mut self.mention(head.part, LocalMention.Accessed)
+      if head.elements is Some(elements) {
+        match elements.element {
+          FromCall(local) => mut self.mention(local, LocalMention.Accessed)
+          SequenceElement(place, ..) => mut self.mention_place(place)
+        }
+        mut self.mention_place(elements.collection)
+      }
+      mut self.mention_resumption(head.resumption)
+    }
+    Fork(resumption, ..) => mut self.mention_resumption(resumption)
+    Return(value) => {
+      if value is Some(returned) {
+        mut self.mention_operand(returned)
+      }
+    }
+    Cancel(winner, returned, ..) => {
+      mut self.mention(winner, LocalMention.Accessed)
+      if returned is Some(cancel_return) {
+        mut self.mention_operand(cancel_return.value)
+        mut self.mention(cancel_return.local, LocalMention.Accessed)
+      }
+    }
+    Goto(_) | Join(_) | IterationEnd(_) | Unreachable | WrittenUnreachable | Todo => {}
+  }
+}
+
+fn collect_local_occurrences(body: mir.GraphBody) -> LocalOccurrences {
+  var occurrences = LocalOccurrences(
+    definitions: Map.with_capacity(body.locals.length()),
+    mentions: Map.with_capacity(body.locals.length()),
+    dropped: Set.with_capacity(8),
+  )
+  for block, basic in body.blocks.enumerate() {
+    for statement, graph_statement in basic.statements.enumerate() {
+      mut occurrences.note_statement(block, statement, graph_statement.kind)
+    }
+    mut occurrences.note_terminator(basic.terminator)
+  }
+  occurrences
+}
+
+fn is_temporary_local(body: mir.GraphBody, local: UInt64) -> Bool {
+  match body.locals.get(local) {
+    Some(info) => info.kind is Temporary
+    None => false
+  }
+}
+
+fn have_same_type(body: mir.GraphBody, first: UInt64, second: UInt64) -> Bool {
+  match body.locals.get(first), body.locals.get(second) {
+    Some(first_info), Some(second_info) => first_info.local_type == second_info.local_type
+    _, _ => false
+  }
+}
+
+fn find_single_definition(occurrences: LocalOccurrences, local: UInt64) -> Option[view DefinitionSite]
+  views occurrences
+{
+  match occurrences.definitions.get(local) {
+    Some(sites) if sites.length() == 1 => sites.get(0)
+    _ => None
+  }
+}
+
+fn is_drop_flag(place: mir.Place, drop_flags: List[UInt64]) -> Bool {
+  if !place.projections.is_empty() {
+    return false
+  }
+  match place.root {
+    Local(local) => drop_flags.contains(local)
+    Constant(..) | Literal(..) => false
+  }
+}
+
+fn is_inert_statement(kind: mir.GraphStatementKind, drop_flags: List[UInt64]) -> Bool {
+  match kind {
+    Basic(Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_)) => true
+    Basic(Assign(target, value: Operand(Immediate(..)))) => is_drop_flag(target, drop_flags)
+    Basic(Assign(..) | Call(..) | Assert(..) | Echo(_))
+    | ProvideStart(..)
+    | ProvideEnd
+    | Drop(_)
+    | DropVariantStorage(..) => false
+  }
+}
+
+fn are_statements_inert(
+  body: mir.GraphBody,
+  drop_flags: List[UInt64],
+  block: UInt64,
+  start: UInt64,
+  end: UInt64,
+) -> Bool {
+  let Some(basic) = body.blocks.get(block) else {
+    return false
+  }
+  for index in start..end {
+    match basic.statements.get(index) {
+      Some(statement) => {
+        if !is_inert_statement(statement.kind, drop_flags) {
+          return false
+        }
+      }
+      None => return false
+    }
+  }
+  true
+}
+
+fn find_result_source(
+  body: mir.GraphBody,
+  occurrences: LocalOccurrences,
+  drop_flags: List[UInt64],
+  target: UInt64,
+) -> Option[UInt64] {
+  let Some(target_site) = find_single_definition(occurrences, target) else {
+    return None
+  }
+  let MovedFrom(source) = target_site.definition else {
+    return None
+  }
+  if !is_temporary_local(body, source) || !have_same_type(body, source, target) {
+    return None
+  }
+  if occurrences.dropped.contains(source) {
+    return None
+  }
+  match occurrences.mentions.get(source) {
+    Some(MovedInto(target: moved_into)) if moved_into == target => {}
+    _ => return None
+  }
+  let Some(source_site) = find_single_definition(occurrences, source) else {
+    return None
+  }
+  if source_site.definition is Unsupported {
+    return None
+  }
+  if source_site.block != target_site.block || source_site.statement >= target_site.statement {
+    return None
+  }
+  if !are_statements_inert(
+    body,
+    drop_flags,
+    block: source_site.block,
+    start: source_site.statement + 1,
+    end: target_site.statement,
+  ) {
+    return None
+  }
+  Some(source)
+}
+
+fn list_returned_temporaries(body: mir.GraphBody) -> List[UInt64] {
+  var returned: List[UInt64] = []
+  for basic in body.blocks {
+    match basic.terminator {
+      Return(Some(Use(place, ..))) if place.projections.is_empty() => match place.root {
+        Local(local) if is_temporary_local(body, local) => mut returned.push(local)
+        _ => {}
+      }
+      _ => {}
+    }
+  }
+  returned
+}
+
+fn list_result_locals(body: mir.GraphBody, drop_flags: List[UInt64]) -> Set[UInt64] {
+  let returned = list_returned_temporaries(body)
+  var result_locals: Set[UInt64] = Set.with_capacity(returned.length())
+  for local in returned {
+    mut result_locals.insert(local)
+  }
+  let occurrences = collect_local_occurrences(body)
+  for returned_local in returned {
+    var target = returned_local
+    for _ in 0..body.locals.length() {
+      match find_result_source(body, occurrences, drop_flags, target) {
+        Some(source) if !result_locals.contains(source) => {
+          mut result_locals.insert(source)
+          target = source
+        }
+        _ => break
+      }
+    }
+  }
+  result_locals
+}
