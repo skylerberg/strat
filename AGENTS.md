@@ -136,7 +136,7 @@ the tools.
   output, so its test fails when any part of the dump changes and never
   says which fact it meant to check.
 - **Fuzzers and benchmarks are tools, not tests.** They go in
-  `stage1/tools/`, and they run by hand. Each problem that a fuzzer finds
+  `tools/`, and they run by hand. Each problem that a fuzzer finds
   becomes a focused test.
 - **A test of a Truss module is in the module.** It goes in a file of the
   module's directory whose name ends in `.tests.truss`, such as
@@ -235,7 +235,7 @@ Before you push, run only these, with the installed release of `truss`:
    `truss test` checks and proves the package, then builds and runs its
    tests.
 3. For a change to a tool, `truss test` of the tool:
-   `truss test -C truss-lint` for a change in `truss-lint`.
+   `truss test -C tools/truss-lint` for a change in `tools/truss-lint`.
 
 If the change needs a feature that the release lacks, build the compiler
 as [README.md](README.md) describes and run its tests with that compiler.
