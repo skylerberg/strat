@@ -57,11 +57,11 @@ same way, from the latest release.
 |---|---|
 | `stage1/toolchain/` | The compiler, one package per directory |
 | `standard/` | The standard library |
-| `truss-diff/` | Lists the public types and signatures that differ between two revisions |
-| `truss-doc/` | Generates documentation for a project |
-| `truss-format/` | Formats Truss source |
-| `truss-lint/` | Reports lint findings and fixes them |
-| `truss-proofs/` | Inspects the work of the prover |
+| `tools/truss-diff/` | Lists the public types and signatures that differ between two revisions |
+| `tools/truss-doc/` | Generates documentation for a project |
+| `tools/truss-format/` | Formats Truss source |
+| `tools/truss-lint/` | Reports lint findings and fixes them |
+| `tools/truss-proofs/` | Inspects the work of the prover |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
 | `install.sh` | Installs a release |
 | [GUIDE.md](GUIDE.md) | A guide to writing Truss |
