@@ -88,7 +88,6 @@ A fix makes stage1 meet the claim, adds a test of it, and removes its row.
 | "an argument without a parameter is still checked" | stage1 reports `types.positional_after_labeled` and stops checking the extra argument, omitting `types.string_addition`. |
 | "a variable named like another field of a tuple type is an error" | stage1 reports one `types.out_of_order` instead of two. |
 | "a bound goal of a clause is decided with the clause's condition" | stage1 crashes in grant checking with missing bound evidence for an accepted conditional bound goal. |
-| "a field of an index whose output is a view is not assignable" | stage1 accepts the assignment instead of reporting `types.not_assignable`. |
 | "an impl's method has its trait's bounds and parameter types under its own names" | stage1 stops at `types.signature_mismatch` instead of elaborating the method under its trait's adapted signature. |
 | "the body of an impl's method is checked under its trait's bounds" | As above. |
 | "an impl's method names its capability parameters as the trait's method does" | stage1 accepts a renamed capability parameter on an impl method instead of reporting `types.signature_mismatch`. |
@@ -159,9 +158,6 @@ A fix makes stage1 meet the claim, adds a test of it, and removes its row.
 
 | stage0 test | Divergence |
 |---|---|
-| "a test that reaches a type defined as todo is incomplete, and the others run" | stage1 stops with the compiler bug "todo type" when it lowers a type defined as `todo`. |
-| "build refuses a program whose main can reach a type defined as todo" | As above. |
-| "build refuses a todo that main reaches beside a type defined as todo" | As above. |
 | "a call of a function value in a copy that assumes its condition is unreachable" | stage1 does not compile a copy of the callee that assumes its condition, so the code a caller without `Panic` runs still panics. |
 | "a caller without `Panic` calls a copy of a callee with a condition on values that panics nowhere" | As above. |
 | "a release unit puts each call on the line of the Strat call" | stage1's release unit puts a call's `#line` on the line of the enclosing function, not the line of the Strat call. |
@@ -170,7 +166,6 @@ A fix makes stage1 meet the claim, adds a test of it, and removes its row.
 | "a program waits for the signals it is sent" | stage1's program ends with the signal it is sent instead of waiting for it. |
 | "Shared's operations need Tasks except directly in a method of a capability's impl, and its value must be Storable" | stage1 reports only the unmet `Storable` bound, and not the uses of `Tasks` outside a method of a capability's impl. |
 | "the modules' tests build" | stage1 rejects the standard library's module tests with `types.not_a_value` at methods with type arguments. |
-| "branches use the enclosing capabilities and bind lets for the code after the block" | stage1's program runs out of memory. |
 | "on threads, a task that leaves its thread in a coroutine resumes with any number of threads" | stage1 rejects the `provide` of `SeededTasks` with `capabilities.not_an_implementation`. |
 | "a test that reaches a constant whose evaluation reaches a todo is incomplete, and the others run" | stage1 does not report the expected incomplete outcome for a test reading a constant whose evaluation hits `todo`. |
 | "a derived equal stops at the first field that differs" | stage1 emits two branches instead of one in derived `Equal.equal` for a two-field record. |

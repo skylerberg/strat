@@ -87,8 +87,12 @@ fn main(arguments: List[String]) -> ExitCode
   returns an `ExitCode`.
 - `uses Console` declares the I/O capability; without it, `strat check` rejects
   `Console.print_line`.
-- The final expression of a block is its return value. Strat has no semicolons;
-  line breaks terminate statements.
+- The final expression of a block is its return value. Strat has no semicolons.
+  A line break ends a statement unless the next line starts with a token that
+  cannot begin one, such as `+`, `&&`, `.`, or `else`. A `-` followed by a space
+  continues the line as a subtraction. A `-` attached to its operand begins a
+  statement as a negation. Inside `(` and `[`, a line break never ends a
+  statement.
 
 | Command | Effect |
 |---|---|
@@ -1525,11 +1529,27 @@ test "deriving and custom operators" {
 
 ### Laws
 
-A trait `law` is a specification proven for every `impl` (derived `impl`s
-satisfy laws automatically; hand-written `impl`s must prove them). **Laws are
-proven solely from the `impl`'s method contracts, never from their bodies**
-(`error[prover.law]`). When contracts alone are insufficient, write a law proof:
-`proof Trait.law_name for Type { ... }`.
+A `law` is a trait member with parameters, optional `requires` clauses, and a
+specification as its body. The prover proves each law for every `impl` of the
+trait. **It proves a law only from the contracts of the `impl`'s methods,
+never from their bodies.** A law that the prover cannot prove is
+`error[prover.law]`: "law `Trait.name` may not hold for `Type`". Code that
+calls a trait method may assume the trait's laws, including through a generic
+bound.
+
+A derived `impl` needs no hand-written law proof. `derives` writes contracts
+that discharge the laws, and for `Encode` it also writes the law proofs. The
+prover checks what `derives` writes.
+
+When the contracts are not enough, write a law proof, `proof law_name { ... }`,
+as a member of the `impl`. A law proof has no parameter list. Its body names
+the law's parameters, with the `impl`'s type substituted for `Self`. The body
+calls theorems or asserts facts about those parameters. In the example, the
+contracts of `Maximum` discharge both laws. From the contracts of `Flags`, the
+solver reaches its step limit on the commutativity of `|`. The proof of
+`commutative` for `Flags` therefore calls `or_is_commutative`, which asserts
+the identity `by bit_vector`
+([Chapter 10](#10-proof-engineering-and-cost-bounds)).
 
 ```strat
 trait Combine: Equal + Storable {
@@ -1538,6 +1558,10 @@ trait Combine: Equal + Storable {
 
   law left_identity(value: Self) {
     Self.empty().combine(value) == value
+  }
+
+  law commutative(first: Self, second: Self) {
+    first.combine(second) == second.combine(first)
   }
 }
 
@@ -1559,6 +1583,33 @@ impl Combine for Maximum {
   }
 }
 
+type Flags(bits: UInt64)
+  derives Equal
+
+impl Combine for Flags {
+  fn empty() -> Flags
+    ensures result.bits == 0
+  {
+    Flags(0)
+  }
+
+  fn combine(self, other: Flags) -> Flags
+    ensures result.bits == (self.bits | other.bits)
+  {
+    Flags(self.bits | other.bits)
+  }
+
+  proof commutative {
+    or_is_commutative(first.bits, second: second.bits)
+  }
+}
+
+theorem or_is_commutative(first: UInt64, second: UInt64)
+  ensures (first | second) == (second | first)
+{
+  assert (first | second) == (second | first) by bit_vector
+}
+
 fn combine_all[Item: Combine](items: List[Item]) -> Item {
   var total = Item.empty()
   for item in items {
@@ -1569,6 +1620,7 @@ fn combine_all[Item: Combine](items: List[Item]) -> Item {
 
 test "trait laws" {
   assert combine_all([Maximum(3), Maximum(7)]) == Maximum(7)
+  assert combine_all([Flags(0b01), Flags(0b10)]) == Flags(0b11)
 }
 ```
 
