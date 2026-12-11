@@ -152,7 +152,6 @@ A fix makes stage1 meet the claim, adds a test of it, and removes its row.
 | "a loop over a call's view, such as `keys()`, views each element" | stage1 reports a plain mismatch of `String` and `view String`, without saying that the loop variable holds a view where an owned value is expected. |
 | "a view that a call returns is not passed `own`" | stage1 reports a plain mismatch, without the advice to copy the value with `copy()`. |
 | "a view of a `mut` parameter stored in another `mut` parameter escapes, with no fix" | stage1 advises taking the stored part as a type such as `view List`, where stage0 advises taking it as a view parameter of its own. |
-| "an associated type that grows a type reaches the recursion limit" | stage1 reports no `types.recursion_limit`. |
 
 ## Code generation
 
