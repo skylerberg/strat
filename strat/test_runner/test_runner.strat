@@ -1,0 +1,222 @@
+use standard.files
+use standard.processes
+
+public type ProgramOutcome =
+  | Exited(code: UInt8)
+  | Signaled(signal: processes.Signal)
+  | FailedToStart
+  | WaitFailed(error: String)
+  derives Equal, Hash
+
+public type Failure =
+  | ProgramEnded(outcome: ProgramOutcome, errors: String)
+  | UnreadableReport(message: String)
+  derives Equal, Hash
+
+let report_chunk_size: UInt64 = 65536
+
+fn path_string(file_path: files.Path) -> String {
+  match file_path.text() {
+    Some(text) => text.copy()
+    None => ""
+  }
+}
+
+fn program_outcome(status: processes.ExitStatus) -> ProgramOutcome {
+  match status {
+    Exited(code) => ProgramOutcome.Exited(code)
+    Signaled(signal) => ProgramOutcome.Signaled(signal)
+  }
+}
+
+fn describe_signal(signal: processes.Signal) -> String {
+  match signal {
+    HangUp => "SIGHUP".copy()
+    Interrupt => "SIGINT".copy()
+    Quit => "SIGQUIT".copy()
+    Kill => "SIGKILL".copy()
+    User1 => "SIGUSR1".copy()
+    User2 => "SIGUSR2".copy()
+    Terminate => "SIGTERM".copy()
+    Other(number) => "${number}"
+  }
+}
+
+public fn describe_failure(failure: Failure) -> String {
+  match failure {
+    ProgramEnded(outcome, errors) => match outcome {
+      Exited(code) =>
+        "test runner exited with status ${code} before finishing:\n${errors}"
+      Signaled(signal) =>
+        "test runner terminated by signal ${describe_signal(signal)} before finishing:\n${errors}"
+      FailedToStart =>
+        "test runner failed to start:\n${errors}"
+      WaitFailed(error) =>
+        "test runner stopped reporting before finishing, and its exit status cannot be read: ${error}\n${errors}"
+    }
+    UnreadableReport(message) => "failed to read test report: ${message}"
+  }
+}
+
+public fn run_test_program(
+  program_path: files.Path,
+  test_count: UInt64,
+  report_ended: (fn(UInt64) -> Unit uses generic Granted),
+  arguments: List[String] = [],
+) -> Result[List[TestRecord], Failure]
+  uses Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  let command = processes.Command.new(path_string(program_path))
+    .arguments(arguments)
+    .input(processes.Redirect.Discard)
+    .output(processes.Redirect.Pipe)
+    .error_output(processes.Redirect.Pipe)
+  read_test_report(command, test_count, report_ended)
+}
+
+fn read_test_report(
+  command: processes.Command,
+  test_count: UInt64,
+  report_ended: (fn(UInt64) -> Unit uses generic Granted),
+) -> Result[List[TestRecord], Failure]
+  uses Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  var child = match Processes.spawn(command) {
+    Ok(spawned) => own spawned
+    Err(error) => return Err(
+      Failure.ProgramEnded(
+        outcome: ProgramOutcome.FailedToStart,
+        errors: "${error}",
+      ),
+    )
+  }
+  var reader = ReportReader.create(test_count)
+  var unreadable_reason: Option[String] = None
+  var error_output: List[UInt8] = []
+  let report_pipe = mut child.take_output()
+  let error_pipe = mut child.take_error_output()
+  concurrent {
+    if own report_pipe is Some(pipe) {
+      var report = own pipe
+      var chunk: List[UInt8] = List.with_capacity(report_chunk_size)
+      while true {
+        mut chunk.clear()
+        match mut report.read(mut chunk, limit: report_chunk_size) {
+          Ok(0) => break
+          Ok(_) => if unreadable_reason is None {
+            match mut reader.feed_bytes(chunk) {
+              Ok(_) => report_ended(reader.ended_count)
+              Err(message) => unreadable_reason = Some(own message)
+            }
+          }
+          Err(error) => {
+            unreadable_reason = Some("${error}")
+            break
+          }
+        }
+      }
+    }
+    if own error_pipe is Some(pipe) {
+      var error_stream = own pipe
+      let _ = mut error_stream.read_to_end(mut error_output)
+    }
+  }
+  let status = mut child.wait()
+  if own unreadable_reason is Some(message) {
+    return Err(Failure.UnreadableReport(message: own message))
+  }
+  if reader.has_pending_bytes() {
+    return Err(Failure.UnreadableReport(message: "it ends partway through a record"))
+  }
+  match (own reader).finish() {
+    Some(records) => Ok(own records)
+    None => Err(
+      Failure.ProgramEnded(
+        outcome: match status {
+          Ok(exit_status) => program_outcome(exit_status)
+          Err(error) => ProgramOutcome.WaitFailed(error: "${error}")
+        },
+        errors: String.from_utf8_lossy(error_output),
+      ),
+    )
+  }
+}
+
+fn parse_listed_test_names(listed_text: String) -> List[String] {
+  var names: List[String] = []
+  for line in listed_text.split("\n") {
+    if !line.is_empty() {
+      mut names.push(line.copy())
+    }
+  }
+  names
+}
+
+fn select_share_names(
+  all_names: own List[String],
+  share_index: Option[UInt64],
+  share_count: Option[UInt64],
+) -> (List[String], List[String]) {
+  match (share_index, share_count) {
+    (Some(index), Some(count)) if count > 0 => {
+      var selected: List[String] = []
+      for position, name in all_names.enumerate() {
+        if (position % count) == index {
+          mut selected.push(name.copy())
+        }
+      }
+      (own selected, ["--share", "${index}/${count}"])
+    }
+    _ => (own all_names, [])
+  }
+}
+
+public fn run_prebuilt_tests(
+  program_path: files.Path,
+  report_progress: (fn(UInt64, UInt64) -> Unit uses generic Granted),
+  share_index: Option[UInt64] = None,
+  share_count: Option[UInt64] = None,
+) -> Result[List[(String, TestRecord)], Failure]
+  uses Handles, Panic, Processes, RunForever, Tasks, generic Granted
+{
+  let list_command = processes.Command.new(path_string(program_path))
+    .argument("--list-tests")
+    .input(processes.Redirect.Discard)
+    .output(processes.Redirect.Capture)
+    .error_output(processes.Redirect.Capture)
+  let list_output = match Processes.run(list_command) {
+    Ok(output) => own output
+    Err(error) => return Err(
+      Failure.ProgramEnded(
+        outcome: ProgramOutcome.FailedToStart,
+        errors: "${error}",
+      ),
+    )
+  }
+  if !(list_output.status is Exited(code: 0)) {
+    return Err(
+      Failure.ProgramEnded(
+        outcome: program_outcome(list_output.status),
+        errors: String.from_utf8_lossy(list_output.error_output),
+      ),
+    )
+  }
+  let all_names = parse_listed_test_names(String.from_utf8_lossy(list_output.output))
+  let (selected_names, run_arguments) = select_share_names(own all_names, share_index, share_count)
+  if selected_names.is_empty() {
+    return Ok([])
+  }
+  let total = selected_names.length()
+  report_progress(0, total)
+  let records = run_test_program(
+    program_path,
+    total,
+    report_ended: fn(ended) { report_progress(ended, total) },
+    arguments: run_arguments,
+  )?
+  var results: List[(String, TestRecord)] = List.with_capacity(total)
+  for name, record in selected_names.zip(records) {
+    mut results.push((name.copy(), record.copy()))
+  }
+  Ok(own results)
+}
