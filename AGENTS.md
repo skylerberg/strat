@@ -298,6 +298,18 @@ worktree therefore reuses the standard library's results but checks and
 proves its own packages from scratch, and an upgraded compiler starts every
 package from scratch.
 
+At most once an hour, a command deletes the results of each package that
+has gone unused for its retention. It keeps a package while another stored
+package depends on it.
+
+| Package | Retention |
+|---|---|
+| Of a removed project root, or of a compiler executable that changed or was removed | A day |
+| Any other | 30 days |
+
+A compiler version set by `STRAT_COMPILER_VERSION` names no executable, so
+its packages have the 30-day retention.
+
 ## God objects
 
 God objects like `Context`, `State`, or `Environment` destroy encapsulation by

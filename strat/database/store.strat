@@ -244,9 +244,12 @@ fn Store.from_database(database: own sqlite.Database) -> Result[Store, sqlite.Er
 }
 
 let default_busy_timeout_ms: UInt64 = 5000
+let seconds_per_hour: Int64 = 3600
 let seconds_per_day: Int64 = 86400
-let default_gc_retention_days: Int64 = 30
-let default_gc_retention_seconds: Int64 = default_gc_retention_days * seconds_per_day
+let last_used_resolution_seconds: Int64 = seconds_per_hour
+let default_collection_interval_seconds: Int64 = seconds_per_hour
+let default_unused_retention_seconds: Int64 = 30 * seconds_per_day
+let default_orphan_retention_seconds: Int64 = seconds_per_day
 
 public fn Store.open(
   path: files.Path,
@@ -621,7 +624,7 @@ fn insert_package_dependencies_in_tx(
 
 fn needs_last_used_update(stored_last_used_at: Int64, now: Int64) -> Bool {
   match now.checked_subtract(stored_last_used_at) {
-    Some(elapsed) => elapsed >= seconds_per_day
+    Some(elapsed) => elapsed >= last_used_resolution_seconds
     None => now > stored_last_used_at
   }
 }
@@ -2233,27 +2236,165 @@ fn delete_package_in_tx(
   Ok(Unit)
 }
 
-fn Store.prune_unused_packages(
+public type CompilerExecutable(path: files.Path, length: UInt64, modified_unix_nanoseconds: Int64)
+
+fn proves_absence(error: SystemError) -> Bool {
+  match error {
+    NotFound | NotADirectory => true
+    _ => false
+  }
+}
+
+fn CompilerExecutable.is_unchanged(self) -> Bool
+  uses FileRead
+{
+  match FileRead.metadata(self.path) {
+    Ok(metadata) => metadata.length == self.length
+      && metadata.modified.unix_nanoseconds() == self.modified_unix_nanoseconds
+    Err(error) => !proves_absence(error)
+  }
+}
+
+fn is_removed_directory(path: files.Path) -> Bool
+  uses FileRead
+{
+  if !path.is_absolute() {
+    return false
+  }
+  match FileRead.metadata(path) {
+    Ok(metadata) => !metadata.is_directory()
+    Err(error) => proves_absence(error)
+  }
+}
+
+fn cutoff_before(now: Int64, retention_seconds: Int64) -> Int64 {
+  match now.checked_subtract(retention_seconds) {
+    Some(cutoff) => cutoff
+    None => if retention_seconds > 0 { Int64.minimum } else { Int64.maximum }
+  }
+}
+
+public fn Store.record_compiler_executable(
   mut self,
-  cutoff_timestamp: Int64,
+  compiler_version: String,
+  executable: CompilerExecutable,
+) -> Result[Unit, sqlite.Error]
+  uses RunForever
+{
+  let recorded = query_one_checked(
+    mut self.database,
+    sql: "SELECT 1 FROM compiler_executable WHERE compiler_version = ?1",
+    arguments: [sqlite.Value.Text(value: compiler_version.copy())],
+    read: fn(row) { row_int64(row, column: 0) },
+  )?
+  if recorded is Some(_) {
+    return Ok(Unit)
+  }
+  let _ = mut self.database.execute(
+    "INSERT INTO compiler_executable (compiler_version, path, length, modified_unix_nanoseconds) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (compiler_version) DO NOTHING",
+    arguments: [
+      sqlite.Value.Text(value: compiler_version.copy()),
+      sqlite.Value.Text(value: "${executable.path}"),
+      sqlite.Value.Integer(value: executable.length.to_signed_bits()),
+      sqlite.Value.Integer(value: executable.modified_unix_nanoseconds),
+    ],
+  )?
+  Ok(Unit)
+}
+
+fn Store.list_stale_compiler_versions(mut self) -> Result[Set[String], sqlite.Error]
+  uses FileRead, RunForever
+{
+  let recorded = query_all_checked(
+    mut self.database,
+    sql: "SELECT compiler_version, path, length, modified_unix_nanoseconds FROM compiler_executable",
+    read: fn(row) {
+      let executable = CompilerExecutable(
+        path: files.Path.new(row_text(row, column: 1)?),
+        length: row_uint64(row, column: 2)?,
+        modified_unix_nanoseconds: row_int64(row, column: 3)?,
+      )
+      Ok((row_text(row, column: 0)?, own executable))
+    },
+  )?
+  var stale: Set[String] = Set.with_capacity(recorded.length())
+  for (compiler_version, executable) in recorded {
+    if !executable.is_unchanged() {
+      mut stale.insert(compiler_version.copy())
+    }
+  }
+  Ok(own stale)
+}
+
+fn Store.list_removed_workspace_roots(mut self, used_before: Int64) -> Result[Set[String], sqlite.Error]
+  uses FileRead, RunForever
+{
+  let roots = query_all_checked(
+    mut self.database,
+    sql: "SELECT DISTINCT workspace_root FROM package WHERE workspace_root IS NOT NULL AND last_used_at < ?1",
+    arguments: [sqlite.Value.Integer(value: used_before)],
+    read: fn(row) { row_text(row, column: 0) },
+  )?
+  var removed: Set[String] = Set.with_capacity(roots.length())
+  for root in roots {
+    if is_removed_directory(files.Path.new(root)) {
+      mut removed.insert(root.copy())
+    }
+  }
+  Ok(own removed)
+}
+
+type UnreferencedPackage(
+  package_id: UInt64,
+  compiler_version: String,
+  workspace_root: Option[String],
+  last_used_at: Int64,
+)
+
+fn Store.delete_garbage_packages(
+  mut self,
+  unused_before: Int64,
+  orphaned_before: Int64,
+  stale_compiler_versions: Set[String],
+  removed_workspace_roots: Set[String],
 ) -> Result[UInt64, sqlite.Error]
   uses RunForever
 {
   let deleted_count = mut self.database.write_transaction(fn(transaction) {
     let initial_count = query_package_count_in_tx(mut transaction)?
     while true {
-      let candidates = query_all_checked(
+      let unreferenced = query_all_checked(
         mut transaction,
-        sql: "SELECT id FROM package WHERE last_used_at < ?1 AND id NOT IN (SELECT dependency_id FROM package_dependency)",
-        arguments: [sqlite.Value.Integer(value: cutoff_timestamp)],
-        read: fn(row) { row_uint64(row, column: 0) },
+        sql: "SELECT id, compiler_version, workspace_root, last_used_at FROM package WHERE id NOT IN (SELECT dependency_id FROM package_dependency)",
+        read: fn(row) {
+          Ok(
+            UnreferencedPackage(
+              package_id: row_uint64(row, column: 0)?,
+              compiler_version: row_text(row, column: 1)?,
+              workspace_root: row_optional_text(row, column: 2)?,
+              last_used_at: row_int64(row, column: 3)?,
+            ),
+          )
+        },
       )?
-      if candidates.is_empty() {
+      var has_deleted = false
+      for candidate in unreferenced {
+        let is_orphan = stale_compiler_versions.contains(candidate.compiler_version)
+          || (candidate.workspace_root is Some(root) && removed_workspace_roots.contains(root))
+        if candidate.last_used_at < unused_before || (is_orphan && candidate.last_used_at < orphaned_before) {
+          delete_package_in_tx(mut transaction, candidate.package_id)?
+          has_deleted = true
+        }
+      }
+      if !has_deleted {
         break
       }
-      for package_id in candidates {
-        delete_package_in_tx(mut transaction, package_id)?
-      }
+    }
+    for compiler_version in stale_compiler_versions {
+      let _ = mut transaction.execute(
+        "DELETE FROM compiler_executable WHERE compiler_version = ?1 AND NOT EXISTS (SELECT 1 FROM package WHERE compiler_version = ?1)",
+        arguments: [sqlite.Value.Text(value: compiler_version.copy())],
+      )?
     }
     let remaining_count = query_package_count_in_tx(mut transaction)?
     if initial_count < 0 || remaining_count < 0 || remaining_count > initial_count {
@@ -2267,13 +2408,14 @@ fn Store.prune_unused_packages(
   Ok(deleted_count)
 }
 
-public fn Store.maybe_prune_unused_packages(
+public fn Store.collect_garbage(
   mut self,
   now: Int64,
-  retention_seconds: Int64 = default_gc_retention_seconds,
-  interval_seconds: Int64 = seconds_per_day,
+  interval_seconds: Int64 = default_collection_interval_seconds,
+  unused_retention_seconds: Int64 = default_unused_retention_seconds,
+  orphan_retention_seconds: Int64 = default_orphan_retention_seconds,
 ) -> Result[UInt64, sqlite.Error]
-  uses RunForever
+  uses FileRead, RunForever
 {
   let stored_last_gc = query_one_checked(
     mut self.database,
@@ -2293,11 +2435,15 @@ public fn Store.maybe_prune_unused_packages(
       return Ok(0)
     }
   }
-  let cutoff_timestamp = match now.checked_subtract(retention_seconds) {
-    Some(cutoff) => cutoff
-    None => if retention_seconds > 0 { Int64.minimum } else { Int64.maximum }
-  }
-  let deleted_count = mut self.prune_unused_packages(cutoff_timestamp)?
+  let orphaned_before = cutoff_before(now, retention_seconds: orphan_retention_seconds)
+  let stale_compiler_versions = mut self.list_stale_compiler_versions()?
+  let removed_workspace_roots = mut self.list_removed_workspace_roots(used_before: orphaned_before)?
+  let deleted_count = mut self.delete_garbage_packages(
+    unused_before: cutoff_before(now, retention_seconds: unused_retention_seconds),
+    orphaned_before: orphaned_before,
+    stale_compiler_versions: stale_compiler_versions,
+    removed_workspace_roots: removed_workspace_roots,
+  )?
   mut self.database.write_transaction(fn(transaction) {
     let _ = mut transaction.execute(
       "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
