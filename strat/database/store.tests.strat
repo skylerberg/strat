@@ -1,3 +1,4 @@
+use standard.files
 use standard.serialization
 use standard.sqlite
 use support.language
@@ -71,17 +72,47 @@ fn file_input(
   )
 }
 
+fn delete_unused_packages(store: mut Store, used_before: Int64) -> UInt64
+  uses Panic, RunForever
+{
+  mut store.delete_garbage_packages(
+    unused_before: used_before,
+    orphaned_before: used_before,
+    stale_compiler_versions: Set.with_capacity(0),
+    removed_workspace_roots: Set.with_capacity(0),
+  ).expect("delete unused packages")
+}
+
+fn create_workspaces(roots: List[String])
+  uses FileRead, FileWrite, Panic
+{
+  for root in roots {
+    files.create_directories(files.Path.new(root)).expect("create workspace ${root}")
+  }
+}
+
+fn package_names(store: mut Store) -> List[String]
+  uses Panic, RunForever
+{
+  query_all_checked(
+    mut store.database,
+    sql: "SELECT name FROM package ORDER BY name ASC",
+    read: fn(row) { row_text(row, column: 0) },
+  ).expect("list package names")
+}
+
 fn sync_local(
   store: mut Store,
   name: String,
   workspace_root: String = "/repo",
   dependencies: List[PackageDependency] = [],
   now: Int64 = 100,
+  compiler_version: String = "0.1.0",
 ) -> PackageSyncResult
   uses Panic, RunForever
 {
   mut store.sync_package(
-    compiler_version: "0.1.0",
+    compiler_version: compiler_version,
     workspace_root: workspace_root,
     name: name,
     source_hash: bytes("local:${workspace_root}:${name}"),
@@ -542,7 +573,7 @@ test "published packages share identical content keys across workspaces and sepa
     read: fn(row) { row_int64(row, column: 0) },
   ).expect("query unrefreshed last_used_at") == Some(150)
 
-  let refreshed_time = 150 + seconds_per_day
+  let refreshed_time = 150 + last_used_resolution_seconds
   let lib_refreshed = ensure_shared(
     mut store,
     name: "shared_lib",
@@ -1457,7 +1488,7 @@ test "reverse dependencies and file or declaration deletion cleanup work togethe
   own store.close().expect("close store")
 }
 
-test "prune_unused_packages deletes stale unreferenced chains and retains active references"
+test "collection deletes a chain of unused packages and keeps the dependencies of a used package"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
@@ -1507,7 +1538,7 @@ test "prune_unused_packages deletes stale unreferenced chains and retains active
     ProfileArtifactWrite(package_id: stale_app.package_id, definition_id: stale_main_id, profile: Profile.Development, lowered: bytes("obj"), lowered_hash: bytes("lh")),
   ]).expect("stale artifact")
 
-  assert mut store.prune_unused_packages(cutoff_timestamp: 300).expect("prune") == 2
+  assert delete_unused_packages(mut store, used_before: 300) == 2
   assert query_all_checked(
     mut store.database,
     sql: "SELECT name FROM package ORDER BY name ASC",
@@ -1517,7 +1548,7 @@ test "prune_unused_packages deletes stale unreferenced chains and retains active
   assert mut store.list_declaration_records(stale_app.package_id).expect("stale app empty").is_empty()
   assert mut store.list_declaration_records(stale_lib.package_id).expect("stale lib empty").is_empty()
   assert mut store.list_package_file_stamps(stale_app.package_id).expect("stale files empty").is_empty()
-  assert mut store.prune_unused_packages(cutoff_timestamp: 300).expect("second prune") == 0
+  assert delete_unused_packages(mut store, used_before: 300) == 0
 
   own store.close().expect("close store")
 }
@@ -1797,41 +1828,141 @@ test "list_clean_profile_artifacts includes Prove and NULL declarations and excl
   own store.close().expect("close store")
 }
 
-test "maybe_prune_unused_packages skips within interval and prunes once interval elapses"
+test "collection skips within its interval and collects once the interval elapses"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
-  let stale_one = sync_local(mut store, name: "stale_one", workspace_root: "/ws/stale-1", now: 100)
-  let stale_two = sync_local(mut store, name: "stale_two", workspace_root: "/ws/stale-2", now: 1500)
-  let active = sync_local(mut store, name: "active", workspace_root: "/ws/active", now: 5000)
-  let _ = stale_one
-  let _ = stale_two
-  let _ = active
+  let _ = sync_local(mut store, name: "stale_one", workspace_root: "/ws/stale-1", now: 100)
+  let _ = sync_local(mut store, name: "stale_two", workspace_root: "/ws/stale-2", now: 1500)
+  let _ = sync_local(mut store, name: "active", workspace_root: "/ws/active", now: 5000)
 
-  assert mut store.maybe_prune_unused_packages(
-    now: 2000,
-    retention_seconds: 1000,
-    interval_seconds: 500,
-  ).expect("initial gc") == 1
+  var memory = files.MemoryFiles.new()
+  provide mut memory {
+    create_workspaces(["/ws/stale-1", "/ws/stale-2", "/ws/active"])
+    assert mut store.collect_garbage(
+      now: 2000,
+      interval_seconds: 500,
+      unused_retention_seconds: 1000,
+    ).expect("initial collection") == 1
 
-  assert mut store.maybe_prune_unused_packages(
-    now: 2499,
-    retention_seconds: 500,
-    interval_seconds: 500,
-  ).expect("skipped within interval") == 0
+    assert mut store.collect_garbage(
+      now: 2499,
+      interval_seconds: 500,
+      unused_retention_seconds: 500,
+    ).expect("collection within the interval") == 0
 
-  assert mut store.maybe_prune_unused_packages(
-    now: 2500,
-    retention_seconds: 500,
-    interval_seconds: 500,
-  ).expect("prunes once interval elapses") == 1
+    assert mut store.collect_garbage(
+      now: 2500,
+      interval_seconds: 500,
+      unused_retention_seconds: 500,
+    ).expect("collection after the interval") == 1
+  }
+  assert package_names(mut store) == ["active"]
 
-  let remaining = query_all_checked(
+  own store.close().expect("close store")
+}
+
+test "collection deletes the packages of a removed workspace once the orphan retention passes"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let _ = sync_local(mut store, name: "kept", workspace_root: "/worktrees/kept", now: 100)
+  let _ = sync_local(mut store, name: "removed", workspace_root: "/worktrees/removed", now: 100)
+
+  var memory = files.MemoryFiles.new()
+  provide mut memory {
+    create_workspaces(["/worktrees/kept"])
+    assert mut store.collect_garbage(
+      now: 100 + default_orphan_retention_seconds,
+      interval_seconds: 0,
+    ).expect("collection within the orphan retention") == 0
+    assert mut store.collect_garbage(
+      now: 101 + default_orphan_retention_seconds,
+      interval_seconds: 0,
+    ).expect("collection after the orphan retention") == 1
+  }
+  assert package_names(mut store) == ["kept"]
+
+  own store.close().expect("close store")
+}
+
+test "collection deletes the packages and the record of a compiler whose executable changed"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let _ = sync_local(mut store, name: "current_app", now: 100, compiler_version: "current")
+  let _ = sync_local(mut store, name: "replaced_app", now: 100, compiler_version: "replaced")
+
+  let compiler_path = files.Path.new("/bin/strat")
+  var memory = files.MemoryFiles.new().with_text(compiler_path, contents: "current build")
+  provide mut memory {
+    create_workspaces(["/repo"])
+    let metadata = FileRead.metadata(compiler_path).expect("read the compiler's metadata")
+    mut store.record_compiler_executable(
+      compiler_version: "current",
+      executable: CompilerExecutable(
+        path: compiler_path.copy(),
+        length: metadata.length,
+        modified_unix_nanoseconds: metadata.modified.unix_nanoseconds(),
+      ),
+    ).expect("record the current compiler")
+    mut store.record_compiler_executable(
+      compiler_version: "replaced",
+      executable: CompilerExecutable(
+        path: compiler_path.copy(),
+        length: 0,
+        modified_unix_nanoseconds: metadata.modified.unix_nanoseconds(),
+      ),
+    ).expect("record the replaced compiler")
+    assert mut store.collect_garbage(now: 101 + default_orphan_retention_seconds).expect("collect") == 1
+  }
+  assert package_names(mut store) == ["current_app"]
+  assert query_all_checked(
     mut store.database,
-    sql: "SELECT name FROM package ORDER BY name ASC",
+    sql: "SELECT compiler_version FROM compiler_executable ORDER BY compiler_version ASC",
     read: fn(row) { row_text(row, column: 0) },
-  ).expect("remaining packages")
-  assert remaining == ["active"]
+  ).expect("list compiler executables") == ["current"]
+
+  own store.close().expect("close store")
+}
+
+test "collection keeps the packages of a replaced compiler that a running command still uses"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let _ = sync_local(mut store, name: "app", now: 0, compiler_version: "replaced")
+  let latest_use = last_used_resolution_seconds - 1
+  let _ = sync_local(mut store, name: "app", now: latest_use, compiler_version: "replaced")
+
+  var memory = files.MemoryFiles.new()
+  provide mut memory {
+    create_workspaces(["/repo"])
+    mut store.record_compiler_executable(
+      compiler_version: "replaced",
+      executable: CompilerExecutable(path: files.Path.new("/bin/removed"), length: 1, modified_unix_nanoseconds: 0),
+    ).expect("record the replaced compiler")
+    assert mut store.collect_garbage(now: latest_use).expect("collect") == 0
+  }
+  assert package_names(mut store) == ["app"]
+
+  own store.close().expect("close store")
+}
+
+test "collection returns the pages of a deleted package to the file"
+  uses Panic, RunForever
+{
+  var store = Store.open_memory().expect("open store")
+  let stale = sync_local(mut store, name: "stale", now: 100)
+  let _ = mut store.database.execute(
+    "INSERT INTO file (package_id, file_id, module, path, source_hash, source) VALUES (?1, X'00', 'main', 'main.strat', X'00', hex(zeroblob(65536)))",
+    arguments: [sqlite.Value.Integer(value: stale.package_id.to_signed_bits())],
+  ).expect("insert a file that fills many pages")
+  assert delete_unused_packages(mut store, used_before: 300) == 1
+  assert query_one_checked(
+    mut store.database,
+    sql: "PRAGMA freelist_count",
+    read: fn(row) { row_int64(row, column: 0) },
+  ).expect("count free pages") == Some(0)
 
   own store.close().expect("close store")
 }
@@ -2275,14 +2406,14 @@ test "deleting a declaration deletes its stage rows"
   own store.close().expect("close store")
 }
 
-test "pruning a package deletes its declarations' stage rows"
+test "collecting a package deletes its declarations' stage rows"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
   let stale = sync_local(mut store, name: "stale", now: 100)
   let dead_id = sync_single_declaration(mut store, package_id: stale.package_id, name: "dead")
   make_declaration_clean(mut store, package_id: stale.package_id, definition_id: dead_id, tag: "dead")
-  assert mut store.prune_unused_packages(cutoff_timestamp: 300).expect("prune") == 1
+  assert delete_unused_packages(mut store, used_before: 300) == 1
   expect_table_names(
     "stage tables with a row",
     expected: [],
@@ -2452,14 +2583,14 @@ test "mark_package_seeded records the digest checked by is_package_seeded"
   own store.close().expect("close store")
 }
 
-test "sync_package refreshes last_used_at only after a day when dependencies are unchanged"
+test "sync_package refreshes last_used_at only after the resolution of last use when dependencies are unchanged"
   uses Panic, RunForever
 {
   var store = Store.open_memory().expect("open store")
   let first = sync_local(mut store, name: "app", now: 100)
   assert first.was_created
 
-  let before_refresh = sync_local(mut store, name: "app", now: 100 + seconds_per_day - 1)
+  let before_refresh = sync_local(mut store, name: "app", now: 100 + last_used_resolution_seconds - 1)
   assert !before_refresh.was_created && !before_refresh.dependencies_changed && before_refresh.package_id == first.package_id
   assert query_one_checked(
     mut store.database,
@@ -2468,9 +2599,9 @@ test "sync_package refreshes last_used_at only after a day when dependencies are
     read: fn(row) { row_int64(row, column: 0) },
   ).expect("query unrefreshed local last_used_at") == Some(100)
 
-  let refreshed_time = 100 + seconds_per_day
-  let after_day = sync_local(mut store, name: "app", now: refreshed_time)
-  assert !after_day.was_created && !after_day.dependencies_changed && after_day.package_id == first.package_id
+  let refreshed_time = 100 + last_used_resolution_seconds
+  let refreshed = sync_local(mut store, name: "app", now: refreshed_time)
+  assert !refreshed.was_created && !refreshed.dependencies_changed && refreshed.package_id == first.package_id
   assert query_one_checked(
     mut store.database,
     sql: "SELECT last_used_at FROM package WHERE id = ?1",
