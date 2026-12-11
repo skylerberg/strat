@@ -1456,9 +1456,25 @@ type PreparedCalleePostcondition(
   can_define_function: Bool,
 )
 
+fn is_iterable_element_impl(model: ProgramModel, callee: names.DefinitionId) -> Bool {
+  let Some(member) = model.member_table.find_method_member(model.tables.declaration_table, callee) else {
+    return false
+  }
+  if member.name != "element" {
+    return false
+  }
+  match interface.find_interface(model.tables.interface_table, member.owner) {
+    Some(ImplInterface(impl_interface)) =>
+      names.is_well_known(well_known.Item.Iterable, impl_interface.trait.trait_definition)
+    _ => false
+  }
+}
+
 fn find_reverse_equation_trigger(
   arena: logic.Arena,
+  model: ProgramModel,
   defined_symbols: Set[logic.Symbol],
+  callee: names.DefinitionId,
   full_symbol: logic.Symbol,
   param_vars: List[logic.BoundVariable],
   call_term: logic.Term,
@@ -1467,6 +1483,9 @@ fn find_reverse_equation_trigger(
 ) -> Option[logic.Term]
   uses Panic, RunForever
 {
+  if !is_iterable_element_impl(model, callee) {
+    return None
+  }
   let candidate = match arena.read_term(conclusion) {
     Operation(operator: Equal, arguments) if arguments.length() == 2 =>
       if arguments[0] == call_term {
@@ -1481,7 +1500,7 @@ fn find_reverse_equation_trigger(
   let rhs = candidate?
   let rhs_head = match arena.read_term(rhs) {
     Apply(symbol, ..) => match arena.read_symbol(symbol) {
-      Function(callee, ..) if callee == names.make_well_known_method_id(well_known.Method.IndexAt) => symbol
+      Function(callee: rhs_callee, ..) if rhs_callee == names.make_well_known_method_id(well_known.Method.IndexAt) => symbol
       _ => return None
     }
     _ => return None
@@ -1835,7 +1854,9 @@ fn emit_callee_postconditions(
       )
       if find_reverse_equation_trigger(
         symbols.arena,
+        model: model,
         defined_symbols: defined_symbols,
+        callee: entry.callee,
         full_symbol: entry.full_symbol,
         param_vars: entry.param_vars,
         call_term: entry.call_term,
@@ -3030,6 +3051,7 @@ fn build_law_case_task(
   law: tree.Law,
   proof_definition: Option[names.DefinitionId],
   case_index: Option[UInt64],
+  same_variant: Option[Bool] = None,
 ) -> Option[ir.Task]
   uses Panic, RunForever
 {
@@ -3062,6 +3084,27 @@ fn build_law_case_task(
       mut path.assume(chosen.is_case)
       if symbols.arena.read_term(chosen.is_case) is Is(constructor: chosen_ctor, argument: chosen_arg) {
         mut path.note_constructor(chosen_arg, constructor: chosen_ctor)
+        if same_variant is Some(is_same) && param_terms.length() >= 2 {
+          let first_erased = types.erase_views(param_terms[0].value_type)
+          var other_terms: List[logic.Term] = []
+          var other_tests: List[logic.Term] = []
+          for other_param in param_terms[1..] {
+            if types.erase_views(other_param.value_type) == first_erased {
+              mut other_terms.push(other_param.term)
+              mut other_tests.push(mut symbols.arena.is_constructor(constructor: chosen_ctor, argument: other_param.term))
+            }
+          }
+          if !other_tests.is_empty() {
+            if is_same {
+              for other_term, other_test in other_terms.zip(other_tests) {
+                mut path.assume(other_test)
+                mut path.note_constructor(other_term, constructor: chosen_ctor)
+              }
+            } else {
+              mut path.assume(logic.not(mut symbols.arena, logic.conjunction(mut symbols.arena, other_tests)))
+            }
+          }
+        }
       }
       selected_case_label = chosen.law_case.copy()
     }
@@ -3220,7 +3263,7 @@ fn build_law_tasks(
   if !formula_when_holds(law_scope, model.tables.interface_table, law.states.when) {
     return []
   }
-  let case_count = if law.parameters.length() >= 2 && tree.find_local_name(law.parameters[0].local) is Some(_) {
+  let (case_count, has_fieldless_group) = if law.parameters.length() >= 2 && tree.find_local_name(law.parameters[0].local) is Some(_) {
     let first_type = substitute_type(law_scope, model.tables.interface_table, law.parameters[0].type)
     match encoding.find_constructors(law_scope.home, model.tables.declaration_table, model.tables.interface_table, first_type) {
       Some(constructors) if constructors.length() >= 2 => {
@@ -3236,13 +3279,27 @@ fn build_law_tasks(
           }
         }
         let total = payload_count + (if fieldless_count > 0 { 1 } else { 0 })
-        if total >= 2 { total } else { 0 }
+        if total >= 2 { (total, fieldless_count >= 2) } else { (0, false) }
       }
-      _ => 0
+      _ => (0, false)
     }
   } else {
-    0
+    (0, false)
   }
+  let is_derived_impl = match model.tables.declaration_table.find_declaration(impl_definition) {
+    Some(decl) => decl.is_derived
+    None => false
+  }
+  let split_same_variant = case_count >= 4
+    && proof_definition is None
+    && is_derived_impl
+    && law.parameters.length() >= 2
+    && {
+      let first_type = types.erase_views(substitute_type(law_scope, model.tables.interface_table, law.parameters[0].type))
+      law.parameters[1..].any(fn(param) {
+        types.erase_views(substitute_type(law_scope, model.tables.interface_table, param.type)) == first_type
+      })
+    }
   var tasks: List[ir.Task] = []
   if case_count == 0 {
     if build_law_case_task(
@@ -3254,7 +3311,22 @@ fn build_law_tasks(
     }
   } else {
     for index in 0..case_count {
-      if build_law_case_task(
+      if split_same_variant && !(has_fieldless_group && index == 0) {
+        if build_law_case_task(
+          mut symbols, mut unit_diagnostics, model, default_table, tree_table, graph, disjoint_pairs,
+          impl_definition, inductive_heads, law_scope, bounds, trait_reference, for_type, law, proof_definition,
+          case_index: Some(index), same_variant: Some(true),
+        ) is Some(task) {
+          mut tasks.push(own task)
+        }
+        if build_law_case_task(
+          mut symbols, mut unit_diagnostics, model, default_table, tree_table, graph, disjoint_pairs,
+          impl_definition, inductive_heads, law_scope, bounds, trait_reference, for_type, law, proof_definition,
+          case_index: Some(index), same_variant: Some(false),
+        ) is Some(task) {
+          mut tasks.push(own task)
+        }
+      } else if build_law_case_task(
         mut symbols, mut unit_diagnostics, model, default_table, tree_table, graph, disjoint_pairs,
         impl_definition, inductive_heads, law_scope, bounds, trait_reference, for_type, law, proof_definition,
         case_index: Some(index),
