@@ -1,0 +1,2959 @@
+use prover.diagnostics
+use prover.encoding
+use prover.ir
+use prover.logic
+use prover.size_change
+use prover.tree
+use standard.math
+use standard_library.well_known
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+let order_of_scale_shift: UInt64 = 17
+
+let order_of_base_shift: UInt64 = 16
+
+type CostCheckKind =
+  | ReturnCost
+  | LoopCost(loop_origin: core.Origin, moment: diagnostics.Moment = diagnostics.Moment.AfterIteration)
+
+fn order_of_scaled_bound(arena: mut logic.Arena, bound: logic.Term) -> logic.Term
+  uses Panic
+{
+  let scale = mut arena.integer(math.BigInteger.from(1).shift_left(order_of_scale_shift))
+  logic.multiply(mut arena, left: scale, right: bound)
+}
+
+fn order_of_upper_bound(arena: mut logic.Arena, bound: logic.Term) -> logic.Term
+  uses Panic
+{
+  let base = mut arena.integer(math.BigInteger.from(1).shift_left(order_of_base_shift))
+  logic.add(mut arena, left: order_of_scaled_bound(mut arena, bound), right: base)
+}
+
+fn find_constant_integer_value(
+  interface_table: interface.InterfaceTable,
+  constant: names.DefinitionId,
+) -> Option[math.BigInteger] {
+  match interface_table.find_constant_value(constant) {
+    Known(Integer(number)) => Some(number.copy())
+    _ => None
+  }
+}
+
+fn fold_constant_integer_term(arena: mut logic.Arena, subterm: logic.Term) -> logic.Term
+  uses Panic
+{
+  match arena.read_term(subterm).copy() {
+    Operation(operator, arguments) => match operator {
+      Add if arguments.length() == 2 => match arena.read_term(arguments[0]).copy(), arena.read_term(arguments[1]).copy() {
+        Integer(left), Integer(right) => mut arena.integer(left + right)
+        _, _ => subterm
+      }
+      Subtract if arguments.length() == 2 => match arena.read_term(arguments[0]).copy(), arena.read_term(arguments[1]).copy() {
+        Integer(left), Integer(right) => mut arena.integer(left - right)
+        _, _ => subterm
+      }
+      Multiply if arguments.length() == 2 => match arena.read_term(arguments[0]).copy(), arena.read_term(arguments[1]).copy() {
+        Integer(left), Integer(right) => mut arena.integer(left * right)
+        _, _ => subterm
+      }
+      Negate if arguments.length() == 1 => match arena.read_term(arguments[0]).copy() {
+        Integer(value) => mut arena.integer(-value)
+        _ => subterm
+      }
+      LessEqual if arguments.length() == 2 => match arena.read_term(arguments[0]).copy(), arena.read_term(arguments[1]).copy() {
+        Integer(left), Integer(right) => if left <= right { logic.true_term() } else { logic.false_term() }
+        _, _ => subterm
+      }
+      Less if arguments.length() == 2 => match arena.read_term(arguments[0]).copy(), arena.read_term(arguments[1]).copy() {
+        Integer(left), Integer(right) => if left < right { logic.true_term() } else { logic.false_term() }
+        _, _ => subterm
+      }
+      GreaterEqual if arguments.length() == 2 => match arena.read_term(arguments[0]).copy(), arena.read_term(arguments[1]).copy() {
+        Integer(left), Integer(right) => if left >= right { logic.true_term() } else { logic.false_term() }
+        _, _ => subterm
+      }
+      Greater if arguments.length() == 2 => match arena.read_term(arguments[0]).copy(), arena.read_term(arguments[1]).copy() {
+        Integer(left), Integer(right) => if left > right { logic.true_term() } else { logic.false_term() }
+        _, _ => subterm
+      }
+      Ite if arguments.length() == 3 => {
+        if arguments[0] == logic.true_term() {
+          arguments[1]
+        } else if arguments[0] == logic.false_term() {
+          arguments[2]
+        } else {
+          subterm
+        }
+      }
+      _ => subterm
+    }
+    _ => subterm
+  }
+}
+
+fn substitute_integer_constants(
+  arena: mut logic.Arena,
+  interface_table: interface.InterfaceTable,
+  runs: Map[ir.Evaluation, ir.EvaluationRun],
+  term: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  logic.map_bottom_up(mut arena, term, fn(inner: mut logic.Arena, subterm: logic.Term) {
+    if inner.read_term(subterm) is Symbol(symbol) && inner.read_symbol(symbol) is Constant(constant, ..) {
+      if runs.get(ir.Evaluation.ConstantValue(constant)) is Some(Evaluated(IntegerValue(number))) {
+        return mut inner.integer(number.copy())
+      }
+      if find_constant_integer_value(interface_table, constant) is Some(number) {
+        return mut inner.integer(own number)
+      }
+    }
+    fold_constant_integer_term(mut inner, subterm)
+  })
+}
+
+fn reduce_cost_constants(
+  arena: mut logic.Arena,
+  interface_table: interface.InterfaceTable,
+  runs: Map[ir.Evaluation, ir.EvaluationRun],
+  cost: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let substituted = substitute_integer_constants(mut arena, interface_table, runs, cost)
+  let linear = logic.linearize(mut arena, substituted)
+  var factor = math.BigInteger.zero()
+  for entry in linear.terms {
+    factor = factor.greatest_common_divisor(entry.coefficient)
+  }
+  if factor <= math.BigInteger.from(1) && linear.constant.absolute() <= math.BigInteger.from(1) {
+    return substituted
+  }
+  var reduced_terms: List[logic.LinearTerm] = []
+  for entry in linear.terms {
+    let divided = if factor.is_zero() {
+      entry.coefficient.copy()
+    } else {
+      entry.coefficient / factor
+    }
+    mut reduced_terms.push(logic.LinearTerm(atom: entry.atom, coefficient: own divided))
+  }
+  logic.combine_linear(
+    mut arena,
+    logic.LinearForm(
+      terms: own reduced_terms,
+      constant: math.BigInteger.from(linear.constant.sign()),
+    ),
+  )
+}
+
+fn block_bytes_term(arena: mut logic.Arena, value_type: types.Type) -> logic.Term {
+  let type_id = mut arena.intern_type(value_type)
+  let symbol = mut arena.intern_symbol(logic.SymbolNode.BlockBytes(value_type: type_id, variant: None))
+  mut arena.symbol_term(symbol)
+}
+
+fn metric_least_cost(metric: language.Metric) -> logic.Term {
+  match metric {
+    Time => logic.one_term()
+    Allocations | AllocatedBytes => logic.zero_term()
+  }
+}
+
+fn charge_resource(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  resource: core.Resource,
+  amount: Option[logic.Term],
+)
+  uses Panic
+  ensures path.is_live() == old(path.is_live())
+{
+  if !path.is_live() {
+    return
+  }
+  match amount {
+    Some(known) => mut path.add_cost(mut symbols.arena, resource, delta: known)
+    None => {
+      let unknown = mut symbols.declare_fresh("cost.spent", sort: logic.int_sort())
+      mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: unknown))
+      mut path.add_unbounded_cost(mut symbols.arena, resource, delta: unknown)
+    }
+  }
+}
+
+fn charge_bounded_resource(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  resource: core.Resource,
+  upper_bound: logic.Term,
+)
+  uses Panic
+  ensures path.is_live() == old(path.is_live())
+{
+  if !path.is_live() || upper_bound == logic.zero_term() {
+    return
+  }
+  let bounded = mut symbols.declare_fresh("cost.spent", sort: logic.int_sort())
+  let nonnegative = logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: bounded)
+  let within_limit = logic.less_equal(mut symbols.arena, left: bounded, right: upper_bound)
+  mut path.assume(logic.and(mut symbols.arena, left: nonnegative, right: within_limit))
+  mut path.add_bounded_cost(mut symbols.arena, resource, delta: bounded, upper_bound: upper_bound)
+}
+
+fn charge_atomic_operation(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  metric: language.Metric = language.Metric.Time,
+)
+  uses Panic
+  ensures path.is_live() == old(path.is_live())
+{
+  charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric), amount: Some(logic.one_term()))
+}
+
+fn charge_buffer_allocation(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  element_type: types.Type,
+  count: logic.Term,
+)
+  uses Panic
+  ensures path.is_live() == old(path.is_live())
+{
+  if !path.is_live() {
+    return
+  }
+  let is_nonempty = logic.greater(mut symbols.arena, left: count, right: logic.zero_term())
+  let alloc_count = logic.ite(
+    mut symbols.arena,
+    condition: is_nonempty,
+    then_branch: logic.one_term(),
+    else_branch: logic.zero_term(),
+  )
+  charge_resource(
+    mut symbols,
+    mut path,
+    resource: core.Resource.Metric(metric: language.Metric.Allocations),
+    amount: Some(alloc_count),
+  )
+  let element_bytes = block_bytes_term(mut symbols.arena, element_type)
+  let total_bytes = logic.multiply(mut symbols.arena, left: count, right: element_bytes)
+  let alloc_bytes = logic.ite(
+    mut symbols.arena,
+    condition: is_nonempty,
+    then_branch: total_bytes,
+    else_branch: logic.zero_term(),
+  )
+  charge_resource(
+    mut symbols,
+    mut path,
+    resource: core.Resource.Metric(metric: language.Metric.AllocatedBytes),
+    amount: Some(alloc_bytes),
+  )
+}
+
+fn charge_indirect_variant_allocation(symbols: mut SymbolTable, path: mut Path, value_type: types.Type)
+  uses Panic
+  ensures path.is_live() == old(path.is_live())
+{
+  if !path.is_live() {
+    return
+  }
+  charge_resource(
+    mut symbols,
+    mut path,
+    resource: core.Resource.Metric(metric: language.Metric.Allocations),
+    amount: Some(logic.one_term()),
+  )
+  let variant_bytes = block_bytes_term(mut symbols.arena, value_type)
+  charge_resource(
+    mut symbols,
+    mut path,
+    resource: core.Resource.Metric(metric: language.Metric.AllocatedBytes),
+    amount: Some(variant_bytes),
+  )
+}
+
+fn is_plain_cost_type(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  value_type: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  interface.is_plain(interface_table, bounds, type_value: value_type).unwrap_or(false)
+}
+
+fn find_declared_collection_element(declared: types.Type, erased: types.Type) -> types.Type {
+  match declared {
+    Array(element: declared_element, ..) | Storage(element: declared_element) | Shared(element: declared_element) =>
+      if types.erase_views(declared_element) == erased { declared_element.copy() } else { erased.copy() }
+    Declared(arguments, ..) if !arguments.is_empty() => match arguments[0] {
+      Type(declared_element) if types.erase_views(declared_element) == erased => declared_element.copy()
+      _ => erased.copy()
+    }
+    _ => erased.copy()
+  }
+}
+
+fn find_copy_sequence_model(
+  symbols: mut SymbolTable,
+  model: ProgramModel,
+  scope: TypeScope,
+  value_type: types.Type,
+  value: logic.Term,
+) -> Option[(types.Type, logic.Term)]
+  uses Panic, RunForever
+{
+  let has_buffer_backing = match value_type {
+    Storage(_) | Array(..) => true
+    _ => types.is_well_known(well_known.Item.String, value_type)
+      || types.is_well_known(well_known.Item.List, value_type)
+      || encoding.find_storage_wrapper(
+        scope.source,
+        model.tables.declaration_table,
+        model.tables.interface_table,
+        value_type,
+      ) is Some(_)
+  }
+  if has_buffer_backing {
+    declare_collection_model_term(mut symbols, model.tables, value_type, value)
+  } else {
+    None
+  }
+}
+
+fn lookup_contract(
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  definition: names.DefinitionId,
+) -> Option[view tree.Contract]
+  uses Panic
+  views tree_table
+{
+  tree_table.find_source_contract(
+    model.tables.interface_table,
+    model.tables.declaration_table,
+    model.member_table,
+    definition,
+  )
+}
+
+fn is_structural_cost_trait(trait_definition: names.DefinitionId) -> Bool {
+  names.is_well_known(well_known.Item.Equal, trait_definition)
+    || names.is_well_known(well_known.Item.Hash, trait_definition)
+    || names.is_well_known(well_known.Item.Ordered, trait_definition)
+    || names.is_well_known(well_known.Item.Default, trait_definition)
+}
+
+fn is_structural_trait_method(model: ProgramModel, definition: names.DefinitionId) -> Bool
+  uses Panic
+{
+  match interface.find_implemented_method(
+    model.tables.interface_table,
+    model.tables.declaration_table,
+    model.member_table,
+    definition,
+  ) {
+    Some(impl_method) => match model.member_table.find_method_member(
+      model.tables.declaration_table,
+      impl_method.declared.method_definition,
+    ) {
+      Some(member) => is_structural_cost_trait(member.owner)
+      None => false
+    }
+    None => false
+  }
+}
+
+fn measure_structural_body_allocations(
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  code: tree.Tree,
+) -> Option[UInt64]
+  uses Panic, RunForever
+{
+  if block_may_return(code.body.code) {
+    return None
+  }
+  var scratch_symbols = SymbolTable.create()
+  var scratch_axioms = AxiomQueue.create()
+  var scratch_diagnostics = UnitDiagnostics.create()
+  var scratch_path = Path.create(Store.empty())
+  var scratch_lexical = LexicalScope.empty()
+  for parameter in code.body.parameters {
+    let param_type = substitute_type(scope, model.tables.interface_table, parameter.local_type)
+    let param_term = mut scratch_path.arrive(mut scratch_symbols, label: "cost.param", value_type: param_type)
+    mut scratch_path.bind_local(parameter.local, value_type: param_type, term: param_term)
+  }
+  let entry_val = match scratch_path.view_store() {
+    Some(store) => store.valuation.copy()
+    None => return None
+  }
+  let scratch_spec = BodySpec(
+    scope: scope.copy(),
+    entry: own entry_val,
+    ghosts: empty_ghost_scope(),
+    returns: ReturnTarget.NoReturn,
+    recursion: RecursionSpec(home: scope.home, entry_measures: []),
+    tables: BodyTables(callbacks: [:], lambdas: code.lambdas.copy(), disjoint_pairs: []),
+  )
+  let _ = verify_block(
+    mut scratch_symbols,
+    mut scratch_axioms,
+    mut scratch_diagnostics,
+    mut scratch_path,
+    mut scratch_lexical,
+    model,
+    tree_table,
+    allowed: AllowedCapabilities.none(),
+    body_spec: scratch_spec,
+    active_loop: None,
+    block: code.body.code,
+  )
+  let upper = match scratch_path.view_store() {
+    Some(store) => store.ledger.read_upper(core.Resource.Metric(metric: language.Metric.Allocations))?
+    None => return None
+  }
+  let normalized = logic.normalize_linear(mut scratch_symbols.arena, upper)
+  match scratch_symbols.arena.read_term(normalized).copy() {
+    Integer(count) => match UInt64.try_from(own count) {
+      Ok(allocs) => Some(allocs)
+      Err(_) => None
+    }
+    _ => None
+  }
+}
+
+fn resolve_static_or_bound_method_cost(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  metric: language.Metric,
+  trait_definition: names.DefinitionId,
+  trait_arguments: List[types.Argument],
+  method: names.DefinitionId,
+  self_type: types.Type,
+  depth: UInt64,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  if depth >= 8 {
+    return None
+  }
+  if find_static_impl_bound(
+    mut symbols, mut axioms, model, tree_table, scope, metric,
+    trait_definition, trait_arguments, method, self_type, depth: depth + 1,
+  ) is Some((bound_term, _)) {
+    return Some(bound_term)
+  }
+  let trait_reference = types.make_trait_reference(trait_definition, arguments: trait_arguments.copy())
+  if interface.resolve_evidence(
+    model.tables.interface_table,
+    scope.substitution,
+    self_type,
+    trait_reference,
+    evidence: types.Evidence.Bound,
+  ) is Ok(Bound) {
+    return Some(
+      method_cost_term(
+        mut symbols, mut axioms, model, tree_table, scope, metric,
+        method, trait_arguments, self_type,
+      ),
+    )
+  }
+  None
+}
+
+fn eval_static_cost_bound(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  expr: tree.Expr,
+  depth: UInt64,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  if depth >= 8 {
+    return None
+  }
+  match expr.kind {
+    Constant(Integer(literal_value)) => Some(mut symbols.arena.integer(literal_value.copy()))
+    Copy(inner) => eval_static_cost_bound(mut symbols, mut axioms, model, tree_table, scope, expr: inner, depth: depth + 1)
+    Operator(Convert(value: inner, ..)) => eval_static_cost_bound(mut symbols, mut axioms, model, tree_table, scope, expr: inner, depth: depth + 1)
+    ValueParameter(parameter) => {
+      var visited: List[names.GenericParameter] = []
+      Some(denote_value_parameter(mut symbols.arena, scope.substitution, parameter, mut visited))
+    }
+    Read(place) if place.projections.is_empty() => match place.root {
+      Constant(constant, ..) => match find_constant_integer_value(model.tables.interface_table, constant) {
+        Some(value) => Some(mut symbols.arena.integer(own value))
+        None => None
+      }
+      _ => None
+    }
+    Specification(MethodCost(metric: inner_metric, method_target)) => match method_target.target {
+      TraitMethod(trait: inner_trait, method: inner_method, self_type: inner_self, ..) => {
+        let sub_trait = substitute_trait_in_scope(scope, model.tables.interface_table, inner_trait)
+        let sub_self = types.erase_views(substitute_type(scope, model.tables.interface_table, inner_self))
+        resolve_static_or_bound_method_cost(
+          mut symbols, mut axioms, model, tree_table, scope, metric: inner_metric,
+          trait_definition: sub_trait.trait_definition, trait_arguments: sub_trait.trait_arguments,
+          method: inner_method, self_type: sub_self, depth: depth + 1,
+        )
+      }
+      _ => None
+    }
+    Operator(Operation(operation, arguments, ..)) if operation is Add | Multiply && arguments.length() == 2 => {
+      let left = eval_static_cost_bound(mut symbols, mut axioms, model, tree_table, scope, expr: arguments[0], depth: depth + 1)?
+      let right = eval_static_cost_bound(mut symbols, mut axioms, model, tree_table, scope, expr: arguments[1], depth: depth + 1)?
+      let combined = match operation {
+        Add => logic.add(mut symbols.arena, left, right)
+        _ => logic.multiply(mut symbols.arena, left, right)
+      }
+      Some(logic.normalize_linear(mut symbols.arena, combined))
+    }
+    _ => None
+  }
+}
+
+fn find_static_impl_bound(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  metric: language.Metric,
+  trait_definition: names.DefinitionId,
+  trait_arguments: List[types.Argument],
+  method: names.DefinitionId,
+  self_type: types.Type,
+  depth: UInt64 = 0,
+) -> Option[(logic.Term, Bool)]
+  uses Panic, RunForever
+{
+  if depth >= 8 {
+    return None
+  }
+  let trait_reference = types.make_trait_reference(trait_definition, arguments: trait_arguments.copy())
+  let Ok(resolved_evidence) = interface.resolve_evidence(
+    model.tables.interface_table,
+    scope.substitution,
+    self_type,
+    trait_reference,
+    evidence: types.Evidence.Bound,
+  ) else {
+    return None
+  }
+  let (impl_definition, impl_substitution) = match own resolved_evidence {
+    Impl(impl: definition, substitution) | DerivedForView(viewed_impl: definition, substitution) =>
+      (definition, own substitution)
+    Bound | DerivedForTuple(..) => return None
+  }
+  let impl_method = model.member_table.read_method_of_impl(impl_definition, method)
+  let impl_scope = TypeScope(
+    home: scope.home,
+    source: impl_method,
+    substitution: own impl_substitution,
+    bounds: callee_bounds_of(model.tables.interface_table, impl_method),
+  )
+  if lookup_contract(model, tree_table, impl_method) is Some(contract) {
+    for cost in contract.costs {
+      if !cost.is_expected
+        && cost.resource is Metric(cost_metric)
+        && cost_metric == metric
+        && formula_when_holds(impl_scope, model.tables.interface_table, cost.when)
+      {
+        if eval_static_cost_bound(mut symbols, mut axioms, model, tree_table, scope: impl_scope, expr: cost.bound.formula().value, depth: depth + 1) is Some(raw_bound) {
+          let folded = logic.normalize_linear(mut symbols.arena, raw_bound)
+          return match cost.bound {
+            OrderOf(_) => match symbols.arena.read_term(folded) {
+              Integer(_) => Some((logic.one_term(), false))
+              _ => Some((logic.at_least_zero(mut symbols.arena, folded), false))
+            }
+            AtMost(_) | Exactly(_) => Some((logic.at_least_zero(mut symbols.arena, folded), false))
+          }
+        }
+      }
+    }
+  }
+  if metric is Time
+    && model.tables.declaration_table.read_declaration(impl_definition).is_derived
+    && !size_change.holds_itself(model.tables.interface_table, self_type)
+  {
+    let erased_self = types.erase_views(self_type)
+    if encoding.find_constructors(scope.home, model.tables.declaration_table, model.tables.interface_table, value_type: erased_self) is Some(shapes) {
+      var has_bound = true
+      var symbolic_sum: Option[logic.Term] = None
+      for shape in shapes {
+        for field in shape.fields {
+          let field_type = types.erase_views(field.field_type)
+          if !(field_type is Primitive(_)) && field_type != types.unit_type() {
+            match resolve_static_or_bound_method_cost(
+              mut symbols, mut axioms, model, tree_table, scope, metric,
+              trait_definition, trait_arguments, method, self_type: field_type, depth: depth + 1,
+            ) {
+              Some(field_bound) => if field_bound != logic.one_term() {
+                symbolic_sum = match symbolic_sum {
+                  Some(accumulated) => Some(logic.add(mut symbols.arena, left: accumulated, right: field_bound))
+                  None => Some(field_bound)
+                }
+              }
+              None => {
+                has_bound = false
+                break
+              }
+            }
+          }
+        }
+        if !has_bound {
+          break
+        }
+      }
+      if has_bound {
+        return match symbolic_sum {
+          Some(total) => Some((total, true))
+          None => Some((logic.one_term(), true))
+        }
+      }
+    }
+  }
+  if metric is Allocations
+    && is_structural_cost_trait(trait_definition)
+    && list_recursion_group(model.recursion, definition_id: impl_method).is_empty()
+  {
+    if tree_table.find_source_body(
+      model.tables.interface_table,
+      model.tables.declaration_table,
+      model.member_table,
+      impl_method,
+    ) is Some(body_tree) {
+      if measure_structural_body_allocations(model, tree_table, scope: impl_scope, code: body_tree) is Some(count) {
+        return Some((mut symbols.arena.integer(math.BigInteger.from(count)), false))
+      }
+    }
+  }
+  None
+}
+
+fn method_cost_term(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  metric: language.Metric,
+  method: names.DefinitionId,
+  trait_arguments: List[types.Argument],
+  self_type: types.Type,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let erased_self = types.erase_views(self_type)
+  let member_opt = model.member_table.find_method_member(model.tables.declaration_table, method)
+  if member_opt is Some(member) {
+    if names.is_well_known(well_known.Item.Copyable, member.owner)
+      && is_plain_cost_type(model.tables.interface_table, scope.bounds, erased_self)
+    {
+      return metric_least_cost(metric)
+    }
+  }
+  let static_bound_opt = match member_opt {
+    Some(member) => find_static_impl_bound(
+      mut symbols,
+      mut axioms,
+      model,
+      tree_table,
+      scope,
+      metric,
+      trait_definition: member.owner,
+      trait_arguments: trait_arguments,
+      method: method,
+      self_type: erased_self,
+    )
+    None => None
+  }
+  let least = metric_least_cost(metric)
+  if metric is Time && static_bound_opt is Some((static_bound, is_derived))
+    && (static_bound == least || is_derived)
+  {
+    return static_bound
+  }
+  let interned_args = mut symbols.arena.intern_arguments(trait_arguments)
+  let self_type_id = mut symbols.arena.intern_type(erased_self)
+  let symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.MethodCost(metric, method, trait_arguments: own interned_args, self_type: self_type_id),
+  )
+  let cost_term = mut symbols.arena.symbol_term(symbol)
+  var assumptions: List[logic.Term] = [logic.less_equal(mut symbols.arena, left: least, right: cost_term)]
+  if static_bound_opt is Some((static_bound, _)) {
+    let upper = logic.larger(mut symbols.arena, left: least, right: static_bound)
+    mut assumptions.push(logic.less_equal(mut symbols.arena, left: cost_term, right: upper))
+  }
+  mut axioms.enqueue_method_cost(MethodCostAxiom(symbol, assumptions: own assumptions))
+  cost_term
+}
+
+fn copy_cost_term(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  metric: language.Metric,
+  value_type: types.Type,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  if is_plain_cost_type(model.tables.interface_table, scope.bounds, value_type) {
+    metric_least_cost(metric)
+  } else {
+    method_cost_term(
+      mut symbols,
+      mut axioms,
+      model,
+      tree_table,
+      scope,
+      metric,
+      method: names.make_well_known_method_id(well_known.Method.CopyableCopy),
+      trait_arguments: [],
+      self_type: value_type,
+    )
+  }
+}
+
+fn charge_copy_allocation(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  metric: language.Metric,
+  value_type: types.Type,
+  sequence_model: Option[(types.Type, logic.Term)],
+)
+  uses Panic, RunForever
+  ensures path.is_live() == old(path.is_live())
+{
+  let upper_bound = match sequence_model {
+    Some((element_type, seq_term)) => {
+      let declared_element = find_declared_collection_element(types.strip_view(value_type), erased: element_type)
+      let per_element = copy_cost_term(
+        mut symbols,
+        mut axioms,
+        model,
+        tree_table,
+        scope,
+        metric,
+        value_type: declared_element,
+      )
+      let length = sequence_length_term(mut symbols.arena, element_type, seq_term)
+      let elements_cost = logic.multiply(mut symbols.arena, left: length, right: per_element)
+      let buffer_cost = match metric {
+        Allocations => logic.one_term()
+        AllocatedBytes => logic.multiply(mut symbols.arena, left: length, right: block_bytes_term(mut symbols.arena, element_type))
+        Time => logic.one_term()
+      }
+      logic.add(mut symbols.arena, left: elements_cost, right: buffer_cost)
+    }
+    None => copy_cost_term(
+      mut symbols,
+      mut axioms,
+      model,
+      tree_table,
+      scope,
+      metric,
+      value_type: types.erase_views(value_type),
+    )
+  }
+  charge_bounded_resource(mut symbols, mut path, resource: core.Resource.Metric(metric), upper_bound: upper_bound)
+}
+
+fn charge_copy_metric(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  metric: language.Metric,
+  value_type: types.Type,
+  value: logic.Term,
+)
+  uses Panic, RunForever
+  ensures path.is_live() == old(path.is_live())
+{
+  if !path.is_live() {
+    return
+  }
+  let erased = types.erase_views(value_type)
+  if is_plain_cost_type(model.tables.interface_table, scope.bounds, erased) {
+    return
+  }
+  let sequence_model = find_copy_sequence_model(mut symbols, model, scope, value_type: erased, value: value)
+  match metric {
+    Time => {
+      let time_amount = match sequence_model {
+        Some((element_type, seq_term)) => {
+          let declared_element = find_declared_collection_element(types.strip_view(value_type), erased: element_type)
+          let per_element = copy_cost_term(
+            mut symbols,
+            mut axioms,
+            model,
+            tree_table,
+            scope,
+            metric: language.Metric.Time,
+            value_type: declared_element,
+          )
+          let length = sequence_length_term(mut symbols.arena, element_type, seq_term)
+          logic.add(mut symbols.arena, left: logic.multiply(mut symbols.arena, left: length, right: per_element), right: logic.one_term())
+        }
+        None => logic.add(
+          mut symbols.arena,
+          left: copy_cost_term(mut symbols, mut axioms, model, tree_table, scope, metric: language.Metric.Time, value_type: erased),
+          right: logic.one_term(),
+        )
+      }
+      charge_resource(mut symbols, mut path, resource: core.Resource.Metric(metric: language.Metric.Time), amount: Some(time_amount))
+    }
+    Allocations | AllocatedBytes => charge_copy_allocation(
+      mut symbols,
+      mut axioms,
+      mut path,
+      model,
+      tree_table,
+      scope,
+      metric: metric,
+      value_type: value_type,
+      sequence_model: sequence_model,
+    )
+  }
+}
+
+fn charge_copy(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  value_type: types.Type,
+  value: logic.Term,
+)
+  uses Panic, RunForever
+  ensures path.is_live() == old(path.is_live())
+{
+  charge_copy_metric(mut symbols, mut axioms, mut path, model, tree_table, scope, metric: language.Metric.Time, value_type: value_type, value: value)
+  charge_copy_metric(mut symbols, mut axioms, mut path, model, tree_table, scope, metric: language.Metric.Allocations, value_type: value_type, value: value)
+  charge_copy_metric(mut symbols, mut axioms, mut path, model, tree_table, scope, metric: language.Metric.AllocatedBytes, value_type: value_type, value: value)
+}
+
+fn formula_mentions_result(formula: tree.Formula) -> Bool {
+  var mentions_result = false
+  tree.iter_formula_exprs(formula, fn(expr) modifies mentions_result {
+    if expr.kind is Specification(Result) {
+      mentions_result = true
+    }
+  })
+  mentions_result
+}
+
+fn bind_call_env(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  model: ProgramModel,
+  scope: TypeScope,
+  clause_source: names.DefinitionId,
+  clause_substitution: types.Substitution,
+  contract: tree.Contract,
+  arg_terms: List[(types.Type, logic.Term)],
+) -> SpecEnv
+  uses Panic, RunForever
+{
+  let call_scope = TypeScope(
+    home: scope.home,
+    source: clause_source,
+    substitution: clause_substitution.copy(),
+    bounds: scope.bounds.copy(),
+  )
+  var call_valuation = Valuation.empty()
+  let arg_offset = parameter_alignment_offset(contract.parameters, arg_terms.length())
+  let available = if arg_terms.length() >= arg_offset { arg_terms.length() - arg_offset } else { 0 }
+  let limit = if contract.parameters.length() < available { contract.parameters.length() } else { available }
+  for index in 0..limit {
+    let parameter = contract.parameters[index]
+    let (arg_type, arg_term) = arg_terms[index + arg_offset]
+    mut call_valuation.bind_local(parameter.local, value_type: arg_type, term: arg_term)
+  }
+  if contract.costs.any(fn(cost) { formula_mentions_result(cost.bound.formula()) }) {
+    if find_signature_in_interface(model.tables.interface_table, clause_source) is Some(signature) {
+      let result_type = types.erase_views(
+        substitute_declared_type(clause_substitution, model.tables.interface_table, call_scope.bounds, signature.output),
+      )
+      let result_term = mut path.arrive(mut symbols, label: "call.result", value_type: result_type)
+      mut call_valuation.set_result(Some(encoding.TypedTerm(value_type: own result_type, term: result_term)))
+    }
+  }
+  SpecEnv.at(scope: call_scope, valuation: call_valuation, ghosts: empty_ghost_scope())
+}
+
+fn bound_priority(bound: tree.Bound) -> UInt64 {
+  match bound {
+    Exactly(_) => 0
+    AtMost(_) => 1
+    OrderOf(_) => 2
+  }
+}
+
+fn charge_cost_relation(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  resource: core.Resource,
+  relation: CostBoundRelation,
+  bound_term: logic.Term,
+  unit_bound_term: logic.Term,
+  is_recursive: Bool,
+  is_loop_summary: Bool = false,
+  potential_credit: logic.Term = logic.zero_term(),
+)
+  uses Panic
+  ensures path.is_live() == old(path.is_live())
+{
+  if !path.is_live() {
+    return
+  }
+  match relation {
+    OrderOfBound => {
+      let base_unit = if is_recursive && is_loop_summary {
+        logic.at_least_zero(mut symbols.arena, order_of_scaled_bound(mut symbols.arena, bound_term))
+      } else if is_recursive {
+        let nonneg = logic.at_least_zero(mut symbols.arena, order_of_upper_bound(mut symbols.arena, bound_term))
+        if resource is Metric(Time) {
+          logic.add(mut symbols.arena, left: nonneg, right: logic.one_term())
+        } else {
+          nonneg
+        }
+      } else {
+        unit_bound_term
+      }
+      let unit_amount = if potential_credit == logic.zero_term() {
+        base_unit
+      } else {
+        logic.add(mut symbols.arena, left: base_unit, right: potential_credit)
+      }
+      let exact_unknown = mut symbols.declare_fresh("cost.spent", sort: logic.int_sort())
+      mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: exact_unknown))
+      mut path.add_asymptotic_cost(
+        mut symbols.arena,
+        resource,
+        exact_delta: exact_unknown,
+        unit_delta: unit_amount,
+        upper_bound: None,
+        unit_upper_bound: Some(unit_amount),
+      )
+    }
+    AtMostBound => {
+      let nonneg = logic.at_least_zero(mut symbols.arena, bound_term)
+      if nonneg == logic.zero_term() && potential_credit == logic.zero_term() {
+        return
+      }
+      let bounded = mut symbols.declare_fresh("cost.spent", sort: logic.int_sort())
+      let limit = if potential_credit == logic.zero_term() {
+        nonneg
+      } else {
+        logic.add(mut symbols.arena, left: nonneg, right: potential_credit)
+      }
+      let nonnegative = logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: bounded)
+      let within_limit = logic.less_equal(mut symbols.arena, left: bounded, right: limit)
+      mut path.assume(logic.and(mut symbols.arena, left: nonnegative, right: within_limit))
+      let base_unit = if is_recursive { nonneg } else { unit_bound_term }
+      let unit_amount = if potential_credit == logic.zero_term() {
+        base_unit
+      } else {
+        logic.add(mut symbols.arena, left: base_unit, right: potential_credit)
+      }
+      mut path.add_asymptotic_cost(
+        mut symbols.arena,
+        resource,
+        exact_delta: bounded,
+        unit_delta: unit_amount,
+        upper_bound: Some(limit),
+        unit_upper_bound: Some(unit_amount),
+      )
+    }
+    ExactBound => {
+      let nonneg = logic.at_least_zero(mut symbols.arena, bound_term)
+      let exact_amount = if potential_credit == logic.zero_term() {
+        nonneg
+      } else {
+        logic.add(mut symbols.arena, left: nonneg, right: potential_credit)
+      }
+      let base_unit = if is_recursive { nonneg } else { unit_bound_term }
+      let unit_amount = if potential_credit == logic.zero_term() {
+        base_unit
+      } else {
+        logic.add(mut symbols.arena, left: base_unit, right: potential_credit)
+      }
+      mut path.add_asymptotic_cost(
+        mut symbols.arena,
+        resource,
+        exact_delta: exact_amount,
+        unit_delta: unit_amount,
+        upper_bound: Some(exact_amount),
+        unit_upper_bound: Some(unit_amount),
+      )
+    }
+  }
+}
+
+fn charge_bound_kind(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  model: ProgramModel,
+  resource: core.Resource,
+  bound: tree.Bound,
+  bound_term: logic.Term,
+  is_recursive: Bool,
+  is_loop_summary: Bool = false,
+  potential_credit: logic.Term = logic.zero_term(),
+)
+  uses Panic, RunForever
+{
+  let reduced = logic.at_least_zero(mut symbols.arena, reduce_cost_constants(mut symbols.arena, model.tables.interface_table, model.runs, bound_term))
+  let (relation, unit_bound_term) = match bound {
+    OrderOf(_) => (CostBoundRelation.OrderOfBound, logic.add(mut symbols.arena, left: reduced, right: logic.one_term()))
+    AtMost(_) => (CostBoundRelation.AtMostBound, reduced)
+    Exactly(_) => (CostBoundRelation.ExactBound, reduced)
+  }
+  charge_cost_relation(mut symbols, mut path, resource, relation, bound_term, unit_bound_term, is_recursive, is_loop_summary, potential_credit)
+}
+
+fn charge_type_cost_bound(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  resource: core.Resource,
+  bound: types.CostBound,
+  is_recursive: Bool,
+)
+  uses Panic
+  ensures path.is_live() == old(path.is_live())
+{
+  let (relation, bound_term, unit_bound_term) = match bound {
+    OrderOf => (CostBoundRelation.OrderOfBound, logic.one_term(), logic.one_term())
+    NoMoreThan(limit) => {
+      let term = mut symbols.arena.integer(limit.copy())
+      let nonneg = logic.at_least_zero(mut symbols.arena, term)
+      (CostBoundRelation.AtMostBound, term, if limit.sign() <= 0 { nonneg } else { logic.one_term() })
+    }
+    ExactlyCost(limit) => {
+      let term = mut symbols.arena.integer(limit.copy())
+      let nonneg = logic.at_least_zero(mut symbols.arena, term)
+      (CostBoundRelation.ExactBound, term, if limit.sign() <= 0 { nonneg } else { logic.one_term() })
+    }
+  }
+  charge_cost_relation(mut symbols, mut path, resource, relation, bound_term, unit_bound_term, is_recursive)
+}
+
+fn select_and_denote_contract_cost(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  clauses: List[(names.DefinitionId, types.Substitution)],
+  arg_terms: List[(types.Type, logic.Term)],
+  matches_resource: (fn(tree.Contract, core.Resource) -> Bool uses generic Granted),
+  result_typed: Option[encoding.TypedTerm] = None,
+  prefer_amortized: Bool = false,
+) -> Option[(tree.Bound, logic.Term, Bool)]
+  uses Panic, RunForever, generic Granted
+{
+  var chosen: Option[(names.DefinitionId, types.Substitution, tree.Contract, List[tree.Cost])] = None
+  for entry in clauses {
+    let (clause_source, clause_substitution) = entry
+    let Some(contract) = lookup_contract(model, tree_table, clause_source) else {
+      continue
+    }
+    let call_scope = TypeScope(
+      home: scope.home,
+      source: clause_source,
+      substitution: clause_substitution.copy(),
+      bounds: scope.bounds.copy(),
+    )
+    var best_priority: Option[UInt64] = None
+    var best_costs: List[tree.Cost] = []
+    for cost in contract.costs {
+      if matches_resource(contract, cost.resource)
+        && formula_when_holds(call_scope, model.tables.interface_table, cost.when)
+      {
+        let prio = bound_priority(cost.bound)
+        match best_priority {
+          None => {
+            best_priority = Some(prio)
+            best_costs = [cost.copy()]
+          }
+          Some(previous) if prio < previous => {
+            best_priority = Some(prio)
+            best_costs = [cost.copy()]
+          }
+          Some(previous) if prio == previous => mut best_costs.push(cost.copy())
+          Some(_) => {}
+        }
+      }
+    }
+    if prefer_amortized {
+      let amortized_only = best_costs.filter(fn(cost) { cost.is_amortized })
+      if !amortized_only.is_empty() {
+        best_costs = own amortized_only
+      }
+    }
+    if !best_costs.is_empty() {
+      chosen = Some((clause_source, clause_substitution.copy(), contract.copy(), own best_costs))
+      break
+    }
+  }
+  let Some((clause_source, clause_substitution, contract, chosen_costs)) = own chosen else {
+    return None
+  }
+  var call_env = bind_call_env(
+    mut symbols,
+    mut path,
+    model,
+    scope,
+    clause_source,
+    clause_substitution,
+    contract,
+    arg_terms,
+  )
+  if result_typed is Some(typed_result) {
+    mut call_env.current.set_result(Some(typed_result.copy()))
+  }
+  var bound_terms: List[logic.Term] = List.with_capacity(chosen_costs.length())
+  for chosen_cost in chosen_costs {
+    mut bound_terms.push(
+      denote_formula(
+        mut symbols,
+        mut axioms,
+        model,
+        env: call_env,
+        formula: chosen_cost.bound.formula(),
+      ).emit(mut symbols, mut path),
+    )
+  }
+  if chosen_costs.is_empty() || bound_terms.is_empty() {
+    return None
+  }
+  let first_bound = chosen_costs[0].bound.copy()
+  let is_amortized = chosen_costs.all(fn(cost) { cost.is_amortized })
+  if bound_terms.length() == 1 {
+    return Some((own first_bound, bound_terms[0], is_amortized))
+  }
+  if first_bound is OrderOf(_) | AtMost(_) {
+    let call_bound = mut symbols.declare_fresh("cost.bound", sort: logic.int_sort())
+    mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: call_bound))
+    var seen_products: Set[logic.Term] = Set.with_capacity(4)
+    var product_facts: List[logic.Term] = []
+    for term in bound_terms {
+      let expanded = expand_cost_products(mut symbols.arena, term)
+      collect_nonlinear_product_facts(mut symbols.arena, expanded, mut seen_products, mut product_facts)
+      let nonneg = logic.at_least_zero(mut symbols.arena, expanded)
+      mut path.assume(logic.less_equal(mut symbols.arena, left: call_bound, right: nonneg))
+    }
+    for fact in product_facts {
+      mut path.assume(fact)
+    }
+    return Some((own first_bound, call_bound, is_amortized))
+  }
+  var combined_term = bound_terms[0]
+  for term in bound_terms[1..] {
+    combined_term = logic.smaller(mut symbols.arena, left: combined_term, right: term)
+  }
+  Some((own first_bound, combined_term, is_amortized))
+}
+
+fn extract_trait_method_self(
+  model: ProgramModel,
+  method: names.DefinitionId,
+  trait_substitution: types.Substitution,
+) -> Option[(List[types.Argument], types.Type)]
+  uses Panic
+{
+  let Some(member) = model.member_table.find_method_member(model.tables.declaration_table, method) else {
+    return None
+  }
+  let trait_definition = member.owner
+  let Some(self_arg) = types.find_argument(types.make_self_parameter(trait_definition), trait_substitution) else {
+    return None
+  }
+  let self_type = match self_arg {
+    Type(self_type) => self_type.copy()
+    Value(_) => return None
+  }
+  let trait_interface = interface.read_trait_interface(model.tables.interface_table, trait_definition)
+  var trait_arguments: List[types.Argument] = []
+  for generic in trait_interface.trait_generics {
+    if types.find_argument(generic.generic, trait_substitution) is Some(argument) {
+      mut trait_arguments.push(argument.copy())
+    }
+  }
+  Some((own trait_arguments, own self_type))
+}
+
+fn find_matching_caller_function_locals(valuation: Valuation, callee_term: logic.Term) -> List[core.Local] {
+  var locals: List[core.Local] = []
+  for key, bound in valuation.bindings {
+    if key is Program(local) && bound.term == callee_term && bound.value_type is Function(_) {
+      mut locals.push(local.copy())
+    }
+  }
+  locals
+}
+
+fn find_innermost_provider(
+  providers: List[ActiveProvider],
+  depth: UInt64,
+  capability: names.DefinitionId,
+) -> Option[UInt64]
+  requires depth <= providers.length()
+  ensures match result {
+    Some(index) => index < depth
+    None => true
+  }
+{
+  var cursor = depth
+  while cursor > 0
+    invariant cursor <= depth && cursor <= providers.length()
+    decreases cursor
+  {
+    cursor -= 1
+    if providers[cursor].capability == capability {
+      return Some(cursor)
+    }
+  }
+  None
+}
+
+fn collect_outer_capabilities(
+  providers: List[ActiveProvider],
+  depth: UInt64,
+  uses_set: types.CapabilitySet,
+  reached: mut Set[names.DefinitionId],
+)
+  requires depth <= providers.length()
+  decreases depth
+{
+  for item in types.list_uses(uses_set) {
+    if item.base is Capability(cap_def) {
+      match find_innermost_provider(providers, depth, capability: cap_def) {
+        Some(provider_index) => collect_outer_capabilities(
+          providers,
+          depth: provider_index,
+          uses_set: providers[provider_index].impl_uses,
+          reached: mut reached,
+        )
+        None => mut reached.insert(cap_def)
+      }
+    }
+  }
+}
+
+fn charge_provided_capability_uses(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  providers: List[ActiveProvider],
+  provider_index: UInt64,
+)
+  uses Panic
+  requires provider_index < providers.length()
+  ensures path.is_live() == old(path.is_live())
+{
+  var outer_caps: Set[names.DefinitionId] = Set.with_capacity(2)
+  collect_outer_capabilities(
+    providers,
+    depth: provider_index,
+    uses_set: providers[provider_index].impl_uses,
+    reached: mut outer_caps,
+  )
+  for outer_cap in outer_caps
+    invariant path.is_live() == old(path.is_live())
+  {
+    charge_resource(
+      mut symbols,
+      mut path,
+      resource: core.Resource.Calls(target: core.CallsTarget.Capability(capability: outer_cap)),
+      amount: None,
+    )
+  }
+}
+
+fn compute_call_potential_credit(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  arg_terms: List[(types.Type, logic.Term)],
+  post_arg_terms: List[(types.Type, logic.Term)],
+  amortized_mut_indices: List[UInt64],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  if amortized_mut_indices.is_empty() {
+    return logic.zero_term()
+  }
+  var before_total = logic.zero_term()
+  var after_total = logic.zero_term()
+  for index in amortized_mut_indices {
+    if index >= arg_terms.length() || index >= post_arg_terms.length() {
+      continue
+    }
+    let (pre_type, pre_term) = arg_terms[index]
+    let (post_type, post_term) = post_arg_terms[index]
+    let pre_pot = eval_potential(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type: pre_type, term: pre_term)
+    let post_pot = eval_potential(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type: post_type, term: post_term)
+    before_total = logic.add(mut symbols.arena, left: before_total, right: pre_pot)
+    after_total = logic.add(mut symbols.arena, left: after_total, right: post_pot)
+  }
+  logic.normalize_linear(mut symbols.arena, logic.subtract(mut symbols.arena, left: before_total, right: after_total))
+}
+
+fn charge_direct_call(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  providers: List[ActiveProvider],
+  resolved: ResolvedCall,
+  arg_terms: List[(types.Type, logic.Term)],
+  post_arg_terms: List[(types.Type, logic.Term)] = [],
+  amortized_mut_indices: List[UInt64] = [],
+  passes_recursive_lambda: Bool = false,
+  captured_function_locals: List[core.Local] = [],
+  result_typed: Option[encoding.TypedTerm] = None,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() {
+    return
+  }
+  let called_capability = if is_capability_method(model.tables.declaration_table, resolved.callee) {
+    match model.tables.declaration_table.find_declaration(resolved.callee) {
+      Some(declaration) => match declaration.container {
+        Some(container_id) =>
+          if model.tables.declaration_table.find_kind(container_id) is Some(Capability) {
+            Some(container_id)
+          } else {
+            None
+          }
+        None => None
+      }
+      None => None
+    }
+  } else {
+    None
+  }
+  if called_capability is Some(cap_id) {
+    match find_innermost_provider(providers, depth: providers.length(), capability: cap_id) {
+      Some(provider_index) => charge_provided_capability_uses(mut symbols, mut path, providers, provider_index)
+      None => charge_resource(
+        mut symbols,
+        mut path,
+        resource: core.Resource.Calls(target: core.CallsTarget.CapabilityMethod(capability: cap_id, method: resolved.callee)),
+        amount: Some(logic.one_term()),
+      )
+    }
+  }
+  let is_recursive = is_in_same_recursion_group(model.recursion, first: scope.home, second: resolved.callee)
+  for metric in language.Metric.all() {
+    let metric_resource = core.Resource.Metric(metric)
+    if passes_recursive_lambda && metric is Time {
+      charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
+      continue
+    }
+    match select_and_denote_contract_cost(
+      mut symbols,
+      mut axioms,
+      mut path,
+      model,
+      tree_table,
+      scope,
+      resolved.clauses,
+      arg_terms,
+      fn(_, resource) { resource is Metric(cost_metric) && cost_metric == metric },
+      result_typed: result_typed,
+      prefer_amortized: !amortized_mut_indices.is_empty() && metric is Time,
+    ) {
+      Some((bound, bound_term, is_amortized)) => {
+        let potential_credit = if is_amortized && metric is Time {
+          compute_call_potential_credit(
+            mut symbols, mut axioms, mut path, model, tree_table, scope,
+            arg_terms, post_arg_terms, amortized_mut_indices,
+          )
+        } else {
+          logic.zero_term()
+        }
+        charge_bound_kind(
+          mut symbols,
+          mut path,
+          model,
+          resource: metric_resource,
+          bound: bound,
+          bound_term: bound_term,
+          is_recursive: is_recursive,
+          potential_credit: potential_credit,
+        )
+      }
+      None => {
+        var signature_bound: Option[types.CostBound] = None
+        if interface.find_signature(
+          model.tables.interface_table,
+          model.tables.declaration_table,
+          model.member_table,
+          resolved.callee,
+        ) is Some(signature) {
+          for sig_cost in signature.costs {
+            if sig_cost.resource is Metric(sig_metric) && sig_metric == metric {
+              signature_bound = Some(sig_cost.bound.copy())
+              break
+            }
+          }
+        }
+        match own signature_bound {
+          Some(sig_bound) => charge_type_cost_bound(
+            mut symbols,
+            mut path,
+            resource: metric_resource,
+            bound: sig_bound,
+            is_recursive: is_recursive,
+          )
+          None => {
+            var handled_structural_allocations = false
+            if metric is Allocations && !is_recursive && is_structural_trait_method(model, resolved.callee) {
+              if tree_table.find_source_body(
+                model.tables.interface_table,
+                model.tables.declaration_table,
+                model.member_table,
+                resolved.callee,
+              ) is Some(body_tree) {
+                let callee_scope = TypeScope(
+                  home: scope.home,
+                  source: resolved.callee,
+                  substitution: resolved.substitution.copy(),
+                  bounds: callee_bounds_of(model.tables.interface_table, resolved.callee),
+                )
+                if measure_structural_body_allocations(model, tree_table, scope: callee_scope, code: body_tree) is Some(alloc_count) {
+                  let count_term = mut symbols.arena.integer(math.BigInteger.from(alloc_count))
+                  charge_bounded_resource(mut symbols, mut path, resource: metric_resource, upper_bound: count_term)
+                  handled_structural_allocations = true
+                }
+              }
+            }
+            if !handled_structural_allocations {
+              match resolved.trait_method {
+                Some((method_id, _)) if names.is_well_known_method(well_known.Method.CopyableCopy, method_id)
+                  && arg_terms.length() == 1 =>
+                {
+                  let (copy_type, copy_term) = arg_terms[0]
+                  charge_copy_metric(
+                    mut symbols, mut axioms, mut path, model, tree_table, scope,
+                    metric: metric, value_type: copy_type, value: copy_term,
+                  )
+                }
+                Some((method_id, trait_sub)) => match extract_trait_method_self(model, method_id, trait_sub) {
+                  Some((trait_arguments, self_type)) => {
+                    let cost_term = method_cost_term(
+                      mut symbols,
+                      mut axioms,
+                      model,
+                      tree_table,
+                      scope,
+                      metric,
+                      method: method_id,
+                      trait_arguments: trait_arguments,
+                      self_type: self_type,
+                    )
+                    match metric {
+                      Time => charge_resource(mut symbols, mut path, resource: metric_resource, amount: Some(cost_term))
+                      Allocations | AllocatedBytes =>
+                        charge_bounded_resource(mut symbols, mut path, resource: metric_resource, upper_bound: cost_term)
+                    }
+                  }
+                  None => charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
+                }
+                None => charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  for use_item in types.list_uses(resolved.uses) {
+    if use_item.base is Capability(cap_def) {
+      let is_own_cap_method = match called_capability {
+        Some(direct_cap) => direct_cap == cap_def
+        None => false
+      }
+      if is_own_cap_method {
+        continue
+      }
+      if find_innermost_provider(providers, depth: providers.length(), capability: cap_def) is Some(provider_index) {
+        charge_provided_capability_uses(mut symbols, mut path, providers, provider_index)
+        continue
+      }
+      let cap_resource = core.Resource.Calls(target: core.CallsTarget.Capability(capability: cap_def))
+      match select_and_denote_contract_cost(
+        mut symbols,
+        mut axioms,
+        mut path,
+        model,
+        tree_table,
+        scope,
+        resolved.clauses,
+        arg_terms,
+        fn(_, resource) { resource == cap_resource },
+      ) {
+        Some((bound, bound_term, _)) => charge_bound_kind(
+          mut symbols,
+          mut path,
+          model,
+          resource: cap_resource,
+          bound: bound,
+          bound_term: bound_term,
+          is_recursive: is_recursive,
+        )
+        None => {
+          var stated_methods: List[names.DefinitionId] = []
+          for entry in resolved.clauses {
+            let (clause_source, _) = entry
+            if lookup_contract(model, tree_table, clause_source) is Some(contract) {
+              for cost in contract.costs {
+                if !cost.is_expected && cost.resource is Calls(CapabilityMethod(capability: cost_cap, method)) && cost_cap == cap_def {
+                  if !stated_methods.contains(method) {
+                    mut stated_methods.push(method)
+                  }
+                }
+              }
+            }
+          }
+          if stated_methods.is_empty() {
+            charge_resource(mut symbols, mut path, resource: cap_resource, amount: None)
+          } else {
+            for method_id in stated_methods {
+              let method_res = core.Resource.Calls(
+                target: core.CallsTarget.CapabilityMethod(capability: cap_def, method: method_id),
+              )
+              if select_and_denote_contract_cost(
+                mut symbols,
+                mut axioms,
+                mut path,
+                model,
+                tree_table,
+                scope,
+                resolved.clauses,
+                arg_terms,
+                fn(_, resource) { resource == method_res },
+              ) is Some((bound, bound_term, _)) {
+                charge_bound_kind(
+                  mut symbols,
+                  mut path,
+                  model,
+                  resource: method_res,
+                  bound: bound,
+                  bound_term: bound_term,
+                  is_recursive: is_recursive,
+                )
+              } else {
+                charge_resource(mut symbols, mut path, resource: method_res, amount: None)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  var caller_function_args: List[(UInt64, List[core.Local])] = []
+  if path.view_store() is Some(store) {
+    for arg_index, arg_pair in arg_terms.enumerate() {
+      let (arg_type, arg_term) = arg_pair
+      if arg_type is Function(_) {
+        let caller_locals = find_matching_caller_function_locals(store.valuation, callee_term: arg_term)
+        if !caller_locals.is_empty() {
+          mut caller_function_args.push((arg_index, own caller_locals))
+        }
+      }
+    }
+  }
+  for entry in own caller_function_args {
+    let (arg_index, caller_locals) = own entry
+    let param_cost = select_and_denote_contract_cost(
+      mut symbols,
+      mut axioms,
+      mut path,
+      model,
+      tree_table,
+      scope,
+      resolved.clauses,
+      arg_terms,
+      fn(contract, resource) {
+        arg_index < contract.parameters.length()
+          && resource is Calls(FunctionParameter(local))
+          && local == contract.parameters[arg_index].local
+      },
+    )
+    for caller_local in caller_locals {
+      let caller_resource = core.Resource.Calls(
+        target: core.CallsTarget.FunctionParameter(local: caller_local.copy()),
+      )
+      match param_cost {
+        Some((bound, bound_term, _)) => charge_bound_kind(
+          mut symbols,
+          mut path,
+          model,
+          resource: caller_resource,
+          bound: bound,
+          bound_term: bound_term,
+          is_recursive: is_recursive,
+        )
+        None => charge_resource(mut symbols, mut path, resource: caller_resource, amount: None)
+      }
+    }
+  }
+  for captured_local in captured_function_locals {
+    charge_resource(
+      mut symbols,
+      mut path,
+      resource: core.Resource.Calls(target: core.CallsTarget.FunctionParameter(local: captured_local.copy())),
+      amount: None,
+    )
+  }
+}
+
+fn charge_indirect_call(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  providers: List[ActiveProvider],
+  function_type: types.FunctionType,
+  callee_term: logic.Term,
+  passes_recursive_lambda: Bool = false,
+  captured_function_locals: List[core.Local] = [],
+)
+  uses Panic
+  ensures path.is_live() == old(path.is_live())
+{
+  let fn_sort = encoding.sort_of(mut symbols.arena, types.Type.Function(function_type: function_type.copy()))
+  let (caller_locals, alias_candidates) = match path.view_store() {
+    Some(store) => {
+      let direct = find_matching_caller_function_locals(store.valuation, callee_term)
+      var aliases: List[(core.Local, logic.Term)] = []
+      for key, bound in store.valuation.bindings {
+        if key is Program(local) && bound.value_type is Function(_) && !direct.contains(local) {
+          if encoding.sort_of(mut symbols.arena, bound.value_type) == fn_sort {
+            mut aliases.push((local.copy(), bound.term))
+          }
+        }
+      }
+      (own direct, own aliases)
+    }
+    None => return
+  }
+  for metric in language.Metric.all()
+    invariant path.is_live()
+  {
+    let metric_resource = core.Resource.Metric(metric)
+    if passes_recursive_lambda && metric is Time {
+      charge_resource(mut symbols, mut path, resource: metric_resource, amount: None)
+      continue
+    }
+    var stated_bound: Option[types.CostBound] = None
+    for cost in function_type.costs {
+      if cost.resource is Metric(cost_metric) && cost_metric == metric {
+        stated_bound = Some(cost.bound.copy())
+        break
+      }
+    }
+    let callback_symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.CallbackCost(metric, sort: fn_sort))
+    let callback_cost = mut symbols.arena.apply(symbol: callback_symbol, arguments: [callee_term])
+    mut path.assume(logic.less_equal(mut symbols.arena, left: metric_least_cost(metric), right: callback_cost))
+    match own stated_bound {
+      Some(OrderOf) => {
+        if metric is Time {
+          mut path.assume(logic.less_equal(mut symbols.arena, left: callback_cost, right: logic.one_term()))
+        }
+        charge_type_cost_bound(mut symbols, mut path, resource: metric_resource, bound: types.CostBound.OrderOf, is_recursive: false)
+      }
+      Some(NoMoreThan(limit)) => {
+        let nonneg = logic.at_least_zero(mut symbols.arena, mut symbols.arena.integer(limit.copy()))
+        mut path.assume(logic.less_equal(mut symbols.arena, left: callback_cost, right: logic.larger(mut symbols.arena, left: metric_least_cost(metric), right: nonneg)))
+        if nonneg != logic.zero_term() {
+          let bounded = mut symbols.declare_fresh("cost.spent", sort: logic.int_sort())
+          mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: bounded))
+          mut path.assume(logic.less_equal(mut symbols.arena, left: bounded, right: callback_cost))
+          let unit_amount = if limit.sign() <= 0 { nonneg } else { logic.one_term() }
+          mut path.add_asymptotic_cost(
+            mut symbols.arena,
+            resource: metric_resource,
+            exact_delta: bounded,
+            unit_delta: unit_amount,
+            upper_bound: Some(callback_cost),
+            unit_upper_bound: Some(unit_amount),
+          )
+        }
+      }
+      Some(ExactlyCost(limit)) => {
+        let nonneg = logic.at_least_zero(mut symbols.arena, mut symbols.arena.integer(limit.copy()))
+        mut path.assume(logic.equal(mut symbols.arena, left: callback_cost, right: nonneg))
+        let unit_amount = if limit.sign() <= 0 { nonneg } else { logic.one_term() }
+        mut path.add_asymptotic_cost(
+          mut symbols.arena,
+          resource: metric_resource,
+          exact_delta: callback_cost,
+          unit_delta: unit_amount,
+          upper_bound: Some(callback_cost),
+          unit_upper_bound: Some(unit_amount),
+        )
+      }
+      None => match metric {
+        Time => charge_resource(mut symbols, mut path, resource: metric_resource, amount: Some(callback_cost))
+        Allocations | AllocatedBytes =>
+          charge_bounded_resource(mut symbols, mut path, resource: metric_resource, upper_bound: callback_cost)
+      }
+    }
+  }
+  for caller_local in caller_locals
+    invariant path.is_live()
+  {
+    charge_resource(
+      mut symbols,
+      mut path,
+      resource: core.Resource.Calls(target: core.CallsTarget.FunctionParameter(local: caller_local.copy())),
+      amount: Some(logic.one_term()),
+    )
+  }
+  for alias_entry in alias_candidates
+    invariant path.is_live()
+  {
+    let (alias_local, alias_term) = alias_entry
+    let is_same = logic.equal(mut symbols.arena, left: callee_term, right: alias_term)
+    let maybe_one = logic.ite(mut symbols.arena, condition: is_same, then_branch: logic.one_term(), else_branch: logic.zero_term())
+    charge_resource(
+      mut symbols,
+      mut path,
+      resource: core.Resource.Calls(target: core.CallsTarget.FunctionParameter(local: alias_local.copy())),
+      amount: Some(maybe_one),
+    )
+  }
+  for captured_local in captured_function_locals
+    invariant path.is_live()
+  {
+    charge_resource(
+      mut symbols,
+      mut path,
+      resource: core.Resource.Calls(target: core.CallsTarget.FunctionParameter(local: captured_local.copy())),
+      amount: None,
+    )
+  }
+  for use_item in types.list_uses(function_type.uses)
+    invariant path.is_live()
+  {
+    if use_item.base is Capability(cap_def) {
+      if find_innermost_provider(providers, depth: providers.length(), capability: cap_def) is Some(provider_index) {
+        charge_provided_capability_uses(mut symbols, mut path, providers, provider_index)
+        continue
+      }
+      let cap_resource = core.Resource.Calls(target: core.CallsTarget.Capability(capability: cap_def))
+      var cap_bound: Option[types.CostBound] = None
+      for cost in function_type.costs {
+        if cost.resource is Calls(capability: cost_cap, method: None) && cost_cap == cap_def {
+          cap_bound = Some(cost.bound.copy())
+          break
+        }
+      }
+      match own cap_bound {
+        Some(bound) => charge_type_cost_bound(mut symbols, mut path, resource: cap_resource, bound: bound, is_recursive: false)
+        None => charge_resource(mut symbols, mut path, resource: cap_resource, amount: None)
+      }
+    }
+  }
+}
+
+fn assume_callback_cost_upper(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  metric: language.Metric,
+  fn_type: types.Type,
+  fn_term: logic.Term,
+  upper_bound: logic.Term,
+)
+  uses Panic
+{
+  if !path.is_live() {
+    return
+  }
+  let sort = encoding.sort_of(mut symbols.arena, fn_type)
+  let symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.CallbackCost(metric, sort))
+  let cost_term = mut symbols.arena.apply(symbol, arguments: [fn_term])
+  let least = metric_least_cost(metric)
+  let bounded_upper = logic.larger(mut symbols.arena, left: least, right: upper_bound)
+  mut path.assume(logic.less_equal(mut symbols.arena, left: least, right: cost_term))
+  mut path.assume(logic.less_equal(mut symbols.arena, left: cost_term, right: bounded_upper))
+}
+
+fn assume_function_type_costs(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  value_type: types.Type,
+  fn_term: logic.Term,
+)
+  uses Panic
+{
+  if !path.is_live() {
+    return
+  }
+  let erased = types.erase_views(value_type)
+  let Function(function_type) = erased else {
+    return
+  }
+  let sort = encoding.sort_of(mut symbols.arena, erased)
+  for cost in function_type.costs {
+    if cost.resource is Metric(metric) {
+      let symbol = mut symbols.arena.intern_symbol(logic.SymbolNode.CallbackCost(metric, sort))
+      let cost_term = mut symbols.arena.apply(symbol, arguments: [fn_term])
+      let least = metric_least_cost(metric)
+      mut path.assume(logic.less_equal(mut symbols.arena, left: least, right: cost_term))
+      match cost.bound {
+        NoMoreThan(limit) => {
+          let upper = logic.larger(mut symbols.arena, left: least, right: mut symbols.arena.integer(limit.copy()))
+          mut path.assume(logic.less_equal(mut symbols.arena, left: cost_term, right: upper))
+        }
+        ExactlyCost(limit) => {
+          let exact = logic.at_least_zero(mut symbols.arena, mut symbols.arena.integer(limit.copy()))
+          mut path.assume(logic.equal(mut symbols.arena, left: cost_term, right: exact))
+        }
+        OrderOf => if metric is Time {
+          mut path.assume(logic.less_equal(mut symbols.arena, left: cost_term, right: logic.one_term()))
+        }
+      }
+    }
+  }
+}
+
+fn find_constant_metric_bound(
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  resolved: ResolvedCall,
+  metric: language.Metric,
+) -> Option[UInt64]
+  uses Panic, RunForever
+{
+  for entry in resolved.clauses {
+    let (clause_source, clause_substitution) = entry
+    let Some(contract) = lookup_contract(model, tree_table, clause_source) else {
+      continue
+    }
+    let call_scope = TypeScope(
+      home: scope.home,
+      source: clause_source,
+      substitution: clause_substitution.copy(),
+      bounds: scope.bounds.copy(),
+    )
+    var best_bound: Option[UInt64] = None
+    for cost in contract.costs {
+      if !cost.is_expected
+        && cost.resource == core.Resource.Metric(metric)
+        && formula_when_holds(call_scope, model.tables.interface_table, cost.when)
+      {
+        let literal_bound = match cost.bound {
+          AtMost(formula) | Exactly(formula) => match formula.value.kind {
+            Constant(Integer(literal_value)) => match UInt64.try_from(literal_value.copy()) {
+              Ok(count) => Some(count)
+              Err(_) => None
+            }
+            _ => None
+          }
+          OrderOf(formula) if metric is Time => match formula.value.kind {
+            Constant(Integer(literal_value)) if literal_value >= math.BigInteger.zero() => Some(1)
+            _ => None
+          }
+          OrderOf(_) => None
+        }
+        if literal_bound is Some(count) {
+          let is_tighter = match best_bound {
+            None => true
+            Some(previous) => count < previous
+          }
+          if is_tighter {
+            best_bound = Some(count)
+          }
+        }
+      }
+    }
+    if best_bound is Some(count) {
+      return Some(count)
+    }
+  }
+  if interface.find_signature(
+    model.tables.interface_table,
+    model.tables.declaration_table,
+    model.member_table,
+    resolved.callee,
+  ) is Some(signature) {
+    if signature.is_proof_only {
+      return Some(if metric is Time { 1 } else { 0 })
+    }
+    for sig_cost in signature.costs {
+      if sig_cost.resource is Metric(sig_metric) && sig_metric == metric {
+        match sig_cost.bound {
+          NoMoreThan(limit) | ExactlyCost(limit) =>
+            if UInt64.try_from(limit.copy()) is Ok(count) {
+              return Some(count)
+            }
+          OrderOf if metric is Time => return Some(1)
+          OrderOf => {}
+        }
+      }
+    }
+  }
+  None
+}
+
+fn assume_named_function_costs(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  function: names.DefinitionId,
+  substitution: types.Substitution,
+  fn_type: types.Type,
+  fn_term: logic.Term,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() {
+    return
+  }
+  let resolved_ref = ResolvedCall(
+    callee: function,
+    substitution: substitution.copy(),
+    clauses: collect_clauses(
+      model.tables.declaration_table,
+      model.tables.interface_table,
+      model.member_table,
+      scope.bounds,
+      entries: [(function, substitution.copy())],
+    ),
+    uses: types.no_capabilities(),
+    trait_method: None,
+    impl_definition: None,
+  )
+  for metric in language.Metric.all() {
+    if find_constant_metric_bound(model, tree_table, scope, resolved: resolved_ref, metric: metric) is Some(bound_count) {
+      let bound_term = mut symbols.arena.integer(math.BigInteger.from(bound_count))
+      assume_callback_cost_upper(mut symbols, mut path, metric, fn_type, fn_term, upper_bound: bound_term)
+    }
+  }
+}
+
+fn assume_loop_head_costs(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  env: SpecEnv,
+  costs: List[tree.Cost],
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() {
+    return
+  }
+  var covered_resources: Set[core.Resource] = Set.with_capacity(costs.length())
+  for cost in costs {
+    if cost.is_expected
+      || !formula_when_holds(env.scope, model.tables.interface_table, cost.when)
+      || covered_resources.contains(cost.resource)
+    {
+      continue
+    }
+    var best_cost = cost.copy()
+    for candidate in costs {
+      if !candidate.is_expected
+        && candidate.resource == cost.resource
+        && formula_when_holds(env.scope, model.tables.interface_table, candidate.when)
+        && bound_priority(candidate.bound) < bound_priority(best_cost.bound)
+      {
+        best_cost = candidate.copy()
+      }
+    }
+    mut covered_resources.insert(cost.resource.copy())
+    let bound_term = denote_formula(mut symbols, mut axioms, model, env, formula: best_cost.bound.formula()).emit(
+      mut symbols,
+      mut path,
+    )
+    match best_cost.bound {
+      OrderOf(_) => {
+        let head_amount = order_of_upper_bound(mut symbols.arena, bound_term)
+        charge_resource(mut symbols, mut path, resource: best_cost.resource, amount: Some(head_amount))
+      }
+      AtMost(_) => charge_bounded_resource(
+        mut symbols,
+        mut path,
+        resource: best_cost.resource,
+        upper_bound: logic.at_least_zero(mut symbols.arena, bound_term),
+      )
+      Exactly(_) => charge_resource(
+        mut symbols,
+        mut path,
+        resource: best_cost.resource,
+        amount: Some(logic.at_least_zero(mut symbols.arena, bound_term)),
+      )
+    }
+  }
+}
+
+fn block_has_recursive_call_walk(
+  model: ProgramModel,
+  scope: TypeScope,
+  lambdas: List[tree.Body],
+  block: tree.Block,
+  visited_lambdas: mut Set[UInt64],
+) -> Bool
+  uses Panic, RunForever
+{
+  var has_recursive = false
+  tree.iter_run_block_exprs(block, fn(expr) modifies has_recursive, visited_lambdas {
+    if has_recursive {
+      return
+    }
+    match expr.kind {
+      Call(call) => {
+        if resolve_call(model.tables, model.member_table, scope, call.callee) is Some(resolved) {
+          if is_in_same_recursion_group(model.recursion, first: scope.home, second: resolved.callee) {
+            has_recursive = true
+          }
+        }
+      }
+      Lambda(body, ..) => {
+        if body < lambdas.length() && mut visited_lambdas.insert_new(body) {
+          if block_has_recursive_call_walk(model, scope, lambdas, block: lambdas[body].code, visited_lambdas: mut visited_lambdas) {
+            has_recursive = true
+          }
+        }
+      }
+      _ => {}
+    }
+  })
+  has_recursive
+}
+
+fn block_has_recursive_call(
+  model: ProgramModel,
+  scope: TypeScope,
+  lambdas: List[tree.Body],
+  block: tree.Block,
+) -> Bool
+  uses Panic, RunForever
+{
+  var visited: Set[UInt64] = Set.with_capacity(4)
+  block_has_recursive_call_walk(model, scope, lambdas, block, mut visited)
+}
+
+fn charge_loop_summary(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  env: SpecEnv,
+  costs: List[tree.Cost],
+  spent_resources: List[core.Resource],
+  loop_count: Option[logic.Term] = None,
+  iter_upper_bounds: Map[core.Resource, logic.Term] = [:],
+  iter_unit_upper_bounds: Map[core.Resource, logic.Term] = [:],
+  iter_exact_deltas: Map[core.Resource, logic.Term] = [:],
+  is_exact_count: Bool = false,
+  has_recursive_call: Bool = false,
+)
+  uses Panic, RunForever
+{
+  if !path.is_live() {
+    return
+  }
+  var covered_resources: Set[core.Resource] = Set.with_capacity(costs.length() + spent_resources.length())
+  for cost in costs {
+    if cost.is_expected
+      || !formula_when_holds(env.scope, model.tables.interface_table, cost.when)
+      || covered_resources.contains(cost.resource)
+    {
+      continue
+    }
+    var best_cost = cost.copy()
+    for candidate in costs {
+      if !candidate.is_expected
+        && candidate.resource == cost.resource
+        && formula_when_holds(env.scope, model.tables.interface_table, candidate.when)
+        && bound_priority(candidate.bound) < bound_priority(best_cost.bound)
+      {
+        best_cost = candidate.copy()
+      }
+    }
+    mut covered_resources.insert(cost.resource.copy())
+    let bound_term = denote_formula(mut symbols, mut axioms, model, env, formula: best_cost.bound.formula()).emit(
+      mut symbols,
+      mut path,
+    )
+    charge_bound_kind(
+      mut symbols,
+      mut path,
+      model,
+      resource: best_cost.resource,
+      bound: best_cost.bound,
+      bound_term: bound_term,
+      is_recursive: has_recursive_call,
+      is_loop_summary: true,
+    )
+  }
+  for resource in spent_resources {
+    if !covered_resources.contains(resource) {
+      mut covered_resources.insert(resource.copy())
+      if is_exact_count {
+        if loop_count is Some(count) && iter_exact_deltas.get(resource) is Some(per_iter_exact) {
+          let total_exact = logic.at_least_zero(
+            mut symbols.arena,
+            logic.multiply(mut symbols.arena, left: count, right: per_iter_exact),
+          )
+          if total_exact != logic.zero_term() {
+            let raw_unit = match iter_unit_upper_bounds.get(resource) {
+              Some(per_iter_unit) => logic.at_least_zero(
+                mut symbols.arena,
+                logic.multiply(mut symbols.arena, left: count, right: per_iter_unit),
+              )
+              None => total_exact
+            }
+            let unit_amount = if has_recursive_call {
+              raw_unit
+            } else {
+              logic.at_least_zero(mut symbols.arena, reduce_cost_constants(mut symbols.arena, model.tables.interface_table, model.runs, raw_unit))
+            }
+            mut path.add_asymptotic_cost(
+              mut symbols.arena,
+              resource,
+              exact_delta: total_exact,
+              unit_delta: unit_amount,
+              upper_bound: Some(total_exact),
+              unit_upper_bound: Some(unit_amount),
+            )
+          }
+          continue
+        }
+      }
+      let concrete_opt = match loop_count, iter_upper_bounds.get(resource) {
+        Some(count), Some(per_iter) =>
+          Some(logic.at_least_zero(mut symbols.arena, logic.multiply(mut symbols.arena, left: count, right: per_iter)))
+        _, _ => None
+      }
+      let unit_opt = match loop_count, iter_unit_upper_bounds.get(resource) {
+        Some(count), Some(per_iter_unit) => {
+          let raw_unit = logic.at_least_zero(
+            mut symbols.arena,
+            logic.multiply(mut symbols.arena, left: count, right: per_iter_unit),
+          )
+          let reduced = if has_recursive_call {
+            raw_unit
+          } else {
+            logic.at_least_zero(mut symbols.arena, reduce_cost_constants(mut symbols.arena, model.tables.interface_table, model.runs, raw_unit))
+          }
+          Some(reduced)
+        }
+        _, _ => match concrete_opt {
+          Some(total_upper) => Some(
+            if has_recursive_call {
+              total_upper
+            } else {
+              logic.at_least_zero(mut symbols.arena, reduce_cost_constants(mut symbols.arena, model.tables.interface_table, model.runs, total_upper))
+            },
+          )
+          None => None
+        }
+      }
+      match concrete_opt, unit_opt {
+        Some(total_upper), Some(unit_amount) => {
+          if total_upper != logic.zero_term() || unit_amount != logic.zero_term() {
+            let bounded = mut symbols.declare_fresh("cost.spent", sort: logic.int_sort())
+            let nonnegative = logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: bounded)
+            let within_limit = logic.less_equal(mut symbols.arena, left: bounded, right: total_upper)
+            mut path.assume(logic.and(mut symbols.arena, left: nonnegative, right: within_limit))
+            mut path.add_asymptotic_cost(
+              mut symbols.arena,
+              resource,
+              exact_delta: bounded,
+              unit_delta: unit_amount,
+              upper_bound: Some(total_upper),
+              unit_upper_bound: Some(unit_amount),
+            )
+          }
+        }
+        None, Some(unit_amount) => {
+          if unit_amount != logic.zero_term() {
+            let exact_unknown = mut symbols.declare_fresh("cost.spent", sort: logic.int_sort())
+            mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: exact_unknown))
+            mut path.add_asymptotic_cost(
+              mut symbols.arena,
+              resource,
+              exact_delta: exact_unknown,
+              unit_delta: unit_amount,
+              upper_bound: None,
+              unit_upper_bound: Some(unit_amount),
+            )
+          }
+        }
+        _, _ => charge_resource(mut symbols, mut path, resource, amount: None)
+      }
+    }
+  }
+}
+
+fn eval_potential(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  value_type: types.Type,
+  term: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let stripped = types.strip_view(value_type)
+  let candidate_type = match types.find_mut_inner(stripped) {
+    Some(inner) => inner.copy()
+    None => stripped.copy()
+  }
+  let definition = match candidate_type {
+    Declared(definition, ..) => definition
+    _ => return logic.zero_term()
+  }
+  let Some(visible) = encoding.find_visible_type(
+    scope.source,
+    model.tables.declaration_table,
+    model.tables.interface_table,
+    candidate_type,
+  ) else {
+    return logic.zero_term()
+  }
+  let Some(clauses) = tree_table.find_source_type_clauses(
+    model.tables.interface_table,
+    model.tables.declaration_table,
+    model.member_table,
+    definition,
+  ) else {
+    return logic.zero_term()
+  }
+  let potential_formula = match clauses.potential {
+    Some(potential) => potential.copy()
+    None => return logic.zero_term()
+  }
+  let source_id = interface.find_form_source(
+    model.tables.interface_table,
+    model.tables.declaration_table,
+    model.member_table,
+    definition,
+  ).unwrap_or(definition)
+  let type_bounds = merge_bounds(
+    primary: scope.bounds,
+    fallback: interface.Bounds.close(model.tables.interface_table, visible.type_interface.type_generics),
+  )
+  let type_scope = TypeScope(home: scope.home, source: source_id, substitution: visible.substitution.copy(), bounds: own type_bounds)
+  if !formula_when_holds(type_scope, model.tables.interface_table, potential_formula.when) {
+    return logic.zero_term()
+  }
+  var type_valuation = Valuation.empty()
+  mut type_valuation.bind_local(core.Local.SelfLocal, value_type: candidate_type, term: term)
+  let type_env = SpecEnv.at(scope: type_scope, valuation: type_valuation, ghosts: empty_ghost_scope())
+  let potential_term = denote_formula(mut symbols, mut axioms, model, env: type_env, formula: potential_formula).emit(mut symbols, mut path)
+  if potential_term != logic.zero_term() {
+    mut path.assume(logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: potential_term))
+  }
+  potential_term
+}
+
+fn sum_valuation_potential(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  valuation: Valuation,
+  locals: List[core.Local],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  var total = logic.zero_term()
+  for local in locals {
+    if valuation.read_local(local) is Some(bound) {
+      let potential = eval_potential(
+        mut symbols,
+        mut axioms,
+        mut path,
+        model,
+        tree_table,
+        scope,
+        value_type: bound.value_type,
+        term: bound.term,
+      )
+      total = logic.add(mut symbols.arena, left: total, right: potential)
+    }
+  }
+  total
+}
+
+fn read_ledger_spent(
+  arena: mut logic.Arena,
+  ledger: CostLedger,
+  resource: core.Resource,
+  is_order_of: Bool = false,
+) -> logic.Term
+  uses Panic
+{
+  match resource {
+    Calls(Capability(cap_def)) => {
+      var total = logic.zero_term()
+      for entry_resource, entry_cost in ledger.entries {
+        let matches = match entry_resource {
+          Calls(Capability(entry_cap)) => entry_cap == cap_def
+          Calls(CapabilityMethod(capability: entry_cap, ..)) => entry_cap == cap_def
+          _ => false
+        }
+        if matches {
+          let entry_amount = if is_order_of { entry_cost.units } else { entry_cost.exact }
+          total = logic.add(mut arena, left: total, right: entry_amount)
+        }
+      }
+      total
+    }
+    Calls(CapabilityMethod(capability: cap_def, ..)) => {
+      let specific = if is_order_of { ledger.read_units(resource) } else { ledger.read(resource) }
+      let whole_res = core.Resource.Calls(target: core.CallsTarget.Capability(capability: cap_def))
+      let whole = if is_order_of { ledger.read_units(whole_res) } else { ledger.read(whole_res) }
+      logic.add(mut arena, left: specific, right: whole)
+    }
+    Metric(_) | Calls(FunctionParameter(_)) =>
+      if is_order_of { ledger.read_units(resource) } else { ledger.read(resource) }
+  }
+}
+
+fn replace_block_bytes_for_order_of(arena: mut logic.Arena, term: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  logic.map_bottom_up(mut arena, term, fn(inner: mut logic.Arena, subterm: logic.Term) {
+    if inner.read_term(subterm) is Symbol(symbol) && inner.read_symbol(symbol) is BlockBytes(..) {
+      logic.one_term()
+    } else {
+      subterm
+    }
+  })
+}
+
+fn build_cost_obligation(
+  model: ProgramModel,
+  scope: TypeScope,
+  cost: tree.Cost,
+  kind: CostCheckKind,
+) -> (diagnostics.Location, diagnostics.Obligation, diagnostics.Quoted) {
+  let clause = quote(scope.source, cost.origin)
+  match kind {
+    ReturnCost => {
+      let counting = match cost.bound {
+        OrderOf(_) | AtMost(_) => diagnostics.Counting.UpperBound
+        Exactly(_) => diagnostics.Counting.Exact
+      }
+      let promise = if scope.home == scope.source {
+        diagnostics.Promise.OwnPromise(counting, clause)
+      } else {
+        let promiser = match model.member_table.find_method_member(model.tables.declaration_table, scope.source) {
+          Some(member) => member.owner
+          None => scope.source
+        }
+        diagnostics.Promise.InheritedPromise(counting, promiser, clause)
+      }
+      (locate(scope.source, cost.origin), diagnostics.Obligation.CostPromise(promise: promise, unstated: []), clause)
+    }
+    LoopCost(loop_origin, moment) =>
+      (locate(scope.source, loop_origin), diagnostics.Obligation.LoopCostClause(clause, moment), clause)
+  }
+}
+
+type CostBoundRelation =
+  | OrderOfBound
+  | AtMostBound
+  | ExactBound
+
+fn build_cost_comparison_goal(
+  arena: mut logic.Arena,
+  relation: CostBoundRelation,
+  spent: logic.Term,
+  bound_term: logic.Term,
+  potential_before: logic.Term,
+  potential_after: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  match relation {
+    OrderOfBound => {
+      let order_spent = replace_block_bytes_for_order_of(mut arena, spent)
+      let lhs = logic.add(mut arena, left: order_spent, right: potential_after)
+      let rhs = logic.add(mut arena, left: order_of_upper_bound(mut arena, bound_term), right: potential_before)
+      logic.less_equal(mut arena, left: lhs, right: rhs)
+    }
+    AtMostBound => {
+      let lhs = logic.add(mut arena, left: spent, right: potential_after)
+      let rhs = logic.add(mut arena, left: bound_term, right: potential_before)
+      logic.less_equal(mut arena, left: lhs, right: rhs)
+    }
+    ExactBound => {
+      let lhs = logic.add(mut arena, left: spent, right: potential_after)
+      let rhs = logic.add(mut arena, left: bound_term, right: potential_before)
+      logic.equal(mut arena, left: lhs, right: rhs)
+    }
+  }
+}
+
+fn distribute_product(arena: mut logic.Arena, left: logic.Term, right: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  if left == logic.zero_term() || right == logic.zero_term() {
+    return logic.zero_term()
+  }
+  match arena.read_term(left).copy() {
+    Operation(operator: Add, arguments) if arguments.length() == 2 => {
+      let first = distribute_product(mut arena, arguments[0], right)
+      let second = distribute_product(mut arena, arguments[1], right)
+      return logic.add(mut arena, left: first, right: second)
+    }
+    Operation(operator: Subtract, arguments) if arguments.length() == 2 => {
+      let first = distribute_product(mut arena, arguments[0], right)
+      let second = distribute_product(mut arena, arguments[1], right)
+      return logic.subtract(mut arena, left: first, right: second)
+    }
+    Operation(operator: Ite, arguments) if arguments.length() == 3
+      && (arguments[1] == logic.zero_term() || arguments[2] == logic.zero_term()) =>
+    {
+      let then_branch = distribute_product(mut arena, arguments[1], right)
+      let else_branch = distribute_product(mut arena, arguments[2], right)
+      return logic.ite(mut arena, condition: arguments[0], then_branch: then_branch, else_branch: else_branch)
+    }
+    _ => {}
+  }
+  match arena.read_term(right).copy() {
+    Operation(operator: Add, arguments) if arguments.length() == 2 => {
+      let first = distribute_product(mut arena, left, arguments[0])
+      let second = distribute_product(mut arena, left, arguments[1])
+      return logic.add(mut arena, left: first, right: second)
+    }
+    Operation(operator: Subtract, arguments) if arguments.length() == 2 => {
+      let first = distribute_product(mut arena, left, arguments[0])
+      let second = distribute_product(mut arena, left, arguments[1])
+      return logic.subtract(mut arena, left: first, right: second)
+    }
+    Operation(operator: Ite, arguments) if arguments.length() == 3
+      && (arguments[1] == logic.zero_term() || arguments[2] == logic.zero_term()) =>
+    {
+      let then_branch = distribute_product(mut arena, left, arguments[1])
+      let else_branch = distribute_product(mut arena, left, arguments[2])
+      return logic.ite(mut arena, condition: arguments[0], then_branch: then_branch, else_branch: else_branch)
+    }
+    _ => {}
+  }
+  logic.multiply(mut arena, left, right)
+}
+
+fn expand_cost_products(arena: mut logic.Arena, term: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  logic.map_bottom_up(mut arena, term, transform: fn(inner: mut logic.Arena, subterm: logic.Term) {
+    match inner.read_term(subterm).copy() {
+      Operation(operator: Multiply, arguments) if arguments.length() == 2 =>
+        distribute_product(mut inner, arguments[0], arguments[1])
+      _ => subterm
+    }
+  })
+}
+
+fn collect_nonlinear_product_facts(
+  arena: mut logic.Arena,
+  term: logic.Term,
+  seen: mut Set[logic.Term],
+  facts: mut List[logic.Term],
+)
+  uses Panic, RunForever
+{
+  if !mut seen.insert_new(term) {
+    return
+  }
+  match arena.read_term(term).copy() {
+    Operation(operator, arguments) => {
+      for arg in arguments {
+        collect_nonlinear_product_facts(mut arena, arg, mut seen, mut facts)
+      }
+      if operator is Multiply && arguments.length() == 2 {
+        let left = arguments[0]
+        let right = arguments[1]
+        if !(arena.read_term(left) is Integer(_)) && !(arena.read_term(right) is Integer(_)) {
+          let zero = logic.zero_term()
+          let one = logic.one_term()
+          let left_nonneg = logic.less_equal(mut arena, left: zero, right: left)
+          let right_nonneg = logic.less_equal(mut arena, left: zero, right: right)
+          let left_pos = logic.less_equal(mut arena, left: one, right: left)
+          let right_pos = logic.less_equal(mut arena, left: one, right: right)
+          mut facts.push(logic.implies(mut arena, premise: logic.and(mut arena, left: left_nonneg, right: right_pos), conclusion: logic.less_equal(mut arena, left: left, right: term)))
+          mut facts.push(logic.implies(mut arena, premise: logic.and(mut arena, left: left_pos, right: right_nonneg), conclusion: logic.less_equal(mut arena, left: right, right: term)))
+          mut facts.push(logic.implies(mut arena, premise: logic.and(mut arena, left: left_nonneg, right: right_nonneg), conclusion: logic.less_equal(mut arena, left: zero, right: term)))
+        }
+      }
+    }
+    Apply(arguments, ..) => {
+      for arg in arguments {
+        collect_nonlinear_product_facts(mut arena, arg, mut seen, mut facts)
+      }
+    }
+    _ => {}
+  }
+}
+
+fn is_run_seed_term(arena: logic.Arena, run_seed_id: names.DefinitionId, term: logic.Term) -> Bool
+  uses Panic
+{
+  match arena.read_term(term) {
+    Apply(symbol, arguments) if arguments.is_empty() => match arena.read_symbol(symbol) {
+      Function(callee, ..) | ForCallee(kind: Limited, callee, ..) => callee == run_seed_id
+      _ => false
+    }
+    _ => false
+  }
+}
+
+fn term_mentions_run_seed(arena: logic.Arena, run_seed_id: names.DefinitionId, term: logic.Term) -> Bool
+  uses Panic, RunForever
+{
+  logic.exists_subterm(arena, term, fn(subterm: logic.Term) {
+    is_run_seed_term(arena, run_seed_id, subterm)
+  })
+}
+
+fn denote_seed_total_term(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  scope: TypeScope,
+  term: logic.Term,
+  run_seed_id: names.DefinitionId,
+  seed_total_id: names.DefinitionId,
+  seed_type: types.Type,
+  seed_count_term: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  if !term_mentions_run_seed(symbols.arena, run_seed_id, term) {
+    return logic.multiply(mut symbols.arena, left: term, right: seed_count_term)
+  }
+  match symbols.arena.read_term(term).copy() {
+    Operation(operator: Add, arguments) if arguments.length() == 2 => {
+      let left_total = denote_seed_total_term(
+        mut symbols, mut axioms, mut path, model, scope, arguments[0],
+        run_seed_id, seed_total_id, seed_type, seed_count_term,
+      )
+      let right_total = denote_seed_total_term(
+        mut symbols, mut axioms, mut path, model, scope, arguments[1],
+        run_seed_id, seed_total_id, seed_type, seed_count_term,
+      )
+      return logic.add(mut symbols.arena, left: left_total, right: right_total)
+    }
+    Operation(operator: Subtract, arguments) if arguments.length() == 2 => {
+      let left_total = denote_seed_total_term(
+        mut symbols, mut axioms, mut path, model, scope, arguments[0],
+        run_seed_id, seed_total_id, seed_type, seed_count_term,
+      )
+      let right_total = denote_seed_total_term(
+        mut symbols, mut axioms, mut path, model, scope, arguments[1],
+        run_seed_id, seed_total_id, seed_type, seed_count_term,
+      )
+      return logic.subtract(mut symbols.arena, left: left_total, right: right_total)
+    }
+    Operation(operator: Multiply, arguments) if arguments.length() == 2 => {
+      if !term_mentions_run_seed(symbols.arena, run_seed_id, arguments[0]) {
+        let right_total = denote_seed_total_term(
+          mut symbols, mut axioms, mut path, model, scope, arguments[1],
+          run_seed_id, seed_total_id, seed_type, seed_count_term,
+        )
+        return logic.multiply(mut symbols.arena, left: arguments[0], right: right_total)
+      }
+      if !term_mentions_run_seed(symbols.arena, run_seed_id, arguments[1]) {
+        let left_total = denote_seed_total_term(
+          mut symbols, mut axioms, mut path, model, scope, arguments[0],
+          run_seed_id, seed_total_id, seed_type, seed_count_term,
+        )
+        return logic.multiply(mut symbols.arena, left: left_total, right: arguments[1])
+      }
+    }
+    _ => {}
+  }
+  let measure_fn_type = types.FunctionType(
+    parameters: [types.FunctionParameter(mode: language.Mode.Read, type: seed_type.copy())],
+    return_type: types.Type.Integer,
+    uses: types.no_capabilities(),
+    costs: [],
+    modifies: [],
+    may_modify_captures: false,
+  )
+  let measure_type = types.Type.Function(function_type: measure_fn_type.copy())
+  let seed_sort = encoding.sort_of(mut symbols.arena, seed_type)
+  let param_symbol = mut symbols.arena.intern_symbol(
+    logic.SymbolNode.Variable(label: "bound.lambda.param", numbers: [0]),
+  )
+  let param_term = mut symbols.arena.symbol_term(param_symbol)
+  let param_vars = [logic.BoundVariable(symbol: param_symbol, sort: seed_sort)]
+  let pre_typed_terms = [encoding.TypedTerm(value_type: seed_type.copy(), term: param_term)]
+  let body_term = logic.map_bottom_up(mut symbols.arena, term, fn(inner: mut logic.Arena, subterm: logic.Term) {
+    if is_run_seed_term(inner, run_seed_id, subterm) {
+      param_term
+    } else {
+      subterm
+    }
+  })
+  let measure_term = match make_canonical_lambda_term(
+    mut symbols,
+    mut axioms,
+    erased_fn: measure_type.copy(),
+    function_type: measure_fn_type.copy(),
+    param_vars: param_vars,
+    pre_typed_terms: pre_typed_terms,
+    return_type: types.Type.Integer,
+    body_formula: Formula.pure(body_term),
+    cap_vars: [],
+    cap_sorts: [],
+    cap_terms: [],
+    cap_canonical_terms: [],
+    cap_premises: [],
+    param_premises: [],
+  ) {
+    Some(canonical) => canonical
+    None => {
+      let fn_sort = encoding.sort_of(mut symbols.arena, measure_type)
+      let fresh_fn = mut symbols.declare_fresh("lambda", sort: fn_sort)
+      let apply_term = apply_function_value(
+        mut symbols.arena,
+        function_type: measure_fn_type,
+        callee: fresh_fn,
+        arguments: [param_term],
+      )
+      let eq_term = logic.equal(mut symbols.arena, left: apply_term, right: body_term)
+      let axiom = logic.make_forall(mut symbols.arena, variables: own param_vars, trigger: [apply_term], body: eq_term)
+      mut path.assume(axiom)
+      fresh_fn
+    }
+  }
+  let resolved_seed_total = ResolvedCall(
+    callee: seed_total_id,
+    substitution: types.Substitution.default(),
+    clauses: collect_clauses(
+      model.tables.declaration_table, model.tables.interface_table, model.member_table, scope.bounds,
+      entries: [(seed_total_id, types.Substitution.default())],
+    ),
+    uses: types.no_capabilities(),
+    trait_method: None,
+    impl_definition: None,
+  )
+  let total_symbol = resolve_pure_call_symbol(
+    mut symbols, mut axioms, model, scope, resolved: resolved_seed_total,
+    arg_types: [own measure_type], result_type: types.Type.Integer,
+  )
+  mut symbols.arena.apply(symbol: total_symbol, arguments: [measure_term])
+}
+
+fn check_expected_cost_clause(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  allowed: AllowedCapabilities,
+  env: SpecEnv,
+  expected_cost: tree.Cost,
+  all_costs: List[tree.Cost],
+)
+  uses Panic, RunForever
+{
+  let expected_quoted = quote(env.scope.source, expected_cost.origin)
+  let location = locate(env.scope.source, expected_cost.origin)
+  var plain_candidates: List[tree.Cost] = []
+  for candidate in all_costs {
+    if !candidate.is_expected
+      && candidate.resource == expected_cost.resource
+      && candidate.is_amortized == expected_cost.is_amortized
+      && candidate.bound is OrderOf(_)
+      && formula_when_holds(env.scope, model.tables.interface_table, candidate.when)
+    {
+      mut plain_candidates.push(candidate.copy())
+    }
+  }
+  if plain_candidates.is_empty() {
+    mut path.assert_check(
+      allowed,
+      ir.Check(
+        location,
+        obligation: diagnostics.Obligation.ExpectedCostPromise(clause: expected_quoted, plain: None),
+        goal: logic.false_term(),
+        cited: Some(expected_quoted),
+        is_refutable: false,
+      ),
+    )
+    return
+  }
+  let expected_term = denote_formula(mut symbols, mut axioms, model, env, formula: expected_cost.bound.formula()).emit(mut symbols, mut path)
+  let run_seed_id = names.make_well_known_id(well_known.Item.RunSeed)
+  let seed_total_id = names.make_well_known_id(well_known.Item.SeedTotal)
+  let seed_type = types.make_declared(names.make_well_known_id(well_known.Item.Seed), [])
+  let prime = math.BigInteger.from(2305843009213693951)
+  let seed_count_term = mut symbols.arena.integer(prime * prime * prime)
+  var denoted_candidates: List[(tree.Cost, logic.Term, Bool)] = List.with_capacity(plain_candidates.length())
+  var has_seeded = false
+  for candidate in plain_candidates {
+    let plain_term = denote_formula(mut symbols, mut axioms, model, env, formula: candidate.bound.formula()).emit(mut symbols, mut path)
+    let is_seeded = term_mentions_run_seed(symbols.arena, run_seed_id, plain_term)
+    if is_seeded {
+      has_seeded = true
+    }
+    mut denoted_candidates.push((candidate.copy(), plain_term, is_seeded))
+  }
+  var cited_plain = plain_candidates[0].copy()
+  for entry in denoted_candidates {
+    let (candidate, _, is_seeded) = entry
+    if is_seeded {
+      cited_plain = candidate.copy()
+      break
+    }
+  }
+  var candidate_goals: List[logic.Term] = []
+  var seen_products: Set[logic.Term] = Set.with_capacity(8)
+  var product_facts: List[logic.Term] = []
+  for entry in denoted_candidates {
+    let (_, plain_term, is_seeded) = entry
+    if has_seeded && !is_seeded {
+      continue
+    }
+    if is_seeded {
+      let raw_total_term = denote_seed_total_term(
+        mut symbols, mut axioms, mut path, model, env.scope, plain_term,
+        run_seed_id, seed_total_id, seed_type, seed_count_term,
+      )
+      let total_term = expand_cost_products(mut symbols.arena, raw_total_term)
+      let rhs = expand_cost_products(
+        mut symbols.arena,
+        logic.multiply(mut symbols.arena, left: expected_term, right: seed_count_term),
+      )
+      collect_nonlinear_product_facts(mut symbols.arena, total_term, mut seen_products, mut product_facts)
+      collect_nonlinear_product_facts(mut symbols.arena, rhs, mut seen_products, mut product_facts)
+      mut candidate_goals.push(logic.less_equal(mut symbols.arena, left: total_term, right: rhs))
+    } else {
+      collect_nonlinear_product_facts(mut symbols.arena, plain_term, mut seen_products, mut product_facts)
+      collect_nonlinear_product_facts(mut symbols.arena, expected_term, mut seen_products, mut product_facts)
+      mut candidate_goals.push(logic.less_equal(mut symbols.arena, left: plain_term, right: expected_term))
+    }
+  }
+  let goal = if candidate_goals.is_empty() {
+    logic.false_term()
+  } else {
+    logic.disjunction(mut symbols.arena, candidate_goals)
+  }
+  let check = ir.Check(
+    location,
+    obligation: diagnostics.Obligation.ExpectedCostPromise(
+      clause: expected_quoted,
+      plain: Some(quote(env.scope.source, cited_plain.origin)),
+    ),
+    goal: goal,
+    cited: Some(expected_quoted),
+    is_refutable: true,
+  )
+  if product_facts.is_empty() {
+    mut path.assert_check(allowed, check: own check)
+  } else if path.fork_branch() is Some(forked) {
+    var check_path = own forked
+    for fact in product_facts {
+      mut check_path.assume(fact)
+    }
+    mut check_path.assert_check(allowed, check: own check)
+    append_checked_commands(target: mut path, commands: check_path.commands)
+  }
+}
+
+fn check_cost_clauses(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  path: mut Path,
+  model: ProgramModel,
+  allowed: AllowedCapabilities,
+  env: SpecEnv,
+  costs: List[tree.Cost],
+  kind: CostCheckKind,
+  entry_ledger: CostLedger,
+  potential_before: logic.Term,
+  potential_after: logic.Term,
+)
+  uses Panic, RunForever
+{
+  let current_ledger = match path.view_store() {
+    Some(store) => store.ledger.copy()
+    None => return
+  }
+  for cost in costs {
+    if !formula_when_holds(env.scope, model.tables.interface_table, cost.when) {
+      continue
+    }
+    if cost.is_expected {
+      if kind is ReturnCost {
+        check_expected_cost_clause(mut symbols, mut axioms, mut path, model, allowed, env, expected_cost: cost, all_costs: costs)
+      }
+      continue
+    }
+    let bound_term = denote_formula(mut symbols, mut axioms, model, env, formula: cost.bound.formula()).emit(
+      mut symbols,
+      mut path,
+    )
+    let relation = match cost.bound {
+      OrderOf(_) => CostBoundRelation.OrderOfBound
+      AtMost(_) => CostBoundRelation.AtMostBound
+      Exactly(_) => CostBoundRelation.ExactBound
+    }
+    let is_order_of = relation is OrderOfBound
+    let raw_spent = logic.subtract(
+      mut symbols.arena,
+      left: read_ledger_spent(mut symbols.arena, current_ledger, cost.resource, is_order_of),
+      right: read_ledger_spent(mut symbols.arena, entry_ledger, cost.resource, is_order_of),
+    )
+    let spent = if relation is OrderOfBound | AtMostBound {
+      expand_cost_products(mut symbols.arena, raw_spent)
+    } else {
+      raw_spent
+    }
+    let expanded_bound = if relation is OrderOfBound | AtMostBound {
+      expand_cost_products(mut symbols.arena, bound_term)
+    } else {
+      bound_term
+    }
+    let uses_potential = cost.is_amortized && cost.resource is Metric(_)
+    let pot_before = if uses_potential { potential_before } else { logic.zero_term() }
+    let pot_after = if uses_potential { potential_after } else { logic.zero_term() }
+    let goal = build_cost_comparison_goal(
+      mut symbols.arena,
+      relation,
+      spent,
+      expanded_bound,
+      potential_before: pot_before,
+      potential_after: pot_after,
+    )
+    let (location, obligation, cited) = build_cost_obligation(model, env.scope, cost, kind)
+    let check = ir.Check(location, obligation: own obligation, goal: goal, cited: Some(cited), is_refutable: true)
+    var seen_products: Set[logic.Term] = Set.with_capacity(8)
+    var product_facts: List[logic.Term] = []
+    if relation is OrderOfBound | AtMostBound {
+      collect_nonlinear_product_facts(mut symbols.arena, spent, mut seen_products, mut product_facts)
+      collect_nonlinear_product_facts(mut symbols.arena, expanded_bound, mut seen_products, mut product_facts)
+    }
+    if product_facts.is_empty() {
+      mut path.assert_check(allowed, check: own check)
+    } else if path.fork_branch() is Some(forked) {
+      var check_path = own forked
+      for fact in product_facts {
+        mut check_path.assume(fact)
+      }
+      mut check_path.assert_check(allowed, check: own check)
+      append_checked_commands(target: mut path, commands: check_path.commands)
+    }
+  }
+}
+
+fn convert_type_resource(resource: types.Resource) -> core.Resource {
+  match resource {
+    Metric(metric) => core.Resource.Metric(metric)
+    Calls(capability, method: None) => core.Resource.Calls(target: core.CallsTarget.Capability(capability))
+    Calls(capability, method: Some(method_id)) =>
+      core.Resource.Calls(target: core.CallsTarget.CapabilityMethod(capability, method: method_id))
+  }
+}
+
+fn check_function_type_costs(
+  symbols: mut SymbolTable,
+  path: mut Path,
+  allowed: AllowedCapabilities,
+  source: names.DefinitionId,
+  origin: core.Origin,
+  function_type: types.FunctionType,
+  entry_ledger: CostLedger,
+)
+  uses Panic, RunForever
+{
+  if function_type.costs.is_empty() {
+    return
+  }
+  let current_ledger = match path.view_store() {
+    Some(store) => store.ledger.copy()
+    None => return
+  }
+  let location = locate(source, origin)
+  for cost in function_type.costs {
+    let resource = convert_type_resource(cost.resource)
+    let (relation, bound_term, counting) = match cost.bound {
+      OrderOf => (CostBoundRelation.OrderOfBound, logic.one_term(), diagnostics.Counting.UpperBound)
+      NoMoreThan(limit) =>
+        (CostBoundRelation.AtMostBound, mut symbols.arena.integer(limit.copy()), diagnostics.Counting.UpperBound)
+      ExactlyCost(limit) =>
+        (CostBoundRelation.ExactBound, mut symbols.arena.integer(limit.copy()), diagnostics.Counting.Exact)
+    }
+    let is_order_of = relation is OrderOfBound
+    let spent = logic.subtract(
+      mut symbols.arena,
+      left: read_ledger_spent(mut symbols.arena, current_ledger, resource, is_order_of),
+      right: read_ledger_spent(mut symbols.arena, entry_ledger, resource, is_order_of),
+    )
+    let goal = build_cost_comparison_goal(
+      mut symbols.arena,
+      relation,
+      spent,
+      bound_term,
+      potential_before: logic.zero_term(),
+      potential_after: logic.zero_term(),
+    )
+    mut path.assert_check(
+      allowed,
+      ir.Check(
+        location,
+        obligation: diagnostics.Obligation.LambdaCost(
+          counting,
+          type_value: types.Type.Function(function_type: function_type.copy()),
+        ),
+        goal: goal,
+        is_refutable: true,
+      ),
+    )
+  }
+}

@@ -4,6 +4,7 @@ use codegen.emit_c
 use codegen.ground
 use codegen.lowered
 use codegen.memory_layout
+use codegen.monomorphic
 use codegen.storage
 use mir.mir
 use standard.math
@@ -25,7 +26,7 @@ fn convert_comparison(comparison: language.Comparison) -> lowered.Comparison {
   }
 }
 
-type CapturedPlace(field: types.FieldIndex, place: lowered.Place, capture_type: ground.Type, is_writable: Bool)
+type CapturedPlace(field: types.FieldIndex, place: lowered.Place, is_writable: Bool)
 
 fn provide_capabilities(
   context: LoweringContext,
@@ -115,6 +116,34 @@ fn provide_capabilities(
   state.evidence = own added
 }
 
+fn emit_todo_failure(builder: mut emit_c.IrBuilder, message: String, site: lowered.Site)
+  uses Panic
+{
+  mut builder.finish(
+    lowered.Terminator.Fail(
+      failure: lowered.Failure.Todo,
+      message: lowered.Operand.Constant(constant: lowered.Constant.Bytes(bytes: message.copy())),
+      length: lowered.make_uint64_constant(message.length()),
+      site: site,
+      trace: None,
+    ),
+  )
+  mut builder.start(mut builder.allocate_block())
+}
+
+fn find_frame_todo_type(context: LoweringContext, state: LoweringState) -> Option[names.DefinitionId]
+  uses Panic, RunForever
+{
+  let frame_id = require_mir_frame_id(state.frame, state.mir_frames)
+  for local in state.mir_frames[frame_id].body.locals {
+    let local_type = ground_in_code(context, state.code, local.local_type)
+    if monomorphic.find_todo_type(make_monomorphic_context(context), local_type) is Some(todo_type) {
+      return Some(todo_type)
+    }
+  }
+  None
+}
+
 fn lower_body(
   context: LoweringContext,
   state: mut LoweringState,
@@ -126,6 +155,18 @@ fn lower_body(
   uses Panic, RunForever
 {
   state.frame.mir_frame_id = Some(frame_id)
+  if find_frame_todo_type(context, state) is Some(todo_type) {
+    emit_todo_failure(
+      mut builder,
+      message: "the type `${context.declaration_table.show(todo_type)}` is defined as todo",
+      site: lowered.Site(
+        definition: todo_type,
+        source_definition: todo_type,
+        position: lowered.SitePosition.Definition,
+      ),
+    )
+    return
+  }
   run_region(
     context,
     mut state,
@@ -241,11 +282,9 @@ fn lower_drop(
 )
   uses Panic, RunForever
 {
-  let dropped = lower_mir_place(context, mut state, mut cache, mut layout_env, mut builder, place)
-  match find_place_type(builder, mut layout_env, dropped) {
-    Some(Value(type_value)) if !is_trivial_type(mut cache, layout_env, type_value) =>
-      mut builder.emit(lowered.Statement.Drop(place: own dropped))
-    _ => {}
+  let dropped = lower_typed_mir_place(context, mut state, mut cache, mut layout_env, mut builder, place)
+  if !is_trivial_type(mut cache, layout_env, dropped.place_type) {
+    mut builder.emit(lowered.Statement.Drop(place: own dropped.place))
   }
 }
 
@@ -260,13 +299,9 @@ fn lower_drop_variant_storage(
 )
   uses Panic, RunForever
 {
-  let sum_place = lower_mir_place(context, mut state, mut cache, mut layout_env, mut builder, place)
-  let sum_type = match find_place_type(builder, mut layout_env, sum_place) {
-    Some(Value(type_value)) => type_value
-    _ => Panic.crash("Lower: the storage of variant ${variant} at a place that holds no value")
-  }
-  if mut layout_env.is_indirect(sum_type, variant) {
-    mut builder.emit(lowered.Statement.FreeBlock(place: own sum_place, variant: variant))
+  let sum = lower_typed_mir_place(context, mut state, mut cache, mut layout_env, mut builder, place)
+  if mut layout_env.is_indirect(sum.place_type, variant) {
+    mut builder.emit(lowered.Statement.FreeBlock(place: own sum.place, variant: variant))
   }
 }
 
@@ -553,7 +588,7 @@ fn lower_basic(
       mut builder.start(after)
     }
     Echo(echoed) => {
-      let place = lower_mir_operand_place(
+      let typed = lower_typed_mir_operand_place(
         context,
         mut state,
         mut cache,
@@ -561,14 +596,13 @@ fn lower_basic(
         mut builder,
         echoed,
       )
-      let ty = compute_operand_type(context, state.code, echoed)
       emit_echo(
         mut state.scopes,
         mut cache,
         mut layout_env,
         mut builder,
-        place,
-        type_value: ty,
+        typed.place,
+        type_value: typed.place_type,
         site: locate_site(state.code, origin),
       )
     }
@@ -611,21 +645,7 @@ fn lower_assign(
     }
     _, _ => {}
   }
-  let target_type = compute_target_type(
-    context,
-    mut state,
-    mut cache,
-    mut layout_env,
-    mut builder,
-    target,
-    value,
-  )
-  let types_type: Option[types.Type] = match target.root {
-    Local(local) if target.projections.is_empty() =>
-      Some(lookup_local_info(state.frame, state.mir_frames, local).local_type.copy())
-    _ => None
-  }
-  let destination = lower_mir_place(
+  let destination = lower_typed_mir_place(
     context,
     mut state,
     mut cache,
@@ -639,11 +659,10 @@ fn lower_assign(
     mut cache,
     mut layout_env,
     mut builder,
-    types_type,
     value,
-    destination,
-    target_type,
-    origin,
+    destination: destination.place,
+    target_type: destination.place_type,
+    origin: origin,
   )
 }
 
@@ -653,7 +672,6 @@ fn lower_rvalue_into(
   cache: mut DropAndCopyCache,
   layout_env: mut memory_layout.LayoutEnvironment,
   builder: mut emit_c.IrBuilder,
-  types_type: Option[types.Type],
   rvalue: mir.Rvalue,
   destination: lowered.Place,
   target_type: ground.Type,
@@ -896,7 +914,7 @@ fn lower_rvalue_into(
       Panic.crash("Lower: a conversion that exists only in specifications")
     Convert(conversion: ToView, value, ..) => {
       let source_type = compute_operand_type(context, state.code, value)
-      let place = lower_mir_operand_place(
+      let viewed = lower_typed_mir_operand_place(
         context,
         mut state,
         mut cache,
@@ -904,18 +922,23 @@ fn lower_rvalue_into(
         mut builder,
         value,
       )
+      let source = if mut layout_env.views_by_pointer(source_type) {
+        own viewed.place
+      } else {
+        enter_view(mut layout_env, own viewed.place, viewed.place_type)
+      }
       write_view(
         mut cache,
         mut layout_env,
         mut builder,
         destination,
-        source: place,
+        source: source,
         source_type: source_type,
         view_type: target_type,
       )
     }
     Copy(source) => {
-      let source_place = lower_mir_operand_place(
+      let copied = lower_typed_mir_operand_place(
         context,
         mut state,
         mut cache,
@@ -923,17 +946,13 @@ fn lower_rvalue_into(
         mut builder,
         source,
       )
-      let source_type = match find_place_type(builder, mut layout_env, source_place) {
-        Some(Value(place_type)) => place_type
-        _ => compute_operand_type(context, state.code, source)
-      }
       copy_from_view(
         mut cache,
         mut layout_env,
         mut builder,
         destination,
-        source: source_place,
-        source_type: source_type,
+        source: copied.place,
+        source_type: copied.place_type,
         owned_type: target_type,
       )
     }
@@ -1010,7 +1029,6 @@ fn lower_rvalue_into(
           CapturedPlace(
             field: capture_field,
             place: own place,
-            capture_type: own capture_type,
             is_writable: capture.is_modified,
           ),
         )
@@ -1049,22 +1067,13 @@ fn lower_rvalue_into(
           ),
         ),
       )
-      let lambda_output: Option[types.Type] = match types_type {
-        Some(Function(typed_function)) => Some(typed_function.return_type.copy())
-        _ => None
-      }
       mut builder.build_nested(
         mut cache,
         mut layout_env,
         nested_index,
         own env_fields,
         fn(child_builder, inner_cache, inner_layout_env) {
-          var inner_code = state.code.copy()
-          match lambda_output {
-            Some(out) => inner_code.result = out.copy()
-            None => {}
-          }
-          var inner = enter_state(own inner_code, self_place: state.frame.self_place)
+          var inner = enter_state(state.code.copy(), self_place: state.frame.self_place)
           let environment_parameter = mut child_builder.allocate_local(
             lowered.Type.Raw(
               scalar: memory_layout.Scalar.NullablePointer(pointee: memory_layout.Pointee.Opaque),
@@ -1440,19 +1449,7 @@ fn lower_terminator(
       mut builder.start(mut builder.allocate_block())
     }
     Unreachable | WrittenUnreachable => emit_unreachable_block(mut builder)
-    Todo => {
-      let message = "todo reached"
-      mut builder.finish(
-        lowered.Terminator.Fail(
-          failure: lowered.Failure.Todo,
-          message: lowered.Operand.Constant(constant: lowered.Constant.Bytes(bytes: message.copy())),
-          length: lowered.make_uint64_constant(message.length()),
-          site: locate_site(state.code, origin),
-          trace: None,
-        ),
-      )
-      mut builder.start(mut builder.allocate_block())
-    }
+    Todo => emit_todo_failure(mut builder, message: "todo reached", site: locate_site(state.code, origin))
     Return(returned) => {
       let frame_id = require_mir_frame_id(state.frame, state.mir_frames)
       let returned_locals = state.mir_frames[frame_id].returned

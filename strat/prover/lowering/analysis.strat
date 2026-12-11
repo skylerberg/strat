@@ -1,0 +1,934 @@
+use prover.ir
+use prover.reachable
+use prover.size_change
+use prover.tree
+use standard.serialization
+use standard_library.well_known
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+public type DisjointPair(first: List[UInt64], second: List[UInt64])
+  derives Equal, Hash, Ordered, serialization.Serialize, serialization.Deserialize
+
+public type RecursionAnalysis(
+  cyclic_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+  proof_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+  aborting: Set[names.DefinitionId],
+  terminations: Map[names.DefinitionId, size_change.Verdict],
+)
+
+public opaque type ProgramModel(
+  tables: TypeTables,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  recursion: RecursionAnalysis,
+  runs: Map[ir.Evaluation, ir.EvaluationRun],
+)
+
+type TypeScope(
+  home: names.DefinitionId,
+  source: names.DefinitionId,
+  substitution: types.Substitution,
+  bounds: interface.Bounds,
+)
+
+type ResolvedCall(
+  callee: names.DefinitionId,
+  substitution: types.Substitution,
+  clauses: List[(names.DefinitionId, types.Substitution)],
+  uses: types.CapabilitySet,
+  trait_method: Option[(names.DefinitionId, types.Substitution)],
+  impl_definition: Option[names.DefinitionId],
+)
+
+fn runs_forever_unconditionally(capabilities: types.CapabilitySet) -> Bool {
+  types.list_uses(capabilities).any(fn(item) {
+    item.base is BuiltIn(builtin: RunForever) && item.condition is Unconditional
+  })
+}
+
+fn needs_termination_verdict(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  definition: names.DefinitionId,
+) -> Bool {
+  match interface.find_signature(interface_table, declaration_table, member_table, definition) {
+    Some(signature) => signature.is_proof_only || !runs_forever_unconditionally(signature.uses)
+    None => false
+  }
+}
+
+fn decide_terminations(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  nodes: List[names.DefinitionId],
+  cyclic_groups: Map[names.DefinitionId, List[names.DefinitionId]],
+) -> Map[names.DefinitionId, size_change.Verdict]
+  uses Panic, RunForever
+{
+  var terminations: Map[names.DefinitionId, size_change.Verdict] = [:]
+  for node in nodes {
+    if !terminations.contains(node)
+      && cyclic_groups.get(node) is Some(members)
+      && members.any(fn(member) {
+        needs_termination_verdict(interface_table, declaration_table, member_table, member)
+      })
+    {
+      var summaries: List[size_change.FunctionSummary] = []
+      for member in members {
+        let summary = size_change.summarize(
+          interface_table,
+          declaration_table,
+          member_table,
+          tree_table,
+          definition: member,
+        )
+        mut summaries.push(size_change.FunctionSummary(definition: member, summary: own summary))
+      }
+      let verdicts = size_change.decide(summaries)
+      for entry in own verdicts {
+        mut terminations.insert(entry.definition, own entry.verdict)
+      }
+    }
+  }
+  terminations
+}
+
+public fn analyze_recursion(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  graph: reachable.DependencyGraph,
+) -> RecursionAnalysis
+  uses Panic, RunForever
+{
+  let cyclic_groups = reachable.list_cyclic_groups(graph.nodes, graph.references)
+  let proof_groups = reachable.list_cyclic_groups(graph.nodes, graph.proof_dependencies)
+  let aborting = reachable.list_aborting_definitions(graph)
+  let terminations = decide_terminations(
+    interface_table,
+    declaration_table,
+    member_table,
+    tree_table,
+    graph.nodes,
+    cyclic_groups,
+  )
+  RecursionAnalysis(
+    cyclic_groups: own cyclic_groups,
+    proof_groups: own proof_groups,
+    aborting: own aborting,
+    terminations: own terminations,
+  )
+}
+
+public fn build_program_model(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  tree_table: tree.TreeTable,
+  graph: reachable.DependencyGraph,
+  runs: own Map[ir.Evaluation, ir.EvaluationRun],
+) -> ProgramModel
+  uses Panic, RunForever
+{
+  let recursion = analyze_recursion(
+    interface_table,
+    declaration_table,
+    member_table,
+    tree_table,
+    graph,
+  )
+  let tables = TypeTables(
+    declaration_table: declaration_table.copy(),
+    interface_table: interface_table.copy(),
+  )
+  ProgramModel(
+    tables: own tables,
+    member_table: member_table.copy(),
+    tree_table: tree_table.copy(),
+    recursion: own recursion,
+    runs: own runs,
+  )
+}
+
+fn is_literal_construction_target(target: core.Target[tree.Expr]) -> Bool {
+  match target {
+    Function(callee, ..) => names.is_well_known_method(well_known.Method.ListFromStorage, callee)
+    TraitMethod(trait: trait_reference, ..) =>
+      names.is_well_known(well_known.Item.FromElements, trait_reference.trait_definition)
+        || names.is_well_known(well_known.Item.FromEntries, trait_reference.trait_definition)
+    Intrinsic(..) => true
+    CapabilityMethod(..) | Indirect(_) => false
+  }
+}
+
+fn is_computed_constant(tree_val: tree.Tree) -> Bool {
+  var calls_function = false
+  tree.iter_code_edges(
+    tree_val,
+    fn(site) modifies calls_function {
+      if site is CallSite(callee, ..) {
+        if !is_literal_construction_target(callee.target) {
+          calls_function = true
+        }
+      }
+    },
+  )
+  calls_function
+}
+
+fn is_generic_owner(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  owner: names.DefinitionId,
+) -> Bool {
+  match interface.find_interface(interface_table, owner) {
+    Some(TypeInterface(type_interface)) => !type_interface.type_generics.is_empty()
+    _ => {
+      let in_trait = match member_table.find_method_member(declaration_table, owner) {
+        Some(member) => interface.find_interface(interface_table, member.owner) is Some(TraitInterface(_))
+        None => false
+      }
+      if in_trait {
+        true
+      } else {
+        match interface.find_signature(interface_table, declaration_table, member_table, owner) {
+          Some(signature) => !signature.generics.is_empty() || !signature.capability_parameters.is_empty()
+          None => true
+        }
+      }
+    }
+  }
+}
+
+public fn list_owned_evaluations(
+  interface_table: interface.InterfaceTable,
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  default_table: names.DefaultTable,
+  tree_table: tree.TreeTable,
+  definition_id: names.DefinitionId,
+) -> List[ir.Evaluation]
+  uses Panic
+{
+  var evaluations: List[ir.Evaluation] = []
+  match tree_table.find_body_part(definition_id) {
+    Some(Initializer(tree_value)) => {
+      if is_computed_constant(tree_value) {
+        mut evaluations.push(ir.Evaluation.ConstantValue(constant: definition_id))
+      }
+      mut evaluations.append(
+        tree.list_evaluated_assert_origins(tree_value).map(fn(condition) {
+          ir.Evaluation.Assertion(definition: definition_id, condition: condition)
+        }),
+      )
+    }
+    Some(Body(tree_value)) => {
+      mut evaluations.append(
+        tree.list_evaluated_assert_origins(tree_value).map(fn(condition) {
+          ir.Evaluation.Assertion(definition: definition_id, condition: condition)
+        }),
+      )
+    }
+    Some(NoCode) | None => {}
+  }
+  if !is_generic_owner(interface_table, declaration_table, member_table, definition_id)
+    && tree_table.find_contract_part(definition_id) is Some(part)
+  {
+    for default_entry in part.defaults {
+      let default_constant = default_table.read_default(
+        definition_id,
+        default_entry.variant,
+        name: default_entry.name,
+      )
+      if is_computed_constant(default_entry.value) {
+        mut evaluations.push(ir.Evaluation.ConstantValue(constant: default_constant))
+      }
+    }
+  }
+  evaluations
+}
+
+fn substitute_declared_type(
+  substitution: types.Substitution,
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  value_type: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let substituted = types.substitute(substitution, value_type)
+  match interface.normalize(interface_table, bounds, type_value: substituted) {
+    Ok(normalized) => normalized
+    Err(_) => Panic.crash("Prover: normalizing ${types.show_unnamed(substituted)} failed after type checking")
+  }
+}
+
+fn substitute_type(
+  scope: TypeScope,
+  interface_table: interface.InterfaceTable,
+  value_type: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  types.erase_views(
+    substitute_declared_type(
+      scope.substitution,
+      interface_table,
+      scope.bounds,
+      value_type,
+    ),
+  )
+}
+
+fn substitute_argument_in_scope(
+  scope: TypeScope,
+  interface_table: interface.InterfaceTable,
+  argument: types.Argument,
+) -> types.Argument
+  uses Panic, RunForever
+{
+  match types.substitute_argument_erased(scope.substitution, argument) {
+    Type(value_type) => types.Argument.Type(value: substitute_type(scope, interface_table, value_type))
+    Value(value) => types.Argument.Value(value: own value)
+  }
+}
+
+fn substitute_trait_in_scope(
+  scope: TypeScope,
+  interface_table: interface.InterfaceTable,
+  trait_reference: types.TraitReference,
+) -> types.TraitReference
+  uses Panic, RunForever
+{
+  let erased = types.substitute_trait_erased(scope.substitution, trait_reference)
+  let trait_arguments = erased.trait_arguments.map(fn(argument) {
+    substitute_argument_in_scope(scope, interface_table, argument)
+  })
+  let associated = erased.associated.map(fn(binding) {
+    types.AssociatedTypeBinding(
+      name: binding.name.copy(),
+      value: substitute_type(scope, interface_table, binding.value),
+    )
+  })
+  types.TraitReference(
+    trait_definition: erased.trait_definition,
+    trait_arguments: own trait_arguments,
+    associated: own associated,
+  )
+}
+
+fn substitute_instantiation_in_scope(
+  scope: TypeScope,
+  interface_table: interface.InterfaceTable,
+  instantiation: types.Instantiation,
+) -> types.Instantiation
+  uses Panic, RunForever
+{
+  let type_arguments = instantiation.type_arguments.map(fn(argument) {
+    substitute_argument_in_scope(scope, interface_table, argument)
+  })
+  let capability_arguments = instantiation.capability_arguments.map(fn(capability_set) {
+    types.substitute_capabilities(scope.substitution, capability_set)
+  })
+  types.Instantiation(
+    type_arguments: own type_arguments,
+    capability_arguments: own capability_arguments,
+  )
+}
+
+fn list_recursion_group(
+  recursion: RecursionAnalysis,
+  definition_id: names.DefinitionId,
+) -> List[names.DefinitionId] {
+  match recursion.cyclic_groups.get(definition_id) {
+    Some(members) => members.copy()
+    None => []
+  }
+}
+
+fn is_in_same_recursion_group(
+  recursion: RecursionAnalysis,
+  first: names.DefinitionId,
+  second: names.DefinitionId,
+) -> Bool {
+  list_recursion_group(recursion, definition_id: first).contains(second)
+}
+
+fn is_definition_aborting(
+  recursion: RecursionAnalysis,
+  definition_id: names.DefinitionId,
+) -> Bool {
+  recursion.aborting.contains(definition_id)
+}
+
+fn is_capability_method(
+  declaration_table: names.DeclarationTable,
+  callee: names.DefinitionId,
+) -> Bool {
+  if declaration_table.find_kind(callee) is Some(Capability) {
+    return true
+  }
+  match declaration_table.find_declaration(callee) {
+    Some(declaration) => match declaration.container {
+      Some(container_id) => declaration_table.find_kind(container_id) is Some(Capability)
+      None => false
+    }
+    None => false
+  }
+}
+
+fn uses_unconditional_abort_or_diverge(uses_set: types.CapabilitySet) -> Bool {
+  types.list_uses(uses_set).any(fn(item) {
+    item.condition is Unconditional
+      && item.base is BuiltIn(builtin: Panic) | BuiltIn(builtin: RunForever)
+  })
+}
+
+fn may_emit_callee_axiom_ignoring_recursion(
+  declaration_table: names.DeclarationTable,
+  recursion: RecursionAnalysis,
+  callee: names.DefinitionId,
+  uses_set: types.CapabilitySet,
+) -> Bool {
+  !is_definition_aborting(recursion, definition_id: callee)
+    && !uses_unconditional_abort_or_diverge(uses_set)
+    && !is_capability_method(declaration_table, callee)
+}
+
+fn may_emit_callee_axiom(
+  declaration_table: names.DeclarationTable,
+  recursion: RecursionAnalysis,
+  home: names.DefinitionId,
+  callee: names.DefinitionId,
+  uses_set: types.CapabilitySet,
+) -> Bool {
+  !is_in_same_recursion_group(recursion, first: home, second: callee)
+    && may_emit_callee_axiom_ignoring_recursion(declaration_table, recursion, callee, uses_set)
+}
+
+fn find_signature_in_interface(
+  interface_table: interface.InterfaceTable,
+  definition_id: names.DefinitionId,
+) -> Option[view types.Signature] {
+  match interface_table.find_merged_signature(definition_id) {
+    Some(signature) => Some(signature)
+    None => interface.find_declared_signature(interface_table, definition_id)
+  }
+}
+
+fn merge_bounds(
+  primary: interface.Bounds,
+  fallback: interface.Bounds,
+) -> interface.Bounds {
+  var by_parameter = primary.by_parameter.copy()
+  for parameter, bounds in fallback.by_parameter {
+    if !by_parameter.contains(parameter) {
+      mut by_parameter.insert(parameter, bounds.copy())
+    }
+  }
+  interface.Bounds(by_parameter: own by_parameter)
+}
+
+fn callee_bounds_of(
+  interface_table: interface.InterfaceTable,
+  definition_id: names.DefinitionId,
+) -> interface.Bounds
+  uses Panic
+{
+  let merged_bounds = match interface_table.find_merged_signature(definition_id) {
+    Some(signature) => Some(interface.Bounds.close(interface_table, signature.generics))
+    None => None
+  }
+  match interface_table.find_elaborated(definition_id) {
+    Some(elaborated) => {
+      let scope_bounds = interface.Bounds.of_known(elaborated.scope.bounds)
+      let interface_bounds = match own merged_bounds {
+        Some(bounds) => own bounds
+        None => match elaborated.interface {
+          FunctionInterface(signature)
+          | TestInterface(signature)
+          | TestProvideInterface(signature, ..)
+          | TheoremInterface(signature) => interface.Bounds.close(interface_table, signature.generics)
+          TypeInterface(type_interface) => interface.Bounds.close(interface_table, type_interface.type_generics)
+          TraitInterface(trait_interface) => interface.Bounds.close(interface_table, trait_interface.trait_generics)
+          ImplInterface(impl_interface) => interface.Bounds.close(interface_table, impl_interface.impl_generics)
+          LawProofInterface(generics, ..) => interface.Bounds.close(interface_table, generics)
+          ConstantInterface(_) => interface.Bounds.none()
+        }
+      }
+      merge_bounds(primary: scope_bounds, fallback: interface_bounds)
+    }
+    None => match own merged_bounds {
+      Some(bounds) => own bounds
+      None => match interface_table.find_header(definition_id) {
+        Some(header) => interface.Bounds.of_known(header.container_scope.bounds)
+        None => interface.Bounds.none()
+      }
+    }
+  }
+}
+
+fn bind_callee_substitution(
+  interface_table: interface.InterfaceTable,
+  callee: names.DefinitionId,
+  instantiation: types.Instantiation,
+  fixed: types.Substitution = types.Substitution.default(),
+) -> types.Substitution
+  uses Panic
+{
+  let Some(signature) = find_signature_in_interface(interface_table, callee) else {
+    Panic.crash("Prover: ${callee} has no signature")
+  }
+  var remaining: List[names.GenericParameter] = []
+  for generic in signature.generics {
+    if types.find_argument(generic.generic, fixed) is None {
+      mut remaining.push(generic.generic)
+    }
+  }
+  if remaining.length() != instantiation.type_arguments.length() {
+    Panic.crash(
+      "Prover: ${instantiation.type_arguments.length()} type arguments for ${remaining.length()} unbound generics",
+    )
+  }
+  var bound = fixed.copy()
+  for parameter, argument in remaining.zip(instantiation.type_arguments) {
+    bound = types.bind_argument(parameter, argument, substitution: own bound)
+  }
+  if signature.capability_parameters.length() != instantiation.capability_arguments.length() {
+    Panic.crash(
+      "Prover: ${instantiation.capability_arguments.length()} capability arguments for ${signature.capability_parameters.length()} capability parameters",
+    )
+  }
+  types.combine_substitutions(
+    bound,
+    right: types.make_capability_substitution(
+      signature.capability_parameters,
+      instantiation.capability_arguments,
+    ),
+  )
+}
+
+fn bind_method_parameters(
+  interface_table: interface.InterfaceTable,
+  declared: names.DefinitionId,
+  written: names.DefinitionId,
+  substitution: types.Substitution,
+) -> types.Substitution
+  uses Panic
+{
+  let Some(declared_signature) = interface.find_declared_signature(interface_table, declared) else {
+    Panic.crash("Prover: the declared method ${declared} has no signature")
+  }
+  let Some(written_signature) = interface.find_declared_signature(interface_table, written) else {
+    Panic.crash("Prover: the written method ${written} has no signature")
+  }
+  if declared_signature.capability_parameters.length() != written_signature.capability_parameters.length()
+    || declared_signature.generics.length() != written_signature.generics.length()
+  {
+    Panic.crash("Prover: method ${written} disagrees with the parameters of the method ${declared} it implements")
+  }
+  let capability_renaming = types.make_capability_substitution(
+    declared_signature.capability_parameters,
+    types.list_capability_arguments(written_signature.capability_parameters),
+  )
+  let renaming = types.combine_substitutions(
+    types.make_substitution(
+      declared_signature.generics,
+      types.list_generic_arguments(written_signature.generics),
+    ),
+    right: capability_renaming,
+  )
+  types.combine_substitutions(substitution, right: renaming)
+}
+
+fn append_clause_entry(
+  collected: mut List[(names.DefinitionId, types.Substitution)],
+  source_id: names.DefinitionId,
+  substitution: types.Substitution,
+) {
+  if !collected.any(fn(existing) {
+    let (existing_id, _) = existing
+    existing_id == source_id
+  }) {
+    mut collected.push((source_id, substitution.copy()))
+  }
+}
+
+fn combine_inherited_substitution(
+  outer: types.Substitution,
+  inherited: types.Substitution,
+) -> types.Substitution {
+  types.combine_substitutions(
+    types.substitute_substitution(outer, inner: inherited),
+    right: outer,
+  )
+}
+
+fn collect_added_clauses_for(
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  member_table: names.MemberTable,
+  bounds: interface.Bounds,
+  method_id: names.DefinitionId,
+  substitution: types.Substitution,
+  is_written: Bool,
+  collected: mut List[(names.DefinitionId, types.Substitution)],
+)
+  uses Panic, RunForever
+{
+  for added in interface.list_added_clauses(
+    interface_table,
+    declaration_table,
+    member_table,
+    method_id,
+  ) {
+    let substituted_conditions = types.substitute_condition(substitution, added.holds_when)
+    let holds = match interface.decide_condition(
+      interface_table,
+      bounds,
+      condition: substituted_conditions,
+    ) {
+      Ok(Some(remaining)) => remaining.is_empty()
+      Ok(None) | Err(_) => false
+    }
+    if !holds {
+      continue
+    }
+    let added_substitution = if is_written {
+      bind_method_parameters(
+        interface_table,
+        declared: added.restating_method,
+        written: method_id,
+        substitution: added.substitution,
+      )
+    } else {
+      added.substitution.copy()
+    }
+    append_clause_entry(
+      mut collected,
+      source_id: added.restating_method,
+      substitution: combine_inherited_substitution(outer: substitution, inherited: added_substitution),
+    )
+  }
+}
+
+fn collect_clauses(
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  member_table: names.MemberTable,
+  bounds: interface.Bounds,
+  entries: List[(names.DefinitionId, types.Substitution)],
+) -> List[(names.DefinitionId, types.Substitution)]
+  uses Panic, RunForever
+{
+  var collected: List[(names.DefinitionId, types.Substitution)] = []
+  for entry in entries {
+    let (definition_id, substitution) = entry
+    match interface.find_form_origin(interface_table, declaration_table, member_table, definition_id) {
+      Some(origin_match) => match own origin_match.origin {
+        Written(written_id) => {
+          append_clause_entry(mut collected, source_id: written_id, substitution: substitution)
+          if interface.find_implemented_method(
+            interface_table,
+            declaration_table,
+            member_table,
+            written_id,
+          ) is Some(implemented) {
+            let trait_method = implemented.declared.method_definition
+            let inherited_substitution = bind_method_parameters(
+              interface_table,
+              declared: trait_method,
+              written: written_id,
+              substitution: implemented.implementation.substitution,
+            )
+            append_clause_entry(
+              mut collected,
+              source_id: trait_method,
+              substitution: combine_inherited_substitution(outer: substitution, inherited: inherited_substitution),
+            )
+          }
+          collect_added_clauses_for(
+            declaration_table,
+            interface_table,
+            member_table,
+            bounds,
+            method_id: written_id,
+            substitution: substitution,
+            is_written: true,
+            collected: mut collected,
+          )
+        }
+        Inherited(default_method_id) => {
+          append_clause_entry(
+            mut collected,
+            source_id: default_method_id,
+            substitution: combine_inherited_substitution(
+              outer: substitution,
+              inherited: origin_match.substitution,
+            ),
+          )
+          collect_added_clauses_for(
+            declaration_table,
+            interface_table,
+            member_table,
+            bounds,
+            method_id: definition_id,
+            substitution: substitution,
+            is_written: false,
+            collected: mut collected,
+          )
+        }
+      }
+      None => append_clause_entry(mut collected, source_id: definition_id, substitution: substitution)
+    }
+  }
+  collected
+}
+
+fn normalize_capabilities_in_scope(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  substitution: types.Substitution,
+  capabilities: types.CapabilitySet,
+) -> types.CapabilitySet
+  uses Panic, RunForever
+{
+  let substituted = types.substitute_capabilities(substitution, capabilities)
+  match interface.normalize_capabilities(interface_table, bounds, substituted) {
+    Ok(normalized) => own normalized
+    Err(_) => own substituted
+  }
+}
+
+fn collect_restated_trait_clauses(
+  declaration_table: names.DeclarationTable,
+  interface_table: interface.InterfaceTable,
+  member_table: names.MemberTable,
+  bounds: interface.Bounds,
+  self_type: types.Type,
+  called_trait: types.TraitReference,
+  method: names.DefinitionId,
+  instantiation: types.Instantiation,
+  collected: mut List[(names.DefinitionId, types.Substitution)],
+)
+  uses Panic
+{
+  let Some(member) = member_table.find_method_member(declaration_table, method) else {
+    return
+  }
+  let method_name = member.name
+  var candidates: List[types.TraitReference] = [called_trait.copy()]
+  for bound in interface.list_known_bounds(interface_table, bounds, self_type) {
+    if !candidates.contains(bound) {
+      mut candidates.push(bound.copy())
+    }
+  }
+  for subtrait in candidates {
+    let sub_interface = interface.read_trait_interface(interface_table, subtrait.trait_definition)
+    if sub_interface.restated.is_empty() {
+      continue
+    }
+    for restated in sub_interface.restated {
+      if restated.restated_name == method_name {
+        if interface.find_trait_restated_by(interface_table, self_type, subtrait, restated) is Some(declared)
+          && interface.is_same_trait(declared, called_trait)
+        {
+          let restated_method = member_table.read_method(subtrait.trait_definition, method_name)
+          let fixed = types.make_trait_substitution(sub_interface.trait_generics, self_type, subtrait)
+          let restated_sub = bind_callee_substitution(
+            interface_table,
+            callee: restated_method,
+            instantiation: instantiation,
+            fixed: fixed,
+          )
+          append_clause_entry(mut collected, source_id: restated_method, substitution: restated_sub)
+          break
+        }
+      }
+    }
+  }
+}
+
+fn resolve_call(
+  tables: TypeTables,
+  member_table: names.MemberTable,
+  scope: TypeScope,
+  callee: tree.Callee,
+) -> Option[ResolvedCall]
+  uses Panic, RunForever
+{
+  let resolved_uses = normalize_capabilities_in_scope(
+    tables.interface_table,
+    scope.bounds,
+    scope.substitution,
+    callee.uses,
+  )
+  match callee.target {
+    Function(callee: target_id, instantiation)
+    | CapabilityMethod(method: target_id, instantiation, ..) => {
+      let substituted_instantiation = substitute_instantiation_in_scope(
+        scope,
+        tables.interface_table,
+        instantiation,
+      )
+      let callee_substitution = bind_callee_substitution(
+        tables.interface_table,
+        callee: target_id,
+        instantiation: substituted_instantiation,
+      )
+      let clauses = collect_clauses(
+        tables.declaration_table,
+        tables.interface_table,
+        member_table,
+        scope.bounds,
+        entries: [(target_id, callee_substitution.copy())],
+      )
+      Some(
+        ResolvedCall(
+          callee: target_id,
+          substitution: own callee_substitution,
+          clauses: own clauses,
+          uses: own resolved_uses,
+          trait_method: None,
+          impl_definition: None,
+        ),
+      )
+    }
+    TraitMethod(trait: trait_reference, method, self_type, instantiation, evidence) => {
+      let substituted_instantiation = substitute_instantiation_in_scope(
+        scope,
+        tables.interface_table,
+        instantiation,
+      )
+      let resolved_evidence = match interface.resolve_evidence(
+        tables.interface_table,
+        scope.substitution,
+        self_type,
+        trait_reference,
+        evidence,
+      ) {
+        Ok(resolved) => own resolved
+        Err(_) => Panic.crash(
+          "Prover: resolving the evidence that ${types.show_unnamed(self_type)} implements ${types.show_trait_unnamed(trait_reference)} failed after type checking",
+        )
+      }
+      let substituted_trait = substitute_trait_in_scope(scope, tables.interface_table, trait_reference)
+      let substituted_self = substitute_type(scope, tables.interface_table, self_type)
+      let trait_interface = interface.read_trait_interface(
+        tables.interface_table,
+        substituted_trait.trait_definition,
+      )
+      let fixed_trait = types.make_trait_substitution(
+        trait_interface.trait_generics,
+        substituted_self,
+        substituted_trait,
+      )
+      let trait_substitution = bind_callee_substitution(
+        tables.interface_table,
+        callee: method,
+        instantiation: substituted_instantiation,
+        fixed: fixed_trait,
+      )
+      match resolved_evidence {
+        Impl(impl: impl_definition, substitution: impl_substitution)
+        | DerivedForView(viewed_impl: impl_definition, substitution: impl_substitution) => {
+          let impl_method = member_table.read_method_of_impl(impl_definition, method)
+          let own_substitution = bind_callee_substitution(
+            tables.interface_table,
+            callee: impl_method,
+            instantiation: substituted_instantiation,
+            fixed: impl_substitution,
+          )
+          var clauses = collect_clauses(
+            tables.declaration_table,
+            tables.interface_table,
+            member_table,
+            scope.bounds,
+            entries: [(impl_method, own_substitution.copy()), (method, trait_substitution.copy())],
+          )
+          collect_restated_trait_clauses(
+            tables.declaration_table,
+            tables.interface_table,
+            member_table,
+            scope.bounds,
+            self_type: substituted_self,
+            called_trait: substituted_trait,
+            method: method,
+            instantiation: substituted_instantiation,
+            collected: mut clauses,
+          )
+          Some(
+            ResolvedCall(
+              callee: impl_method,
+              substitution: own own_substitution,
+              clauses: own clauses,
+              uses: own resolved_uses,
+              trait_method: Some((method, own trait_substitution)),
+              impl_definition: Some(impl_definition),
+            ),
+          )
+        }
+        Bound | DerivedForTuple(..) => {
+          var clauses = collect_clauses(
+            tables.declaration_table,
+            tables.interface_table,
+            member_table,
+            scope.bounds,
+            entries: [(method, trait_substitution.copy())],
+          )
+          collect_restated_trait_clauses(
+            tables.declaration_table,
+            tables.interface_table,
+            member_table,
+            scope.bounds,
+            self_type: substituted_self,
+            called_trait: substituted_trait,
+            method: method,
+            instantiation: substituted_instantiation,
+            collected: mut clauses,
+          )
+          Some(
+            ResolvedCall(
+              callee: method,
+              substitution: trait_substitution.copy(),
+              clauses: own clauses,
+              uses: own resolved_uses,
+              trait_method: Some((method, own trait_substitution)),
+              impl_definition: None,
+            ),
+          )
+        }
+      }
+    }
+    Intrinsic(..) | Indirect(_) => None
+  }
+}
+
+fn is_indirect_variant(
+  tables: TypeTables,
+  value_type: types.Type,
+  variant: types.VariantIndex,
+) -> Bool
+  uses Panic
+{
+  match types.strip_view(value_type) {
+    Declared(definition, ..) => match interface.read_type_interface(tables.interface_table, definition).shape {
+      Sum(variants) => {
+        if variant.index >= variants.length() {
+          Panic.crash("Prover: variant ${variant.index} of ${variants.length()} in ${definition}")
+        }
+        variants[variant.index].is_indirect
+      }
+      _ => Panic.crash("Prover: a variant of ${definition}, which is not a sum type")
+    }
+    _ => false
+  }
+}

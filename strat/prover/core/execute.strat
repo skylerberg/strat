@@ -1,0 +1,350 @@
+use prover.diagnostics
+use prover.ir
+use prover.logic
+
+fn append_unique_declarations(
+  declarations: mut List[logic.Declaration],
+  declared: mut Set[logic.Symbol],
+  definitions: mut Set[logic.Symbol],
+  source: List[logic.Declaration],
+)
+  uses Panic
+{
+  for declaration in source {
+    match declaration {
+      Constant(symbol, ..) | Function(symbol, ..) => {
+        if mut declared.insert_new(symbol) {
+          mut declarations.push(declaration.copy())
+        }
+      }
+      Definition(symbol, ..) => {
+        if mut definitions.insert_new(symbol) {
+          mut declarations.push(declaration.copy())
+        }
+      }
+      Datatype(..) => Panic.crash("Prover: a datatype is derived from its sort")
+    }
+  }
+}
+
+fn merge_task_declarations(
+  unit_declarations: List[logic.Declaration],
+  unit_declared: Set[logic.Symbol],
+  unit_definitions: Set[logic.Symbol],
+  task_declarations: List[logic.Declaration],
+) -> List[logic.Declaration]
+  uses Panic
+{
+  if task_declarations.is_empty() {
+    return unit_declarations.copy()
+  }
+  var declarations = unit_declarations.copy()
+  var declared = unit_declared.copy()
+  var definitions = unit_definitions.copy()
+  append_unique_declarations(mut declarations, mut declared, mut definitions, task_declarations)
+  declarations
+}
+
+fn assume_under(
+  arena: mut logic.Arena,
+  facts: mut FactList,
+  path_condition: logic.Term,
+  term: logic.Term,
+)
+  uses Panic, RunForever
+{
+  if path_condition == logic.false_term() || term == logic.true_term() {
+    return
+  }
+  let guarded = logic.implies(mut arena, path_condition, conclusion: term)
+  fact_list_add(mut arena, mut facts, guarded)
+}
+
+fn name_joined_path(
+  arena: mut logic.Arena,
+  facts: mut FactList,
+  next_path_id: mut UInt64,
+  parent: logic.Term,
+  joined: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  next_path_id += 1
+  let symbol = logic.make_variable_symbol(mut arena, label: "path", numbers: [next_path_id])
+  mut facts.path_declarations.push(logic.Declaration.Constant(symbol, sort: logic.bool_sort()))
+  let path_term = mut arena.symbol_term(symbol)
+  fact_list_define_equality(mut arena, mut facts, defined: path_term, value: joined)
+  fact_list_note_path_parent(mut facts, child: path_term, parent: parent)
+  path_term
+}
+
+fn commands_contain_break(commands: List[ir.Command]) -> Bool
+  uses RunForever
+{
+  for command in commands {
+    match command {
+      Break => return true
+      Branch(then_branch, else_branch, ..) => {
+        if commands_contain_break(then_branch) || commands_contain_break(else_branch) {
+          return true
+        }
+      }
+      Assume(_) | Define(..) | Specify(..) | Assert(_) | IsolatedAssert(..) | Scope(_) | CatchBreak(_) | Stop => {}
+    }
+  }
+  false
+}
+
+fn commands_end_without_continuing(commands: List[ir.Command]) -> Bool
+  uses RunForever
+{
+  if commands_contain_break(commands) {
+    return false
+  }
+  for command in commands {
+    match command {
+      Stop => return true
+      Break => return false
+      Branch(then_branch, else_branch, ..) => {
+        if commands_end_without_continuing(then_branch) && commands_end_without_continuing(else_branch) {
+          return true
+        }
+      }
+      CatchBreak(body) => {
+        if commands_end_without_continuing(body) {
+          return true
+        }
+      }
+      Assume(_) | Define(..) | Specify(..) | Assert(_) | IsolatedAssert(..) | Scope(_) => {}
+    }
+  }
+  false
+}
+
+fn execute_scoped(
+  arena: mut logic.Arena,
+  context: ObligationContext,
+  instance: diagnostics.Instance,
+  base_declarations: List[logic.Declaration],
+  facts: mut FactList,
+  pending: mut List[PendingObligation],
+  next_path_id: mut UInt64,
+  path_condition: logic.Term,
+  commands: List[ir.Command],
+)
+  uses Panic, RunForever
+{
+  let checkpoint = fact_list_checkpoint(facts)
+  var scoped_pending: List[PendingObligation] = []
+  var scoped_break = logic.false_term()
+  let _ = execute_commands(
+    mut arena,
+    context,
+    instance,
+    base_declarations,
+    mut facts,
+    mut scoped_pending,
+    mut next_path_id,
+    path_condition,
+    mut scoped_break,
+    commands,
+  )
+  for obligation in finalize_obligations(
+    mut arena,
+    context,
+    facts,
+    base_declarations,
+    own scoped_pending,
+  ) {
+    mut pending.push(PendingObligation.Ready(own obligation))
+  }
+  fact_list_restore(mut facts, checkpoint)
+}
+
+fn execute_commands(
+  arena: mut logic.Arena,
+  context: ObligationContext,
+  instance: diagnostics.Instance,
+  base_declarations: List[logic.Declaration],
+  facts: mut FactList,
+  pending: mut List[PendingObligation],
+  next_path_id: mut UInt64,
+  path_condition: logic.Term,
+  break_condition: mut logic.Term,
+  commands: List[ir.Command],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  var current = path_condition
+  for command in commands {
+    if current == logic.false_term() {
+      return logic.false_term()
+    }
+    match command {
+      Assume(term) => assume_under(mut arena, mut facts, current, term)
+      Define(defined, value) => fact_list_define_equality(mut arena, mut facts, defined, value)
+      Specify(subject, fact) => fact_list_specify_fact(mut arena, mut facts, subject, fact)
+      Assert(check) => {
+        if check.goal == logic.true_term() {
+          continue
+        }
+        if check.goal != logic.false_term()
+          && !check.is_proven_by_evaluation
+          && fact_list_holds(arena, facts, under: current, goal: check.goal)
+        {
+          assume_under(mut arena, mut facts, current, check.goal)
+          continue
+        }
+        mut pending.push(
+          PendingObligation.Deferred(
+            fact_count: fact_list_count(facts),
+            condition: current,
+            instance: instance.copy(),
+            check: check.copy(),
+          ),
+        )
+        if check.is_refutable {
+          assume_under(mut arena, mut facts, current, check.goal)
+        }
+      }
+      IsolatedAssert(check, declarations, facts: isolated_facts) => {
+        if check.goal == logic.true_term() {
+          continue
+        }
+        let obligation = build_obligation(
+          mut arena,
+          context,
+          declarations: declarations.copy(),
+          facts_before: isolated_facts.copy(),
+          condition: logic.true_term(),
+          instance: instance,
+          check: check,
+        )
+        mut pending.push(PendingObligation.Ready(own obligation))
+      }
+      Branch(condition, then_branch, else_branch) => {
+        let then_ends = commands_end_without_continuing(then_branch)
+        let else_ends = commands_end_without_continuing(else_branch)
+        let negated = logic.not(mut arena, condition)
+        if current == logic.true_term() && then_ends && !else_ends {
+          execute_scoped(mut arena, context, instance, base_declarations, mut facts, mut pending, mut next_path_id, condition, then_branch)
+          assume_under(mut arena, mut facts, logic.true_term(), negated)
+          current = execute_commands(mut arena, context, instance, base_declarations, mut facts, mut pending, mut next_path_id, logic.true_term(), mut break_condition, else_branch)
+        } else if current == logic.true_term() && else_ends && !then_ends {
+          execute_scoped(mut arena, context, instance, base_declarations, mut facts, mut pending, mut next_path_id, negated, else_branch)
+          assume_under(mut arena, mut facts, logic.true_term(), condition)
+          current = execute_commands(mut arena, context, instance, base_declarations, mut facts, mut pending, mut next_path_id, logic.true_term(), mut break_condition, then_branch)
+        } else {
+          let then_start = logic.conjoin_condition(mut arena, current, condition)
+          let else_start = logic.conjoin_condition(mut arena, current, negated)
+          let then_end = if then_ends {
+            execute_scoped(mut arena, context, instance, base_declarations, mut facts, mut pending, mut next_path_id, then_start, then_branch)
+            logic.false_term()
+          } else {
+            execute_commands(mut arena, context, instance, base_declarations, mut facts, mut pending, mut next_path_id, then_start, mut break_condition, then_branch)
+          }
+          let else_end = if else_ends {
+            execute_scoped(mut arena, context, instance, base_declarations, mut facts, mut pending, mut next_path_id, else_start, else_branch)
+            logic.false_term()
+          } else {
+            execute_commands(mut arena, context, instance, base_declarations, mut facts, mut pending, mut next_path_id, else_start, mut break_condition, else_branch)
+          }
+          if then_end == logic.false_term() {
+            current = else_end
+          } else if else_end == logic.false_term() {
+            current = then_end
+          } else if then_end == then_start && else_end == else_start {
+            current = current
+          } else {
+            let joined = logic.or(mut arena, then_end, right: else_end)
+            current = name_joined_path(mut arena, mut facts, mut next_path_id, parent: current, joined: joined)
+          }
+        }
+      }
+      Scope(body) => {
+        execute_scoped(mut arena, context, instance, base_declarations, mut facts, mut pending, mut next_path_id, current, body)
+      }
+      CatchBreak(body) => {
+        var inner_break = logic.false_term()
+        let fallthrough = execute_commands(mut arena, context, instance, base_declarations, mut facts, mut pending, mut next_path_id, current, mut inner_break, body)
+        if fallthrough == logic.false_term() {
+          if inner_break == logic.false_term() {
+            return logic.false_term()
+          } else {
+            current = name_joined_path(mut arena, mut facts, mut next_path_id, parent: current, joined: inner_break)
+          }
+        } else if inner_break != logic.false_term() {
+          let joined = logic.or(mut arena, fallthrough, right: inner_break)
+          current = name_joined_path(mut arena, mut facts, mut next_path_id, parent: current, joined: joined)
+        } else {
+          current = fallthrough
+        }
+      }
+      Break => {
+        break_condition = logic.or(mut arena, break_condition, right: current)
+        return logic.false_term()
+      }
+      Stop => return logic.false_term()
+    }
+  }
+  current
+}
+
+fn execute_unit(
+  arena: mut logic.Arena,
+  context: ObligationContext,
+  unit_declarations: List[logic.Declaration],
+  hidden_types: List[logic.TypeId],
+  preamble: List[ir.Command],
+  tasks: List[ir.Task],
+) -> List[Obligation]
+  uses Panic, RunForever
+{
+  var base_declarations: List[logic.Declaration] = List.with_capacity(unit_declarations.length())
+  var declared: Set[logic.Symbol] = Set.with_capacity(unit_declarations.length())
+  var definitions: Set[logic.Symbol] = Set.with_capacity(16)
+  append_unique_declarations(mut base_declarations, mut declared, mut definitions, unit_declarations)
+  var facts = fact_list_create(hidden_types)
+  var next_path_id: UInt64 = 0
+  if !preamble.is_empty() {
+    var preamble_pending: List[PendingObligation] = []
+    var preamble_break = logic.false_term()
+    let empty_instance = diagnostics.Instance(builtins: [], condition: [])
+    let _ = execute_commands(
+      mut arena,
+      context,
+      empty_instance,
+      base_declarations,
+      mut facts,
+      mut preamble_pending,
+      mut next_path_id,
+      logic.true_term(),
+      mut preamble_break,
+      preamble,
+    )
+  }
+  let preamble_checkpoint = fact_list_checkpoint(facts)
+  var obligations: List[Obligation] = []
+  for task in tasks {
+    let task_declarations = merge_task_declarations(base_declarations, declared, definitions, task.declarations)
+    var pending: List[PendingObligation] = []
+    var top_break = logic.false_term()
+    let _ = execute_commands(
+      mut arena,
+      context,
+      task.instance,
+      task_declarations,
+      mut facts,
+      mut pending,
+      mut next_path_id,
+      logic.true_term(),
+      mut top_break,
+      task.commands,
+    )
+    mut obligations.append(
+      finalize_obligations(mut arena, context, facts, task_declarations, own pending),
+    )
+    fact_list_restore(mut facts, preamble_checkpoint)
+  }
+  obligations
+}
