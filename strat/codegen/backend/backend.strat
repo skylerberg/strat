@@ -162,20 +162,13 @@ fn path_string(file_path: files.Path) -> String {
   }
 }
 
-fn make_evaluated(item: lowered.Item) -> diagnostics.Evaluated
-  uses Panic
-{
-  match item {
-    Constant(constant, ..) => diagnostics.Evaluated.Constant(constant)
-    Assertion(definition, condition) => diagnostics.Evaluated.Assertion(definition, condition: condition)
-    _ => Panic.crash("Backend: ${lowered.show_item_unnamed(item)} is not evaluated")
-  }
-}
-
 fn stop_evaluation(evaluated: lowered.Item, stop: evaluator.Stop) -> diagnostics.Failure
   uses Panic
 {
-  diagnostics.Failure.EvaluationStopped(evaluated: make_evaluated(evaluated), stop: stop.copy())
+  match evaluated {
+    Constant(constant, ..) => diagnostics.Failure.EvaluationStopped(constant, stop: stop.copy())
+    _ => Panic.crash("Backend: ${lowered.show_item_unnamed(evaluated)} is not a constant")
+  }
 }
 
 fn test_program_outcome(status: processes.ExitStatus) -> diagnostics.TestProgramOutcome {
@@ -252,19 +245,7 @@ fn Backend.ensure_lowered(mut self, item: lowered.Item)
           mut self.drop_and_copy_cache,
           mut self.layout_cache,
           fn(context, _, layout_env) {
-            lowering.lower_evaluated_item(context, mut layout_env, item, outcome.copy())
-          },
-        )
-      }
-      Assertion(definition, condition) => {
-        let outcome = mut self.mir_evaluator.evaluate_assertion(definition, condition)
-        lower_with_caches(
-          self.lowering_context,
-          self.compiler.system,
-          mut self.drop_and_copy_cache,
-          mut self.layout_cache,
-          fn(context, _, layout_env) {
-            lowering.lower_evaluated_item(context, mut layout_env, item, outcome.copy())
+            lowering.lower_constant_item(context, mut layout_env, constant, arguments, outcome.copy())
           },
         )
       }
@@ -299,7 +280,7 @@ fn Backend.collect_linked(mut self, roots: List[lowered.Item]) -> List[LinkedIte
       mut self.ensure_lowered(item)
       match self.lowered_items.get(item) {
         None => Panic.crash("Backend: missing lowered item after insert")
-        Some(Compiled(fragment) | Evaluated(fragment) | ComputedAtStart(fragment)) => {
+        Some(Compiled(fragment)) => {
           mut queue.append_items(fragment.references())
           mut linked.push(LinkedItem.Ready(item: own item, fragment: fragment.copy()))
         }
@@ -454,10 +435,9 @@ fn find_type_owner(type_value: ground.Type) -> Option[names.DefinitionId] {
 
 fn find_item_owner(item: lowered.Item) -> Option[names.DefinitionId] {
   match item {
-    Code(definition, ..) | Assertion(definition, ..) => Some(definition)
-    Constant(constant, ..) => Some(constant)
+    Code(definition, ..) => Some(definition)
+    Constant(constant, ..) | Initializer(constant, ..) => Some(constant)
     Drop(type) | Copy(type) | Debug(type) | UntypedDrop(type) => find_type_owner(type)
-    Initializer(evaluated) => find_item_owner(evaluated)
     Generated(Entry(impl_method)) => Some(impl_method.impl)
     Generated(LockedEntry(capability, ..)) => Some(capability)
     Generated(Adapter(function, ..)) => Some(function)
@@ -572,7 +552,7 @@ fn Backend.render_unit_batches(
             is_worked_on: fn(package) { is_worked_on(package) },
             find_fragment: fn(called) {
               match lowered_items.get(called) {
-                Some(Compiled(fragment) | Evaluated(fragment) | ComputedAtStart(fragment)) => Some(fragment)
+                Some(Compiled(fragment)) => Some(fragment)
                 _ => None
               }
             },
@@ -1097,10 +1077,11 @@ fn order_initializers(declaration_table: names.DeclarationTable, units: List[Com
   var initialized_set: Set[lowered.Item] = Set.with_capacity(units.length())
   var references_by_constant: Map[lowered.Item, List[lowered.Item]] = Map.with_capacity(units.length())
   for unit in units {
-    if unit.item is Initializer(evaluated) {
-      mut initialized.push(evaluated.copy())
-      mut initialized_set.insert(evaluated.copy())
-      mut references_by_constant.get_or_insert(evaluated.copy(), default: []).append_items(
+    if unit.item is Initializer(constant, arguments) {
+      let constant_item = lowered.Item.Constant(constant, arguments: arguments.copy())
+      mut initialized.push(constant_item.copy())
+      mut initialized_set.insert(constant_item.copy())
+      mut references_by_constant.get_or_insert(own constant_item, default: []).append_items(
         unit.fragment.references(),
       )
     }
@@ -1130,8 +1111,14 @@ fn order_initializers(declaration_table: names.DeclarationTable, units: List[Com
     mut ordered.append_items(ready)
     pending = own waiting
   }
-  ordered.map(fn(constant) {
-    emit_c.make_symbol(declaration_table, lowered.Item.Initializer(evaluated: constant.copy()))
+  ordered.map(fn(item) {
+    match item {
+      Constant(constant, arguments) => emit_c.make_symbol(
+        declaration_table,
+        lowered.Item.Initializer(constant, arguments: arguments.copy()),
+      )
+      _ => Panic.crash("Backend: non-constant initializer")
+    }
   })
 }
 
@@ -1146,17 +1133,17 @@ fn Backend.trace_item(mut self, root_item: lowered.Item) -> List[emit_c.Reachabl
     head += 1
     if !visited.contains(item) {
       mut visited.insert(item.copy())
-      var current = item.copy()
-      while true {
-        mut self.ensure_lowered(current)
-        match self.lowered_items.get(current) {
-          Some(Compiled(fragment) | Evaluated(fragment) | ComputedAtStart(fragment)) => {
+      mut self.ensure_lowered(item)
+      match self.lowered_items.get(item) {
+        Some(Compiled(fragment)) => mut queue.append_items(fragment.references())
+        Some(Unfinished(_) | Stopped(_)) => if item is Constant(constant, arguments) {
+          let initializer = lowered.Item.Initializer(constant, arguments: arguments.copy())
+          mut self.ensure_lowered(initializer)
+          if self.lowered_items.get(initializer) is Some(Compiled(fragment)) {
             mut queue.append_items(fragment.references())
-            break
           }
-          Some(Unfinished(_) | Stopped(_)) => current = lowered.Item.Initializer(evaluated: current.copy())
-          None => break
         }
+        None => {}
       }
     }
   }
@@ -1164,13 +1151,16 @@ fn Backend.trace_item(mut self, root_item: lowered.Item) -> List[emit_c.Reachabl
   emit_c.trace_reachable(
     [root_item.copy()],
     lookup: fn(item) {
-      var current = item.copy()
-      while true {
-        match lowered_items.get(current) {
-          Some(Compiled(fragment) | Evaluated(fragment) | ComputedAtStart(fragment)) => return Some(fragment)
-          Some(Unfinished(_) | Stopped(_)) => current = lowered.Item.Initializer(evaluated: current.copy())
-          None => return None
+      match lowered_items.get(item) {
+        Some(Compiled(fragment)) => Some(fragment)
+        Some(Unfinished(_) | Stopped(_)) => match item {
+          Constant(constant, arguments) => match lowered_items.get(lowered.Item.Initializer(constant, arguments: arguments.copy())) {
+            Some(Compiled(fragment)) => Some(fragment)
+            _ => None
+          }
+          _ => None
         }
+        None => None
       }
     },
   )

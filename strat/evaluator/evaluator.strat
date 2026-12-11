@@ -1132,7 +1132,7 @@ fn Evaluator.find_source_graph(self, source: GraphSource) -> view mir.Graph
       definition,
       node: condition,
     ) {
-      Some(asserted) => asserted.form
+      Some(graph) => graph
       None => Panic.crash(
         "Evaluator: ${self.declaration_table.show(definition)} has no assertion by evaluation at ${condition.number()}",
       )
@@ -1333,6 +1333,256 @@ fn Evaluator.eval_body(
   result
 }
 
+type TerminatorStep =
+  | Next(block: UInt64)
+  | Returned(value: Value)
+
+fn Evaluator.exec_statement(
+  mut self,
+  frame: mut Frame,
+  body: mir.GraphBody,
+  statement: mir.GraphStatement,
+) -> Result[Unit, Stop]
+  uses Panic, RunForever
+{
+  mut self.consume_step()?
+  match statement.kind {
+    Basic(Assign(target, value)) => {
+      let is_alias = match target.root, value {
+        Local(local), Operand(Borrow(place: source, operand_type, ..)) if target.projections.is_empty() && !types.is_mut(operand_type) => {
+          let source_location = mut self.resolve_location(mut frame, source)?
+          mut frame.aliases.insert(local, own source_location)
+          true
+        }
+        _, _ => false
+      }
+      if !is_alias {
+        let target_type = match target.root {
+          Local(local) if target.projections.is_empty() && local < body.locals.length() =>
+            body.locals[local].local_type.copy()
+          _ => types.unit_type()
+        }
+        let evaluated = mut self.eval_rvalue(mut frame, value, target_type)?
+        let destination = mut self.resolve_location(mut frame, target)?
+        write_location(mut self.slots, destination, own evaluated)?
+      }
+      Ok(Unit)
+    }
+    Basic(Call(destination, call)) => {
+      let returned = mut self.eval_call(mut frame, call)?
+      if destination is Some(target_place) {
+        let target_location = mut self.resolve_location(mut frame, target_place)?
+        write_location(mut self.slots, target_location, own returned)?
+      }
+      Ok(Unit)
+    }
+    Basic(Assert(condition, message)) => match mut self.eval_operand(mut frame, condition)? {
+      Bool(true) => Ok(Unit)
+      Bool(false) => Err(Stop.AssertionFailed(message: message.copy()))
+      _ => Panic.crash("Evaluator: Assert condition is not Bool")
+    }
+    Basic(Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_) | Echo(_))
+    | Drop(_)
+    | DropVariantStorage(..) => Ok(Unit)
+    ProvideStart(provided, ..) => {
+      var entries: List[ProvidedCapability] = []
+      for item in provided {
+        let receiver = if item.mode is Mut {
+          match item.value {
+            Borrow(place, ..) | Use(place, ..) =>
+              CallArgument.ByLocation(location: mut self.resolve_location(mut frame, place)?)
+            other => {
+              let value = mut self.eval_operand(mut frame, other)?
+              let temp_slot = self.slots.length()
+              mut self.slots.push(own value)
+              CallArgument.ByLocation(location: Location(slot: temp_slot, path: []))
+            }
+          }
+        } else {
+          CallArgument.ByValue(value: mut self.eval_operand(mut frame, item.value)?)
+        }
+        for entry in item.provides {
+          let subst = types.substitute_substitution(frame.substitution, inner: entry.arguments)
+          mut entries.push(
+            ProvidedCapability(
+              capability: entry.capability,
+              impl_definition: entry.impl,
+              substitution: own subst,
+              receiver: receiver.copy(),
+            ),
+          )
+        }
+      }
+      mut self.capability_stack.push(own entries)
+      Ok(Unit)
+    }
+    ProvideEnd => {
+      let _ = mut self.capability_stack.pop()
+      Ok(Unit)
+    }
+  }
+}
+
+fn Evaluator.enter_for_loop(
+  mut self,
+  frame: mut Frame,
+  block: UInt64,
+  head: mir.LoopHead,
+) -> Result[UInt64, Stop]
+  uses Panic, RunForever
+{
+  match head.iteration {
+    Range(start, stop, is_inclusive) => {
+      let start_val = mut self.eval_operand(mut frame, start)?
+      let stop_val = mut self.eval_operand(mut frame, stop)?
+      let range_state = match start_val, stop_val {
+        Integer(kind, value: low), Integer(value: high, ..) => RangeLoopState(
+          current: low.copy(),
+          stop: high.copy(),
+          is_inclusive,
+          integer_kind: Some(kind),
+        )
+        Character(low), Character(high) => RangeLoopState(
+          current: math.BigInteger.from(low),
+          stop: math.BigInteger.from(high),
+          is_inclusive,
+          integer_kind: None,
+        )
+        _, _ => Panic.crash("Evaluator: invalid For range bounds")
+      }
+      if range_has_value(range_state) {
+        let item_value = make_range_value(range_state.integer_kind, range_state.current)
+        let part_location = self.resolve_local_location(frame, head.part)
+        write_location(mut self.slots, part_location, own item_value)?
+        mut frame.loops.push(
+          ActiveLoop(
+            head_block: block,
+            head: head.copy(),
+            state: LoopIterationState.RangeLoop(state: own range_state),
+          ),
+        )
+        Ok(head.body)
+      } else {
+        pop_exited_loops(mut frame, head.after)
+        Ok(head.after)
+      }
+    }
+    Pull(cursor, next, ..) => {
+      let cursor_location = mut self.resolve_location(mut frame, cursor)?
+      match mut self.eval_pull_next(mut frame, cursor_location, next)? {
+        Some(item_value) => {
+          let part_location = self.resolve_local_location(frame, head.part)
+          write_location(mut self.slots, part_location, own item_value)?
+          mut frame.loops.push(
+            ActiveLoop(
+              head_block: block,
+              head: head.copy(),
+              state: LoopIterationState.PullLoop(cursor: own cursor_location, next: next.copy()),
+            ),
+          )
+          Ok(head.body)
+        }
+        None => {
+          pop_exited_loops(mut frame, head.after)
+          Ok(head.after)
+        }
+      }
+    }
+  }
+}
+
+fn Evaluator.advance_loop_iteration(
+  mut self,
+  frame: mut Frame,
+  loop_block: UInt64,
+) -> Result[UInt64, Stop]
+  uses Panic, RunForever
+{
+  while !frame.loops.is_empty() && frame.loops[frame.loops.length() - 1].head_block != loop_block {
+    let _ = mut frame.loops.pop()
+  }
+  let Some(active) = mut frame.loops.pop() else {
+    Panic.crash("Evaluator: IterationEnd for inactive loop block ${loop_block}")
+  }
+  match own active.state {
+    RangeLoop(range_state) => match advance_range(range_state) {
+      Some(next_state) => {
+        let item_value = make_range_value(next_state.integer_kind, next_state.current)
+        let part_location = self.resolve_local_location(frame, active.head.part)
+        write_location(mut self.slots, part_location, own item_value)?
+        let body_block = active.head.body
+        mut frame.loops.push(
+          ActiveLoop(
+            head_block: active.head_block,
+            head: own active.head,
+            state: LoopIterationState.RangeLoop(state: own next_state),
+          ),
+        )
+        Ok(body_block)
+      }
+      None => {
+        let after_block = active.head.after
+        pop_exited_loops(mut frame, after_block)
+        Ok(after_block)
+      }
+    }
+    PullLoop(cursor, next) => match mut self.eval_pull_next(mut frame, cursor, next)? {
+      Some(item_value) => {
+        let part_location = self.resolve_local_location(frame, active.head.part)
+        write_location(mut self.slots, part_location, own item_value)?
+        let body_block = active.head.body
+        mut frame.loops.push(
+          ActiveLoop(
+            head_block: active.head_block,
+            head: own active.head,
+            state: LoopIterationState.PullLoop(cursor: own cursor, next: own next),
+          ),
+        )
+        Ok(body_block)
+      }
+      None => {
+        let after_block = active.head.after
+        pop_exited_loops(mut frame, after_block)
+        Ok(after_block)
+      }
+    }
+  }
+}
+
+fn Evaluator.step_terminator(
+  mut self,
+  frame: mut Frame,
+  block: UInt64,
+  terminator: mir.Terminator,
+) -> Result[TerminatorStep, Stop]
+  uses Panic, RunForever
+{
+  match terminator {
+    Goto(target) => {
+      pop_exited_loops(mut frame, target)
+      Ok(TerminatorStep.Next(block: target))
+    }
+    Branch(condition, yes, no) => {
+      let target = match mut self.eval_operand(mut frame, condition)? {
+        Bool(true) => yes
+        Bool(false) => no
+        _ => Panic.crash("Evaluator: Branch condition is not Bool")
+      }
+      pop_exited_loops(mut frame, target)
+      Ok(TerminatorStep.Next(block: target))
+    }
+    For(head) => Ok(TerminatorStep.Next(block: mut self.enter_for_loop(mut frame, block, head)?))
+    IterationEnd(loop_block) =>
+      Ok(TerminatorStep.Next(block: mut self.advance_loop_iteration(mut frame, loop_block)?))
+    Return(Some(operand)) => Ok(TerminatorStep.Returned(value: mut self.eval_operand(mut frame, operand)?))
+    Return(None) => Ok(TerminatorStep.Returned(value: Value.Unit))
+    Todo => Err(Stop.TodoReached(message: "todo reached"))
+    Unreachable | WrittenUnreachable => Err(Stop.Panicked(message: "unreachable code reached"))
+    Fork(..) | Join(_) | Cancel(..) =>
+      Err(Stop.Panicked(message: "concurrency is not available during constant evaluation"))
+  }
+}
+
 fn Evaluator.run_frame_blocks(
   mut self,
   frame: mut Frame,
@@ -1348,210 +1598,11 @@ fn Evaluator.run_frame_blocks(
     }
     let basic = body.blocks[block]
     for statement in basic.statements {
-      mut self.consume_step()?
-      match statement.kind {
-        Basic(Assign(target, value)) => {
-          let is_alias = match target.root, value {
-            Local(local), Operand(Borrow(place: source, operand_type, ..)) if target.projections.is_empty() && !types.is_mut(operand_type) => {
-              let source_location = mut self.resolve_location(mut frame, source)?
-              mut frame.aliases.insert(local, own source_location)
-              true
-            }
-            _, _ => false
-          }
-          if !is_alias {
-            let target_type = match target.root {
-              Local(local) if target.projections.is_empty() && local < body.locals.length() =>
-                body.locals[local].local_type.copy()
-              _ => types.unit_type()
-            }
-            let evaluated = mut self.eval_rvalue(mut frame, value, target_type)?
-            let destination = mut self.resolve_location(mut frame, target)?
-            write_location(mut self.slots, destination, own evaluated)?
-          }
-        }
-        Basic(Call(destination, call)) => {
-          let returned = mut self.eval_call(mut frame, call)?
-          if destination is Some(target_place) {
-            let target_location = mut self.resolve_location(mut frame, target_place)?
-            write_location(mut self.slots, target_location, own returned)?
-          }
-        }
-        Basic(Assert(condition, message)) => {
-          match mut self.eval_operand(mut frame, condition)? {
-            Bool(true) => {}
-            Bool(false) => return Err(Stop.AssertionFailed(message: message.copy()))
-            _ => Panic.crash("Evaluator: Assert condition is not Bool")
-          }
-        }
-        Basic(Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_) | Echo(_))
-        | Drop(_)
-        | DropVariantStorage(..) => {}
-        ProvideStart(provided, ..) => {
-          var entries: List[ProvidedCapability] = []
-          for item in provided {
-            let receiver = if item.mode is Mut {
-              match item.value {
-                Borrow(place, ..) | Use(place, ..) =>
-                  CallArgument.ByLocation(location: mut self.resolve_location(mut frame, place)?)
-                other => {
-                  let value = mut self.eval_operand(mut frame, other)?
-                  let temp_slot = self.slots.length()
-                  mut self.slots.push(own value)
-                  CallArgument.ByLocation(location: Location(slot: temp_slot, path: []))
-                }
-              }
-            } else {
-              CallArgument.ByValue(value: mut self.eval_operand(mut frame, item.value)?)
-            }
-            for entry in item.provides {
-              let subst = types.substitute_substitution(frame.substitution, inner: entry.arguments)
-              mut entries.push(
-                ProvidedCapability(
-                  capability: entry.capability,
-                  impl_definition: entry.impl,
-                  substitution: own subst,
-                  receiver: receiver.copy(),
-                ),
-              )
-            }
-          }
-          mut self.capability_stack.push(own entries)
-        }
-        ProvideEnd => {
-          let _ = mut self.capability_stack.pop()
-        }
-      }
+      mut self.exec_statement(mut frame, body, statement)?
     }
-    match basic.terminator {
-      Goto(target) => {
-        pop_exited_loops(mut frame, target)
-        block = target
-      }
-      Branch(condition, yes, no) => {
-        let target = match mut self.eval_operand(mut frame, condition)? {
-          Bool(true) => yes
-          Bool(false) => no
-          _ => Panic.crash("Evaluator: Branch condition is not Bool")
-        }
-        pop_exited_loops(mut frame, target)
-        block = target
-      }
-      For(head) => match head.iteration {
-        Range(start, stop, is_inclusive) => {
-          let start_val = mut self.eval_operand(mut frame, start)?
-          let stop_val = mut self.eval_operand(mut frame, stop)?
-          let range_state = match start_val, stop_val {
-            Integer(kind, value: low), Integer(value: high, ..) => RangeLoopState(
-              current: low.copy(),
-              stop: high.copy(),
-              is_inclusive,
-              integer_kind: Some(kind),
-            )
-            Character(low), Character(high) => RangeLoopState(
-              current: math.BigInteger.from(low),
-              stop: math.BigInteger.from(high),
-              is_inclusive,
-              integer_kind: None,
-            )
-            _, _ => Panic.crash("Evaluator: invalid For range bounds")
-          }
-          if range_has_value(range_state) {
-            let item_value = make_range_value(range_state.integer_kind, range_state.current)
-            let part_location = self.resolve_local_location(frame, head.part)
-            write_location(mut self.slots, part_location, own item_value)?
-            mut frame.loops.push(
-              ActiveLoop(
-                head_block: block,
-                head: head.copy(),
-                state: LoopIterationState.RangeLoop(state: own range_state),
-              ),
-            )
-            block = head.body
-          } else {
-            pop_exited_loops(mut frame, head.after)
-            block = head.after
-          }
-        }
-        Pull(cursor, next, ..) => {
-          let cursor_location = mut self.resolve_location(mut frame, cursor)?
-          match mut self.eval_pull_next(mut frame, cursor_location, next)? {
-            Some(item_value) => {
-              let part_location = self.resolve_local_location(frame, head.part)
-              write_location(mut self.slots, part_location, own item_value)?
-              mut frame.loops.push(
-                ActiveLoop(
-                  head_block: block,
-                  head: head.copy(),
-                  state: LoopIterationState.PullLoop(cursor: own cursor_location, next: next.copy()),
-                ),
-              )
-              block = head.body
-            }
-            None => {
-              pop_exited_loops(mut frame, head.after)
-              block = head.after
-            }
-          }
-        }
-      }
-      IterationEnd(loop_block) => {
-        while !frame.loops.is_empty() && frame.loops[frame.loops.length() - 1].head_block != loop_block {
-          let _ = mut frame.loops.pop()
-        }
-        let Some(active) = mut frame.loops.pop() else {
-          Panic.crash("Evaluator: IterationEnd for inactive loop block ${loop_block}")
-        }
-        match own active.state {
-          RangeLoop(range_state) => match advance_range(range_state) {
-            Some(next_state) => {
-              let item_value = make_range_value(next_state.integer_kind, next_state.current)
-              let part_location = self.resolve_local_location(frame, active.head.part)
-              write_location(mut self.slots, part_location, own item_value)?
-              let body_block = active.head.body
-              mut frame.loops.push(
-                ActiveLoop(
-                  head_block: active.head_block,
-                  head: own active.head,
-                  state: LoopIterationState.RangeLoop(state: own next_state),
-                ),
-              )
-              block = body_block
-            }
-            None => {
-              let after_block = active.head.after
-              pop_exited_loops(mut frame, after_block)
-              block = after_block
-            }
-          }
-          PullLoop(cursor, next) => match mut self.eval_pull_next(mut frame, cursor, next)? {
-            Some(item_value) => {
-              let part_location = self.resolve_local_location(frame, active.head.part)
-              write_location(mut self.slots, part_location, own item_value)?
-              let body_block = active.head.body
-              mut frame.loops.push(
-                ActiveLoop(
-                  head_block: active.head_block,
-                  head: own active.head,
-                  state: LoopIterationState.PullLoop(cursor: own cursor, next: own next),
-                ),
-              )
-              block = body_block
-            }
-            None => {
-              let after_block = active.head.after
-              pop_exited_loops(mut frame, after_block)
-              block = after_block
-            }
-          }
-        }
-      }
-      Return(Some(operand)) => return mut self.eval_operand(mut frame, operand)
-      Return(None) => return Ok(Value.Unit)
-      Todo => return Err(Stop.TodoReached(message: "todo reached"))
-      Unreachable | WrittenUnreachable => return Err(Stop.Panicked(message: "unreachable code reached"))
-      Fork(..) | Join(_) | Cancel(..) =>
-        return Err(Stop.Panicked(message: "concurrency is not available during constant evaluation"))
+    match mut self.step_terminator(mut frame, block, basic.terminator)? {
+      Next(next_block) => block = next_block
+      Returned(value) => return Ok(own value)
     }
   }
 }
