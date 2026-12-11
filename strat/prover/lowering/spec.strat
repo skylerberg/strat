@@ -1156,7 +1156,7 @@ fn eval_quantified_spec(
   let bound_symbol = mut symbols.make_fresh_symbol("quant")
   let bound_term = mut symbols.arena.symbol_term(bound_symbol)
   var inner_builder = FormulaBuilder.create()
-  let (bound_sort, premise, inner_valuation) = match binder {
+  let (bound_sort, premise, inner_valuation, non_empty_domain) = match binder {
     OverType(local, value_type) => {
       let bound_type = substitute_type(env.scope, model.tables.interface_table, value_type)
       let bound_sort = encoding.sort_of(mut symbols.arena, bound_type)
@@ -1165,7 +1165,7 @@ fn eval_quantified_spec(
       ).unwrap_or(logic.true_term())
       var next_valuation = env.current.copy()
       mut next_valuation.bind_local(local, value_type: bound_type, term: bound_term)
-      (bound_sort, range_premise, own next_valuation)
+      (bound_sort, range_premise, own next_valuation, None)
     }
     OverRange(pattern, start, stop, is_inclusive) => {
       let Some(start_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: start, lambdas: lambdas) else {
@@ -1182,7 +1182,18 @@ fn eval_quantified_spec(
       let (pattern_condition, next_valuation) = match_pattern(
         mut symbols, mut axioms, mut inner_builder, model, env, scrutinee: encoding.TypedTerm(value_type: own pattern_type, term: bound_term), pattern: pattern,
       )
-      (logic.int_sort(), logic.and(mut symbols.arena, left: range_premise, right: pattern_condition), own next_valuation)
+      let non_empty = if pattern_condition == logic.true_term() {
+        Some(
+          if is_inclusive {
+            logic.less_equal(mut symbols.arena, left: start_typed.term, right: stop_typed.term)
+          } else {
+            logic.less(mut symbols.arena, left: start_typed.term, right: stop_typed.term)
+          },
+        )
+      } else {
+        None
+      }
+      (logic.int_sort(), logic.and(mut symbols.arena, left: range_premise, right: pattern_condition), own next_valuation, non_empty)
     }
     OverElements(pattern, count, position, element) => {
       let Some(count_typed) = denote_expr(mut symbols, mut axioms, mut builder, model, env, expr: count, lambdas: lambdas) else {
@@ -1203,10 +1214,16 @@ fn eval_quantified_spec(
       let (element_condition, element_valuation) = match_pattern(
         mut symbols, mut axioms, mut inner_builder, model, env: position_env, scrutinee: element_typed, pattern: pattern,
       )
+      let non_empty = if position_condition == logic.true_term() && element_condition == logic.true_term() {
+        Some(logic.less(mut symbols.arena, left: logic.zero_term(), right: count_typed.term))
+      } else {
+        None
+      }
       (
         logic.int_sort(),
         logic.conjunction(mut symbols.arena, [range_premise, position_condition, element_condition]),
         own element_valuation,
+        non_empty,
       )
     }
   }
@@ -1214,6 +1231,31 @@ fn eval_quantified_spec(
   let body_term = match denote_expr(mut symbols, mut axioms, mut inner_builder, model, env: body_env, expr: body, lambdas: lambdas) {
     Some(body_typed) => body_typed.term
     None => mut inner_builder.fresh_value(mut symbols, label: "unknown", value_type: types.bool_type())
+  }
+  if non_empty_domain is Some(domain_non_empty) && inner_builder.existentials.is_empty() {
+    let mentions_bound = logic.exists_subterm(
+      symbols.arena,
+      term: body_term,
+      predicate: fn(subterm) { symbols.arena.read_term(subterm) is Symbol(sym) && sym == bound_symbol },
+    )
+    let facts_mention_bound = inner_builder.facts.any(fn(fact) {
+      logic.exists_subterm(
+        symbols.arena,
+        term: fact,
+        predicate: fn(subterm) { symbols.arena.read_term(subterm) is Symbol(sym) && sym == bound_symbol },
+      )
+    })
+    if !mentions_bound && !facts_mention_bound {
+      for fact in inner_builder.facts {
+        mut builder.assume(fact)
+      }
+      return Some(
+        match quantifier {
+          Forall => logic.implies(mut symbols.arena, premise: domain_non_empty, conclusion: body_term)
+          Exists => logic.and(mut symbols.arena, left: domain_non_empty, right: body_term)
+        },
+      )
+    }
   }
   Some(
     close_quantifier_body(
@@ -1462,6 +1504,90 @@ fn denote_scalar_operation(
   result_term
 }
 
+fn expr_is_simple_fixing_rhs(expr: tree.Expr) -> Bool {
+  var simple = true
+  tree.iter_run_block_exprs(tree.Block(statements: [], value: Some(expr.copy())), fn(sub) modifies simple {
+    match sub.kind {
+      Specification(Result | Quantified(..))
+      | Control(Block(_) | If(..) | Match(..) | Return(_) | Break | Continue | Todo | Unreachable)
+      | Call(_) => simple = false
+      Read(place) if place.root is Entry(..) => simple = false
+      _ => {}
+    }
+  })
+  simple
+}
+
+fn find_result_fixing_rhs(expr: tree.Expr) -> Option[tree.Expr] {
+  match expr.kind {
+    Operator(Compare(comparison: Equal, left, right)) | Specification(Identical(left, right)) => {
+      if left.kind is Specification(Result) && expr_is_simple_fixing_rhs(right) {
+        Some(right.copy())
+      } else if right.kind is Specification(Result) && expr_is_simple_fixing_rhs(left) {
+        Some(left.copy())
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn try_denote_fixing_postcondition(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  builder: mut FormulaBuilder,
+  model: ProgramModel,
+  env: SpecEnv,
+  resolved: ResolvedCall,
+  arg_types: List[types.Type],
+  arg_terms: List[logic.Term],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  if is_definition_aborting(model.recursion, definition_id: resolved.callee)
+    || is_in_same_recursion_group(model.recursion, first: env.scope.home, second: resolved.callee)
+    || is_in_same_recursion_group(model.recursion, first: resolved.callee, second: resolved.callee)
+  {
+    return None
+  }
+  let current_module = model.tables.declaration_table.read_declaration(env.scope.home).module_path
+  var arg_typed: List[encoding.TypedTerm] = List.with_capacity(arg_terms.length())
+  for index in 0..arg_terms.length() {
+    if index >= arg_types.length() {
+      break
+    }
+    mut arg_typed.push(encoding.TypedTerm(value_type: arg_types[index].copy(), term: arg_terms[index]))
+  }
+  for entry in resolved.clauses {
+    let (clause_source, clause_sub) = entry
+    let Some(part) = model.tree_table.find_contract_part(clause_source) else { continue }
+    let Some(contract) = part.contract else { continue }
+    let post_scope = TypeScope(home: env.scope.home, source: clause_source, substitution: clause_sub.copy(), bounds: env.scope.bounds.copy())
+    for post in contract.postconditions {
+      if !formula_when_holds(post_scope, model.tables.interface_table, post.when)
+        || names_hidden_definition(model, current_module, post)
+      {
+        continue
+      }
+      if find_result_fixing_rhs(post.value) is Some(rhs_expr) {
+        let post_val = bind_matching_locals(Valuation.empty(), contract.parameters, arg_typed)
+        let post_env = SpecEnv.at(scope: post_scope, valuation: post_val, ghosts: empty_ghost_scope())
+        var rhs_builder = FormulaBuilder.create()
+        if denote_expr(mut symbols, mut axioms, mut rhs_builder, model, env: post_env, expr: rhs_expr) is Some(rhs_typed)
+          && rhs_builder.existentials.is_empty()
+        {
+          for fact in rhs_builder.facts {
+            mut builder.assume(fact)
+          }
+          return Some(rhs_typed.term)
+        }
+      }
+    }
+  }
+  None
+}
+
 fn denote_call_expr(
   symbols: mut SymbolTable,
   axioms: mut AxiomQueue,
@@ -1550,6 +1676,10 @@ fn denote_call_expr(
       }
       if model.tables.declaration_table.find_kind(resolved.callee) is Some(Theorem) {
         return Some(mut symbols.arena.symbol_term(logic.unit_symbol()))
+      }
+      if try_denote_fixing_postcondition(mut symbols, mut axioms, mut builder, model, env, resolved, arg_types, arg_terms) is Some(fixed_term) {
+        mut builder.assume(encoding.make_in_range(mut symbols.arena, result_type, term: fixed_term))
+        return Some(fixed_term)
       }
       let symbol = resolve_pure_call_symbol(
         mut symbols, mut axioms, model, env.scope, resolved, arg_types, result_type,
