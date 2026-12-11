@@ -11,6 +11,7 @@ use type_checker.infer
 use type_checker.interface
 use type_checker.names
 use type_checker.package_checks
+use type_checker.resolve
 
 public type MirDatabaseStats(
   mir_loaded: UInt64 = 0,
@@ -750,5 +751,265 @@ public fn lower_and_check_ownership(
     lowered: Lowered(own mir_table, own disjoint_pairs, diagnostics: own reported),
     own tree_table,
     stats: MirDatabaseStats(mir_loaded, mir_computed),
+  )
+}
+
+type MirClosureResult(
+  closure_ids: List[names.DefinitionId],
+  newly_lowered_ids: List[names.DefinitionId],
+)
+
+fn preload_and_lower_mir_closure_into(
+  interface_table: mut interface.InterfaceTable,
+  symbol_table: mut names.SymbolTable,
+  package_graph: names.PackageGraph,
+  file_table: mut names.FileTable,
+  declaration_table: mut names.DeclarationTable,
+  member_table: mut names.MemberTable,
+  default_table: mut names.DefaultTable,
+  impl_table: mut names.ImplTable,
+  mir_table: mut mir.MirTable,
+  resolutions: mut resolve.ResolutionTable,
+  store: mut database.Store,
+  session: mut DatabaseSession,
+  seeds: List[names.DefinitionId],
+  includes_evaluated_asserts: Bool,
+  report_progress: (fn(Progress) uses generic Granted),
+) -> Result[MirClosureResult, sqlite.Error]
+  uses Panic, RunForever, generic Granted
+{
+  let mir_before = snapshot_mir_presence(file_table.list_ids(), mir_table, tree_table: None)
+  var unused_tree_table = tree.TreeTable.default()
+  var unused_disjoint_pairs: Map[names.DefinitionId, List[lowering.DisjointPair]] = Map.with_capacity(0)
+
+  var frontier = seeds.copy()
+  var seen_closure: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
+  var closure_ids: List[names.DefinitionId] = List.with_capacity(frontier.length() + 32)
+  var walked_nodes: Set[names.DefinitionId] = Set.with_capacity(frontier.length() + 32)
+  var recheck_after_defaults: List[names.DefinitionId] = []
+  var lowered_any = false
+
+  while !frontier.is_empty() || !recheck_after_defaults.is_empty() {
+    var wave_ids: List[names.DefinitionId] = []
+    if !frontier.is_empty() {
+      let db_reached = expand_reachable_declarations(
+        mut store,
+        mut session,
+        mut symbol_table,
+        mut file_table,
+        mut declaration_table,
+        mut member_table,
+        mut default_table,
+        mut impl_table,
+        seed_local_ids: frontier,
+      )?
+      for id in frontier {
+        if mut seen_closure.insert_new(id) {
+          mut wave_ids.push(id)
+          mut closure_ids.push(id)
+        }
+      }
+      for id in db_reached {
+        if mut seen_closure.insert_new(id) {
+          mut wave_ids.push(id)
+          mut closure_ids.push(id)
+        }
+      }
+      frontier = []
+    }
+    if !wave_ids.is_empty() {
+      ensure_interfaces_loaded_for_local_ids(
+        mut store,
+        session,
+        declaration_table,
+        impl_table,
+        definition_ids: wave_ids,
+        interface_table: mut interface_table,
+      )?
+      var extra_cursor: UInt64 = 0
+      while extra_cursor < wave_ids.length() {
+        var extra_ids: List[names.DefinitionId] = []
+        while extra_cursor < wave_ids.length() {
+          let id = wave_ids[extra_cursor]
+          extra_cursor += 1
+          let source_owner = match default_table.find_default_name(id) {
+            Some(default_name) => default_name.owner
+            None => id
+          }
+          if source_owner != id && mut seen_closure.insert_new(source_owner) {
+            mut extra_ids.push(source_owner)
+          }
+          if interface.find_form_source(interface_table, declaration_table, member_table, source_owner) is Some(form_id) {
+            if mut seen_closure.insert_new(form_id) {
+              mut extra_ids.push(form_id)
+            }
+          }
+        }
+        if !extra_ids.is_empty() {
+          ensure_interfaces_loaded_for_closure(
+            mut store,
+            mut session,
+            mut symbol_table,
+            mut file_table,
+            mut declaration_table,
+            mut member_table,
+            mut default_table,
+            mut impl_table,
+            extra_ids,
+            mut interface_table,
+          )?
+          for extra_id in extra_ids {
+            mut wave_ids.push(extra_id)
+            mut closure_ids.push(extra_id)
+          }
+        }
+      }
+      load_mir_for_definitions(
+        mut store,
+        session,
+        definition_ids: wave_ids,
+        includes_mir: true,
+        includes_trees: false,
+        mir_table: mut mir_table,
+        tree_table: mut unused_tree_table,
+        disjoint_pairs: mut unused_disjoint_pairs,
+      )?
+
+      var missing_body_set: Set[names.DefinitionId] = Set.with_capacity(16)
+      var missing_bodies: List[names.DefinitionId] = []
+      for id in wave_ids {
+        let source_owner = match default_table.find_default_name(id) {
+          Some(default_name) => default_name.owner
+          None => id
+        }
+        if interface.find_form_source(interface_table, declaration_table, member_table, source_owner) is Some(form_id) {
+          if (mir_table.find_body_part(form_id) is None || mir_table.find_defaults(form_id) is None)
+            && mut missing_body_set.insert_new(form_id)
+          {
+            mut missing_bodies.push(form_id)
+          }
+        }
+      }
+      if !missing_bodies.is_empty() {
+        lowered_any = true
+        prepare_definitions_for_inference(
+          mut store,
+          mut session,
+          mut symbol_table,
+          package_graph,
+          mut file_table,
+          mut declaration_table,
+          mut member_table,
+          mut default_table,
+          mut impl_table,
+          mut interface_table,
+          mut resolutions,
+          definition_ids: missing_bodies,
+        )?
+        for index, definition_id in missing_bodies.enumerate() {
+          report_progress(
+            Progress.Step(
+              activity: "checking run closure bodies and building their MIR",
+              completed: index,
+              total: missing_bodies.length(),
+            ),
+          )
+          match infer.check_body(
+            symbol_table,
+            package_graph,
+            file_table,
+            declaration_table,
+            member_table,
+            default_table,
+            resolutions,
+            interface_table,
+            definition_id,
+          ) {
+            Ok(outcome) => insert_graph_parts(
+              interface_table,
+              mut mir_table,
+              definition_id,
+              outcome.checked.form,
+            )
+            Err(diagnostics) => {
+              report_progress(Progress.StageAbandoned)
+              crash_on_inference_failure(file_table, declaration_table, definition_id, diagnostics)
+            }
+          }
+        }
+        report_progress(
+          Progress.Step(
+            activity: "checking run closure bodies and building their MIR",
+            completed: missing_bodies.length(),
+            total: missing_bodies.length(),
+          ),
+        )
+      }
+    }
+
+    var nodes_to_walk: List[names.DefinitionId] = own recheck_after_defaults
+    recheck_after_defaults = []
+    for id in wave_ids {
+      if mut walked_nodes.insert_new(id) {
+        mut nodes_to_walk.push(id)
+      }
+    }
+    var next_frontier: List[names.DefinitionId] = []
+    for node in nodes_to_walk {
+      let references = callee.list_graph_references(
+        interface_table,
+        declaration_table,
+        member_table,
+        default_table,
+        mir_table,
+        node,
+        includes_evaluated_asserts: includes_evaluated_asserts,
+      )
+      var had_missing_default = false
+      for reference in references {
+        if !seen_closure.contains(reference) {
+          mut next_frontier.push(reference)
+        }
+        if default_table.find_default_name(reference) is Some(default_name) {
+          let needs_default = match interface.find_form_source(
+            interface_table,
+            declaration_table,
+            member_table,
+            default_name.owner,
+          ) {
+            Some(form_id) => mir_table.find_defaults(form_id) is None
+            None => !seen_closure.contains(default_name.owner)
+          }
+          if needs_default {
+            had_missing_default = true
+            if !seen_closure.contains(reference) {
+              mut next_frontier.push(reference)
+            }
+            if !seen_closure.contains(default_name.owner) {
+              mut next_frontier.push(default_name.owner)
+            }
+          }
+        }
+      }
+      if had_missing_default {
+        mut recheck_after_defaults.push(node)
+      }
+    }
+    frontier = own next_frontier
+  }
+  if lowered_any {
+    report_progress(Progress.StageEnded)
+  }
+
+  Ok(
+    MirClosureResult(
+      closure_ids: own closure_ids,
+      newly_lowered_ids: list_newly_lowered_ids(
+        file_table.list_ids(),
+        before: mir_before,
+        mir_table: mir_table,
+        tree_table: None,
+      ),
+    ),
   )
 }
