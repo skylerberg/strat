@@ -1,0 +1,1618 @@
+use prover.diagnostics
+use prover.encoding
+use prover.ir
+use prover.logic
+use prover.reachable
+use prover.size_change
+use prover.tree
+use support.language
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type IntegerInstance(
+  builtins: List[diagnostics.BuiltinBinding],
+  substitution: types.Substitution,
+)
+
+type ParameterImplementors(
+  parameter: names.GenericParameter,
+  implementors: List[language.BuiltinType],
+)
+
+fn has_circular_proof_obligation(task: ir.Task) -> Bool {
+  for command in task.commands {
+    if command is Assert(check) && (check.obligation is CircularProof(..) | ConstantCycle(..)) {
+      return true
+    }
+  }
+  false
+}
+
+fn push_non_empty_task(
+  tasks: mut List[ir.Task],
+  builtins: List[diagnostics.BuiltinBinding],
+  condition: List[types.BoundCondition],
+  commands: own List[ir.Command],
+) {
+  if !commands.is_empty() {
+    mut tasks.push(
+      ir.Task(
+        instance: diagnostics.Instance(builtins: builtins.copy(), condition: condition.copy()),
+        declarations: [],
+        commands: own commands,
+      ),
+    )
+  }
+}
+
+fn list_integer_instances(
+  declaration_table: names.DeclarationTable,
+  member_table: names.MemberTable,
+  definition_id: names.DefinitionId,
+  signature: types.Signature,
+) -> List[IntegerInstance] {
+  var parameters: List[ParameterImplementors] = []
+  if member_table.find_method_member(declaration_table, definition_id) is Some(member) {
+    if types.find_integer_implementors(member.owner) is Some(builtins) {
+      mut parameters.push(
+        ParameterImplementors(
+          parameter: types.make_self_parameter(member.owner),
+          implementors: own builtins,
+        ),
+      )
+    }
+  }
+  for generic in signature.generics {
+    if generic.kind is TypeGeneric(bounds) {
+      if types.find_bound_integer_implementors(bounds) is Some(builtins) {
+        mut parameters.push(
+          ParameterImplementors(
+            parameter: generic.generic,
+            implementors: own builtins,
+          ),
+        )
+      }
+    }
+  }
+  var instances: List[IntegerInstance] = [
+    IntegerInstance(builtins: [], substitution: types.Substitution.default()),
+  ]
+  for entry in parameters {
+    var expanded: List[IntegerInstance] = []
+    for instance in instances {
+      for builtin in entry.implementors {
+        if types.find_scalar_type(builtin) is Some(scalar_type) {
+          var next_builtins = instance.builtins.copy()
+          mut next_builtins.push(
+            diagnostics.BuiltinBinding(
+              parameter: declaration_table.show_generic_parameter(entry.parameter),
+              builtin,
+            ),
+          )
+          let next_substitution = types.bind_argument(
+            entry.parameter,
+            argument: types.Argument.Type(value: own scalar_type),
+            substitution: instance.substitution.copy(),
+          )
+          mut expanded.push(
+            IntegerInstance(builtins: own next_builtins, substitution: own next_substitution),
+          )
+        }
+      }
+    }
+    instances = own expanded
+  }
+  instances
+}
+
+fn compute_allowed_capabilities(
+  interface_table: interface.InterfaceTable,
+  bounds: interface.Bounds,
+  uses_set: types.CapabilitySet,
+  condition: List[types.BoundCondition],
+  excluded: Option[types.Capability],
+) -> AllowedCapabilities
+  uses Panic, RunForever
+{
+  var allowed = AllowedCapabilities.from_uses(uses_set, excluded: excluded.copy())
+  for item in types.list_uses(uses_set) {
+    let is_excluded = match excluded {
+      Some(skipped) => item.base == skipped
+      None => false
+    }
+    if is_excluded {
+      continue
+    }
+    match item.condition {
+      Unconditional => {}
+      UnlessValues => allowed = allowed.with_added(item.base.copy())
+      UnlessBounds(unless_clauses) => {
+        let ruled_out = interface.implies_condition(
+          interface_table,
+          bounds,
+          premise: condition,
+          conclusion: unless_clauses,
+        ).unwrap_or(false)
+        if !ruled_out {
+          allowed = allowed.with_added(item.base.copy())
+        }
+      }
+    }
+  }
+  allowed
+}
+
+fn record_undecided_condition(
+  interface_table: interface.InterfaceTable,
+  base_bounds: interface.Bounds,
+  substitution: types.Substitution,
+  raw_condition: List[types.BoundCondition],
+  seen: mut Set[List[types.BoundCondition]],
+  collected: mut List[List[types.BoundCondition]],
+)
+  uses Panic, RunForever
+{
+  if raw_condition.is_empty() {
+    return
+  }
+  let substituted = types.substitute_condition(substitution, raw_condition)
+  if interface.decide_condition(interface_table, base_bounds, condition: substituted) is Ok(Some(undecided)) {
+    if !undecided.is_empty() && mut seen.insert_new(undecided.copy()) {
+      mut collected.push(own undecided)
+    }
+  }
+}
+
+fn record_contract_when_conditions(
+  interface_table: interface.InterfaceTable,
+  base_bounds: interface.Bounds,
+  substitution: types.Substitution,
+  contract: tree.Contract,
+  seen: mut Set[List[types.BoundCondition]],
+  collected: mut List[List[types.BoundCondition]],
+)
+  uses Panic, RunForever
+{
+  for requirement in contract.preconditions {
+    record_undecided_condition(interface_table, base_bounds, substitution, raw_condition: requirement.clause.when, seen: mut seen, collected: mut collected)
+  }
+  for postcondition in contract.postconditions {
+    record_undecided_condition(interface_table, base_bounds, substitution, raw_condition: postcondition.when, seen: mut seen, collected: mut collected)
+  }
+  for measure in contract.decreases {
+    record_undecided_condition(interface_table, base_bounds, substitution, raw_condition: measure.when, seen: mut seen, collected: mut collected)
+  }
+  for cost_entry in contract.costs {
+    record_undecided_condition(interface_table, base_bounds, substitution, raw_condition: cost_entry.when, seen: mut seen, collected: mut collected)
+  }
+}
+
+fn collect_slice_when_conditions(
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  definition_id: names.DefinitionId,
+  base_bounds: interface.Bounds,
+  substitution: types.Substitution,
+  uses_set: types.CapabilitySet,
+  contract_opt: Option[view tree.Contract],
+  body_tree: tree.Tree,
+) -> List[List[types.BoundCondition]]
+  uses Panic, RunForever
+{
+  let interface_table = model.tables.interface_table
+  let declaration_table = model.tables.declaration_table
+  var seen: Set[List[types.BoundCondition]] = Set.with_capacity(4)
+  var collected: List[List[types.BoundCondition]] = []
+  for item in types.list_uses(uses_set) {
+    if item.condition is UnlessBounds(unless_clauses) {
+      record_undecided_condition(
+        interface_table,
+        base_bounds,
+        substitution: types.Substitution.default(),
+        raw_condition: unless_clauses,
+        seen: mut seen,
+        collected: mut collected,
+      )
+    }
+  }
+  if contract_opt is Some(contract) {
+    record_contract_when_conditions(interface_table, base_bounds, substitution, contract, seen: mut seen, collected: mut collected)
+  }
+  if interface.find_implemented_method(interface_table, declaration_table, model.member_table, definition_id) is Some(implemented) {
+    let trait_method = implemented.declared.method_definition
+    if tree_table.find_source_contract(interface_table, declaration_table, model.member_table, trait_method) is Some(trait_contract) {
+      let inherited_sub = bind_method_parameters(
+        interface_table,
+        declared: trait_method,
+        written: definition_id,
+        substitution: implemented.implementation.substitution,
+      )
+      let combined_sub = combine_inherited_substitution(outer: substitution, inherited: inherited_sub)
+      record_contract_when_conditions(interface_table, base_bounds, substitution: combined_sub, contract: trait_contract, seen: mut seen, collected: mut collected)
+    }
+  }
+  for added in interface.list_added_clauses(interface_table, declaration_table, model.member_table, definition_id) {
+    record_undecided_condition(interface_table, base_bounds, substitution, raw_condition: added.holds_when, seen: mut seen, collected: mut collected)
+    if tree_table.find_source_contract(interface_table, declaration_table, model.member_table, added.restating_method) is Some(restated_contract) {
+      let added_sub = bind_method_parameters(
+        interface_table,
+        declared: added.restating_method,
+        written: definition_id,
+        substitution: added.substitution,
+      )
+      let combined_sub = combine_inherited_substitution(outer: substitution, inherited: added_sub)
+      record_contract_when_conditions(interface_table, base_bounds, substitution: combined_sub, contract: restated_contract, seen: mut seen, collected: mut collected)
+    }
+  }
+  let base_scope = TypeScope(
+    home: definition_id,
+    source: definition_id,
+    substitution: substitution.copy(),
+    bounds: base_bounds.copy(),
+  )
+  tree.iter_code_edges(
+    body_tree,
+    fn(site) modifies seen, collected {
+      if site is CallSite(callee, ..) {
+        if resolve_call(model.tables, model.member_table, scope: base_scope, callee: callee) is Some(resolved) {
+          for entry in resolved.clauses {
+            let (clause_source, clause_sub) = entry
+            if tree_table.find_contract_part(clause_source) is Some(part) && part.contract is Some(callee_contract) {
+              for requirement in callee_contract.preconditions {
+                record_undecided_condition(
+                  interface_table,
+                  base_bounds,
+                  substitution: clause_sub,
+                  raw_condition: requirement.clause.when,
+                  seen: mut seen,
+                  collected: mut collected,
+                )
+              }
+            }
+          }
+        }
+      }
+    },
+  )
+  collected
+}
+
+fn enqueue_bound_trait_laws(
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  scope: TypeScope,
+)
+  uses Panic, RunForever
+{
+  let interface_table = model.tables.interface_table
+  for parameter, bounds in scope.bounds.by_parameter {
+    let value_type = substitute_type(scope, interface_table, types.Type.GenericParameter(parameter))
+    for bound in bounds {
+      let resolved_trait = substitute_trait_in_scope(scope, interface_table, bound)
+      match interface.resolve_evidence(interface_table, scope.substitution, value_type, trait_reference: resolved_trait, evidence: types.Evidence.Bound) {
+        Ok(Impl(impl: impl_id, ..)) | Ok(DerivedForView(viewed_impl: impl_id, ..)) => {
+          if !is_law_impl_circular(model, home: scope.home, impl_definition: impl_id) {
+            mut axioms.enqueue_trait_laws(
+              TraitLawAxiom(
+                home: scope.home,
+                bounds: scope.bounds.copy(),
+                impl_definition: Some(impl_id),
+                trait_reference: resolved_trait.copy(),
+                value_type: value_type.copy(),
+              ),
+            )
+          }
+        }
+        Ok(Bound) =>
+          mut axioms.enqueue_trait_laws(
+            TraitLawAxiom(
+              home: scope.home,
+              bounds: scope.bounds.copy(),
+              impl_definition: None,
+              trait_reference: resolved_trait.copy(),
+              value_type: value_type.copy(),
+            ),
+          )
+        Ok(DerivedForTuple(..)) | Err(_) => {}
+      }
+    }
+  }
+}
+
+fn check_and_denote_formula(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  unit_diagnostics: mut UnitDiagnostics,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  env: SpecEnv,
+  body_tables: BodyTables,
+  formula: tree.Formula,
+  recursion: Option[RecursionSpec] = None,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  verify_formula_checks(
+    mut symbols,
+    mut axioms,
+    mut unit_diagnostics,
+    mut path,
+    model,
+    tree_table,
+    scope: env.scope,
+    entry: env.entry,
+    ghosts: env.ghosts,
+    body_tables: body_tables,
+    formula: formula,
+    recursion: recursion,
+  )
+  denote_formula(mut symbols, mut axioms, model, env, formula).emit(mut symbols, mut path)
+}
+
+fn check_and_assume_formula(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  unit_diagnostics: mut UnitDiagnostics,
+  path: mut Path,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  env: SpecEnv,
+  body_tables: BodyTables,
+  formula: tree.Formula,
+  recursion: Option[RecursionSpec] = None,
+)
+  uses Panic, RunForever
+{
+  let term = check_and_denote_formula(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, env, body_tables, formula, recursion)
+  mut path.assume(term)
+}
+
+fn bind_formula_parameters(
+  base_valuation: Valuation,
+  parameters: List[tree.LocalBinding],
+  parameter_types: List[types.Type],
+  terms: List[logic.Term],
+) -> Valuation {
+  var bound = base_valuation.copy()
+  for index, binding in parameters.enumerate() {
+    if index < parameter_types.length() && index < terms.length() {
+      mut bound.bind_local(binding.local.copy(), value_type: parameter_types[index].copy(), term: terms[index])
+    }
+  }
+  bound
+}
+
+fn make_ghost_reason_obligation(
+  source: names.DefinitionId,
+  default_origin: core.Origin,
+  reason: tree.GhostReason,
+) -> (diagnostics.Location, diagnostics.Obligation) {
+  match reason {
+    Written => (
+      locate(source, default_origin),
+      diagnostics.Obligation.AssertionMayFail(clause: quote(source, default_origin)),
+    )
+    Generated(origin, check) => (
+      locate(source, origin),
+      diagnostics.Obligation.GeneratedCheckMayFail(check, moment: None),
+    )
+  }
+}
+
+fn make_ghost_reason_check(
+  source: names.DefinitionId,
+  default_origin: core.Origin,
+  reason: tree.GhostReason,
+  goal: logic.Term,
+) -> ir.Check {
+  let (location, obligation) = make_ghost_reason_obligation(source, default_origin, reason)
+  ir.Check(location, obligation: own obligation, goal)
+}
+
+fn check_abstract_ghost_witness(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  entry_valuation: Valuation,
+  base_valuation: Valuation,
+  ghosts: GhostScope,
+  parameter_types: List[types.Type],
+  result_type: types.Type,
+  postconditions: List[tree.Formula],
+  witness: tree.Formula,
+  reason: tree.GhostReason,
+  path: mut Path,
+)
+  uses Panic, RunForever
+{
+  if postconditions.is_empty() {
+    return
+  }
+  var witness_terms: List[logic.Term] = []
+  for parameter_type in parameter_types {
+    let arrived = mut path.arrive(mut symbols, label: "ghost_witness_arg", value_type: parameter_type)
+    assume_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type: parameter_type, term: arrived)
+    mut witness_terms.push(arrived)
+  }
+  let witness_valuation = bind_formula_parameters(base_valuation, witness.parameters, parameter_types, witness_terms)
+  let witness_env = SpecEnv(scope: scope.copy(), entry: entry_valuation.copy(), current: own witness_valuation, ghosts: ghosts.copy())
+  let witness_term = denote_formula(mut symbols, mut axioms, model, env: witness_env, formula: witness).emit(mut symbols, mut path)
+  var witness_goals: List[logic.Term] = []
+  for postcondition in postconditions {
+    var post_valuation = bind_formula_parameters(base_valuation, postcondition.parameters, parameter_types, witness_terms)
+    mut post_valuation.set_result(Some(encoding.TypedTerm(value_type: result_type.copy(), term: witness_term)))
+    let post_env = SpecEnv(scope: scope.copy(), entry: entry_valuation.copy(), current: own post_valuation, ghosts: ghosts.copy())
+    mut witness_goals.push(
+      denote_formula(mut symbols, mut axioms, model, env: post_env, formula: postcondition).emit(mut symbols, mut path),
+    )
+  }
+  mut path.assert_check(
+    AllowedCapabilities.none(),
+    check: make_ghost_reason_check(scope.source, witness.origin, reason, goal: logic.conjunction(mut symbols.arena, witness_goals)),
+  )
+}
+
+fn read_path_valuation(path: Path) -> Valuation {
+  match path.view_store() {
+    Some(viewed) => viewed.valuation.copy()
+    None => Valuation.empty()
+  }
+}
+
+fn bind_ghost_declarations(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  entry_valuation: Valuation,
+  tree_value: tree.Tree,
+  path: mut Path,
+) -> GhostScope
+  uses Panic, RunForever
+{
+  let interface_table = model.tables.interface_table
+  var ghosts = empty_ghost_scope()
+  for _ in tree_value.ghost_functions {
+    mut ghosts.functions.push(mut symbols.make_fresh_symbol("ghost_function"))
+  }
+  for index, ghost_function in tree_value.ghost_functions.enumerate() {
+    let function_symbol = ghosts.functions[index]
+    var parameter_types: List[types.Type] = []
+    var parameter_sorts: List[logic.Sort] = []
+    var bound_variables: List[logic.BoundVariable] = []
+    var parameter_terms: List[logic.Term] = []
+    for written_type in ghost_function.parameters {
+      let parameter_type = substitute_type(scope, interface_table, written_type)
+      let parameter_sort = encoding.sort_of(mut symbols.arena, parameter_type)
+      let parameter_symbol = mut symbols.make_fresh_symbol("ghost_parameter")
+      mut parameter_types.push(own parameter_type)
+      mut parameter_sorts.push(parameter_sort)
+      mut bound_variables.push(logic.BoundVariable(symbol: parameter_symbol, sort: parameter_sort))
+      mut parameter_terms.push(mut symbols.arena.symbol_term(parameter_symbol))
+    }
+    let result_type = substitute_type(scope, interface_table, ghost_function.result_type)
+    let result_sort = encoding.sort_of(mut symbols.arena, result_type)
+    mut symbols.declare_function(function_symbol, inputs: parameter_sorts, output: result_sort)
+    let applied = mut symbols.arena.apply(symbol: function_symbol, arguments: parameter_terms.copy())
+    var validity_terms: List[logic.Term] = []
+    for parameter_type, parameter_term in parameter_types.zip(parameter_terms) {
+      if valid_or_range_term(mut symbols, mut axioms, model, tree_table, scope, value_type: parameter_type, term: parameter_term) is Some(valid_term) {
+        mut validity_terms.push(valid_term)
+      }
+    }
+    let parameter_premise = logic.conjunction(mut symbols.arena, validity_terms)
+    let base_valuation = read_path_valuation(path)
+    match ghost_function.definition {
+      Defined(body) => {
+        let body_valuation = bind_formula_parameters(base_valuation, body.parameters, parameter_types, parameter_terms)
+        let body_env = SpecEnv(scope: scope.copy(), entry: entry_valuation.copy(), current: own body_valuation, ghosts: ghosts.copy())
+        let denoted = denote_formula(mut symbols, mut axioms, model, env: body_env, formula: body)
+        var body_parts = denoted.facts.copy()
+        mut body_parts.push(logic.equal(mut symbols.arena, left: applied, right: denoted.term))
+        let conjoined = logic.conjunction(mut symbols.arena, body_parts)
+        let conclusion = if denoted.existentials.is_empty() {
+          conjoined
+        } else {
+          mut symbols.arena.exists_term(variables: denoted.existentials.copy(), body: conjoined)
+        }
+        let axiom_body = logic.implies(mut symbols.arena, premise: parameter_premise, conclusion: conclusion)
+        mut path.assume(logic.make_forall(mut symbols.arena, own bound_variables, trigger: [applied], body: axiom_body))
+      }
+      Abstract(postconditions, witness, reason) => {
+        check_abstract_ghost_witness(
+          mut symbols, mut axioms, model, tree_table, scope, entry_valuation,
+          base_valuation, ghosts, parameter_types, result_type,
+          postconditions, witness, reason, mut path,
+        )
+        var ensured_terms: List[logic.Term] = []
+        for postcondition in postconditions {
+          var axiom_valuation = bind_formula_parameters(base_valuation, postcondition.parameters, parameter_types, parameter_terms)
+          mut axiom_valuation.set_result(Some(encoding.TypedTerm(value_type: result_type.copy(), term: applied)))
+          let axiom_env = SpecEnv(scope: scope.copy(), entry: entry_valuation.copy(), current: own axiom_valuation, ghosts: ghosts.copy())
+          mut ensured_terms.push(
+            denote_formula(mut symbols, mut axioms, model, env: axiom_env, formula: postcondition)
+              .close(mut symbols.arena)
+              .term,
+          )
+        }
+        let axiom_body = logic.implies(mut symbols.arena, premise: parameter_premise, conclusion: logic.conjunction(mut symbols.arena, ensured_terms))
+        mut path.assume(logic.make_forall(mut symbols.arena, own bound_variables, trigger: [applied], body: axiom_body))
+      }
+    }
+  }
+  for index, declaration in tree_value.ghosts.enumerate() {
+    let ghost_type = substitute_type(scope, interface_table, declaration.type)
+    mut ghosts.types.push(ghost_type.copy())
+    let ghost_env = SpecEnv(scope: scope.copy(), entry: entry_valuation.copy(), current: read_path_valuation(path), ghosts: ghosts.copy())
+    let initial_term = denote_formula(mut symbols, mut axioms, model, env: ghost_env, formula: declaration.initial).emit(mut symbols, mut path)
+    mut path.set_ghost(ghost: index, value: encoding.TypedTerm(value_type: own ghost_type, term: initial_term))
+  }
+  ghosts
+}
+
+fn bind_body_parameters(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  parameters: List[tree.LocalBinding],
+  lexical: mut LexicalScope,
+  path: mut Path,
+)
+  uses Panic, RunForever
+{
+  for parameter in parameters {
+    let parameter_type = substitute_type(scope, model.tables.interface_table, parameter.local_type)
+    let label = match parameter.local {
+      SelfLocal => "self".copy()
+      _ => "parameter.${tree.find_local_name(parameter.local).unwrap_or("param")}"
+    }
+    let term = mut path.arrive(mut symbols, label, value_type: parameter_type)
+    mut path.bind_local(parameter.local.copy(), value_type: parameter_type.copy(), term: term)
+    assume_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type: parameter_type, term: term)
+    assume_function_type_costs(mut symbols, mut path, value_type: parameter_type, fn_term: term)
+    if parameter.mode is Mut {
+      mut lexical.push(
+        OpenVar(
+          local: parameter.local.copy(),
+          value_type: parameter_type.copy(),
+          origin: parameter.origin,
+          binding: OpenBinding.MutParam,
+        ),
+      )
+    }
+  }
+}
+
+fn simple_body_spec(
+  scope: TypeScope,
+  disjoint_pairs: List[DisjointPair],
+  tree_value: tree.Tree,
+  entry_valuation: Valuation,
+  ghosts: GhostScope,
+  is_erased: Bool = false,
+) -> BodySpec {
+  BodySpec(
+    scope: scope.copy(),
+    entry: entry_valuation.copy(),
+    ghosts: ghosts.copy(),
+    returns: ReturnTarget.NoReturn,
+    recursion: RecursionSpec(home: scope.home, entry_measures: []),
+    tables: BodyTables(lambdas: tree_value.lambdas.copy(), callbacks: [:], disjoint_pairs: disjoint_pairs.copy()),
+    is_erased: is_erased,
+  )
+}
+
+fn verify_simple_body(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  unit_diagnostics: mut UnitDiagnostics,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  disjoint_pairs: List[DisjointPair],
+  tree_value: tree.Tree,
+  entry_valuation: Valuation,
+  ghosts: GhostScope,
+  lexical: mut LexicalScope,
+  path: mut Path,
+)
+  uses Panic, RunForever
+{
+  let body_spec = simple_body_spec(
+    scope,
+    disjoint_pairs,
+    tree_value,
+    entry_valuation,
+    ghosts,
+  )
+  verify_body_block(
+    mut symbols,
+    mut axioms,
+    mut unit_diagnostics,
+    mut path,
+    mut lexical,
+    model,
+    tree_table,
+    allowed: AllowedCapabilities.none(),
+    body_spec: body_spec,
+    block: tree_value.body.code,
+    end_origin: tree_value.body.end_origin,
+  )
+}
+
+fn verify_default_values(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  unit_diagnostics: mut UnitDiagnostics,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  definition_id: names.DefinitionId,
+  scope: TypeScope,
+) -> List[ir.Task]
+  uses Panic, RunForever
+{
+  var tasks: List[ir.Task] = []
+  let Some(part) = tree_table.find_contract_part(definition_id) else {
+    return tasks
+  }
+  for default_entry in part.defaults {
+    var lexical = LexicalScope.empty()
+    var path = Path.create(Store.empty())
+    let entry_valuation = Valuation.empty()
+    let ghosts = bind_ghost_declarations(
+      mut symbols, mut axioms, model, tree_table, scope, entry_valuation,
+      tree_value: default_entry.value, path: mut path,
+    )
+    verify_simple_body(
+      mut symbols, mut axioms, mut unit_diagnostics, model, tree_table, scope,
+      disjoint_pairs: [],
+      tree_value: default_entry.value, entry_valuation: entry_valuation, ghosts: ghosts, lexical: mut lexical, path: mut path,
+    )
+    push_non_empty_task(mut tasks, builtins: [], condition: [], commands: own path.commands)
+  }
+  tasks
+}
+
+fn assume_field_parts_validity(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  scope: TypeScope,
+  value_type: types.Type,
+  term: logic.Term,
+  path: mut Path,
+)
+  uses Panic, RunForever
+{
+  let tables = model.tables
+  let Some(shapes) = encoding.find_constructors(scope.home, tables.declaration_table, tables.interface_table, value_type) else {
+    return
+  }
+  if shapes.length() == 1 {
+    for field in shapes[0].fields {
+      let field_term = encoding.select_field(
+        mut symbols.arena, current: scope.home, declaration_table: tables.declaration_table, interface_table: tables.interface_table,
+        value_type: value_type, variant: shapes[0].variant, field: field.field, term: term,
+      )
+      assume_valid(mut symbols, mut axioms, mut path, model, tree_table, scope, value_type: field.field_type, term: field_term)
+    }
+    return
+  }
+  for shape in shapes {
+    let constructor_symbol = encoding.make_constructor_symbol(mut symbols.arena, value_type, shape.variant)
+    let is_variant = mut symbols.arena.is_constructor(constructor: constructor_symbol, argument: term)
+    for field in shape.fields {
+      let field_term = encoding.select_field(
+        mut symbols.arena, current: scope.home, declaration_table: tables.declaration_table, interface_table: tables.interface_table,
+        value_type: value_type, variant: shape.variant, field: field.field, term: term,
+      )
+      if valid_or_range_term(mut symbols, mut axioms, model, tree_table, scope, value_type: field.field_type, term: field_term) is Some(valid_term) {
+        mut path.assume(logic.implies(mut symbols.arena, premise: is_variant, conclusion: valid_term))
+      }
+    }
+  }
+}
+
+fn verify_type_clauses(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  unit_diagnostics: mut UnitDiagnostics,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  definition_id: names.DefinitionId,
+  type_interface: types.TypeInterface,
+) -> List[ir.Task]
+  uses Panic, RunForever
+{
+  let tables = model.tables
+  let scope = TypeScope(
+    home: definition_id,
+    source: definition_id,
+    substitution: types.Substitution.default(),
+    bounds: callee_bounds_of(tables.interface_table, definition_id),
+  )
+  var tasks = verify_default_values(mut symbols, mut axioms, mut unit_diagnostics, model, tree_table, definition_id, scope)
+  let Some(clauses) = tree_table.find_source_type_clauses(tables.interface_table, tables.declaration_table, model.member_table, definition_id) else {
+    return tasks
+  }
+  if clauses.invariants.is_empty() && clauses.potential is None {
+    return tasks
+  }
+  let value_type = types.Type.Declared(definition: definition_id, arguments: types.list_generic_arguments(type_interface.type_generics))
+  var path = Path.create(Store.empty())
+  let value_term = mut path.arrive(mut symbols, label: "value", value_type: value_type)
+  mut path.bind_local(core.Local.SelfLocal, value_type: value_type.copy(), term: value_term)
+  let env = SpecEnv.at(scope, valuation: read_path_valuation(path), ghosts: empty_ghost_scope())
+  let body_tables = BodyTables(lambdas: [], callbacks: [:], disjoint_pairs: [])
+  assume_field_parts_validity(mut symbols, mut axioms, model, tree_table, scope, value_type, term: value_term, path: mut path)
+  enqueue_bound_trait_laws(mut axioms, model, scope)
+  for invariant_entry in clauses.invariants {
+    check_and_assume_formula(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, env, body_tables, formula: invariant_entry.clause)
+  }
+  if clauses.potential is Some(potential_formula) {
+    let potential_term = check_and_denote_formula(mut symbols, mut axioms, mut unit_diagnostics, mut path, model, tree_table, env, body_tables, formula: potential_formula)
+    mut path.assert_check(
+      AllowedCapabilities.none(),
+      check: ir.Check(
+        location: locate(definition_id, potential_formula.origin),
+        obligation: diagnostics.Obligation.NegativePotential(type_value: value_type.copy()),
+        goal: logic.less_equal(mut symbols.arena, left: logic.zero_term(), right: potential_term),
+      ),
+    )
+  }
+  push_non_empty_task(mut tasks, builtins: [], condition: [], commands: own path.commands)
+  tasks
+}
+
+fn verify_constant_initializer(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  unit_diagnostics: mut UnitDiagnostics,
+  model: ProgramModel,
+  default_table: names.DefaultTable,
+  tree_table: tree.TreeTable,
+  disjoint_pairs: List[DisjointPair],
+  definition_id: names.DefinitionId,
+) -> List[ir.Task]
+  uses Panic, RunForever
+{
+  let tables = model.tables
+  let Some(initializer) = tree_table.find_initializer(tables.interface_table, tables.declaration_table, model.member_table, default_table, definition_id) else {
+    Panic.crash("Prover: constant `${tables.declaration_table.show(definition_id)}` has no MIR")
+  }
+  let scope = TypeScope(
+    home: definition_id,
+    source: initializer.definition_id,
+    substitution: types.Substitution.default(),
+    bounds: callee_bounds_of(tables.interface_table, definition_id),
+  )
+  var lexical = LexicalScope.empty()
+  var path = Path.create(Store.empty())
+  let entry_valuation = Valuation.empty()
+  let ghosts = bind_ghost_declarations(mut symbols, mut axioms, model, tree_table, scope, entry_valuation, tree_value: initializer.form, path: mut path)
+  enqueue_bound_trait_laws(mut axioms, model, scope)
+  verify_simple_body(
+    mut symbols, mut axioms, mut unit_diagnostics, model, tree_table, scope,
+    disjoint_pairs: disjoint_pairs,
+    tree_value: initializer.form, entry_valuation: entry_valuation, ghosts: ghosts, lexical: mut lexical, path: mut path,
+  )
+  var tasks: List[ir.Task] = []
+  push_non_empty_task(mut tasks, builtins: [], condition: [], commands: own path.commands)
+  tasks
+}
+
+fn build_callback_map(
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  definition_id: names.DefinitionId,
+  body_parameters: List[tree.LocalBinding],
+  contract_opt: Option[view tree.Contract],
+) -> Map[core.Local, tree.Callback]
+  uses Panic
+{
+  var callbacks: Map[core.Local, tree.Callback] = [:]
+  if interface.find_implemented_method(
+    model.tables.interface_table,
+    model.tables.declaration_table,
+    model.member_table,
+    definition_id,
+  ) is Some(implemented) {
+    let trait_method = implemented.declared.method_definition
+    if tree_table.find_source_contract(
+      model.tables.interface_table,
+      model.tables.declaration_table,
+      model.member_table,
+      trait_method,
+    ) is Some(trait_contract) {
+      let param_offset = parameter_alignment_offset(trait_contract.parameters, body_parameters.length())
+      for entry in trait_contract.callbacks {
+        let target_pos = entry.position + param_offset
+        if target_pos < body_parameters.length() {
+          mut callbacks.insert(body_parameters[target_pos].local.copy(), value: entry.callback.copy())
+        }
+      }
+    }
+  }
+  if contract_opt is Some(contract) {
+    for entry in contract.callbacks {
+      if entry.position < contract.parameters.length() {
+        let local = contract.parameters[entry.position].local.copy()
+        let merged = match callbacks.get(local) {
+          Some(inherited) => tree.Callback(
+            parameters: entry.callback.parameters.copy(),
+            preconditions: if entry.callback.preconditions.is_empty() { inherited.preconditions.copy() } else { entry.callback.preconditions.copy() },
+            postconditions: if entry.callback.postconditions.is_empty() { inherited.postconditions.copy() } else { entry.callback.postconditions.copy() },
+          )
+          None => entry.callback.copy()
+        }
+        mut callbacks.insert(own local, value: own merged)
+      }
+    }
+  }
+  callbacks
+}
+
+fn assume_inherited_trait_preconditions(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  model: ProgramModel,
+  tree_table: tree.TreeTable,
+  definition_id: names.DefinitionId,
+  scope: TypeScope,
+  ghosts: GhostScope,
+  body_parameters: List[tree.LocalBinding],
+  path: mut Path,
+)
+  uses Panic, RunForever
+{
+  let tables = model.tables
+  let Some(implemented) = interface.find_implemented_method(tables.interface_table, tables.declaration_table, model.member_table, definition_id) else {
+    return
+  }
+  let trait_method = implemented.declared.method_definition
+  let Some(trait_contract) = tree_table.find_source_contract(tables.interface_table, tables.declaration_table, model.member_table, trait_method) else {
+    return
+  }
+  let inherited_substitution = bind_method_parameters(
+    tables.interface_table,
+    declared: trait_method,
+    written: definition_id,
+    substitution: implemented.implementation.substitution,
+  )
+  let trait_scope = TypeScope(
+    home: definition_id,
+    source: trait_method,
+    substitution: combine_inherited_substitution(outer: scope.substitution, inherited: inherited_substitution),
+    bounds: scope.bounds.copy(),
+  )
+  var parameter_types: List[types.Type] = []
+  var parameter_terms: List[logic.Term] = []
+  var base_valuation = Valuation.empty()
+  let param_offset = parameter_alignment_offset(trait_contract.parameters, body_parameters.length())
+  if path.view_store() is Some(viewed_store) {
+    for index, binding in body_parameters.enumerate() {
+      if index < param_offset {
+        continue
+      }
+      if viewed_store.read_local(binding.local) is Some(bound) {
+        mut parameter_types.push(bound.value_type.copy())
+        mut parameter_terms.push(bound.term)
+      }
+    }
+    base_valuation = viewed_store.valuation.copy()
+  }
+  for requirement in trait_contract.preconditions {
+    if formula_when_holds(trait_scope, tables.interface_table, requirement.clause.when) {
+      let pre_valuation = bind_formula_parameters(base_valuation, requirement.clause.parameters, parameter_types, parameter_terms)
+      let pre_env = SpecEnv(scope: trait_scope.copy(), entry: pre_valuation.copy(), current: own pre_valuation, ghosts: ghosts.copy())
+      mut path.assume(denote_formula(mut symbols, mut axioms, model, env: pre_env, formula: requirement.clause).emit(mut symbols, mut path))
+    }
+  }
+}
+
+fn effective_function_uses(
+  tables: TypeTables,
+  definition_id: names.DefinitionId,
+  signature: types.Signature,
+) -> types.CapabilitySet
+  uses Panic
+{
+  if tables.declaration_table.read_declaration(definition_id).container is Some(container_id)
+    && interface.find_impl_interface(tables.interface_table, container_id) is Some(impl_interface)
+  {
+    return types.union_capabilities(signature.uses.copy(), right: impl_interface.uses)
+  }
+  signature.uses.copy()
+}
+
+fn obligation_for_when_slice(
+  obligation: diagnostics.Obligation,
+  newly_ruled_out: List[types.Capability],
+  has_new_decreases: Bool,
+) -> Bool {
+  match obligation {
+    Postcondition(..)
+    | CostPromise(..)
+    | ExpectedCostPromise(..)
+    | PreconditionMayFail(..)
+    | LoopInvariant(..)
+    | LoopCostClause(..) => true
+    MeasureMayNotDecrease(..) | UncomparedRecursion(..) if has_new_decreases => true
+    _ => newly_ruled_out.any(fn(cap) { obligation_for_capability(obligation, cap) })
+  }
+}
+
+fn retain_checks_matching(
+  commands: List[ir.Command],
+  keep: (fn(diagnostics.Obligation) -> Bool uses generic Granted),
+) -> List[ir.Command]
+  uses RunForever, generic Granted
+{
+  var retained: List[ir.Command] = List.with_capacity(commands.length())
+  for command in commands {
+    match command {
+      Assert(check) => {
+        if keep(check.obligation) {
+          mut retained.push(ir.Command.Assert(check: check.copy()))
+        } else if check.is_refutable && check.goal != logic.true_term() {
+          mut retained.push(ir.Command.Assume(term: check.goal))
+        }
+      }
+      IsolatedAssert(check, declarations, facts) => {
+        if keep(check.obligation) {
+          mut retained.push(
+            ir.Command.IsolatedAssert(
+              check: check.copy(),
+              declarations: declarations.copy(),
+              facts: facts.copy(),
+            ),
+          )
+        }
+      }
+      Branch(condition, then_branch, else_branch) => {
+        mut retained.push(
+          ir.Command.Branch(
+            condition,
+            then_branch: retain_checks_matching(then_branch, keep),
+            else_branch: retain_checks_matching(else_branch, keep),
+          ),
+        )
+      }
+      Scope(body) => {
+        mut retained.push(ir.Command.Scope(body: retain_checks_matching(body, keep)))
+      }
+      CatchBreak(body) => {
+        mut retained.push(ir.Command.CatchBreak(body: retain_checks_matching(body, keep)))
+      }
+      Assume(_) | Define(..) | Specify(..) | Break | Stop => {
+        mut retained.push(command.copy())
+      }
+    }
+  }
+  retained
+}
+
+fn build_slice_recursion_guard(
+  arena: mut logic.Arena,
+  model: ProgramModel,
+  definition_id: names.DefinitionId,
+  body_parameters: List[tree.LocalBinding],
+  entry_valuation: Valuation,
+  entry_measures: List[(core.Origin, logic.Term)],
+) -> Option[RecursionGuard]
+  uses Panic
+{
+  if list_recursion_group(model.recursion, definition_id).is_empty() {
+    return None
+  }
+  let measure_terms = entry_measures.map(fn(entry) {
+    let (_, term) = entry
+    term
+  })
+  var rankings: List[size_change.FunctionRanking] = []
+  var home_ranking_terms: List[logic.Term] = []
+  if model.recursion.terminations.get(definition_id) is Some(verdict)
+    && verdict.calls_without_decrease.is_empty()
+    && verdict.ranking is Some(group_rankings)
+  {
+    var param_terms: List[encoding.TypedTerm] = List.with_capacity(body_parameters.length())
+    for parameter in body_parameters {
+      if entry_valuation.read_local(parameter.local) is Some(bound) {
+        mut param_terms.push(bound.copy())
+      }
+    }
+    if find_function_ranking(group_rankings, definition: definition_id) is Some(home_ranking)
+      && eval_ranking_components(mut arena, home_ranking.components, param_terms) is Some(evaluated)
+    {
+      rankings = group_rankings.copy()
+      home_ranking_terms = own evaluated
+    }
+  }
+  if measure_terms.is_empty() && home_ranking_terms.is_empty() {
+    return None
+  }
+  Some(
+    RecursionGuard(
+      entry_measures: own measure_terms,
+      ranking: own rankings,
+      home_ranking_terms: own home_ranking_terms,
+    ),
+  )
+}
+
+fn verify_function_slice(
+  symbols: mut SymbolTable,
+  unit_diagnostics: mut UnitDiagnostics,
+  model: ProgramModel,
+  default_table: names.DefaultTable,
+  tree_table: tree.TreeTable,
+  graph: reachable.DependencyGraph,
+  disjoint_pairs: List[DisjointPair],
+  definition_id: names.DefinitionId,
+  source_id: names.DefinitionId,
+  signature: types.Signature,
+  body_tree: tree.Tree,
+  contract_opt: Option[view tree.Contract],
+  instance: IntegerInstance,
+  when_condition: List[types.BoundCondition],
+  conditional_use: Option[tree.ConditionalUse],
+) -> Option[ir.Task]
+  uses Panic, RunForever
+{
+  let interface_table = model.tables.interface_table
+  let base_bounds = callee_bounds_of(interface_table, definition_id)
+  let is_when_slice = !when_condition.is_empty()
+  let base_scope = TypeScope(home: definition_id, source: source_id, substitution: instance.substitution.copy(), bounds: base_bounds.copy())
+  let slice_bounds = if !is_when_slice {
+    base_bounds.copy()
+  } else {
+    interface.add_condition_bounds(interface_table, bounds: base_bounds.copy(), condition: when_condition)
+  }
+  let scope = TypeScope(home: definition_id, source: source_id, substitution: instance.substitution.copy(), bounds: own slice_bounds)
+  let effective_uses = effective_function_uses(model.tables, definition_id, signature)
+  let base_substituted_uses = normalize_capabilities_in_scope(interface_table, base_bounds, instance.substitution, effective_uses)
+  let substituted_uses = normalize_capabilities_in_scope(interface_table, scope.bounds, instance.substitution, effective_uses)
+  let excluded_set = match conditional_use {
+    Some(entry) => Some(normalize_capabilities_in_scope(interface_table, scope.bounds, instance.substitution, types.make_capability_set([entry.capability.copy()])))
+    None => None
+  }
+  let excluded = match excluded_set {
+    Some(cap_set) => match types.list_uses(cap_set).get(0) {
+      Some(first) => Some(first.base.copy())
+      None => None
+    }
+    None => None
+  }
+  let base_allowed = compute_allowed_capabilities(interface_table, bounds: scope.bounds, uses_set: substituted_uses, condition: when_condition, excluded: excluded)
+  let allowed = match excluded {
+    Some(capability) => base_allowed.without(capability)
+    None => base_allowed
+  }
+  var newly_ruled_out: List[types.Capability] = []
+  if is_when_slice {
+    let unconditional_allowed = compute_allowed_capabilities(interface_table, bounds: base_bounds, uses_set: base_substituted_uses, condition: [], excluded: None)
+    for cap in unconditional_allowed.capabilities {
+      if !allowed.permits(cap) {
+        mut newly_ruled_out.push(cap.copy())
+      }
+    }
+  }
+  var slice_axioms = AxiomQueue.create()
+  let saved_scope = mut symbols.swap_declarations(DeclarationScope.empty())
+  var lexical = LexicalScope.empty()
+  var path = Path.create(Store.empty())
+  bind_body_parameters(mut symbols, mut slice_axioms, model, tree_table, scope, parameters: body_tree.body.parameters, lexical: mut lexical, path: mut path)
+  let entry_valuation = read_path_valuation(path)
+  let ghosts = bind_ghost_declarations(mut symbols, mut slice_axioms, model, tree_table, scope, entry_valuation, tree_value: body_tree, path: mut path)
+  let body_tables = BodyTables(lambdas: body_tree.lambdas.copy(), callbacks: build_callback_map(model, tree_table, definition_id, body_parameters: body_tree.body.parameters, contract_opt: contract_opt), disjoint_pairs: disjoint_pairs.copy())
+  let entry_spec_env = SpecEnv(scope: scope.copy(), entry: entry_valuation.copy(), current: read_path_valuation(path), ghosts: ghosts.copy())
+  var entry_measures: List[(core.Origin, logic.Term)] = []
+  var has_new_decreases = false
+  if contract_opt is Some(contract) {
+    for measure in contract.decreases {
+      if formula_when_holds(scope, interface_table, measure.when) {
+        let term = denote_formula(mut symbols, mut slice_axioms, model, env: entry_spec_env, formula: measure).emit(mut symbols, mut path)
+        mut entry_measures.push((measure.origin, term))
+        if is_when_slice && !measure.when.is_empty() && !formula_when_holds(base_scope, interface_table, measure.when) {
+          has_new_decreases = true
+        }
+      }
+    }
+  }
+  let entry_recursion = RecursionSpec(home: definition_id, entry_measures: entry_measures.copy())
+  if contract_opt is Some(contract) {
+    assume_inherited_trait_preconditions(mut symbols, mut slice_axioms, model, tree_table, definition_id, scope, ghosts, body_parameters: body_tree.body.parameters, path: mut path)
+    for requirement in contract.preconditions {
+      if formula_when_holds(scope, interface_table, requirement.clause.when) {
+        let todo_origins = list_formula_todo_origins(requirement.clause)
+        if !todo_origins.is_empty() {
+          for origin in todo_origins {
+            mut unit_diagnostics.add_hole(ir.Hole(definition_id: source_id, origin))
+          }
+        } else if is_when_slice && (requirement.clause.when.is_empty() || formula_when_holds(base_scope, interface_table, requirement.clause.when)) {
+          let term = denote_formula(mut symbols, mut slice_axioms, model, env: entry_spec_env, formula: requirement.clause).emit(mut symbols, mut path)
+          mut path.assume(term)
+        } else {
+          check_and_assume_formula(mut symbols, mut slice_axioms, mut unit_diagnostics, mut path, model, tree_table, env: entry_spec_env, body_tables: body_tables, formula: requirement.clause, recursion: Some(entry_recursion.copy()))
+        }
+      }
+    }
+  }
+  if conditional_use is Some(entry) {
+    for unless_formula in entry.unless {
+      check_and_assume_formula(mut symbols, mut slice_axioms, mut unit_diagnostics, mut path, model, tree_table, env: entry_spec_env, body_tables: body_tables, formula: unless_formula, recursion: Some(entry_recursion.copy()))
+    }
+  }
+  var mut_params: List[core.Local] = []
+  var potential_locals: List[core.Local] = []
+  var active_postconditions: List[tree.Formula] = []
+  var active_costs: List[tree.Cost] = []
+  if contract_opt is Some(contract) {
+    for parameter in contract.parameters {
+      match parameter.mode {
+        Mut => {
+          mut mut_params.push(parameter.local.copy())
+          mut potential_locals.push(parameter.local.copy())
+        }
+        Own => {
+          mut potential_locals.push(parameter.local.copy())
+        }
+        Read => {}
+      }
+    }
+    for measure in contract.decreases {
+      let check_measure = if is_when_slice {
+        !measure.when.is_empty() && !formula_when_holds(base_scope, interface_table, measure.when) && formula_when_holds(scope, interface_table, measure.when)
+      } else {
+        formula_when_holds(scope, interface_table, measure.when)
+      }
+      if check_measure {
+        verify_formula_checks(
+          mut symbols, mut slice_axioms, mut unit_diagnostics, mut path, model, tree_table,
+          scope: entry_spec_env.scope, entry: entry_spec_env.entry, ghosts: entry_spec_env.ghosts,
+          body_tables: body_tables, formula: measure, recursion: Some(entry_recursion.copy()),
+        )
+      }
+    }
+    for postcondition in contract.postconditions {
+      let include_post = contract.transparent_body != Some(postcondition.origin)
+        && formula_when_holds(scope, interface_table, postcondition.when)
+        && (!is_when_slice || (!postcondition.when.is_empty() && !formula_when_holds(base_scope, interface_table, postcondition.when)))
+      if include_post {
+        mut active_postconditions.push(postcondition.copy())
+      }
+    }
+    for cost_entry in contract.costs {
+      let include_cost = formula_when_holds(scope, interface_table, cost_entry.when)
+        && (!is_when_slice || (!cost_entry.when.is_empty() && !formula_when_holds(base_scope, interface_table, cost_entry.when)))
+      if include_cost {
+        mut active_costs.push(cost_entry.copy())
+      }
+    }
+  }
+  let entry_potential = sum_valuation_potential(mut symbols, mut slice_axioms, mut path, model, tree_table, scope, valuation: entry_valuation, locals: potential_locals)
+  enqueue_bound_trait_laws(mut slice_axioms, model, scope)
+  var inherited_postconditions: List[InheritedPostcondition] = []
+  var inherited_costs: List[InheritedCost] = []
+  let clause_entries = collect_clauses(
+    model.tables.declaration_table,
+    model.tables.interface_table,
+    model.member_table,
+    scope.bounds,
+    entries: [(definition_id, scope.substitution.copy())],
+  )
+  let base_clause_sources: Set[names.DefinitionId] = if is_when_slice {
+    let base_entries = collect_clauses(
+      model.tables.declaration_table,
+      model.tables.interface_table,
+      model.member_table,
+      base_bounds,
+      entries: [(definition_id, scope.substitution.copy())],
+    )
+    var sources: Set[names.DefinitionId] = Set.with_capacity(base_entries.length())
+    for base_entry in base_entries {
+      let (base_source, _) = base_entry
+      mut sources.insert(base_source)
+    }
+    own sources
+  } else {
+    Set.with_capacity(0)
+  }
+  let body_param_locals = body_tree.body.parameters.map(fn(parameter) { parameter.local.copy() })
+  for entry in clause_entries {
+    let (clause_source, clause_sub) = entry
+    if clause_source == source_id {
+      continue
+    }
+    let is_new_clause_source = is_when_slice && !base_clause_sources.contains(clause_source)
+    if tree_table.find_source_contract(
+      model.tables.interface_table,
+      model.tables.declaration_table,
+      model.member_table,
+      clause_source,
+    ) is Some(clause_contract) {
+      let clause_scope = TypeScope(
+        home: definition_id,
+        source: clause_source,
+        substitution: clause_sub.copy(),
+        bounds: scope.bounds.copy(),
+      )
+      let base_clause_scope = TypeScope(
+        home: definition_id,
+        source: clause_source,
+        substitution: clause_sub.copy(),
+        bounds: base_bounds.copy(),
+      )
+      for post in clause_contract.postconditions {
+        let include_inherited = formula_when_holds(clause_scope, interface_table, post.when)
+          && (!is_when_slice || is_new_clause_source || (!post.when.is_empty() && !formula_when_holds(base_clause_scope, interface_table, post.when)))
+        if include_inherited {
+          mut inherited_postconditions.push(
+            InheritedPostcondition(
+              scope: clause_scope.copy(),
+              trait_parameters: clause_contract.parameters.copy(),
+              body_parameters: body_param_locals.copy(),
+              formula: post.copy(),
+            ),
+          )
+        }
+      }
+      for cost_entry in clause_contract.costs {
+        let include_inherited = formula_when_holds(clause_scope, interface_table, cost_entry.when)
+          && (!is_when_slice || is_new_clause_source || (!cost_entry.when.is_empty() && !formula_when_holds(base_clause_scope, interface_table, cost_entry.when)))
+        if include_inherited {
+          mut inherited_costs.push(
+            InheritedCost(
+              scope: clause_scope.copy(),
+              trait_parameters: clause_contract.parameters.copy(),
+              body_parameters: body_param_locals.copy(),
+              cost: cost_entry.copy(),
+            ),
+          )
+        }
+      }
+    }
+  }
+  let body_spec = BodySpec(
+    scope: own scope,
+    entry: entry_valuation.copy(),
+    ghosts: own ghosts,
+    returns: ReturnTarget.FunctionReturn(
+      postconditions: own active_postconditions,
+      inherited_postconditions: own inherited_postconditions,
+      inherited_costs: own inherited_costs,
+      costs: own active_costs,
+      mut_params: own mut_params,
+      entry_ledger: CostLedger.empty(),
+      entry_potential,
+    ),
+    recursion: own entry_recursion,
+    tables: own body_tables,
+    is_erased: signature.is_proof_only,
+    is_when_slice: is_when_slice,
+  )
+  let commands_before_body = path.commands.length()
+  verify_body_block(
+    mut symbols, mut slice_axioms, mut unit_diagnostics, mut path, mut lexical,
+    model, tree_table, allowed, body_spec, block: body_tree.body.code, end_origin: body_tree.body.end_origin,
+  )
+  if conditional_use is Some(_) && excluded is Some(excluded_cap) && commands_before_body <= path.commands.length() {
+    var filtered = path.commands[..commands_before_body].copy()
+    mut filtered.append(
+      retain_checks_matching(
+        path.commands[commands_before_body..].copy(),
+        keep: fn(obligation) { obligation_for_capability(obligation, excluded_cap) },
+      ),
+    )
+    path.commands = own filtered
+  } else if is_when_slice && commands_before_body <= path.commands.length() {
+    var filtered = path.commands[..commands_before_body].copy()
+    mut filtered.append(
+      retain_checks_matching(
+        path.commands[commands_before_body..].copy(),
+        keep: fn(obligation) { obligation_for_when_slice(obligation, newly_ruled_out, has_new_decreases) },
+      ),
+    )
+    path.commands = own filtered
+  }
+  if (is_when_slice || conditional_use is Some(_)) && !commands_contain_assert(path.commands) {
+    let _ = mut symbols.swap_declarations(own saved_scope)
+    return None
+  }
+  if path.commands.is_empty() {
+    let _ = mut symbols.swap_declarations(own saved_scope)
+    return None
+  }
+  let recursion_guard = build_slice_recursion_guard(
+    mut symbols.arena,
+    model,
+    definition_id,
+    body_parameters: body_tree.body.parameters,
+    entry_valuation: entry_valuation,
+    entry_measures: entry_measures,
+  )
+  let slice_preamble = drain_axiom_queue(
+    mut symbols,
+    mut slice_axioms,
+    mut unit_diagnostics,
+    model,
+    default_table,
+    tree_table,
+    graph,
+    recursion_guard: recursion_guard,
+  )
+  let slice_scope = mut symbols.swap_declarations(own saved_scope)
+  var commands = own slice_preamble
+  mut commands.append(own path.commands)
+  Some(
+    ir.Task(
+      instance: diagnostics.Instance(builtins: instance.builtins.copy(), condition: when_condition.copy()),
+      declarations: own slice_scope.declarations,
+      commands: own commands,
+    ),
+  )
+}
+
+fn verify_function_definition(
+  symbols: mut SymbolTable,
+  axioms: mut AxiomQueue,
+  unit_diagnostics: mut UnitDiagnostics,
+  model: ProgramModel,
+  default_table: names.DefaultTable,
+  tree_table: tree.TreeTable,
+  graph: reachable.DependencyGraph,
+  disjoint_pairs: List[DisjointPair],
+  definition_id: names.DefinitionId,
+  signature: types.Signature,
+  is_theorem: Bool,
+) -> List[ir.Task]
+  uses Panic, RunForever
+{
+  let tables = model.tables
+  var tasks: List[ir.Task] = []
+  if !is_theorem {
+    let default_scope = TypeScope(home: definition_id, source: definition_id, substitution: types.Substitution.default(), bounds: callee_bounds_of(tables.interface_table, definition_id))
+    mut tasks.append(verify_default_values(mut symbols, mut axioms, mut unit_diagnostics, model, tree_table, definition_id, scope: default_scope))
+  }
+  let Some(body_tree) = tree_table.find_body(definition_id) else {
+    return tasks
+  }
+  let source_id = interface.find_form_source(tables.interface_table, tables.declaration_table, model.member_table, definition_id).unwrap_or(definition_id)
+  if interface.find_form_origin(tables.interface_table, tables.declaration_table, model.member_table, definition_id) is Some(origin_match)
+    && origin_match.origin is Written(_)
+    && interface.find_implemented_method(tables.interface_table, tables.declaration_table, model.member_table, definition_id) is Some(implemented)
+  {
+    let impl_scope = TypeScope(home: definition_id, source: definition_id, substitution: types.Substitution.default(), bounds: callee_bounds_of(tables.interface_table, definition_id))
+    if build_impl_subtyping_task(
+      mut symbols, mut axioms, model, tree_table,
+      impl_method_id: definition_id,
+      trait_method_id: implemented.declared.method_definition,
+      trait_substitution: implemented.implementation.substitution,
+      impl_scope: impl_scope,
+    ) is Some(subtyping_task) {
+      mut tasks.push(own subtyping_task)
+    }
+  }
+  let contract_opt = tree_table.find_source_contract(tables.interface_table, tables.declaration_table, model.member_table, definition_id)
+  let effective_uses = effective_function_uses(tables, definition_id, signature)
+  for instance in list_integer_instances(tables.declaration_table, model.member_table, definition_id, signature) {
+    let base_bounds = callee_bounds_of(tables.interface_table, definition_id)
+    let substituted_uses = normalize_capabilities_in_scope(tables.interface_table, base_bounds, instance.substitution, effective_uses)
+    let when_conditions = collect_slice_when_conditions(model, tree_table, definition_id, base_bounds, instance.substitution, substituted_uses, contract_opt, body_tree)
+    if verify_function_slice(
+      mut symbols, mut unit_diagnostics, model, default_table, tree_table, graph, disjoint_pairs,
+      definition_id, source_id, signature, body_tree, contract_opt, instance, when_condition: [], conditional_use: None,
+    ) is Some(default_task) {
+      mut tasks.push(own default_task)
+    }
+    for when_condition in when_conditions {
+      if verify_function_slice(
+        mut symbols, mut unit_diagnostics, model, default_table, tree_table, graph, disjoint_pairs,
+        definition_id, source_id, signature, body_tree, contract_opt, instance, when_condition, conditional_use: None,
+      ) is Some(conditional_task) {
+        mut tasks.push(own conditional_task)
+      }
+    }
+    if contract_opt is Some(contract) {
+      for conditional_use in contract.conditional_uses {
+        if verify_function_slice(
+          mut symbols, mut unit_diagnostics, model, default_table, tree_table, graph, disjoint_pairs,
+          definition_id, source_id, signature, body_tree, contract_opt, instance, when_condition: [], conditional_use: Some(conditional_use.copy()),
+        ) is Some(unless_task) {
+          mut tasks.push(own unless_task)
+        }
+      }
+    }
+  }
+  tasks
+}
+
+fn has_unevaluated_diagnostic(
+  diagnostics_list: List[diagnostics.ProverDiagnostic],
+  constant_id: names.DefinitionId,
+) -> Bool {
+  diagnostics_list.any(fn(existing) {
+    existing is Unevaluated(definition: existing_id, ..) && existing_id == constant_id
+  })
+}
+
+fn finish_unit(
+  owned_symbols: own SymbolTable,
+  axioms: mut AxiomQueue,
+  owned_diagnostics: own UnitDiagnostics,
+  model: ProgramModel,
+  default_table: names.DefaultTable,
+  tree_table: tree.TreeTable,
+  graph: reachable.DependencyGraph,
+  definition_id: names.DefinitionId,
+  graph_tasks: own List[ir.Task],
+  body_tasks: own List[ir.Task],
+  not_proven_here: Bool,
+) -> ir.ProofUnit
+  uses Panic, RunForever
+{
+  var symbols = own owned_symbols
+  var unit_diagnostics = own owned_diagnostics
+  let tables = model.tables
+  let preamble = drain_axiom_queue(mut symbols, mut axioms, mut unit_diagnostics, model, default_table, tree_table, graph)
+  var tasks = own graph_tasks
+  mut tasks.append(own body_tasks)
+
+  var hidden_types: List[logic.TypeId] = []
+  var datatypes: Map[logic.TypeId, List[logic.Constructor]] = [:]
+  var symbol_axioms: Map[logic.Symbol, List[logic.Term]] = [:]
+  var signatures: Map[logic.Symbol, logic.Signature] = [:]
+  var evaluations: Map[logic.Symbol, ir.NotedEvaluation] = [:]
+
+  var type_cursor: UInt64 = 0
+  var symbol_cursor: UInt64 = 0
+  while type_cursor < symbols.arena.type_count() || symbol_cursor < symbols.arena.symbol_count() {
+    while type_cursor < symbols.arena.type_count() {
+      let type_id = logic.TypeId(index: type_cursor)
+      type_cursor += 1
+      let value_type = symbols.arena.read_type(type_id).copy()
+      if encoding.is_hidden_type(current: definition_id, declaration_table: tables.declaration_table, interface_table: tables.interface_table, value_type: value_type) {
+        mut hidden_types.push(type_id)
+      } else if encoding.list_type_constructors(mut symbols.arena, current: definition_id, declaration_table: tables.declaration_table, interface_table: tables.interface_table, value_type_id: type_id) is Some(constructors) {
+        mut datatypes.insert(type_id, own constructors)
+      }
+    }
+    while symbol_cursor < symbols.arena.symbol_count() {
+      let symbol = logic.Symbol(index: symbol_cursor)
+      symbol_cursor += 1
+      let symbol_axiom_list = encoding.list_symbol_axioms(mut symbols.arena, current: definition_id, declaration_table: tables.declaration_table, interface_table: tables.interface_table, symbol: symbol)
+      if !symbol_axiom_list.is_empty() {
+        mut symbol_axioms.insert(symbol, own symbol_axiom_list)
+      }
+      if !symbols.declared.contains(symbol) {
+        if encoding.find_symbol_signature(mut symbols.arena, symbol) is Some(signature) {
+          mut signatures.insert(symbol, own signature)
+        }
+      }
+      if !evaluations.contains(symbol) {
+        match symbols.arena.read_symbol(symbol) {
+          Constant(constant, type_arguments) if type_arguments.is_empty() => {
+            let evaluation = ir.Evaluation.ConstantValue(constant)
+            if model.runs.get(evaluation) is Some(run) {
+              mut evaluations.insert(symbol, value: ir.NotedEvaluation(evaluation, run: run.copy()))
+            }
+          }
+          EvaluatedAssertion(definition, condition) => {
+            let evaluation = ir.Evaluation.Assertion(definition, condition)
+            if model.runs.get(evaluation) is Some(run) {
+              mut evaluations.insert(symbol, value: ir.NotedEvaluation(evaluation, run: run.copy()))
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+
+  for owned_evaluation in list_owned_evaluations(tables.interface_table, tables.declaration_table, model.member_table, default_table, tree_table, definition_id) {
+    if owned_evaluation is ConstantValue(constant)
+      && model.runs.get(owned_evaluation) is Some(Failed(reason))
+      && !has_unevaluated_diagnostic(unit_diagnostics.immediate_failures, constant)
+    {
+      mut unit_diagnostics.immediate_failures.push(
+        diagnostics.ProverDiagnostic.Unevaluated(definition: constant, reason: reason.copy()),
+      )
+    }
+  }
+
+  ir.ProofUnit(
+    arena: own symbols.arena,
+    declarations: own symbols.declarations,
+    preamble: own preamble,
+    signatures: own signatures,
+    datatypes: own datatypes,
+    symbol_axioms: own symbol_axioms,
+    hidden_types: own hidden_types,
+    written_quantifiers: own unit_diagnostics.written_quantifiers,
+    withheld: [:],
+    evaluations: own evaluations,
+    holes: own unit_diagnostics.holes,
+    immediate_failures: own unit_diagnostics.immediate_failures,
+    not_proven_here,
+    tasks: own tasks,
+  )
+}
+
+public fn lower_unit(
+  model: ProgramModel,
+  default_table: names.DefaultTable,
+  graph: reachable.DependencyGraph,
+  disjoint_pairs: List[DisjointPair],
+  definition_id: names.DefinitionId,
+) -> ir.ProofUnit
+  uses Panic, RunForever
+{
+  let tree_table = model.tree_table
+  let interface_table = model.tables.interface_table
+  var symbols = SymbolTable.create()
+  var axioms = AxiomQueue.create()
+  var unit_diagnostics = UnitDiagnostics.create()
+  var graph_tasks: List[ir.Task] = []
+  var body_tasks: List[ir.Task] = []
+
+  if build_graph_obligations_task(model, default_table, tree_table, definition_id) is Some(graph_task) {
+    let is_circular = has_circular_proof_obligation(graph_task)
+    mut graph_tasks.push(own graph_task)
+    if is_circular {
+      return finish_unit(
+        own symbols, mut axioms, own unit_diagnostics, model, default_table, tree_table, graph, definition_id,
+        own graph_tasks, body_tasks: own body_tasks, not_proven_here: false,
+      )
+    }
+  }
+
+  match interface_table.find_interface(definition_id) {
+    Some(ImplInterface(_)) =>
+      mut body_tasks.append(
+        build_impl_tasks(
+          mut symbols,
+          mut unit_diagnostics,
+          model,
+          default_table,
+          tree_table,
+          graph,
+          disjoint_pairs,
+          impl_definition: definition_id,
+        ),
+      )
+    Some(TypeInterface(type_interface)) =>
+      mut body_tasks.append(verify_type_clauses(mut symbols, mut axioms, mut unit_diagnostics, model, tree_table, definition_id, type_interface))
+    Some(ConstantInterface(_)) =>
+      mut body_tasks.append(verify_constant_initializer(mut symbols, mut axioms, mut unit_diagnostics, model, default_table, tree_table, disjoint_pairs, definition_id))
+    Some(FunctionInterface(signature))
+    | Some(TestInterface(signature))
+    | Some(TestProvideInterface(signature, ..)) =>
+      mut body_tasks.append(verify_function_definition(mut symbols, mut axioms, mut unit_diagnostics, model, default_table, tree_table, graph, disjoint_pairs, definition_id, signature, is_theorem: false))
+    Some(TheoremInterface(signature)) =>
+      mut body_tasks.append(verify_function_definition(mut symbols, mut axioms, mut unit_diagnostics, model, default_table, tree_table, graph, disjoint_pairs, definition_id, signature, is_theorem: true))
+    Some(TraitInterface(_)) | Some(LawProofInterface(..)) | None =>
+      return finish_unit(
+        own symbols, mut axioms, own unit_diagnostics, model, default_table, tree_table, graph, definition_id,
+        own graph_tasks, body_tasks: own body_tasks, not_proven_here: true,
+      )
+  }
+
+  let not_proven_here = graph_tasks.is_empty()
+    && body_tasks.is_empty()
+    && unit_diagnostics.holes.is_empty()
+    && unit_diagnostics.immediate_failures.is_empty()
+
+  finish_unit(
+    own symbols, mut axioms, own unit_diagnostics, model, default_table, tree_table, graph, definition_id,
+    own graph_tasks, body_tasks: own body_tasks, not_proven_here: not_proven_here,
+  )
+}

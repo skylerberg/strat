@@ -87,6 +87,36 @@ fn is_trigger_candidate(
   }
 }
 
+fn collect_applications_excluding(
+  arena: Arena,
+  term: Term,
+  excluded: mut List[Symbol],
+  applications: mut List[Term],
+  seen: mut Set[Term],
+)
+  uses Panic, RunForever
+{
+  let node = arena.read_term(term)
+  if node is Apply(..) && (excluded.is_empty() || !mentions(arena, excluded, term)) && mut seen.insert_new(term) {
+    mut applications.push(term)
+  }
+  match node {
+    Apply(arguments, ..) | Operation(arguments, ..) => for argument in arguments {
+      collect_applications_excluding(arena, argument, mut excluded, mut applications, mut seen)
+    }
+    Is(argument, ..) => collect_applications_excluding(arena, argument, mut excluded, mut applications, mut seen)
+    Exists(variables, body) | Forall(variables, body, ..) => {
+      let saved = excluded.length()
+      for variable in variables {
+        mut excluded.push(variable.symbol)
+      }
+      collect_applications_excluding(arena, body, mut excluded, mut applications, mut seen)
+      mut excluded.truncate(saved)
+    }
+    Symbol(_) | Integer(_) | Boolean(_) | Bits(..) => {}
+  }
+}
+
 fn collect_applications(
   arena: Arena,
   term: Term,
@@ -95,17 +125,8 @@ fn collect_applications(
 )
   uses Panic, RunForever
 {
-  let node = arena.read_term(term)
-  if node is Apply(..) && mut seen.insert_new(term) {
-    mut applications.push(term)
-  }
-  match node {
-    Apply(arguments, ..) | Operation(arguments, ..) => for argument in arguments {
-      collect_applications(arena, argument, mut applications, mut seen)
-    }
-    Is(argument, ..) => collect_applications(arena, argument, mut applications, mut seen)
-    Symbol(_) | Integer(_) | Boolean(_) | Bits(..) | Forall(..) | Exists(..) => {}
-  }
+  var excluded: List[Symbol] = []
+  collect_applications_excluding(arena, term, mut excluded, mut applications, mut seen)
 }
 
 fn list_bound_names_in(arena: Arena, names: List[Symbol], term: Term) -> List[Symbol]
@@ -173,11 +194,12 @@ fn match_pattern(
   }
 }
 
-fn makes_matching_loop(
+fn matches_trigger_loop(
   arena: Arena,
   names: List[Symbol],
   applications: List[Term],
   trigger: Term,
+  require_compound_binding: Bool,
 ) -> Bool
   uses Panic, RunForever
 {
@@ -187,11 +209,15 @@ fn makes_matching_loop(
       mut bindings.truncate(0)
       if match_pattern(arena, names, bindings: mut bindings, pattern: trigger, term: term) {
         for binding in bindings {
-          let is_same_symbol = match arena.read_term(binding.bound) {
-            Symbol(bound_symbol) => bound_symbol == binding.symbol
-            _ => false
+          let is_non_looping_binding = if require_compound_binding {
+            arena.read_term(binding.bound) is Symbol(_)
+          } else {
+            match arena.read_term(binding.bound) {
+              Symbol(bound_symbol) => bound_symbol == binding.symbol
+              _ => false
+            }
           }
-          if !is_same_symbol && mentions(arena, names, term: binding.bound) {
+          if !is_non_looping_binding && mentions(arena, names, term: binding.bound) {
             return true
           }
         }
@@ -201,12 +227,72 @@ fn makes_matching_loop(
   false
 }
 
+fn makes_matching_loop(
+  arena: Arena,
+  names: List[Symbol],
+  applications: List[Term],
+  trigger: Term,
+) -> Bool
+  uses Panic, RunForever
+{
+  matches_trigger_loop(arena, names, applications, trigger, require_compound_binding: false)
+}
+
+fn triggers_have_growing_matching_loop(
+  arena: Arena,
+  variables: List[BoundVariable],
+  body: Term,
+  trigger_groups: List[List[Term]],
+) -> Bool
+  uses Panic, RunForever
+{
+  let names = list_bound_symbols(variables)
+  var applications: List[Term] = []
+  var seen: Set[Term] = Set.with_capacity(8)
+  collect_applications(arena, body, mut applications, mut seen)
+  for group in trigger_groups {
+    for trigger_term in group {
+      if matches_trigger_loop(arena, names, applications, trigger: trigger_term, require_compound_binding: true) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn is_implication_with_exists(arena: Arena, term: Term) -> Bool
+  uses Panic, RunForever
+{
+  let conclusion = extract_conclusion(arena, term)
+  !(arena.read_term(conclusion) is Operation(operator: Equal, ..))
+    && exists_subterm(arena, term, fn(subterm: Term) {
+      arena.read_term(subterm) is Exists(..)
+    })
+}
+
 fn extract_conclusion(arena: Arena, term: Term) -> Term
   uses Panic, RunForever
 {
   match arena.read_term(term) {
     Operation(operator: Implies, arguments) => extract_conclusion(arena, arguments[1])
     _ => term
+  }
+}
+
+fn collect_premise_applications(
+  arena: Arena,
+  term: Term,
+  applications: mut List[Term],
+  seen: mut Set[Term],
+)
+  uses Panic, RunForever
+{
+  match arena.read_term(term) {
+    Operation(operator: Implies, arguments) => {
+      collect_applications(arena, arguments[0], mut applications, mut seen)
+      collect_premise_applications(arena, arguments[1], mut applications, mut seen)
+    }
+    _ => {}
   }
 }
 
@@ -230,6 +316,19 @@ fn with_same_functions(arena: Arena, candidates: List[Term], trigger: List[Term]
   sort_terms(own combined)
 }
 
+fn has_variant_field_selector(arena: Arena, names: List[Symbol], term: Term) -> Bool
+  uses Panic, RunForever
+{
+  exists_subterm(arena, term, fn(subterm: Term) {
+    match arena.read_term(subterm) {
+      Apply(symbol, ..) =>
+        arena.read_symbol(symbol) is Field(variant: Some(_), ..)
+          && mentions(arena, names, subterm)
+      _ => false
+    }
+  })
+}
+
 fn list_covering_triggers(
   arena: Arena,
   names: List[Symbol],
@@ -244,14 +343,20 @@ fn list_covering_triggers(
       mut covering.push([candidate])
     }
   }
-  if !covering.is_empty() {
-    return covering
+  let total_covering = covering.filter(fn(group) {
+    group.all(fn(term) { !has_variant_field_selector(arena, names, term) })
+  })
+  if !total_covering.is_empty() {
+    return total_covering
   }
   var pairs: List[List[Term]] = []
   for first in candidates {
+    if has_variant_field_selector(arena, names, first) {
+      continue
+    }
     let first_names = list_bound_names_in(arena, names, term: first)
     for second in candidates {
-      if first < second {
+      if first < second && !has_variant_field_selector(arena, names, second) {
         let second_names = list_bound_names_in(arena, names, term: second)
         var covers_all = true
         for name in names {
@@ -267,7 +372,33 @@ fn list_covering_triggers(
     }
   }
   mut pairs.sort_unique()
-  pairs
+  if !pairs.is_empty() {
+    return pairs
+  }
+  if !covering.is_empty() {
+    return covering
+  }
+  var fallback_pairs: List[List[Term]] = []
+  for first in candidates {
+    let first_names = list_bound_names_in(arena, names, term: first)
+    for second in candidates {
+      if first < second {
+        let second_names = list_bound_names_in(arena, names, term: second)
+        var covers_all = true
+        for name in names {
+          if !first_names.contains(name) && !second_names.contains(name) {
+            covers_all = false
+            break
+          }
+        }
+        if covers_all {
+          mut fallback_pairs.push(with_same_functions(arena, all_candidates, trigger: [first, second]))
+        }
+      }
+    }
+  }
+  mut fallback_pairs.sort_unique()
+  fallback_pairs
 }
 
 fn list_triggers(
@@ -293,7 +424,34 @@ fn list_triggers(
         let other_covers = is_trigger_candidate(arena, names, term: other, is_triggering: is_triggering)
           && list_bound_names_in(arena, names, term: other) == names
         if defined_covers && !other_covers {
-          return [[defined]]
+          var premise_applications: List[Term] = []
+          var premise_seen: Set[Term] = Set.with_capacity(4)
+          collect_premise_applications(arena, body, mut premise_applications, mut premise_seen)
+          let raw_premise = premise_applications.filter(fn(application) {
+            is_trigger_candidate(arena, names, term: application, is_triggering: is_triggering)
+          })
+          let minimal_premise = raw_premise.filter(fn(term) {
+            let term_names = list_bound_names_in(arena, names, term)
+            !raw_premise.any(fn(inner) {
+              is_proper_subterm(arena, inner, term)
+                && list_bound_names_in(arena, names, term: inner) == term_names
+            })
+          })
+          let non_looping_premise = minimal_premise.filter(fn(candidate) {
+            !makes_matching_loop(arena, names, applications, trigger: candidate)
+          })
+          var triggers: List[List[Term]] = [[defined]]
+          for premise_trigger in list_covering_triggers(
+            arena,
+            names,
+            all_candidates: minimal_premise,
+            candidates: non_looping_premise,
+          ) {
+            if !triggers.contains(premise_trigger) {
+              mut triggers.push(own premise_trigger)
+            }
+          }
+          return triggers
         }
       }
     }
@@ -431,6 +589,62 @@ public fn has_untriggered_fact(
 {
   let functions = make_triggering_functions(arena, query.declarations)
   query.facts.any(fn(fact) { is_untriggered_fact(arena, functions, fact, is_counted) })
+}
+
+fn has_outer_application(
+  arena: Arena,
+  outer_vars: List[Symbol],
+  term: Term,
+) -> Bool
+  uses Panic, RunForever
+{
+  match arena.read_term(term) {
+    Apply(..) => mentions(arena, outer_vars, term)
+    Operation(arguments, ..) => arguments.any(fn(arg) { has_outer_application(arena, outer_vars, arg) })
+    Is(argument, ..) => has_outer_application(arena, outer_vars, argument)
+    Symbol(_) | Integer(_) | Boolean(_) | Bits(..) | Forall(..) | Exists(..) => false
+  }
+}
+
+fn has_unfactored_forall_exists_in(
+  arena: Arena,
+  outer_vars: List[Symbol],
+  term: Term,
+) -> Bool
+  uses Panic, RunForever
+{
+  match arena.read_term(term) {
+    Operation(operator: Implies, arguments) => {
+      if !outer_vars.is_empty() && has_outer_application(arena, outer_vars, arguments[0]) {
+        return false
+      }
+      has_unfactored_forall_exists_in(arena, outer_vars, arguments[1])
+    }
+    Forall(variables, body, ..) => {
+      var combined = outer_vars.copy()
+      for variable in variables {
+        mut combined.push(variable.symbol)
+      }
+      has_unfactored_forall_exists_in(arena, combined, body)
+    }
+    Exists(variables, body) => {
+      if outer_vars.is_empty() {
+        return false
+      }
+      var apps: List[Term] = []
+      var seen: Set[Term] = Set.with_capacity(8)
+      var excluded = list_bound_symbols(variables)
+      collect_applications_excluding(arena, body, mut excluded, mut apps, mut seen)
+      apps.any(fn(app) { mentions(arena, outer_vars, app) })
+    }
+    _ => false
+  }
+}
+
+public fn has_unfactored_forall_exists_goal(arena: Arena, goal: Term) -> Bool
+  uses Panic, RunForever
+{
+  has_unfactored_forall_exists_in(arena, [], goal)
 }
 
 fn collect_premises(arena: Arena, term: Term, output: mut List[Term])
@@ -628,10 +842,11 @@ fn list_declared_symbols(
   declared: mut List[Bool],
   without_axioms: mut List[Symbol],
   find_signature: (fn(mut Arena, Symbol) -> Option[Signature] uses generic Granted),
+  bound_variables: List[BoundVariable] = [],
 ) -> List[Symbol]
   uses Panic, RunForever, generic Granted
 {
-  var bound: List[BoundVariable] = []
+  var bound = bound_variables.copy()
   var symbols: List[Symbol] = []
   collect_declared_symbols_walk(
     mut arena,
@@ -804,6 +1019,20 @@ fn collect_limited_trigger_symbols(
   }
 }
 
+fn is_indexed_literal_equality(arena: Arena, term: Term) -> Bool
+  uses Panic
+{
+  match arena.read_term(term) {
+    Operation(operator: Equal, arguments) if arguments.length() == 2 =>
+      match arena.read_term(arguments[0]), arena.read_term(arguments[1]) {
+        Apply(arguments: app_args, ..), Integer(_) | Boolean(_) | Bits(..) =>
+          app_args.length() == 2 && arena.read_term(app_args[1]) is Integer(_)
+        _, _ => false
+      }
+    _ => false
+  }
+}
+
 fn compute_fact_need(
   arena: mut Arena,
   fact: Term,
@@ -812,7 +1041,6 @@ fn compute_fact_need(
   declared: mut List[Bool],
   without_axioms: mut List[Symbol],
   find_signature: (fn(mut Arena, Symbol) -> Option[Signature] uses generic Granted),
-  is_written: (fn(Term) -> Bool uses generic Granted),
 ) -> FactNeed
   uses Panic, RunForever, generic Granted
 {
@@ -822,7 +1050,7 @@ fn compute_fact_need(
   let node = arena.read_term(fact).copy()
   match node {
     Operation(operator: Implies, arguments) => {
-      if arena.read_term(arguments[1]) is Forall(..) {
+      if arena.read_term(arguments[1]) is Forall(..) || is_indexed_literal_equality(arena, arguments[1]) {
         compute_fact_need(
           mut arena,
           arguments[1],
@@ -831,13 +1059,25 @@ fn compute_fact_need(
           mut declared,
           mut without_axioms,
           find_signature,
-          is_written,
         )
       } else {
         FactNeed.AnySymbol(symbols: symbols.copy())
       }
     }
-    Forall(..) if is_written(fact) => FactNeed.AnySymbol(symbols: symbols.copy())
+    Operation(operator: Equal, arguments) if is_indexed_literal_equality(arena, fact) => {
+      let lhs_symbols = list_declared_symbols(
+        mut arena,
+        arguments[0],
+        mut declared,
+        mut without_axioms,
+        find_signature,
+      )
+      if lhs_symbols.is_empty() {
+        FactNeed.AnySymbol(symbols: symbols.copy())
+      } else {
+        FactNeed.TriggerGroups(groups: [own lhs_symbols])
+      }
+    }
     Forall(variables, triggers, body) => {
       let chosen = if !triggers.is_empty() {
         [triggers.copy()]
@@ -886,6 +1126,7 @@ fn compute_fact_need(
               mut declared,
               mut without_axioms,
               find_signature,
+              bound_variables: variables,
             )
             mut group_symbols.append_items(term_symbols)
           }
@@ -924,7 +1165,6 @@ fn describe_fact(
   declared: mut List[Bool],
   without_axioms: mut List[Symbol],
   find_signature: (fn(mut Arena, Symbol) -> Option[Signature] uses generic Granted),
-  is_written: (fn(Term) -> Bool uses generic Granted),
 ) -> DescribedFact
   uses Panic, RunForever, generic Granted
 {
@@ -937,7 +1177,6 @@ fn describe_fact(
     mut declared,
     mut without_axioms,
     find_signature,
-    is_written,
   )
   DescribedFact(symbols: own symbols, need: own need)
 }
@@ -947,7 +1186,6 @@ internal fn prune(
   query: own Query,
   find_signature: (fn(mut Arena, Symbol) -> Option[Signature] uses generic Granted),
   list_axioms: (fn(mut Arena, Symbol) -> List[Term] uses generic Granted),
-  is_written: (fn(Term) -> Bool uses generic Granted),
 ) -> Query
   uses Panic, RunForever, generic Granted
 {
@@ -1013,7 +1251,6 @@ internal fn prune(
         mut declared,
         mut without_axioms,
         find_signature,
-        is_written,
       ),
     )
   }
@@ -1035,7 +1272,6 @@ internal fn prune(
           mut declared,
           mut without_axioms,
           find_signature,
-          is_written,
         ),
       )
       mut axioms.push(axiom)
@@ -1472,69 +1708,4 @@ internal fn declare_derived(
   var declarations = own query.declarations
   mut declarations.append(own derived)
   Query(own declarations, facts: own query.facts, goal: query.goal)
-}
-
-fn split_goal_conjuncts(arena: mut Arena, term: Term, output: mut List[Term])
-  uses Panic, RunForever
-{
-  let node = arena.read_term(term).copy()
-  match node {
-    Operation(operator: And, arguments) => {
-      for argument in arguments {
-        split_goal_conjuncts(mut arena, argument, mut output)
-      }
-    }
-    Operation(operator: Implies, arguments) => {
-      var parts: List[Term] = []
-      split_goal_conjuncts(mut arena, arguments[1], output: mut parts)
-      for part in parts {
-        mut output.push(
-          mut arena.operation(
-            operator: Operator.Implies,
-            arguments: [arguments[0], part],
-          ),
-        )
-      }
-    }
-    _ => mut output.push(term)
-  }
-}
-
-internal fn list_conjunct_queries(arena: mut Arena, query: Query) -> List[Query]
-  uses Panic, RunForever
-{
-  var goals: List[Term] = []
-  split_goal_conjuncts(mut arena, query.goal, output: mut goals)
-  if goals.length() <= 1 {
-    return []
-  }
-  var queries: List[Query] = List.with_capacity(goals.length())
-  for goal in goals {
-    let sub_query = Query(
-      declarations: query.declarations.copy(),
-      facts: query.facts.copy(),
-      goal,
-    )
-    mut queries.push(
-      prune(
-        mut arena,
-        own sub_query,
-        find_signature: fn(inner: mut Arena, symbol: Symbol) {
-          let _ = inner
-          let _ = symbol
-          None
-        },
-        list_axioms: fn(inner: mut Arena, symbol: Symbol) {
-          let _ = inner
-          let _ = symbol
-          []
-        },
-        is_written: fn(term: Term) {
-          let _ = term
-          false
-        },
-      ),
-    )
-  }
-  queries
 }
