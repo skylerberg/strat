@@ -87,8 +87,12 @@ fn main(arguments: List[String]) -> ExitCode
   returns an `ExitCode`.
 - `uses Console` declares the I/O capability; without it, `strat check` rejects
   `Console.print_line`.
-- The final expression of a block is its return value. Strat has no semicolons;
-  line breaks terminate statements.
+- The final expression of a block is its return value. Strat has no semicolons.
+  A line break ends a statement unless the next line starts with a token that
+  cannot begin one, such as `+`, `&&`, `.`, or `else`. A `-` followed by a space
+  continues the line as a subtraction. A `-` attached to its operand begins a
+  statement as a negation. Inside `(` and `[`, a line break never ends a
+  statement.
 
 | Command | Effect |
 |---|---|
